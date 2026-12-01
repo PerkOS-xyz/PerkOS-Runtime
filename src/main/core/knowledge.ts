@@ -689,21 +689,23 @@ export class Knowledge extends Service {
     }
     for (const [scopeId, copies] of byScope) {
       const reviews = this.reviews(scopeId)
+      const remaining = new Set(copies)
       for (const { entry } of copies) reviews.set(entry.id, { ...reviews.get(entry.id), discarded: entry })
       writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
       try {
-        for (const { entry, file, changedAt } of copies) {
+        for (const note of copies) {
+          const { entry, file, changedAt } = note
           const path = join(this.dir, file)
           if (lstatSync(path, { throwIfNoEntry: false })?.ctimeMs !== changedAt || hashOf(readFileSync(path, 'utf8')) !== entry.hash) {
-            const review = reviews.get(entry.id)!
-            delete review.discarded
-            delete review.received
+            delete reviews.get(entry.id)!.received
             continue
           }
           rmSync(path, { force: true })
+          remaining.delete(note)
           reviews.set(entry.id, { discarded: entry })
         }
       } finally {
+        for (const { entry } of remaining) delete reviews.get(entry.id)!.discarded
         writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
         this.ctx.emit('knowledge/changed', scopeId)
       }

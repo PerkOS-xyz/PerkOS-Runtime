@@ -1,9 +1,11 @@
 import { execFile } from 'node:child_process'
+import { statSync } from 'node:fs'
 import { lstat, readdir, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { readJson, writeJson } from './store'
-import { git, removeMergedTaskBranch } from './git'
+import { folderContains, git, lockTaskWorktree, lockedByApp, registeredWorktrees, releaseDeletedTaskCheckout, removeMergedTaskBranch } from './git'
+import type { WorkFolder } from './work-folder'
 
 const DAY_MS = 24 * 60 * 60_000
 const FIRST_MS = 2 * 60_000
@@ -18,10 +20,14 @@ export interface HousekeepingResult {
   branches: number
   proofImages: number
   tasks: number
+  compactedChanges: number
+  /** Compaction came after the other passes, so its first sweep on a computer only reports, also after an update. */
+  compactReportOnly: boolean
 }
 
 export interface HousekeepingOptions {
   dataDir: string
+  workFolder: WorkFolder
   /** True while a build, review, merge check or merge runs on this computer. */
   busy: () => boolean
   /** Folders of the project repositories on this computer. */
@@ -32,7 +38,9 @@ export interface HousekeepingOptions {
   expiredProofImages: (now: number) => string[]
   /** The existing pass that removes folders of finished tasks. */
   tidy?: (now: number, dryRun?: boolean) => Promise<number>
-  log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed', message: string, data: Record<string, unknown>) => void
+  /** Move old acknowledged shared changes out of the live log. It checks for itself that the computer stays idle. */
+  compact?: (now: number, dryRun: boolean) => Promise<number>
+  log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed' | 'housekeeping.prune_skipped', message: string, data: Record<string, unknown>) => void
   now?: () => number
   temporaryFolder?: string
   /** Whether any process has the folder open. Unknown counts as open. */
@@ -80,27 +88,37 @@ export class Housekeeping {
 
   private async sweep(): Promise<HousekeepingResult | undefined> {
     const now = this.now()
-    const saved = readJson(this.file, {}) as { lastAt?: unknown; firstAt?: unknown }
+    const saved = readJson(this.file, {}) as { lastAt?: unknown; firstAt?: unknown; compactFirstAt?: unknown }
     const lastAt = typeof saved.lastAt === 'number' ? saved.lastAt : undefined
     if (lastAt !== undefined && now - lastAt < DAY_MS) return
     if (this.options.busy()) return
     const dryRun = typeof saved.firstAt !== 'number'
-    const result: HousekeepingResult = { dryRun, tempFolders: 0, worktrees: 0, branches: 0, proofImages: 0, tasks: 0 }
+    // Its own first-run key: a computer that already swept before compaction existed still only reports once.
+    const compactReportOnly = dryRun || typeof saved.compactFirstAt !== 'number'
+    const result: HousekeepingResult = { dryRun, tempFolders: 0, worktrees: 0, branches: 0, proofImages: 0, tasks: 0, compactedChanges: 0, compactReportOnly }
     const current = (): boolean => !this.options.busy()
     result.tempFolders = await this.temporaryFolders(now, dryRun, current)
     if (!current()) return
     for (const repo of new Set(this.options.repos())) {
       if (!current()) return
-      result.worktrees += await this.worktrees(repo, dryRun)
+      result.worktrees += await this.worktrees(repo, dryRun, current)
       result.branches += await this.branches(repo, dryRun, current)
     }
     if (!current()) return
     result.proofImages = await this.proofImages(now, dryRun)
     if (this.options.tidy && current()) result.tasks = await this.options.tidy(now, dryRun)
-    writeJson(this.file, { firstAt: typeof saved.firstAt === 'number' ? saved.firstAt : now, lastAt: now, last: { at: now, ...result } })
-    const total = result.tempFolders + result.worktrees + result.branches + result.proofImages + result.tasks
+    if (!current()) return
+    result.compactedChanges = await this.options.compact?.(now, compactReportOnly) ?? 0
+    const compactFirstAt = typeof saved.compactFirstAt === 'number' ? saved.compactFirstAt : this.options.compact ? now : undefined
+    writeJson(this.file, { firstAt: typeof saved.firstAt === 'number' ? saved.firstAt : now, ...(compactFirstAt === undefined ? {} : { compactFirstAt }),
+      lastAt: now, last: { at: now, ...result } })
+    const removed = result.tempFolders + result.worktrees + result.branches + result.proofImages + result.tasks
+    const total = removed + result.compactedChanges
+    const compactNote = !dryRun && compactReportOnly && result.compactedChanges > 0
+      ? `; it would compact ${result.compactedChanges} old shared changes and compacts them from the next day` : ''
     this.options.log(dryRun ? 'housekeeping.reported' : 'housekeeping.swept',
-      dryRun ? `Housekeeping would remove ${total} leftovers; it removes from the next day` : `Housekeeping removed ${total} leftovers`, { ...result })
+      dryRun ? `Housekeeping would remove ${total} leftovers; it removes from the next day`
+        : `Housekeeping removed ${compactReportOnly ? removed : total} leftovers${compactNote}`, { ...result })
     return result
   }
 
@@ -124,12 +142,56 @@ export class Housekeeping {
   }
 
   /** Registered worktrees whose folder is gone. */
-  private async worktrees(repo: string, dryRun: boolean): Promise<number> {
+  private async worktrees(repo: string, dryRun: boolean, current: () => boolean): Promise<number> {
+    const { workFolder, log } = this.options
+    const directory = await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
+    const common = directory.stdout.replace(/\r?\n$/, '')
+    if (directory.code !== 0 || !isAbsolute(common)) return 0
+    const released = await this.guardWorkFolderCheckouts(repo, common, dryRun, current)
+    const canPrune = (): boolean => {
+      if (!current()) return false
+      const registered = registeredWorktrees(common)
+      const root = workFolder.worktreeRoots.find(root => registered.some(({ path }) => folderContains(root, path))
+        && !workFolder.worktreeRootAvailable(root))
+      if (root === undefined) return true
+      log('housekeeping.prune_skipped', `Skipped worktree pruning because the work folder is unavailable at ${root}`, { repo, root })
+      return false
+    }
+    if (!canPrune()) return released
     const preview = await git(repo, ['worktree', 'prune', '--dry-run', '--verbose'])
-    if (preview.code !== 0) return 0
+    if (preview.code !== 0) return released
     const count = (preview.stdout + '\n' + preview.stderr).split('\n').filter(line => line.startsWith('Removing ')).length
-    if (!dryRun && count > 0) await git(repo, ['worktree', 'prune'])
-    return count
+    if (!dryRun && count > 0) {
+      if (!canPrune()) return released
+      await git(repo, ['worktree', 'prune'])
+    }
+    return released + count
+  }
+
+  /**
+   * While a work-folder disk is plugged in: lock its checkouts that sit on another disk than the data folder,
+   * so no prune (git's own included) drops them once it is unplugged, and release the app-locked records
+   * whose folder was deleted by hand. Returns how many records were, or would be, released.
+   */
+  private async guardWorkFolderCheckouts(repo: string, common: string, dryRun: boolean, current: () => boolean): Promise<number> {
+    const { workFolder, dataDir } = this.options
+    const dataDisk = statSync(dataDir, { throwIfNoEntry: false })?.dev
+    let released = 0
+    for (const { admin, path } of registeredWorktrees(common)) {
+      if (!current()) break
+      const root = workFolder.worktreeRoots.find(root => folderContains(root, path))
+      if (root === undefined) continue
+      const rootAvailable = (): boolean => workFolder.worktreeRootAvailable(root)
+      if (!rootAvailable()) continue
+      const checkout = statSync(path, { throwIfNoEntry: false })
+      if (checkout === undefined) {
+        if (!lockedByApp(admin)) continue
+        if (dryRun || await releaseDeletedTaskCheckout(repo, path, admin, rootAvailable, current)) released += 1
+      } else if (dataDisk !== undefined && checkout.dev !== dataDisk) {
+        await lockTaskWorktree(repo, path, admin, () => current() && rootAvailable())
+      }
+    }
+    return released
   }
 
   /** Branches `perkos/*` already in main and checked out nowhere. */

@@ -1106,21 +1106,84 @@ it('applies the open project palette, restores the global palette on exit, and f
   }
 })
 
-it('explains Ask first and Full access in This computer settings', async () => {
+const workFolderStatus = { path: '/data', defaultPath: '/data', available: true, disks: [] }
+const workFolderRefusal = 'Do this in PerkOS Runtime on the computer itself, not from a browser or a phone.'
+const workFolderAtWindow = "The work folder can be changed only at this computer's own window."
+
+async function withComputerSettings({ workFolder = async () => workFolderStatus, chooseWorkFolder, onDevice = false }, check) {
   const { SettingsView: RealSettingsView } = await vi.importActual('../src/renderer/src/settings/SettingsView')
   let go
   vi.stubGlobal('runtimeLifecycle', { onGo: listener => { go = listener; return () => {} } })
   await SettingsView.withImplementation(RealSettingsView, async () => {
-    await start()
+    await start(undefined, false, {}, undefined, onDevice)
     window.perkos.nodes.builderLimit = async () => 'auto'
-    window.perkos.nodes.workFolder = async () => ({ path: '/data', defaultPath: '/data', available: true, disks: [] })
+    window.perkos.nodes.workFolder = workFolder
+    window.perkos.nodes.chooseWorkFolder = chooseWorkFolder
     window.perkos.router = { takes: async () => true }
     await act(async () => go('settings'))
     const sections = container.querySelector('nav[aria-label="Settings sections"]')
     await act(async () => [...sections.querySelectorAll('button')].find(button => button.textContent === 'This computer').click())
-    const accessLevels = container.querySelector('section[aria-labelledby="access-levels-title"]')
-    expect(accessLevels.textContent).toContain('Ask first')
-    expect(accessLevels.textContent).toContain(fullAccessDisclosure)
+    await check()
+  })
+}
+
+function expectAccessLevels() {
+  const accessLevels = container.querySelector('section[aria-labelledby="access-levels-title"]')
+  expect(accessLevels.textContent).toContain('Ask first')
+  expect(accessLevels.textContent).toContain(fullAccessDisclosure)
+}
+
+const builderLimit = () => container.querySelector('button[aria-label="Builder runs at once on this computer"]')
+const workFolderDisk = () => container.querySelector('button[aria-label="Work folder disk"]')
+const workFolderAlert = () => container.querySelector('.computer-load-settings [role="alert"]')
+
+it('shows access levels and the current work folder in This computer settings', async () => {
+  await withComputerSettings({}, () => {
+    expectAccessLevels()
+    expect(workFolderDisk().closest('.setting-row').textContent).toContain(workFolderStatus.path)
+    expect(workFolderDisk().disabled).toBe(false)
+    expect(workFolderAlert()).toBeNull()
+  })
+})
+
+it.each([
+  ['rejects', async () => { throw new Error(workFolderRefusal) }],
+  ['throws synchronously', () => { throw new Error(workFolderRefusal) }],
+])('keeps This computer settings usable when reading the work folder %s', async (_how, refuse) => {
+  const workFolder = vi.fn(async () => workFolderStatus).mockImplementationOnce(refuse)
+  await withComputerSettings({ workFolder }, async () => {
+    expectAccessLevels()
+    expect(builderLimit().textContent).toBe('Auto')
+    expect(builderLimit().disabled).toBe(false)
+    expect(workFolderAlert().textContent).toBe(workFolderAtWindow)
+    expect(workFolderDisk()).toBeNull()
+
+    await act(async () => { vi.advanceTimersByTime(10_000) })
+    expect(workFolderAlert()).toBeNull()
+    expect(workFolderDisk().closest('.setting-row').textContent).toContain(workFolderStatus.path)
+  })
+})
+
+it('keeps This computer settings usable when choosing a work folder is refused', async () => {
+  const chooseWorkFolder = vi.fn().mockRejectedValue(new Error(workFolderRefusal))
+  await withComputerSettings({ chooseWorkFolder }, async () => {
+    const choose = [...container.querySelectorAll('button')].find(button => button.textContent === 'Choose folder')
+    await act(async () => choose.click())
+    expect(chooseWorkFolder).toHaveBeenCalledExactlyOnceWith(workFolderStatus.path)
+    expectAccessLevels()
+    expect(builderLimit().textContent).toBe('Auto')
+    expect(workFolderAlert().textContent).toBe(workFolderAtWindow)
+    expect(workFolderDisk()).toBeNull()
+  })
+})
+
+it('explains the work folder restriction without calling it from a paired device', async () => {
+  const workFolder = vi.fn()
+  await withComputerSettings({ onDevice: true, workFolder }, () => {
+    expectAccessLevels()
+    expect(container.textContent).toContain(workFolderAtWindow)
+    expect(workFolderDisk()).toBeNull()
+    expect(workFolder).not.toHaveBeenCalled()
   })
 })
 
