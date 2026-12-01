@@ -1232,7 +1232,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         ...(typeof field(value, 'business') === 'string' ? { business: field(value, 'business') as string } : {}),
         repository: field(value, 'repository'),
         ...(typeof plainFolderHost === 'string' && /^[^:\s]+$/.test(plainFolderHost) ? { plainFolderHost } : {}),
-      })
+      // The lender is the authenticated link that asked, never a field of the request: only a computer this one
+      // gave a full grant may ask (see link-permission), and the window or a coordinator here records none.
+      }, host.peer)
       if (adopted.repository !== undefined && _folder === undefined) ctx.get('sparkyDesk')?.suggestProjectFolder(adopted.id)
       return adopted
     },
