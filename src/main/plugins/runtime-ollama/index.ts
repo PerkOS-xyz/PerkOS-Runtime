@@ -59,6 +59,7 @@ export function findOllama(env: NodeJS.ProcessEnv = process.env, platform: NodeJ
 
 class OllamaRuntime implements BotRuntime {
   readonly id = 'ollama'
+  readonly routeClass = 'local' as const
   readonly chatOnly = true
   private pull: { percent?: number; label: string } | undefined
   private starting = false
@@ -116,11 +117,11 @@ class OllamaRuntime implements BotRuntime {
   }
 
   async route(model: string): Promise<EngineRoute> {
-    return { id: this.id, label: 'Ollama', baseURL: `${this.baseUrl}/v1`, apiKey: 'ollama', model, contextWindow: await this.usable(model), maxTokens: 1024 }
+    return { id: this.id, routeClass: this.routeClass, label: 'Ollama', baseURL: `${this.baseUrl}/v1`, apiKey: 'ollama', model, contextWindow: await this.usable(model), maxTokens: 1024 }
   }
 
   async status(): Promise<RuntimeStatus> {
-    const base = { id: this.id, label: 'Ollama', where: 'On this computer', local: true, defaultModel: '', models: [] as string[] }
+    const base = { id: this.id, label: 'Ollama', where: 'On this computer', local: true, routeClass: this.routeClass, defaultModel: '', models: [] as string[] }
     const models = await this.models()
     if (models === undefined) {
       const binary = findOllama()

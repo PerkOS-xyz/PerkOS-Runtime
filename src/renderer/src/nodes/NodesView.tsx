@@ -18,7 +18,7 @@ import { useActivityStats } from '../agents/useActivityStats'
 import type { ActivityStats } from '../../../shared/activity-stats'
 import type { FailureFix } from '../agents/activityFormat'
 import { NodeToday } from './NodeToday'
-import { encryptionLine, nodeLine } from './nodeLine'
+import { encryptionKeyChangedLine, encryptionLine, nodeLine } from './nodeLine'
 import { countsText, networkModel, stateCounts, type NetworkAgent, type NetworkLocal } from './networkModel'
 import { NetworkMap, NetworkPanel } from './NetworkMap'
 import { ComputerRouting, RouterSummary, useRouterOverview } from './RouterOverview'
@@ -26,6 +26,7 @@ import { useBuilderIdle } from './useBuilderIdle'
 import { JoinComputer } from './JoinComputer'
 import { InviteComputer } from '../settings/InviteComputer'
 import { LinkedBuilderLimit } from './LinkedBuilderLimit'
+import { DiskUse } from './DiskUse'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 const updateAnswerText: Record<UpdateAnswer, string> = {
@@ -166,6 +167,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
   const loadStore = useNodeLoad(loads === undefined)
   const loadPanel = (id?: string, offline?: boolean) => <NodeLoadPanel
     store={loadStore} id={id} offline={offline} fixture={loads} />
+  const diskPanel = (node?: NodeView) => <DiskUse key={node?.id} store={loadStore} node={node} fixture={loads} />
   const computer: ReturnType<typeof useComputer> & {
     missingOwnedLinks?: Array<{ computers: [{ id: string; name: string }, { id: string; name: string }]; unconfirmed?: true }>
   } = useComputer()
@@ -337,6 +339,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 numbers={numbers}
                 today={<>
                   {selectedComputer.here && localUpdate}
+                  {diskPanel(selectedComputer.node)}
                   {loadPanel(selectedComputer.node?.id, !selectedComputer.online)}
                   {routing(selectedComputer.here ? overview?.computer.id ?? local?.id : selectedComputer.id, selectedComputer.online)}
                   {selectedComputer.node && <LinkedBuilderLimit node={selectedComputer.node} />}
@@ -366,6 +369,7 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
               <span>{countsText(stateCounts(localComputer!.agents))}</span>
               {localUpdate}
             </div>
+            {diskPanel()}
             {loadPanel()}
             {routing(overview?.computer.id ?? local?.id, true)}
           </header>
@@ -387,12 +391,14 @@ export function NodesView({ nodes, teams, loads, activity, local, projects, focu
                 <span>{nodeLine(node)}</span>
                 {node.state === 'online' && <MergeUpdateWait computer={node} />}
                 <span>{encryptionLine(node)}</span>
+                {node.encryptionKeyChanged !== undefined && <span>{encryptionKeyChangedLine(node)}</span>}
                 <NodeFingerprint value={node.fingerprint} />
                 {node.state === 'online' && activity?.[node.id] !== undefined && <span>{countsText(stateCounts(linkedComputers[index]!.agents))}</span>}
                 {node.updateError && <pre>{node.updateError.split('\n').slice(1).join('\n')}</pre>}
               </div>
               <code className="computer-url">{node.url.replace(/^https?:\/\//, '')}</code>
               {!onDevice && <button type="button" className="ghost computer-unlink" onClick={() => setUnlinking(node)} title={`End the link with ${node.name}`}><Unlink size={14} aria-hidden="true" /> Unlink</button>}
+              {diskPanel(node)}
               {loadPanel(node.id, node.state !== 'online')}
               {routing(node.id, node.state === 'online')}
             </header>

@@ -1,12 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis'
-import { lstat, mkdtemp, readFile, realpath } from 'node:fs/promises'
-import { availableParallelism, loadavg, tmpdir } from 'node:os'
+import { lstat, readFile, realpath } from 'node:fs/promises'
+import { availableParallelism, loadavg } from 'node:os'
 import { join, resolve } from 'node:path'
 import { checkLine } from './check-line'
 import { git, gitFresh, githubRepo } from './git'
 import { MAIN_TEST_RUN_MS, type MainTestResult } from './main-test-call'
 import { redact } from './log'
-import { removeRunTemp } from './run-temp'
+import { makeTemp, removeRunTemp } from './run-temp'
 import { runShell } from './shell'
 import { isSafeSetup, runWorktreeSetup } from './worktree-setup'
 import type {} from '../plugins/node-load/sampler'
@@ -34,9 +34,8 @@ export async function checkTestOnMain(ctx: Context, projectId: string, file: str
     const commit = head.stdout.trim()
     if (head.code !== 0 || !/^[a-f0-9]{40,64}$/.test(commit)) return
 
-    const tempRoot = await realpath(tmpdir())
     if (paused()) return
-    const temporary = await mkdtemp(join(tempRoot, 'perkos-main-test-'))
+    const temporary = await realpath(await makeTemp('perkos-main-test-'))
     const checkout = join(temporary, 'main')
     try {
       const added = await git(folder, ['worktree', 'add', '--detach', checkout, commit], undefined, signal)
