@@ -2256,6 +2256,21 @@ it.each([200_000, 32_768])('reroutes a small diff after the full Ollama prompt o
   }
 })
 
+it('tells reviewers that untouched tests passing alone are no reason to send work back', () => {
+  const task: Task = {
+    id: 'task', projectId: 'project', name: 'Update the greeting', prompt: 'Change the greeting.',
+    status: 'Review', priority: 'Medium', createdAt: 1, updatedAt: 2,
+    proof: [
+      { status: 'failed', label: 'Tests', command: 'npm test', at: 2, ownFailedFiles: [], untouchedFailedFiles: ['tests/quiet.test.ts'] },
+      { status: 'passed', label: 'Tests passed alone', command: 'npm test', at: 2, note: 'tests/quiet.test.ts' },
+    ],
+  }
+
+  const prompt = reviewPrompt(task, '-old greeting\n+new greeting\n')
+
+  expect(prompt).toContain('If a failed Tests line is followed by a "Tests passed alone" line listing only files the task did not change, do not send the task back for that failure alone.')
+})
+
 it('trims optional review evidence for Claude when desk guidance uses the remaining context budget', async () => {
   const ctx = await core()
   try {
