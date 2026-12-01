@@ -28,7 +28,7 @@ import type {} from './roster'
 import { linkEvent, linkGrants, versionForLink } from '../link-permission'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
-import { ENCRYPTION_KEY_PROOF, KEY_CHANGED, encryptionKeyFingerprint, nodeEncryptionKey, nodeKey, publicJwk, signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
+import { ENCRYPTION_KEY_PROOF, KEY_CHANGED, encryptionKeyFingerprint, nodeEncryptionKey, nodeKey, publicJwk, signedBy, takeEncryptionKey, thumbprintOf, type EncryptionKeyRefusal, type NodeKey, type PublicJwk } from './node-key'
 import { discoverTls, encryptedAddress, pinnedPost, PinnedLinkAgent, tlsAddress, validTlsPort, WRONG_COMPUTER, WrongComputer } from './link-tls'
 import { objectOf, startExchange, type LinkChannel } from './link-exchange'
 import { nodeFingerprint } from '../../shared/key'
@@ -137,6 +137,8 @@ interface Linked {
   encryptionKey?: EncryptionPublicJwk
   /** The encryption key came from an older computer, with no signature: only the pinned link vouches for it. */
   encryptionKeyUnsigned?: true
+  /** The encryption key came signed with the computer's identity key: an unsigned key never replaces it. */
+  encryptionKeySigned?: true
   /** The last time a saved encryption key was replaced, with the short fingerprints of both keys. */
   encryptionKeyChanged?: EncryptionKeyChange
   tlsRequired?: true
@@ -385,6 +387,8 @@ export class Nodes extends Service {
   private readonly adopting = new Set<string>()
   /** Each linked computer's last replacement key that was journaled, so both directions of a link write it once. */
   private readonly replacedEncryptionKeys = new Map<string, string>()
+  /** Each linked computer's last refused key that was journaled, so a key refused on every reconnect is written once. */
+  private readonly refusedEncryptionKeys = new Map<string, string>()
   private readonly mergedUpdates = new Set<string>()
   private readonly problems = new Map<string, string>()
   private readonly flushing = new Set<string>()
@@ -610,6 +614,16 @@ export class Nodes extends Service {
       this.ctx.get('log')?.write('warn', 'node.encryption_key_changed', { data: { nodeId, oldFingerprint: change.from, newFingerprint: change.to } })
     }
     return change
+  }
+
+  /**
+   * Journal that a linked computer's offered encryption key was refused and the saved one kept. Written once per key.
+   * @param reason - why the key was not taken.
+   */
+  encryptionKeyRefused(nodeId: string, offered: EncryptionPublicJwk, reason: EncryptionKeyRefusal): void {
+    if (this.refusedEncryptionKeys.get(nodeId) === offered.x) return
+    this.refusedEncryptionKeys.set(nodeId, offered.x)
+    this.ctx.get('log')?.write('warn', 'node.encryption_key_refused', { data: { nodeId, fingerprint: encryptionKeyFingerprint(offered), reason } })
   }
 
   /** @returns every linked computer, with its state and its queue. */
@@ -1747,15 +1761,19 @@ export class Nodes extends Service {
       learnKey: key => this.learnKey(nodeId, key),
       encryptionKey: () => this.encryptionKey,
       encryptionKeySignature: () => this.encryptionKeySignature(),
+      refuseEncryptionKey: (encryptionKey, reason) => this.encryptionKeyRefused(nodeId, encryptionKey, reason),
       learnEncryptionKey: (encryptionKey, unsigned) => {
         if (this.links.get(nodeId) !== link || this.adopting.has(nodeId)) return
         const nodes = this.linked()
         const node = nodes.find(each => each.id === nodeId)
-        if (node === undefined || (node.encryptionKey?.x === encryptionKey.x && (node.encryptionKeyUnsigned === true) === unsigned)) return
-        const { encryptionKeyUnsigned: _unsigned, ...kept } = node
+        if (node === undefined) return
+        const take = takeEncryptionKey(node, encryptionKey, unsigned)
+        if (take === 'refuse') this.encryptionKeyRefused(nodeId, encryptionKey, 'unsigned-after-signed')
+        if (take !== 'save') return
+        const { encryptionKeyUnsigned: _unsigned, encryptionKeySigned: _signed, ...kept } = node
         const replaced = node.encryptionKey !== undefined && node.encryptionKey.x !== encryptionKey.x
           ? this.encryptionKeyReplaced(nodeId, node.encryptionKey, encryptionKey) : undefined
-        this.save(nodes.map(each => each.id === nodeId ? { ...kept, encryptionKey, ...(unsigned ? { encryptionKeyUnsigned: true } : {}),
+        this.save(nodes.map(each => each.id === nodeId ? { ...kept, encryptionKey, ...(unsigned ? { encryptionKeyUnsigned: true } : { encryptionKeySigned: true }),
           ...(replaced === undefined ? {} : { encryptionKeyChanged: replaced }) } : each))
         if (replaced !== undefined) this.changed()
       },

@@ -26,7 +26,7 @@ import { agentPermissions, type AgentPairing, type AgentPermission, type Connect
 import { type Asking, askingOf } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler, LINKED_SEND_BACK, WORK_CALLS, WORK_PERMISSION } from './api'
 import type { NotPeer, Peer } from './core/account'
-import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey, takeEncryptionKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
 import { encryptedPort, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
@@ -176,6 +176,8 @@ interface Device {
   encryptionKey?: EncryptionPublicJwk
   /** The encryption key came from an older computer, with no signature: only the pinned link vouches for it. */
   encryptionKeyUnsigned?: true
+  /** The encryption key came signed with the computer's identity key: an unsigned key never replaces it. */
+  encryptionKeySigned?: true
   tlsRequired?: true
   encrypted?: true
 }
@@ -1548,21 +1550,31 @@ export class RemoteAccess {
 
   /**
    * Save the encryption key a linked computer advertised, when its signature checks against the pinned identity key.
-   * An older computer sends no signature: its key is still taken, on the pinned link, and marked unsigned.
+   * An older computer sends no signature: its key is still taken, on the pinned link, and marked unsigned, unless the
+   * saved key came signed. A refused key is journaled and the saved one kept.
    */
   private learnEncryptionKey(deviceId: string, pinned: PublicJwk, offered: unknown, signature: unknown): void {
     const learned = offeredEncryptionKey(offered, signature, pinned)
     if (learned === undefined) return
     const { key: encryptionKey } = learned
-    const unsigned = learned.unsigned === true
     const devices = this.devices()
     const device = devices.find(each => each.id === deviceId)
-    if (device === undefined || (device.encryptionKey?.x === encryptionKey.x && (device.encryptionKeyUnsigned === true) === unsigned)) return
-    if (device.encryptionKey !== undefined && device.encryptionKey.x !== encryptionKey.x) {
-      this.ctx.get('nodes')?.encryptionKeyReplaced(device.nodeId ?? deviceId, device.encryptionKey, encryptionKey)
+    if (device === undefined) return
+    const nodes = this.ctx.get('nodes')
+    if (learned.refused !== undefined) {
+      nodes?.encryptionKeyRefused(device.nodeId ?? deviceId, encryptionKey, learned.refused)
+      return
     }
-    const { encryptionKeyUnsigned: _unsigned, ...kept } = device
-    writeJson(this.devicesFile, devices.map(each => each.id === deviceId ? { ...kept, encryptionKey, ...(unsigned ? { encryptionKeyUnsigned: true as const } : {}) } : each))
+    const unsigned = learned.unsigned === true
+    const take = takeEncryptionKey(device, encryptionKey, unsigned)
+    if (take === 'refuse') nodes?.encryptionKeyRefused(device.nodeId ?? deviceId, encryptionKey, 'unsigned-after-signed')
+    if (take !== 'save') return
+    if (device.encryptionKey !== undefined && device.encryptionKey.x !== encryptionKey.x) {
+      nodes?.encryptionKeyReplaced(device.nodeId ?? deviceId, device.encryptionKey, encryptionKey)
+    }
+    const { encryptionKeyUnsigned: _unsigned, encryptionKeySigned: _signed, ...kept } = device
+    writeJson(this.devicesFile, devices.map(each => each.id === deviceId ? { ...kept, encryptionKey,
+      ...(unsigned ? { encryptionKeyUnsigned: true as const } : { encryptionKeySigned: true as const }) } : each))
   }
 
   private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, eventChunks: boolean, boardResume: boolean, tls: boolean, address?: string): void {
