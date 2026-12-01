@@ -7,7 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
 import { Log } from '../src/main/core/log'
-import { type ApplyReport, type MarkerSource, MAX_BATCH, type Op, OpLog, Oplog } from '../src/main/core/oplog'
+import { type ApplyReport, type MarkerSource, MAX_BATCH, type Op, OpLog, Oplog, sqliteTempFolder } from '../src/main/core/oplog'
 import { NodeKey, thumbprintOf } from '../src/main/core/node-key'
 import { sharedData } from './shared-data'
 
@@ -299,24 +299,72 @@ describe('the database', () => {
     expect(await writer.compact(Date.now(), () => [], false, { chunk: 30, idle: () => chunks++ < 1 })).toBe(30)
     expect(await writer.compact(Date.now(), () => [])).toBe(70)
     expect(pragma('freelist_count')).toBeGreaterThan(0)
-    expect(await writer.reclaim({ idle: () => false })).toEqual({})
+    expect(await writer.reclaim({ idle: () => false })).toEqual({ stopped: true })
     expect(pragma('auto_vacuum')).toBe(0)
     // A file above the limit is not rewritten: it keeps reusing its free pages.
     const size = pragma('page_count') * pragma('page_size')
     expect(await writer.reclaim({ maxBytes: size - 1 })).toEqual({ skippedBytes: size, limitBytes: size - 1 })
     expect(pragma('auto_vacuum')).toBe(0)
+    // Nor is one whose disk lacks room for twice its size plus 256 MB or 5% of the disk, whichever is more.
+    const MB = 1024 * 1024
+    const GB = 1024 * MB
+    const tempFolder = join(tempDir(), 'sqlite-temp')
+    const roomy = { freeBytes: 100 * GB, totalBytes: 200 * GB }
+    const room = (disk: { freeBytes: number; totalBytes: number } | undefined, temp: { freeBytes: number; totalBytes: number } | undefined) =>
+      ({ tempFolder, diskSpace: (folder: string) => folder === tempFolder ? temp : disk })
+    expect(await writer.reclaim(room({ freeBytes: 2 * size + 256 * MB - 1, totalBytes: GB }, roomy)))
+      .toEqual({ skippedBytes: size, freeBytes: 2 * size + 256 * MB - 1, neededBytes: 2 * size + 256 * MB })
+    const margin = Math.ceil(10 * GB * 0.05)
+    expect(await writer.reclaim(room({ freeBytes: 2 * size + margin - 1, totalBytes: 10 * GB }, roomy)))
+      .toEqual({ skippedBytes: size, freeBytes: 2 * size + margin - 1, neededBytes: 2 * size + margin })
+    expect(await writer.reclaim(room(undefined, roomy))).toEqual({ skippedBytes: size, freeBytes: 0, neededBytes: 2 * size + 256 * MB })
+    // Nor one whose size is not free in SQLite's temporary folder, which can be another disk or memory.
+    expect(await writer.reclaim(room(roomy, { freeBytes: size - 1, totalBytes: GB })))
+      .toEqual({ skippedBytes: size, freeBytes: size - 1, neededBytes: size, tempFolder })
+    expect(await writer.reclaim(room(roomy, undefined))).toEqual({ skippedBytes: size, freeBytes: 0, neededBytes: size, tempFolder })
+    expect(pragma('auto_vacuum')).toBe(0)
+    // Nor when the computer got busy during those checks: the rewrite would hold the app up.
+    let checks = 0
+    expect(await writer.reclaim({ idle: () => checks++ < 1 })).toEqual({ stopped: true })
+    expect(pragma('auto_vacuum')).toBe(0)
     // The one-time rewrite leaves the live connection's temporary storage in memory.
     expect(pragma('temp_store')).toBe(2)
-    expect(await writer.reclaim()).toEqual({ vacuumMs: expect.any(Number) })
+    // The rewrite goes through the write-ahead log; a checkpoint then shrinks the file and empties the log.
+    const rewritten = await writer.reclaim()
+    expect(rewritten).toEqual({ vacuumMs: expect.any(Number), freedBytes: expect.any(Number) })
+    expect(rewritten.freedBytes).toBeGreaterThan(0)
+    expect(statSync(`${file}-wal`).size).toBe(0)
     expect(pragma('temp_store')).toBe(2)
     expect(pragma('auto_vacuum')).toBe(2)
     expect(pragma('freelist_count')).toBe(0)
     fill(2)
     expect(await writer.compact(Date.now(), () => [])).toBe(100)
     expect(pragma('freelist_count')).toBeGreaterThan(0)
-    expect(await writer.reclaim()).toEqual({})
+    // A pass the computer interrupts makes no checkpoint, so the main thread never waits on one while busy.
+    database.exec(`CREATE TABLE filler (x); INSERT INTO filler
+      WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM rows WHERE n < 3000) SELECT randomblob(4000) FROM rows; DROP TABLE filler`)
+    const walBefore = statSync(`${file}-wal`).size
+    expect(walBefore).toBeGreaterThan(0)
+    let steps = 0
+    expect(await writer.reclaim({ idle: () => steps++ < 1 })).toEqual({ stopped: true })
+    expect(pragma('freelist_count')).toBeGreaterThan(0)
+    expect(statSync(`${file}-wal`).size).toBeGreaterThanOrEqual(walBefore)
+    // Giving pages back in steps rewrites nothing, so it needs no free space; the checkpoint shrinks the file.
+    const stepped = await writer.reclaim({ diskSpace: () => undefined })
+    expect(stepped).toEqual({ freedBytes: expect.any(Number) })
+    expect(stepped.freedBytes).toBeGreaterThan(0)
+    expect(statSync(`${file}-wal`).size).toBe(0)
     expect(pragma('freelist_count')).toBe(0)
     expect(writer.get(scope, 'setting', 'theme')).toEqual({ notes: expect.stringMatching(/^2-99-/) })
+  })
+
+  it.skipIf(process.platform === 'win32')('finds the temporary folder SQLite writes a rewrite to, as SQLite does', () => {
+    const own = tempDir()
+    const other = tempDir()
+    const missing = join(own, 'missing')
+    expect(sqliteTempFolder({ SQLITE_TMPDIR: own, TMPDIR: other })).toBe(own)
+    expect(sqliteTempFolder({ SQLITE_TMPDIR: missing, TMPDIR: other })).toBe(other)
+    expect(sqliteTempFolder({ TMPDIR: missing })).toBe('/var/tmp')
   })
 
   it.each([false, true])('reads without a data directory in the statistics worker (signature table: %s)', hasSignatures => {
