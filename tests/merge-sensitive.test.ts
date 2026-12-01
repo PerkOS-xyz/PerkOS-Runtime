@@ -18,6 +18,18 @@ it('allows a lockfile that only drops previously accepted entries', () => {
 
 const hostedJob = { 'runs-on': 'ubuntu-latest', steps: [{ run: 'echo check' }] }
 
+it('keeps the built-in sensitive paths when project settings add their own', async () => {
+  const project: Project = {
+    id: 'project', orgId: 'org', name: 'Project', goal: '', createdAt: 1, updatedAt: 1,
+    mergeSensitivePaths: ['docs/release/**'],
+  }
+  const blocked = (path: string) => blockedSensitivePath(project, [path], async () => undefined, 'base', 'head')
+  for (const path of ['.github/dependabot.yml', 'perkos.json', 'package.json', 'web/yarn.lock', 'service/go.sum', 'docs/release/notes.md']) {
+    await expect(blocked(path)).resolves.toBe(path)
+  }
+  await expect(blocked('docs/readme.md')).resolves.toBeUndefined()
+})
+
 it.each([
   ['read-only pull request', hostedJob],
   ['secret expression in env', { ...hostedJob, env: { TOKEN: '${{ secrets.BUILD_TOKEN }}' } }],

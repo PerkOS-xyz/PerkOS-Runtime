@@ -140,7 +140,7 @@ it('drops names found in over 25 code files and keeps names at the limit', async
 })
 
 it('adds non-code files and scripts only when explicitly requested', async () => {
-  const assets = ['README.md', 'docs/plan.json', 'docs/example.ts', 'tests/ui.snap', 'package-lock.json',
+  const assets = ['README.md', 'docs/plan.json', 'docs/example.ts', 'tests/ui.snap', 'assets/theme.json',
     'assets/chat.svg', 'scripts/notify.ts', 'tests/__snapshots__/ui.ts']
   const main = commit({
     'src/producer.ts': "bus.emit('tasks/changed')\n",
@@ -155,6 +155,14 @@ it('adds non-code files and scripts only when explicitly requested', async () =>
     expect(await searchBuilderScope(notice(path), task, folder, main, settings, signal))
       .toEqual({ added: [path, 'src/producer.ts'] })
   }
+})
+
+it('refuses an explicitly requested lockfile with an empty project sensitive-path list', async () => {
+  const main = commit({ 'package-lock.json': '{"lockfileVersion":3}\n' })
+  const task = { name: 'Update dependencies', prompt: '' }
+  const settings = { ...project, mergeSensitivePaths: [] }
+  expect(await searchBuilderScope(notice('package-lock.json'), task, folder, main, settings, new AbortController().signal))
+    .toEqual({ error: 'The request includes an invalid file path or a protected path ("package-lock.json"). Requested paths are "package-lock.json".' })
 })
 
 it('keeps a request for an isolated file to that file', async () => {

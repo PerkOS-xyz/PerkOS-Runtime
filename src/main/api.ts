@@ -65,6 +65,7 @@ import { isFolderWait, TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 import type {} from './plugins/node-load'
 import type { WorkOrders } from './core/work-orders'
+import type { ApprovalInitiator } from './core/work'
 import type {} from './plugins/runtime-session'
 import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
@@ -563,6 +564,13 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   }
   const visibleToCaller = (id: string): boolean => host.peer === undefined || !ctx.projects.isLocalOnly?.(id)
   const desktopPeer = host.peer !== undefined && behind?.for.kind === 'person' && behind.for.device === undefined && !device
+  // The caller's statement restricts a linked call. Only a grant stored here gives it approval authority.
+  const approvalBy = (method: 'tasks.approve' | 'tasks.windowMergeDecision', args: unknown[]): ApprovalInitiator => {
+    if (paired && host.scope === 'act') return { ...by, approvalGranted: true }
+    if (!desktopPeer || host.peer === undefined) return by
+    const grant = linkGrants.get(ctx.root)?.(host.peer)
+    return grant !== undefined && linkCall(ctx, grant, method, args).allowed ? { ...by, approvalGranted: true } : by
+  }
   const desktopCaller = () => {
     if (host.local) return 'window'
     if (desktopPeer) return 'peer:' + host.peer
@@ -944,7 +952,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     const [, taskId, owner, token] = call
     const task = ctx.projects.task(taskId)
     if (!task || (task.ownerNode ?? ctx.nodes.self().id) !== owner) throw new Error('The task changed computers. Ask Sparky to check it again.')
-    return onOwner(taskId, PR_RETRY, [token], id => ctx.work.retryPullRequest(id, token, by))
+    return onOwner(taskId, PR_RETRY, [token], id => ctx.work.retryPullRequest(id, token, approvalBy('tasks.approve', [id])))
   }
   const sendBack = (id: unknown, note: unknown, from: Initiator, requestId?: string, delivery?: SendBackDelivery) => {
     const taskId = text(id, 'task')
@@ -1702,20 +1710,24 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       }
       return ctx.work.mergeDecision(taskId, request, accept === true, by)
     },
-    // Internal forwarding from a linked desktop window. Never offered as an agent tool.
+    // Internal forwarding for linked desktops with an approval grant on this computer.
     'tasks.windowMergeDecision': (id, requestId, accept) => {
       if (host.peer === undefined) throw new Error('Only a linked desktop window can forward a merge decision.')
-      // That computer says its own window made the decision: not a phone paired to it, an agent or the app itself.
-      if (behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(WINDOW_DECIDES)
-      return ctx.work.mergeDecision(text(id, 'task'), text(requestId, 'request'), accept === true, by)
+      if (!desktopPeer) throw new Error(WINDOW_DECIDES)
+      const taskId = text(id, 'task')
+      const request = text(requestId, 'request')
+      const from = approvalBy('tasks.windowMergeDecision', [taskId, request, accept === true])
+      if (from.approvalGranted !== true) throw new Error('This linked computer is not allowed to approve merges for this task.')
+      return ctx.work.mergeDecision(taskId, request, accept === true, from)
     },
     'tasks.approve': id => {
       const taskId = text(id, 'task')
       const task = ctx.projects.task(taskId)
+      const approve = (id: string) => ctx.work.approve(id, false, approvalBy('tasks.approve', [id]))
       if (task !== undefined && (task.worktree !== undefined || ctx.projects.project(task.projectId)?.plainFolderHost !== undefined)) {
-        return onOwner(taskId, 'tasks.approve', [], taskId => ctx.work.approve(taskId, false, by))
+        return onOwner(taskId, 'tasks.approve', [], approve)
       }
-      return ctx.work.approve(taskId, false, by)
+      return approve(taskId)
     },
     'proof.image': async (id, value, project) => {
       const taskId = text(id, 'task')
@@ -1765,7 +1777,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     },
     [PR_RETRY]: (taskId, token) => {
       if (host.peer === undefined || behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(NOT_AT_THE_WINDOW)
-      return ctx.work.retryPullRequest(text(taskId, 'task'), text(token, 'pull request failure'), by)
+      const id = text(taskId, 'task')
+      return ctx.work.retryPullRequest(id, text(token, 'pull request failure'), approvalBy('tasks.approve', [id]))
     },
     [FINISH_REVIEW]: (taskId, reason) => {
       if (host.peer === undefined || behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(NOT_AT_THE_WINDOW)
