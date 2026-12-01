@@ -311,6 +311,7 @@ export class OpLog {
   private readonly insertRefusal?: StatementSync
   private readonly hasRefusals: boolean
   private readonly refusedRequest?: StatementSync
+  private readonly firstCreated: StatementSync
   private readonly lastSignature?: StatementSync
   private readonly lastCompactedSignature?: StatementSync
   private readonly sinceOps: StatementSync
@@ -408,6 +409,9 @@ export class OpLog {
     this.operation = database.prepare(`SELECT * FROM ${this.historyTable} o WHERE id = ? AND value IS NOT NULL AND ${this.accepted('o')}`)
     this.ownedTaskOps = database.prepare(`SELECT * FROM ${this.historyTable} o WHERE scope = ? AND entity = 'task' AND entity_id = ?
       AND value IS NOT NULL AND ${this.accepted('o')} ORDER BY lamport, node, seq`)
+    // The first creation time, not a later one written over it.
+    this.firstCreated = database.prepare(`SELECT node FROM ${this.historyTable} o WHERE scope = ? AND entity = 'task' AND entity_id = ?
+      AND field = 'createdAt' AND base IS NULL AND value IS NOT NULL AND ${this.accepted('o')} ORDER BY lamport, node, seq LIMIT 1`)
     if (this.hasCheckpoints || this.hasRefusals) {
       this.skippedBase = database.prepare(`SELECT base FROM ${this.historyTable} o WHERE id = ? AND (value IS NULL OR NOT (${this.accepted('o')}))`)
     }
@@ -546,10 +550,16 @@ export class OpLog {
     return cutoff === undefined || op.seq <= (Object.hasOwn(cutoff, op.node) ? cutoff[op.node]! : 0)
   }
 
+  /**
+   * The computer a task's claim names or, for a task nobody claimed, the one that created it. Neither a plain
+   * `ownerNode` change nor a later rewrite of `createdAt` can name it: any linked computer may write those.
+   */
   private taskOwner(scope: string, id: string): string | undefined {
-    const owner = this.current(scope, 'task', id, 'ownerNode')
-    const node: unknown = owner && JSON.parse(owner.value)
-    return isName(node) ? node : this.creatorOf(scope, 'task', id)
+    return this.ownership(scope, id)?.claim.ownerNode ?? this.taskCreator(scope, id)
+  }
+
+  private taskCreator(scope: string, id: string): string | undefined {
+    return (this.firstCreated.get(scope, id) as { node: string } | undefined)?.node
   }
 
   private fieldWriter(op: OpMetadata, json: string): 'allowed' | 'refused' | 'waiting' {
@@ -557,11 +567,13 @@ export class OpLog {
     if (!scope.startsWith('project:')) return 'allowed'
     if (entity === 'task' && FIELD_WRITERS.taskOwner.has(field)) {
       const write = taskWrite(op.id)
-      const row = write && this.operation.get(write.claimId) as OpRow | undefined
+      // Every write under a claim carries it, so a write without one only counts on a task nobody claimed.
+      if (!write) return this.ownership(scope, entityId) === undefined && this.taskCreator(scope, entityId) === node ? 'allowed' : 'refused'
+      const row = this.operation.get(write.claimId) as OpRow | undefined
       const claim = row?.scope === scope && row.entity === 'task' && row.entity_id === entityId && row.field === TASK_OWNERSHIP
         ? readTaskOwnership(JSON.parse(row.value)) : undefined
-      if (write && claim?.counter !== write.counter) return 'refused'
-      const owner = claim ? claim.ownerNode ?? this.creatorOf(scope, 'task', entityId) : this.taskOwner(scope, entityId)
+      if (claim?.counter !== write.counter) return 'refused'
+      const owner = claim.ownerNode ?? this.taskCreator(scope, entityId)
       if (owner === node) return 'allowed'
       // A first claim saw no earlier claim and records no vector.
       if (row?.node === node && claim && json === 'null' && ASSIGNMENT_RESETS.has(field)
