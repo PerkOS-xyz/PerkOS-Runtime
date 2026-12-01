@@ -769,10 +769,10 @@ export class Projects extends Service {
     const open = this.openCleanup(projectId)
     if (open?.id !== offer) throw new Error('This project cleanup offer is no longer open.')
     const id = `${offer}:${this.ctx.nodes.self().id}`
-    // Older readers treat the nested choice as no decision.
-    this.ctx.oplog.write(projectScope(projectId), CLEANUP_DECISION, id, {
-      choice: { decision, completion: open.completion, nodes: open.nodes },
-    })
+    const choice = { decision, completion: open.completion, nodes: open.nodes }
+    // Older readers see only the top-level fields: a Keep carries them too so those computers keep their folders,
+    // while a Clean stays nested so they never act on it against a Keep they cannot tell apart from it.
+    this.ctx.oplog.write(projectScope(projectId), CLEANUP_DECISION, id, decision === 'keep' ? { ...choice, choice } : { choice })
   }
 
   /** Commit the pass's field updates together, skipping decisions invalidated in the meantime. */
