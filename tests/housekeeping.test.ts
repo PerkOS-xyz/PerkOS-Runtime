@@ -3,6 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { stat, statfs } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
@@ -634,6 +635,7 @@ describe('housekeeping', () => {
     const oldProject = join(vault, '.trash', 'Business', 'Former Name', 'Learned', 'Old project note.md')
     const oldScopeTrash = join(project, '.trash', 'Notes', 'Old scope note.md')
     const oldAttachment = join(project, '.trash', 'Notes', 'Old attachment.txt')
+    const emptyFolder = join(project, '.trash', 'Former Category')
     const recent = join(dirname(oldProject), 'Recent note.md')
     const live = join(project, 'Live note.md')
     const outside = join(dir, 'Outside note.md')
@@ -643,6 +645,7 @@ describe('housekeeping', () => {
       mkdirSync(dirname(path), { recursive: true })
       writeFileSync(path, 'Note body')
     }
+    mkdirSync(join(emptyFolder, 'Subcategory'), { recursive: true })
     writeFileSync(join(project, '_index.md'), '---\nperkos-scope: project:site\n---\n')
     symlinkSync(dir, join(vault, '.trash', 'linked-folder'), 'dir')
 
@@ -656,12 +659,15 @@ describe('housekeeping', () => {
     expect(await housekeeping.run()).toMatchObject({ dryRun: !existing, trashDryRun: true, trashFiles: 4 })
     expect(log).toHaveBeenCalledWith(existing ? 'housekeeping.swept' : 'housekeeping.reported', expect.stringContaining('Would remove 4 files from knowledge trash'), expect.objectContaining({ trashDryRun: true }))
     expect(paths.every(existsSync)).toBe(true)
+    expect(existsSync(join(emptyFolder, 'Subcategory'))).toBe(true)
     expect(JSON.parse(readFileSync(report, 'utf8')).last).toMatchObject({ trashDryRun: true, trashFiles: 4 })
 
     state.now += DAY
     const { housekeeping: restarted } = make({ repos: () => [] }, state)
     expect(await restarted.run()).toMatchObject({ dryRun: false, trashDryRun: false, trashFiles: 4 })
     for (const path of expired) expect(existsSync(path)).toBe(false)
+    expect(existsSync(dirname(oldGlobal))).toBe(false)
+    expect(readdirSync(join(project, '.trash'))).toEqual([])
     for (const path of [recent, live, outside]) expect(readFileSync(path, 'utf8')).toBe('Note body')
   })
 
@@ -770,14 +776,26 @@ describe('housekeeping', () => {
     mkdirSync(dirname(trashed), { recursive: true })
     writeFileSync(live, 'Keep for undo')
     age(live, 60)
+    const beforeRename = statSync(live)
+    await delay(1_100)
     renameSync(live, trashed)
+    const afterRename = statSync(trashed)
 
     const { housekeeping, state } = make({ repos: () => [] })
-    expect(statSync(trashed).mtimeMs).toBeLessThan(state.now - 59 * DAY)
+    expect(afterRename.mtimeMs).toBe(beforeRename.mtimeMs)
+    expect(afterRename.mtimeMs).toBeLessThan(state.now - 59 * DAY)
+    expect(afterRename.ctimeMs).toBeGreaterThan(beforeRename.ctimeMs)
     await housekeeping.run()
-    state.now += DAY
+    // The pre-rename ctime is already expired at this sweep; the rename ctime is still within retention.
+    state.now = Math.floor(afterRename.ctimeMs + 30 * DAY) - 1
+    expect(state.now - 30 * DAY).toBeGreaterThan(beforeRename.ctimeMs)
     expect(await housekeeping.run()).toMatchObject({ trashDryRun: false, trashFiles: 0 })
     expect(readFileSync(trashed, 'utf8')).toBe('Keep for undo')
+
+    state.now += DAY
+    expect(await housekeeping.run()).toMatchObject({ trashDryRun: false, trashFiles: 1 })
+    expect(existsSync(trashed)).toBe(false)
+    expect(readdirSync(join(vault, '.trash'))).toEqual([])
   })
 
   it('starts the retention window when an old note is moved to trash', async () => {
