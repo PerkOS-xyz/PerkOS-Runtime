@@ -9,6 +9,7 @@ import { AgentOrb } from '../avatars/AgentOrb'
 import { chooseFolder } from '../chat/FolderPath'
 import { ThemePreview } from '../ThemePreview'
 import { useOnDevice } from '../remote/device'
+import { BOARD_POLL_MS } from '../work/activity-store'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -83,7 +84,7 @@ export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalo
       } catch (failure) {
         if (live) setError(reason(failure))
       } finally {
-        if (live) timer = setTimeout(() => void read(), 5_000)
+        if (live) timer = setTimeout(() => void read(), BOARD_POLL_MS)
       }
     }
     void read()
@@ -445,7 +446,8 @@ function Power({ asks, desk, state, bots, onDevice, onChange }: { asks: keyof ty
     <div className="field desk-power">
       <label htmlFor={id}>{words.label}</label>
       {asks === 'project.access' && <>
-        <select id={id} value={power.access} onChange={event => onChange({ access: event.target.value === 'full' ? 'full' : 'ask' })}><option value="ask">Ask first</option><option value="full">Full access</option></select>
+        <select id={id} aria-describedby={power.access === 'full' ? id + '-full-hint' : undefined} value={power.access} onChange={event => onChange({ access: event.target.value === 'full' ? 'full' : 'ask' })}><option value="ask">Ask first</option><option value="full">Full access</option></select>
+        {power.access === 'full' && <span id={id + '-full-hint'} className="hint">With Full access this agent can read any file of this user on this computer, your notes included.</span>}
         {power.access === 'ask' && skipped.length > 0 && <span className="hint">With Ask first these will not run: {skipped.map(command => command.command).join(', ')}</span>}
       </>}
       {asks === 'project.allow' && <textarea id={id} value={power.allow} rows={2} placeholder="npm run e2e" onChange={event => onChange({ allow: event.target.value })} />}

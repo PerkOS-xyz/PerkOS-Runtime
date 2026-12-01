@@ -61,6 +61,7 @@ vi.mock('../src/renderer/src/work/useProjectsAcrossNodes', () => ({ useProjectsA
 const joined = vi.hoisted(() => ({ overrides: {} }))
 /** The linked computers and what each last said of its agents. */
 const linked = vi.hoisted(() => ({ nodes: [], teams: {} }))
+const fullAccessDisclosure = 'With Full access this agent can read any file of this user on this computer, your notes included.'
 
 let root
 let boardRenders = 0
@@ -140,17 +141,16 @@ it('replaces a revised Home card in its original transcript position', async () 
   expect(history()).toBe('Retry for Gift shop completed. | Later answer.')
 })
 
-it('reads Home again after the cache window when the last change may have shared an old summary', async () => {
+it('coalesces Home summary invalidations until ten seconds after the previous read', async () => {
   await start()
   const summary = window.perkos.home.summary
   summary.mockClear()
   act(() => listeners.forEach(fn => fn({ type: 'runtimes', runtimes: thinksWith })))
-  await act(async () => { vi.advanceTimersByTime(300) })
-  expect(summary).toHaveBeenCalledTimes(1)
-  await act(async () => { vi.advanceTimersByTime(4_999) })
-  expect(summary).toHaveBeenCalledTimes(1)
+  await act(async () => { vi.advanceTimersByTime(9_999) })
+  expect(summary).not.toHaveBeenCalled()
+  act(() => listeners.forEach(fn => fn({ type: 'runtimes', runtimes: thinksWith })))
   await act(async () => { vi.advanceTimersByTime(1) })
-  expect(summary).toHaveBeenCalledTimes(2)
+  expect(summary).toHaveBeenCalledTimes(1)
 })
 
 it('keeps the welcome open through playback and the fade when a clip starts late', async () => {
@@ -533,6 +533,8 @@ it('counts a computer alert once above project alerts and opens Nodes from it', 
 })
 
 it.each([false, true])('shows live disk warnings in the bell with project open = %s', async (inProject) => {
+  // Home is read at once now, so the top bar gets a whole summary.
+  homeSummary = { projects: [], review: [] }
   projectQuestions = new Map()
   try {
     await start(inProject ? { id: 'p', orgId: 'perkos' } : undefined)
@@ -731,6 +733,26 @@ it('opens an agent of another business from Home on that agent, before the core 
   expect(container.querySelector('.chats-pane')).toBeNull()
   expect(container.querySelector('[data-conversation]').dataset.conversation).toBe('mia')
   expect(container.querySelector('.stage h1').textContent).toBe('Mia')
+})
+
+it('shows the file and note disclosure when chat access changes to Full and hides it on Ask first', async () => {
+  team = [agent('mia', 'Mia', { runtime: 'test', orgId: 'perkos' })]
+  thinksWith = thinksWith.map(runtime => ({ ...runtime, label: 'Test runtime', where: 'On this computer', tools: true }))
+  await start()
+  window.perkos.chats.folder.mockResolvedValue('/work')
+  window.perkos.chats.setAccess = vi.fn(async () => {})
+  await act(async () => container.querySelector('[data-home-chat="mia"]').click())
+  const accessSwitch = container.querySelector('.stage .access-switch')
+  const [ask, full] = accessSwitch.querySelectorAll('button')
+  expect(ask.getAttribute('aria-pressed')).toBe('true')
+  expect(container.textContent).not.toContain(fullAccessDisclosure)
+  await act(async () => full.click())
+  expect(window.perkos.chats.setAccess).toHaveBeenLastCalledWith('mia', 'full')
+  expect(full.getAttribute('aria-pressed')).toBe('true')
+  expect(accessSwitch.nextElementSibling.textContent).toBe(fullAccessDisclosure)
+  await act(async () => ask.click())
+  expect(window.perkos.chats.setAccess).toHaveBeenLastCalledWith('mia', 'ask')
+  expect(container.textContent).not.toContain(fullAccessDisclosure)
 })
 
 it.each([false, true])('keeps the agent chat microphone idle and shows the default Live preference on desktop (paired: %s)', async onDevice => {
@@ -979,8 +1001,8 @@ it('streams chat updates and progress from three runs without rendering the boar
       expect(live().approval).toBe(approval)
       expect(boardRenders).toBe(before)
     }
-    // Approval changes still refresh the waiting count, once per round.
-    expect(window.perkos.projects.overview).toHaveBeenCalledTimes(reads + 25)
+    // A burst of approval changes refreshes the overview once per ten-second window.
+    expect(window.perkos.projects.overview).toHaveBeenCalledTimes(reads + 1)
   })
 })
 
@@ -1082,6 +1104,24 @@ it('applies the open project palette, restores the global palette on exit, and f
     delete window.runtimeLifecycle
     delete theme.theme
   }
+})
+
+it('explains Ask first and Full access in This computer settings', async () => {
+  const { SettingsView: RealSettingsView } = await vi.importActual('../src/renderer/src/settings/SettingsView')
+  let go
+  vi.stubGlobal('runtimeLifecycle', { onGo: listener => { go = listener; return () => {} } })
+  await SettingsView.withImplementation(RealSettingsView, async () => {
+    await start()
+    window.perkos.nodes.builderLimit = async () => 'auto'
+    window.perkos.nodes.workFolder = async () => ({ path: '/data', defaultPath: '/data', available: true, disks: [] })
+    window.perkos.router = { takes: async () => true }
+    await act(async () => go('settings'))
+    const sections = container.querySelector('nav[aria-label="Settings sections"]')
+    await act(async () => [...sections.querySelectorAll('button')].find(button => button.textContent === 'This computer').click())
+    const accessLevels = container.querySelector('section[aria-labelledby="access-levels-title"]')
+    expect(accessLevels.textContent).toContain('Ask first')
+    expect(accessLevels.textContent).toContain(fullAccessDisclosure)
+  })
 })
 
 it('opens the same Themes page from the settings menu and Settings list', async () => {

@@ -310,7 +310,7 @@ describe('over the link itself', () => {
   type Answer = { result?: unknown; error?: string }
 
   /** Pair, connect and ask, saying with each call whatever the test wants said. */
-  const connect = async (body: Record<string, unknown>) => {
+  const connect = async (body: Record<string, unknown>, scope?: 'act' | 'coordinate') => {
     if (body.node !== undefined) {
       const { deviceId, token } = legacyComputer(dataDir, String(body.name), (body.node as { id: string }).id)
       return { deviceId, token, ...await reconnect(token) }
@@ -318,6 +318,7 @@ describe('over the link itself', () => {
     const paired = await fetch(`${base}/pair`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code: remote.pair().pairing?.code, ...body }) })
     expect(paired.status).toBe(200)
     const { token, deviceId } = await paired.json() as { token: string; deviceId: string }
+    if (scope !== undefined) remote.setScope(deviceId, scope)
     return { deviceId, token, ...await reconnect(token) }
   }
 
@@ -487,7 +488,7 @@ describe('over the link itself', () => {
     await ctx.plugin(SparkyDesk, { dataDir })
     const laptop = await connect({ name: 'Laptop', node: { id: 'laptop-node' } })
     const browser = await connect({ name: 'Browser' })
-    const coordinator = await connect({ name: 'MCP', scope: 'coordinate', mcp: true })
+    const coordinator = await connect({ name: 'MCP', mcp: true }, 'coordinate')
     try {
       const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Shared board' })
       const other = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Private board' })
@@ -678,7 +679,7 @@ describe('over the link itself', () => {
   })
 
   it('gives a paired phone nothing for saying it is someone else', async () => {
-    const phone = await connect({ name: 'Phone' })
+    const phone = await connect({ name: 'Phone' }, 'act')
     const draft = { name: 'Cook', role: '', runtime: 'ollama', model: '', instructions: 'Cook well.' }
     // It makes no agent by saying a window asks: what it may do is what this computer gave it.
     expect((await phone.ask(AT_THE_WINDOW, 'bots.create', draft)).error).toBe(NOT_FROM_A_DEVICE)

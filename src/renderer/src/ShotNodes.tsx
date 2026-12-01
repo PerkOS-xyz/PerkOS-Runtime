@@ -1,10 +1,11 @@
 import { UserMenu } from './settings/UserMenu'
+import { useEffect, useState } from 'react'
 import { shotActivity } from './shotActivity'
 import { AppShell } from './AppShell'
 import { MODE_KEY, NodesView } from './nodes/NodesView'
 import type { AgentActivity } from './agents/agentActivity'
 import { builderIdleLine } from '../../shared/builder-idle'
-import type { Bot, NodeLoad, NodeLoadSample, NodeView, PerkosApi } from '../../shared/contract'
+import type { Bot, NodeLoad, NodeLoadSample, NodeUnlinkCleanup, NodeView, PerkosApi } from '../../shared/contract'
 import { ROUTING_VERSION, type RouterOverview, type RouterStatus } from '../../shared/routing'
 
 const noop = () => {}
@@ -16,6 +17,14 @@ const nodes: NodeView[] = [
   { id: 'mini', name: 'Mac mini', version: '0.1.1232', state: 'offline', url: 'http://mini:3170', queued: [], linkedAt: 0, lastSeenAt: Date.now() - 90_000, encrypted: false },
   ...(shot.has('updateReport') ? [older] : []),
 ]
+const unlinkCleanup: NodeUnlinkCleanup = {
+  notes: [
+    { id: 'studio-schedule', scopeId: 'global', scope: 'Global', title: 'Studio schedule' },
+    { id: 'release-checklist', scopeId: 'project:runtime', scope: 'Runtime changes', title: 'Release checklist' },
+  ],
+  syncHistory: true,
+  revision: 'shot',
+}
 const now = Date.now()
 const agent: Bot = { id: 'codex', name: 'Codex', role: 'Builder', runtime: 'codex', model: '', instructions: '', createdAt: 0 }
 const agentLoad = { botId: agent.id, backlog: 3, working: 1, review: 2, done: 7, current: 'Check the renderer' }
@@ -86,6 +95,11 @@ if (shot.get('shot') === 'nodes') {
       }),
       link: async () => ({ id: 'joining', name: 'Studio Mac', fingerprint: '56E9-D81A-390B-05D2', check: '123456' }),
       finishLink: async () => undefined,
+      unlink: async () => {
+        if (!shot.has('unlinkCleanup')) return undefined
+        window.dispatchEvent(new Event('shot:unlink-studio'))
+        return unlinkCleanup
+      },
       updateNow: async () => {},
       updateAll: async () => [
         { id: 'here', name: 'MacBook Pro', answer: 'updating' },
@@ -102,7 +116,13 @@ if (shot.get('shot') === 'nodes') {
 }
 
 export function ShotNodes() {
-  const shown = shot.has('linkWaiting') ? [] : nodes
+  const [studioUnlinked, setStudioUnlinked] = useState(false)
+  useEffect(() => {
+    const unlinked = () => setStudioUnlinked(true)
+    window.addEventListener('shot:unlink-studio', unlinked)
+    return () => window.removeEventListener('shot:unlink-studio', unlinked)
+  }, [])
+  const shown = shot.has('linkWaiting') ? [] : studioUnlinked ? nodes.filter(node => node.id !== 'studio') : nodes
   return <AppShell railExpanded={false} onRailExpanded={noop} projects={null} tab="nodes" onNavigate={noop} activeOrg={org} agentCount={2} projectCount={0} nodeCount={shown.length} onlineNodeCount={shown.filter(node => node.state === 'online').length} shotReady userMenu={<UserMenu profile={{ name: 'Alex', introduced: true }} active={false} onSettings={noop} onRunSetup={noop} />}>
     <NodesView nodes={shown}
       local={{ id: 'here', name: 'MacBook Pro', bots: [{ ...agent, name: 'Codex 1', commandDeniedUntil: { project: Date.now() + 3600_000 } }], runtimes: [], activity }}

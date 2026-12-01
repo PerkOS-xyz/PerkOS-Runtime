@@ -265,7 +265,7 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
     void refresh()
     const timer = window.setInterval(() => void refresh(), 15_000)
     return () => { active = false; window.clearInterval(timer) }
-  }, [summary])
+  }, [])
   const idleNotice = workload === 'failed' ? undefined : workload?.idleNotice
   const pickUp = (
     <section className="home-pick" aria-label="At a glance">
