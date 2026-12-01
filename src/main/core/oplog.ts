@@ -303,9 +303,6 @@ export class OpLog {
   private readonly compactedOp?: StatementSync
   private readonly insertCompacted?: StatementSync
   private readonly keepCompacted?: StatementSync
-  private readonly provisionalAt?: StatementSync
-  private readonly provisionalFloor?: StatementSync
-  private readonly dropCompacted?: StatementSync
   private readonly deferredSeq = new Map<string, number>()
   private deferredClock = 0
   constructor(
@@ -318,7 +315,7 @@ export class OpLog {
   ) {
     const { user_version } = database.prepare('PRAGMA user_version').get() as { user_version: number }
     this.recordedAt = user_version >= 4
-    this.hasCheckpoints = user_version >= 7
+    this.hasCheckpoints = user_version >= 6
     this.historyTable = this.hasCheckpoints ? 'op_history' : 'ops'
     const hasSignatures = database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'op_signatures' AND type = 'table'").get() !== undefined
     if (!hasSignatures && !readOnly) {
@@ -374,11 +371,7 @@ export class OpLog {
     if (this.hasCheckpoints) {
       this.compactedOp = database.prepare('SELECT base FROM op_history WHERE id = ? AND value IS NULL')
       this.insertCompacted = database.prepare(`INSERT INTO op_compacted
-        (id, scope, node, seq, lamport, entity, entity_id, field, base, at, vouched_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      this.provisionalAt = database.prepare('SELECT id FROM op_compacted WHERE scope = ? AND node = ? AND seq = ? AND vouched_by IS NOT NULL')
-      this.provisionalFloor = database.prepare(`SELECT node, MIN(seq) AS seq FROM op_compacted
-        WHERE scope = ? AND vouched_by IS NOT NULL GROUP BY node`)
-      this.dropCompacted = database.prepare('DELETE FROM op_compacted WHERE id = ?')
+        (id, scope, node, seq, lamport, entity, entity_id, field, base, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       this.keepCompacted = database.prepare('UPDATE op_compacted SET value = ? WHERE id = ?')
       this.lastCompactedSignature = database.prepare(`SELECT o.unsigned FROM versions v
         JOIN op_compacted o ON o.scope = v.scope AND o.node = v.node AND o.seq = v.seq
@@ -391,10 +384,8 @@ export class OpLog {
       )`
       const current = `LEFT JOIN state s ON s.scope = o.scope AND s.entity = o.entity AND s.entity_id = o.entity_id
           AND s.field = o.field AND s.op = o.id`
-      // A marker carries no value, so a push may send it for any author. A provisional marker is never sent
-      // on: a reader waits for the author's change instead, as it did before checkpoints.
-      const compactedSendable = `o.vouched_by IS NULL
-        AND ($sender IS NULL OR o.node = $sender OR o.signature IS NOT NULL OR (o.value IS NULL AND s.op IS NULL))`
+      // A marker carries no value, so a push may send it for any author.
+      const compactedSendable = '($sender IS NULL OR o.node = $sender OR o.signature IS NOT NULL OR (o.value IS NULL AND s.op IS NULL))'
       this.sinceCompacted = database.prepare(`${writers}
       SELECT o.*, COALESCE(o.value, s.value) AS payload FROM writers w
         LEFT JOIN json_each($cursor) v ON v.key = w.node
@@ -410,7 +401,7 @@ export class OpLog {
       this.compactedPast = database.prepare(`${writers}
       SELECT 1 FROM writers w LEFT JOIN json_each($cursor) v ON v.key = w.node
         WHERE w.node IS NOT NULL
-          AND (SELECT MAX(seq) FROM op_compacted WHERE scope = $scope AND node = w.node AND vouched_by IS NULL) > COALESCE(v.value, 0)
+          AND (SELECT MAX(seq) FROM op_compacted WHERE scope = $scope AND node = w.node) > COALESCE(v.value, 0)
         LIMIT 1`)
       this.compactedMarker = database.prepare(`SELECT o.id, o.scope, o.node, o.seq, o.lamport, o.entity, o.entity_id, o.field,
         o.base, o.at, s.op IS NOT NULL AS current FROM op_compacted o ${current} WHERE o.id = ? AND o.value IS NULL`)
@@ -446,15 +437,10 @@ export class OpLog {
   }
 
   private record(op: OpMetadata, value: string): void {
-    this.store(op, value)
-    this.advance(op)
-  }
-
-  /** Keep a change in the live log without moving the version, which already counts it. */
-  private store(op: OpMetadata, value: string): void {
     const at = this.recordedAt ? [new Date().toISOString()] : []
     this.insertOp.run(op.id, op.scope, op.node, op.seq, op.lamport, op.entity, op.entityId, op.field, value, op.base, op.at, ...at)
     if (op.signature !== undefined) this.insertSignature!.run(op.id, op.signature)
+    this.advance(op)
   }
 
   private advance(op: OpMetadata): void {
@@ -696,23 +682,6 @@ export class OpLog {
   vector(scope: string): Vector {
     const rows = this.database.prepare('SELECT node, seq FROM versions WHERE scope = ?').all(scope) as Array<{ node: string; seq: number }>
     return Object.fromEntries(rows.map(row => [row.node, Number(row.seq)]))
-  }
-
-  /**
-   * The vector to tell a linked computer in a sync. A computer that can bring an author's own changes, this
-   * person's own computer or the author itself, is told this one lacks those behind provisional markers, so
-   * it sends them and they replace the markers. Anyone else is told the whole vector: it would only send
-   * the same markers again.
-   */
-  syncVector(scope: string, peer?: string, own = false): Vector {
-    const vector = this.vector(scope)
-    for (const row of (this.provisionalFloor?.all(scope) ?? []) as Array<{ node: string; seq: number }>) {
-      if (!own && row.node !== peer) continue
-      const before = Number(row.seq) - 1
-      if (before > 0) vector[row.node] = Math.min(vector[row.node] ?? before, before)
-      else delete vector[row.node]
-    }
-    return vector
   }
 
   /**
@@ -981,27 +950,7 @@ export class OpLog {
     if (op.entity === ROLLBACK_GAP || op.entity === 'task') return
     const now = this.current(op.scope, op.entity, op.entityId, op.field)
     if (now !== undefined && !this.follows(op.base, now.op)) return
-    touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field, node: op.node, opId: op.id })
-    this.projectField(op, json)
-  }
-
-  /**
-   * Put the author's change in place of a marker another link vouched for. The version already counts the
-   * sequence number. Like a filled marker, the value shows only where it continues what is shown here, so a
-   * late copy never hides a newer value or opens a conflict.
-   */
-  private replaceProvisional(id: string, op: OpMetadata, json: string, superseded: boolean, report: ApplyReport, touched?: ChangedField[]): void {
-    this.dropCompacted!.run(id)
-    report.applied += 1
-    if (superseded) {
-      this.insertCompacted!.run(op.id, op.scope, op.node, op.seq, op.lamport, op.entity, op.entityId, op.field, op.base, op.at, null)
-      return
-    }
-    this.store(op, json)
-    if (op.entity === ROLLBACK_GAP || op.entity === 'task') return
-    const now = this.current(op.scope, op.entity, op.entityId, op.field)
-    if (now !== undefined && !this.follows(op.base, now.op)) return
-    touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field, node: op.node, opId: op.id })
+    touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field, node: op.node })
     this.projectField(op, json)
   }
 
@@ -1104,17 +1053,9 @@ export class OpLog {
     let links: ReturnType<typeof savedNodeLinks> | undefined
     this.transaction(() => {
       for (const { op, json, superseded } of parsed) {
-        // A marker for another author from a link that is not this person's own is taken on that link's word.
-        const onTrust = superseded && sender !== undefined && op.node !== sender && markers !== 'own'
-        // A marker taken that way only holds the place until the author's change arrives.
-        const provisional = this.provisionalAt?.get(scope, op.node, op.seq) as { id: string } | undefined
-        if (provisional !== undefined && onTrust) {
-          report.known += 1
-          continue
-        }
         // The full change behind a value-less marker brings back its value.
-        const filling = provisional === undefined && !superseded && op.node !== this.node && this.isMarker(op)
-        if (provisional === undefined && !filling && this.knownOp.get({ $id: op.id }) !== undefined) {
+        const filling = !superseded && op.node !== this.node && this.isMarker(op)
+        if (!filling && this.knownOp.get({ $id: op.id }) !== undefined) {
           report.known += 1
           continue
         }
@@ -1134,24 +1075,6 @@ export class OpLog {
             refuse('badSignature')
             continue
           }
-        }
-        if (provisional !== undefined) {
-          // Signed by its author, sent by the author, or vouched for by this person's own computer.
-          if (op.id !== provisional.id && this.knownOp.get({ $id: op.id }) !== undefined) {
-            refuse('sequenceUsed')
-            continue
-          }
-          const base = op.base === null ? undefined : this.opScope.get({ $id: op.base }) as { scope: string } | undefined
-          if (base !== undefined && base.scope !== scope) {
-            refuse('baseScope')
-            continue
-          }
-          if (op.base !== null && base === undefined) {
-            report.waiting += 1
-            continue
-          }
-          this.replaceProvisional(provisional.id, op, json, superseded, report, touched)
-          continue
         }
         if (filling) {
           this.fill(op, json, report, touched)
@@ -1179,8 +1102,7 @@ export class OpLog {
           continue
         }
         if (superseded) {
-          this.insertCompacted!.run(op.id, scope, op.node, op.seq, op.lamport, op.entity, op.entityId, op.field, op.base, op.at,
-            onTrust ? sender! : null)
+          this.insertCompacted!.run(op.id, scope, op.node, op.seq, op.lamport, op.entity, op.entityId, op.field, op.base, op.at)
           this.advance(op)
           report.applied += 1
           continue
@@ -1434,14 +1356,6 @@ export class Oplog extends Service {
 
   vector(scope: string): Vector {
     return this.log.vector(scope)
-  }
-
-  /**
-   * See `OpLog.syncVector`.
-   * @param own - whether `peer` is this person's own computer; by default, as its link says.
-   */
-  syncVector(scope: string, peer?: string, own = peer !== undefined && this.ctx.nodes.takesOplogCheckpointsFrom?.(peer) === true): Vector {
-    return this.log.syncVector(scope, peer, own)
   }
 
   /** See `OpLog.taskHistory`. */

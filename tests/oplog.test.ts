@@ -242,55 +242,6 @@ describe('the database', () => {
     expect(both.vector(scope)[other.node]).toBeUndefined()
   })
 
-  it('replaces a marker a guest forged with the author’s change that arrives through an own computer', () => {
-    const authorKey = key()
-    const homeKey = key()
-    const laptopKey = key()
-    const guestKey = key()
-    const linked = (own: NodeKey, links: readonly NodeKey[]) =>
-      log(own.thumbprint, { localKey: () => own, links: () => new Map(links.map(each => [each.thumbprint, { key: each.jwk }])) })
-    const author = linked(authorKey, [laptopKey])
-    // The home computer has no link to the author: a guest may vouch for the author's markers.
-    const home = linked(homeKey, [laptopKey, guestKey])
-    const laptop = linked(laptopKey, [homeKey, authorKey])
-    const guest = linked(guestKey, [homeKey])
-    const [real] = author.write(scope, 'note', 'shared', { text: 'From the author' }) as [Op]
-    const marker = (fields: Partial<Op>) => {
-      const { value: _, signature: __, ...rest } = { ...real, ...fields }
-      return { ...rest, compacted: true }
-    }
-    // One forged marker takes the author's next number, another reuses the real id with other details.
-    expect(home.apply(scope, [marker({ id: 'forged' })], undefined, undefined, guest.node, 'author')).toMatchObject({ applied: 1 })
-    const other = linked(key(), [laptopKey, guestKey])
-    expect(other.apply(scope, [marker({ at: new Date(0).toISOString() })], undefined, undefined, guest.node, 'author')).toMatchObject({ applied: 1 })
-    for (const each of [home, other]) {
-      expect(each.vector(scope)).toEqual({ [author.node]: 1 })
-      // Never sent on, and this person's own computers are told it is missing.
-      expect(each.syncBatch(scope, {})).toEqual([])
-      expect(each.syncVector(scope, laptop.node, true)).toEqual({})
-      expect(each.syncVector(scope, guest.node)).toEqual({ [author.node]: 1 })
-      // Another guest's word does not replace it.
-      expect(each.apply(scope, [marker({ id: 'again' })], undefined, undefined, guest.node, 'author')).toMatchObject({ applied: 0, known: 1 })
-    }
-
-    // The laptop has a link to the author and takes the real change from it, then each computer reads from the laptop.
-    expect(laptop.apply(scope, author.since(scope, {}), undefined, undefined, author.node)).toMatchObject({ applied: 1 })
-    for (const each of [home, other]) {
-      const batch = laptop.syncBatch(scope, each.syncVector(scope, laptop.node, true))
-      expect(Array.isArray(batch) ? each.apply(scope, batch, undefined, undefined, laptop.node)
-        : each.apply(scope, batch.checkpoint, undefined, undefined, laptop.node, 'own')).toMatchObject({ applied: 1, refused: 0, conflicts: 0 })
-      expect(each.get(scope, 'note', 'shared')).toEqual({ text: 'From the author' })
-      expect(each.get(scope, 'note', 'shared')).toEqual(laptop.get(scope, 'note', 'shared'))
-      expect(each.syncVector(scope, laptop.node, true)).toEqual(laptop.vector(scope))
-      // Now it is sent on with the author's proof.
-      expect(each.syncBatch(scope, {})).toEqual([JSON.parse(JSON.stringify(real))])
-    }
-    // The author's next change continues it everywhere.
-    const next = author.write(scope, 'note', 'shared', { text: 'Next' })
-    expect(home.apply(scope, next, undefined, undefined, laptop.node)).toMatchObject({ applied: 1, conflicts: 0 })
-    expect(home.get(scope, 'note', 'shared')).toEqual({ text: 'Next' })
-  })
-
   it('compacts in chunks, and a stop between chunks loses nothing', async () => {
     const writer = log('writer')
     const now = Date.now()

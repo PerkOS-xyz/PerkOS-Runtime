@@ -178,15 +178,6 @@ export const MIGRATIONS: readonly Migration[] = [
             AND s.entity_id = o.entity_id AND s.field = o.field AND s.op = o.id;
     `,
   },
-  {
-    version: 7,
-    sql: `
-      -- The link that vouched for a marker it did not write, from a computer that is not this person's own.
-      -- Such a marker is provisional: never sent on, and replaced when the author's real change arrives.
-      ALTER TABLE op_compacted ADD COLUMN vouched_by TEXT;
-      CREATE INDEX op_compacted_vouched ON op_compacted (scope, node, seq) WHERE vouched_by IS NOT NULL;
-    `,
-  },
 ]
 
 const subjects = new Set([
