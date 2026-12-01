@@ -74,6 +74,7 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
   const [projectAccessError, setProjectAccessError] = useState(false)
   const runtime = runtimes.find(item => item.id === draft.runtime)
   const accessLevels = runtimeAccess(draft.runtime, runtime?.accessLevels)
+  const supportsFullAccess = draft.runtime !== '' && accessLevels.includes('full')
   const restrictedAccess = accessLevels.length < Object.keys(ACCESS_LABEL).length
   useEffect(() => {
     if (!editing || !restrictedAccess) return
@@ -212,11 +213,12 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
         </div>
         <div className="field">
           <label htmlFor="bot-runtime">Runs on</label>
-          <select id="bot-runtime" value={draft.runtime} onChange={event => set({ runtime: event.target.value, model: '' })}>
+          <select id="bot-runtime" aria-describedby={supportsFullAccess ? 'bot-full-access-hint' : undefined} value={draft.runtime} onChange={event => set({ runtime: event.target.value, model: '' })}>
             {runtimes.map(item => <option key={item.id} value={item.id}>{item.label} · {item.where}</option>)}
           </select>
           {runtime !== undefined && runtime.state !== 'ready' && <span className="hint">{runtime.detail}</span>}
           {draft.runtime !== '' && <span className="hint">{accessLevels.length === 0 ? 'This runtime cannot build tasks.' : `Builds with ${accessLevels.map(level => ACCESS_LABEL[level]).join(' or ')}.`}</span>}
+          {supportsFullAccess && <span id="bot-full-access-hint" className="hint">With Full access this agent can read any file of this user on this computer, your notes included.</span>}
           {restrictedAccess && projectAccessError && <span className="hint" role="status">Could not check project access on this computer.</span>}
           {restrictedAccess && blockedProjects !== undefined && blockedProjects.length > 0 && (
             <span className="hint">Cannot build in {blockedProjects.map(project => `${project.name} (${ACCESS_LABEL[project.access ?? 'ask']})`).join(', ')}.</span>

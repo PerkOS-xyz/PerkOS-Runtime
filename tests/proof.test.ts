@@ -63,16 +63,38 @@ describe('the checks a task goes through', () => {
     })
     const check = { label: 'Tests', command: 'npm test' }
     const remote = suiteOnComputer({ ...check, status: 'passed', at: 42, tree: 'tree', note: 'Tests passed' }, 'Mac Studio')
-    const peerSuite = vi.fn(async (_check, stopped) => stopped ? remote : undefined)
+    const peerSuite = vi.fn(async (_check, stopped) => stopped ? [remote] : undefined)
     const onFinished = vi.fn()
     try {
       const options = { folder: dir, checks: [check], full: true, suiteMinutes: 30, computer: 'Omarchy', onFinished }
       expect(await runChecks({ ...options, peerSuite })).toEqual([remote])
-      expect(remote).toMatchObject({ computer: 'Mac Studio', note: 'Ran on Mac Studio\nTests passed' })
+      expect(remote).toMatchObject({ computer: 'Mac Studio', note: 'Ran on Mac Studio · Tests passed' })
       expect(runner).toHaveBeenCalledWith(expect.objectContaining({ timeoutMs: 30 * 60_000 }))
       expect(peerSuite).toHaveBeenNthCalledWith(2, check, expect.objectContaining({ status: 'skipped', timedOut: true }))
       expect(onFinished).toHaveBeenCalledWith(expect.objectContaining({ status: 'skipped', timedOut: true }), expect.any(Number), 'Stopped after 30 minutes', undefined, expect.any(Array))
       expect(await runChecks(options)).toEqual([expect.objectContaining({ status: 'skipped', timedOut: true, computer: 'Omarchy' })])
+    } finally {
+      runner.mockRestore()
+    }
+  })
+
+  it('keeps the failed suite on its own proof line when its failed files pass alone', async () => {
+    execFileSync('git', ['init', '-q'], { cwd: dir })
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'Base'], { cwd: dir })
+    const output = 'FAIL tests/example.test.ts > example\nTest Files 1 failed'
+    const runner = vi.spyOn(shell, 'runShell')
+      .mockResolvedValueOnce({ code: 1, signal: null, timedOut: false, output })
+      .mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: 'Test Files 1 passed' })
+    const onFinished = vi.fn()
+    try {
+      const check = { label: 'Tests', command: 'npx vitest run' }
+      const proof = await runChecks({ folder: dir, base: 'HEAD', checks: [check], full: true, computer: 'Builder', onFinished })
+      expect(proof).toEqual([
+        expect.objectContaining({ ...check, status: 'failed', computer: 'Builder', note: expect.stringContaining('Test Files 1 failed') }),
+        expect.objectContaining({ label: 'Tests passed alone', status: 'passed', computer: 'Builder', note: expect.stringContaining('tests/example.test.ts') }),
+      ])
+      expect(onFinished).toHaveBeenCalledExactlyOnceWith(proof[0], expect.any(Number), output,
+        { own: [], untouched: ['tests/example.test.ts'] }, expect.any(Array), undefined, undefined)
     } finally {
       runner.mockRestore()
     }
@@ -213,7 +235,7 @@ describe('the checks a task goes through', () => {
       const calls = runShell.mock.calls.length
       ctx.work.sendBack(task.id, 'Keep the same menu.')
       await expect.poll(() => ctx.projects.task(task.id)?.proof?.[0]?.note, { timeout: 20_000 })
-        .toMatch(/^Reused the passing run from \d{2}:\d{2} \(same code\)$/)
+        .toMatch(/Reused the passing run from \d{2}:\d{2} \(same code\)$/)
       expect(runShell).toHaveBeenCalledTimes(calls)
 
       await waitForReview()

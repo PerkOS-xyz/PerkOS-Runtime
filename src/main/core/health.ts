@@ -37,6 +37,7 @@ import type {} from '../plugins/node-load/sampler'
 import type { IncomingComputer } from '../remote'
 import { readRouterStatus } from '../plugins/router/look'
 import { updateOutputTail } from './auto-update'
+import { readHousekeepingReport } from './housekeeping-report'
 import { projectScope, scopeProject, TASK } from './board'
 import type { LogEntry } from './log'
 import { mainThreadWarnings } from './main-thread'
@@ -75,8 +76,9 @@ const COMPUTER_WARNINGS = new Set(['update-failed', 'low-disk', 'app-memory'])
 const ROUTER_OFFLINE = 'router-offline'
 const ROUTER_TAKEOVER = 'router-takeover'
 export const ROUTER_TAKEOVER_NOTICE_PREFIX = `${ROUTER_TAKEOVER}:`
+const ROUTER_HANDBACK = 'router-handback'
 const MERGER_TAKEOVER = 'merger-takeover'
-const TAKEOVERS = new Set([ROUTER_TAKEOVER, MERGER_TAKEOVER])
+const ROLE_CHANGES = new Set([ROUTER_TAKEOVER, ROUTER_HANDBACK, MERGER_TAKEOVER])
 const ROUTER_OFFLINE_MS = 5 * 60_000
 const REVIEWER_PROPOSED = 'reviewer_proposed'
 const REVIEWER_CAUSE = 'no reviewer reachable'
@@ -92,6 +94,11 @@ const CRASH_KINDS: ReadonlyArray<HealthCrash['kind']> = ['window_gone', 'child_g
 /** How much of the journal a saved report holds. */
 const REPORT_DAYS = 7
 const REPORT_LINES = 20_000
+
+function reachableForRouting(projectId: string, id: string, linked: ReadonlyMap<string, NodeView>, statuses: Record<string, RouterStatus | undefined>, now: number): boolean {
+  const status = statuses[id]
+  return linked.get(id)?.state === 'online' && hasFreshRouterStatus(status, id, now) && Object.hasOwn(status.projects, projectId)
+}
 
 function cleanUpdateError<T extends ComputerVersion>(computer: T): T {
   if (typeof computer.updateError !== 'string') return computer
@@ -290,10 +297,10 @@ export class Health extends Service {
       for (const id of this.answering.keys()) if (!nodes.some(node => node.id === id && node.state === 'online')) this.answering.delete(id)
     })
     ctx.on('oplog/changed', (scope, touched) => {
-      if (!touched?.some(change => TAKEOVERS.has(change.entity))) return
+      if (!touched?.some(change => ROLE_CHANGES.has(change.entity))) return
       const projectId = scopeProject(scope)
       if (projectId === undefined || ctx.projects.project(projectId) === undefined) return
-      const ids = new Set(touched.filter(change => TAKEOVERS.has(change.entity)).map(change => `${change.entity}\n${change.entityId}`))
+      const ids = new Set(touched.filter(change => ROLE_CHANGES.has(change.entity)).map(change => `${change.entity}\n${change.entityId}`))
       for (const each of ids) {
         const [entity, id] = each.split('\n') as [string, string]
         this.postRouterTakeover(projectId, id, entity)
@@ -302,6 +309,8 @@ export class Health extends Service {
     for (const project of ctx.projects.list()) {
       const takeover = ctx.projects.routerTakeover(project.id)
       if (takeover !== undefined) this.postRouterTakeover(project.id, takeover.id)
+      const handback = ctx.projects.routerHandback(project.id)
+      if (handback !== undefined) this.postRouterTakeover(project.id, handback.id, ROUTER_HANDBACK)
       const merging = ctx.projects.mergerTakeover(project.id)
       if (merging !== undefined) this.postRouterTakeover(project.id, merging.id, MERGER_TAKEOVER)
     }
@@ -438,10 +447,13 @@ export class Health extends Service {
   private async watchRouters(snapshot: BoardPass, nodes: ReturnType<Context['nodes']['list']>, now: number): Promise<void> {
     const self = this.ctx.nodes.self()
     const projects = [...snapshot.values()].map(({ project }) => project)
+    const activeTakeovers = new Map(projects.map(project => [project.id,
+      project.router?.nodeId === self.id ? this.ctx.projects.routerTakeover(project.id) : undefined]))
     const watchedIds = new Set(projects.flatMap(project => {
       const routerId = project.router?.nodeId
       const ahead = routerId === undefined ? [] : routerPredecessors(project.routingOrder, routerId, self.id) ?? [routerId]
-      return [...ahead, ...this.mergeWatch(project, self.id)]
+      const former = activeTakeovers.get(project.id)
+      return [...ahead, ...this.mergeWatch(project, self.id), ...(former === undefined ? [] : [former.formerNodeId])]
     }))
     const incoming = this.config.incomingComputers?.() ?? []
     const watched = new Set([...nodes, ...incoming].filter(node => watchedIds.has(node.id)).map(node => node.id))
@@ -459,13 +471,20 @@ export class Health extends Service {
     const localRouter = this.ctx.get('router')
     const incomingById = new Map(incoming.map(node => [node.id, node]))
     const linkedAtStart = new Map(nodes.map(node => [node.id, node]))
-    const needsTakeoverNotice = projects.some(project => {
+    // An incoming link proves the former router is back. Routing calls still require outgoing links.
+    const answered = (projectId: string, id: string, linked: ReadonlyMap<string, NodeView>, incoming: ReadonlyMap<string, IncomingComputer>, at: number) =>
+      incoming.get(id)?.online === true || reachableForRouting(projectId, id, linked, statuses, at)
+    const returning = new Set(projects.filter(project => {
+      const former = activeTakeovers.get(project.id)
+      return former !== undefined && answered(project.id, former.formerNodeId, linkedAtStart, incomingById, Math.max(now, Date.now()))
+    }).map(project => project.id))
+    const needsStatuses = projects.some(project => {
       const id = project.router?.nodeId
-      if (id === self.id) return this.pendingRouterNotice(project.id) !== undefined
+      if (id === self.id) return returning.has(project.id) || this.pendingRouterNotice(project.id) !== undefined
       const ahead = id === undefined ? undefined : routerPredecessors(project.routingOrder, id, self.id)
       return ahead?.every(id => this.checkedRouterSilence(id, linkedAtStart.get(id), incomingById.get(id), statuses, now)) === true
     })
-    if (localRouter !== undefined && this.ctx.get('brakes')?.stopped !== true && needsTakeoverNotice) {
+    if (localRouter !== undefined && this.ctx.get('brakes')?.stopped !== true && needsStatuses) {
       await Promise.all(online.filter(node => !Object.hasOwn(statuses, node.id)).map(async node => {
         statuses[node.id] = await readRouterStatus(this.ctx, node.id)
       }))
@@ -477,24 +496,42 @@ export class Health extends Service {
     const linkedById = new Map(linked.map(node => [node.id, node]))
     const currentIncoming = new Map((this.config.incomingComputers?.() ?? []).map(node => [node.id, node]))
     const checkedAt = Math.max(now, Date.now())
-    for (const before of projects) {
+    for (const { project: before, tasks } of snapshot.values()) {
       const project = this.ctx.projects.project(before.id)
       if (!project) continue
       const routerId = project.router?.nodeId
       const incomingRouter = routerId === undefined ? undefined : currentIncoming.get(routerId)
+      const canReach = (id: string) => reachableForRouting(project.id, id, linkedById, statuses, checkedAt)
       if (routerId !== undefined && routerId !== self.id) {
         const outgoingRouter = linkedById.get(routerId)
         const router = outgoingRouter ?? incomingRouter
         const silent = (id: string) => this.checkedRouterSilence(id, linkedById.get(id), currentIncoming.get(id), statuses, now)
         if (router !== undefined && before.router?.nodeId === routerId && silent(routerId)) {
           const ahead = routerPredecessors(project.routingOrder, routerId, self.id)
-          const winner = electRouter(project.id, self.id, statuses[self.id], checkedAt, ahead, silent)
+          const winner = electRouter(project.id, self.id, statuses[self.id], checkedAt, ahead, silent, this.ctx.projects.board(project.id), canReach)
           if (winner !== undefined && this.ctx.get('brakes')?.stopped !== true) this.ctx.projects.takeOverRouter(project.id, routerId, winner)
-          else this.tellOnce(ROUTER_OFFLINE, 'unanswered', `${router.name}, this project's routing computer, hasn't replied to status checks for 5 minutes.`, undefined, routerId, project.id, snapshot)
+          else {
+            const roles = project.merger?.nodeId === routerId ? 'routing and merging computer' : 'routing computer'
+            this.tellOnce(ROUTER_OFFLINE, 'unanswered', `${router.name}, this project's ${roles}, hasn't replied to status checks for 5 minutes.`, undefined, routerId, project.id, snapshot)
+          }
         }
       }
 
+      if (this.ctx.projects.router(project.id)?.nodeId === self.id && statuses[self.id] !== undefined) {
+        this.announceRouterTakeover(project.id, tasks, linked, currentIncoming, canReach, checkedAt)
+        const former = activeTakeovers.get(project.id)
+        if (returning.has(project.id) && former !== undefined && this.ctx.get('brakes')?.stopped !== true
+          && answered(project.id, former.formerNodeId, linkedById, currentIncoming, checkedAt)) {
+          const computers = [...project.routingOrder, ...project.mergingOrder, ...Object.keys(project.takeoverComputerNames),
+            former.formerNodeId, project.merger?.nodeId, ...(project.team ?? []).map(seat => seat.nodeId),
+            ...this.ctx.projects.board(project.id).map(task => task.ownerNode)]
+          if (computers.some(id => id !== undefined && id !== self.id && !canReach(id))) {
+            this.ctx.projects.handBackRouter(project.id, former.id)
+          }
+        }
+      }
       const selected = this.ctx.projects.router(project.id)?.nodeId
+      this.announceRouterHandback(project.id, checkedAt)
       for (const record of this.ctx.oplog.list(projectScope(project.id), RECORD)) {
         if (record.fields['rule'] !== ROUTER_OFFLINE) continue
         if (record.fields['node'] !== selected) this.settleNotice(project.id, record, 'The project changed its routing computer.')
@@ -502,9 +539,6 @@ export class Health extends Service {
           && this.routerSilentFor(routerId, incomingRouter, now) < ROUTER_OFFLINE_MS)) {
           this.settleNotice(project.id, record, 'The routing computer answered again.')
         }
-      }
-      if (selected === self.id && statuses[self.id] !== undefined) {
-        this.announceRouterTakeover(project.id, snapshot.get(project.id)?.tasks ?? [], linked, currentIncoming, statuses, checkedAt)
       }
       this.watchMerger(project, linkedById, currentIncoming, statuses, now)
     }
@@ -580,7 +614,7 @@ export class Health extends Service {
     return takeover !== undefined && !this.ctx.oplog.has(projectScope(projectId), ROUTER_TAKEOVER, takeover.id) ? takeover : undefined
   }
 
-  private announceRouterTakeover(projectId: string, board: readonly Task[], nodes: ReturnType<Context['nodes']['list']>, incoming: ReadonlyMap<string, IncomingComputer>, statuses: Record<string, RouterStatus | undefined>, now: number): void {
+  private announceRouterTakeover(projectId: string, board: readonly Task[], nodes: ReturnType<Context['nodes']['list']>, incoming: ReadonlyMap<string, IncomingComputer>, canReach: (id: string) => boolean, now: number): void {
     const takeover = this.pendingRouterNotice(projectId)
     const coordinator = this.ctx.get('coordinator')
     if (takeover === undefined || coordinator === undefined) return
@@ -590,19 +624,31 @@ export class Health extends Service {
     for (const node of this.ctx.get('roster')?.list() ?? []) computers.set(node.nodeId, node.name)
     for (const node of [...incoming.values(), ...nodes]) computers.set(node.id, node.name)
     computers.delete(self.id)
-    const online = new Set(nodes.filter(node => node.state === 'online').map(node => node.id))
     const reachable = [self.name]
     const unreachable: string[] = []
     for (const [id, name] of [...computers].sort((a, b) => a[1].localeCompare(b[1]))) {
-      const status = statuses[id]
-      const canReach = online.has(id) && hasFreshRouterStatus(status, id, now) && Object.hasOwn(status.projects, projectId)
-      if (canReach) reachable.push(name)
+      if (canReach(id)) reachable.push(name)
       else unreachable.push(name)
     }
     const limits = unreachable.length === 0 ? '' : ` It cannot reach ${unreachable.join(', ')} for routing.`
-    const text = `${self.name} took over routing after ${takeover.formerName} stopped answering. It can reach ${reachable.join(', ')} for routing.${limits}`
+    const roles = takeover.formerMerger === true ? ` ${takeover.formerName} was also the merging computer.` : ''
+    const text = `${self.name} took over routing after ${takeover.formerName} stopped answering.${roles} It can reach ${reachable.join(', ')} for routing.${limits}`
     const messageId = coordinator.notify(projectId, text, undefined, `${ROUTER_TAKEOVER_NOTICE_PREFIX}${takeover.id}`)
     this.ctx.oplog.write(projectScope(projectId), ROUTER_TAKEOVER, takeover.id, { messageId, text, at: now })
+  }
+
+  private announceRouterHandback(projectId: string, now: number): void {
+    const handback = this.ctx.projects.routerHandback(projectId)
+    const coordinator = this.ctx.get('coordinator')
+    if (handback === undefined || coordinator === undefined || this.ctx.oplog.has(projectScope(projectId), ROUTER_HANDBACK, handback.id)) return
+    // The computer that made the change also retries the notice after a restart.
+    if (handback.formerNodeId !== this.ctx.nodes.self().id) return
+    const router = this.ctx.projects.router(projectId)
+    if (router === undefined) return
+    const text = `${handback.formerName} handed routing back to ${router.name} after it answered again. ${handback.formerName} could not reach every project computer for routing.`
+    const key = `${ROUTER_TAKEOVER_NOTICE_PREFIX}handback:${handback.id}`
+    const messageId = coordinator.messages(projectId).find(message => message.key === key)?.id ?? coordinator.notify(projectId, text, undefined, key)
+    this.ctx.oplog.write(projectScope(projectId), ROUTER_HANDBACK, handback.id, { messageId, text, at: now })
   }
 
   private postRouterTakeover(projectId: string, id: string, entity = ROUTER_TAKEOVER): void {
@@ -832,6 +878,7 @@ export class Health extends Service {
           `Choose a work folder on ${roomier.name} in Computer settings.`)
       }
     }
+    const housekeeping = readHousekeepingReport(this.config.dataDir)
     for (const computer of computers) {
       const disk = this.disks.get(computer.nodeId)
       if (disk !== undefined) computer.disk = disk
@@ -845,6 +892,7 @@ export class Health extends Service {
       errors: await this.errors(now),
       mainThreadWarnings: await mainThreadWarnings(this.ctx.get('log'), now),
       watchdogEnabled: watchdogEnabled(this.config.dataDir),
+      ...(housekeeping === undefined ? {} : { housekeeping }),
       ...(this.restored?.msg ? { updateRollback: { text: this.restored.msg, at: Date.parse(this.restored.ts) } } : {}),
     }
   }
