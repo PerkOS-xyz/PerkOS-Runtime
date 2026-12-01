@@ -370,16 +370,22 @@ it('reuses reviewer proof on the trusted check computer only for the requested e
 })
 
 it.each([
-  { scenario: 'merger linked', mergerSet: true, passes: true },
-  { scenario: 'no merger set', mergerSet: false, passes: true },
-  { scenario: 'linked worker fails a check', mergerSet: true, passes: false },
-])('runs reviewer merge checks on the linked worker when $scenario', async ({ mergerSet, passes }) => {
+  { scenario: 'merger linked', worker: 'studio' },
+  { scenario: 'no merger set', worker: 'peer', mergerSet: false },
+  { scenario: 'linked worker fails a check', worker: 'studio', passes: false },
+  { scenario: 'the merger is offline', worker: 'peer', mergerOffline: true },
+  { scenario: 'the merger does not answer the capability probe', worker: 'peer', mergerUnresponsive: true },
+  { scenario: 'no linked computer is online for ten minutes', worker: 'builder', mergerOffline: true, peerOffline: true },
+  { scenario: 'the merger built the task', worker: 'builder', builderIsMerger: true },
+])('routes reviewer merge checks when $scenario', async ({ worker, mergerSet = true, passes = true, mergerOffline, mergerUnresponsive, peerOffline, builderIsMerger }) => {
   advance('main-only', 'Changed after review\n')
   const origin = join(dir, 'origin')
-  const studio = { id: 'studio', name: 'Mac Studio', state: 'online', folder: join(dir, 'studio') }
-  const peer = { id: 'peer', name: 'Peer', state: 'online', folder: join(dir, 'peer') }
-  const selected = mergerSet ? studio : peer
-  const computers = mergerSet ? [peer, studio] : [peer]
+  const studio = { id: 'studio', name: 'Mac Studio', state: mergerOffline ? 'offline' : 'online', folder: join(dir, 'studio') }
+  const peer = { id: 'peer', name: 'Peer', state: peerOffline ? 'offline' : 'online', folder: join(dir, 'peer') }
+  const selected = [studio, peer].find(computer => computer.id === worker)
+  const computers = mergerSet && !builderIsMerger ? [peer, studio] : [peer]
+  const builderName = builderIsMerger ? studio.name : 'Builder'
+  if (builderIsMerger) task.ownerNode = studio.id
   for (const { folder } of computers) {
     sh(dir, 'clone', '-q', '--single-branch', origin, folder)
     expect(() => sh(folder, 'cat-file', '-e', head)).toThrow()
@@ -389,7 +395,7 @@ it.each([
   Object.assign(task, { approvalBy: 'reviewer', dispatchState: 'awaiting_merge', approvedHead: head, reviewTree: sh(repo, 'rev-parse', 'HEAD^{tree}') })
   task.reviewedAt = review.finishedAt
   const earlier: Task = { ...task, id: 'earlier', reviewedAt: review.finishedAt! - 1 }
-  const board = mergerSet ? [task] : [earlier, task]
+  const board = mergerSet && !builderIsMerger ? [task] : [earlier, task]
 
   vi.spyOn(gitModule, 'hostGithub').mockImplementation(github)
   const realGit = gitModule.git
@@ -407,6 +413,7 @@ it.each([
   })
   const workers = new Map(computers.map(computer => [computer.id, workOn(computer)]))
   const call = vi.fn(async (id: string, method: string, args: unknown[]) => {
+    if (method === 'tasks.mergeCheckComputer' && id === studio.id && mergerUnresponsive) return new Promise(() => {})
     const worker = workers.get(id)!
     if (method === 'tasks.mergeCheckComputer') return worker.mergeCheckComputer(task.projectId, true)
     const [taskId, token, expiresAt, input] = args as [string, string, number, MergeCheckInput | undefined]
@@ -415,31 +422,54 @@ it.each([
   const take = vi.fn(async () => ({ lease: { version: 'lease', expiresAt: Date.now() + 60_000 } }))
   const check = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
     expect(take).not.toHaveBeenCalled()
-    expect(sh(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir')).toBe(realpathSync(join(selected.folder, '.git')))
+    const gitDir = sh(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    expect(gitDir).toBe(realpathSync(join(selected?.folder ?? repo, '.git')))
     expect(existsSync(join(cwd, 'feature'))).toBe(true)
     expect(existsSync(join(cwd, 'main-only'))).toBe(true)
     earlier.status = 'Done'
     return { code: passes ? 0 : 1, signal: null, timedOut: false, output: '' }
   })
+  const record = vi.fn()
   const builder = Object.assign(Object.create(Work.prototype), {
     ctx: {
-      nodes: { self: () => ({ id: task.ownerNode, name: 'Builder' }), list: () => computers, call },
-      projects: { task: () => task, project: () => project, board: () => board, owns: () => true, record: vi.fn() },
+      nodes: { self: () => ({ id: task.ownerNode, name: builderName }), list: () => computers, call },
+      projects: { task: () => task, project: () => project, board: () => board, owns: () => true, record },
       oplog: { write: vi.fn() }, get: () => undefined,
     },
     mergeCheckStops: new Map(), waitingForMergeTurn: new Set(), mergeLineHolder: new Map(), mergeWaitNotifications: new Map(),
     mergeTurnStore: () => ({ take, release: async () => {} }),
-    recentMergeCheckTime: async () => undefined, workFinished: () => {},
-    mergeOptions: () => ({}),
+    recentMergeCheckTime: async () => undefined, freeForMergeChecks: () => 0, workFinished: () => {},
+    mergeOptions: () => ({ builderComputer: builderName }),
   }) as { inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T> }
   const reusedChecks = vi.fn()
-  expect(await builder.inMergeLine(task, routing => mergeReviewedTask(repo, project, task, review, task.ownerNode!, github, approved, undefined, {
+  const workerWait = new AbortController()
+  const realTimeout = AbortSignal.timeout.bind(AbortSignal)
+  const timeout = peerOffline ? vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => ms === 600_000 ? workerWait.signal : realTimeout(ms)) : undefined
+  const pending = builder.inMergeLine(task, routing => mergeReviewedTask(repo, project, task, review, task.ownerNode!, github, approved, undefined, {
     ...options, ...routing, attempts: 1, reusedChecks,
-  }))).toBe(passes ? "Merged by PerkOS Runtime after Reviewer's review" : 'Waiting for you: checks: linked computer could not pass the merge checks')
-  expect(call.mock.calls.filter(([, method, args]) => method === 'tasks.peerMergeCheck' && args[3]).map(([id]) => id)).toEqual([selected.id])
+  }))
+  let notice: string
+  try {
+    if (timeout) {
+      await expect.poll(() => record.mock.lastCall?.[1]?.reviewNotice, { timeout: 10_000 }).toBe('Waiting for checks on a linked computer with the project folder')
+      expect(timeout).toHaveBeenCalledWith(600_000)
+      expect(check).not.toHaveBeenCalled()
+      expect(take).not.toHaveBeenCalled()
+    }
+  } finally {
+    workerWait.abort()
+    notice = await pending
+  }
+  expect(notice).toBe(passes ? "Merged by PerkOS Runtime after Reviewer's review" : 'Waiting for you: checks: linked computer could not pass the merge checks')
+  const probed = call.mock.calls.filter(([, method]) => method === 'tasks.mergeCheckComputer').map(([id]) => id)
+  expect(probed).toEqual(mergerUnresponsive ? [studio.id, peer.id] : selected ? [selected.id] : [])
+  expect(call.mock.calls.filter(([, method, args]) => method === 'tasks.peerMergeCheck' && args[3]).map(([id]) => id)).toEqual(selected ? [selected.id] : [])
   expect(check).toHaveBeenCalledOnce()
   expect(take).toHaveBeenCalledTimes(passes ? 1 : 0)
-  expect(reusedChecks).toHaveBeenLastCalledWith(`Merge checks ${passes ? 'ran' : 'failed'} on ${selected.name}.`)
+  const checkNote = selected ? `Merge checks ${passes ? 'ran' : 'failed'} on ${selected.name}.`
+    : peerOffline ? "No linked computer could run the merge checks; they ran on the builder's computer."
+      : `Merge checks ran on the builder's computer (${builderName}).`
+  expect(reusedChecks).toHaveBeenLastCalledWith(checkNote)
 })
 
 it('merges on a legacy computer and then on an updated computer sharing the same project', async () => {
@@ -742,8 +772,9 @@ it.each([
   { scenario: 'the first task before its turn', first: true, firstMerged: false, precheck: true },
   { scenario: 'the follower before the first task merges', first: false, firstMerged: false, precheck: true },
   { scenario: 'the follower after the first task merges', first: false, firstMerged: true, precheck: true },
+  { scenario: 'the follower built and checked by the merger', first: false, firstMerged: true, precheck: true, builderIsMerger: true },
   { scenario: 'the follower inside its turn', first: false, firstMerged: true, precheck: false },
-])('uses a passing group proof when it covers $scenario', async ({ first, firstMerged, precheck }) => {
+])('uses a passing group proof when it covers $scenario', async ({ first, firstMerged, precheck, builderIsMerger }) => {
   const leader = head
   sh(repo, 'switch', '-qc', 'follower', 'main')
   write('follower.txt', 'follower change\n')
@@ -777,6 +808,7 @@ it.each([
 
   expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
     ...options, attempts: 1, beforeTurn: precheck ? vi.fn() : undefined, groupProof, groupFollowers, reusedChecks, peerChecks,
+    reviewerChecks: builderIsMerger ? 'builder' : undefined,
     checkTurn: { code: task.id, log: { write: writeJournal } as never },
     runAttempt: (finish, validate, notice) => withMergeTurn(store, stop, validate, notice!, vi.fn(), finish, { pollMs: 10 }),
   })).toContain('Merged by PerkOS Runtime')
