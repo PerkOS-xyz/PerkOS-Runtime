@@ -3,6 +3,7 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ProjectChat } from '../src/renderer/src/work/ProjectChat'
+import { ProjectNotifications } from '../src/renderer/src/work/ProjectNotifications'
 
 vi.mock('../src/renderer/src/work/MergeTray', () => ({ MergeTray: () => null }))
 vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: () => null }))
@@ -76,4 +77,27 @@ it('tracks directional fades and clipped tab counts, reveals selection and handl
   expect(strip.dataset.fadeLeft).toBe('false')
   expect(strip.dataset.fadeRight).toBe('false')
   expect(container.querySelector('.room-tabs-more')).toBeNull()
+})
+
+it('renders the same cleanup offer in project chat and the bell with both decisions', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  const decideCleanup = vi.fn(async () => undefined)
+  vi.stubGlobal('perkos', { projects: { decideCleanup } })
+  const container = document.createElement('div')
+  root = createRoot(container)
+  const offer = { id: 'finished', bytes: 2_500_000_000, computers: ['Mini', 'Studio'] }
+  const project = { ...props.project, cleanupOffer: offer }
+  await act(async () => root.render(<>
+    <ProjectChat {...props} project={project} />
+    <ProjectNotifications projectId={project.id} cleanupOffer={offer} count={0} open onToggle={vi.fn()}
+      tasks={[]} questions={[]} handled={[]} onOpen={vi.fn()} onError={vi.fn()} />
+  </>))
+  const cards = [...container.querySelectorAll('[aria-label="Project cleanup"]')]
+  expect(cards).toHaveLength(2)
+  expect(cards.every(card => card.textContent.includes('All tasks are finished: free 2.5 GB on these computers?'))).toBe(true)
+  expect(container.querySelector('[aria-label="1 item needs you"]')).not.toBeNull()
+  await act(async () => cards[0].querySelector('button').click())
+  await act(async () => cards[1].querySelectorAll('button')[1].click())
+  expect(decideCleanup.mock.calls).toEqual([['p', 'finished', 'clean'], ['p', 'finished', 'keep']])
 })

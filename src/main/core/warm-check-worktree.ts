@@ -5,6 +5,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
 import { agentEnvironment } from './agent-env'
 import { git, gitFresh } from './git'
+import { folderBytes } from './run-temp'
 import { IMPLICIT_NPM_SETUP, isSafeSetup, readSetupCommand } from './worktree-setup'
 
 const exec = promisify(execFile)
@@ -111,6 +112,7 @@ async function fingerprintModules(path: string): Promise<string> {
 
 export interface CheckWorktreeLease {
   path: string
+  project: string
   owner: string
   key: string
   pointer: string
@@ -155,7 +157,38 @@ export class WarmCheckWorktrees {
   async identify(path: string, owner: string, project: string, root: string, full: boolean, base: string, signal?: AbortSignal): Promise<CheckWorktreeLease | undefined> {
     const key = await this.key(owner, project, root, full, signal)
     const pointer = await optionalFile(join(path, '.git'))
-    return key && pointer ? { path, owner, key, pointer, base } : undefined
+    return key && pointer ? { path, project, owner, key, pointer, base } : undefined
+  }
+
+  /**
+   * Reclaim only an idle, unmodified checkout belonging to the finished project. `current` is asked with the
+   * checkout's path, so the caller can keep a copy whose disk is missing.
+   */
+  async tidy(project: string, repo: string, current: (path: string) => boolean, dryRun: boolean): Promise<{ path: string; bytes: number } | undefined> {
+    const lease = this.idle
+    if (!lease || lease.project !== project || !current(lease.path)) return
+    try {
+      const common = await gitFresh(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])
+      if (common.code !== 0 || common.stdout.trim() !== JSON.parse(lease.key)[0]) return
+      await this.verify(lease)
+      if (!lease.dependencies || await fingerprintModules(lease.path) !== lease.dependencies.fingerprint) return
+      const bytes = await folderBytes(lease.path)
+      if (this.idle !== lease || !current(lease.path)) return
+      if (!dryRun) {
+        await this.verifyPointer(lease)
+        if (this.idle !== lease || !current(lease.path)) return
+        // Claim before calling Git so a check starting during removal takes a fresh checkout.
+        this.idle = undefined
+        try {
+          if ((await git(repo, ['worktree', 'remove', '--force', '--', lease.path])).code !== 0) return
+        } finally {
+          if (await lstat(lease.path).then(() => true, () => false)) this.idle ??= lease // Silent: a checkout that is gone is not kept.
+        }
+      }
+      return { path: lease.path, bytes }
+    } catch { // Silent: a checkout that cannot be verified stays in place.
+      return undefined
+    }
   }
 
   async useDependencies(lease: CheckWorktreeLease, identity: SetupIdentity | undefined): Promise<boolean> {

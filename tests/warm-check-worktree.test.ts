@@ -137,3 +137,22 @@ it('does not adopt any checkout after restart', async () => {
   expect(await take(new WarmCheckWorktrees())).toBeUndefined()
   expect((await take())?.path).toBe(path)
 })
+
+it('measures and removes only a clean, idle check copy for the finished project', async () => {
+  const lease = await remember()
+  const current = () => true
+  expect(await pool.tidy('project', repo, current, false)).toBeUndefined()
+  expect(await pool.release(lease, discard)).toBe(true)
+  expect(await pool.tidy('another', repo, current, false)).toBeUndefined()
+  expect(await pool.tidy('project', repo, () => false, false)).toBeUndefined()
+  const preview = await pool.tidy('project', repo, current, true)
+  expect(preview).toEqual({ path, bytes: expect.any(Number) })
+  expect(preview!.bytes).toBeGreaterThan(0)
+  write('ignored', 'keep this')
+  expect(await pool.tidy('project', repo, current, false)).toBeUndefined()
+  expect(existsSync(join(path, 'ignored'))).toBe(true)
+  rmSync(join(path, 'ignored'))
+  expect(await pool.tidy('project', repo, current, false)).toEqual(preview)
+  expect(existsSync(path)).toBe(false)
+  expect(sh(repo, 'worktree', 'list')).not.toContain(path)
+})

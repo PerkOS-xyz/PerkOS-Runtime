@@ -258,6 +258,8 @@ export interface Project {
   cleanupFinishedTasks?: boolean
   /** Hours to keep a merged task's checkout and local branch after it reaches Done. */
   cleanupGraceHours?: number
+  /** With cleanup of finished tasks off: the open offer to clean up the whole finished project. */
+  cleanupOffer?: ProjectCleanupOffer
   merger?: { nodeId: string; agentId: string; name: string }
   router?: {
     nodeId: string
@@ -1993,6 +1995,13 @@ export type NodeCleanup =
   | { status: 'failed' }
   | { status: 'done' | 'busy'; freedBytes?: number }
 
+/** Space the project's own cleanup would free once all its tasks are Done, summed over the computers that hold it. */
+export interface ProjectCleanupOffer {
+  id: string
+  bytes: number
+  computers: string[]
+}
+
 export interface DiskAlert {
   nodeId: string
   level: 'warning' | 'critical'
@@ -2187,6 +2196,8 @@ export interface PerkosApi {
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
     update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks' | 'routingOrder' | 'mergingOrder' | 'cleanupFinishedTasks' | 'cleanupGraceHours'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    /** Clean up or Keep a finished project's open cleanup offer. Only from a window on this computer. */
+    decideCleanup(id: string, offer: string, decision: 'clean' | 'keep'): Promise<void>
     /** Delete the project and its board. */
     remove(id: string): Promise<void>
     /** Ask Sparky to propose tasks for the project's team. Adds nothing. */

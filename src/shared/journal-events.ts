@@ -20,6 +20,7 @@ export const journalEvents = {
   'sparky.turn_resumed': ['requestId'],
   'project.cycle_closed': ['cycle'],
   'project.setting_changed': ['field', 'value'],
+  'project.proof_tidied': ['count', 'bytes'],
   'agents.environment': ['names'],
   'app.started': ['version', 'commit', 'pid', 'bootId', 'previousExit', 'previousUptimeMs'],
   'app.stopping': ['reason', 'bootId', 'uptimeMs'],

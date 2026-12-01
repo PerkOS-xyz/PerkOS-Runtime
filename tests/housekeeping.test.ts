@@ -138,6 +138,26 @@ describe('housekeeping', () => {
     expect(branches()).not.toContain('perkos/merged')
   })
 
+  it('keeps an image a board uses again, a redirected proof folder, and branches left to a finished project', async () => {
+    const image = join(data, 'proof-images', `${'a'.repeat(64)}.png`)
+    const keepBranch = vi.fn((_branch: string, folder: string) => folder === repo)
+    const { housekeeping, state } = make({ keepBranch, keepProofImage: () => true })
+    await housekeeping.run()
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ dryRun: false, proofImages: 0, branches: 0 })
+    expect(existsSync(image)).toBe(true)
+    expect(branches()).toContain('perkos/merged')
+    expect(keepBranch).toHaveBeenCalledWith('perkos/merged', repo)
+
+    const elsewhere = join(dir, 'elsewhere')
+    renameSync(join(data, 'proof-images'), elsewhere)
+    symlinkSync(elsewhere, join(data, 'proof-images'))
+    const { housekeeping: redirected, state: later } = make({}, { now: state.now })
+    later.now += DAY + 1
+    expect(await redirected.run()).toMatchObject({ dryRun: false, proofImages: 0 })
+    expect(existsSync(join(elsewhere, `${'a'.repeat(64)}.png`))).toBe(true)
+  })
+
   it('only reports compaction on the first sweep after an update, on a computer that swept before', async () => {
     const compact = vi.fn(async () => 3)
     const { housekeeping, log, state } = make({ compact })

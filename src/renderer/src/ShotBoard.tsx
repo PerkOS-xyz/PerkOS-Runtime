@@ -356,7 +356,14 @@ const searchShot = shot === 'sparky-search'
 const pinnedShot = shot === 'sparky-pinned-proposal'
 const chatToneShot = shot === 'sparky-chat-dark' || shot === 'sparky-chat-light'
 const sparkyShot = mergeStallShot || workloadShot || stopShot || searchShot || pinnedShot || chatToneShot || recoveryShot || updateShot
-const projectChatShot = shot === 'desk-project-chat'
+const cleanupShot = shot === 'project-cleanup-chat' || shot === 'project-cleanup-bell'
+if (cleanupShot) {
+  project.cleanupFinishedTasks = false
+  project.cleanupOffer = { id: 'cleanup-demo', bytes: 29_400_000_000, computers: ['Mac mini', 'Mac Studio'] }
+  messages.length = 0
+  for (const task of tasks) Object.assign(task, { status: 'Done', dispatchState: undefined, reviewNotice: undefined })
+}
+const projectChatShot = shot === 'desk-project-chat' || cleanupShot
 const editorShot = shot === 'editor' && new URLSearchParams(location.search).get('chat') === 'open'
 const knowledgeShot = shot === 'knowledge'
 const deskShot = activeBoard || notificationsShot || editorShot || knowledgeShot || sparkyShot || projectChatShot || statusShot
@@ -486,7 +493,7 @@ export function ShotBoard() {
 
   return <AppShell boardMaximized={maximized} railExpanded={team === 'open' || team === 'closed'} onRailExpanded={noop} railMinimized={team === 'minimized'} projects={<RailProjects projects={[joined]} nodes={[]} openProjectId={project.id} tasks={tasks} crews={crews} onAllProjects={noop} onBoard={noop} onOpenLocal={noop} onOpenRemote={noop} {...(deskShot ? { onSparky: noop } : {})} onAdopt={async () => {}} />} tab="projects" onNavigate={noop} activeOrg={org} agentCount={agents.length} projectCount={1} nodeCount={0} onlineNodeCount={0} shotReady>
       <TopBar place="project" notificationsRef={setNotificationsHost} orgs={[org]} activeOrg={org} projects={[project]} project={project} agents={agents} agent={undefined} sparky={agents[0]} summary={undefined} onBusiness={noop} onNewBusiness={noop} onRenameBusiness={noop} onProjects={noop} onProject={noop} onNewProject={noop} onAgents={noop} onAgent={noop} onNewAgent={noop} onSparky={noop} />
-      <ProjectBoard notificationsHost={notificationsHost} localId={pluginShot ? 'demo' : undefined} mergeStall={mergeStall} {...(stopShot || (mergeStallShot && notificationsShot) ? { open: { version: 1, notifications: true, taskIds: [] } } : {})}
+      <ProjectBoard notificationsHost={notificationsHost} localId={pluginShot ? 'demo' : undefined} mergeStall={mergeStall} {...(stopShot || (mergeStallShot && notificationsShot) || shot === 'project-cleanup-bell' ? { open: { version: 1, notifications: true, taskIds: [] } } : {})}
         {...(params.has('agentNote') || params.has('reviewNote') ? { open: { version: 1, taskIds: ['demo-2'] } } : {})}
         {...(questionShot ? { open: { version: 1, taskIds: [], questionId: 'computer-health' } } : {})}
         {...(deskShot ? { knowledge, onToggleKnowledge: () => setKnowledge(open => !open), desk: {

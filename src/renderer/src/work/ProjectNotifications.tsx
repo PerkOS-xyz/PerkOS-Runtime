@@ -1,8 +1,9 @@
 import { type ComponentProps, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react'
 import { Bell } from 'lucide-react'
 import { isTaskStopProposal, sparkyChatId } from '../../../shared/chats'
-import type { ChatMessage, DiskAlert, MergeStall } from '../../../shared/contract'
+import type { ChatMessage, DiskAlert, MergeStall, ProjectCleanupOffer } from '../../../shared/contract'
 import { ProposalCard } from '../chat/ProposalCard'
+import { ProjectCleanupCard } from './ProjectCleanupCard'
 import { atTheWindow } from './SparkyCards'
 import { SparkyNotes } from './SparkyNotes'
 
@@ -43,8 +44,9 @@ function ComputerAlerts({ alerts, onOpen }: { alerts: readonly ComputerAlert[]; 
   </section>
 }
 
-export function ProjectNotifications({ count, open, onToggle, onOpen, onOpenComputers, mergeStall, ...notes }: Omit<ComponentProps<typeof SparkyNotes>, 'inNotifications' | 'hideEmpty'> & {
+export function ProjectNotifications({ count, open, onToggle, onOpen, onOpenComputers, mergeStall, cleanupOffer, ...notes }: Omit<ComponentProps<typeof SparkyNotes>, 'inNotifications' | 'hideEmpty'> & {
   mergeStall?: MergeStall | undefined
+  cleanupOffer?: ProjectCleanupOffer | undefined
   onOpenComputers?: (() => void) | undefined
   count: number
   open: boolean
@@ -97,8 +99,9 @@ export function ProjectNotifications({ count, open, onToggle, onOpen, onOpenComp
       setBusy(false)
     }
   }
-  return <Notifications count={count + proposals.length + diskAlerts.length} label="Project notifications" open={open} onToggle={onToggle}>
+  return <Notifications count={count + proposals.length + diskAlerts.length + Number(cleanupOffer !== undefined)} label="Project notifications" open={open} onToggle={onToggle}>
     {open && diskAlerts.length > 0 && <ComputerAlerts alerts={diskAlerts} onOpen={onOpenComputers === undefined ? undefined : () => { onToggle(false); onOpenComputers() }} />}
+    {open && cleanupOffer && <ProjectCleanupCard key={cleanupOffer.id} projectId={projectId} offer={cleanupOffer} />}
     {open && (proposals.length > 0 || error !== undefined) && <section className="sparky-notes sparky-proposal-notices" aria-label="Sparky proposals">
       {proposals.length > 0 && <header>
         <strong>Sparky proposals</strong>
@@ -114,28 +117,30 @@ export function ProjectNotifications({ count, open, onToggle, onOpen, onOpenComp
       <header><strong>Merge turn stalled</strong></header>
       <p>{mergeStall.text}</p>
     </section>}
-    <SparkyNotes {...notes} inNotifications hideEmpty={proposals.length > 0 || mergeStall !== undefined || diskAlerts.length > 0} onOpen={task => { onToggle(false); onOpen(task) }} />
+    <SparkyNotes {...notes} inNotifications hideEmpty={proposals.length > 0 || mergeStall !== undefined || diskAlerts.length > 0 || cleanupOffer !== undefined} onOpen={task => { onToggle(false); onOpen(task) }} />
   </Notifications>
 }
 
 export function AllProjectNotifications({ groups, computerAlerts, onOpen, onOpenComputers }: {
-  groups: { projectId: string; name: string; alerts: { id: string; text: string }[] }[]
+  groups: { projectId: string; name: string; alerts: { id: string; text: string }[]; cleanupOffer?: ProjectCleanupOffer | undefined }[]
   computerAlerts: readonly ComputerAlert[]
   onOpen: (projectId: string) => void
   onOpenComputers: () => void
 }) {
   const [open, setOpen] = useState(false)
-  const count = groups.reduce((total, group) => total + group.alerts.length, computerAlerts.length)
+  const groupCount = (group: (typeof groups)[number]): number => group.alerts.length + Number(group.cleanupOffer !== undefined)
+  const count = groups.reduce((total, group) => total + groupCount(group), computerAlerts.length)
   return <Notifications count={count} label="Notifications across projects" open={open} onToggle={setOpen}>
     {open && (count === 0
       ? <p className="sparky-notes-empty">No project alerts need you.</p>
       : <ul className="project-notifications-list">
         {computerAlerts.length > 0 && <li><ComputerAlerts alerts={computerAlerts} onOpen={() => { setOpen(false); onOpenComputers() }} /></li>}
-        {groups.map(({ projectId, name, alerts }) => <li key={projectId}>
-          <button type="button" className="ghost project-notifications-row" onClick={() => { setOpen(false); onOpen(projectId) }}>
-            <span className="project-notifications-row-title"><strong>{name}</strong><span className="sparky-notes-count">{alerts.length}</span></span>
-            {alerts.map(({ id, text }) => <span key={id} className="project-notifications-row-alert">{text}</span>)}
+        {groups.map(group => <li key={group.projectId}>
+          <button type="button" className="ghost project-notifications-row" onClick={() => { setOpen(false); onOpen(group.projectId) }}>
+            <span className="project-notifications-row-title"><strong>{group.name}</strong><span className="sparky-notes-count">{groupCount(group)}</span></span>
+            {group.alerts.map(({ id, text }) => <span key={id} className="project-notifications-row-alert">{text}</span>)}
           </button>
+          {group.cleanupOffer && <ProjectCleanupCard key={group.cleanupOffer.id} projectId={group.projectId} offer={group.cleanupOffer} />}
         </li>)}
       </ul>)}
   </Notifications>

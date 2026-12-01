@@ -188,18 +188,12 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
     // A live chat, Sparky or seat turn counts too: its programs write their temporary files in the work folder.
     busy: () => ctx.work.computerBusy() || ctx.chats.answeringIn(() => true),
     repos: () => ctx.projects.list().flatMap(project => project.folder === undefined ? [] : [project.folder]),
-    keepBranch: branch => ctx.projects.list().some(project => ctx.projects.board(project.id).some(task => task.branch === branch && task.status !== 'Done')),
-    expiredProofImages: now => {
-      const expired = new Set<string>()
-      const live = new Set<string>()
-      for (const project of ctx.projects.list()) {
-        for (const task of ctx.projects.board(project.id)) {
-          const old = task.status === 'Done' && now - (task.statusAt ?? task.updatedAt) > 30 * 24 * 60 * 60_000
-          for (const line of task.proof ?? []) if (line.image) (old ? expired : live).add(line.image.id)
-        }
-      }
-      return [...expired].filter(id => !live.has(id))
-    },
+    // A finished project's branches are left to its own cleanup, which waits for its grace period or the person's choice.
+    keepBranch: (branch, repo) => ctx.projects.list().some(project =>
+      (project.folder === repo && (project.cleanupFinishedTasks === false || ctx.projects.cleanupCompletion(project.id) !== undefined))
+      || ctx.projects.board(project.id).some(task => task.branch === branch && task.status !== 'Done')),
+    expiredProofImages: now => [...ctx.work.expiredProofImages(now)],
+    keepProofImage: (id, now) => !ctx.work.expiredProofImages(now, id).has(id),
     tidy: (now, dryRun) => ctx.work.tidy(now, undefined, dryRun),
     // Compaction and the one-time rewrite of the file run on the main thread: only with no work and no live turn.
     compact: (now, dryRun) => ctx.oplog.compact(now, dryRun, (peer, scope) => {
