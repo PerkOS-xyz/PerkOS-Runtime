@@ -235,8 +235,6 @@ export class Knowledge extends Service {
       else this.refresh(scope)
     })
     if (existsSync(this.dir)) this.watchFolder()
-    // Every agent's own chat reads the global knowledge.
-    ctx.effect(() => ctx.get('chats')?.brief((_bot, asked) => this.relevant(asked)) ?? (() => undefined))
     ctx.effect(() => () => {
       this.watcher?.close()
       this.watcher = undefined
@@ -1078,14 +1076,18 @@ export class Knowledge extends Service {
   }
 
   /** Rank safe notes by their text; refresh also supports computers without file watching. */
-  search(scope: string, request: string): KnowledgeNote[] {
-    const notes = this.refresh(scope).filter(note => !isSeparateKnowledge(note))
+  search(scope: string, request: string, canRead?: (note: PrivacyNote) => boolean): KnowledgeNote[] {
+    const notes = this.refresh(scope).filter(note => !isSeparateKnowledge(note) && (canRead?.(note) ?? true))
     const stop = new Set(['a', 'an', 'to', 'of', 'in', 'is', 'it', 'on', 'as', 'at', 'be', 'by', 'or', 'we', 'do', 'the', 'and', 'for', 'with', 'this', 'that', 'what', 'how', 'can', 'you', 'our', 'are', 'from'])
     const words = [...new Set(request.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [])].filter(word => !stop.has(word)).slice(0, 64)
-    if (!words.length) return []
+    if (!words.length || !notes.length) return []
     if (this.fts) {
-      const rows = this.ctx.get('db')!.database.prepare('SELECT path FROM temp.knowledge_search WHERE knowledge_search MATCH ? AND scope = ? ORDER BY bm25(knowledge_search), path LIMIT 4')
-        .all(words.map(word => `"${word}"`).join(' OR '), scope) as Array<{ path: string }>
+      const paths = canRead === undefined ? [] : [JSON.stringify(notes.map(note => note.path))]
+      const filter = canRead === undefined ? '' : ' AND path IN (SELECT value FROM json_each(?))'
+      const rows = this.ctx.get('db')!.database.prepare(`
+        SELECT path FROM temp.knowledge_search WHERE knowledge_search MATCH ? AND scope = ?${filter}
+        ORDER BY bm25(knowledge_search), path LIMIT 4
+      `).all(words.map(word => `"${word}"`).join(' OR '), scope, ...paths) as Array<{ path: string }>
       return rows.flatMap(row => notes.filter(note => note.path === row.path))
     }
     return notes.map(note => {
@@ -1162,12 +1164,12 @@ export class Knowledge extends Service {
   }
 
   /** Project matches, any permitted Global matches, then the remaining familiar lists. */
-  relevant(request: string, projectId?: string, projectHeading = 'What the team already knows in this project (its knowledge notes):', projectOnly = false): string {
+  relevant(request: string, projectId?: string, projectHeading = 'What the team already knows in this project (its knowledge notes):', projectOnly = false, ...visibility: [canRead?: (note: PrivacyNote) => boolean]): string {
     const scopes = projectId ? [{ id: `project:${projectId}`, heading: projectHeading }] : []
     if (!projectOnly) scopes.push({ id: GLOBAL_SCOPE, heading: 'What you know across every business (the global knowledge notes):' })
-    const selected = scopes.map(scope => ({ ...scope, matches: this.search(scope.id, request) }))
+    const selected = scopes.map(scope => ({ ...scope, matches: this.search(scope.id, request, ...visibility) }))
     const bodies = selected.flatMap(scope => scope.matches.length ? [scope.heading, ...scope.matches.map(note => forAgent(note, `### ${note.category} · ${note.title}\n${note.body.slice(0, 2400)}`))] : [])
-    const remaining = selected.map(scope => this.brief(scope.id, scope.heading, new Set(scope.matches.map(note => note.id)))).filter(Boolean)
+    const remaining = selected.map(scope => this.brief(scope.id, scope.heading, new Set(scope.matches.map(note => note.id)), ...visibility)).filter(Boolean)
     return [...bodies, ...remaining].join('\n\n')
   }
 
@@ -1199,10 +1201,10 @@ export class Knowledge extends Service {
   }
 
   /** The existing short list, excluding matched notes already supplied with text. */
-  brief(scopeId: string, heading: string, excluded = new Set<string>()): string {
+  brief(scopeId: string, heading: string, excluded = new Set<string>(), canRead?: (note: PrivacyNote) => boolean): string {
     let notes: KnowledgeNoteView[]
     try {
-      notes = this.all(scopeId).filter(note => !isSeparateKnowledge(note) && !excluded.has(note.id) && this.safe(note))
+      notes = this.all(scopeId).filter(note => !isSeparateKnowledge(note) && !excluded.has(note.id) && (canRead?.(note) ?? true) && this.safe(note))
     } catch {
       return ''
     }

@@ -5,6 +5,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
 import { hashOf, Knowledge } from '../src/main/core/knowledge'
 import { excerptOf, fileTitle, formatNote, looksSecret, parseNote } from '../src/main/core/knowledge/note'
 import { Orgs } from '../src/main/core/orgs'
@@ -13,6 +14,8 @@ import { sharedData } from './shared-data'
 import { buildContext } from '../src/main/core/context-budget'
 import { workContext } from '../src/main/core/work'
 import { Log } from '../src/main/core/log'
+import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
+import { Runtimes, setTrustedRoute } from '../src/main/core/runtimes'
 import { forOthers, forwardEvents } from '../src/main/events'
 
 vi.mock('node:fs', async importOriginal => {
@@ -42,6 +45,8 @@ async function startKnowledge(): Promise<void> {
   ctx = new Context()
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Chats, { dataDir })
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Knowledge, { dir: vault })
@@ -631,5 +636,171 @@ describe('knowledge scopes', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+})
+
+describe('knowledge in an agent’s own chat', () => {
+  function captureOwnChat(calls: RuntimeChatRequest[], noteBody: string) {
+    ctx.effect(() => ctx.runtimes.add({
+      id: 'test-routes',
+      status: async () => ({
+        id: 'test-routes', label: 'Synthetic models', where: 'Test', local: false, routeClass: 'free',
+        providerRouteClasses: { onbox: 'local', community: 'free' },
+        state: 'ready', detail: '', models: ['onbox/m', 'community/m'], defaultModel: 'community/m', actions: [],
+      }),
+      async *chat(request) {
+        calls.push(request)
+        yield { type: 'text', delta: request.bot.instructions.includes(noteBody) ? 'Derived answer from the note.' : 'Answer without the note.' }
+      },
+    }))
+  }
+
+  async function sendOwnChat(id: string, question: string) {
+    const { turnId } = ctx.chats.send(id, question)
+    await vi.waitFor(() => {
+      expect(ctx.chats.answeringIn(chatId => chatId === id)).toBe(false)
+      expect(ctx.chats.history(id).at(-1)?.role).toBe('assistant')
+    })
+    return turnId
+  }
+
+  it('preserves the visible transcript while dropping unknown and ineligible assistant history after a route change', async () => {
+    const body = 'Quasar stores the synthetic rollback in a violet cabinet.'
+    const note = ctx.knowledge.write('global', { title: 'Quasar rollback', body })
+    ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+    const calls: RuntimeChatRequest[] = []
+    captureOwnChat(calls, body)
+    const bot = ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'test-routes', model: 'onbox/m', instructions: '' })
+    ctx.chats.recordUserMessage(bot.id, 'The person wrote this.')
+    ctx.chats.post(bot.id, bot.id, 'Legacy assistant material.')
+
+    await sendOwnChat(bot.id, 'Where is the Quasar rollback?')
+    expect(calls[0]?.bot.instructions).toContain(body)
+    expect(calls[0]?.messages.map(message => message.content)).toEqual(['The person wrote this.', 'Where is the Quasar rollback?'])
+    await sendOwnChat(bot.id, 'Continue the Quasar rollback.')
+    expect(calls[1]?.messages.some(message => message.content === 'Derived answer from the note.')).toBe(true)
+    const visible = ctx.chats.history(bot.id)
+    expect(visible[1]?.content).toBe('Legacy assistant material.')
+    expect(visible.at(-1)).not.toHaveProperty('knowledgePolicy')
+
+    ctx.bots.update(bot.id, { model: 'community/m' })
+    await ctx.fiber.dispose()
+    await startKnowledge()
+    captureOwnChat(calls, body)
+    await sendOwnChat(bot.id, 'Latest Quasar question.')
+    expect(calls[2]?.bot.instructions).not.toContain(body)
+    expect(calls[2]?.messages.map(message => [message.role, message.content])).toEqual([
+      ['user', 'The person wrote this.'],
+      ['user', 'Where is the Quasar rollback?'],
+      ['user', 'Continue the Quasar rollback.'],
+      ['user', 'Latest Quasar question.'],
+    ])
+    expect(ctx.chats.history(bot.id).slice(0, -2)).toEqual(visible)
+  })
+
+  it('keeps same-policy history across a no-op reload and applies a tightened label across restart', async () => {
+    const body = 'Quasar stores the synthetic rollback in a green cabinet.'
+    const note = ctx.knowledge.write('global', { title: 'Quasar rollback', body })
+    const calls: RuntimeChatRequest[] = []
+    captureOwnChat(calls, body)
+    const bot = ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'test-routes', model: 'community/m', instructions: '' })
+    await sendOwnChat(bot.id, 'First Quasar question.')
+
+    ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'open')
+    await ctx.fiber.dispose()
+    await startKnowledge()
+    captureOwnChat(calls, body)
+    await sendOwnChat(bot.id, 'Continue Quasar after restart.')
+    expect(calls[1]?.messages.map(message => message.content)).toContain('Derived answer from the note.')
+    const visible = ctx.chats.history(bot.id)
+
+    ctx.knowledge.setPrivacy({ kind: 'scope', id: 'global' }, 'private')
+    await ctx.fiber.dispose()
+    await startKnowledge()
+    captureOwnChat(calls, body)
+    await sendOwnChat(bot.id, 'Latest Quasar question.')
+    expect(calls[2]?.bot.instructions).not.toContain(body)
+    expect(calls[2]?.messages.every(message => message.role === 'user')).toBe(true)
+    expect(calls[2]?.messages.at(-1)?.content).toBe('Latest Quasar question.')
+    expect(ctx.chats.history(bot.id).slice(0, -2)).toEqual(visible)
+  })
+
+  async function chatRoutes() {
+    const prompts: string[] = []
+    const local: BotRuntime = {
+      id: 'ollama',
+      status: async () => ({
+        id: 'ollama', label: 'Local model', where: 'Test', local: true, routeClass: 'local',
+        state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [],
+      }),
+      async *chat(request) {
+        prompts.push(request.bot.instructions)
+        yield { type: 'text', delta: 'Done.' }
+      },
+    }
+    ctx.effect(() => ctx.runtimes.add(local))
+    ctx.effect(() => ctx.runtimes.add({
+      ...local,
+      id: 'free',
+      status: async () => ({
+        id: 'free', label: 'Online models', where: 'Test', local: false, routeClass: 'paid-api',
+        providerRouteClasses: { community: 'free', keyed: 'paid-api' },
+        state: 'ready', detail: '', models: ['community/m', 'keyed/m'], defaultModel: 'keyed/m', actions: [],
+      }),
+    }))
+    await ctx.plugin(Log, { dataDir })
+    const localBot = ctx.bots.create({ name: 'Local agent', role: 'builder', runtime: 'ollama', model: '', instructions: '' })
+    const freeBot = ctx.bots.create({ name: 'Free agent', role: 'builder', runtime: 'free', model: 'community/m', instructions: '' })
+    return async (route: 'local' | 'free', question: string) => {
+      const bot = route === 'local' ? localBot : freeBot
+      const { turnId } = ctx.chats.send(bot.id, question)
+      await vi.waitFor(() => expect(ctx.chats.history(bot.id).at(-1)?.role).toBe('assistant'))
+      const { entries } = await ctx.log.query({ eventPrefix: 'knowledge.sent' })
+      return { context: prompts.at(-1), journal: entries.find(entry => entry.runId === turnId)?.data }
+    }
+  }
+
+  it.each(['FTS5', 'word ranking'])('filters Private matches and excerpts using %s while keeping Open results', async ranking => {
+    if (ranking === 'word ranking') Reflect.set(ctx.knowledge, 'fts', false)
+    const send = await chatRoutes()
+    const question = 'Quasar rollback'
+    const open = ctx.knowledge.write('global', { title: 'Public runbook', body: `Rollback. ${'Review the checklist. '.repeat(9)} Then verify the snapshot.` })
+    const privateBody = 'Quasar rollback uses the staging archive.'
+    const matches = [1, 2, 3, 4].map(n => ctx.knowledge.write('global', {
+      title: `Quasar rollback detail ${n}`, body: privateBody,
+    }))
+    const excerpt = ctx.knowledge.write('global', { title: 'Interview plan', body: 'Meet with the design team.' })
+    expect(ctx.knowledge.search('global', question).map(note => note.id)).not.toContain(open.id)
+
+    const unlabelled = await send('free', question)
+    expect(unlabelled.context).toBe(ctx.knowledge.relevant(question))
+    expect(unlabelled.context).toContain(excerpt.excerpt)
+    for (const note of [...matches, excerpt]) ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+
+    const local = await send('local', question)
+    expect(local.context).toBe(unlabelled.context)
+    expect(local.context).toContain(privateBody)
+    const free = await send('free', question)
+    expect(free.context).toContain('Then verify the snapshot.')
+    for (const note of [...matches, excerpt]) {
+      expect(free.context).not.toContain(note.title)
+      expect(free.context).not.toContain(note.excerpt)
+    }
+    expect(free.journal).toEqual({ titles: [open.title] })
+  })
+
+  it('uses the current Trusted routes setting for the selected model', async () => {
+    const send = await chatRoutes()
+    const body = 'Review the design with the team.'
+    const note = ctx.knowledge.write('global', { title: 'Design review', body })
+    ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'trusted')
+
+    const question = 'Quasar'
+    expect((await send('local', question)).context).toContain(body)
+    expect((await send('free', question)).context).toBe('')
+    setTrustedRoute(dataDir, 'free', true)
+    setTrustedRoute(dataDir, 'local', false)
+    expect((await send('free', question)).context).toContain(body)
+    expect((await send('local', question)).context).toBe('')
   })
 })

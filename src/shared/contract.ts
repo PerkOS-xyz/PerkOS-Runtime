@@ -1,5 +1,6 @@
 import type { AgentAccessResult } from './agent-access'
 import type { PersonalData } from './knowledge-scan'
+import { isTrustedRoute } from './model-choice'
 import type { ProjectTheme, ThemeTemplate } from './themes'
 
 export interface PublishedThemeTemplate {
@@ -938,6 +939,13 @@ export type KnowledgePrivacyLabel = typeof KNOWLEDGE_PRIVACY_LABELS[number]
 /** The label of a scope or note nobody labelled: existing knowledge stays Open until the person labels it. */
 export const DEFAULT_KNOWLEDGE_PRIVACY: KnowledgePrivacyLabel = 'open'
 
+/** Whether notes with this label may go to the route under the computer's trust settings. */
+export function labelAllows(label: KnowledgePrivacyLabel, routeClass: RouteClass | undefined, trusted: readonly RouteClass[]): boolean {
+  if (label === 'private') return routeClass === 'local'
+  if (label === 'trusted') return isTrustedRoute(routeClass, trusted)
+  return true
+}
+
 /** What a privacy label is set on. */
 export interface KnowledgePrivacyTarget {
   kind: 'scope' | 'note'
@@ -1409,6 +1417,8 @@ export interface RuntimeStatus {
   routeClass?: RouteClass
   /** The only class each provider/model choice can route to, including fallbacks when disconnected. */
   providerRouteClasses?: Record<string, RouteClass>
+  /** Advertised classes for individual models, when an endpoint serves a mix of deployments. */
+  modelRouteClasses?: Record<string, RouteClass>
   /** Project access levels this runtime supports for builds. */
   accessLevels?: readonly AccessMode[]
   /** Agents on this runtime can work in a folder with tools. */

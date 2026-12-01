@@ -264,7 +264,7 @@ describe('home', () => {
     ctx.chats.send(sparky.id, 'Can I create a note from my phone?')
     await until(() => ctx.chats.history(sparky.id).length === 8)
     expect(parts(told(3))).toBe(2)
-    ctx.effect(() => ctx.runtimes.add({ ...echo, id: 'ollama', status: async () => ({ ...(await echo.status()), id: 'ollama' }) }))
+    ctx.effect(() => ctx.runtimes.add({ ...echo, id: 'ollama', status: async () => ({ ...(await echo.status()), id: 'ollama', routeClass: 'local' }) }))
     ctx.bots.update(sparky.id, { runtime: 'ollama' })
     ctx.chats.send(sparky.id, 'Can I create a note from my phone?')
     await until(() => ctx.chats.history(sparky.id).length === 10)

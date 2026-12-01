@@ -1,10 +1,10 @@
 import { agentAccessBlock } from '../../../shared/agent-access'
 import { CheckAccess } from './CheckAccess'
 import { agentModel, modelEffort } from '../../../shared/model'
-import { modelRouteClass, ROUTE_CLASS_LABELS } from '../../../shared/model-choice'
-import { useState } from 'react'
+import { modelRouteClass, ROUTE_CLASSES, ROUTE_CLASS_LABELS } from '../../../shared/model-choice'
+import { useEffect, useState, type ReactNode } from 'react'
 import { MessageSquare, Plus, Users } from 'lucide-react'
-import type { Bot, NodeView, Org, RuntimeStatus } from '../../../shared/contract'
+import { KNOWLEDGE_PRIVACY_LABELS, labelAllows, type Bot, type NodeView, type Org, type RouteClass, type RuntimeStatus } from '../../../shared/contract'
 import { SPARKY_AVATAR } from '../../../shared/avatars'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { useOnDevice } from '../remote/device'
@@ -20,6 +20,77 @@ interface AgentSection {
   agents: Bot[]
   runtimes: RuntimeStatus[]
   activity: AgentActivity | undefined
+}
+
+const REPORTED_ROUTE_LABELS: Record<RouteClass, string> = {
+  local: 'local model',
+  'own-vendor': 'own vendor CLI',
+  'paid-api': ROUTE_CLASS_LABELS['paid-api'],
+  free: 'free provider',
+}
+const labelList = new Intl.ListFormat('en')
+
+function isRouteClass(value: unknown): value is RouteClass {
+  return ROUTE_CLASSES.some(route => route === value)
+}
+
+function runtimeReportedRoute(runtime: RuntimeStatus, model: string): RouteClass | undefined {
+  if (model !== '' && runtime.modelRouteClasses === undefined) {
+    const providers = runtime.providerRouteClasses
+    if (providers !== undefined) {
+      const slash = model.indexOf('/')
+      // The default provider's class says nothing about an unrecognized selection.
+      if (slash < 1 || !Object.hasOwn(providers, model.slice(0, slash))) return undefined
+    } else if (runtime.id === 'free') return undefined
+  }
+  return modelRouteClass(runtime, model)
+}
+
+function ComputerTrustedRoutes({ node, children }: {
+  node: NodeView | undefined
+  children: (trusted: RouteClass[] | undefined) => ReactNode
+}) {
+  const nodeId = node?.id
+  const offline = node?.state === 'offline'
+  const [trusted, setTrusted] = useState<RouteClass[]>()
+  useEffect(() => {
+    const api = window.perkos
+    if (api === undefined || offline) return
+    let active = true
+    let reading = false
+    async function refresh() {
+      if (reading) return
+      reading = true
+      let routes: RouteClass[] | undefined
+      try {
+        const result = await (nodeId === undefined ? api.runtimes?.trustedRoutes?.() : api.nodes.call<unknown>(nodeId, 'runtimes.trustedRoutes'))
+        if (Array.isArray(result) && result.every(isRouteClass)) routes = result
+      } catch { /* The computer's settings are unavailable. */ }
+      if (active) setTrusted(routes)
+      reading = false
+    }
+    void refresh()
+    const timer = window.setInterval(() => void refresh(), 30_000)
+    return () => { active = false; window.clearInterval(timer) }
+  }, [nodeId, offline])
+  return children(trusted)
+}
+
+function AgentPrivacyLine({ agent, runtime, trusted }: { agent: Bot; runtime: RuntimeStatus | undefined; trusted: readonly RouteClass[] | undefined }) {
+  const routeClass = runtime === undefined ? undefined : runtimeReportedRoute(runtime, agent.model)
+  // Older Ollama runtimes reported a blanket Local class before they had model-level deployment metadata.
+  const legacyOllama = runtime?.id === 'ollama' && runtime.modelRouteClasses === undefined
+  let policy = 'unavailable'
+  if (!legacyOllama && isRouteClass(routeClass) && trusted !== undefined) {
+    const labels = KNOWLEDGE_PRIVACY_LABELS.filter(label => labelAllows(label, routeClass, trusted))
+      .map(label => label.charAt(0).toUpperCase() + label.slice(1))
+    policy = `${labelList.format(labels)} notes`
+  }
+  // An agent-list report can still be displayed when no runtime route metadata arrived.
+  const hasRouteMetadata = runtime?.routeClass !== undefined || runtime?.providerRouteClasses !== undefined || runtime?.modelRouteClasses !== undefined
+  const reported = hasRouteMetadata ? routeClass : agent.routeClass
+  const routeLabel = isRouteClass(reported) ? REPORTED_ROUTE_LABELS[reported] : 'unknown'
+  return <p className="agent-week">Note policy: {policy} · Reported route: {routeLabel}</p>
 }
 
 export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit, onNew }: {
@@ -71,19 +142,19 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
             <button key={group.key} type="button" className="ghost" aria-pressed={group === selected} onClick={() => setFilter(group.key)}>{group.node?.name ?? 'This computer'} <span>{group.working} working</span></button>
           ))}
         </div>
-        {(selected === undefined ? groups : [selected]).map(({ key, node, cards }) => {
+        {groups.map(group => {
+          const { key, node, cards } = group
           const name = node?.name ?? 'This computer'
           const offline = node?.state === 'offline'
           const stats = statsFor(node)
-          return (
-            <section key={key} className="agents-section" aria-label={name}>
+          const renderSection = (trusted: RouteClass[] | undefined) => selected !== undefined && selected !== group ? null : (
+            <section className="agents-section" aria-label={name}>
               <h2>{name}{node !== undefined && <small>{offline ? 'Offline' : 'Online'}</small>}</h2>
               {node !== undefined && cards.length === 0 && <p className="hint">{offline ? 'No saved agents' : teams[node.id] === undefined ? 'Loading agents…' : 'No agents'}</p>}
               <ul className="overview-grid">
                 {cards.map(({ agent, runtime, load, busy, doing, taskId }, index) => {
                   const blocked = agentAccessBlock(agent.accessCheck)
                   const week = stats?.week[agent.id]
-                  const routeClass = runtime === undefined ? agent.routeClass : modelRouteClass(runtime, agent.model)
                   const model = agentModel(agent) + (agent.effort && !offline && runtime?.state === 'ready' && (runtime.modelCatalog !== undefined || runtime.effortLevels !== undefined) && !agent.observedRuntime?.effort && !modelEffort(runtime, agent.model, agent.effort) && !agent.observedRuntime?.effortUnavailable ? ' · Effort unavailable on this computer' : '')
                   return (
                     <li key={agent.id} style={{ animationDelay: `${index * 45}ms` }}>
@@ -94,9 +165,9 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
                             <span className="agent-card-name">{agent.name}</span>
                             <span className="agent-card-role">{agent.avatar === SPARKY_AVATAR ? 'Coordinator' : agent.role === '' ? 'Generalist' : agent.role}</span>
                             <span className="agent-card-model" title={`${runtime?.label ?? agent.runtime}${model === '' ? '' : ` · ${model}`}`}><i className="dot" data-state={offline ? 'unavailable' : runtime?.state ?? 'unavailable'} /><span>{runtime?.label ?? agent.runtime}{model === '' ? '' : ` · ${model}`}</span></span>
-                            <span className="agent-card-model">{routeClass === undefined ? 'Unknown route class' : ROUTE_CLASS_LABELS[routeClass]}</span>
                           </span>
                         </button>
+                        <AgentPrivacyLine agent={agent} runtime={runtime} trusted={trusted} />
                         <AgentDoing taskId={taskId} busy={busy} fallback={doing} />
                         {blocked && <p className="agent-card-doing">{blocked}</p>}
                         {blocked && !onDevice && <CheckAccess bot={agent} computerId={node?.id} disabled={offline} card />}
@@ -120,6 +191,9 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
               </ul>
             </section>
           )
+          // A new connection starts without a policy, even if the offline update was batched away.
+          const connectionKey = `${key}:${node?.state ?? 'online'}:${node?.lastSeenAt ?? ''}`
+          return <ComputerTrustedRoutes key={connectionKey} node={node}>{renderSection}</ComputerTrustedRoutes>
         })}
       </div>
     </main>

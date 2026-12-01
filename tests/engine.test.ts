@@ -1,9 +1,9 @@
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { type Context as CordisContext, Context, Service } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { CoreEvent, ToolView } from '../src/shared/contract'
+import type { CoreEvent, RouteClass, ToolView } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Engine, type EngineTurn } from '../src/main/core/engine'
@@ -119,6 +119,99 @@ async function turnEvents(botId: string, text: string): Promise<CoreEvent[]> {
 }
 
 describe('chats on the agent engine', () => {
+  it('resumes folder sessions only when their Global note policy still matches', async () => {
+    const opens: Array<string | undefined> = []
+    const closed: string[] = []
+    const requests: Array<Parameters<DshKernel['turn']>[1]> = []
+    let routeClass: RouteClass = 'local'
+    const runtime: BotRuntime = {
+      ...toolRuntime,
+      status: async () => ({ ...await toolRuntime.status(), routeClass: 'local' }),
+      route: async model => ({ ...await toolRuntime.route!(model), routeClass }),
+    }
+    const kernel = {
+      open: async (known: string | undefined) => {
+        opens.push(known)
+        return { session: { id: known ?? `session-${opens.length}` }, status: 'idle' }
+      },
+      turn: async (_agent: unknown, request: Parameters<DshKernel['turn']>[1]) => {
+        requests.push(request)
+        const delta = request.persona.includes('violet cabinet') ? 'Folder answer derived from the note.' : 'Folder answer.'
+        request.onEvent({ type: 'text', delta })
+        return { kind: 'completed' }
+      },
+      close: async (agent: { session: { id: string } }) => { closed.push(agent.session.id) },
+      dispose: async () => undefined,
+    }
+    const start = vi.spyOn(DshKernel, 'start').mockResolvedValue(kernel as never)
+    const boot = async () => {
+      const root = new Context()
+      await root.plugin(Orgs, { dataDir })
+      await root.plugin(Bots, { dataDir })
+      await root.plugin(Runtimes)
+      await root.plugin(Chats, { dataDir })
+      await root.plugin(Engine, { dataDir })
+      root.provide('projects')
+      root.set('projects', { list: () => [] })
+      await root.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+      root.effect(() => root.runtimes.add(runtime))
+      return root
+    }
+    let root = await boot()
+    try {
+      const bot = root.bots.create({ name: 'Scout', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      await root.chats.setFolder(bot.id, dataDir)
+      const body = 'Quasar stores the synthetic rollback in a violet cabinet.'
+      const note = root.knowledge.write('global', { title: 'Quasar rollback', body })
+      root.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+      root.chats.post(bot.id, bot.id, 'Legacy assistant material.')
+      writeFileSync(join(dataDir, 'engine', 'conversations.json'), JSON.stringify({ [bot.id]: { folder: dataDir, sessionId: 'legacy' } }))
+      const send = async (question: string) => {
+        const count = root.chats.history(bot.id).length
+        root.chats.send(bot.id, question)
+        await vi.waitFor(() => {
+          expect(root.chats.answeringIn(chatId => chatId === bot.id)).toBe(false)
+          expect(root.chats.history(bot.id)).toHaveLength(count + 2)
+        })
+      }
+      await send('First Quasar question.')
+      await send('Continue Quasar with the folder.')
+      expect(opens).toEqual([undefined])
+      expect(requests[0]?.persona).toContain(body)
+      expect(requests[0]?.text).toBe('First Quasar question.')
+      expect(requests[1]?.text).toBe('Continue Quasar with the folder.')
+
+      root.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+      await root.fiber.dispose()
+      root = await boot()
+      await send('Continue Quasar after restart.')
+      expect(opens).toEqual([undefined, 'session-1'])
+      expect(requests[2]?.text).toBe('Continue Quasar after restart.')
+      const visible = root.chats.history(bot.id)
+
+      routeClass = 'free'
+      await send('Latest Quasar question after route change.')
+      expect(opens).toEqual([undefined, 'session-1', undefined])
+      expect(closed).toEqual(['session-1'])
+      expect(requests[3]?.persona).not.toContain(body)
+      expect(requests[3]?.text).toContain('First Quasar question.')
+      expect(requests[3]?.text).toMatch(/Latest Quasar question after route change\.$/)
+      expect(requests[3]?.text).not.toMatch(/Legacy assistant material|Folder answer derived/)
+      expect(root.chats.history(bot.id).slice(0, -2)).toEqual(visible)
+
+      root.knowledge.setPrivacy({ kind: 'scope', id: 'global' }, 'private')
+      await root.fiber.dispose()
+      root = await boot()
+      await send('Latest Quasar question after label change.')
+      expect(opens).toEqual([undefined, 'session-1', undefined, undefined])
+      expect(requests[4]?.text).toMatch(/Latest Quasar question after label change\.$/)
+      expect(requests[4]?.text).not.toContain('Folder answer.')
+    } finally {
+      await root.fiber.dispose()
+      start.mockRestore()
+    }
+  })
+
   it('sends note bodies to the engine and supplies titles for session storage', async () => {
     ctx.provide('projects')
     ctx.set('projects', { list: () => [] })

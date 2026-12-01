@@ -21,6 +21,8 @@ export function isTrustedRoute(routeClass: RouteClass | undefined, trusted: read
 
 /** The only route class for the selected model or runtime default, including fallbacks. */
 export function modelRouteClass(runtime: RuntimeStatus | undefined, model = ''): RouteClass | undefined {
+  const models = runtime?.modelRouteClasses
+  if (models !== undefined && model !== '') return Object.hasOwn(models, model) ? models[model] : undefined
   const providers = runtime?.providerRouteClasses
   if (providers === undefined) return runtime?.routeClass
   const slash = model.indexOf('/')
