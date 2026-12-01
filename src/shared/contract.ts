@@ -1971,6 +1971,8 @@ export interface NodeWorkLoad {
 
 export interface NodeDiskUsage {
   worktreesBytes: number
+  /** Older computers report the size only. */
+  worktrees?: number
   databaseBytes: number
   backupsBytes: number
   temporaryBytes: number
@@ -1983,6 +1985,11 @@ export interface NodeDiskReading {
   /** Latest measured local footprint of the app's data and copies. */
   diskUsage?: NodeDiskUsage
 }
+
+export type NodeCleanup =
+  | { status: 'running' }
+  | { status: 'failed' }
+  | { status: 'done' | 'busy'; freedBytes?: number }
 
 export interface DiskAlert {
   nodeId: string
@@ -2490,6 +2497,8 @@ export interface PerkosApi {
     builderStatus(): Promise<BuilderStatus>
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
+    cleanUp(): Promise<NodeCleanup>
+    cleanupStatus(): Promise<NodeCleanup | null>
     workFolder(): Promise<WorkFolderStatus>
     chooseWorkFolder(disk: string | null): Promise<WorkFolderStatus>
     list(): Promise<NodeView[]>

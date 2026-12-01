@@ -1,16 +1,18 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { stat, statfs } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join, sep } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { Knowledge } from '../src/main/core/knowledge'
 import { Log } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
-import { readDiskUsage } from '../src/main/core/run-temp'
+import { readDiskUsage, tempRoot, withTaskStep } from '../src/main/core/run-temp'
 import { Work } from '../src/main/core/work'
 import { WorkFolder } from '../src/main/core/work-folder'
 import { sharedData } from './shared-data'
@@ -27,6 +29,10 @@ vi.mock(import('node:fs'), async importOriginal => {
     return Object.assign(Object.create(Object.getPrototypeOf(entry) as object) as object, entry, { dev: Number(entry.dev) + 1 })
   }) as typeof fs.statSync
   return { ...fs, statSync, default: { ...fs, statSync } }
+})
+vi.mock('node:fs/promises', async original => {
+  const fs = await original<typeof import('node:fs/promises')>()
+  return { ...fs, stat: vi.fn(fs.stat), statfs: vi.fn() }
 })
 
 const DAY = 24 * 60 * 60_000
@@ -68,6 +74,8 @@ beforeEach(() => {
 })
 afterEach(() => {
   otherDisks.length = 0
+  vi.mocked(stat).mockReset()
+  vi.mocked(statfs).mockReset()
   rmSync(dir, { recursive: true, force: true })
 })
 
@@ -252,12 +260,284 @@ describe('housekeeping', () => {
     expect(branches()).toEqual(expect.arrayContaining(['perkos/unmerged', 'perkos/merged', 'perkos/in-use']))
   })
 
+  it('also sweeps everything old and closed in the work folder\'s temporary folder', async () => {
+    const work = join(dir, '.perkos-tmp')
+    mkdirSync(work)
+    mkdirSync(join(work, 'vitest-old'))
+    writeFileSync(join(work, 'npm-old.log'), 'x')
+    mkdirSync(join(work, 'perkos-merge-group-open'))
+    mkdirSync(join(work, 'fresh'))
+    for (const name of ['vitest-old', 'npm-old.log', 'perkos-merge-group-open']) age(join(work, name), 4)
+    const { housekeeping, state } = make({ workTemporaryFolder: () => work })
+    expect((await housekeeping.run())!.tempFolders).toBe(1 + KINDS.length + 2)
+    state.now += DAY + 1
+    for (const name of ['vitest-old', 'npm-old.log']) age(join(work, name), 5)
+    for (const fresh of [join(work, 'fresh'), join(temp, 'perkos-merge-new')]) utimesSync(fresh, new Date(state.now), new Date(state.now))
+    expect((await housekeeping.run())!.tempFolders).toBe(1 + KINDS.length + 2)
+    expect(existsSync(join(work, 'vitest-old'))).toBe(false)
+    expect(existsSync(join(work, 'npm-old.log'))).toBe(false)
+    expect(existsSync(join(work, 'perkos-merge-group-open'))).toBe(true)
+    expect(existsSync(join(work, 'fresh'))).toBe(true)
+    // In the system's temporary folder only the app's own folders go.
+    expect(existsSync(join(temp, 'unrelated'))).toBe(true)
+  })
+
+  it('removes a task\'s abandoned temporary folder and keeps one a running step uses, however old', async () => {
+    const storage = new WorkFolder(data)
+    const work = storage.workTmp()
+    const abandoned = storage.taskTmp('crashed-task')
+    mkdirSync(join(abandoned, 'b-AbC123'))
+    const busy = storage.taskTmp('running-task')
+    const ageAll = (folder: string): void => {
+      for (const path of [folder, ...readdirSync(folder, { recursive: true, encoding: 'utf8' }).map(name => join(folder, name))]) age(path, 5)
+    }
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    let started!: (path: string) => void
+    const stepMade = new Promise<string>(resolve => { started = resolve })
+    const step = withTaskStep('running-task', 'build', () => storage.taskTmp('running-task'), async () => {
+      started(tempRoot())
+      await held
+    })
+    try {
+      const stepFolder = await stepMade
+      const state = { now: Date.now() }
+      const { housekeeping } = make({ workTemporaryFolder: () => work }, state)
+      for (const folder of [abandoned, busy]) ageAll(folder)
+      await housekeeping.run()
+      state.now += DAY + 1
+      for (const folder of [abandoned, busy]) ageAll(folder)
+      await housekeeping.run()
+      expect(existsSync(abandoned)).toBe(false)
+      expect(existsSync(stepFolder)).toBe(true)
+      expect(readdirSync(work).filter(name => name.startsWith('perkos-task-cleanup-'))).toEqual([])
+    } finally {
+      release()
+      await step
+    }
+    expect(existsSync(busy)).toBe(true)
+  })
+
+  it('keeps an old folder whose files changed recently, and gives the work folder\'s temporary folder three days', async () => {
+    const work = join(dir, '.perkos-tmp')
+    mkdirSync(join(work, 'mktemp-old', 'deep'), { recursive: true })
+    writeFileSync(join(work, 'mktemp-old', 'deep', 'session.json'), 'x')
+    mkdirSync(join(work, 'two-days'))
+    mkdirSync(join(work, 'abandoned', 'deep'), { recursive: true })
+    writeFileSync(join(work, 'abandoned', 'deep', 'old.json'), 'x')
+    mkdirSync(join(temp, 'perkos-review-busy'))
+    writeFileSync(join(temp, 'perkos-review-busy', 'index'), 'x')
+    // Each folder is old by its own date; the files inside mktemp-old and perkos-review-busy changed minutes ago.
+    for (const path of [join(work, 'mktemp-old'), join(work, 'mktemp-old', 'deep'), join(temp, 'perkos-review-busy')]) age(path, 9)
+    age(join(work, 'two-days'), 1.5)
+    for (const path of [join(work, 'abandoned'), join(work, 'abandoned', 'deep'), join(work, 'abandoned', 'deep', 'old.json')]) age(path, 9)
+    const state = { now: Date.now() }
+    const { housekeeping } = make({ workTemporaryFolder: () => work }, state)
+    await housekeeping.run()
+    state.now += DAY + 1
+    age(join(work, 'two-days'), 1.5)
+    // The files inside changed just now, by the housekeeping clock that moved a day on.
+    for (const fresh of [join(work, 'mktemp-old', 'deep', 'session.json'), join(temp, 'perkos-review-busy', 'index')]) utimesSync(fresh, new Date(state.now), new Date(state.now))
+    await housekeeping.run()
+    expect(existsSync(join(work, 'mktemp-old', 'deep', 'session.json'))).toBe(true)
+    expect(existsSync(join(temp, 'perkos-review-busy', 'index'))).toBe(true)
+    expect(existsSync(join(work, 'two-days'))).toBe(true)
+    expect(existsSync(join(work, 'abandoned'))).toBe(false)
+  })
+
+  it('never sweeps another program\'s files in a generic tmp folder, only the app\'s own old leftovers', async () => {
+    // A work folder like ~/Library/Application Support: its `tmp` was made by earlier versions or belongs to another program.
+    const support = join(dir, 'Application Support')
+    const generic = join(support, 'tmp')
+    mkdirSync(generic, { recursive: true })
+    mkdirSync(join(generic, 'other-program-cache'))
+    writeFileSync(join(generic, 'other-program.lock'), 'x')
+    mkdirSync(join(generic, 'perkos-review-old'))
+    for (const name of ['other-program-cache', 'other-program.lock', 'perkos-review-old']) age(join(generic, name), 9)
+    // Even given as the work folder's temporary folder, a folder not named for the app is swept only for the app's own.
+    for (const over of [{ legacyTemporaryFolders: () => [generic] }, { workTemporaryFolder: () => generic }]) {
+      const state = { now: Date.now() }
+      const { housekeeping } = make(over, state)
+      await housekeeping.run()
+      state.now += DAY + 1
+      await housekeeping.run()
+      expect(existsSync(join(generic, 'other-program-cache'))).toBe(true)
+      expect(existsSync(join(generic, 'other-program.lock'))).toBe(true)
+      expect(existsSync(join(generic, 'perkos-review-old'))).toBe(false)
+      mkdirSync(join(generic, 'perkos-review-old'))
+      age(join(generic, 'perkos-review-old'), 9)
+      rmSync(join(data, 'housekeeping.json'), { force: true })
+    }
+  })
+
+  it('leaves the work folder\'s temporary folder alone while its disk is missing', async () => {
+    const { housekeeping } = make({ workTemporaryFolder: () => undefined })
+    expect((await housekeeping.run())!.tempFolders).toBe(1 + KINDS.length)
+  })
+
   it('does nothing while a build, review, merge check or merge runs', async () => {
     const { housekeeping, log, tidy } = make({ busy: () => true })
     expect(await housekeeping.run()).toBeUndefined()
     expect(log).not.toHaveBeenCalled()
     expect(tidy).not.toHaveBeenCalled()
     expect(existsSync(join(temp, 'perkos-update-old'))).toBe(true)
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toEqual({ status: 'busy', freedBytes: 0 }))
+    expect(existsSync(join(temp, 'perkos-update-old'))).toBe(true)
+  })
+
+  it('runs manually on the same day as the report and measures the space freed', async () => {
+    const diskChanged = vi.fn()
+    const workFolder = new WorkFolder(data)
+    const chosen = join(dir, 'chosen')
+    mkdirSync(chosen)
+    workFolder.select(chosen)
+    const { housekeeping, tidy } = make({ diskChanged, workFolder })
+    await housekeeping.run()
+    const { stat: actualStat } = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')
+    vi.mocked(stat).mockImplementation(async (...args) => {
+      const entry = await actualStat(...args)
+      if (entry !== undefined && args[0] === workFolder.path) entry.dev = Number(entry.dev) + 1
+      return entry
+    })
+    const volume = { type: 0, bsize: 4096, frsize: 4096, blocks: 1000, bfree: 100, bavail: 100, files: 0, ffree: 0 }
+    vi.mocked(statfs)
+      .mockResolvedValueOnce(volume).mockResolvedValueOnce(volume)
+      .mockResolvedValueOnce({ ...volume, bavail: 125 }).mockResolvedValueOnce({ ...volume, bavail: 150 })
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toEqual({ status: 'done', freedBytes: 75 * 4096 }))
+    expect(vi.mocked(statfs).mock.calls).toEqual([[data], [workFolder.path], [data], [workFolder.path]])
+    expect(existsSync(join(temp, 'perkos-update-old'))).toBe(false)
+    expect(existsSync(join(temp, 'perkos-merge-new'))).toBe(true)
+    expect(existsSync(join(temp, 'perkos-merge-group-open'))).toBe(true)
+    expect(tidy).toHaveBeenCalledTimes(2)
+    expect(tidy).toHaveBeenLastCalledWith(expect.any(Number), false)
+    expect(diskChanged).toHaveBeenCalledOnce()
+  })
+
+  it('a manual run only reports compaction and leaves the daily schedule alone', async () => {
+    const compact = vi.fn(async () => 4)
+    const { housekeeping, log, state } = make({ compact })
+    const report = join(data, 'housekeeping.json')
+    const saved = { firstAt: state.now - 10 * DAY, compactFirstAt: state.now - 10 * DAY, lastAt: state.now - 60_000 }
+    writeFileSync(report, JSON.stringify(saved))
+    vi.mocked(statfs).mockResolvedValue({ type: 0, bsize: 4096, frsize: 4096, blocks: 1000, bfree: 100, bavail: 100, files: 0, ffree: 0 })
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toMatchObject({ status: 'done' }))
+    expect(compact).toHaveBeenCalledOnce()
+    expect(compact).toHaveBeenCalledWith(state.now, true)
+    expect(existsSync(join(temp, 'perkos-update-old'))).toBe(false)
+    expect(JSON.parse(readFileSync(report, 'utf8'))).toMatchObject({ ...saved, last: { dryRun: false, compactReportOnly: true, compactedChanges: 4 } })
+    expect(log).toHaveBeenLastCalledWith('housekeeping.swept', expect.stringContaining('the daily pass compacts 4'), expect.objectContaining({ compactReportOnly: true }))
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ compactReportOnly: false })
+    expect(compact).toHaveBeenLastCalledWith(state.now, false)
+  })
+
+  it('a manual run never prunes or removes checkouts on an unplugged work-folder disk', async () => {
+    const disk = join(dir, 'Other disk')
+    const disconnected = disk + '-disconnected'
+    mkdirSync(disk)
+    const workFolder = new WorkFolder(data)
+    workFolder.select(disk)
+    const root = workFolder.worktreeRoots[0]!
+    const task = join(root, 'project', 'task')
+    sh(repo, 'worktree', 'add', '-q', '-b', 'perkos/external', task)
+    writeFileSync(join(task, 'draft.txt'), 'unsaved')
+    renameSync(disk, disconnected)
+    mkdirSync(disk)
+    const { housekeeping, log } = make({ workFolder })
+    vi.mocked(statfs).mockResolvedValue({ type: 0, bsize: 4096, frsize: 4096, blocks: 1000, bfree: 100, bavail: 100, files: 0, ffree: 0 })
+    expect(housekeeping.cleanUp()).toEqual({ status: 'running' })
+    await vi.waitFor(() => expect(housekeeping.cleanupStatus()).toMatchObject({ status: 'done' }))
+    expect(log.mock.calls.filter(([event]) => event === 'housekeeping.prune_skipped')).toEqual([
+      ['housekeeping.prune_skipped', expect.stringContaining(root), { repo, root }],
+    ])
+    expect(sh(repo, 'worktree', 'list')).toContain(task)
+    expect(branches()).toContain('perkos/external')
+    rmSync(disk, { recursive: true })
+    renameSync(disconnected, disk)
+    expect(sh(task, 'status', '--porcelain')).toBe('?? draft.txt')
+  })
+
+  it.each([false, true])('previews trash before deleting expired notes (existing housekeeping: %s)', async existing => {
+    const vault = join(data, 'knowledge')
+    const project = join(vault, 'Business', 'Renamed Project')
+    const oldGlobal = join(vault, '.trash', 'Global', 'Old global note.md')
+    const oldProject = join(vault, '.trash', 'Business', 'Former Name', 'Learned', 'Old project note.md')
+    const oldScopeTrash = join(project, '.trash', 'Notes', 'Old scope note.md')
+    const oldAttachment = join(project, '.trash', 'Notes', 'Old attachment.txt')
+    const recent = join(dirname(oldProject), 'Recent note.md')
+    const live = join(project, 'Live note.md')
+    const outside = join(dir, 'Outside note.md')
+    const expired = [oldGlobal, oldProject, oldScopeTrash, oldAttachment]
+    const paths = [...expired, recent, live, outside]
+    for (const path of paths) {
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, 'Note body')
+    }
+    writeFileSync(join(project, '_index.md'), '---\nperkos-scope: project:site\n---\n')
+    symlinkSync(dir, join(vault, '.trash', 'linked-folder'), 'dir')
+
+    const report = join(data, 'housekeeping.json')
+    const state = { now: Date.now() + 30 * DAY + 1_000 }
+    // Give the recent note a timestamp one day before the simulated preview.
+    const recentAt = new Date(state.now - DAY)
+    utimesSync(recent, recentAt, recentAt)
+    if (existing) writeFileSync(report, JSON.stringify({ firstAt: state.now - 3 * DAY, lastAt: state.now - 2 * DAY }))
+    const { housekeeping, log } = make({ repos: () => [] }, state)
+    expect(await housekeeping.run()).toMatchObject({ dryRun: !existing, trashDryRun: true, trashFiles: 4 })
+    expect(log).toHaveBeenCalledWith(existing ? 'housekeeping.swept' : 'housekeeping.reported', expect.stringContaining('Would remove 4 files from knowledge trash'), expect.objectContaining({ trashDryRun: true }))
+    expect(paths.every(existsSync)).toBe(true)
+    expect(JSON.parse(readFileSync(report, 'utf8')).last).toMatchObject({ trashDryRun: true, trashFiles: 4 })
+
+    state.now += DAY
+    const { housekeeping: restarted } = make({ repos: () => [] }, state)
+    expect(await restarted.run()).toMatchObject({ dryRun: false, trashDryRun: false, trashFiles: 4 })
+    for (const path of expired) expect(existsSync(path)).toBe(false)
+    for (const path of [recent, live, outside]) expect(readFileSync(path, 'utf8')).toBe('Note body')
+  })
+
+  it('keeps a newly trashed note whose contents were last edited 60 days ago', async () => {
+    const vault = join(data, 'knowledge')
+    const live = join(vault, 'Global', 'Old note.md')
+    const trashed = join(vault, '.trash', 'Global', 'Old note.md')
+    mkdirSync(dirname(live), { recursive: true })
+    mkdirSync(dirname(trashed), { recursive: true })
+    writeFileSync(live, 'Keep for undo')
+    age(live, 60)
+    renameSync(live, trashed)
+
+    const { housekeeping, state } = make({ repos: () => [] })
+    expect(statSync(trashed).mtimeMs).toBeLessThan(state.now - 59 * DAY)
+    await housekeeping.run()
+    state.now += DAY
+    expect(await housekeeping.run()).toMatchObject({ trashDryRun: false, trashFiles: 0 })
+    expect(readFileSync(trashed, 'utf8')).toBe('Keep for undo')
+  })
+
+  it('starts the retention window when an old note is moved to trash', async () => {
+    const ctx = new Context()
+    try {
+      await ctx.plugin(Orgs, { dataDir: data })
+      await ctx.plugin(Bots, { dataDir: data })
+      await sharedData(ctx, data)
+      await ctx.plugin(Projects, { dataDir: data })
+      const vault = join(data, 'knowledge')
+      await ctx.plugin(Knowledge, { dir: vault })
+      const note = ctx.knowledge.write('global', { title: 'Old note deleted today', body: 'Keep for undo' })
+      const path = join(vault, note.path)
+      age(path, 31)
+      const contents = readFileSync(path, 'utf8')
+      const beforeDelete = Date.now()
+      ctx.knowledge.remove('global', note.id)
+      const trashed = join(vault, '.trash', note.path)
+      expect(readFileSync(trashed, 'utf8')).toBe(contents)
+      expect(statSync(trashed).mtimeMs).toBeGreaterThanOrEqual(beforeDelete - 1)
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 })
 

@@ -155,7 +155,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'projects.shareRepository', 'runtimes.setTrustedRoute', 'nodes.workFolder', 'nodes.chooseWorkFolder',
+  'projects.shareRepository', 'runtimes.setTrustedRoute', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
@@ -244,7 +244,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'inbox.proposals', 'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
-  'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
+  'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.cleanupStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
   // Not reads, and still looking: which business is open is where the person is looking, asking the models
   // again whether they are ready changes nothing an agent does, and having read Sparky's chat only clears its count.
   'orgs.setActive', 'runtimes.refresh', 'projects.sparky.read',
@@ -2164,6 +2164,13 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const saved = ctx.work.setBuilderLimit(limit)
       ctx.get('projects')?.publishTakeoverCapacity({ limit: saved })
       return saved
+    },
+    'nodes.cleanupStatus': () => ctx.get('housekeeping')?.cleanupStatus() ?? null,
+    'nodes.cleanUp': action => {
+      if (action !== 'start') throw new Error('Choose a cleanup action.')
+      const housekeeping = ctx.get('housekeeping')
+      if (housekeeping === undefined) throw new Error('Cleanup is unavailable on this computer.')
+      return housekeeping.cleanUp()
     },
     'nodes.self': () => {
       const computer = computerForCaller(ctx.nodes.self())
