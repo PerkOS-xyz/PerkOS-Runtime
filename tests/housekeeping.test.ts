@@ -183,7 +183,7 @@ describe('housekeeping', () => {
     expect(sh(repo, 'worktree', 'list')).not.toContain(join(dir, 'dead'))
   })
 
-  it('locks earlier checkouts on another disk so an unplugged disk keeps their records', async () => {
+  it('keeps locked records on a retired disk while pruning stale records in the same repository', async () => {
     const disk = join(dir, 'Other disk')
     const disconnected = disk + '-disconnected'
     mkdirSync(disk)
@@ -205,11 +205,16 @@ describe('housekeeping', () => {
     expect(await housekeeping.run()).toMatchObject({ dryRun: true, worktrees: 1 })
     expect(locks()).toMatchObject({ [older]: 'PerkOS work folder', [own]: 'kept by hand', [local]: undefined })
 
+    workFolder.select(null)
     renameSync(disk, disconnected)
     mkdirSync(disk)
-    sh(repo, 'worktree', 'prune', '--expire', 'now')
+    expect(workFolder.worktreeRootAvailable(root)).toBe(false)
     state.now += DAY + 1
-    expect(await housekeeping.run()).toMatchObject({ dryRun: false, worktrees: 0 })
+    expect(await housekeeping.run()).toMatchObject({ dryRun: false, worktrees: 1 })
+    expect(sh(repo, 'worktree', 'list')).not.toContain(join(dir, 'dead'))
+    expect(locks()).toMatchObject({ [older]: 'PerkOS work folder', [own]: 'kept by hand' })
+
+    sh(repo, 'worktree', 'prune', '--expire', 'now')
     expect(locks()).toMatchObject({ [older]: 'PerkOS work folder', [own]: 'kept by hand' })
 
     rmSync(disk, { recursive: true })
