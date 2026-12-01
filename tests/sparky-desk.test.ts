@@ -2696,7 +2696,9 @@ describe('Sparky proposals', () => {
         ...(consoleAnswered ? ['console-tests'] : []),
       ])
       const create = vi.spyOn(ctx.projects, 'createTask')
-      await proposal.decide(true)
+      // Tasks created in the same millisecond can appear out of creation order on the board.
+      vi.useFakeTimers({ toFake: ['Date'] })
+      try { await proposal.decide(true) } finally { vi.useRealTimers() }
       expect(create.mock.calls.map(([draft]) => draft.name)).toEqual([
         ...(apiAnswered ? ['Add endpoint', 'Add access check', 'Add audit entry', 'Test endpoint', 'Document endpoint'] : []),
         ...(consoleAnswered ? ['Build form', 'Test form', 'Document form'] : []),
@@ -2724,11 +2726,14 @@ describe('Sparky proposals', () => {
       const [record] = store.list()
       expect(store.list()).toHaveLength(1)
       const orderedParts = [parts[1]!, parts[0]!]
+      const created = create.mock.results.flatMap(result => result.type === 'return' ? [result.value] : [])
       expect(record).toMatchObject({ id: proposal.reply!.id, words: request, at: expect.any(Number), parts: orderedParts.map(part => ({
         projectId: part.project.id, key: part.key, brief: part.brief, told: true,
-        taskIds: ctx.projects.board(part.project.id).filter(task => !task.name.startsWith('Open ')).map(task => task.id),
+        taskIds: created.filter(task => task.projectId === part.project.id).map(task => task.id),
       })) })
       for (const [index, part] of record!.parts.entries()) {
+        const boardTaskIds = ctx.projects.board(part.projectId).filter(task => !task.name.startsWith('Open ')).map(task => task.id)
+        expect(boardTaskIds.toSorted()).toEqual(part.taskIds.toSorted())
         const other = record!.parts[1 - index]!
         const codes = part.taskIds.map(id => ctx.projects.task(id, part.projectId)!.code)
         const notes = ctx.chats.history(sparkyChatId(part.projectId)).filter(message => message.id?.startsWith('request-'))
