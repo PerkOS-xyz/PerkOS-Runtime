@@ -14,6 +14,7 @@ import { overview, type CoordinatorBuild } from './overview'
 import { parseSetting, personOnlySettings, settingFields } from '../shared/sparky-settings'
 import { proofImagesOf, recordedShot } from '../shared/proof'
 import { linkedTimeout } from '../shared/linked-timeout'
+import type { TaskStartResult } from '../main/api'
 
 const string = { type: 'string' }
 const strings = { type: 'array', items: string }
@@ -57,7 +58,8 @@ export const tools = [
   tool('computer_update', 'Ask one linked computer to install its pending update now. Use the computer ID from list_agents. Requires May update computers for this device in Settings, Devices. A busy computer reports what it is waiting for without scheduling a restart.', { computer: string }, ['computer']),
   tool('task_create', 'Create a task. Leave out agent and computer to let the router decide. An agent or a computer given here is a suggestion the router may change; add pin: true to keep it. Waits are task IDs or codes in this project.' + outsideWaitsDescription + taskFilesDescription, { project: string, ...taskFields }, ['project', 'name', 'prompt']),
   tool('task_update', 'Update task fields. Project identifies its board.' + outsideWaitsDescription + taskFilesDescription, { project: string, task: string, ...taskFields }, ['project', 'task']),
-  ...['start', 'stop'].map(action => tool(`task_${action}`, `${action} a task.`, { project: string, task: string }, ['project', 'task'])),
+  tool('task_start', 'Start a task and report its resulting state or the reason it cannot start.', { project: string, task: string }, ['project', 'task']),
+  tool('task_stop', 'Stop a task.', { project: string, task: string }, ['project', 'task']),
   tool('task_note', 'Send a note to a working agent or queue it for its next run.', { project: string, task: string, note: string }, ['project', 'task', 'note']),
   tool('task_send_back', 'Return work with a note for the agent. A linked computer may queue the change. Pass its returned request_id to retry the same change safely.', { project: string, task: string, note: string, request_id: string }, ['project', 'task', 'note']),
   tool('task_result', 'Read the agent result, the reviewer notes and the changes of a task.', { project: string, task: string }, ['project', 'task']),
@@ -342,6 +344,12 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   try {
     const args = ['task_note', 'task_send_back'].includes(name) ? [task.id, input.note] : [task.id]
     if (name === 'task_send_back' && input.request_id !== undefined) args.push(input.request_id)
+    if (name === 'task_start') {
+      const result = await client.call<TaskStartResult | undefined>(method, args)
+      if (result?.status === 'queued' || result?.status === 'held' || result?.status === 'refused'
+        || result?.status === 'working' || result?.status === 'planning') return result
+      throw new Error('The task’s owner did not report a start state. Read the board before retrying.')
+    }
     const answer = await client.call<QueuedLinkedCall | undefined>(method, args)
     if (answer?.status === 'queued') return { status: answer.status, request_id: answer.id, message: answer.message }
   } catch (error) {
@@ -352,5 +360,5 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     throw error
   }
   if (name === 'task_note') return 'Note saved.'
-  return name === 'task_send_back' ? 'Sent back with your note.' : name === 'task_start' ? 'Start requested.' : 'Stop requested.'
+  return name === 'task_send_back' ? 'Sent back with your note.' : 'Stop requested.'
 }
