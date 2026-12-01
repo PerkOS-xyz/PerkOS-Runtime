@@ -20,7 +20,7 @@ import { mkdirSync, renameSync, rmSync } from 'node:fs'
 import { platform } from 'node:os'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type EncryptionPublicJwk, type IdleUpdateAnswer, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedLinkedCall, type QueuedMessage, type RuntimeStatus, type UpdateAnswer } from '../../shared/contract'
+import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type EncryptionKeyChange, type EncryptionPublicJwk, type IdleUpdateAnswer, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedLinkedCall, type QueuedMessage, type RuntimeStatus, type UpdateAnswer } from '../../shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
 import { activityLimit, incomingActivity, isBuilderWait, type Activity } from '../../shared/activity'
@@ -28,7 +28,7 @@ import type {} from './roster'
 import { linkEvent, linkGrants, versionForLink } from '../link-permission'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
-import { KEY_CHANGED, nodeEncryptionKey, nodeKey, publicJwk, signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
+import { ENCRYPTION_KEY_PROOF, KEY_CHANGED, encryptionKeyFingerprint, nodeEncryptionKey, nodeKey, publicJwk, signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
 import { discoverTls, encryptedAddress, pinnedPost, PinnedLinkAgent, tlsAddress, validTlsPort, WRONG_COMPUTER, WrongComputer } from './link-tls'
 import { objectOf, startExchange, type LinkChannel } from './link-exchange'
 import { nodeFingerprint } from '../../shared/key'
@@ -135,6 +135,10 @@ interface Linked {
   grant?: string
   key?: PublicJwk
   encryptionKey?: EncryptionPublicJwk
+  /** The encryption key came from an older computer, with no signature: only the pinned link vouches for it. */
+  encryptionKeyUnsigned?: true
+  /** The last time a saved encryption key was replaced, with the short fingerprints of both keys. */
+  encryptionKeyChanged?: EncryptionKeyChange
   tlsRequired?: true
   tlsPort?: number
   encrypted?: boolean
@@ -379,6 +383,8 @@ export class Nodes extends Service {
   private readonly seenJoins = new Set<string>()
   private readonly waiting = new Map<string, { url: string; channel: LinkChannel; key: PublicJwk; expiresAt: number; accountId?: string; tlsPort?: number }>()
   private readonly adopting = new Set<string>()
+  /** Each linked computer's last replacement key that was journaled, so both directions of a link write it once. */
+  private readonly replacedEncryptionKeys = new Map<string, string>()
   private readonly mergedUpdates = new Set<string>()
   private readonly problems = new Map<string, string>()
   private readonly flushing = new Set<string>()
@@ -587,6 +593,25 @@ export class Nodes extends Service {
     return Array.from(this.links).filter(([, link]) => link.open).map(([id]) => id)
   }
 
+  /** This computer's encryption key, signed with its identity key so the computers it links with can check it. */
+  encryptionKeySignature(): string | undefined {
+    return this.encryptionKey === undefined ? undefined : this.key?.sign(ENCRYPTION_KEY_PROOF, { x: this.encryptionKey.x })
+  }
+
+  /**
+   * Journal that a linked computer's saved encryption key was replaced. Data encrypted for the old key cannot be read
+   * with the new one, so the journal says when and which keys. Both directions of a link write it once.
+   * @returns the change, with the short fingerprints of both keys.
+   */
+  encryptionKeyReplaced(nodeId: string, from: EncryptionPublicJwk, to: EncryptionPublicJwk): EncryptionKeyChange {
+    const change = { at: Date.now(), from: encryptionKeyFingerprint(from), to: encryptionKeyFingerprint(to) }
+    if (this.replacedEncryptionKeys.get(nodeId) !== to.x) {
+      this.replacedEncryptionKeys.set(nodeId, to.x)
+      this.ctx.get('log')?.write('warn', 'node.encryption_key_changed', { data: { nodeId, oldFingerprint: change.from, newFingerprint: change.to } })
+    }
+    return change
+  }
+
   /** @returns every linked computer, with its state and its queue. */
   list(): NodeView[] {
     return this.linked().map(node => {
@@ -605,6 +630,7 @@ export class Nodes extends Service {
         linkedAt: node.linkedAt,
         ...(node.lastSeenAt === undefined ? {} : { lastSeenAt: node.lastSeenAt }),
         ...(problem === undefined ? {} : { problem }),
+        ...(node.encryptionKeyChanged === undefined ? {} : { encryptionKeyChanged: node.encryptionKeyChanged }),
         ...(node.permissionEnded == null ? {} : { permissionEnded: node.permissionEnded }),
         ...(typeof builderLimitEditable === 'boolean' ? { builderLimitEditable } : {}),
         // Who wrote each one stays here: the list goes to every device and computer that may look.
@@ -1720,12 +1746,18 @@ export class Nodes extends Service {
       acceptKey: key => this.acceptKey(nodeId, key),
       learnKey: key => this.learnKey(nodeId, key),
       encryptionKey: () => this.encryptionKey,
-      learnEncryptionKey: encryptionKey => {
+      encryptionKeySignature: () => this.encryptionKeySignature(),
+      learnEncryptionKey: (encryptionKey, unsigned) => {
         if (this.links.get(nodeId) !== link || this.adopting.has(nodeId)) return
         const nodes = this.linked()
-        if (nodes.some(node => node.id === nodeId && node.encryptionKey?.x !== encryptionKey.x)) {
-          this.save(nodes.map(node => node.id === nodeId ? { ...node, encryptionKey } : node))
-        }
+        const node = nodes.find(each => each.id === nodeId)
+        if (node === undefined || (node.encryptionKey?.x === encryptionKey.x && (node.encryptionKeyUnsigned === true) === unsigned)) return
+        const { encryptionKeyUnsigned: _unsigned, ...kept } = node
+        const replaced = node.encryptionKey !== undefined && node.encryptionKey.x !== encryptionKey.x
+          ? this.encryptionKeyReplaced(nodeId, node.encryptionKey, encryptionKey) : undefined
+        this.save(nodes.map(each => each.id === nodeId ? { ...kept, encryptionKey, ...(unsigned ? { encryptionKeyUnsigned: true } : {}),
+          ...(replaced === undefined ? {} : { encryptionKeyChanged: replaced }) } : each))
+        if (replaced !== undefined) this.changed()
       },
       pin: () => this.linked().find(each => each.id === nodeId) ?? {},
       requireTls: port => {

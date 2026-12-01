@@ -66,6 +66,30 @@ export function encryptionPublicJwk(value: unknown): EncryptionPublicJwk | undef
   return { kty, crv, x }
 }
 
+/** What a computer signs its encryption key as, with its identity key, so the key can be checked on its own. */
+export const ENCRYPTION_KEY_PROOF = 'perkos-encryption-key'
+
+/** The first 64 bits of an encryption key's hash (RFC 7638), grouped like a computer's fingerprint. */
+export function encryptionKeyFingerprint({ crv, kty, x }: EncryptionPublicJwk): string {
+  const hex = createHash('sha256').update(JSON.stringify({ crv, kty, x })).digest().subarray(0, 8).toString('hex').toUpperCase()
+  return [hex.slice(0, 4), hex.slice(4, 8), hex.slice(8, 12), hex.slice(12)].join('-')
+}
+
+/**
+ * The encryption key another computer advertised on a pinned link.
+ * @param offered - the key it sent.
+ * @param signature - its signature over the key, made with its identity key; older computers send none.
+ * @param pinned - the identity key pinned for that computer.
+ * @returns the key, marked unsigned when it came with no signature; undefined when it is no key or its signature does not check.
+ */
+export function offeredEncryptionKey(offered: unknown, signature: unknown, pinned: PublicJwk | undefined): { key: EncryptionPublicJwk; unsigned?: true } | undefined {
+  const key = encryptionPublicJwk(offered)
+  if (key === undefined) return undefined
+  // An older computer sends the key alone: the pinned link it came on is then its only check.
+  if (signature == null) return { key, unsigned: true }
+  return pinned !== undefined && signedBy(signature, pinned, ENCRYPTION_KEY_PROOF)?.['x'] === key.x ? { key } : undefined
+}
+
 /** A key's name (RFC 7638): its members in alphabetical order with no spaces, hashed. */
 export const thumbprintOf = (jwk: PublicJwk): string => publicKeyHash(jwk).toString('base64url')
 
