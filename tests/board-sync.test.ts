@@ -1,4 +1,4 @@
-import { legacyComputer, linkComputers } from './link-fixture'
+import { linkComputers } from './link-fixture'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -25,7 +25,7 @@ import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 import { freePort } from './free-port'
 
 const folders: string[] = []
-interface Machine { ctx: Context; dataDir: string; remote?: RemoteAccess; port: number }
+interface Machine { ctx: Context; remote?: RemoteAccess; port: number }
 const machines: Machine[] = []
 
 /** An agent runtime that answers at once. */
@@ -53,20 +53,13 @@ async function machine(serve: boolean, runtime = fake): Promise<Machine> {
   await ctx.plugin(Log, { dataDir })
   await ctx.plugin(OplogSync)
   ctx.effect(() => ctx.runtimes.add(runtime))
-  const made: Machine = { ctx, dataDir, port: await freePort() }
+  const made: Machine = { ctx, port: await freePort() }
   if (serve) {
     made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: made.port })
     await made.remote.enable()
   }
   machines.push(made)
   return made
-}
-
-function linkForSync(receiver: Machine, source: Machine) {
-  const { id, name } = source.ctx.nodes.self()
-  legacyComputer(receiver.dataDir, name, id)
-  receiver.remote ??= new RemoteAccess(receiver.ctx, { dataDir: receiver.dataDir, webRoot: receiver.dataDir, port: receiver.port })
-  return linkComputers(receiver.ctx.nodes, source.remote!)
 }
 
 async function until(check: () => boolean): Promise<void> {
@@ -241,7 +234,7 @@ describe('one board across linked computers', () => {
     const project = projectWithCheckout(source.ctx, folders.at(-2)!, { orgId: source.ctx.orgs.active(), name: 'Move a waiting task' })
     target.ctx.projects.adopt({ id: project.id, name: project.name })
     target.ctx.projects.setFolder(project.id, testCheckout(folders.at(-1)!, undefined, project.folder))
-    const node = await linkForSync(source, target)
+    const node = await linkComputers(source.ctx.nodes, target.remote!)
     await until(() => source.ctx.nodes.list()[0]?.state === 'online')
     const builder = (computer: Machine, name: string) => computer.ctx.bots.create({ name, role: 'builder', runtime: 'fake', model: '', instructions: '' })
     const from = builder(source, 'Old builder')
@@ -333,7 +326,7 @@ describe('one board across linked computers', () => {
     expect(first.code).toBe('TASK-5')
     expect(second.code).toBe(first.code)
 
-    const node = await linkForSync(target, source)
+    const node = await linkComputers(target.ctx.nodes, source.remote!)
     await until(() => target.ctx.nodes.list()[0]?.state === 'online')
     await target.ctx.oplogSync.sync(node.id)
     const boardTask = (task: typeof first) => target.ctx.projects.board(task.projectId).find(each => each.code === 'TASK-5')
@@ -352,7 +345,7 @@ describe('one board across linked computers', () => {
     const target = await machine(false)
     const project = source.ctx.projects.create({ orgId: source.ctx.orgs.active(), name: 'Studio' })
     target.ctx.projects.adopt({ id: project.id, name: project.name })
-    const node = await linkForSync(target, source)
+    const node = await linkComputers(target.ctx.nodes, source.remote!)
     await until(() => target.ctx.nodes.list()[0]?.state === 'online')
     const update = createApi(source.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers['projects.update']
     const published: unknown[] = []
@@ -374,7 +367,7 @@ describe('one board across linked computers', () => {
     const studio = await machine(true)
     const laptop = await machine(false)
     const chef = studio.ctx.bots.create({ name: 'Chef', role: 'cook', runtime: 'fake', model: '', instructions: '' })
-    const node = await linkForSync(laptop, studio)
+    const node = await linkComputers(laptop.ctx.nodes, studio.remote!)
     await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
     const project = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.active(), name: 'Launch day', goal: 'Open on Friday.' })
     studio.ctx.projects.adopt({ id: project.id, name: project.name })

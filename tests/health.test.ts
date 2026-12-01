@@ -679,9 +679,6 @@ it('hands routing back when the former router returns through an incoming link a
   const remote = new RemoteAccess(winner.ctx, { dataDir: winner.dir, webRoot: winner.dir, port: await freePort() })
   const self = winner.ctx.nodes.rename('Studio')
   const laptop = former.ctx.nodes.rename('Laptop')
-  legacyComputer(former.dir, self.name, self.id)
-  const formerRemote = new RemoteAccess(former.ctx, { dataDir: former.dir, webRoot: former.dir, port: await freePort() })
-  former.ctx.effect(() => () => formerRemote.dispose())
   for (const { ctx, dir } of [winner, former]) {
     await ctx.plugin(Brakes)
     await ctx.plugin(router, { dataDir: dir })

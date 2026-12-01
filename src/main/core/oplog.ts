@@ -108,7 +108,7 @@ const pause = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 
 export const OPLOG_REFUSAL_REASONS = [
   'malformed', 'unsigned', 'badSignature', 'ownChange', 'sequenceUsed', 'baseScope', 'staleTaskWrite', 'staleClaim', 'batchLimit',
-  'untrustedMarker',
+  'untrustedMarker', 'notShared',
 ] as const
 type RefusalReason = typeof OPLOG_REFUSAL_REASONS[number]
 type RefusalCounts = Partial<Record<RefusalReason | 'unreported', number>>
@@ -120,7 +120,7 @@ export interface ApplyReport {
   known: number
   /** An earlier change from the same node is missing; they come again in a later sync. */
   waiting: number
-  /** Malformed, unauthenticated, claiming to come from this node, or out of date. */
+  /** Unauthorized, malformed, unauthenticated, claiming to come from this node, or out of date. */
   refused: number
   refusedBy?: RefusalCounts
   conflicts: number

@@ -49,13 +49,11 @@ const tempDir = (): string => {
   return dir
 }
 
-interface Machine { ctx: Context; dataDir: string; remote: RemoteAccess; port: number }
+interface Machine { ctx: Context; dataDir: string; remote?: RemoteAccess; port: number }
 const machines: Machine[] = []
 
 async function machine(serve: boolean, dataDir = tempDir()): Promise<Machine> {
   const ctx = new Context()
-  const port = await freePort()
-  const remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
   await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
   await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
   await ctx.plugin(Orgs, { dataDir })
@@ -65,8 +63,11 @@ async function machine(serve: boolean, dataDir = tempDir()): Promise<Machine> {
   await recoverUpdate(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(OplogSync)
-  const made: Machine = { ctx, dataDir, port, remote }
-  if (serve) await remote.enable()
+  const made: Machine = { ctx, dataDir, port: await freePort() }
+  if (serve) {
+    made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: made.port })
+    await made.remote.enable()
+  }
   machines.push(made)
   return made
 }
@@ -76,21 +77,10 @@ async function until(check: () => boolean): Promise<void> {
   if (!check()) throw new Error('timed out waiting')
 }
 
-async function receivingMachine(source: Machine, grant: 'full' | 'see' | 'none' = 'full'): Promise<Machine> {
-  const dataDir = tempDir()
-  const { id, name } = source.ctx.nodes.self()
-  const device = grant === 'none' ? undefined : legacyComputer(dataDir, name, id)
-  const receiver = await machine(false, dataDir)
-  if (grant === 'see' && device !== undefined) {
-    receiver.remote.setLinkPermission(device.deviceId, { agents: 'all', projects: 'all', may: ['see state'] })
-  }
-  return receiver
-}
-
 /** A laptop linked to a home node, with the first sync done. */
-async function pair(grant?: 'full' | 'see' | 'none'): Promise<{ laptop: Machine; home: Machine; homeId: string }> {
+async function pair(): Promise<{ laptop: Machine; home: Machine; homeId: string }> {
   const home = await machine(true)
-  const laptop = await receivingMachine(home, grant)
+  const laptop = await machine(false)
   const node = await linkComputers(laptop.ctx.nodes, home.remote!)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   await laptop.ctx.oplogSync.sync(node.id)
@@ -106,19 +96,51 @@ afterEach(async () => {
 })
 
 it.each([
-  { grant: 'see', label: 'a see-only grant', applied: 0, refused: 1 },
-  { grant: 'none', label: 'no grant', applied: 0, refused: 1 },
-  { grant: 'full', label: 'a full grant', applied: 1, refused: 0 },
-] as const)('applies $applied pulled changes when the sender has $label here', async ({ grant, applied, refused }) => {
-  const { home, laptop, homeId } = await pair(grant)
+  { link: 'an own-computer link with no incoming grant', may: undefined, allowed: true },
+  { link: 'an own-computer link with a see-only incoming grant', may: ['see state'], allowed: false },
+  { link: 'a full incoming grant', may: LINK_ACTIONS, allowed: true },
+] as const)('applies pulled changes from $link when allowed is $allowed', async ({ may, allowed }) => {
+  const { home, laptop, homeId } = await pair()
+  if (may !== undefined) {
+    linkGrants.set(laptop.ctx.root, nodeId => nodeId === homeId
+      ? { agents: 'all', projects: 'all', may: [...may], givenAt: Date.now(), givenBy: 'person', completed: 0 } : undefined)
+  } else {
+    expect(linkGrants.get(laptop.ctx.root)?.(homeId)).toBeUndefined()
+    expect(markersFrom(laptop.ctx, homeId, 'global')).toBe('own')
+  }
   const scope = 'global'
   const fields = { text: 'From the computer we dialed' }
   const [op] = home.ctx.oplog.write(scope, 'note', 'pulled', fields)
   const before = laptop.ctx.oplog.vector(scope)
 
-  await expect(laptop.ctx.oplogSync.sync(homeId, [scope])).resolves.toMatchObject([{ scope, pulled: { applied, refused } }])
-  expect(laptop.ctx.oplog.get(scope, 'note', 'pulled')).toEqual(applied ? fields : undefined)
-  expect(laptop.ctx.oplog.vector(scope)).toEqual(applied ? { ...before, [homeId]: op!.seq } : before)
+  const pulled = allowed ? { applied: 1, refused: 0 } : { applied: 0, refused: 1, refusedBy: { notShared: 1 } }
+  await expect(laptop.ctx.oplogSync.sync(homeId, [scope])).resolves.toMatchObject([{ scope, pulled }])
+  expect(laptop.ctx.oplog.get(scope, 'note', 'pulled')).toEqual(allowed ? fields : undefined)
+  expect(laptop.ctx.oplog.vector(scope)).toEqual(allowed ? { ...before, [homeId]: op!.seq } : before)
+})
+
+it('pulls a project through a one-way read-only link after saving its lender', async () => {
+  const { home, laptop, homeId } = await pair()
+  const project = home.ctx.projects.create({ orgId: home.ctx.orgs.active(), name: 'Lent project' })
+  laptop.ctx.projects.adopt(project)
+  const scope = `project:${project.id}`
+  const remote = home.remote!
+  remote.setLinkPermission(remote.status().devices[0]!.id, { agents: 'all', projects: [project.id], may: ['see state'] })
+  await until(() => laptop.ctx.nodes.sharingFrom(homeId)?.syncWrites === false)
+  expect(laptop.ctx.nodes.takesOplogCheckpointsFrom(homeId)).toBe(false)
+  expect(linkGrants.get(laptop.ctx.root)?.(homeId)).toBeUndefined()
+  const note = { text: 'From the project lender' }
+  home.ctx.oplog.write(scope, 'note', 'lent', note)
+
+  await expect(laptop.ctx.oplogSync.sync(homeId, [scope])).resolves.toMatchObject([
+    { scope, pulled: { applied: 0, refusedBy: { notShared: expect.any(Number) } } },
+  ])
+  expect(laptop.ctx.oplog.get(scope, 'note', 'lent')).toBeUndefined()
+
+  laptop.ctx.projects.adopt(project, homeId)
+  expect(markersFrom(laptop.ctx, homeId, scope)).toBe('lender')
+  await expect(laptop.ctx.oplogSync.refreshProject(project.id)).resolves.toBe(homeId)
+  expect(laptop.ctx.oplog.get(scope, 'note', 'lent')).toEqual(note)
 })
 
 it('catching up an offline laptop after 40 days sends current values and keeps unacknowledged history on the source', async () => {
@@ -304,8 +326,8 @@ it.runIf(process.env.PERKOS_SYNC_BENCHMARK === '1')('measures loopback oplog syn
 
   for (const links of [1, 4]) {
     while (peers.length < links) {
-      const peer = await receivingMachine(home)
-      peer.ctx.projects.adopt(project)
+      const peer = await machine(false)
+      peer.ctx.projects.adopt(project, hostId)
       // Keep scheduled passes from competing with the explicit syncs for operations.
       const syncService = peer.ctx.oplogSync as unknown as { schedule: () => void }
       vi.spyOn(syncService, 'schedule').mockImplementation(() => {})
@@ -508,7 +530,7 @@ describe('shared data between two nodes', () => {
   it('passes a change over a third computer with its author’s original proof intact', async () => {
     const relay = await machine(true)
     const author = await machine(false)
-    const receiver = await receivingMachine(relay)
+    const receiver = await machine(false)
     for (const { ctx } of [relay, author, receiver]) {
       vi.spyOn(ctx.oplogSync as unknown as { schedule: () => void }, 'schedule').mockImplementation(() => {})
     }

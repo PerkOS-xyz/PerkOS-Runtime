@@ -97,16 +97,29 @@ class LinkDoesNotShare extends Error {
  */
 export function markersFrom(ctx: Context, nodeId: string, scope: string): MarkerSource {
   const grant = linkGrants.get(ctx.root)?.(nodeId)
-  if (grant !== undefined && ownComputerLink(grant)) return 'own'
-  return lentBy(ctx, nodeId, scope) ? 'lender' : 'author'
+  if ((grant !== undefined && ownComputerLink(grant) && ctx.nodes.sharingFrom?.(nodeId)?.syncWrites !== false)
+    || ctx.nodes.takesOplogCheckpointsFrom?.(nodeId) === true) return 'own'
+  return (grant === undefined || fullShare(grant)) && savedLender(ctx, nodeId, scope) ? 'lender' : 'author'
+}
+
+function savedLender(ctx: Context, nodeId: string, scope: string): boolean {
+  const project = scopeProject(scope)
+  return project !== undefined && ctx.get('projects')?.lender?.(project) === nodeId
 }
 
 /** Whether `nodeId` is the saved lender of the project of `scope` and still has a full grant here. */
 export function lentBy(ctx: Context, nodeId: string, scope: string): boolean {
-  const project = scopeProject(scope)
-  if (project === undefined || ctx.get('projects')?.lender?.(project) !== nodeId) return false
   const grant = linkGrants.get(ctx.root)?.(nodeId)
-  return grant !== undefined && fullShare(grant)
+  return grant !== undefined && fullShare(grant) && savedLender(ctx, nodeId, scope)
+}
+
+function allowsOplogPull(ctx: Context, nodeId: string, scope: string): boolean {
+  const projects = ctx.get('projects')
+  if (projects !== undefined && !isSharedScope(scope, projects)) return false
+  const grant = linkGrants.get(ctx.root)?.(nodeId)
+  if (grant !== undefined) return allowsOplogPush(ctx, grant, scope)
+  // A one-way link has no incoming grant. Use the trust saved on this computer.
+  return ctx.nodes.takesOplogCheckpointsFrom?.(nodeId) === true || savedLender(ctx, nodeId, scope)
 }
 
 /** The catch-up problem to tell the person when a link sent markers this computer may not take from it. */
@@ -140,10 +153,8 @@ export async function pullOps(
     const ops = Array.isArray(batch) ? batch : checkpointOps(batch)
     if (ops === undefined) break
     // The local grant may have changed while the read was in flight.
-    const grant = linkGrants.get(ctx.root)?.(nodeId)
-    const projects = ctx.get('projects')
-    if (!allowsOplogPush(ctx, grant, scope) || (projects !== undefined && !isSharedScope(scope, projects))) {
-      if (ops.length > 0) add(total, { refused: ops.length })
+    if (!allowsOplogPull(ctx, nodeId, scope)) {
+      add(total, { refused: ops.length, refusedBy: { notShared: ops.length } })
       break
     }
     const markers = Array.isArray(batch) ? undefined : markersFrom(ctx, nodeId, scope)
@@ -229,9 +240,8 @@ export class OplogSync extends Service {
     return Promise.any(online.map(async ({ id }) => {
       const call = async (method: string, args: unknown[]) => {
         const share = this.ctx.nodes.sharingFrom(id)
-        const grant = linkGrants.get(this.ctx.root)?.(id)
-        if (!isSharedScope(scope, this.ctx.projects) || !readsScope(share, scope)
-          || (share !== undefined && share.agents !== 'all') || !allowsOplogPush(this.ctx, grant, scope)) {
+        if (!readsScope(share, scope) || (share !== undefined && share.agents !== 'all')
+          || !allowsOplogPull(this.ctx, id, scope)) {
           throw new LinkDoesNotShare()
         }
         return this.ctx.nodes.call(id, method, args, BY_ITSELF)
@@ -244,6 +254,7 @@ export class OplogSync extends Service {
         if (!Array.isArray(batch) && checkpointOps(batch) === undefined) throw new Error('The link did not return a project log.')
         return batch
       }, (ops, markers) => this.ctx.oplog.apply(scope, ops, id, markers))
+      if (taken.refusedBy?.notShared) throw new LinkDoesNotShare()
       if (!coversVector(this.ctx.oplog.vector(scope), target) || !this.ctx.nodes.onlineIds().includes(id)) {
         throw untrustedMarkers(taken) ?? new Error('The project log did not catch up over this link.')
       }
