@@ -27,7 +27,8 @@ beforeEach(() => {
   // The core keeps a name without the spaces around it.
   update = vi.fn(async patch => ({ name: 'Ana', introduced: false, ...patch, ...(patch.name === undefined ? {} : { name: patch.name.trim() }) }))
   window.perkos = {
-    nodes: { self: async () => ({ id: 'n1', name: 'Ana MacBook' }), rename, builderLimit: async () => 'auto' },
+    nodes: { self: async () => ({ id: 'n1', name: 'Ana MacBook' }), rename, builderLimit: async () => 'auto',
+      workFolder: async () => ({ path: '/data', defaultPath: '/data', available: true, disks: [] }) },
     router: { takes: async () => false },
     profile: { update },
     onEvent: fn => { listeners.push(fn); return () => {} },

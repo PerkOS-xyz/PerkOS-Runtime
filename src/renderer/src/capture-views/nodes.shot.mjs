@@ -80,6 +80,23 @@ async function prepareWaiting({ contents }) {
   })`)
 }
 
+async function prepareUnlinkCleanup({ contents }) {
+  await contents.executeJavaScript(`(async () => {
+    const paint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+    const unlink = document.querySelector('button[title="End the link with Linux workstation"]')
+    if (!unlink) throw new Error('Computer unlink control is missing')
+    unlink.click()
+    await paint()
+    const confirm = [...document.querySelectorAll('[role="alertdialog"] button')].find(button => button.textContent.trim() === 'Unlink')
+    if (!confirm) throw new Error('Computer unlink confirmation is missing')
+    confirm.click()
+    await paint()
+    if (!document.querySelector('[role="alertdialog"] ul')?.textContent.includes('Release checklist')) {
+      throw new Error('Unlink cleanup card is missing')
+    }
+  })()`)
+}
+
 export default [
   { name: 'nodes', component: 'ShotNodes' },
   { name: 'nodes-builder-room', component: 'ShotNodes', query: { shot: 'nodes', builderRoom: 'true' } },
@@ -88,5 +105,6 @@ export default [
   { name: 'nodes-update-all', component: 'ShotNodes', query: { shot: 'nodes', updateReport: 'true' }, prepare: prepareUpdateReport, paint: true },
   { name: 'nodes-update-planned', component: 'ShotNodes', query: { shot: 'nodes', updateBatch: 'planned' } },
   { name: 'nodes-update-draining', component: 'ShotNodes', query: { shot: 'nodes', updateBatch: 'draining' } },
+  { name: 'nodes-unlink-cleanup', component: 'ShotNodes', query: { shot: 'nodes', unlinkCleanup: 'true' }, prepare: prepareUnlinkCleanup, paint: true },
   { name: 'nodes-map', component: 'ShotNodesMap', check, paint: true },
 ]

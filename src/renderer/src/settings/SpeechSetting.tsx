@@ -1,7 +1,8 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { useEffect, useEffectEvent, useState, useSyncExternalStore } from 'react'
 import { DOWNLOAD_PAUSED, type SpeechStatus } from '../../../shared/speech'
 import { setVoiceLive, voiceLive, watchVoiceLive } from '../chat/voice-settings'
 import { SettingRow, SettingSwitch } from './SettingControls'
+import { BOARD_POLL_MS } from '../work/activity-store'
 
 /** Whether this window can hear: the app's own window can, a paired phone or browser cannot, and has no Voice section. */
 export const hasVoice = (): boolean => typeof window !== 'undefined' && window.runtimeSpeech !== undefined
@@ -19,19 +20,17 @@ export function SpeechSetting() {
   const [asked, setAsked] = useState(false)
   const read = (): Promise<void> => api === undefined ? Promise.resolve() : api.status().then(setStatus)
   const run = (work: () => Promise<void>): void => { setError(''); void work().then(read).catch(failure => setError(failure instanceof Error ? failure.message : String(failure))) }
-  // Read again while the page is open: a download started from the microphone changes what is true here.
+  const downloading = asked || status?.progress !== undefined
+  const poll = useEffectEvent(() => { void read().catch(() => {}) })
   useEffect(() => {
     run(async () => {})
-    const timer = window.setInterval(() => { void read().catch(() => {}) }, 2000)
-    return () => window.clearInterval(timer)
   }, [])
-  const downloading = asked || status?.progress !== undefined
-  // A download is read more often, so its number moves.
+  // When idle, check for a download started from the microphone. During a download, follow progress.
   useEffect(() => {
-    if (!downloading) return
-    const timer = window.setInterval(() => { void read().catch(() => {}) }, 400)
+    if (api === undefined) return
+    const timer = window.setInterval(poll, downloading ? 400 : BOARD_POLL_MS)
     return () => window.clearInterval(timer)
-  }, [downloading])
+  }, [api, downloading])
   if (!api) return null
   const download = (): void => {
     setError('')
