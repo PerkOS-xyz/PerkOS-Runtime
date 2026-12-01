@@ -76,11 +76,29 @@ it('reports builder capability failures and only picks builders that can edit an
     const status = ctx.router.status()
     expect(status.builders).toMatchObject([{ id: builder.id, free: false, buildAccessNotice: reason }])
     expect(status.projects[project.id]?.builders).toEqual([])
+    expect(status.projects[project.id]?.accessFailures).toEqual({ [builder.id]: reason })
     expect(ctx.router.pick(task)).toBeUndefined()
   }
   ctx.bots.saveAccessCheck(builder.id, { at: Date.now(), folderReady: true, passed })
   expect(ctx.router.status().projects[project.id]?.builders).toEqual([builder.id])
   expect(ctx.router.pick(task)?.builder.id).toBe(builder.id)
+})
+
+it('reports a refusal only on the affected project while keeping the builder free elsewhere', async () => {
+  await core()
+  const builder = ctx.bots.create({ ...agent, name: 'Builder' })
+  const orgId = ctx.orgs.active()
+  const blocked = projectWithCheckout(ctx, dataDir, { orgId, name: 'Refused here' })
+  const other = projectWithCheckout(ctx, dataDir, { orgId, name: 'Available here' })
+  ctx.bots.observeCommand(builder.id, 'denied', blocked.id)
+  ctx.bots.observeCommand(builder.id, 'ran', other.id)
+  const status = ctx.router.status()
+  expect(status.builders).toMatchObject([{ id: builder.id, free: true }])
+  expect(status.projects[blocked.id]).toMatchObject({
+    builders: [], accessFailures: { [builder.id]: 'Permission to run commands was denied.' },
+  })
+  expect(status.projects[other.id]?.builders).toEqual([builder.id])
+  expect(status.projects[other.id]?.accessFailures).toBeUndefined()
 })
 
 it.each([[false, true], [true, true], [false, false]])('handles an incompatible assignment with router moves %s and a replacement %s', async (moves, replacement) => {

@@ -73,23 +73,74 @@ afterEach(() => {
 })
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
+const openUnlink = () => act(async () => container.querySelector('button[title="End the link with Studio Mac"]').click())
+const unlinkDialog = () => container.querySelector('[role="alertdialog"]')
+const unlinkButton = label => [...unlinkDialog().querySelectorAll('button')].find(item => item.textContent.trim() === label)
+const chooseUnlink = label => act(async () => unlinkButton(label).click())
+const cleanupOffer = {
+  notes: [{ id: 'schedule', scopeId: 'global', scope: 'Global', title: 'Studio schedule' }],
+  syncHistory: true, revision: 'cleanup-revision',
+}
 
 it.each([false, true])('lets the person choose whether unlinking removes synced notes (%s)', async removeNotes => {
-  const unlink = vi.fn().mockResolvedValue(undefined)
+  vi.useFakeTimers()
+  const unlink = vi.fn().mockResolvedValue(cleanupOffer)
+  const cleanUnlinkedKnowledge = vi.fn().mockResolvedValue(undefined)
   window.perkos.nodes.unlink = unlink
+  window.perkos.nodes.cleanUnlinkedKnowledge = cleanUnlinkedKnowledge
   await render()
-  const open = () => act(async () => container.querySelector('button[title="End the link with Studio Mac"]').click())
-  const dialog = () => container.querySelector('[role="alertdialog"]')
-  await open()
-  expect(dialog().textContent).toContain('Unlink Studio Mac?')
-  const choose = label => act(async () => [...dialog().querySelectorAll('button')].find(item => item.textContent === label).click())
-  await choose('Cancel')
-  expect(dialog()).toBeNull()
+  await openUnlink()
+  expect(unlinkDialog().textContent).toContain('Unlink Studio Mac?')
+  await chooseUnlink('Cancel')
+  expect(unlinkDialog()).toBeNull()
   expect(unlink).not.toHaveBeenCalled()
-  await open()
-  await choose(removeNotes ? 'Unlink and remove notes' : 'Unlink and keep notes')
-  expect(unlink).toHaveBeenCalledExactlyOnceWith('studio', removeNotes)
-  expect(dialog()).toBeNull()
+  await openUnlink()
+  const actions = unlinkButton('Unlink').parentElement
+  await chooseUnlink('Unlink')
+  expect(unlink).toHaveBeenCalledExactlyOnceWith('studio')
+  expect(unlinkDialog().querySelector('h2').textContent).toBe('Studio Mac was unlinked')
+  expect([...unlinkDialog().querySelectorAll('li')].map(item => item.textContent)).toEqual([
+    'Studio schedule · Global', 'Saved sync history for Studio Mac, including sync copies used only by that computer',
+  ])
+  expect(actions.lastElementChild).toBe(unlinkButton('Keep everything'))
+  expect(actions.contains(unlinkButton('Remove from this computer'))).toBe(false)
+  expect(unlinkButton('Remove from this computer').disabled).toBe(true)
+  await chooseUnlink('Remove from this computer')
+  await act(async () => vi.advanceTimersByTimeAsync(499))
+  await chooseUnlink('Remove from this computer')
+  expect(cleanUnlinkedKnowledge).not.toHaveBeenCalled()
+  await act(async () => vi.advanceTimersByTimeAsync(1))
+  expect(unlinkButton('Remove from this computer').disabled).toBe(false)
+  await chooseUnlink(removeNotes ? 'Remove from this computer' : 'Keep everything')
+  if (removeNotes) expect(cleanUnlinkedKnowledge).toHaveBeenCalledExactlyOnceWith('studio', 'cleanup-revision')
+  else expect(cleanUnlinkedKnowledge).not.toHaveBeenCalled()
+  expect(unlinkDialog()).toBeNull()
+})
+
+it('shows the successful unlink when the cleanup list is unavailable', async () => {
+  window.perkos.nodes.unlink = vi.fn().mockResolvedValue({ notes: [], syncHistory: false, revision: '', unavailable: true })
+  await render()
+  await openUnlink()
+  await chooseUnlink('Unlink')
+  expect(unlinkDialog().querySelector('h2').textContent).toBe('Studio Mac was unlinked')
+  expect(unlinkDialog().textContent).toContain('The list of notes and sync history to remove is unavailable.')
+  expect(unlinkButton('Remove from this computer')).toBeUndefined()
+  await chooseUnlink('Keep everything')
+  expect(unlinkDialog()).toBeNull()
+})
+
+it('keeps the cleanup dialog open and reports that a relink prevented removal', async () => {
+  vi.useFakeTimers()
+  const message = 'This computer is linked again; nothing was removed.'
+  window.perkos.nodes.unlink = vi.fn().mockResolvedValue(cleanupOffer)
+  window.perkos.nodes.cleanUnlinkedKnowledge = vi.fn().mockRejectedValue(new Error(message))
+  await render()
+  await openUnlink()
+  await chooseUnlink('Unlink')
+  await act(async () => vi.advanceTimersByTimeAsync(500))
+  await chooseUnlink('Remove from this computer')
+  expect(unlinkDialog().querySelector('[role="alert"]').textContent).toBe(message)
+  expect(unlinkDialog().textContent).toContain('Studio schedule')
 })
 
 it.each(['list', 'map'])('lists computers still sending unsigned changes in %s mode', async mode => {
@@ -164,6 +215,19 @@ it.each(['list', 'map'])('shows link encryption and an identity mismatch in %s m
   expect(container.textContent).toContain('Encrypted connection')
   expect(container.textContent).toContain('Not encrypted yet: update Laptop')
   expect(container.textContent).toContain('This is not the computer you linked')
+})
+
+it.each(['list', 'map'])('shows when a linked computer\'s encryption key changed in %s mode', async mode => {
+  localStorage.setItem('perkos.nodes.mode', mode)
+  const at = Date.UTC(2026, 10, 30, 12)
+  await act(async () => root.render(<NodesView nodes={[
+    { ...nodes[0], encrypted: true, encryptionKeyChanged: { at, from: 'AAAA-BBBB-CCCC-DDDD', to: '1111-2222-3333-4444' } },
+    { ...nodes[1], encrypted: true },
+  ]} teams={teams} onChat={() => {}} />))
+  if (mode === 'map') await act(async () => container.querySelector(`input[value="${nodes[0].id}"]`)?.click())
+  const line = `Encryption key changed on ${new Date(at).toLocaleString()}: AAAA-BBBB-CCCC-DDDD to 1111-2222-3333-4444`
+  expect(container.textContent).toContain(line)
+  expect(container.textContent.split('Encryption key changed').length).toBe(2)
 })
 
 it.each(['list', 'map'])('shows the confirmed linked builder limit in %s mode', async mode => {
@@ -460,7 +524,7 @@ it('reads the overview on open and every 15 seconds until Nodes closes', async (
 
 it('keeps Nodes unchanged when the router plugin is off', async () => {
   await render()
-  const markup = () => container.innerHTML.replace(/id="_r_\w+_"/g, '')
+  const markup = () => container.innerHTML.replace(/(?:id|aria-describedby)="_r_\w+_"/g, '')
   const original = markup()
   await act(async () => root.render(null))
   window.perkos.router = { overview: vi.fn().mockResolvedValue({ projects: [], statuses: {}, decisionsLastHour: 0 }) }
@@ -485,6 +549,88 @@ function loadSample({ cpu = 32, memoryFreePercent = 78, perCore = 0.25, limits, 
   }
   return { latest, series: [latest] }
 }
+
+function diskSample(free, count) {
+  const load = loadSample()
+  Object.assign(load.latest, {
+    diskFreeBytes: free * 1e9, diskTotalBytes: 200e9,
+    diskUsage: { worktrees: count, worktreesBytes: 8e9, databaseBytes: 40e6, backupsBytes: 2e9, temporaryBytes: 500e6 },
+  })
+  return load
+}
+
+it('shows free disk, the PerkOS breakdown and read-only cleanup status on linked cards', async () => {
+  vi.useFakeTimers()
+  window.perkos.nodes.cleanupStatus = async () => null
+  const cleanupStatus = vi.fn().mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(new Error('The linked call timed out.'))
+    .mockResolvedValue({ status: 'done', freedBytes: 300e6 })
+  const invoke = call.getMockImplementation()
+  call.mockImplementation((id, method, args) => method === 'nodes.cleanupStatus'
+    ? cleanupStatus() : invoke(id, method, args))
+  const loads = { local: diskSample(60, 5), linked: { studio: diskSample(22, 18) } }
+  await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={loads} onChat={() => {}} />))
+  const disk = name => container.querySelector(`[aria-label="${name}"] [aria-label="Disk use"]`)
+  expect(disk('This computer').textContent).toContain('60.0 GB free (30.0%)')
+  expect(disk('This computer').textContent).toContain('PerkOS uses 10.5 GB')
+  expect(disk('This computer').textContent).toContain('Task folders5 · 8 GB')
+  const studio = disk('Studio Mac')
+  expect(studio.textContent).toContain('22.0 GB free (11.0%)')
+  expect([...studio.querySelectorAll('dl > div')].map(row => [row.querySelector('dt').textContent, row.querySelector('dd').textContent]))
+    .toEqual([['Task folders', '18 · 8 GB'], ['Database', '40 MB'], ['Database copies', '2 GB'], ['Temporary copies', '500 MB']])
+  expect(studio.querySelector('button')).toBeNull()
+  expect(studio.textContent).toContain('Run Clean up now in PerkOS Runtime on that computer')
+  expect(studio.querySelector('[role="status"]')).toBeNull()
+  await act(async () => vi.advanceTimersByTimeAsync(10_000))
+  expect(cleanupStatus).toHaveBeenCalledTimes(2)
+  expect(studio.querySelector('[role="status"]')).toBeNull()
+  await act(async () => vi.advanceTimersByTimeAsync(10_000))
+  expect(studio.querySelector('[role="status"]').textContent).toBe('300 MB freed.')
+  expect(call).toHaveBeenCalledWith('studio', 'nodes.cleanupStatus', [])
+  expect(disk('Laptop').textContent).toContain('Free disk space unavailable')
+  expect(call.mock.calls.some(([, method]) => method === 'nodes.cleanUp')).toBe(false)
+})
+
+it.each(['Unknown call nodes.cleanupStatus.', 'This computer is not allowed to see state here.'])(
+  'stops polling linked cleanup status after %s', async message => {
+    vi.useFakeTimers()
+    window.perkos.nodes.cleanupStatus = async () => null
+    const cleanupStatus = vi.fn().mockRejectedValue(new Error(message))
+    const invoke = call.getMockImplementation()
+    call.mockImplementation((id, method, args) => method === 'nodes.cleanupStatus' ? cleanupStatus() : invoke(id, method, args))
+    await render()
+    await act(async () => vi.advanceTimersByTimeAsync(30_000))
+    expect(cleanupStatus).toHaveBeenCalledOnce()
+  },
+)
+
+it('starts cleanup from the local window and displays the reported space freed', async () => {
+  vi.useFakeTimers()
+  let running = false
+  let done = false
+  const cleanUp = vi.fn(async () => {
+    running = true
+    return { status: 'running' }
+  })
+  window.perkos.nodes.cleanUp = cleanUp
+  const cleanupStatus = vi.fn(async () => done ? { status: 'done', freedBytes: 200e6 } : running ? { status: 'running' } : null)
+  window.perkos.nodes.cleanupStatus = cleanupStatus
+  await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={{ linked: {} }} onChat={() => {}} />))
+  const disk = container.querySelector('[aria-label="This computer"] [aria-label="Disk use"]')
+  const button = disk.querySelector('button')
+  await act(async () => button.click())
+  expect(cleanUp).toHaveBeenCalledOnce()
+  expect(disk.querySelector('[role="status"]').textContent).toBe('Cleaning up…')
+  expect(button.disabled).toBe(true)
+  done = true
+  cleanupStatus.mockRejectedValueOnce(new Error('Cleanup status timed out.'))
+  await act(async () => vi.advanceTimersByTimeAsync(10_000))
+  expect(disk.querySelector('[role="alert"]').textContent).toBe('Cleanup status timed out.')
+  await act(async () => vi.advanceTimersByTimeAsync(10_000))
+  expect(disk.querySelector('[role="status"]').textContent).toBe('200 MB freed.')
+  expect(disk.querySelector('[role="alert"]')).toBeNull()
+  expect(button.disabled).toBe(false)
+})
 
 it.each([
   [59, 41, 0.59, 'room'],
@@ -537,12 +683,16 @@ it('shows plain No data for missing samples and offline computers with cached sa
 it('shows the selected computer’s gauges on the map', async () => {
   localStorage.setItem('perkos.nodes.mode', 'map')
   window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
-  const loads = { local: loadSample(), linked: { studio: loadSample({ cpu: 95 }) } }
+  const loads = { local: diskSample(60, 5), linked: { studio: diskSample(22, 18) } }
+  loads.linked.studio.latest.cpuBusy = 95
   await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={loads} onChat={() => {}} />))
   const cpu = () => container.querySelector('.netmap-panel [aria-label="CPU"]')
+  const disk = () => container.querySelector('.netmap-panel [aria-label="Disk use"]').textContent
   expect(cpu().getAttribute('aria-valuetext')).toBe('32%')
+  expect(disk()).toContain('60.0 GB free')
   await act(async () => container.querySelector('.netmap-card input[value="studio"]').click())
   expect(cpu().getAttribute('aria-valuetext')).toBe('95%')
+  expect(disk()).toContain('22.0 GB free')
 })
 
 it('subscribes only while Nodes is mounted and updates load panels in place', async () => {

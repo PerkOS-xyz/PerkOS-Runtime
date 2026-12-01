@@ -3,8 +3,7 @@ import type { ComputerVersion } from '../shared/contract'
 import { LINK_ACTIONS, type CoreEvent, type ChatMessage, type InboxProposal, type KnowledgeScope, type HomeSummary, type Bot, type LinkShare, type WorkState, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
 import { projectChatId, sparkyChatId, sparkyChatProject } from '../shared/chats'
 import { PERSON_APPROVALS, VIEW_CALLS } from './api'
-import { PROJECT, scopeProject } from './core/board'
-import { MAX_BATCH } from './core/oplog'
+import { scopeProject } from './core/board'
 import { MAIN_TEST_CALL } from './core/main-test-call'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_REVIEW } from '../shared/sparky-proposal'
@@ -49,26 +48,6 @@ export const REACH_NEEDS_WINDOW = 'Confirm this change in the PerkOS window on t
 export interface LinkReachChange {
   summary: string
   detail?: string
-}
-
-/** Find unseen allowed-command changes in an incoming oplog.apply call. */
-export function sharedReachChange(ctx: Context, scope: string, ops: readonly unknown[], sender: string): LinkReachChange | undefined {
-  const projectId = scopeProject(scope)
-  if (projectId === undefined) return undefined
-  const vector = ctx.oplog.vector(scope)
-  const changes = ops.slice(0, MAX_BATCH).filter(op => {
-    if (field(op, 'entity') !== PROJECT || field(op, 'field') !== 'allow' || field(op, 'entityId') !== projectId || field(op, 'scope') !== scope) return false
-    const node = field(op, 'node'), seq = field(op, 'seq')
-    const signature = field(op, 'signature')
-    // The log refuses unsigned records sent by anyone other than their author.
-    return typeof node === 'string' && (signature === undefined ? node === sender : typeof signature === 'string' && signature.length > 0)
-      && typeof seq === 'number' && Number.isSafeInteger(seq) && seq > (Object.hasOwn(vector, node) ? vector[node]! : 0)
-  })
-  if (changes.length === 0) return undefined
-  return {
-    summary: `Change the allowed commands for ${JSON.stringify(ctx.projects.project(projectId)?.name ?? projectId)} through sync?`,
-    detail: changes.map(op => JSON.stringify(field(op, 'value')) ?? '[]').join('\n'),
-  }
 }
 
 function visibleBots(permission: LinkPermission, bots: Bot[]): Bot[] {
@@ -248,6 +227,7 @@ type CallRule = { action: string; allowed: boolean; filter?: (result: unknown) =
 
 /** Authorize the actual call before selecting handlers based on the caller's identity. */
 export function linkCall(ctx: Context, permission: LinkPermission, method: string, args: unknown[], ended = permissionEnd(permission)): CallRule {
+  if (method === 'nodes.cleanUp') return { action: 'clean up this computer', allowed: false }
   if (method === 'tasks.confirmSplit') return { action: approve, allowed: false }
   const action = PERSON_APPROVALS.has(method) ? approve : byMethod.get(method)
     ?? (VIEW_CALLS.has(method) || unscoped.has(method) || syncReads.has(method) ? see : settings)

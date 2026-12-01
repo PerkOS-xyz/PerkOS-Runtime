@@ -1,5 +1,6 @@
 import type { ConnectionView, CoreEvent, NodeLoadSample, PerkosApi, Profile, RuntimeStatus } from '../../shared/contract'
 import { DEFAULT_NOTICE_PREFS } from '../../shared/notice-prefs'
+import { DEFAULT_TRUSTED_ROUTES } from '../../shared/model-choice'
 import type { SpeechApi } from '../../shared/speech'
 import { SettingsView } from './settings/SettingsView'
 
@@ -82,6 +83,13 @@ if (shotSettingsTab !== undefined && !window.perkos) {
         } : {}),
       }),
       builderLimit: async () => 2,
+      workFolder: async () => ({
+        path: '/Users/studio/Library/Application Support', defaultPath: '/Users/studio/Library/Application Support', available: true,
+        disks: [
+          { path: '/', name: 'Internal disk', internal: true, freeBytes: 36e9, totalBytes: 460e9 },
+          { path: '/Volumes/HD', name: 'HD', internal: false, freeBytes: 1.6e12, totalBytes: 2e12 },
+        ],
+      }),
       watchLoad: async (open: boolean) => {
         if (open) for (const tell of loadListeners) {
           tell({ type: 'nodes/load', local: { latest: load, series: [load], memoryPressure: held }, linked: {} })
@@ -89,7 +97,7 @@ if (shotSettingsTab !== undefined && !window.perkos) {
       },
     },
     router: { takes: async () => true },
-    runtimes: { refresh: done },
+    runtimes: { refresh: done, trustedRoutes: async () => [...DEFAULT_TRUSTED_ROUTES] },
     checks: { slots: async () => ({ setting: 'auto', slots: 2, cores: 8, workers: 2 }) },
     account: { status: async () => ({ canSignIn: true, canSignInWithCode: false, signingIn: false }) },
     diagnostics: { report: done },

@@ -5,6 +5,7 @@ import {
   type AgentClient, type AgentConnection, type AgentPermission, type ConnectedAgent,
 } from '../../../shared/agent-setup'
 import type { Project } from '../../../shared/contract'
+import { BOARD_POLL_MS } from '../work/activity-store'
 
 declare global {
   interface Window {
@@ -28,7 +29,7 @@ export function ConnectAgent({ connection, enabled }: { connection: AgentConnect
     }, failure => { if (active) setFeedback(String(failure)) })
     const off = window.perkos.onEvent(event => { if (event.type === 'remote') refresh() })
     refresh()
-    const timer = setInterval(refresh, 5000)
+    const timer = setInterval(refresh, BOARD_POLL_MS)
     return () => { active = false; off(); clearInterval(timer) }
   }, [connection])
 

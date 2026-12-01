@@ -18,7 +18,7 @@ function ago(at: number | undefined): string {
 }
 
 /** What a paired phone or browser may do, as the person chooses it. */
-const SCOPES: ReadonlyArray<[DeviceScope, string]> = [['act', 'Look and act'], ['view', 'Only look'], ['coordinate', 'Coordinate (no approvals)']]
+const SCOPES: ReadonlyArray<[DeviceScope, string]> = [['view', 'Only look'], ['act', 'Look and act'], ['coordinate', 'Coordinate (no approvals)']]
 
 /**
  * Settings, Devices: let the person's phone or another computer reach the
@@ -40,7 +40,11 @@ export function DevicesSection() {
   }, [])
 
   const pairing = status?.pairing !== undefined && status.pairing.expiresAt > now ? status.pairing : undefined
-  const link = pairing === undefined || status?.urls[0] === undefined ? undefined : new URL('/?pair=' + pairing.code, status.urls[0]).href
+  const address = status?.urls[0]
+  const endpoint = address === undefined ? undefined : new URL(address)
+  const fingerprint = status?.fingerprint
+  const link = pairing === undefined || endpoint === undefined || fingerprint === undefined ? undefined
+    : new URL('/?' + new URLSearchParams({ pair: pairing.code, fingerprint }), endpoint).href
   const qr = usePairingQr(link)
   useEffect(() => {
     if (status?.pairing === undefined) return
@@ -83,8 +87,9 @@ export function DevicesSection() {
       <NodeFingerprint value={status.fingerprint} local />
       <div className="devices-switch">
         <div>
-          <b>{status.enabled ? (status.reach === 'local' ? 'Programs on this computer can reach the board' : 'Other devices can reach this computer') : 'Remote access is off'}</b>
-          <span>{status.enabled ? `Listening on port ${status.port}.` : 'Turn it on to pair your phone.'}</span>
+          <b>{status.enabled ? (status.reach === 'local' || address === undefined ? 'Programs on this computer can reach the board' : 'Other devices can reach this computer') : 'Remote access is off'}</b>
+          {status.enabled && endpoint !== undefined && <span>Listening on port {endpoint.port || (endpoint.protocol === 'https:' ? 443 : 80)}.</span>}
+          {!status.enabled && <span>Turn it on to pair your phone.</span>}
         </div>
         <button type="button" className={status.enabled ? 'ghost' : 'primary'} onClick={() => run(status.enabled ? window.perkos.remote.disable : window.perkos.remote.enable)}>
           {status.enabled ? 'Turn off' : 'Turn on'}
@@ -119,7 +124,7 @@ export function DevicesSection() {
                 </div>
               </div>
             )}
-          <p className="devices-warning">New devices can talk to your agents and approve their work. Choose Coordinate (no approvals) for a coordinator program, or Only look for a device that should just watch.</p>
+          <p className="devices-warning">New devices start with Only look. You can change what they may do here after pairing.</p>
         </>
       )}
 

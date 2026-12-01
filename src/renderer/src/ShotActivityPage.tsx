@@ -59,6 +59,7 @@ const usageApi = { usage: { report: async () => usage }, onEvent: () => () => {}
 const health: HealthReport = {
   computers: [{ nodeId: self.id, name: self.name, local: true, online: true, agents: 3, reviewers: ['Reviewer'] }],
   problems: [],
+  taskFolders: { root: '/home/inez/.config/PerkOS Bot/data-worktrees', data: '/home/inez/.config/PerkOS Bot/data', insideData: 2 },
   mainThreadWarnings: [{ at: Date.UTC(2026, 10, 20, 15), op: 'task.read', callsPerMinute: 19_668, secondsPerMinute: 14.2 }],
 }
 

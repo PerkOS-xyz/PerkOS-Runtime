@@ -59,6 +59,7 @@ const download = (model: LocalModel): string => `Download ${model.label} (${size
 
 class BuiltinRuntime implements BotRuntime {
   readonly id = 'builtin'
+  readonly routeClass = 'local' as const
   /** One model answers for the whole computer, whatever model an agent has written on it. */
   readonly oneModel = true
   private install: { controller: AbortController; model: LocalModel; label: string; percent?: number } | undefined
@@ -164,7 +165,7 @@ class BuiltinRuntime implements BotRuntime {
   }
 
   async status(): Promise<RuntimeStatus> {
-    const base = { id: this.id, label: 'Built-in model', where: 'On this computer', local: true, models: [] as string[], defaultModel: '' }
+    const base = { id: this.id, label: 'Built-in model', where: 'On this computer', local: true, routeClass: this.routeClass, models: [] as string[], defaultModel: '' }
     const { platform, arch, memory } = this.computer()
     const reason = unsupportedReason(platform, arch, memory)
     const seen = this.look()
@@ -322,7 +323,7 @@ class BuiltinRuntime implements BotRuntime {
     const server = await this.engine.start(model)
     this.onChange()
     // The engine reports one slot's window, not the shared KV pool.
-    return { id: 'builtin', label: model.label, baseURL: server.baseURL, apiKey: server.apiKey, model: model.id, contextWindow: server.context, maxTokens: 8192 }
+    return { id: this.id, routeClass: this.routeClass, label: model.label, baseURL: server.baseURL, apiKey: server.apiKey, model: model.id, contextWindow: server.context, maxTokens: 8192 }
   }
 
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {

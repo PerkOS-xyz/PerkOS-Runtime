@@ -15,6 +15,8 @@ import type { DeskAction } from '../shared/sparky-status'
 import { deskFromProject } from '../shared/desk-export'
 import { answerFor, checkAnswers, serializeDeskForPublish } from '../shared/desks'
 import { canRetryOwnerMerge } from '../shared/merges'
+import { modelRouteClass } from '../shared/model-choice'
+import { setTrustedRoute, trustedRoutes } from './core/runtimes'
 import { waitingFor } from '../shared/tasks'
 import { readRoutine } from '../shared/routines'
 /**
@@ -41,7 +43,7 @@ import { field } from './core/json'
 import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
 import { updateOutputTail } from './core/auto-update'
 import { MAX_BUILDER_LIMIT } from '../shared/contract'
-import type { Bot, BotDraft, DeviceScope, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
+import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import type {} from './core/account'
 import type {} from './core/listeners'
@@ -50,11 +52,12 @@ import type {} from './core/knowledge-sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
 import { SparkyDesk } from './core/sparky-desk'
-import { grantedTaskChat, guestGrant, linkCall, linkGrants, sharedReachChange, type LinkReachChange } from './link-permission'
+import { grantedTaskChat, guestGrant, linkCall, linkGrants, type LinkReachChange } from './link-permission'
 import { sparkyOf } from '../shared/setup'
 import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type CheckedAction, type SettingCall } from './core/sparky-proposals'
-import { cleanVector } from './core/oplog'
-import { isSharedScope, sharedOps } from './core/oplog-sync'
+import { CHECKPOINT_SYNC, cleanVector, type MarkerSource } from './core/oplog'
+import { checkpointOps, isSharedScope, lentBy, sharedOps } from './core/oplog-sync'
+import { ownComputerLink } from './core/nodes'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
 import { projectScope } from './core/board'
 import { windowErrors } from './core/window-errors'
@@ -99,7 +102,7 @@ export interface ApiHost {
    * @param current - the folder chosen before, if any.
    * @returns the chosen folder, or undefined when they cancel.
    */
-  pickFolder(current: string | undefined): Promise<string | undefined>
+  pickFolder(current: string | undefined, title?: string): Promise<string | undefined>
   /** Open a web link in the person's browser. */
   openExternal(url: string): Promise<void>
   /** Set when the client is another computer with PerkOS Runtime, linked to this one: its node id. */
@@ -152,8 +155,8 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'projects.shareRepository',
-  'projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
+  'projects.shareRepository', 'runtimes.setTrustedRoute', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp',
+  'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
 /**
@@ -231,6 +234,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  * carries against this list.
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
+  'runtimes.trustedRoutes',
   'reports.digest', 'reports.dailyHour', 'recap.seen', 'recap.markSeen',
   'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'health.disk', 'stats.get',
   'desks.list', 'desks.picker', 'desks.get',
@@ -240,7 +244,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'inbox.proposals', 'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'folders.info',
-  'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
+  'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.cleanupStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
   // Not reads, and still looking: which business is open is where the person is looking, asking the models
   // again whether they are ready changes nothing an agent does, and having read Sparky's chat only clears its count.
   'orgs.setActive', 'runtimes.refresh', 'projects.sparky.read',
@@ -504,6 +508,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       detail: instructions || 'Clear the instructions.',
     }
   }
+  const newInstructions = (name: string, input: string): LinkReachChange | undefined => {
+    const instructions = input.trim().slice(0, 8000)
+    return instructions === '' ? undefined : { summary: `Create ${JSON.stringify(name)} with these instructions?`, detail: instructions }
+  }
   // Who is at the far end, when a linked computer says so with its call.
   const behind = host.peer === undefined ? undefined : host.asking
   // A phone or browser paired to this computer, as opposed to its window or a linked computer.
@@ -567,6 +575,13 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     const scope = text(value, 'scope')
     if (!isSharedScope(scope, ctx.projects)) throw new Error('This computer does not share that scope.')
     return scope
+  }
+  // Markers in a pushed checkpoint batch may name any author on this person's own links and from the
+  // computer that lent this one the project; any other link may only send its own.
+  const ownLinkPeer = (): boolean => host.peer !== undefined && ownComputerLink(linkGrants.get(ctx.root)?.(host.peer))
+  const markersOf = (scope: string): MarkerSource => {
+    if (ownLinkPeer()) return 'own'
+    return host.peer !== undefined && lentBy(ctx, host.peer, scope) ? 'lender' : 'author'
   }
   // Which computers this one is linked to is decided at the computer itself, like who can reach it.
   const linksHere = (): void => {
@@ -763,9 +778,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   /** Create an agent here for a coordinator the person let manage agents. */
   const coordinatorCreate = async (value: unknown): Promise<Bot> => {
     const patch = await coordinatorAgentFields(value)
-    const bot = ctx.bots.create({ ...patch, name: patch.name ?? '', role: patch.role ?? '', runtime: patch.runtime ?? '', model: patch.model ?? '', instructions: patch.instructions ?? '' })
-    journalAgent('agent.created', bot, Object.keys(patch), thisComputer())
-    return bot
+    return withLinkReach('bots.create', [value], newInstructions(patch.name ?? '', patch.instructions ?? ''), () => {
+      const bot = ctx.bots.create({ ...patch, name: patch.name ?? '', role: patch.role ?? '', runtime: patch.runtime ?? '', model: patch.model ?? '', instructions: patch.instructions ?? '' })
+      journalAgent('agent.created', bot, Object.keys(patch), thisComputer())
+      return bot
+    })
   }
   /** Edit an agent here for a coordinator the person let manage agents. */
   const coordinatorUpdate = async (id: unknown, value: unknown): Promise<Bot> => {
@@ -1001,14 +1018,25 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const prefs = Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))
       return { ...ctx.profile.setNoticePrefs(prefs), ...webhookPrefs() }
     },
-    'bots.list': () => ctx.bots.list(),
+    'bots.list': () => {
+      const bots = ctx.bots.list()
+      const runtimes = ctx.get?.('runtimes')?.known?.()
+      if (!runtimes?.length) return bots
+      return bots.map(bot => {
+        const routeClass = modelRouteClass(runtimes.find(runtime => runtime.id === bot.runtime), bot.model)
+        return routeClass === undefined ? bot : { ...bot, routeClass }
+      })
+    },
     'bots.checkAccess': (id, projectId) => {
       if (!host.local && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_FROM_A_DEVICE)
       const project = projectId == null ? undefined : projectForAction(projectId)
       if (project && !visibleToCaller(project.id)) throw new Error('That project is unavailable on this link.')
       ctx.work.checkAgentAccess(text(id, 'agent'), project)
     },
-    'bots.create': value => ctx.bots.create(draft(value)),
+    'bots.create': value => {
+      const bot = draft(value)
+      return withLinkReach('bots.create', [value], newInstructions(bot.name, bot.instructions), () => ctx.bots.create(bot))
+    },
     'bots.copy': (id, names) => {
       if (!host.local && behind?.for.kind !== 'person') throw new Error(NOT_FROM_A_DEVICE)
       const copies = ctx.bots.copy(text(id, 'source agent'), names)
@@ -1033,6 +1061,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return ctx.runtimes.act(text(runtimeId, 'runtime'), text(actionId, 'action'))
     },
     'runtimes.refresh': () => ctx.runtimes.refresh(undefined, true),
+    'runtimes.trustedRoutes': () => trustedRoutes(ctx.db.dataDir),
+    'runtimes.setTrustedRoute': (route, trusted) => setTrustedRoute(ctx.db.dataDir, route, trusted),
     'orgs.list': () => ({ orgs: ctx.orgs.list(), activeOrgId: ctx.orgs.active() }),
     'orgs.create': name => ctx.orgs.create(text(name, 'name')),
     'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
@@ -1083,9 +1113,14 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
           ...(folder === undefined ? [] : [`Folder ${JSON.stringify(folder)}`]),
           ...(answers.power['project.access'] === 'full' ? ['Full access'] : []),
           ...(answers.power['project.allow']?.length ? [`Allowed commands ${JSON.stringify(answers.power['project.allow'])}`] : []),
+          ...Object.values(answers.seats).flatMap(answer => {
+            if (!('create' in answer)) return []
+            const instructions = answer.create.instructions?.trim().slice(0, 8000)
+            return instructions ? [`Instructions for ${JSON.stringify(answer.create.name)}:\n${instructions}`] : []
+          }),
         ]
         const reach = details.length === 0 ? undefined : {
-          summary: `Set agent access while creating a project from ${JSON.stringify(desk.name)}?`, detail: details.join('\n'),
+          summary: `Set agent access and instructions while creating a project from ${JSON.stringify(desk.name)}?`, detail: details.join('\n'),
         }
         return withLinkReach('desks.create', [value], reach, () => ctx.desks.create({ ...input, version: desk.version, release: pinnedRelease }))
       })
@@ -1201,7 +1236,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         ...(typeof field(value, 'business') === 'string' ? { business: field(value, 'business') as string } : {}),
         repository: field(value, 'repository'),
         ...(typeof plainFolderHost === 'string' && /^[^:\s]+$/.test(plainFolderHost) ? { plainFolderHost } : {}),
-      })
+      // The lender is the authenticated link that asked, never a field of the request: only a computer this one
+      // gave a full grant may ask (see link-permission), and the window or a coordinator here records none.
+      }, host.peer)
       if (adopted.repository !== undefined && _folder === undefined) ctx.get('sparkyDesk')?.suggestProjectFolder(adopted.id)
       return adopted
     },
@@ -1223,8 +1260,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'projects.folderStart': (id, consent) => {
       const caller = desktopCaller()
       const projectId = text(id, 'project'), token = text(consent, 'folder consent')
-      return withLinkReach('projects.folderStart', [id, consent], {
+      // An unknown consent is refused by the start itself, before anything is set up.
+      const destination = ctx.projects.projectFolderDestination(projectId, token, caller)
+      return withLinkReach('projects.folderStart', [id, consent], destination === undefined ? undefined : {
         summary: `Set up a project folder for ${JSON.stringify(ctx.projects.project(projectId)?.name ?? projectId)}?`,
+        detail: JSON.stringify(destination),
       }, () => ctx.projects.startProjectFolder(projectId, token, caller))
     },
     'projects.folderJob': id => {
@@ -1335,12 +1375,23 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const project = projectForAction(id)
       const list = Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []
       const normalized = [...new Set(list.map(command => command.trim().replace(/\s+/g, ' ')).filter(Boolean))]
-      const reach = JSON.stringify(normalized) === JSON.stringify(project.allow ?? []) ? undefined : {
-        summary: `Change the allowed commands for ${JSON.stringify(project.name)}?`,
-        detail: normalized.length === 0 ? 'Clear the allowed commands.' : normalized.join('\n'),
+      // Only what widens reach is asked about, and the person sees exactly that: the commands not in effect here yet.
+      const inEffect = project.allow ?? []
+      const added = normalized.filter(command => !inEffect.includes(command))
+      const reach = added.length === 0 ? undefined : {
+        summary: `Add ${added.length === 1 ? 'this command' : `these ${added.length} commands`} to the allowed commands for ${JSON.stringify(project.name)}?`,
+        detail: added.join('\n'),
       }
       return withLinkReach('projects.setAllowed', [id, commands], reach, () => ctx.projects.setAllowed(project.id, list))
     },
+    'projects.decideAllowed': (id, commands, approved) => {
+      if (typeof approved !== 'boolean') throw new Error('Choose Approve or Decline.')
+      const project = projectForAction(id)
+      ctx.projects.decideAllowed(project.id, Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : [], approved)
+      return ctx.projects.project(project.id)
+    },
+    'projects.removeAllowed': (id, commands) => ctx.projects.removeAllowed(projectForAction(id).id,
+      Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []),
     'projects.setAccess': (id, access) => {
       const project = projectForAction(id)
       return withLinkReach('projects.setAccess', [id, access], access === 'full' && project.access !== 'full' ? {
@@ -2032,17 +2083,33 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     },
     // Shared data: only a linked computer (or this computer's own window) may, never a paired phone,
     // and only for the global scope and the projects this computer has.
-    'oplog.vector': scope => ctx.oplog.vector(sharedScope(scope)),
-    'oplog.since': (scope, vector, limit) => ctx.oplog.since(sharedScope(scope), cleanVector(vector), typeof limit === 'number' ? limit : undefined),
+    'oplog.vector': (scope, protocol, received) => {
+      const shared = sharedScope(scope)
+      const vector = ctx.oplog.vector(shared)
+      if (protocol !== CHECKPOINT_SYNC) return vector
+      // A reader that takes checkpoints says what it has: changes every linked computer has can be compacted.
+      if (host.peer !== undefined) ctx.oplog.acknowledge(shared, host.peer, cleanVector(received))
+      return { protocol, vector }
+    },
+    'oplog.since': (scope, vector, limit, protocol) => {
+      const shared = sharedScope(scope)
+      const cursor = cleanVector(vector)
+      const count = typeof limit === 'number' ? limit : undefined
+      const checkpoints = protocol === CHECKPOINT_SYNC
+      if (checkpoints && host.peer !== undefined) ctx.oplog.acknowledge(shared, host.peer, cursor)
+      // Every reader allowed this scope gets every sequence number, compacted ones as checkpoints. A reader
+      // without the protocol is told to update or relink rather than given a batch with holes.
+      const batch = checkpoints ? ctx.oplog.syncBatch(shared, cursor, count) : ctx.oplog.sinceContiguous(shared, cursor, count)
+      if (host.peer !== undefined && behind?.for.kind === 'sparky') ctx.get('scheduler')?.incomingSharedRead(shared, host.peer, cursor)
+      return batch
+    },
     'oplog.apply': (scope, ops) => {
       const shared = sharedScope(scope)
-      const changes = sharedOps(Array.isArray(ops) ? ops : [])
-      const peer = host.peer
-      const reach = confirmLinkReach === undefined || peer === undefined ? undefined : sharedReachChange(ctx, shared, changes, peer)
-      return withLinkReach('oplog.apply', [scope, ops], reach, () => {
-        const report = ctx.oplog.apply(shared, changes, peer)
-        return { report, vector: ctx.oplog.vector(shared) }
-      })
+      const checkpoint = checkpointOps(ops)
+      const markers = checkpoint === undefined ? undefined : markersOf(shared)
+      const report = ctx.oplog.apply(shared, sharedOps(checkpoint ?? (Array.isArray(ops) ? ops : [])), host.peer, markers)
+      if (host.peer !== undefined && behind?.for.kind === 'sparky') ctx.get('scheduler')?.incomingSharedRead(shared, host.peer)
+      return { report, vector: ctx.oplog.vector(shared) }
     },
     'nodes.updateNow': () => {
       if (!host.local) throw new Error('Update on this computer.')
@@ -2075,6 +2142,16 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return ctx.nodes.keepLatest(enabled)
     },
     'nodes.builderStatus': () => ctx.work.builderStatus(),
+    'nodes.workFolder': () => {
+      if (!host.local) throw new Error(NOT_AT_THE_WINDOW)
+      return ctx.work.workFolder.status()
+    },
+    'nodes.chooseWorkFolder': async disk => {
+      if (!host.local) throw new Error(NOT_AT_THE_WINDOW)
+      const path = disk === null ? null : await host.pickFolder(text(disk, 'disk'), 'Choose a work folder')
+      if (path !== undefined) ctx.work.setWorkFolder(path)
+      return ctx.work.workFolder.status()
+    },
     'nodes.builderLimit': () => {
       if (!host.local) throw new Error('Read this setting on this computer.')
       return ctx.work.getBuilderLimit()
@@ -2087,6 +2164,13 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const saved = ctx.work.setBuilderLimit(limit)
       ctx.get('projects')?.publishTakeoverCapacity({ limit: saved })
       return saved
+    },
+    'nodes.cleanupStatus': () => ctx.get('housekeeping')?.cleanupStatus() ?? null,
+    'nodes.cleanUp': action => {
+      if (action !== 'start') throw new Error('Choose a cleanup action.')
+      const housekeeping = ctx.get('housekeeping')
+      if (housekeeping === undefined) throw new Error('Cleanup is unavailable on this computer.')
+      return housekeeping.cleanUp()
     },
     'nodes.self': () => {
       const computer = computerForCaller(ctx.nodes.self())
@@ -2163,9 +2247,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         ...(typeof explanation.expectedAgentId === 'string' || explanation.expectedAgentId === null
           ? { expectedAgentId: explanation.expectedAgentId } : {}),
       }
-      return ctx.projects.computerFolderReady(task.projectId, destination.ownerNode)
-        .then(ready => ready ? router.handover(taskId, destination, reason)
-          : refuse(plainFolderReason(ctx.projects.project(task.projectId)?.plainFolderHost, destination.ownerNode) ?? 'no folder'))
+      return ctx.projects.computerFolderReady(task.projectId, destination.ownerNode).then(ready => {
+        if (ctx.projects.router(task.projectId)?.nodeId !== host.peer) return refuse('only the project router may ask by itself')
+        return ready ? router.handover(taskId, destination, reason)
+          : refuse(plainFolderReason(ctx.projects.project(task.projectId)?.plainFolderHost, destination.ownerNode) ?? 'no folder')
+      })
     },
     // A coordinator the person let link computers joins two computers already linked here. The window still uses nodes.link.
     'nodes.linkOwned': (left, right) => {
@@ -2186,11 +2272,21 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       linksHere()
       return ctx.nodes.finishLink(text(id, 'request'))
     },
-    'nodes.unlink': async (nodeId, removeNotes) => {
+    'nodes.unlink': async nodeId => {
       linksHere()
       const id = text(nodeId, 'computer')
-      await ctx.nodes.unlink(id)
-      if (removeNotes === true && !ctx.nodes.hasOutgoingLink(id)) ctx.knowledge.removeFrom(id)
+      if (!await ctx.nodes.unlink(id)) return undefined
+      try {
+        return ctx.knowledgeSync.unlinkCleanup(id)
+      } catch (error) {
+        ctx.get('log')?.error('sync.knowledge', 'api.ts nodes.unlink cleanup', error, { extra: { computer: id } })
+        const offer: NodeUnlinkCleanup & { unavailable: true } = { notes: [], syncHistory: false, revision: '', unavailable: true }
+        return offer
+      }
+    },
+    'nodes.cleanUnlinkedKnowledge': (nodeId, revision) => {
+      linksHere()
+      return ctx.knowledgeSync.unlinkCleanup(text(nodeId, 'computer'), text(revision, 'cleanup revision'))
     },
     'nodes.call': (nodeId, method, args) => {
       if (method === 'projects.adopt' && Array.isArray(args)) {

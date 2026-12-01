@@ -5,7 +5,6 @@
  */
 import { AutoUpdate, runUpdateCommand, updateEnabled } from './core/auto-update'
 import { checkLine } from './core/check-line'
-import { Housekeeping } from './core/housekeeping'
 import { backupDatabase } from './core/update-backup'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
@@ -37,6 +36,7 @@ import { journalProcessErrors } from './core/process-errors'
 import { accountName } from './core/account-name'
 import { electronLoad } from './electron-load'
 import { runtimeDataPaths } from './runtime-data-path'
+import { confirmReach } from './reach-confirm'
 import type { SecretBox } from './core/secrets'
 
 /** Keys are encrypted with the system keychain. Linux without a keyring falls back to a fixed password, which does not count. */
@@ -127,27 +127,8 @@ async function main(): Promise<void> {
   // Back from sleep: reach the linked computers now instead of after the current pause.
   powerMonitor.on('resume', () => ctx.nodes.wake())
   const keepAwake = ctx.work.keepComputerAwake(powerSaveBlocker)
-  // Once a day, on an idle computer: leftover folders, dead worktrees, merged branches and old proof images.
-  const housekeeping = new Housekeeping({
-    dataDir,
-    busy: () => ctx.work.computerBusy(),
-    repos: () => ctx.projects.list().flatMap(project => project.folder === undefined ? [] : [project.folder]),
-    keepBranch: branch => ctx.projects.list().some(project => ctx.projects.board(project.id).some(task => task.branch === branch && task.status !== 'Done')),
-    expiredProofImages: now => {
-      const expired = new Set<string>()
-      const live = new Set<string>()
-      for (const project of ctx.projects.list()) {
-        for (const task of ctx.projects.board(project.id)) {
-          const old = task.status === 'Done' && now - (task.statusAt ?? task.updatedAt) > 30 * 24 * 60 * 60_000
-          for (const line of task.proof ?? []) if (line.image) (old ? expired : live).add(line.image.id)
-        }
-      }
-      return [...expired].filter(id => !live.has(id))
-    },
-    tidy: (now, dryRun) => ctx.work.tidy(now, undefined, dryRun),
-    log: (event, msg, data) => ctx.get('log')?.write('info', event, { msg, data }),
-  })
-  ctx.effect(() => housekeeping.start())
+  // Once a day, sweep leftovers while the computer is idle.
+  ctx.effect(() => ctx.housekeeping.start())
 
   // Room for a project's chat beside its four columns, on screens that have it.
   const area = screen.getPrimaryDisplay().workAreaSize
@@ -281,24 +262,18 @@ async function main(): Promise<void> {
     })
     return choice.response === 1
   }
-  remote.confirmReachAtWindow = async ({ computer, change }, signal) => {
-    if (window.isDestroyed() || signal.aborted) return false
+  // Each part of a long change is shown in full; Return, Esc and a window that goes away decide nothing.
+  remote.confirmReachAtWindow = async (request, signal) => {
+    if (window.isDestroyed() || signal.aborted) return undefined
     if (!window.isVisible() || window.isMinimized()) showPrimary()
-    const visible = (value: string): string => value.replace(/[\p{Cc}\p{Cf}]/gu, char => char === '\n' ? char : '')
-    const detail = visible(change.detail ?? '')
-    const preview = detail.split('\n', 12).join('\n').slice(0, 1200)
-    const response = await dialog.showMessageBox(window, {
-      type: 'question',
-      title: 'Confirm agent access',
-      message: `${visible(computer)} is asking to change agent access`,
-      detail: [visible(change.summary), preview === detail ? preview : preview + '\n… (preview)'].filter(Boolean).join('\n\n'),
-      buttons: ['Decline', 'Allow change'],
-      defaultId: 0,
-      cancelId: 0,
-      signal,
+    return confirmReach(request, async message => {
+      if (window.isDestroyed() || signal.aborted) return undefined
+      const { response } = await dialog.showMessageBox(window, { type: 'question', title: 'Confirm agent access', ...message, signal })
+      return window.isDestroyed() || signal.aborted ? undefined : response
     })
-    return response.response === 1
   }
+  // Commands another computer allowed while this one was closed wait for the person here.
+  remote.askSharedAllowed()
   startLinks()
   void remote.start()
   // With the window open a person may be at this computer: an approval waits for them, as it always did.

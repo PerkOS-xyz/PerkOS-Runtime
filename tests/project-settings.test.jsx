@@ -570,3 +570,20 @@ it('saves built-in and custom project themes and clears them with None', async (
     delete window.perkosTheme
   }
 })
+
+it('shows commands another computer allowed, waiting or declined, with Approve and Remove', async () => {
+  api.decideAllowed = vi.fn().mockResolvedValue(project)
+  api.removeAllowed = vi.fn().mockResolvedValue(project)
+  await render({ project: { ...project, allow: ['npm test'], allowWaiting: ['npm run e2e'], allowDeclined: ['npm run deploy'] } })
+  const group = container.querySelector('[aria-label="Commands allowed on another computer"]')
+  expect(group.textContent).toContain('npm run e2e Waiting for you')
+  expect(group.textContent).toContain('npm run deploy Declined')
+  await act(async () => container.querySelector('[aria-label="Approve npm run deploy"]').click())
+  expect(api.decideAllowed).toHaveBeenCalledWith('p', ['npm run deploy'], true)
+  await act(async () => container.querySelector('[aria-label="Remove npm run e2e"]').click())
+  expect(api.removeAllowed).toHaveBeenCalledWith('p', ['npm run e2e'])
+  expect(api.setAllowed).not.toHaveBeenCalled()
+
+  await render({ project })
+  expect(container.querySelector('[aria-label="Commands allowed on another computer"]')).toBeNull()
+})
