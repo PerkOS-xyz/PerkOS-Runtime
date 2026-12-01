@@ -131,6 +131,7 @@ async function main(): Promise<void> {
   const housekeeping = new Housekeeping({
     dataDir,
     busy: () => ctx.work.computerBusy(),
+    taskTempRoots: () => ctx.work.workFolder.taskTempRoots(),
     repos: () => ctx.projects.list().flatMap(project => project.folder === undefined ? [] : [project.folder]),
     keepBranch: branch => ctx.projects.list().some(project => ctx.projects.board(project.id).some(task => task.branch === branch && task.status !== 'Done')),
     expiredProofImages: now => {

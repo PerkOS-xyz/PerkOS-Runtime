@@ -4,11 +4,14 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { readJson, writeJson } from './store'
 import { git, removeMergedTaskBranch } from './git'
+import { removeTaskTemp, runTempInUse } from './run-temp'
+import { isTaskTempFolder } from './work-folder'
 
 const DAY_MS = 24 * 60 * 60_000
 const FIRST_MS = 2 * 60_000
 const CHECK_MS = 10 * 60_000
 const TEMPORARY = /^perkos-/
+const WORK_TEMPORARY = /^perkos-(?:main-test-[a-zA-Z0-9]{6}|task-cleanup-[a-f0-9-]{36})$/
 
 /** What one sweep removed, or would remove when it only reports. */
 export interface HousekeepingResult {
@@ -35,6 +38,7 @@ export interface HousekeepingOptions {
   log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed', message: string, data: Record<string, unknown>) => void
   now?: () => number
   temporaryFolder?: string
+  taskTempRoots?: () => string[]
   /** Whether any process has the folder open. Unknown counts as open. */
   inUse?: (folder: string) => Promise<boolean>
 }
@@ -105,20 +109,35 @@ export class Housekeeping {
   }
 
   private async temporaryFolders(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
-    const root = this.options.temporaryFolder ?? tmpdir()
+    const system = this.options.temporaryFolder ?? tmpdir()
+    const taskRoots = new Set(this.options.taskTempRoots?.())
+    const roots = new Set([system, ...taskRoots])
     const inUse = this.options.inUse ?? openByProcess
     let count = 0
-    for (const name of await readdir(root).catch(() => [] as string[])) { // Silent: an unreadable temporary folder has nothing to sweep.
-      if (!TEMPORARY.test(name) || !current()) continue
-      const path = join(root, name)
-      const entry = await lstat(path).catch(() => undefined) // Silent: a folder that vanished needs no sweep.
-      if (!entry?.isDirectory() || now - entry.mtimeMs < DAY_MS || await inUse(path)) continue
-      if (!dryRun) {
-        if (!current()) continue
-        const removed = await rm(path, { recursive: true, force: true }).then(() => true, () => false) // Silent: a folder that cannot be removed is tried again tomorrow.
-        if (!removed) continue
+    for (const root of roots) {
+      // Silent: An unreadable temporary folder has nothing to sweep.
+      for (const name of await readdir(root).catch(() => [] as string[])) {
+        if (!current()) return count
+        const path = join(root, name)
+        const task = taskRoots.has(root) && isTaskTempFolder(path)
+        if (!task && !(root === system ? TEMPORARY : WORK_TEMPORARY).test(name)) continue
+        if (runTempInUse(path)) continue
+        const entry = await lstat(path).catch(() => undefined) // Silent: A folder that vanished needs no sweep.
+        if (!entry?.isDirectory() || now - entry.mtimeMs < DAY_MS || await inUse(path)) continue
+        if (!dryRun) {
+          if (task) {
+            // A build may have used the same directory while lsof was running.
+            const fresh = await lstat(path).catch(() => undefined) // Silent: A vanished directory needs no sweep.
+            if (fresh?.ino !== entry.ino || fresh.dev !== entry.dev || fresh.mtimeMs !== entry.mtimeMs || !isTaskTempFolder(path)) continue
+          }
+          if (!current()) return count
+          if (taskRoots.has(root) && !this.options.taskTempRoots?.().includes(root)) continue
+          // Silent: A folder that cannot be removed is tried again tomorrow.
+          const removed = task ? await removeTaskTemp(path) : await rm(path, { recursive: true, force: true }).then(() => true, () => false)
+          if (!removed) continue
+        }
+        count += 1
       }
-      count += 1
     }
     return count
   }

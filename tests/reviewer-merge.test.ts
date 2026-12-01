@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { dirname, join } from 'node:path'
@@ -13,6 +13,8 @@ import * as gitModule from '../src/main/core/git'
 import { mergeChain } from '../src/main/core/merge-group'
 import { MERGE_TURN_LEASE_MS, MERGE_TURN_LOCAL, withMergeTurn } from '../src/main/core/merge-turn'
 import { journalPerformance } from '../src/main/core/perf'
+import { withRunTemp } from '../src/main/core/run-temp'
+import { WorkFolder } from '../src/main/core/work-folder'
 import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
 import { CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree } from '../src/main/core/reviewer-merge'
@@ -81,6 +83,44 @@ beforeEach(() => {
 })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) })
 it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
+
+it('runs merge checks and npm on the selected disk and removes the checkout when the check ends', async () => {
+  const manifest = { name: 'merge-check-fixture', version: '1.0.0' }
+  sh(repo, 'switch', '-q', 'main')
+  write('package.json', JSON.stringify(manifest))
+  write('package-lock.json', JSON.stringify({ ...manifest, lockfileVersion: 3, packages: { '': manifest } }))
+  const command = 'node -e "process.exit(0)"'
+  write('perkos.json', JSON.stringify({ setup: 'npm ci --offline --ignore-scripts --no-audit --no-fund --logs-max=1', checks: [command] }))
+  commit(); base = head
+  sh(repo, 'push', '-q', 'origin', 'main')
+  sh(repo, 'switch', '-q', 'task'); sh(repo, 'rebase', 'main'); head = sh(repo, 'rev-parse', 'HEAD')
+
+  const disk = join(realpathSync(dir), 'Work disk')
+  mkdirSync(disk)
+  const workFolder = new WorkFolder(dir)
+  workFolder.select(disk)
+  task.id = randomUUID()
+  const root = workFolder.taskTmp(task.id)
+  const npmCache = workFolder.npmCache()
+  const runCheck = shell.runShell
+  let checkout: string | undefined
+  const check = vi.spyOn(shell, 'runShell').mockImplementation(async input => {
+    checkout = input.cwd
+    expect(dirname(dirname(checkout))).toBe(root)
+    expect(existsSync(checkout)).toBe(true)
+    return runCheck(input)
+  })
+  expect(root).toBe(join(disk, 'tmp', task.id))
+  await withRunTemp({ root, kind: 'merge-check', taskId: task.id, npmCache }, async step => {
+    expect(await run()).toContain('Merged by PerkOS Runtime')
+    expect(check.mock.calls.map(([input]) => input.command)).toEqual([expect.stringMatching(/^npm ci /), command])
+    expect(existsSync(join(disk, 'cache', 'npm', '_logs'))).toBe(true)
+    expect(existsSync(checkout!)).toBe(false)
+    expect(existsSync(step)).toBe(true)
+  })
+  expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-')
+  expect(existsSync(dirname(checkout!))).toBe(false)
+})
 
 it.each(['matching tree', 'matching tree and a stale GitHub ref', 'different tree', 'different tree with a failing check', 'different tree after person approval'])('verifies main after a single merge with a %s', async scenario => {
   const moved = scenario.startsWith('different tree')

@@ -1,4 +1,6 @@
-import { rmSync } from 'node:fs'
+import { AsyncLocalStorage } from 'node:async_hooks'
+import { randomUUID } from 'node:crypto'
+import { mkdtempSync, renameSync, rmdirSync, rmSync } from 'node:fs'
 import { lstat, mkdtemp, readdir, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
@@ -8,6 +10,64 @@ import type { Log } from './log'
 import { journalTempNotRemoved } from './perf'
 
 const removal = { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }
+
+interface RunTemporary {
+  path: string
+  taskId: string | undefined
+  npmCache: string | undefined
+  active: boolean
+}
+
+const runTemporary = new AsyncLocalStorage<RunTemporary>()
+const activeRoots = new Map<string, number>()
+
+export function currentRunTemp(): RunTemporary | undefined {
+  const temporary = runTemporary.getStore()
+  return temporary?.active ? temporary : undefined
+}
+
+export function runTempEnvironment(temporary: RunTemporary, sharedCache = true): Record<string, string> {
+  const { path } = temporary
+  const cache = sharedCache ? temporary.npmCache : join(path, 'npm-cache')
+  return { TMPDIR: path, TMP: path, TEMP: path, ...(cache === undefined ? {} : { npm_config_cache: cache, NPM_CONFIG_CACHE: cache }) }
+}
+
+export async function withRunTemp<T>(options: { root: string; kind: string; taskId?: string; npmCache?: string }, run: (path: string) => Promise<T>): Promise<T> {
+  const { root, kind, taskId, npmCache } = options
+  const path = mkdtempSync(join(root, `perkos-${kind}-`))
+  const temporary = { path, taskId, npmCache, active: true }
+  activeRoots.set(root, (activeRoots.get(root) ?? 0) + 1)
+  try {
+    return await runTemporary.run(temporary, () => run(path))
+  } finally {
+    temporary.active = false
+    // Empty steps need a single syscall. Remove any larger leftovers without blocking the app.
+    try { rmdirSync(path) }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') await removeRunTemp(path, taskId === undefined ? {} : { taskId })
+    }
+    const active = activeRoots.get(root)!
+    if (active === 1) activeRoots.delete(root)
+    else activeRoots.set(root, active - 1)
+  }
+}
+
+export function runTempInUse(root: string): boolean {
+  return activeRoots.has(root)
+}
+
+/** Detach the directory before asynchronous removal so a reopened task can start safely. */
+export async function removeTaskTemp(path: string, fields: LogFields = {}): Promise<boolean> {
+  if (runTempInUse(path)) return false
+  const retired = join(dirname(path), `perkos-task-cleanup-${randomUUID()}`)
+  try { renameSync(path, retired) }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true
+    journalTempNotRemoved(path, error, fields)
+    return false
+  }
+  return removeRunTemp(retired, fields)
+}
 
 /** Return whether cleanup succeeded, without changing the result of the run. */
 export async function removeRunTemp(path: string, fields: LogFields = {}): Promise<boolean> {
@@ -49,7 +109,7 @@ export async function removeMergeTemp(path: string, log?: Log, fields: LogFields
 }
 
 export function makeMergeTemp(prefix: string): Promise<string> {
-  return mkdtemp(join(tmpdir(), prefix + process.pid + '-'))
+  return mkdtemp(join(currentRunTemp()?.path ?? tmpdir(), prefix + process.pid + '-'))
 }
 
 function ownerIsAlive(pid: string): boolean {

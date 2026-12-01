@@ -1,5 +1,5 @@
 import { mkdtempSync } from 'node:fs'
-import { removeRunTempSync } from './run-temp'
+import { currentRunTemp, removeRunTempSync } from './run-temp'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { looksSecret } from './knowledge/note'
@@ -130,7 +130,12 @@ export function agentEnvironment(source: NodeJS.ProcessEnv = process.env, keep: 
   for (const name of withheld) delete env[name]
   // GitHub's are removed whatever was asked to be kept: an agent reaches GitHub through the host, never with a token.
   for (const key of ['GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN']) delete env[key]
-  const folder = mkdtempSync(join(tmpdir(), 'perkos-agent-gh-'))
+  const temporary = currentRunTemp()
+  const folder = mkdtempSync(join(temporary?.path ?? tmpdir(), 'perkos-agent-gh-'))
+  if (temporary?.npmCache !== undefined) {
+    env.npm_config_cache = temporary.npmCache
+    env.NPM_CONFIG_CACHE = temporary.npmCache
+  }
   env.GH_CONFIG_DIR = folder
   // gh falls back to macOS Keychain even with an empty config directory.
   // Only OS-level isolation stops direct security find-generic-password access.

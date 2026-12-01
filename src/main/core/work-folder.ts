@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { statfs } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
@@ -10,6 +10,8 @@ import { readJson, writeJson } from './store'
 
 const exec = promisify(execFile)
 const marker = '.perkos-work-folder'
+const taskTempMarker = '.perkos-task-temp'
+const uuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/
 const pollMs = 30_000
 export const WORK_FOLDER_WAIT = 'The work folder is unavailable. Reconnect its disk or choose a folder in Computer settings.'
 
@@ -23,6 +25,17 @@ function isLocation(value: unknown): value is Location {
 
 function isDirectory(path: string): boolean {
   return lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true && realpathSync(path) === path
+}
+
+function taskTempName(taskId: string): string {
+  return uuid.test(taskId) ? taskId : 'task-' + createHash('sha256').update(taskId).digest('hex')
+}
+
+export function isTaskTempFolder(path: string): boolean {
+  const name = basename(path)
+  if (!uuid.test(name) && !/^task-[a-f0-9]{64}$/.test(name)) return false
+  try { return isDirectory(path) && lstatSync(join(path, taskTempMarker), { throwIfNoEntry: false })?.isFile() === true }
+  catch { /* Silent: A vanished or inaccessible directory cannot be verified for cleanup. */ return false }
 }
 
 function inside(path: string, root: string): boolean {
@@ -139,6 +152,42 @@ export class WorkFolder {
     const path = this.child(this.workFolder(), 'tmp')
     this.assertAvailable()
     return path
+  }
+
+  taskTmp(taskId: string): string {
+    const parent = this.workTmp()
+    const path = join(parent, taskTempName(taskId))
+    try {
+      mkdirSync(path, { mode: 0o700 })
+      writeFileSync(join(path, taskTempMarker), '', { flag: 'wx', mode: 0o600 })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+    }
+    if (!isTaskTempFolder(path)) throw new Error('The task’s temporary folder is redirected or belongs to another program.')
+    this.assertAvailable()
+    return path
+  }
+
+  npmCache(): string {
+    const path = this.child(this.child(this.workFolder(), 'cache'), 'npm')
+    this.assertAvailable()
+    return path
+  }
+
+  /** Only return existing roots on disks whose identities still match. */
+  taskTempRoots(): string[] {
+    const locations = new Map<string, Location | undefined>([[this.defaultPath, undefined]])
+    for (const location of this.settings.previous) locations.set(location.path, location)
+    if (this.settings.selected) locations.set(this.path, this.settings.selected)
+    return [...locations].flatMap(([path, location]) => {
+      const root = join(path, 'tmp')
+      try { return this.reachable(path, location) && isDirectory(root) ? [root] : [] }
+      catch { /* Silent: The work disk may disappear during discovery. */ return [] }
+    })
+  }
+
+  existingTaskTemps(taskId: string): string[] {
+    return this.taskTempRoots().map(root => join(root, taskTempName(taskId))).filter(isTaskTempFolder)
   }
 
   /** Create one child at a time so an unplugged volume's mount path is never recreated. */

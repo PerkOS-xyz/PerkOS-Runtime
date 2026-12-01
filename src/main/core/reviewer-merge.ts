@@ -10,14 +10,11 @@ import { coverage } from '../../shared/review-coverage'
 import type { MergeAttemptOutcome } from '../../shared/journal-events'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
 import { createHash, randomUUID } from 'node:crypto'
-import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
-import { mkdtemp, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { MergeTurnOverruns, Project, TaskReview, Task, TaskProof } from '../../shared/contract'
-import { agentEnvironment } from './agent-env'
-import { makeMergeTemp, removeMergeTemp, removeRunTemp } from './run-temp'
+import { currentRunTemp, makeMergeTemp, removeMergeTemp, removeRunTemp } from './run-temp'
+import { reviewedTree } from './reviewed-tree'
 import type { LogFields } from '../../shared/logs'
 import { git, gitFresh, hostGithub } from './git'
 import { causeOf } from './health'
@@ -35,6 +32,7 @@ import { inspectSensitivePath, readSensitiveBlob, safeSensitiveChange, sensitive
 const warmChecks = new WarmCheckWorktrees()
 
 export { DEFAULT_SENSITIVE_PATHS } from './merge-sensitive'
+export { reviewedTree } from './reviewed-tree'
 
 /** Use the current base for dependency acceptance and the PR's diff for path selection. */
 export async function blockedSensitivePath(project: Project, paths: string[], read: (ref: string, path: string) => Promise<string | undefined>,
@@ -59,21 +57,6 @@ export async function requireGithubChecks(repo: string, head: string, github = h
   const hasStatuses = (status.total_count ?? statuses.length) > 0
   if (hasStatuses && status.state !== 'success') throw new Error('Checks failed or are still running: ' + statuses.filter((s: { state: string }) => s.state !== 'success').map((s: { context: string }) => s.context).join(', '))
   return checks.total_count > 0 || runs.length > 0 || hasStatuses
-}
-
-/** Capture all content, including untracked files, without changing the real index. */
-export async function reviewedTree(folder: string): Promise<string> {
-  const temporary = await mkdtemp(join(tmpdir(), 'perkos-review-index-'))
-  const isolated = agentEnvironment()
-  try {
-    for (const key of Object.keys(isolated.env)) if (key.startsWith('GIT_')) delete isolated.env[key]
-    const filters = await git(folder, ['config', '--name-only', '--get-regexp', '^filter\\..*\\.(clean|smudge|process|required)$'])
-    const overrides = filters.stdout.split('\n').filter(Boolean).flatMap(key => ['-c', key + (key.endsWith('.required') ? '=false' : '=')])
-    const run = async (args: string[]) => (await promisify(execFile)('git', ['-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', ...overrides, ...args], { cwd: folder, env: { ...isolated.env, GIT_INDEX_FILE: join(temporary, 'index') } })).stdout.trim()
-    await run(['read-tree', 'HEAD'])
-    await run(['add', '-A'])
-    return await run(['write-tree'])
-  } finally { isolated.dispose(); await removeRunTemp(temporary) }
 }
 
 /** Git numstat counts additions and deletions, with dashes for binary files. */
@@ -771,10 +754,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const { log, fields = mergeJournal(task) } = options.checkTurn ?? {}
     const full = project.access === 'full'
     const projectRoot = project.folder ?? folder
+    // Task checkouts are disposable. The shared dependency cache is still available to setup.
+    const retainCheckout = currentRunTemp() === undefined
     finishPreflight()
     checkoutStarted = true
     const checkout = await measureMergePhase(options.checkTurn, 'checkout', candidate, async () => {
-      if (!inspectTrainConflict) lease = await warmChecks.take(folder, project.id, projectRoot, full, base, head, discard, signal)
+      if (retainCheckout && !inspectTrainConflict) lease = await warmChecks.take(folder, project.id, projectRoot, full, base, head, discard, signal)
       candidate.worktreeReused = lease !== undefined
       if (lease) temporary = lease.path
       else {
@@ -999,7 +984,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         const setupSignal = options.checkTurn?.signal
         const identity = await warmSetupIdentity(temporary!, projectRoot, full, setupSignal)
         setupSignal?.throwIfAborted()
-        if (identity && !lease) lease = await warmChecks.identify(temporary!, folder, project.id, projectRoot, full, base, setupSignal)
+        if (retainCheckout && identity && !lease) lease = await warmChecks.identify(temporary!, folder, project.id, projectRoot, full, base, setupSignal)
         const setupFinished = checkJournal(log, fields, { phase: 'setup', kind: 'merge', tree })
         const warmed = lease && await warmChecks.useDependencies(lease, identity)
         setupSignal?.throwIfAborted()
