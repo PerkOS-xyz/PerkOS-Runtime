@@ -16,14 +16,19 @@ export function isMachineHoldNotice(notice: string | undefined): notice is strin
   return notice === MERGE_TURN_COOLING || notice === MERGE_TURN_MEMORY || notice?.startsWith(MERGE_TURN_LOW_DISK) === true
 }
 
+/** Older mergers can change the notice without replacing the saved wait. */
+export function mergeTurnWaitMatches(notice: string | undefined, wait: Task['mergeTurnWait']): wait is NonNullable<Task['mergeTurnWait']> {
+  return wait !== undefined && (notice === mergeTurnWaitNotice(wait.holder)
+    || (wait.holder === undefined && isMachineHoldNotice(notice)))
+}
+
 /** Format the saved wait in the window, leaving legacy notices intact. */
 export function formatMergeTurnWait(notice: string | undefined, wait: Task['mergeTurnWait'], now: number): string | undefined {
-  if (!wait) return notice
+  if (!mergeTurnWaitMatches(notice, wait)) return notice
   const waiting = `${MERGE_TURN_WAITING} for ${mergeElapsed(now - wait.since)}`
   if (isMachineHoldNotice(notice)) {
     return waiting + notice.slice(MERGE_TURN_WAITING.length)
   }
-  if (notice !== mergeTurnWaitNotice(wait.holder)) return notice
   if (!wait.holder) return waiting + '.'
   const holding = wait.holderSince === undefined ? '' : ` for ${mergeElapsed(now - wait.holderSince)}`
   return `${waiting} (held by ${wait.holder}${holding}).`

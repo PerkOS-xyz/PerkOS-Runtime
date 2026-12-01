@@ -405,10 +405,15 @@ it.each([
 it('ignores a mismatched wait timestamp and reads the holder from the notice', () => {
   const now = since + 31 * 60_000
   const task = { ...waiting, mergeApproval: undefined, mergeTurnWait: { since: since - 60_000, holder: 'TASK-999' } }
+  const notice = task.mergeRequest!.reason
+  expect(formatMergeTurnWait(notice, task.mergeTurnWait, now)).toBe(notice)
   expect(mergeStallForBoard([task], now)).toBeUndefined()
+  expect(mergeStallForBoard([{ ...task, mergeApproval: { at: since } }], now))
+    .toMatchObject({ since, text: expect.stringContaining('TASK-868 holds the merge turn.') })
 
   const legacyWait = { ...task, mergeRequest: { ...waiting.mergeRequest!,
     reason: 'Waiting for the project merge turn for 31m 0s (held by TASK-868 for 32m 0s).' } }
+  expect(formatMergeTurnWait(legacyWait.mergeRequest.reason, legacyWait.mergeTurnWait, now)).toBe(legacyWait.mergeRequest.reason)
   expect(mergeStallForBoard([legacyWait], now)).toMatchObject({ since, text: expect.stringContaining('TASK-868 holds the merge turn.') })
 })
 
@@ -422,3 +427,14 @@ it.each([
     mergeRequest: { ...waiting.mergeRequest!, reason } }
   expect(mergeStallForBoard([task], since + 31 * 60_000)).toMatchObject({ since })
 })
+
+it.each([MERGE_TURN_COOLING, MERGE_TURN_MEMORY, MERGE_TURN_LOW_DISK + ' 2 GB free.'])(
+  'does not use an earlier holder wait for a legacy machine hold: %s', reason => {
+    const now = since + 31 * 60_000
+    const task = { ...waiting, mergeApproval: undefined, mergeRequest: { ...waiting.mergeRequest!, reason } }
+    expect(formatMergeTurnWait(reason, task.mergeTurnWait, now)).toBe(reason)
+    expect(mergeStallForBoard([task], now)).toBeUndefined()
+    expect(mergeStallForBoard([{ ...task, mergeApproval: { at: since } }], now)?.text)
+      .toContain('The merge turn cannot be read.')
+  },
+)
