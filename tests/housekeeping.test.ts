@@ -1,11 +1,12 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join, sep } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { Knowledge } from '../src/main/core/knowledge'
 import { Log } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -86,7 +87,8 @@ const KINDS = ['review', 'node-key', 'agent-gh', 'agent-work', 'train-push']
 
 describe('housekeeping', () => {
   it('only reports on its first run, then removes the next day', async () => {
-    const { housekeeping, log, tidy, state } = make()
+    const compact = vi.fn(async () => 2)
+    const { housekeeping, log, tidy, state } = make({ compact })
     const first = await housekeeping.run()
     expect(first).toMatchObject({ dryRun: true, tempFolders: 1 + KINDS.length, worktrees: 1, proofImages: 1 })
     expect(first!.branches).toBe(1)
@@ -95,6 +97,9 @@ describe('housekeeping', () => {
     expect(branches()).toContain('perkos/merged')
     expect(tidy).toHaveBeenCalledWith(expect.any(Number), true)
     expect(first!.tasks).toBe(1)
+    expect(first!.compactedChanges).toBe(2)
+    expect(first!.compactReportOnly).toBe(true)
+    expect(compact).toHaveBeenCalledWith(state.now, true)
     expect(await housekeeping.run()).toBeUndefined()
 
     state.now += DAY + 1
@@ -104,6 +109,7 @@ describe('housekeeping', () => {
     const second = await housekeeping.run()
     expect(second).toMatchObject({ dryRun: false, tempFolders: 1 + KINDS.length, worktrees: 1, proofImages: 1, tasks: 1 })
     expect(log).toHaveBeenCalledWith('housekeeping.swept', expect.any(String), expect.objectContaining({ dryRun: false }))
+    expect(compact).toHaveBeenLastCalledWith(state.now, false)
     expect(existsSync(join(temp, 'perkos-update-old'))).toBe(false)
     for (const kind of KINDS) expect(existsSync(join(temp, `perkos-${kind}-old`))).toBe(false)
     expect(existsSync(join(temp, 'perkos-merge-new'))).toBe(true)
@@ -113,6 +119,19 @@ describe('housekeeping', () => {
     expect(sh(repo, 'worktree', 'list')).not.toContain('dead')
     expect(branches()).toContain('perkos/in-use')
     expect(branches()).not.toContain('perkos/merged')
+  })
+
+  it('only reports compaction on the first sweep after an update, on a computer that swept before', async () => {
+    const compact = vi.fn(async () => 3)
+    const { housekeeping, log, state } = make({ compact })
+    writeFileSync(join(data, 'housekeeping.json'), JSON.stringify({ firstAt: state.now - 10 * DAY, lastAt: state.now - 2 * DAY }))
+    const first = await housekeeping.run()
+    expect(first).toMatchObject({ dryRun: false, compactedChanges: 3, compactReportOnly: true })
+    expect(compact).toHaveBeenCalledWith(state.now, true)
+    expect(log).toHaveBeenLastCalledWith('housekeeping.swept', expect.stringContaining('would compact 3'), expect.objectContaining({ compactReportOnly: true }))
+    state.now += DAY + 1
+    expect(await housekeeping.run()).toMatchObject({ dryRun: false, compactReportOnly: false })
+    expect(compact).toHaveBeenLastCalledWith(state.now, false)
   })
 
   it.each(['selected', 'previous'])('skips pruning a repository with checkouts on an unavailable %s work folder', async selection => {
@@ -319,6 +338,85 @@ describe('housekeeping', () => {
     expect(log).not.toHaveBeenCalled()
     expect(tidy).not.toHaveBeenCalled()
     expect(existsSync(join(temp, 'perkos-update-old'))).toBe(true)
+  })
+
+  it.each([false, true])('previews trash before deleting expired notes (existing housekeeping: %s)', async existing => {
+    const vault = join(data, 'knowledge')
+    const project = join(vault, 'Business', 'Renamed Project')
+    const oldGlobal = join(vault, '.trash', 'Global', 'Old global note.md')
+    const oldProject = join(vault, '.trash', 'Business', 'Former Name', 'Learned', 'Old project note.md')
+    const oldScopeTrash = join(project, '.trash', 'Notes', 'Old scope note.md')
+    const oldAttachment = join(project, '.trash', 'Notes', 'Old attachment.txt')
+    const recent = join(dirname(oldProject), 'Recent note.md')
+    const live = join(project, 'Live note.md')
+    const outside = join(dir, 'Outside note.md')
+    const expired = [oldGlobal, oldProject, oldScopeTrash, oldAttachment]
+    const paths = [...expired, recent, live, outside]
+    for (const path of paths) {
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, 'Note body')
+    }
+    writeFileSync(join(project, '_index.md'), '---\nperkos-scope: project:site\n---\n')
+    symlinkSync(dir, join(vault, '.trash', 'linked-folder'), 'dir')
+
+    const report = join(data, 'housekeeping.json')
+    const state = { now: Date.now() + 30 * DAY + 1_000 }
+    // Give the recent note a timestamp one day before the simulated preview.
+    const recentAt = new Date(state.now - DAY)
+    utimesSync(recent, recentAt, recentAt)
+    if (existing) writeFileSync(report, JSON.stringify({ firstAt: state.now - 3 * DAY, lastAt: state.now - 2 * DAY }))
+    const { housekeeping, log } = make({ repos: () => [] }, state)
+    expect(await housekeeping.run()).toMatchObject({ dryRun: !existing, trashDryRun: true, trashFiles: 4 })
+    expect(log).toHaveBeenCalledWith(existing ? 'housekeeping.swept' : 'housekeeping.reported', expect.stringContaining('Would remove 4 files from knowledge trash'), expect.objectContaining({ trashDryRun: true }))
+    expect(paths.every(existsSync)).toBe(true)
+    expect(JSON.parse(readFileSync(report, 'utf8')).last).toMatchObject({ trashDryRun: true, trashFiles: 4 })
+
+    state.now += DAY
+    const { housekeeping: restarted } = make({ repos: () => [] }, state)
+    expect(await restarted.run()).toMatchObject({ dryRun: false, trashDryRun: false, trashFiles: 4 })
+    for (const path of expired) expect(existsSync(path)).toBe(false)
+    for (const path of [recent, live, outside]) expect(readFileSync(path, 'utf8')).toBe('Note body')
+  })
+
+  it('keeps a newly trashed note whose contents were last edited 60 days ago', async () => {
+    const vault = join(data, 'knowledge')
+    const live = join(vault, 'Global', 'Old note.md')
+    const trashed = join(vault, '.trash', 'Global', 'Old note.md')
+    mkdirSync(dirname(live), { recursive: true })
+    mkdirSync(dirname(trashed), { recursive: true })
+    writeFileSync(live, 'Keep for undo')
+    age(live, 60)
+    renameSync(live, trashed)
+
+    const { housekeeping, state } = make({ repos: () => [] })
+    expect(statSync(trashed).mtimeMs).toBeLessThan(state.now - 59 * DAY)
+    await housekeeping.run()
+    state.now += DAY
+    expect(await housekeeping.run()).toMatchObject({ trashDryRun: false, trashFiles: 0 })
+    expect(readFileSync(trashed, 'utf8')).toBe('Keep for undo')
+  })
+
+  it('starts the retention window when an old note is moved to trash', async () => {
+    const ctx = new Context()
+    try {
+      await ctx.plugin(Orgs, { dataDir: data })
+      await ctx.plugin(Bots, { dataDir: data })
+      await sharedData(ctx, data)
+      await ctx.plugin(Projects, { dataDir: data })
+      const vault = join(data, 'knowledge')
+      await ctx.plugin(Knowledge, { dir: vault })
+      const note = ctx.knowledge.write('global', { title: 'Old note deleted today', body: 'Keep for undo' })
+      const path = join(vault, note.path)
+      age(path, 31)
+      const contents = readFileSync(path, 'utf8')
+      const beforeDelete = Date.now()
+      ctx.knowledge.remove('global', note.id)
+      const trashed = join(vault, '.trash', note.path)
+      expect(readFileSync(trashed, 'utf8')).toBe(contents)
+      expect(statSync(trashed).mtimeMs).toBeGreaterThanOrEqual(beforeDelete - 1)
+    } finally {
+      await ctx.fiber.dispose()
+    }
   })
 })
 

@@ -55,8 +55,9 @@ import { SparkyDesk } from './core/sparky-desk'
 import { grantedTaskChat, guestGrant, linkCall, linkGrants, type LinkReachChange } from './link-permission'
 import { sparkyOf } from '../shared/setup'
 import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type CheckedAction, type SettingCall } from './core/sparky-proposals'
-import { cleanVector } from './core/oplog'
-import { isSharedScope, sharedOps } from './core/oplog-sync'
+import { CHECKPOINT_SYNC, cleanVector, type MarkerSource } from './core/oplog'
+import { checkpointOps, isSharedScope, lentBy, sharedOps } from './core/oplog-sync'
+import { ownComputerLink } from './core/nodes'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
 import { projectScope } from './core/board'
 import { windowErrors } from './core/window-errors'
@@ -574,6 +575,13 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     const scope = text(value, 'scope')
     if (!isSharedScope(scope, ctx.projects)) throw new Error('This computer does not share that scope.')
     return scope
+  }
+  // Markers in a pushed checkpoint batch may name any author on this person's own links and from the
+  // computer that lent this one the project; any other link may only send its own.
+  const ownLinkPeer = (): boolean => host.peer !== undefined && ownComputerLink(linkGrants.get(ctx.root)?.(host.peer))
+  const markersOf = (scope: string): MarkerSource => {
+    if (ownLinkPeer()) return 'own'
+    return host.peer !== undefined && lentBy(ctx, host.peer, scope) ? 'lender' : 'author'
   }
   // Which computers this one is linked to is decided at the computer itself, like who can reach it.
   const linksHere = (): void => {
@@ -1228,7 +1236,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         ...(typeof field(value, 'business') === 'string' ? { business: field(value, 'business') as string } : {}),
         repository: field(value, 'repository'),
         ...(typeof plainFolderHost === 'string' && /^[^:\s]+$/.test(plainFolderHost) ? { plainFolderHost } : {}),
-      })
+      // The lender is the authenticated link that asked, never a field of the request: only a computer this one
+      // gave a full grant may ask (see link-permission), and the window or a coordinator here records none.
+      }, host.peer)
       if (adopted.repository !== undefined && _folder === undefined) ctx.get('sparkyDesk')?.suggestProjectFolder(adopted.id)
       return adopted
     },
@@ -2073,17 +2083,31 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     },
     // Shared data: only a linked computer (or this computer's own window) may, never a paired phone,
     // and only for the global scope and the projects this computer has.
-    'oplog.vector': scope => ctx.oplog.vector(sharedScope(scope)),
-    'oplog.since': (scope, vector, limit) => {
+    'oplog.vector': (scope, protocol, received) => {
+      const shared = sharedScope(scope)
+      const vector = ctx.oplog.vector(shared)
+      if (protocol !== CHECKPOINT_SYNC) return vector
+      // A reader that takes checkpoints says what it has: changes every linked computer has can be compacted.
+      if (host.peer !== undefined) ctx.oplog.acknowledge(shared, host.peer, cleanVector(received))
+      return { protocol, vector }
+    },
+    'oplog.since': (scope, vector, limit, protocol) => {
       const shared = sharedScope(scope)
       const cursor = cleanVector(vector)
-      const ops = ctx.oplog.since(shared, cursor, typeof limit === 'number' ? limit : undefined)
+      const count = typeof limit === 'number' ? limit : undefined
+      const checkpoints = protocol === CHECKPOINT_SYNC
+      if (checkpoints && host.peer !== undefined) ctx.oplog.acknowledge(shared, host.peer, cursor)
+      // Every reader allowed this scope gets every sequence number, compacted ones as checkpoints. A reader
+      // without the protocol is told to update or relink rather than given a batch with holes.
+      const batch = checkpoints ? ctx.oplog.syncBatch(shared, cursor, count) : ctx.oplog.sinceContiguous(shared, cursor, count)
       if (host.peer !== undefined && behind?.for.kind === 'sparky') ctx.get('scheduler')?.incomingSharedRead(shared, host.peer, cursor)
-      return ops
+      return batch
     },
     'oplog.apply': (scope, ops) => {
       const shared = sharedScope(scope)
-      const report = ctx.oplog.apply(shared, sharedOps(Array.isArray(ops) ? ops : []), host.peer)
+      const checkpoint = checkpointOps(ops)
+      const markers = checkpoint === undefined ? undefined : markersOf(shared)
+      const report = ctx.oplog.apply(shared, sharedOps(checkpoint ?? (Array.isArray(ops) ? ops : [])), host.peer, markers)
       if (host.peer !== undefined && behind?.for.kind === 'sparky') ctx.get('scheduler')?.incomingSharedRead(shared, host.peer)
       return { report, vector: ctx.oplog.vector(shared) }
     },
