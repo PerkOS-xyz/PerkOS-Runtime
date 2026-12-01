@@ -1,0 +1,26 @@
+[
+  {
+    "size": "1280x800",
+    "view": "themes-network-ethereum"
+  },
+  {
+    "size": "1280x800",
+    "view": "themes-network-base"
+  },
+  {
+    "size": "1280x800",
+    "view": "themes-network-solana"
+  },
+  {
+    "size": "1280x800",
+    "view": "themes-network-robinhood-chain"
+  },
+  {
+    "size": "1280x800",
+    "view": "themes-network-stellar"
+  },
+  {
+    "size": "1280x800",
+    "view": "themes-network-stacks"
+  }
+]

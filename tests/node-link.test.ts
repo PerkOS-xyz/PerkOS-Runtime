@@ -28,7 +28,7 @@ interface Seen { tickets: string[]; sockets: string[] }
  * @param tickets - whether it hands out tickets, as this version does; an older one answers 405.
  * @param known - the token it knows.
  */
-async function otherComputer(tickets: boolean, known: string): Promise<{ url: string; seen: Seen; send(message: unknown): void; close(): Promise<void> }> {
+async function otherComputer(tickets: boolean, known: string, greeting = (_params: URLSearchParams): unknown => ({ hello: { seq: 0, boot: 'b' } })): Promise<{ url: string; seen: Seen; send(message: unknown): void; close(): Promise<void> }> {
   const seen: Seen = { tickets: [], sockets: [] }
   const sockets = new WebSocketServer({ noServer: true })
   const server: Server = createServer((request, response) => {
@@ -47,7 +47,7 @@ async function otherComputer(tickets: boolean, known: string): Promise<{ url: st
       socket.end('HTTP/1.1 401 Unauthorized\r\n\r\n')
       return
     }
-    sockets.handleUpgrade(request, socket, head, client => client.send(JSON.stringify({ hello: { seq: 0, boot: 'b' } })))
+    sockets.handleUpgrade(request, socket, head, client => client.send(JSON.stringify(greeting(params))))
   })
   await new Promise<void>(done => server.listen(0, '127.0.0.1', done))
   return {
@@ -133,6 +133,31 @@ describe('the link to another computer', () => {
     closing.push(other.close)
     expect(await linkTo(other.url, 'secret-token')).toBe('open')
     expect(other.seen.sockets).toEqual([`/ws?boardVersion=${BOARD_VERSION}&token=secret-token`])
+  })
+
+  it('clears cached boards on reconnect when the older computer resets without boardResume', async () => {
+    const other = await otherComputer(true, 'secret-token', params => params.has('since')
+      ? { reset: true, seq: 2, boot: 'b' } : { hello: { seq: 0, boot: 'b' } })
+    const event = vi.fn()
+    const reset = vi.fn()
+    const link = new NodeLink(other.url, 'secret-token', {
+      state: () => undefined, event, reset, unpaired: () => undefined,
+    })
+    closing.push(() => link.stop(), other.close)
+    link.start()
+    await vi.waitFor(() => expect(link.open).toBe(true))
+    const before: BoardSnapshot = { type: 'tasks', projectId: 'p', version: BOARD_VERSION, epoch: 'board', revision: 1, tasks: [] }
+    other.send({ event: before, seq: 1 })
+    await vi.waitFor(() => expect([...link.boardSnapshots()]).toEqual([before]))
+    link.stop()
+    link.start()
+    await vi.waitFor(() => expect(reset).toHaveBeenCalledTimes(1))
+    expect(other.seen.sockets[1]).toContain('&since=1&boot=b')
+    expect([...link.boardSnapshots()]).toEqual([])
+    const after = { ...before, revision: 2 }
+    other.send({ event: after })
+    await vi.waitFor(() => expect([...link.boardSnapshots()]).toEqual([after]))
+    expect(event).toHaveBeenLastCalledWith(after, undefined)
   })
 
   it('names the linked computer when it does not answer a request', async () => {

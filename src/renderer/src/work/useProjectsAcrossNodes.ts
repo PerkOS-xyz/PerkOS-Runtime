@@ -4,6 +4,7 @@ import type { CoreEvent, NodeView, ProjectOverview } from '../../../shared/contr
 import { type JoinedProject, joinProjectOverviews } from '../../../shared/projects-across-nodes'
 import { runAssignments, sameAssignments, type RunAssignment } from '../../../shared/work-assignments'
 import { sameSnapshot } from '../snapshots'
+import { BOARD_POLL_MS } from './activity-store'
 
 /** Events that refresh the overview outside the chat. */
 const AFFECTS_OVERVIEW = new Set<CoreEvent['type']>([
@@ -23,12 +24,13 @@ const SETTLE_MS = 400
 type OverviewSource = {
   timer?: ReturnType<typeof setTimeout>
   request: number
+  readAt: number
   snapshot: ProjectOverview[]
   assignments: RunAssignment[]
 }
 
 function overviewSource(): OverviewSource {
-  return { request: 0, snapshot: [], assignments: [] }
+  return { request: 0, readAt: -Infinity, snapshot: [], assignments: [] }
 }
 
 function linkedAssignmentsChanged(event: Extract<CoreEvent, { type: 'work' }>, source: OverviewSource): boolean {
@@ -76,6 +78,7 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
     if (source.timer !== undefined) return
     const refresh = () => {
       source.timer = undefined
+      source.readAt = Date.now()
       const request = ++source.request
       const answer = nodeId === undefined
         ? window.perkos.projects.overview()
@@ -89,7 +92,7 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
       }, () => undefined)
     }
     if (immediate) refresh()
-    else source.timer = setTimeout(refresh, SETTLE_MS)
+    else source.timer = setTimeout(refresh, Math.max(SETTLE_MS, source.readAt + BOARD_POLL_MS - Date.now()))
   }
 
   useEffect(() => {
@@ -108,6 +111,7 @@ export function useProjectsAcrossNodes(nodes: NodeView[]): { projects: JoinedPro
           cancelSource(source)
           source.assignments = []
           if (event.sharingChanged) {
+            source.readAt = -Infinity
             source.snapshot = []
             setRemote(current => ({ ...current, [event.nodeId]: [] }))
           }

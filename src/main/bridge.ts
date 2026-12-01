@@ -75,9 +75,9 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     testNotice: () => showNotice(window, 'PerkOS Bot test notice', 'System notices are working. Click to return to PerkOS Bot.'),
     ...(openWindow === undefined ? {} : { openWindow }),
     ...(remote === undefined ? {} : { remote }),
-    pickFolder: async current => {
+    pickFolder: async (current, title) => {
       const picked = await dialog.showOpenDialog(dialogWindow(), {
-        title: 'Choose the folder this agent works in',
+        title: title ?? 'Choose the folder this agent works in',
         buttonLabel: 'Work here',
         properties: ['openDirectory', 'createDirectory'],
         ...(current === undefined ? {} : { defaultPath: current }),

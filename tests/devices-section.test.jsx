@@ -9,6 +9,46 @@ import { LINK_ACTIONS } from '../src/shared/contract'
 
 vi.mock('qrcode', () => ({ default: { toDataURL: vi.fn(async () => 'data:image/png;base64,qr') } }))
 
+it('puts the computer fingerprint in the HTTPS pairing QR and shows a new device at Only look', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const fingerprint = '56E9-D81A-390B-05D2'
+  const address = 'https://studio.local:3171'
+  const setScope = vi.fn()
+  const status = { enabled: true, reach: 'network', port: 3170, urls: [address], fingerprint, devices: [] }
+  const pair = vi.fn(async () => ({ ...status, pairing: { code: '042917', expiresAt: Date.now() + 60_000 } }))
+  const listeners = new Set()
+  window.perkos = {
+    remote: { status: async () => status, pair, setScope },
+    onEvent: listen => { listeners.add(listen); return () => listeners.delete(listen) },
+  }
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(<DevicesSection />))
+    await act(async () => container.querySelector('.devices-pair').click())
+    expect(QRCode.toDataURL).toHaveBeenLastCalledWith(
+      address + '/?pair=042917&fingerprint=' + fingerprint, expect.any(Object))
+    expect(container.querySelector('.devices-code img')).not.toBeNull()
+    expect(container.textContent).toContain('Listening on port 3171.')
+    const phone = { id: 'phone', name: 'Phone', pairedAt: Date.now(), online: true, scope: 'view' }
+    await act(async () => {
+      for (const listen of listeners) listen({ type: 'remote', remote: { ...status, devices: [phone] } })
+    })
+    const scope = container.querySelector('[aria-label="What Phone may do"]')
+    expect(scope.querySelector('[aria-checked="true"]').textContent).toBe('Only look')
+    expect(setScope).not.toHaveBeenCalled()
+    setScope.mockResolvedValue({ ...status, devices: [{ ...phone, scope: 'act' }] })
+    await act(async () => [...scope.querySelectorAll('button')].find(button => button.textContent === 'Look and act').click())
+    expect(setScope).toHaveBeenCalledExactlyOnceWith('phone', 'act')
+    expect(scope.querySelector('[aria-checked="true"]').textContent).toBe('Look and act')
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    delete window.perkos
+    vi.unstubAllGlobals()
+  }
+})
+
 it('labels every request fact and asks for six digits before approving', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const requestedAt = new Date(2026, 10, 21, 10).getTime()

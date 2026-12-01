@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import * as os from 'node:os'
@@ -37,7 +37,7 @@ import { Scheduler } from '../src/main/core/scheduler'
 import { Repair } from '../src/main/core/repair'
 import { reviewedTree } from '../src/main/core/reviewer-merge'
 import * as mergeOperations from '../src/main/core/reviewer-merge'
-import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP, NETWORK_RETRY_MS, reviewExit } from '../src/shared/review-exits'
+import { BASE_PROBE_MS, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP, NETWORK_RETRY_MS, reviewExit } from '../src/shared/review-exits'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 import * as gitOperations from '../src/main/core/git'
 import { journalPerformance } from '../src/main/core/perf'
@@ -48,6 +48,7 @@ import { Desks } from '../src/main/plugins/desks'
 import { SeatToolScope } from '../src/main/plugins/tool-plugins/seat'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { checkLine } from '../src/main/core/check-line'
+import { WORK_FOLDER_WAIT } from '../src/main/core/work-folder'
 
 vi.mock(import('node:fs/promises'), { spy: true })
 
@@ -135,6 +136,54 @@ function setup(ctx: Context, checkout = true): { scout: string; task: (name: str
   if (checkout) ctx.projects.setFolder(project.id, testCheckout(dataDir))
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
+
+it('changes the work folder while idle and resumes a held build when its disk returns', async () => {
+  const ctx = await core()
+  const disk = join(temp, 'External disk')
+  const parked = join(temp, 'Unplugged disk')
+  mkdirSync(disk)
+  let builds = 0
+  let release!: () => void
+  const running = new Promise<void>(resolve => { release = resolve })
+  reply = async function* () {
+    if (++builds === 1) await running
+    yield 'Finished.'
+  }
+  try {
+    const { task } = setup(ctx)
+    const first = task('Already working')
+    ctx.work.start(first.id)
+    await until(() => builds === 1)
+    const firstPath = ctx.projects.task(first.id)?.worktree
+    expect(firstPath).toBe(join(temp, 'data-worktrees', first.projectId, first.id))
+    expect(() => ctx.work.setWorkFolder(disk)).toThrow('work to finish')
+    release()
+    await until(() => ctx.work.states().length === 0)
+    ctx.work.setWorkFolder(disk)
+    expect(await ctx.work.mergeCheckComputer(first.projectId, false)).toMatchObject({ id: ctx.nodes.self().id })
+
+    renameSync(disk, parked)
+    mkdirSync(disk)
+    const second = task('Wait for its disk')
+    ctx.work.start(second.id)
+    await until(() => ctx.work.states().some(run => run.taskId === second.id && run.activity === WORK_FOLDER_WAIT))
+    expect(ctx.work.builderStatus()).toMatchObject({ running: 0, queued: 1, limit: 0, hold: { kind: 'work-folder' } })
+    expect(ctx.projects.task(second.id)?.worktree).toBeUndefined()
+    expect(builds).toBe(1)
+    expect(await ctx.work.mergeCheckComputer(second.projectId, false)).toBeUndefined()
+    expect(existsSync(join(disk, 'data-worktrees'))).toBe(false)
+
+    rmSync(disk, { recursive: true })
+    renameSync(parked, disk)
+    await until(() => ctx.projects.task(second.id)?.status === 'Review')
+    expect(ctx.projects.task(second.id)?.worktree).toBe(join(disk, 'data-worktrees', second.projectId, second.id))
+    expect(ctx.projects.task(first.id)?.worktree).toBe(firstPath)
+    expect(builds).toBe(2)
+  } finally {
+    release()
+    await ctx.fiber.dispose()
+  }
+})
 
 it('writes the owner lease on start and renews it every minute until the task stops', async () => {
   const ctx = await core()
@@ -1433,6 +1482,31 @@ it('keeps tasks with a branch, pull request, review history, or a pin out of rem
   } finally { await ctx.fiber.dispose() }
 })
 
+it('allows a queued retry with a clean checkout and refuses loose edits or even an empty commit', async () => {
+  const ctx = await core()
+  try {
+    const { task, scout } = setup(ctx)
+    const item = task('Previously run')
+    const checkout = await gitOperations.worktreeAdd({
+      repoPath: ctx.projects.readyFolder(item.projectId)!.path, dataDir, projectId: item.projectId,
+      taskId: item.id, shortId: item.id.slice(0, 8), name: item.name,
+    })
+    const queued = ctx.projects.record(item.id, {
+      status: 'In progress', dispatchState: 'queued', worktree: checkout.worktreePath, branch: checkout.branch,
+      diffStart: checkout.startCommit, attempt: { runNumber: 1, attemptId: 'earlier', runId: 'earlier', agentId: scout },
+    })
+    expect(await ctx.work.canRebalance(queued, 'queued')).toBe(true)
+    const edit = join(checkout.worktreePath, 'new-file.txt')
+    writeFileSync(edit, 'unfinished work')
+    expect(await ctx.work.canRebalance(queued, 'queued')).toBe(false)
+    rmSync(edit)
+    const commit = await gitOperations.git(checkout.worktreePath,
+      ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'Previous run'])
+    expect(commit.code).toBe(0)
+    expect(await ctx.work.canRebalance(queued, 'queued')).toBe(false)
+  } finally { await ctx.fiber.dispose() }
+})
+
 it('finishes an interrupted run without accessing disposed services or starting queued work', async () => {
   const ctx = await core()
   const work = ctx.work
@@ -2256,6 +2330,21 @@ it.each([200_000, 32_768])('reroutes a small diff after the full Ollama prompt o
   }
 })
 
+it('tells reviewers that untouched tests passing alone are no reason to send work back', () => {
+  const task: Task = {
+    id: 'task', projectId: 'project', name: 'Update the greeting', prompt: 'Change the greeting.',
+    status: 'Review', priority: 'Medium', createdAt: 1, updatedAt: 2,
+    proof: [
+      { status: 'failed', label: 'Tests', command: 'npm test', at: 2, ownFailedFiles: [], untouchedFailedFiles: ['tests/quiet.test.ts'] },
+      { status: 'passed', label: 'Tests passed alone', command: 'npm test', at: 2, note: 'tests/quiet.test.ts' },
+    ],
+  }
+
+  const prompt = reviewPrompt(task, '-old greeting\n+new greeting\n')
+
+  expect(prompt).toContain('If a failed Tests line is followed by a "Tests passed alone" line listing only files the task did not change, do not send the task back for that failure alone.')
+})
+
 it('trims optional review evidence for Claude when desk guidance uses the remaining context budget', async () => {
   const ctx = await core()
   try {
@@ -3022,6 +3111,36 @@ describe('agents working their tasks', () => {
       expect(retry).toHaveBeenCalledWith(item.id, expect.any(Number))
       expect(view).not.toHaveBeenCalled()
     } finally { await ctx.fiber.dispose() }
+  })
+
+  it('holds a shared base recheck while the updater is draining', async () => {
+    const ctx = await core()
+    const fetch = vi.spyOn(mergeOperations, 'fetchMergeBase').mockResolvedValue('new-base')
+    const check = vi.spyOn(mergeOperations, 'recheckMergeBase').mockResolvedValue(false)
+    const updater = { draining: true, applying: false }
+    try {
+      const item = setup(ctx, false).task('Blocked by a shared base failure')
+      ctx.projects.setFolder(item.projectId, dataDir)
+      const at = Date.now() - BASE_PROBE_MS
+      ctx.projects.record(item.id, {
+        status: 'Review', pushRepo: 'test/repo',
+        reviewNotice: `${mergeOperations.CHECKS_WITHOUT_CHANGE} Typecheck: missing types`,
+        checksWithout: { key: 'types', base: 'old-base', checks: ['Typecheck'], firstError: 'missing types', at },
+      })
+      Object.assign(ctx.nodes, { updater })
+      await ctx.work.recheckBase(item.projectId)
+      expect(fetch).not.toHaveBeenCalled()
+      expect(check).not.toHaveBeenCalled()
+
+      updater.draining = false
+      await ctx.work.recheckBase(item.projectId)
+      expect(check).toHaveBeenCalledOnce()
+    } finally {
+      ctx.nodes.updater = undefined
+      fetch.mockRestore()
+      check.mockRestore()
+      await ctx.fiber.dispose()
+    }
   })
 
   it('reconciles merged work while an update waits', async () => {

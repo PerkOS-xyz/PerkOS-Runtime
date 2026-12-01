@@ -14,7 +14,7 @@ import * as nodeLoad from '../src/main/plugins/node-load'
 import { Log } from '../src/main/core/log'
 import { Housekeeping } from '../src/main/core/housekeeping'
 import { KEY_CHANGED, NodeKey, TICKET_NONCE, TICKET_PROOF, nodeEncryptionKey, type PublicJwk } from '../src/main/core/node-key'
-import { WRONG_COMPUTER } from '../src/main/core/link-tls'
+import { discoverTls, tlsAddress, WRONG_COMPUTER } from '../src/main/core/link-tls'
 import { answerExchange, startExchange } from '../src/main/core/link-exchange'
 import { grantId, LINK_ENDED, LINK_END_MS, LINK_END_PATH, LINK_GRANT, tokenHash } from '../src/main/core/link-ended'
 import { NodeLink } from '../src/main/core/node-link'
@@ -286,12 +286,14 @@ it('accepts decisions only at the inviting window and tells computers linked in 
   const ownWindow = createApi(home.ctx, {
     local: true, remote, pickFolder: async () => undefined, openExternal: async () => {},
   }).handlers
-  const pending = await joiner.ctx.nodes.link(remote.invite(url).text, '')
+  const securePort = await discoverTls(url, home.ctx.nodes.key!.jwk)
+  const pending = await joiner.ctx.nodes.link(remote.invite(tlsAddress(url, securePort!)).text, '')
   await outgoing.remote!.disable()
   await until(() => home.ctx.nodes.list()[0]?.state !== 'online')
-  for (const scope of ['act', 'coordinate']) {
-    const { token } = await (await fetch(url + '/pair', { method: 'POST',
-      body: JSON.stringify({ code: remote.pair().pairing?.code, name: 'Paired device', scope }) })).json() as { token: string }
+  for (const scope of ['act', 'coordinate'] as const) {
+    const { token, deviceId } = await (await fetch(url + '/pair', { method: 'POST',
+      body: JSON.stringify({ code: remote.pair().pairing?.code, name: 'Paired device' }) })).json() as { token: string; deviceId: string }
+    remote.setScope(deviceId, scope)
     const socket = new WebSocket(url.replace('http:', 'ws:') + '/ws', { headers: { authorization: 'Bearer ' + token } })
     try {
       await new Promise<void>((resolve, reject) => { socket.once('open', resolve); socket.once('error', reject) })
@@ -1025,10 +1027,10 @@ describe('linked computers', () => {
     laptop.ctx.nodes.send(nodeId, 'agent', 'unsent', AT_THE_WINDOW)
     const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
     laptop.ctx.nodes.confirmDiscardOutbox = confirm
-    await laptop.ctx.nodes.unlink(nodeId)
+    expect(await laptop.ctx.nodes.unlink(nodeId)).toBe(false)
     expect(laptop.ctx.nodes.list()[0]?.queued).toHaveLength(1)
     expect(laptop.ctx.secrets.has(`node/${nodeId}`)).toBe(true)
-    await laptop.ctx.nodes.unlink(nodeId)
+    expect(await laptop.ctx.nodes.unlink(nodeId)).toBe(true)
     expect(confirm.mock.calls).toEqual([['Test Mac', 1, false], ['Test Mac', 1, false]])
     expect(laptop.ctx.nodes.list()).toEqual([])
     expect(laptop.ctx.secrets.has(`node/${nodeId}`)).toBe(false)

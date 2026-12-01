@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
+import { ROUTING_VERSION, routeMoves, whyNot, type RouteInput, type RouterStatus } from '../src/shared/routing'
 import { BuilderRoom, LOAD_SMOOTHING_MS, RAMP_STEP_MS } from '../src/main/core/builder-room'
+import { builderTargetLimit } from '../src/main/core/capacity'
 import { builderCapacity } from '../src/main/core/work'
 
 describe('builder room from the last minute of load', () => {
@@ -54,5 +56,34 @@ describe('builder room from the last minute of load', () => {
 
   it('does not ramp when nothing was held', () => {
     expect(new BuilderRoom().allow(3, 0, false, 0)).toBe(3)
+  })
+
+  it('ranks ramping computers by the target room while checking starts against the ramp ceiling', () => {
+    const now = 1_000
+    const ramping = (nodeId: string, setting: number): RouterStatus => {
+      const room = new BuilderRoom()
+      const targetLimit = builderTargetLimit(setting, 14)
+      room.allow(targetLimit, 0, true, 0)
+      const limit = room.allow(targetLimit, 0, false, now)
+      expect(limit).toBe(1)
+      return {
+        version: ROUTING_VERSION, at: now, nodeId, name: nodeId, stopped: false, updating: false, updatePending: false,
+        takes: true, limit, targetLimit, working: 0, queued: 0, builderLoad: { load: 0, cores: 14 },
+        builders: [{ id: 'builder', name: 'Builder', runtime: 'fake', free: true }],
+        projects: { p: { folder: true, held: false, builders: ['builder'] } },
+      }
+    }
+    const wide = ramping('z', 8)
+    const narrow = ramping('a', 3)
+    const plan: RouteInput = {
+      project: { id: 'p' }, now, agents: {}, refused: new Set(), promised: {},
+      board: [{ id: 'ready', projectId: 'p', ownerNode: 'owner', name: 'Ready', prompt: '',
+        priority: 'Medium', status: 'Backlog', createdAt: 0, updatedAt: 0 }],
+      statuses: { owner: { ...narrow, nodeId: 'owner', limit: 0 }, z: wide, a: narrow },
+    }
+    expect(routeMoves(plan).moves).toMatchObject([{ to: { nodeId: 'z' }, rule: 'capacity' }])
+    const reserved = { ...plan, promised: { z: { slots: 1, agents: [] } } }
+    expect(whyNot('z', reserved)).toBe('no free slot')
+    expect(routeMoves(reserved).moves).toMatchObject([{ to: { nodeId: 'a' } }])
   })
 })

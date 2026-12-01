@@ -160,6 +160,31 @@ async function held(run) {
 }
 const settle = async () => { await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) }) }
 
+it.each(['ready', 'cancelled', 'unmounted'])('stops polling speech preparation when dictation is %s', async ending => {
+  vi.useFakeTimers()
+  const { api } = bridge()
+  let ready
+  api.ready.mockImplementation(() => new Promise(resolve => { ready = resolve }))
+  const advance = ms => act(async () => vi.advanceTimersByTimeAsync(ms))
+  try {
+    await held(async hold => {
+      await advance(1_000)
+      expect(api.status).not.toHaveBeenCalled()
+      await act(async () => hold.dictation.begin())
+      await advance(300)
+      expect(api.status).toHaveBeenCalledOnce()
+      if (ending === 'ready') await act(async () => ready())
+      else if (ending === 'cancelled') await act(async () => hold.dictation.cancel())
+      else await hold.unmount()
+      await advance(1_000)
+      expect(api.status).toHaveBeenCalledOnce()
+      await act(async () => ready())
+    })
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 it('finishes the current recording when a kept microphone disconnects', async () => {
   const { opened, waiting, getUserMedia } = bridge()
   await held(async hold => {

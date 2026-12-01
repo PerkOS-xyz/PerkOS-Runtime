@@ -75,20 +75,33 @@ afterEach(() => {
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
 
 it.each([false, true])('lets the person choose whether unlinking removes synced notes (%s)', async removeNotes => {
-  const unlink = vi.fn().mockResolvedValue(undefined)
+  const unlink = vi.fn().mockResolvedValue({
+    notes: [{ id: 'schedule', scopeId: 'global', scope: 'Global', title: 'Studio schedule' }],
+    syncHistory: true, revision: 'cleanup-revision',
+  })
+  const cleanUnlinkedKnowledge = vi.fn().mockResolvedValue(undefined)
   window.perkos.nodes.unlink = unlink
+  window.perkos.nodes.cleanUnlinkedKnowledge = cleanUnlinkedKnowledge
   await render()
   const open = () => act(async () => container.querySelector('button[title="End the link with Studio Mac"]').click())
   const dialog = () => container.querySelector('[role="alertdialog"]')
   await open()
   expect(dialog().textContent).toContain('Unlink Studio Mac?')
-  const choose = label => act(async () => [...dialog().querySelectorAll('button')].find(item => item.textContent === label).click())
+  const choose = label => act(async () => [...dialog().querySelectorAll('button')].find(item => item.textContent.trim() === label).click())
   await choose('Cancel')
   expect(dialog()).toBeNull()
   expect(unlink).not.toHaveBeenCalled()
   await open()
-  await choose(removeNotes ? 'Unlink and remove notes' : 'Unlink and keep notes')
-  expect(unlink).toHaveBeenCalledExactlyOnceWith('studio', removeNotes)
+  await choose('Unlink')
+  expect(unlink).toHaveBeenCalledExactlyOnceWith('studio')
+  expect(dialog().querySelector('h2').textContent).toBe('Studio Mac was unlinked')
+  expect([...dialog().querySelectorAll('li')].map(item => item.textContent)).toEqual([
+    'Studio schedule · Global', 'Saved sync history for Studio Mac, including sync copies used only by that computer',
+  ])
+  expect(cleanUnlinkedKnowledge).not.toHaveBeenCalled()
+  await choose(removeNotes ? 'Remove from this computer' : 'Keep everything')
+  if (removeNotes) expect(cleanUnlinkedKnowledge).toHaveBeenCalledExactlyOnceWith('studio', 'cleanup-revision')
+  else expect(cleanUnlinkedKnowledge).not.toHaveBeenCalled()
   expect(dialog()).toBeNull()
 })
 
