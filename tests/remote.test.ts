@@ -3,6 +3,7 @@ import { generateKeyPairSync } from 'node:crypto'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
 import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
 import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
+import { LINK_QUEUE_CHARS } from '../src/main/core/link-queue'
 import { Projects } from '../src/main/core/projects'
 import { projectBuilders } from '../src/main/core/runtime'
 import { WorkOrders } from '../src/main/core/work-orders'
@@ -423,7 +424,7 @@ describe('remote access', () => {
     const socket = await queuePeer(token, chunks)
     try {
       socket.pause()
-      const result = 'x'.repeat(1024 * 1024)
+      const result = 'x'.repeat(4 * 1024 * 1024)
       for (let project = 1; project <= 33; project++) relayBoard('mini', `project-${project}`, 1, result)
       socket.resume()
       await vi.waitFor(() => expect(socket.readyState).toBe(WebSocket.CLOSED), { timeout: 2_000 })
@@ -432,7 +433,7 @@ describe('remote access', () => {
         expect(entries).toHaveLength(1)
         const data = entries[0]!.data as Record<string, unknown>
         expect(data).toMatchObject({ deviceId, peerNodeId: 'laptop', bytes: expect.any(Number), entries: expect.any(Number) })
-        expect(data.bytes).toBeGreaterThan(32 * 1024 * 1024)
+        expect(data.bytes).toBeGreaterThan(LINK_QUEUE_CHARS)
         expect(data.entries).toBeGreaterThan(0)
       })
     } finally { socket.terminate() }

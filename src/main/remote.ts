@@ -35,7 +35,7 @@ import { nodeFingerprint } from '../shared/key'
 import { LINK_FROM_OWNED, LINK_GUEST, OWNED_METHODS, OWNED_REQUEST, UNCHECKED_MS, ownComputerLink, ownedListeners, type ByAccount, type LinkClosed, type OwnedCall, type OwnedPeer } from './core/nodes'
 import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
 import { timed } from './core/perf'
-import { LinkQueue } from './core/link-queue'
+import { LINK_QUEUE_CHARS, LinkQueue } from './core/link-queue'
 import { listenBoard, type BoardChange } from './core/board-queue'
 import { readJson, writeJson } from './core/store'
 import { cleanComputerName } from '../shared/computer-name'
@@ -116,7 +116,6 @@ export function snapshotKey(event: CoreEvent): string | undefined {
 }
 /** A tick to every device this often; a device that hears nothing for longer knows its socket died. */
 const TICK_MS = 10_000
-const LINK_QUEUE_BYTES = 32 * 1024 * 1024
 type WatchedSocket = WebSocket & { deviceId?: string; pingAt?: number; tls?: boolean }
 type BoardPosition = { epoch: string; revision: number }
 
@@ -1615,7 +1614,7 @@ export class RemoteAccess {
       const fits = events.push(text, key)
       const socketBytes = client.bufferedAmount
       const bytes = events.queuedChars + (frame?.text.length ?? 0) + socketBytes
-      if (!fits || bytes > LINK_QUEUE_BYTES) {
+      if (!fits || bytes > LINK_QUEUE_CHARS) {
         this.ctx.get('log')?.write('warn', 'link.queue_full', { data: {
           deviceId, peerNodeId: peer, bytes, socketBytes, entries: events.length,
         } })
