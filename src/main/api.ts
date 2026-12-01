@@ -2272,7 +2272,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       linksHere()
       return ctx.nodes.finishLink(text(id, 'request'))
     },
-    'nodes.unlink': async nodeId => {
+    'nodes.unlink': async (nodeId): Promise<NodeUnlinkCleanup | undefined> => {
       linksHere()
       const id = text(nodeId, 'computer')
       if (!await ctx.nodes.unlink(id)) return undefined
@@ -2280,8 +2280,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         return ctx.knowledgeSync.unlinkCleanup(id)
       } catch (error) {
         ctx.get('log')?.error('sync.knowledge', 'api.ts nodes.unlink cleanup', error, { extra: { computer: id } })
-        const offer: NodeUnlinkCleanup & { unavailable: true } = { notes: [], syncHistory: false, revision: '', unavailable: true }
-        return offer
+        return { notes: [], syncHistory: false, revision: '', unavailable: true }
       }
     },
     'nodes.cleanUnlinkedKnowledge': (nodeId, revision) => {

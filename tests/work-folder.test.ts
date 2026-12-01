@@ -1,10 +1,12 @@
+import { ChildProcess } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, relative } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE, type ApiHost } from '../src/main/api'
+import { journalPerformance } from '../src/main/core/perf'
 import { isTaskTempFolder, WORK_CACHE, WORK_TMP, WorkFolder, WorkFolderUnavailable } from '../src/main/core/work-folder'
 import { currentTaskStep, disks, outsideTaskStep, makeMergeTemp, npmProbe, makeTempOrSystem, npmCacheEnvironment, releaseWorkFolderTemp, removeTaskTemp, STEP_TMPDIR_MAX, stepTempEnvironment, taskFolderInUse, tempEnvironment, tempRoot, tempRoots, useWorkFolderTemp, withTaskStep } from '../src/main/core/run-temp'
 
@@ -131,6 +133,53 @@ it.skipIf(process.platform === 'win32')('asks the npm on the PATH where its cach
   expect(existsSync(ran)).toBe(false)
 })
 
+describe('Windows npm cache lookup', () => {
+  const project = 'D:\\Work\\project'
+  const install = 'C:\\Program Files\\nodejs'
+  const node = install + '\\node.exe'
+  const cli = install + '\\node_modules\\npm\\bin\\npm-cli.js'
+  const cache = 'C:\\Users\\Ada\\AppData\\Local\\npm-cache'
+
+  beforeEach(() => {
+    vi.spyOn(npmProbe, 'platform').mockReturnValue('win32')
+    vi.spyOn(npmProbe, 'execFile').mockImplementation((_file, _args, _options, callback) => {
+      callback?.(null, `${cache}\r\n`, '')
+      return new ChildProcess()
+    })
+  })
+
+  afterEach(() => vi.restoreAllMocks())
+
+  it.each([
+    { name: 'an unquoted Path entry', entry: install },
+    { name: 'a quoted Path entry', entry: `"${install}"` },
+  ])('reads npm cache with $name and excludes project folders', async ({ entry }) => {
+    const files = new Set([node, cli, install + '\\npm.cmd'])
+    const runnable = vi.spyOn(npmProbe, 'runnable').mockImplementation(async file => files.has(file))
+    const system = 'C:\\Windows\\System32'
+    const env = { Path: ['.', 'node_modules\\.bin', project, '"d:\\work\\PROJECT\\bin"', entry, system].join(';') }
+
+    expect(await npmProbe.read(project, env)).toBe(cache)
+    expect(runnable.mock.calls).toEqual([[node, true], [cli, true]])
+    expect(npmProbe.execFile).toHaveBeenCalledExactlyOnceWith(node, [cli, 'config', 'get', 'cache'], {
+      cwd: project,
+      env: { Path: [install, system].join(';'), NoDefaultCurrentDirectoryInExePath: '1' },
+      windowsHide: true,
+    }, expect.any(Function))
+  })
+
+  it('gives no answer from a shim without npm-cli.js', async () => {
+    const shim = 'C:\\Users\\Ada\\AppData\\Local\\Volta\\bin'
+    const shimNode = shim + '\\node.exe'
+    const files = new Set([shimNode, shim + '\\npm.cmd'])
+    const runnable = vi.spyOn(npmProbe, 'runnable').mockImplementation(async file => files.has(file))
+
+    expect(await npmProbe.read(project, { Path: shim })).toBeUndefined()
+    expect(runnable.mock.calls).toEqual([[shimNode, true], [shim + '\\node_modules\\npm\\bin\\npm-cli.js', true]])
+    expect(npmProbe.execFile).not.toHaveBeenCalled()
+  })
+})
+
 it.skipIf(process.platform === 'win32')('stops waiting for an npm that does not answer', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   const bin = join(root, 'bin')
@@ -233,6 +282,25 @@ it('gives each step of a task its own folder in the task\'s folder and removes i
   expect(await removeTaskTemp(folder, 'task-1')).toBe(true)
   expect(existsSync(folder)).toBe(false)
   expect(readdirSync(join(root, WORK_TMP)).filter(name => name.startsWith('perkos-task-cleanup-'))).toEqual([])
+})
+
+it.each([
+  { folder: 'without a step folder', createFolder: false },
+  { folder: 'after removing a step folder', createFolder: true },
+])('logs a cleanup callback failure $folder', async ({ createFolder }) => {
+  const write = vi.fn()
+  const stopJournal = journalPerformance({ write })
+  try {
+    const result = await withTaskStep('task-1', 'build', () => data, async () => {
+      if (createFolder) tempRoot()
+      return 'finished'
+    }, () => { throw new Error('cleanup failed') })
+    expect(result).toBe('finished')
+    await vi.waitFor(() => expect(write).toHaveBeenCalledWith('warn', 'error.caught', expect.objectContaining({
+      taskId: 'task-1',
+      data: expect.objectContaining({ message: 'cleanup failed' }),
+    })))
+  } finally { stopJournal() }
 })
 
 it('never lets a step that ends remove the folder of one it set going, of the same task too', async () => {

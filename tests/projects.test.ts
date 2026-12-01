@@ -13,6 +13,7 @@ import { planPrompt } from '../src/main/core/plan'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
+import { currentTaskStep, withTaskStep } from '../src/main/core/run-temp'
 import { PLAIN_FOLDER_ELSEWHERE, ROUTING_VERSION, TASK_LEASE, TASK_LEASE_TAKEOVER_MS, taskLease, type RouterStatus } from '../src/shared/routing'
 import { waitingFor, waitingLabel } from '../src/shared/tasks'
 import { sharedData, testCheckout } from './shared-data'
@@ -37,6 +38,24 @@ async function core(folder = dataDir): Promise<Context> {
 }
 
 const desktop = { local: true, pickFolder: async () => undefined, openExternal: async () => {} }
+
+it.each([
+  { setting: 'local name', change: (ctx: Context, id: string) => ctx.projects.update(id, { name: 'Updated' }) },
+  { setting: 'shared merge policy', change: (ctx: Context, id: string) => ctx.projects.setMergeAfterApproval(id, true) },
+])('starts project change timers outside the active task step for $setting', async ({ change }) => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
+    const seen = new Promise<ReturnType<typeof currentTaskStep>>(resolve => {
+      ctx.on('projects/changed', () => { setTimeout(() => resolve(currentTaskStep()), 0) })
+    })
+    await withTaskStep('X', 'build', () => dataDir, async () => {
+      expect(currentTaskStep()?.taskId).toBe('X')
+      change(ctx, project.id)
+      expect(await seen).toBeUndefined()
+    })
+  } finally { await ctx.fiber.dispose() }
+})
 
 it('confirms a peer folder on the second check when the peer takes seven seconds to answer', async () => {
   const ctx = await core()

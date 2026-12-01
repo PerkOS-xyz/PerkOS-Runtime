@@ -1455,7 +1455,7 @@ export class Work extends Service {
   }
 
   private workFinished(): void {
-    if (!this.gone()) this.ctx.emit('work/finished')
+    if (!this.gone()) outsideTaskStep(() => this.ctx.emit('work/finished'))
   }
 
   private removeRun(taskId: string): void {
@@ -7677,13 +7677,13 @@ export class Work extends Service {
         && this.ctx.projects.owns(scopeTask) && !denied && !run.controller.signal.aborted) {
         const scopeTree = tree
         const scopeSettings = this.ctx.projects.project(project.id)
-        // After edits, a final report may mention test files without requesting them.
-        const explicit = before !== tree && explicitMissingFileReply(answer)
+        // After edits, only explicit replies can request more files for a scoped task.
+        const explicit = before !== tree && Boolean(scopeTask.files?.length) && explicitMissingFileReply(answer)
         const testScope = scopeSettings && (before === tree || explicit)
           ? await this.automaticBuilderTests(scopeTask, worktree, answer, scopeSettings) : undefined
         const automatic = testScope === 'check' ? undefined : testScope
         const tests = automatic !== undefined && 'added' in automatic
-        const searchedScope = !tests && (before === tree || (testScope === 'check' && explicit))
+        const searchedScope = !tests && (before === tree || (explicit && automatic === undefined))
           ? await searchBuilderScope(answer, scopeTask, worktree, mainCommit, project, run.controller.signal) : undefined
         const request: Awaited<ReturnType<typeof searchBuilderScope>> = searchedScope && 'error' in searchedScope
           ? searchedScope : automatic ?? searchedScope

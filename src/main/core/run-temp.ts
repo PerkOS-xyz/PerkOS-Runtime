@@ -4,11 +4,11 @@ import { randomUUID } from 'node:crypto'
 import { constants, lstatSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync } from 'node:fs'
 import { access, lstat, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from 'node:path'
 import type { NodeDiskUsage } from '../../shared/contract'
 import type { LogFields } from '../../shared/logs'
 import type { Log } from './log'
-import { journalTempNotRemoved } from './perf'
+import { journalTempNotRemoved, journalWarning } from './perf'
 import { isTaskTempFolder, WORK_TMP, WorkFolder } from './work-folder'
 
 /*
@@ -116,14 +116,28 @@ export async function withTaskStep<T>(taskId: string, kind: TaskStepKind, taskFo
   } finally {
     step.active = false
     const { path, parentFolder } = step
-    if (path === undefined || parentFolder === undefined) removed?.()
+    const notifyRemoved = (): void => {
+      try { removed?.() }
+      catch (error) {
+        journalWarning('error.caught', {
+          taskId,
+          msg: 'Task temporary folder cleanup callback failed.',
+          data: {
+            code: 'work.step',
+            where: 'run-temp.ts withTaskStep',
+            message: error instanceof Error ? error.message : typeof error === 'string' ? error : undefined,
+          },
+        })
+      }
+    }
+    if (path === undefined || parentFolder === undefined) notifyRemoved()
     else {
       // The step's result never waits on removing its files. Its task's folder counts as in use until they are gone.
       void removeRunTemp(path, { taskId }).then(() => {
         const using = taskFoldersInUse.get(parentFolder)!
         if (using === 1) taskFoldersInUse.delete(parentFolder)
         else taskFoldersInUse.set(parentFolder, using - 1)
-        removed?.()
+        notifyRemoved()
       })
     }
   }
@@ -300,9 +314,9 @@ const NPM_CACHE_KEEP_MS = 10 * 60_000
 const NPM_CACHE_ENTRIES = 200
 const npmCaches = new Map<string, { at: number; cache: Promise<string | undefined> }>()
 
-function isInside(path: string, root: string): boolean {
-  const fromRoot = relative(root, path)
-  return fromRoot === '' || (!isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith('..' + sep))
+function isInside(path: string, root: string, paths: typeof posix): boolean {
+  const fromRoot = paths.relative(root, path)
+  return fromRoot === '' || (!paths.isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith('..' + paths.sep))
 }
 
 async function runnable(path: string, windows: boolean): Promise<boolean> {
@@ -318,21 +332,31 @@ interface NpmProgram { file: string; args: string[]; env: NodeJS.ProcessEnv }
 
 /** Asks npm where its cache is. Seams for tests that must not wait on the real npm or the real PATH. */
 export const npmProbe = {
+  platform: (): NodeJS.Platform => process.platform,
+  runnable,
+  execFile,
+
   /**
    * The npm to ask, and the PATH to give it: only absolute PATH folders outside `cwd`, so a project's own `npm`,
    * `node` or `npm.cmd` is never run. On Windows npm's script is run by the `node.exe` beside it, without cmd.exe.
    * The search never blocks the app: a PATH folder on a dead network disk only delays this answer.
    */
   async find(cwd: string, env: NodeJS.ProcessEnv): Promise<NpmProgram | undefined> {
-    const windows = process.platform === 'win32'
+    const windows = npmProbe.platform() === 'win32'
+    const paths = windows ? win32 : posix
     const pathName = Object.keys(env).find(name => name.toUpperCase() === 'PATH') ?? 'PATH'
-    const folders = (env[pathName] ?? '').split(delimiter).filter(folder => isAbsolute(folder) && !isInside(resolve(folder), resolve(cwd)))
-    const safe: NodeJS.ProcessEnv = { ...env, [pathName]: folders.join(delimiter), ...(windows ? { NoDefaultCurrentDirectoryInExePath: '1' } : {}) }
+    const folders = (env[pathName] ?? '').split(paths.delimiter)
+      .map(folder => windows ? folder.replace(/^"([^"]*)"$/, '$1') : folder)
+      .filter(folder => paths.isAbsolute(folder) && !isInside(paths.resolve(cwd, folder), cwd, paths))
+    const safe: NodeJS.ProcessEnv = { ...env, [pathName]: folders.join(paths.delimiter), ...(windows ? { NoDefaultCurrentDirectoryInExePath: '1' } : {}) }
     for (const folder of folders) {
       if (windows) {
-        const node = join(folder, 'node.exe'), cli = join(folder, 'node_modules', 'npm', 'bin', 'npm-cli.js')
-        if (await runnable(node, true) && await runnable(cli, true)) return { file: node, args: [cli], env: safe }
-      } else if (await runnable(join(folder, 'npm'), false)) return { file: join(folder, 'npm'), args: [], env: safe }
+        const node = paths.join(folder, 'node.exe'), cli = paths.join(folder, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+        if (await npmProbe.runnable(node, true) && await npmProbe.runnable(cli, true)) return { file: node, args: [cli], env: safe }
+      } else {
+        const npm = paths.join(folder, 'npm')
+        if (await npmProbe.runnable(npm, false)) return { file: npm, args: [], env: safe }
+      }
     }
     return undefined
   },
@@ -351,7 +375,7 @@ export const npmProbe = {
       const timer = setTimeout(() => { child?.kill('SIGKILL'); finish(undefined) }, NPM_CACHE_READ_MS)
       npmProbe.find(cwd, env).then(program => {
         if (settled || program === undefined) return finish(undefined)
-        child = execFile(program.file, [...program.args, 'config', 'get', 'cache'], { cwd, env: program.env, windowsHide: true }, (error, stdout) => {
+        child = npmProbe.execFile(program.file, [...program.args, 'config', 'get', 'cache'], { cwd, env: program.env, windowsHide: true }, (error, stdout) => {
           // Silent: npm that cannot say where its cache is keeps its own; the install reports its own failures.
           const path = error === null ? String(stdout).trim() : ''
           finish(path === '' ? undefined : path)
@@ -464,7 +488,12 @@ const legacyMergeTempName = /^perkos-approved-merge-[a-f0-9]{8}(?:-[a-f0-9]{4}){
 export const isRuntimeTemporary = (name: string): boolean => name.startsWith('perkos-')
 
 /** Allocated bytes for the app's data and runtime copies, counting hard links once and never following symlinks. */
-export async function readDiskUsage(dataDir: string, roots: string | readonly string[] = tempRoots(), signal?: AbortSignal, workFolder?: WorkFolder): Promise<NodeDiskUsage> {
+export async function readDiskUsage(
+  dataDir: string,
+  roots: string | readonly string[] = [...tempRoots(), ...legacyWorkTempRoots()],
+  signal?: AbortSignal,
+  workFolder?: WorkFolder,
+): Promise<NodeDiskUsage> {
   const unavailable = (error: NodeJS.ErrnoException): undefined => {
     if (error.code !== 'ENOENT' && error.code !== 'EACCES' && error.code !== 'EPERM') throw error
     return undefined

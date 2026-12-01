@@ -59,6 +59,7 @@ import { RUNTIME_ACCESS_ACTION, runtimeAccess, runtimeAccessNotice } from '../..
 import { localRuntimeAccess, projectBuilders } from './runtime'
 import { builderCapacity } from './capacity'
 import { previewNewProjectFolder } from './project-folder-preview'
+import { outsideTaskStep } from './run-temp'
 
 import { FOLDER_WAIT_SUFFIX } from '../../shared/projects-across-nodes'
 
@@ -711,7 +712,7 @@ export class Projects extends Service {
     else if (previous?.project !== project) {
       const settings = { project, folderOrigin: this.folderOrigin(projectId) }
       this.settings.set(projectId, settings)
-      if (!isDeepStrictEqual(previous, settings)) this.ctx.emit('projects/changed', this.list())
+      if (!isDeepStrictEqual(previous, settings)) outsideTaskStep(() => this.ctx.emit('projects/changed', this.list()))
     }
   }
 
@@ -3096,6 +3097,6 @@ export class Projects extends Service {
 
   private saveProjects(): void {
     timed('board.write', () => writeJson(this.projectsFile, this.items), { thresholdMs: 100 })
-    this.ctx.emit('projects/changed', this.list())
+    outsideTaskStep(() => this.ctx.emit('projects/changed', this.list()))
   }
 }
