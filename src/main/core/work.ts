@@ -75,7 +75,7 @@ import { checkJournal, readChecks, runChecks, runShots, hasShotScript, suiteOnCo
 import { isShotManifestPath, MAX_SHOTS, SHOT_MANIFEST_DIR } from './proof-manifest'
 import { checksOf } from '../../shared/proof'
 import { runtimeSignedOut } from '../../shared/runtime-failure'
-import { FILE_SCOPE_NOTICE, isMergeBaseMoveLimit, isNetworkRetryNotice, MERGE_BASE_MOVED_BLOCK, MERGE_TURN_COOLING, NETWORK_RETRY_LIMIT, REVIEW_DECISIONS, stopNetworkRetry } from '../../shared/review-exits'
+import { FILE_SCOPE_NOTICE, isMergeBaseMoveLimit, isNetworkRetryNotice, MERGE_BASE_MOVED_BLOCK, MERGE_TURN_COOLING, MERGE_TURN_LOW_DISK, NETWORK_RETRY_LIMIT, REVIEW_DECISIONS, stopNetworkRetry } from '../../shared/review-exits'
 import { INVALID_REVIEW_VERDICT, invalidReviewerVerdict, BUILDER_STOPPED, ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, isMergeTurnWaiting, MERGE_TURN_RESTART, MERGE_TURN_RETRY_MS, MERGE_TURN_STOP, isMergeTurnRetry, OPENING_APPROVED_PR, PERSON_APPROVED, PERSON_SENT_BACK, PERSON_STOPPED, WAITING_FOR_APPROVED_MERGE, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, UNTOUCHED_REGRESSION, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
 import { BUILD_MOVE, projectScope, readBuildMove, readTaskFiles, readTaskPlanning, scopeProject, TASK, type BuildMove } from './board'
 import { buildReferences, missingBuildReferences, prerequisiteProducer } from './sparky-references'
@@ -1650,7 +1650,7 @@ export class Work extends Service {
     let diskNotice: string | undefined
     const localHold = (): string | undefined => {
       const disk = this.diskHold
-      if (disk !== undefined) return diskNotice ??= `Waiting for the project merge turn due to low disk space. ${disk}.`
+      if (disk !== undefined) return diskNotice ??= `${MERGE_TURN_LOW_DISK} ${disk}.`
       diskNotice = undefined
       if (!this.gone() && this.ctx?.get?.('nodeLoad')?.thermalPressure) return MERGE_TURN_COOLING
     }

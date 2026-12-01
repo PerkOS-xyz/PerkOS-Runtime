@@ -6,6 +6,7 @@ import { MergeStallWatch } from '../src/main/merge-stall'
 // @ts-expect-error The Node test tsconfig has no JSX setting. Vitest loads the renderer component.
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import type { Project, Task } from '../src/shared/contract'
+import { formatMergeTurnWait } from '../src/shared/merges'
 import { isMergeTurnWaiting, MERGE_RUNNING, reviewExit } from '../src/shared/review-exits'
 
 const since = Date.parse('2026-11-30T12:00:00Z')
@@ -54,6 +55,11 @@ it.each(['full', 'compact'])('updates elapsed time on the %s board and in the di
     vi.unstubAllGlobals()
     vi.useRealTimers()
   }
+})
+
+it.each([' while a computer cools.', ' due to low disk space. 2 GB free.'])('shows elapsed time during a machine hold%s', reason => {
+  expect(formatMergeTurnWait('Waiting for the project merge turn' + reason, { since }, since + 172_000))
+    .toBe('Waiting for the project merge turn for 2m 52s' + reason)
 })
 
 it.each([
