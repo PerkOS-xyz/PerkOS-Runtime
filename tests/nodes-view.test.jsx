@@ -73,36 +73,74 @@ afterEach(() => {
 })
 
 const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
+const openUnlink = () => act(async () => container.querySelector('button[title="End the link with Studio Mac"]').click())
+const unlinkDialog = () => container.querySelector('[role="alertdialog"]')
+const unlinkButton = label => [...unlinkDialog().querySelectorAll('button')].find(item => item.textContent.trim() === label)
+const chooseUnlink = label => act(async () => unlinkButton(label).click())
+const cleanupOffer = {
+  notes: [{ id: 'schedule', scopeId: 'global', scope: 'Global', title: 'Studio schedule' }],
+  syncHistory: true, revision: 'cleanup-revision',
+}
 
 it.each([false, true])('lets the person choose whether unlinking removes synced notes (%s)', async removeNotes => {
-  const unlink = vi.fn().mockResolvedValue({
-    notes: [{ id: 'schedule', scopeId: 'global', scope: 'Global', title: 'Studio schedule' }],
-    syncHistory: true, revision: 'cleanup-revision',
-  })
+  vi.useFakeTimers()
+  const unlink = vi.fn().mockResolvedValue(cleanupOffer)
   const cleanUnlinkedKnowledge = vi.fn().mockResolvedValue(undefined)
   window.perkos.nodes.unlink = unlink
   window.perkos.nodes.cleanUnlinkedKnowledge = cleanUnlinkedKnowledge
   await render()
-  const open = () => act(async () => container.querySelector('button[title="End the link with Studio Mac"]').click())
-  const dialog = () => container.querySelector('[role="alertdialog"]')
-  await open()
-  expect(dialog().textContent).toContain('Unlink Studio Mac?')
-  const choose = label => act(async () => [...dialog().querySelectorAll('button')].find(item => item.textContent.trim() === label).click())
-  await choose('Cancel')
-  expect(dialog()).toBeNull()
+  await openUnlink()
+  expect(unlinkDialog().textContent).toContain('Unlink Studio Mac?')
+  await chooseUnlink('Cancel')
+  expect(unlinkDialog()).toBeNull()
   expect(unlink).not.toHaveBeenCalled()
-  await open()
-  await choose('Unlink')
+  await openUnlink()
+  const actions = unlinkButton('Unlink').parentElement
+  await chooseUnlink('Unlink')
   expect(unlink).toHaveBeenCalledExactlyOnceWith('studio')
-  expect(dialog().querySelector('h2').textContent).toBe('Studio Mac was unlinked')
-  expect([...dialog().querySelectorAll('li')].map(item => item.textContent)).toEqual([
+  expect(unlinkDialog().querySelector('h2').textContent).toBe('Studio Mac was unlinked')
+  expect([...unlinkDialog().querySelectorAll('li')].map(item => item.textContent)).toEqual([
     'Studio schedule · Global', 'Saved sync history for Studio Mac, including sync copies used only by that computer',
   ])
+  expect(actions.lastElementChild).toBe(unlinkButton('Keep everything'))
+  expect(actions.contains(unlinkButton('Remove from this computer'))).toBe(false)
+  expect(unlinkButton('Remove from this computer').disabled).toBe(true)
+  await chooseUnlink('Remove from this computer')
+  await act(async () => vi.advanceTimersByTimeAsync(499))
+  await chooseUnlink('Remove from this computer')
   expect(cleanUnlinkedKnowledge).not.toHaveBeenCalled()
-  await choose(removeNotes ? 'Remove from this computer' : 'Keep everything')
+  await act(async () => vi.advanceTimersByTimeAsync(1))
+  expect(unlinkButton('Remove from this computer').disabled).toBe(false)
+  await chooseUnlink(removeNotes ? 'Remove from this computer' : 'Keep everything')
   if (removeNotes) expect(cleanUnlinkedKnowledge).toHaveBeenCalledExactlyOnceWith('studio', 'cleanup-revision')
   else expect(cleanUnlinkedKnowledge).not.toHaveBeenCalled()
-  expect(dialog()).toBeNull()
+  expect(unlinkDialog()).toBeNull()
+})
+
+it('shows the successful unlink when the cleanup list is unavailable', async () => {
+  window.perkos.nodes.unlink = vi.fn().mockResolvedValue({ notes: [], syncHistory: false, revision: '', unavailable: true })
+  await render()
+  await openUnlink()
+  await chooseUnlink('Unlink')
+  expect(unlinkDialog().querySelector('h2').textContent).toBe('Studio Mac was unlinked')
+  expect(unlinkDialog().textContent).toContain('The list of notes and sync history to remove is unavailable.')
+  expect(unlinkButton('Remove from this computer')).toBeUndefined()
+  await chooseUnlink('Keep everything')
+  expect(unlinkDialog()).toBeNull()
+})
+
+it('keeps the cleanup dialog open and reports that a relink prevented removal', async () => {
+  vi.useFakeTimers()
+  const message = 'This computer is linked again; nothing was removed.'
+  window.perkos.nodes.unlink = vi.fn().mockResolvedValue(cleanupOffer)
+  window.perkos.nodes.cleanUnlinkedKnowledge = vi.fn().mockRejectedValue(new Error(message))
+  await render()
+  await openUnlink()
+  await chooseUnlink('Unlink')
+  await act(async () => vi.advanceTimersByTimeAsync(500))
+  await chooseUnlink('Remove from this computer')
+  expect(unlinkDialog().querySelector('[role="alert"]').textContent).toBe(message)
+  expect(unlinkDialog().textContent).toContain('Studio schedule')
 })
 
 it.each(['list', 'map'])('lists computers still sending unsigned changes in %s mode', async mode => {
