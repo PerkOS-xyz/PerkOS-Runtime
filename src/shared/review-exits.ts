@@ -133,6 +133,9 @@ export function isMergeBaseMoved(reason: string | undefined): boolean {
 }
 
 export const MERGE_TURN_WAITING = 'Waiting for the project merge turn'
+export const MERGE_TURN_COOLING = MERGE_TURN_WAITING + ' while a computer cools.'
+export const MERGE_TURN_MEMORY = MERGE_TURN_WAITING + ' while memory pressure passes.'
+export const MERGE_TURN_LOW_DISK = MERGE_TURN_WAITING + ' due to low disk space.'
 export const MERGE_TURN_WAIT_MINUTES = 5
 export const MERGE_TURN_RETRY_MS = 2 * 60_000
 export const MERGE_TURN_TIMED_OUT = `The project merge turn did not open within ${MERGE_TURN_WAIT_MINUTES} minutes, so the merge will try again after ${MERGE_TURN_RETRY_MS / 60_000} minutes.`
@@ -153,12 +156,13 @@ export function isMergeTurnRetry(notice: string | undefined): boolean {
     || isMergeTurnOverrun(notice)
 }
 
+const MERGE_TURN_WAIT_NOTICE = new RegExp(`^${MERGE_TURN_WAITING}(?: |\\.$|$)`)
 export function isMergeTurnWaiting(notice: string | undefined): boolean {
-  return notice === MERGE_TURN_WAITING || notice?.startsWith(MERGE_TURN_WAITING + ' ') === true
+  return MERGE_TURN_WAIT_NOTICE.test(notice ?? '')
 }
 
 const MERGE_CHECKS_RUNNING = /^(Waiting for checks on |Running merge checks(?:$| together with ))/
-export const MERGE_RUNNING = new RegExp(`${MERGE_CHECKS_RUNNING.source}|^(Waiting for the project merge turn(?: |$)|Main moved while merging\\. Checking again\\.$|Main moved during five merge attempts\\.$)`)
+export const MERGE_RUNNING = new RegExp(`${MERGE_CHECKS_RUNNING.source}|${MERGE_TURN_WAIT_NOTICE.source}|^Main moved (?:while merging\\. Checking again|during five merge attempts)\\.$`)
 const MERGE_AGAIN_NOTICES = /^Waiting for you: (task or project|default branch) changed during checks$|^(Waiting for you: )?GitHub is still checking whether the pull request can merge$|^(Waiting for you: )?GitHub refused the merge|^Waiting for you: (git|gh|fetch|push|merge|rev-parse|diff): /
 const NETWORK_RETRIES_EXHAUSTED = /^Waiting for you: .*network retries exhausted:/i
 const NETWORK_RETRIES_STOPPED = /^Waiting for you: .*network still unavailable after hourly retries:/i

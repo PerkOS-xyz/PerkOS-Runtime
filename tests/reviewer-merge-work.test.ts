@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
@@ -15,9 +15,11 @@ import { Work, reviewSource } from '../src/main/core/work'
 import { Repair } from '../src/main/core/repair'
 import { checkLine } from '../src/main/core/check-line'
 import { Coordinator } from '../src/main/core/coordinator'
+import type { MergeTurnHolder, MergeTurnStore } from '../src/main/core/merge-turn'
 import type { MergeOptions } from '../src/main/core/reviewer-merge'
 import type { PullRequests } from '../src/main/core/ship'
 import * as gitModule from '../src/main/core/git'
+import { disks } from '../src/main/core/run-temp'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Log } from '../src/main/core/log'
 import { CATCH_UP_NOTICE, CHECKS_WITHOUT_CHANGE } from '../src/main/core/reviewer-merge'
@@ -31,7 +33,9 @@ import { scratchPush } from './scratch-push'
 let dir: string
 let ctx: Context | undefined
 const git = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
-afterEach(async () => { vi.useRealTimers(); await ctx?.fiber.dispose(); ctx = undefined; vi.unstubAllEnvs(); if (dir) rmSync(dir, { recursive: true, force: true }) })
+/** Puts the work folder's temporary folder on another disk than the system's, so programs get TMPDIR there. */
+let workDisk: ReturnType<typeof vi.spyOn> | undefined
+afterEach(async () => { vi.useRealTimers(); await ctx?.fiber.dispose(); ctx = undefined; vi.unstubAllEnvs(); workDisk?.mockRestore(); workDisk = undefined; if (dir) rmSync(dir, { recursive: true, force: true }) })
 
 // Shipping and preparing a merge worktree spawn many Git processes under full-suite load.
 const mergeWait = { timeout: 30_000 }
@@ -45,7 +49,7 @@ beforeAll(() => {
   try {
     git(approvalSeed, 'init', '-q', '--bare', '-b', 'main', origin); git(approvalSeed, 'clone', '-q', origin, repo)
     git(repo, 'config', 'user.name', 'Test'); git(repo, 'config', 'user.email', 'test@example.com')
-    const check = `node -e "const fs = require('node:fs'); const path = require('node:path'); const dir = process.env.TMPDIR; fs.writeFileSync(path.join(dir, 'check-pid'), String(process.pid)); fs.appendFileSync(path.join(dir, 'checking'), 'x'); const proceed = path.join(dir, 'proceed'); if (!fs.existsSync(proceed)) setInterval(() => { if (fs.existsSync(proceed)) process.exit(0) }, 20)"`
+    const check = `node -e "const fs = require('node:fs'); const path = require('node:path'); const dir = process.env.MERGE_CHECK_SIGNALS; fs.writeFileSync(path.join(dir, 'check-pid'), String(process.pid)); fs.writeFileSync(path.join(dir, 'check-tmpdir'), String(process.env.TMPDIR) + '|' + process.cwd()); fs.appendFileSync(path.join(dir, 'checking'), 'x'); const proceed = path.join(dir, 'proceed'); if (!fs.existsSync(proceed)) setInterval(() => { if (fs.existsSync(proceed)) process.exit(0) }, 20)"`
     writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [check] }))
     git(repo, 'add', '.'); git(repo, 'commit', '-qm', 'Initial'); git(repo, 'push', '-qu', 'origin', 'main')
     const base = git(repo, 'rev-parse', 'HEAD')
@@ -57,6 +61,63 @@ beforeAll(() => {
 })
 afterAll(() => { if (approvalSeed) rmSync(approvalSeed, { recursive: true, force: true }) })
 
+it('writes the reviewer merge wait once across polls and once more when the holder changes', async () => {
+  dir = mkdtempSync(join(tmpdir(), 'perkos-merge-wait-writes-'))
+  ctx = new Context()
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Orgs, { dataDir: dir })
+  await ctx.plugin(Bots, { dataDir: dir })
+  await sharedData(ctx, dir)
+  await ctx.plugin(Projects, { dataDir: dir })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Wait for a turn', status: 'Review' })
+  const since = Date.now()
+  const approved = ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', approvalBy: 'reviewer',
+    pushRepo: 'a/b', mergeApproval: { at: since } })
+  const scope = `project:${project.id}`
+  const vector = ctx.oplog.vector(scope)
+  const ops = (field: string) => ctx!.oplog.since(scope, vector)
+    .filter(op => op.entity === 'task' && op.entityId === task.id && op.field === field).map(op => op.value)
+  let observed: ((holder: MergeTurnHolder) => void) | undefined
+  let takeTurn!: (turn: Awaited<ReturnType<MergeTurnStore['take']>>) => void
+  const store: MergeTurnStore = {
+    take: async (_expiresAt, _signal, onHolder) => {
+      observed = onHolder
+      onHolder?.({ code: 'TASK-868', startedAt: since - 60_000 })
+      return new Promise(resolve => { takeTurn = resolve })
+    },
+    release: async () => {},
+  }
+  const work = Object.assign(Object.create(Work.prototype), {
+    ctx, mergeLine: new Map(), mergeLineHolder: new Map(), mergeCheckStops: new Map(),
+    waitingForMergeTurn: new Set(), mergeWaitNotifications: new Map(), workFinished: vi.fn(),
+    mergeTurnStore: () => store, mergeCheckComputer: async () => ({ id: ctx!.nodes.self().id, name: 'Here', cpuBusy: 0 }),
+    recentMergeCheckTime: async () => undefined,
+  }) as { inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T> }
+  // Move the display clock through ten minutes of polls while the monotonic wait budget is still open.
+  vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] })
+  vi.setSystemTime(since)
+  const merged = work.inMergeLine(approved, options => options.runAttempt!(async () => 'merged', () => {}, options.waitingToRetry))
+  try {
+    await vi.advanceTimersByTimeAsync(600_000)
+    expect(ops('reviewNotice')).toEqual(['Waiting for the project merge turn (held by TASK-868).'])
+    expect(ops('mergeTurnWait')).toEqual([{ since, holder: 'TASK-868', holderSince: since - 60_000 }])
+    observed?.({ code: 'TASK-869', startedAt: since + 600_000 })
+    await vi.advanceTimersByTimeAsync(10_000)
+    expect(ops('reviewNotice')).toEqual([
+      'Waiting for the project merge turn (held by TASK-868).', 'Waiting for the project merge turn (held by TASK-869).',
+    ])
+    expect(ops('mergeTurnWait')).toEqual([
+      { since, holder: 'TASK-868', holderSince: since - 60_000 }, { since, holder: 'TASK-869', holderSince: since + 600_000 },
+    ])
+  } finally {
+    takeTurn({ lease: { version: 'held', expiresAt: Date.now() + 60_000 } })
+    await merged
+  }
+  expect(ctx.projects.task(task.id)?.mergeTurnWait).toBeUndefined()
+  expect(ops('mergeTurnWait').at(-1)).toBeNull()
+})
+
 it.each([
   { change: 'update', phase: 'queued' }, { change: 'unreadable turn', phase: 'queued' },
   ...(['window', 'coordinator', 'reviewer'] as const).map(origin => ({ change: 'send back', phase: `in turn from ${origin}`, origin })),
@@ -67,6 +128,9 @@ it.each([
   dir = mkdtempSync(join(tmpdir(), 'perkos-review-merge-work-'))
   cpSync(approvalSeed, dir, { recursive: true })
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
+  // Where the check signals this test: its TMPDIR is the work folder's temporary folder, not this one.
+  vi.stubEnv('MERGE_CHECK_SIGNALS', dir)
+  workDisk = vi.spyOn(disks, 'device').mockImplementation(path => path.split(sep).includes('.perkos-tmp') ? 2 : 1)
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo')
   const checking = join(dir, 'checking'), proceed = join(dir, 'proceed')
   if (phase !== 'running') writeFileSync(proceed, '')
@@ -171,7 +235,10 @@ it.each([
     ctx.projects.record(task.id, { mergeCheckOutput: 'Previous check output' })
     release(); await busy
     if (change === 'unreadable turn' || change === 'update') {
-      await expect.poll(() => ctx!.projects.task(task.id)?.reviewNotice, mergeWait).toMatch(new RegExp('^' + MERGE_TURN_WAITING + ' for '))
+      await expect.poll(() => ctx!.projects.task(task.id), mergeWait).toMatchObject({
+        reviewNotice: expect.stringContaining(MERGE_TURN_WAITING + ' (held by '),
+        mergeTurnWait: { since: expect.any(Number), holder: expect.any(String) },
+      })
       expect(existsSync(checking)).toBe(true)
       expect(ctx.projects.task(task.id)?.status).toBe('Review')
       expect(journal).not.toHaveBeenCalledWith(expect.anything(), 'merge.attempt_finished', expect.anything())
@@ -200,6 +267,11 @@ it.each([
       })
       const pid = Number(readFileSync(join(dir, 'check-pid'), 'utf8'))
       expect(process.kill(pid, 0)).toBe(true)
+      // The merge check runs in a copy in the work folder's temporary folder, with its TMPDIR there too.
+      const workTmp = realpathSync(ctx.work.workFolder.workTmp())
+      const [checkTmp, checkCwd] = readFileSync(join(dir, 'check-tmpdir'), 'utf8').split('|')
+      expect(realpathSync(checkTmp!)).toBe(workTmp)
+      expect(realpathSync(checkCwd!).startsWith(workTmp + sep)).toBe(true)
       const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => {
         ctx!.projects.record(task.id, { status: 'In progress', dispatchState: 'queued' })
       })

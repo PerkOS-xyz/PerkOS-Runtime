@@ -34,7 +34,7 @@ it('upgrades schema 4 without losing existing state and deduplicates across rest
   {
     using database = openDatabase(file)
     expect(database.prepare('SELECT seq FROM versions').get()?.seq).toBe(23)
-    expect(database.prepare('PRAGMA user_version').get()?.user_version).toBe(5)
+    expect(database.prepare('PRAGMA user_version').get()?.user_version).toBe(MIGRATIONS.at(-1)!.version)
     const store = storeFor(database)
     id = store.save('project', draft).id
     store.setEnabled('project', id, true)

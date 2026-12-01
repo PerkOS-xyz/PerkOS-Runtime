@@ -780,6 +780,7 @@ export interface Task {
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
   mergeTurn?: { startedAt: number; expiresAt: number; computer: string }
+  mergeTurnWait?: { since: number; holder?: string; holderSince?: number }
   mergeTurnOverruns?: MergeTurnOverruns
   mergeGroup?: MergeGroup
   mergeRequest?: { sensitiveApprovals?: string[]; mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
@@ -1374,9 +1375,9 @@ export type RouteClass = 'local' | 'own-vendor' | 'paid-api' | 'free'
 
 /** What the screen shows about a runtime. Every runtime names itself. */
 export interface RuntimeStatus {
-  /** The default route's class. Older computers and runtimes with an unknown model destination omit it. */
+  /** The only class the default choice can route to, including fallbacks. Omitted when unknown. */
   routeClass?: RouteClass
-  /** Classes by provider id when model ids take the form provider/model. */
+  /** The only class each provider/model choice can route to, including fallbacks when disconnected. */
   providerRouteClasses?: Record<string, RouteClass>
   /** Project access levels this runtime supports for builds. */
   accessLevels?: readonly AccessMode[]

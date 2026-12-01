@@ -138,6 +138,46 @@ export const MIGRATIONS: readonly Migration[] = [
         WHERE status = 'queued';
     `,
   },
+  {
+    version: 6,
+    sql: `
+      CREATE TABLE op_acknowledgements (
+        scope TEXT NOT NULL,
+        peer TEXT NOT NULL,
+        vector TEXT NOT NULL,
+        PRIMARY KEY (scope, peer)
+      ) WITHOUT ROWID;
+      -- NULL value means the payload lives in state or was superseded.
+      CREATE TABLE op_compacted (
+        id TEXT PRIMARY KEY,
+        scope TEXT NOT NULL,
+        node TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        lamport INTEGER NOT NULL,
+        entity TEXT NOT NULL,
+        entity_id TEXT NOT NULL,
+        field TEXT NOT NULL,
+        value TEXT,
+        base TEXT,
+        at TEXT NOT NULL,
+        signature TEXT,
+        unsigned INTEGER,
+        UNIQUE (scope, node, seq)
+      );
+      CREATE INDEX op_compacted_lamport ON op_compacted (lamport);
+      CREATE INDEX op_compacted_order ON op_compacted (scope, lamport, node);
+      CREATE INDEX op_compacted_entity ON op_compacted (scope, entity, entity_id, node, seq);
+      CREATE INDEX conflicts_kept_op ON conflicts (kept_op);
+      CREATE INDEX conflicts_other_op ON conflicts (other_op);
+      CREATE VIEW op_history AS
+        SELECT id, scope, node, seq, lamport, entity, entity_id, field, value, base, at FROM ops
+        UNION ALL
+        SELECT o.id, o.scope, o.node, o.seq, o.lamport, o.entity, o.entity_id, o.field,
+               COALESCE(o.value, s.value), o.base, o.at
+          FROM op_compacted o LEFT JOIN state s ON s.scope = o.scope AND s.entity = o.entity
+            AND s.entity_id = o.entity_id AND s.field = o.field AND s.op = o.id;
+    `,
+  },
 ]
 
 const subjects = new Set([
@@ -163,6 +203,8 @@ export function openDatabase(file: string, migrations: readonly Migration[] = MI
   const fresh = !memory && !existsSync(file)
   const database = new DatabaseSync(file)
   if (fresh) chmodSync(file, 0o600)
+  // A new file can give pages back to the disk in steps; an existing one switches on its first compaction.
+  if (fresh) database.exec('PRAGMA auto_vacuum = INCREMENTAL')
   // Keep temporary data, including the knowledge search index, in memory.
   database.exec('PRAGMA temp_store = MEMORY')
   database.exec('PRAGMA journal_mode = WAL')

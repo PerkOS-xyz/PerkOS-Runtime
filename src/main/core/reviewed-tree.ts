@@ -1,14 +1,14 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { agentEnvironment } from './agent-env'
 import { git } from './git'
+import { makeTemp } from './run-temp'
 
 /** Capture all content, including untracked files, without changing the real index. */
 export async function reviewedTree(folder: string): Promise<string> {
-  const temporary = await mkdtemp(join(tmpdir(), 'perkos-review-index-'))
+  const temporary = await makeTemp('perkos-review-index-')
   const isolated = agentEnvironment()
   try {
     for (const key of Object.keys(isolated.env)) if (key.startsWith('GIT_')) delete isolated.env[key]

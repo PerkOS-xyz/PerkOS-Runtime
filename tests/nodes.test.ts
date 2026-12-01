@@ -13,6 +13,7 @@ import { type ApiHost, createApi, NOT_FROM_A_DEVICE, VIEW_ONLY } from '../src/ma
 import * as nodeLoad from '../src/main/plugins/node-load'
 import { Log } from '../src/main/core/log'
 import { Housekeeping } from '../src/main/core/housekeeping'
+import { WorkFolder } from '../src/main/core/work-folder'
 import { ENCRYPTION_KEY_PROOF, KEY_CHANGED, NodeKey, TICKET_NONCE, TICKET_PROOF, encryptionKeyFingerprint, encryptionPublicJwk, nodeEncryptionKey, type PublicJwk } from '../src/main/core/node-key'
 import { discoverTls, tlsAddress, WRONG_COMPUTER } from '../src/main/core/link-tls'
 import { answerExchange, startExchange } from '../src/main/core/link-exchange'
@@ -1307,7 +1308,7 @@ describe('who asks, said with each call to a linked computer', () => {
     const laptop = await computer()
     const tidy = vi.fn(async () => 0)
     const housekeeping = new Housekeeping({
-      dataDir: home.dataDir, temporaryFolder: home.dataDir, busy: () => false, repos: () => [],
+      dataDir: home.dataDir, workFolder: new WorkFolder(home.dataDir), temporaryFolder: home.dataDir, busy: () => false, repos: () => [],
       expiredProofImages: () => [], keepBranch: () => false, tidy, log: () => {},
     })
     home.ctx.provide('housekeeping')

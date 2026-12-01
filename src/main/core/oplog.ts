@@ -18,7 +18,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { DatabaseSync, StatementSync } from 'node:sqlite'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { TaskConflict } from '../../shared/contract'
-import { nextOwnerCounter, staleTaskWrite } from '../../shared/routing'
+import { nextOwnerCounter, staleTaskWrite, TASK_LEASE } from '../../shared/routing'
 import { dbSubject, type Transaction } from './db'
 import { savedNodeLinks, verifiesOplogProof, type NodeKey } from './node-key'
 import type {} from './nodes'
@@ -75,9 +75,40 @@ type AuthoredFields = 'all' | 'summary' | 'evidence'
 export type Vector = Record<string, number>
 
 const ROLLBACK_GAP = 'update-rollback-gap'
+const RETENTION_MS = 30 * 24 * 60 * 60_000
+/** Most changes moved out of the live log in one transaction. */
+const COMPACT_CHUNK = 5_000
+/** Most free pages returned to the disk in one step after a sweep. */
+const VACUUM_PAGES = 2_048
+/** Largest file rewritten in one go to switch it to incremental vacuum; a larger one keeps reusing its free pages. */
+const VACUUM_LIMIT_BYTES = 512 * 1024 * 1024
+export const CHECKPOINT_SYNC = 'checkpoint-v1'
+
+/**
+ * Who may vouch for value-less markers in a checkpoint batch: `own` for this person's own computers and
+ * `lender` for the computer that lent this computer the project, saved here when it was adopted, both of
+ * which may send markers for any author; `author` for any other link, which may only send its own.
+ */
+export type MarkerSource = 'own' | 'lender' | 'author'
+
+/** A reader without the checkpoint protocol would get a batch with holes in the sequence. */
+export class OplogCatchUpError extends Error {
+  constructor(message = 'Older shared changes were folded into the current state on this computer. Update PerkOS Runtime or relink to catch up.') {
+    super(message)
+    this.name = 'OplogCatchUpError'
+  }
+}
+
+/** Said when a link that is neither this person's own computer nor the project's lender sent markers for other authors. */
+export const LENDER_CATCH_UP = 'Older shared changes of this project were folded into the current state on the linked computer. '
+  + 'Adopt the project again from the computer that lent it, or sync with one of your own computers, to catch up.'
+
+
+const pause = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 
 export const OPLOG_REFUSAL_REASONS = [
   'malformed', 'unsigned', 'badSignature', 'ownChange', 'sequenceUsed', 'baseScope', 'staleTaskWrite', 'staleClaim', 'batchLimit',
+  'untrustedMarker',
 ] as const
 type RefusalReason = typeof OPLOG_REFUSAL_REASONS[number]
 type RefusalCounts = Partial<Record<RefusalReason | 'unreported', number>>
@@ -136,6 +167,10 @@ interface OpRow {
 }
 
 type OpMetadata = Omit<Op, 'value'>
+type CompactedRow = Omit<OpRow, 'value'> & { value: string | null }
+type MarkerRow = Omit<OpRow, 'value' | 'signature'> & { current: number | null }
+type CompactedOp = OpMetadata & { compacted: true }
+export type OplogBatch = Op[] | { checkpoint: Array<Op | CompactedOp> }
 
 interface OpIdentity {
   localKey(): NodeKey | undefined
@@ -171,6 +206,7 @@ interface ConflictRow {
 
 const isName = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= MAX_NAME
 const isCount = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+const sequence = (vector: Vector, node: string): number => Object.hasOwn(vector, node) ? vector[node]! : 0
 
 function name(value: string, label: string): string {
   if (!isName(value)) throw new Error(`${label} must be 1 to ${MAX_NAME} characters.`)
@@ -184,6 +220,32 @@ function fromRow(row: OpRow): Op {
     ...(row.signature == null ? {} : { signature: row.signature }),
   }
 }
+
+/**
+ * Values needed independently of the current state, including ownership replay. A newer change by the same
+ * author is looked up in each table on its own entity index: SQLite does not push a correlated filter into
+ * the `op_history` view, which made a 5,000-change chunk scan the whole log.
+ */
+const retainedValue = `(
+  (o.entity = 'task' AND o.field <> '${TASK_LEASE}')
+  OR ((o.entity = 'review' OR (o.entity = 'node' AND o.node = o.entity_id))
+    AND NOT EXISTS (
+      SELECT 1 FROM ops newer WHERE newer.scope = o.scope AND newer.entity = o.entity
+        AND newer.entity_id = o.entity_id AND newer.node = o.node AND newer.seq > o.seq AND newer.field = o.field
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM op_compacted newer LEFT JOIN state s ON s.scope = newer.scope AND s.entity = newer.entity
+        AND s.entity_id = newer.entity_id AND s.field = newer.field AND s.op = newer.id
+      WHERE newer.scope = o.scope AND newer.entity = o.entity AND newer.entity_id = o.entity_id
+        AND newer.node = o.node AND newer.seq > o.seq AND newer.field = o.field
+        AND (newer.value IS NOT NULL OR s.op IS NOT NULL)
+    ))
+  OR EXISTS (SELECT 1 FROM conflicts WHERE kept_op = o.id)
+  OR EXISTS (SELECT 1 FROM conflicts WHERE other_op = o.id)
+)`
+
+const currentValue = `EXISTS (SELECT 1 FROM state s WHERE s.scope = o.scope AND s.entity = o.entity
+  AND s.entity_id = o.entity_id AND s.field = o.field AND s.op = o.id)`
 
 /** The vector a caller sent, without anything that is not a node and a count. */
 export function cleanVector(value: unknown): Vector {
@@ -220,10 +282,18 @@ function taskWrite(id: string): { counter: number; claimId: string } | undefined
 /** The log of one node, over its database. */
 export class OpLog {
   private readonly recordedAt: boolean
+  private readonly hasCheckpoints: boolean
+  private readonly historyTable: string
   private readonly insertOp: StatementSync
   private readonly insertSignature?: StatementSync
   private readonly lastSignature?: StatementSync
+  private readonly lastCompactedSignature?: StatementSync
   private readonly sinceOps: StatementSync
+  private readonly sinceCompacted?: StatementSync
+  private readonly firstCompacted?: StatementSync
+  private readonly compactedPast?: StatementSync
+  private readonly compactedMarker?: StatementSync
+  private readonly fillCompacted?: StatementSync
   private readonly firstOps: StatementSync
   private readonly seenVersion: StatementSync
   private readonly currentField: StatementSync
@@ -235,6 +305,9 @@ export class OpLog {
   private readonly insertConflict: StatementSync
   private readonly ownedTaskOps: StatementSync
   private readonly operation: StatementSync
+  private readonly compactedOp?: StatementSync
+  private readonly insertCompacted?: StatementSync
+  private readonly keepCompacted?: StatementSync
   private readonly deferredSeq = new Map<string, number>()
   private deferredClock = 0
   constructor(
@@ -247,6 +320,8 @@ export class OpLog {
   ) {
     const { user_version } = database.prepare('PRAGMA user_version').get() as { user_version: number }
     this.recordedAt = user_version >= 4
+    this.hasCheckpoints = user_version >= 6
+    this.historyTable = this.hasCheckpoints ? 'op_history' : 'ops'
     const hasSignatures = database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'op_signatures' AND type = 'table'").get() !== undefined
     if (!hasSignatures && !readOnly) {
       // Keep the base log schema usable by the previous version, including after a rollback.
@@ -291,10 +366,52 @@ export class OpLog {
     this.updateState = database.prepare(`INSERT INTO state (scope, entity, entity_id, field, value, op, lamport, node) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT (scope, entity, entity_id, field) DO UPDATE SET value = excluded.value, op = excluded.op, lamport = excluded.lamport, node = excluded.node`)
     this.closeConflicts = database.prepare('UPDATE conflicts SET closed_at = ? WHERE scope = ? AND entity = ? AND entity_id = ? AND field = ? AND closed_at IS NULL')
-    this.knownOp = database.prepare('SELECT 1 FROM ops WHERE id = ?')
-    this.opScope = database.prepare('SELECT scope FROM ops WHERE id = ?')
-    this.operation = database.prepare('SELECT * FROM ops WHERE id = ?')
-    this.ownedTaskOps = database.prepare("SELECT * FROM ops WHERE scope = ? AND entity = 'task' AND entity_id = ? ORDER BY lamport, node, seq")
+    const lookup = (columns: string): StatementSync => database.prepare(`SELECT ${columns} FROM ops WHERE id = $id${this.hasCheckpoints
+      ? ` UNION ALL SELECT ${columns} FROM op_compacted WHERE id = $id` : ''}`)
+    this.knownOp = lookup('1')
+    this.opScope = lookup('scope')
+    this.operation = database.prepare(`SELECT * FROM ${this.historyTable} WHERE id = ? AND value IS NOT NULL`)
+    this.ownedTaskOps = database.prepare(`SELECT * FROM ${this.historyTable} WHERE scope = ? AND entity = 'task' AND entity_id = ?
+      AND value IS NOT NULL ORDER BY lamport, node, seq`)
+    if (this.hasCheckpoints) {
+      this.compactedOp = database.prepare('SELECT base FROM op_history WHERE id = ? AND value IS NULL')
+      this.insertCompacted = database.prepare(`INSERT INTO op_compacted
+        (id, scope, node, seq, lamport, entity, entity_id, field, base, at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      this.keepCompacted = database.prepare('UPDATE op_compacted SET value = ? WHERE id = ?')
+      this.lastCompactedSignature = database.prepare(`SELECT o.unsigned FROM versions v
+        JOIN op_compacted o ON o.scope = v.scope AND o.node = v.node AND o.seq = v.seq
+        WHERE v.node = ? AND o.unsigned IS NOT NULL ORDER BY o.lamport DESC LIMIT 1`)
+      const writers = `WITH RECURSIVE writers(node) AS (
+        SELECT (SELECT node FROM op_compacted WHERE scope = $scope ORDER BY node LIMIT 1)
+        UNION ALL
+        SELECT (SELECT node FROM op_compacted WHERE scope = $scope AND node > w.node ORDER BY node LIMIT 1)
+        FROM writers w WHERE w.node IS NOT NULL
+      )`
+      const current = `LEFT JOIN state s ON s.scope = o.scope AND s.entity = o.entity AND s.entity_id = o.entity_id
+          AND s.field = o.field AND s.op = o.id`
+      // A marker carries no value, so a push may send it for any author.
+      const compactedSendable = '($sender IS NULL OR o.node = $sender OR o.signature IS NOT NULL OR (o.value IS NULL AND s.op IS NULL))'
+      this.sinceCompacted = database.prepare(`${writers}
+      SELECT o.*, COALESCE(o.value, s.value) AS payload FROM writers w
+        LEFT JOIN json_each($cursor) v ON v.key = w.node
+        CROSS JOIN op_compacted o ON o.scope = $scope AND o.node = w.node AND o.seq > COALESCE(v.value, 0)
+        ${current}
+        WHERE w.node IS NOT NULL AND ${compactedSendable}
+        ORDER BY o.lamport, o.node, o.seq LIMIT $limit`)
+      // A new computer reads the first page in index order, as `firstOps` does.
+      this.firstCompacted = database.prepare(`SELECT o.*, COALESCE(o.value, s.value) AS payload FROM op_compacted o
+        ${current}
+        WHERE o.scope = $scope AND ${compactedSendable} ORDER BY o.lamport, o.node LIMIT $limit`)
+      // One index seek per writer: is anything compacted beyond what the reader has?
+      this.compactedPast = database.prepare(`${writers}
+      SELECT 1 FROM writers w LEFT JOIN json_each($cursor) v ON v.key = w.node
+        WHERE w.node IS NOT NULL
+          AND (SELECT MAX(seq) FROM op_compacted WHERE scope = $scope AND node = w.node) > COALESCE(v.value, 0)
+        LIMIT 1`)
+      this.compactedMarker = database.prepare(`SELECT o.id, o.scope, o.node, o.seq, o.lamport, o.entity, o.entity_id, o.field,
+        o.base, o.at, s.op IS NOT NULL AS current FROM op_compacted o ${current} WHERE o.id = ? AND o.value IS NULL`)
+      this.fillCompacted = database.prepare('UPDATE op_compacted SET value = ?, signature = ?, unsigned = ? WHERE id = ? AND value IS NULL')
+    }
     this.insertConflict = database.prepare(`INSERT OR IGNORE INTO conflicts (id, scope, entity, entity_id, field, kept_op, kept_value, other_op, other_value, at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
   }
@@ -306,7 +423,9 @@ export class OpLog {
 
   private clock(): number {
     const row = this.database.prepare('SELECT COALESCE(MAX(lamport), 0) AS lamport FROM ops').get() as { lamport: number }
-    return Math.max(Number(row.lamport), this.deferredClock)
+    const compacted = this.hasCheckpoints
+      ? this.database.prepare('SELECT MAX(lamport) AS lamport FROM op_compacted').get() as { lamport: number | null } : undefined
+    return Math.max(Number(row.lamport), compacted?.lamport ?? 0, this.deferredClock)
   }
 
   private lastOwnSequence(scope: string): number {
@@ -326,6 +445,10 @@ export class OpLog {
     const at = this.recordedAt ? [new Date().toISOString()] : []
     this.insertOp.run(op.id, op.scope, op.node, op.seq, op.lamport, op.entity, op.entityId, op.field, value, op.base, op.at, ...at)
     if (op.signature !== undefined) this.insertSignature!.run(op.id, op.signature)
+    this.advance(op)
+  }
+
+  private advance(op: OpMetadata): void {
     let contiguous = op.seq
     const deferred = op.node === this.node ? this.deferredSeq.get(op.scope) : undefined
     if (deferred !== undefined) {
@@ -333,7 +456,7 @@ export class OpLog {
       if (op.seq !== seen + 1) return
       // A recovered record can make newer writes after the rollback contiguous.
       if (seen < deferred) {
-        const later = this.database.prepare('SELECT seq FROM ops WHERE scope = ? AND node = ? AND seq > ? ORDER BY seq')
+        const later = this.database.prepare(`SELECT seq FROM ${this.historyTable} WHERE scope = ? AND node = ? AND seq > ? ORDER BY seq`)
         for (const row of later.iterate(op.scope, op.node, op.seq)) {
           if (row.seq !== contiguous + 1) break
           contiguous += 1
@@ -481,11 +604,12 @@ export class OpLog {
   }
 
   /**
-   * Every change ever made to one field of the entities of one kind, as it happened, so a moment in the past can be read.
+   * Retained values of one field of the entities of one kind, as they happened.
    * @returns the changes in clock order: which entity, the value it got, and when.
    */
   history(scope: string, entity: string, field: string): Array<{ entityId: string; value: unknown; at: number }> {
-    const rows = this.database.prepare('SELECT id, node, seq, entity_id, value, at FROM ops WHERE scope = ? AND entity = ? AND field = ? ORDER BY lamport, node, seq')
+    const rows = this.database.prepare(`SELECT id, node, seq, entity_id, value, at FROM ${this.historyTable}
+      WHERE scope = ? AND entity = ? AND field = ? AND value IS NOT NULL ORDER BY lamport, node, seq`)
       .all(scope, entity, field) as unknown as Array<Pick<OpRow, 'id' | 'node' | 'seq' | 'entity_id' | 'value' | 'at'>>
     const taskEpochs = new Map<string, Map<string, TaskEpoch>>()
     return rows.flatMap(row => {
@@ -503,9 +627,23 @@ export class OpLog {
     })
   }
 
+  /**
+   * The changes to the tasks of one scope, live and compacted: compaction keeps every task value, so unlike
+   * `since`, which reads only the live log, this is the whole task history.
+   * @param fields - only these fields, when given.
+   * @returns the changes in clock order, without signatures.
+   */
+  taskHistory(scope: string, fields?: readonly string[]): Op[] {
+    const filter = fields === undefined ? '' : ' AND field IN (SELECT value FROM json_each(?))'
+    const rows = this.database.prepare(`SELECT id, scope, node, seq, lamport, entity, entity_id, field, value, base, at
+      FROM ${this.historyTable} WHERE scope = ? AND entity = 'task' AND value IS NOT NULL${filter} ORDER BY lamport, node, seq`)
+      .all(scope, ...(fields === undefined ? [] : [JSON.stringify(fields)])) as unknown as OpRow[]
+    return rows.map(fromRow)
+  }
+
   /** The computer that wrote the creation time of each entity. */
   creators(scope: string, entity: string): Map<string, string> {
-    const rows = this.database.prepare(`SELECT s.entity_id AS id, o.node FROM state s JOIN ops o ON o.id = s.op
+    const rows = this.database.prepare(`SELECT s.entity_id AS id, s.node FROM state s
       WHERE s.scope = ? AND s.entity = ? AND s.field = 'createdAt'`).all(scope, entity) as Array<{ id: string; node: string }>
     return new Map(rows.map(row => [row.id, row.node]))
   }
@@ -518,9 +656,11 @@ export class OpLog {
 
   /** @returns when each entity of one kind in a scope last changed, by id, from the changes it shows. */
   changedAt(scope: string, entity: string, field?: string, entityId?: string): Map<string, string> {
-    const rows = this.database.prepare(`SELECT s.entity_id AS id, MAX(o.at) AS at FROM state s JOIN ops o ON o.id = s.op
+    const original = '(SELECT at FROM ops WHERE id = s.op)'
+    const time = this.hasCheckpoints ? `COALESCE(${original}, (SELECT at FROM op_compacted WHERE id = s.op))` : original
+    const rows = this.database.prepare(`SELECT s.entity_id AS id, MAX(${time}) AS at FROM state s
       WHERE s.scope = ? AND s.entity = ?${field === undefined && entity === 'task' ? " AND s.field <> 'ownership'" : field === undefined ? '' : ' AND s.field = ?'}${entityId === undefined ? '' : ' AND s.entity_id = ?'}
-      GROUP BY s.entity_id`).all(scope, entity, ...(field === undefined ? [] : [field]), ...(entityId === undefined ? [] : [entityId])) as Array<{ id: string; at: string }>
+      GROUP BY s.entity_id HAVING at IS NOT NULL`).all(scope, entity, ...(field === undefined ? [] : [field]), ...(entityId === undefined ? [] : [entityId])) as Array<{ id: string; at: string }>
     return new Map(rows.map(row => [row.id, row.at]))
   }
 
@@ -532,7 +672,9 @@ export class OpLog {
   forget(scope: string): void {
     name(scope, 'A scope')
     this.transaction(() => {
-      for (const table of ['ops', 'state', 'versions', 'conflicts']) this.database.prepare(`DELETE FROM ${table} WHERE scope = ?`).run(scope)
+      const tables = ['ops', 'state', 'versions', 'conflicts']
+      if (this.hasCheckpoints) tables.push('op_compacted', 'op_acknowledgements')
+      for (const table of tables) this.database.prepare(`DELETE FROM ${table} WHERE scope = ?`).run(scope)
     })
   }
 
@@ -562,7 +704,8 @@ export class OpLog {
   /** Read fields from the designated writer rather than the merged value. */
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
     const filter = fields === 'all' ? '' : fields === 'summary' ? "AND field NOT IN ('prompt', 'diff', 'promptTrims', 'alternate')" : "AND field IN ('prompt', 'diff', 'promptTrims', 'alternate')"
-    const rows = this.database.prepare(`SELECT field, value FROM ops WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? ${filter} ORDER BY seq`)
+    const rows = this.database.prepare(`SELECT field, value FROM ${this.historyTable}
+      WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? AND value IS NOT NULL ${filter} ORDER BY seq`)
       .all(scope, entity, entityId, node) as Array<{ field: string; value: string }>
     return Object.fromEntries(rows.map(row => [row.field, JSON.parse(row.value)]))
   }
@@ -576,19 +719,177 @@ export class OpLog {
    * @returns the changes, the earliest first.
    */
   since(scope: string, vector: Vector, limit = MAX_BATCH, forPush = false): Op[] {
+    return this.sinceRows(scope, vector, limit, forPush).map(fromRow)
+  }
+
+  /**
+   * `since` for another computer that cannot take checkpoint batches.
+   * @throws OplogCatchUpError when a change it lacks was compacted: the batch would have a hole that never fills.
+   */
+  sinceContiguous(scope: string, vector: Vector, limit = MAX_BATCH, forPush = false): Op[] {
+    if (this.compactedBeyond(scope, vector)) throw new OplogCatchUpError()
+    return this.since(scope, vector, limit, forPush)
+  }
+
+  /** Whether a change past `vector` is only left as a checkpoint. */
+  compactedBeyond(scope: string, vector: Vector): boolean {
+    return this.compactedPast?.get({ $scope: scope, $cursor: JSON.stringify(cleanVector(vector)) }) !== undefined
+  }
+
+  private sinceRows(scope: string, vector: Vector, limit: number, forPush: boolean): OpRow[] {
     const cursor = cleanVector(vector)
-    const count = Math.max(1, Math.min(limit, MAX_BATCH))
+    const count = Math.max(1, Math.min(Math.trunc(limit) || MAX_BATCH, MAX_BATCH))
     const params = { $scope: scope, $limit: count, $sender: forPush ? this.node : null }
     // A new peer can read the first page directly in clock order.
     const rows = Object.keys(cursor).length === 0
       ? this.firstOps.all(params)
       : this.sinceOps.all({ ...params, $cursor: JSON.stringify(cursor) })
-    return (rows as unknown as OpRow[]).map(fromRow)
+    return rows as unknown as OpRow[]
+  }
+
+  acknowledge(scope: string, peer: string, vector: Vector): void {
+    if (!this.hasCheckpoints) return
+    this.database.prepare(`INSERT INTO op_acknowledgements VALUES (?, ?, ?)
+      ON CONFLICT (scope, peer) DO UPDATE SET vector = excluded.vector WHERE vector <> excluded.vector`)
+      .run(scope, peer, JSON.stringify(cleanVector(vector)))
+  }
+
+  /**
+   * Move old changes that every link acknowledged out of the live log, one chunk per transaction and
+   * yielding between chunks. Versions, ancestry, current values, task history and conflicts stay, and each
+   * chunk lands whole or not at all, so a stop between chunks loses nothing.
+   * @param peersFor - the links that must have acknowledged a change before it moves.
+   * @param options.idle - checked before every chunk: once the computer is busy, the sweep stops where it is.
+   * @returns how many changes moved, or would move on a dry run.
+   */
+  async compact(now: number, peersFor: (scope: string) => readonly string[], dryRun = false,
+    options: { chunk?: number; rest?: () => Promise<void>; idle?: () => boolean } = {}): Promise<number> {
+    if (!this.hasCheckpoints || this.insertSignature === undefined) return 0
+    const chunk = Math.max(1, Math.trunc(options.chunk ?? COMPACT_CHUNK))
+    const rest = options.rest ?? pause
+    const before = new Date(now - RETENTION_MS).toISOString()
+    const candidates = 'FROM ops o JOIN json_each($vector) v ON o.scope = $scope AND o.node = v.key AND o.seq <= v.value'
+    const expired = 'WHERE COALESCE(o.recorded_at, o.at) < $before AND o.at < $before AND julianday(o.at) IS NOT NULL'
+    const count = this.database.prepare(`SELECT COUNT(*) AS count ${candidates} ${expired}`)
+    const pick = this.database.prepare(`SELECT o.id ${candidates} ${expired} LIMIT $chunk`)
+    const ids = 'SELECT value FROM json_each($ids)'
+    const archive = this.database.prepare(`INSERT INTO op_compacted
+      (id, scope, node, seq, lamport, entity, entity_id, field, value, base, at, signature, unsigned)
+      SELECT o.id, o.scope, o.node, o.seq, o.lamport, o.entity, o.entity_id, o.field,
+             CASE WHEN ${retainedValue} THEN o.value END, o.base, o.at,
+             CASE WHEN ${currentValue} OR ${retainedValue} THEN proof.signature END,
+             proof.signature IS NULL
+      FROM ops o LEFT JOIN op_signatures proof ON proof.op = o.id WHERE o.id IN (${ids})`)
+    const dropProofs = this.database.prepare(`DELETE FROM op_signatures WHERE op IN (${ids})`)
+    const remove = this.database.prepare(`DELETE FROM ops WHERE id IN (${ids})`)
+    const acknowledgements = this.database.prepare('SELECT peer, vector FROM op_acknowledgements WHERE scope = ?')
+    // Read the acknowledgements again in each chunk: a link that lost its copy lowers its own.
+    const floorOf = (scope: string): Vector | undefined => {
+      const known = new Map((acknowledgements.all(scope) as Array<{ peer: string; vector: string }>)
+        .map(row => [row.peer, cleanVector(JSON.parse(row.vector))]))
+      const peers = peersFor(scope).map(peer => known.get(peer))
+      if (peers.some(vector => vector === undefined)) return undefined
+      return Object.fromEntries(Object.entries(this.vector(scope)).map(([node, seen]) =>
+        [node, Math.min(seen, ...peers.map(vector => sequence(vector!, node)))]))
+    }
+    let moved = 0
+    for (const scope of this.scopes()) {
+      if (dryRun) {
+        const floor = floorOf(scope)
+        if (floor !== undefined) moved += Number((count.get({ $scope: scope, $vector: JSON.stringify(floor), $before: before }) as { count: number }).count)
+        continue
+      }
+      for (;;) {
+        if (options.idle?.() === false) return moved
+        const step = this.transaction(() => {
+          const floor = floorOf(scope)
+          if (floor === undefined) return 0
+          const picked = (pick.all({ $scope: scope, $vector: JSON.stringify(floor), $before: before, $chunk: chunk }) as Array<{ id: string }>)
+            .map(row => row.id)
+          if (picked.length === 0) return 0
+          const $ids = JSON.stringify(picked)
+          archive.run({ $ids })
+          dropProofs.run({ $ids })
+          return Number(remove.run({ $ids }).changes)
+        })
+        moved += step
+        if (step < chunk) break
+        await rest()
+      }
+    }
+    return moved
+  }
+
+  /**
+   * Give the pages a sweep freed back to the disk. The first time it switches the file to incremental
+   * vacuum, which takes one full rewrite; afterwards it frees a few pages at a time, yielding between steps.
+   * Nothing starts, and no further step runs, while `idle` says the computer is busy. The full rewrite
+   * keeps its temporary copy in a file rather than in memory, which would hold the whole database.
+   * A file larger than `maxBytes` is not rewritten: the rewrite would hold up the app for too long.
+   * @returns how long the full rewrite took, when it ran, or the size of a file it skipped.
+   */
+  async reclaim(options: { rest?: () => Promise<void>; idle?: () => boolean; maxBytes?: number } = {}):
+    Promise<{ vacuumMs?: number; skippedBytes?: number; limitBytes?: number }> {
+    const rest = options.rest ?? pause
+    const idle = options.idle ?? (() => true)
+    if (!idle()) return {}
+    const pragma = (name: string): number => Number(Object.values(this.database.prepare(`PRAGMA ${name}`).get() ?? {})[0])
+    if (pragma('auto_vacuum') !== 2) {
+      const bytes = pragma('page_count') * pragma('page_size')
+      const limitBytes = options.maxBytes ?? VACUUM_LIMIT_BYTES
+      if (bytes > limitBytes) return { skippedBytes: bytes, limitBytes }
+      const store = pragma('temp_store')
+      const started = performance.now()
+      this.database.exec('PRAGMA temp_store = FILE')
+      try {
+        this.database.exec('PRAGMA auto_vacuum = INCREMENTAL')
+        this.database.exec('VACUUM')
+      } finally {
+        this.database.exec(`PRAGMA temp_store = ${Number.isInteger(store) ? store : 0}`)
+      }
+      return { vacuumMs: Math.round(performance.now() - started) }
+    }
+    let left = pragma('freelist_count')
+    while (left > 0) {
+      this.database.exec(`PRAGMA incremental_vacuum(${VACUUM_PAGES})`)
+      const after = pragma('freelist_count')
+      if (after >= left) break
+      left = after
+      await rest()
+      if (!idle()) break
+    }
+    return {}
+  }
+
+  /**
+   * The changes a computer with `vector` lacks, for a reader that takes checkpoints: live changes in full,
+   * compacted ones with their value and original proof when the value is still needed, and as value-less
+   * markers when it was superseded. Every sequence number is present, so the reader never waits on a hole.
+   * @returns a plain list when nothing compacted is past `vector`.
+   */
+  syncBatch(scope: string, vector: Vector, limit = MAX_BATCH, forPush = false): OplogBatch {
+    const cursor = cleanVector(vector)
+    const count = Math.max(1, Math.min(Math.trunc(limit) || MAX_BATCH, MAX_BATCH))
+    const live = this.sinceRows(scope, cursor, count, forPush)
+    if (this.sinceCompacted === undefined || this.firstCompacted === undefined) return live.map(fromRow)
+    const params = { $scope: scope, $limit: count, $sender: forPush ? this.node : null }
+    const compacted = (Object.keys(cursor).length === 0
+      ? this.firstCompacted.all(params)
+      : this.sinceCompacted.all({ ...params, $cursor: JSON.stringify(cursor) })) as unknown as Array<CompactedRow & { payload: string | null }>
+    if (compacted.length === 0) return live.map(fromRow)
+    const rows: CompactedRow[] = [...compacted.map(row => ({ ...row, value: row.payload })), ...live]
+    rows.sort((a, b) => a.lamport - b.lamport || (a.node < b.node ? -1 : a.node > b.node ? 1 : a.seq - b.seq))
+    return { checkpoint: rows.slice(0, count).map(row => {
+      if (row.value !== null) return fromRow({ ...row, value: row.value })
+      const { value: _, signature: __, ...op } = fromRow({ ...row, value: 'null' })
+      return { ...op, compacted: true }
+    }) }
   }
 
   /** Whether the last change received from this author arrived without a signature. */
   lastChangeUnsigned(node: string): boolean {
-    return this.lastSignature?.get(node)?.signature === null
+    const live = this.lastSignature?.get(node)
+    return live === undefined ? this.lastCompactedSignature?.get(node)?.unsigned === 1 : live.signature === null
   }
 
   private parse(scope: string, value: unknown): { op: OpMetadata; json: string } | undefined {
@@ -615,7 +916,7 @@ export class OpLog {
   private projectField(op: OpMetadata, json: string): boolean {
     const { scope, entity, entityId, field } = op
     const now = this.current(scope, entity, entityId, field)
-    if (now === undefined || op.base === now.op) {
+    if (now === undefined || this.follows(op.base, now.op)) {
       this.show(op, json)
       if (now !== undefined) this.settle(op)
       return false
@@ -630,8 +931,46 @@ export class OpLog {
     const other = wins ? { op: now.op, value: now.value } : { op: op.id, value: json }
     const id = createHash('sha256').update([kept.op, other.op].sort().join('\0')).digest('hex').slice(0, 32)
     this.insertConflict.run(id, scope, entity, entityId, field, kept.op, kept.value, other.op, other.value, new Date().toISOString())
+    this.keepCompacted?.run(now.value, now.op)
     if (wins) this.show(op, json)
     return true
+  }
+
+  /** Whether `op` is the full change behind a marker kept here without its value. */
+  private isMarker(op: OpMetadata): boolean {
+    const row = this.compactedMarker?.get(op.id) as MarkerRow | undefined
+    return row !== undefined && row.current !== 1 && row.scope === op.scope && row.node === op.node
+      && Number(row.seq) === op.seq && Number(row.lamport) === op.lamport && row.entity === op.entity
+      && row.entity_id === op.entityId && row.field === op.field && row.base === op.base && row.at === op.at
+  }
+
+  /**
+   * Store the value of a marker. It shows only where it continues what is shown here: a marker was already
+   * replaced where it came from, so a late copy of it never opens a conflict or hides a newer value.
+   */
+  private fill(op: OpMetadata, json: string, report: ApplyReport, touched?: ChangedField[]): void {
+    this.fillCompacted!.run(json, op.signature ?? null, op.signature === undefined ? 1 : 0, op.id)
+    report.applied += 1
+    // Task values are never sent as markers; a lease is only a timer and stays as it is.
+    if (op.entity === ROLLBACK_GAP || op.entity === 'task') return
+    const now = this.current(op.scope, op.entity, op.entityId, op.field)
+    if (now !== undefined && !this.follows(op.base, now.op)) return
+    touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field, node: op.node, opId: op.id })
+    this.projectField(op, json)
+  }
+
+  /** Skip superseded values while keeping the original causal reference. */
+  private follows(base: string | null, current: string): boolean {
+    if (base === current) return true
+    if (base === null || this.compactedOp === undefined) return false
+    const visited = new Set<string>()
+    while (base !== null && !visited.has(base)) {
+      if (base === current) return true
+      visited.add(base)
+      const row = this.compactedOp.get(base) as { base: string | null } | undefined
+      base = row?.base ?? null
+    }
+    return false
   }
 
   private applyOwnership(op: OpMetadata, json: string, claim: TaskOwnership, touched?: ChangedField[]): boolean {
@@ -692,9 +1031,10 @@ export class OpLog {
    * @param touched - collects the fields that landed.
    * @param recovering - the original ids and sequences eligible for startup recovery.
    * @param sender - the sending computer's authenticated link id, when syncing over a link.
+   * @param markers - set for a checkpoint batch: who may vouch for its value-less markers.
    * @returns what happened to them.
    */
-  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>, sender?: string): ApplyReport {
+  apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>, sender?: string, markers?: MarkerSource): ApplyReport {
     name(scope, 'A scope')
     const report: ApplyReport = { applied: 0, known: 0, waiting: 0, refused: 0, conflicts: 0 }
     const refuse = (reason: RefusalReason, count = 1) => {
@@ -702,24 +1042,33 @@ export class OpLog {
       const counts = report.refusedBy ??= {}
       counts[reason] = (counts[reason] ?? 0) + count
     }
-    const parsed: Array<{ op: OpMetadata; json: string }> = []
+    const parsed: Array<{ op: OpMetadata; json: string; superseded: boolean }> = []
     for (const value of incoming.slice(0, MAX_BATCH)) {
-      const each = this.parse(scope, value)
+      const marker = markers !== undefined && sender !== undefined && this.hasCheckpoints && typeof value === 'object' && value !== null
+        && 'compacted' in value && value.compacted === true
+      const each = this.parse(scope, marker ? { ...value, value: null } : value)
       if (each === undefined) refuse('malformed')
-      else parsed.push(each)
+      else if (marker && ('value' in value || each.op.signature !== undefined
+        || (each.op.entity === 'task' && each.op.field !== TASK_LEASE)
+        || !Number.isFinite(Date.parse(each.op.at)))) refuse('malformed')
+      else parsed.push({ ...each, superseded: marker })
     }
     if (incoming.length > MAX_BATCH) refuse('batchLimit', incoming.length - MAX_BATCH)
     parsed.sort((a, b) => a.op.lamport - b.op.lamport || (a.op.node < b.op.node ? -1 : a.op.node > b.op.node ? 1 : a.op.seq - b.op.seq))
     let links: ReturnType<typeof savedNodeLinks> | undefined
     this.transaction(() => {
-      for (const { op, json } of parsed) {
-        if (this.knownOp.get(op.id) !== undefined) {
+      for (const { op, json, superseded } of parsed) {
+        // The full change behind a value-less marker brings back its value.
+        const filling = !superseded && op.node !== this.node && this.isMarker(op)
+        if (!filling && this.knownOp.get({ $id: op.id }) !== undefined) {
           report.known += 1
           continue
         }
-        // An unsigned change can only be authenticated by its author's own link.
-        if (op.signature === undefined && sender !== undefined && op.node !== sender) {
-          refuse('unsigned')
+        // An unsigned change, like a marker, can only be authenticated by its author's own link. This
+        // person's own computers, and the computer that lent this one the project, may also send markers for
+        // other authors; any other link, such as a guest, may not.
+        if (op.signature === undefined && sender !== undefined && op.node !== sender && !(superseded && (markers === 'own' || markers === 'lender'))) {
+          refuse(superseded ? 'untrustedMarker' : 'unsigned')
           continue
         }
         if (op.signature !== undefined) {
@@ -729,6 +1078,10 @@ export class OpLog {
             refuse('badSignature')
             continue
           }
+        }
+        if (filling) {
+          this.fill(op, json, report, touched)
+          continue
         }
         // Only startup recovery can take back this node's own changes.
         if (op.node === this.node && recovering?.get(op.id) !== op.seq) {
@@ -741,7 +1094,7 @@ export class OpLog {
           refuse('sequenceUsed')
           continue
         }
-        const base = op.base === null ? undefined : this.opScope.get(op.base) as { scope: string } | undefined
+        const base = op.base === null ? undefined : this.opScope.get({ $id: op.base }) as { scope: string } | undefined
         if (base !== undefined && base.scope !== scope) {
           refuse('baseScope')
           continue
@@ -751,11 +1104,17 @@ export class OpLog {
           report.waiting += 1
           continue
         }
+        if (superseded) {
+          this.insertCompacted!.run(op.id, scope, op.node, op.seq, op.lamport, op.entity, op.entityId, op.field, op.base, op.at)
+          this.advance(op)
+          report.applied += 1
+          continue
+        }
         const task = op.entity === 'task' && scope.startsWith('project:')
         const write = task ? taskWrite(op.id) : null
         const claiming = task && op.field === TASK_OWNERSHIP
         const claim = claiming ? readTaskOwnership(JSON.parse(json)) : undefined
-        if (write && this.knownOp.get(write.claimId) === undefined) {
+        if (write && this.knownOp.get({ $id: write.claimId }) === undefined) {
           report.waiting += 1
           continue
         }
@@ -804,7 +1163,7 @@ export class OpLog {
   }
 
   missingRollbackOps(ops: readonly RollbackOp[]): RollbackOp[] {
-    return ops.filter(op => this.knownOp.get(op.id) === undefined)
+    return ops.filter(op => this.knownOp.get({ $id: op.id }) === undefined)
   }
 
   /** Keep sequence continuity for changes that can no longer be recovered. */
@@ -814,7 +1173,7 @@ export class OpLog {
         .get(this.node, ROLLBACK_GAP, recovery) as { count: number }
       let lost = previous.count
       for (const op of ops) {
-        if (this.knownOp.get(op.id) !== undefined) continue
+        if (this.knownOp.get({ $id: op.id }) !== undefined) continue
         // Peers still need contiguous sequences. The original id also satisfies
         // references from changes that were based on the missing record.
         const gap: OpMetadata = {
@@ -1002,6 +1361,11 @@ export class Oplog extends Service {
     return this.log.vector(scope)
   }
 
+  /** See `OpLog.taskHistory`. */
+  taskHistory(scope: string, fields?: readonly string[]): Op[] {
+    return this.log.taskHistory(scope, fields)
+  }
+
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
     return this.log.authored(scope, entity, entityId, node, fields)
   }
@@ -1015,8 +1379,60 @@ export class Oplog extends Service {
     return this.log.since(scope, vector, limit)
   }
 
+  /** Changes for a push to a computer that cannot take checkpoints. See `OpLog.sinceContiguous`. */
   sinceForPush(scope: string, vector: Vector): Op[] {
-    return this.log.since(scope, vector, MAX_BATCH, true)
+    return this.log.sinceContiguous(scope, vector, MAX_BATCH, true)
+  }
+
+  /** Changes for a linked reader without the checkpoint protocol. See `OpLog.sinceContiguous`. */
+  sinceContiguous(scope: string, vector: Vector, limit?: number): Op[] {
+    return this.log.sinceContiguous(scope, vector, limit)
+  }
+
+  /** See `OpLog.syncBatch`. */
+  syncBatch(scope: string, vector: Vector, limit?: number, forPush = false): OplogBatch {
+    return this.log.syncBatch(scope, vector, limit, forPush)
+  }
+
+  /** Record what a linked computer has, so changes it holds can be compacted here. */
+  acknowledge(scope: string, peer: string, vector: Vector): void {
+    this.log.acknowledge(scope, peer, vector)
+  }
+
+  /**
+   * Compact old changes every linked computer has, then give the freed space back to the disk.
+   * @param reads - whether a linked computer may read a scope here; one that may not holds no copy to wait for.
+   * @param idle - whether the computer is idle: checked before every chunk and before the space is given back,
+   *   so neither the sweep nor the one-time rewrite of the file holds up work.
+   * @returns how many changes moved, or would move on a dry run.
+   */
+  async compact(now: number, dryRun = false, reads?: (peer: string, scope: string) => boolean, idle?: () => boolean): Promise<number> {
+    const { dataDir } = this.ctx.db
+    if (dataDir === undefined) return 0
+    const peers = [...savedNodeLinks(dataDir).keys()].filter(peer => peer !== this.log.node)
+    const moved = await this.log.compact(now, scope => {
+      const project = scope.startsWith('project:') ? scope.slice('project:'.length) : undefined
+      if (project !== undefined && this.ctx.get('projects')?.isLocalOnly?.(project)) return []
+      return reads === undefined ? peers : peers.filter(peer => reads(peer, scope))
+    }, dryRun, { idle })
+    if (!dryRun && moved > 0) {
+      try {
+        const { vacuumMs, skippedBytes, limitBytes } = await this.log.reclaim({ idle })
+        if (vacuumMs !== undefined) {
+          this.ctx.get('log')?.write('info', 'oplog.vacuumed', { msg: `Gave the space of compacted changes back to the disk in ${vacuumMs} ms`, data: { durationMs: vacuumMs } })
+        }
+        if (skippedBytes !== undefined) {
+          this.ctx.get('log')?.write('info', 'oplog.vacuum_skipped', {
+            msg: `Kept the database file as it is: at ${Math.round(skippedBytes / 1024 / 1024)} MB, rewriting it would take too long; SQLite reuses the freed space`,
+            data: { bytes: skippedBytes, limitBytes },
+          })
+        }
+      } catch (error) {
+        // Silent: the space comes back on the next sweep; the compacted log is already consistent.
+        this.ctx.get('log')?.error('sync.oplog', 'oplog.ts reclaim', error, { expected: true })
+      }
+    }
+    return moved
   }
 
   unsignedComputers(): Array<{ id: string; name: string }> {
@@ -1027,16 +1443,20 @@ export class Oplog extends Service {
   }
 
   /** See `OpLog.apply`. */
-  apply(scope: string, incoming: readonly unknown[], sender?: string): ApplyReport {
+  apply(scope: string, incoming: readonly unknown[], sender?: string, markers?: MarkerSource): ApplyReport {
     const touched: ChangedField[] = []
-    const report = this.log.apply(scope, incoming, touched, undefined, sender)
+    const report = this.log.apply(scope, incoming, touched, undefined, sender, markers)
     if (report.applied > 0) this.changed(scope, touched)
     return report
   }
 
-  /** Called before services that write to the log are started. */
-  recover(scope: string, incoming: readonly unknown[], own: ReadonlyMap<string, number>): ApplyReport {
-    return this.log.apply(scope, incoming, undefined, own)
+  /**
+   * Called before services that write to the log are started.
+   * @param checkpoint - for a checkpoint batch: the computer that sent it, and who may vouch for its markers.
+   */
+  recover(scope: string, incoming: readonly unknown[], own: ReadonlyMap<string, number>,
+    checkpoint?: { sender: string; markers: MarkerSource }): ApplyReport {
+    return this.log.apply(scope, incoming, undefined, own, checkpoint?.sender, checkpoint?.markers)
   }
 
   deferRollback(ops: readonly RollbackOp[]): void {

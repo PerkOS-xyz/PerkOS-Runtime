@@ -488,7 +488,17 @@ function UnlinkDialog({ node, onClose }: { node: NodeView; onClose: () => void }
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
   const [cleanup, setCleanup] = useState<NodeUnlinkCleanup>()
+  const [readyOffer, setReadyOffer] = useState<NodeUnlinkCleanup>()
+  const unavailable = cleanup !== undefined && 'unavailable' in cleanup && cleanup.unavailable === true
+  const canRemove = cleanup !== undefined && !unavailable && cleanup === readyOffer
+  useEffect(() => {
+    if (cleanup === undefined || unavailable) return
+    const timer = setTimeout(() => setReadyOffer(cleanup), 500)
+    return () => clearTimeout(timer)
+  }, [cleanup, unavailable])
+
   const confirm = async (): Promise<void> => {
+    if (busy || (cleanup !== undefined && !canRemove)) return
     setBusy(true)
     setError(undefined)
     try {
@@ -509,21 +519,24 @@ function UnlinkDialog({ node, onClose }: { node: NodeView; onClose: () => void }
     <div className="scrim" role="presentation" onKeyDown={event => { if (event.key === 'Escape' && !busy) onClose() }}>
       <div className="dialog" role="alertdialog" aria-modal="true" aria-labelledby={title}>
         <h2 id={title}>{cleanup === undefined ? `Unlink ${node.name}?` : `${node.name} was unlinked`}</h2>
-        {cleanup === undefined ? <p className="dialog-lead">This ends the link to {node.name}.</p> : <>
+        {cleanup === undefined && <p className="dialog-lead">This ends the link to {node.name}.</p>}
+        {unavailable && <p className="dialog-lead">The list of notes and sync history to remove is unavailable.</p>}
+        {cleanup !== undefined && !unavailable && <>
           {cleanup.notes.length > 0 && <p className="dialog-lead">Removing these notes permanently deletes their local copies.</p>}
           <ul>
             {cleanup.notes.map(note => <li key={`${note.scopeId}:${note.id}`}>{note.title} · {note.scope}</li>)}
             {cleanup.syncHistory && <li>Saved sync history for {node.name}, including sync copies used only by that computer</li>}
           </ul>
+          <button type="button" className="danger" disabled={busy || !canRemove} onClick={() => void confirm()}>
+            Remove from this computer
+          </button>
         </>}
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
         <div className="dialog-actions">
           <button key={cleanup === undefined ? 'cancel' : 'keep'} type="button" className="ghost" disabled={busy} onClick={onClose} autoFocus>
             {cleanup === undefined ? 'Cancel' : 'Keep everything'}
           </button>
-          <button key={cleanup === undefined ? 'unlink' : 'remove'} type="button" className="danger" disabled={busy} onClick={() => void confirm()}>
-            {cleanup === undefined ? 'Unlink' : 'Remove from this computer'}
-          </button>
+          {cleanup === undefined && <button key="unlink" type="button" className="danger" disabled={busy} onClick={() => void confirm()}>Unlink</button>}
         </div>
       </div>
     </div>

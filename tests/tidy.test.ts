@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, linkSync, mkdirSync, mkdtempSync, symlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, linkSync, mkdirSync, mkdtempSync, realpathSync, symlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -270,9 +270,10 @@ it('skips other users’ temporary folders and measures what it can read', async
   const copy = join(root, 'perkos-owned')
   const foreign = join(root, 'perkos-foreign')
   const unreadable = join(root, 'perkos-unreadable')
-  const wal = join(data, 'perkos.db-wal')
   const bytes = Buffer.alloc(4096, 1)
   mkdirSync(data)
+  // The usage reads the data folder by its real path, which differs where the temporary folder is behind a link.
+  const wal = join(realpathSync(data), 'perkos.db-wal')
   mkdirSync(copy, { recursive: true })
   writeFileSync(join(data, 'perkos.db'), bytes)
   writeFileSync(join(copy, 'checkout'), bytes)
@@ -307,6 +308,21 @@ it('skips other users’ temporary folders and measures what it can read', async
     stat.mockReset()
     list.mockReset()
   }
+})
+
+it('counts everything in the work folder\'s temporary folder and only the app\'s own folders elsewhere', async () => {
+  const data = join(dataDir, 'app')
+  const other = join(dataDir, 'tmp')
+  const work = join(dataDir, 'work', '.perkos-tmp')
+  for (const path of [data, join(other, 'other-program'), join(work, 'vitest-run')]) mkdirSync(path, { recursive: true })
+  const bytes = Buffer.alloc(4096, 1)
+  const before = await readDiskUsage(data, [other, work])
+  writeFileSync(join(other, 'other-program', 'cache'), bytes)
+  writeFileSync(join(work, 'vitest-run', 'cache'), bytes)
+  writeFileSync(join(work, 'npm.log'), bytes)
+  const after = await readDiskUsage(data, [other, work])
+  expect(after.temporaryBytes - before.temporaryBytes).toBeGreaterThanOrEqual(8192)
+  expect(after.temporaryBytes - before.temporaryBytes).toBeLessThan(12288)
 })
 
 it('counts task folders at the chosen and previous locations with available disks', async () => {

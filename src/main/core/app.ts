@@ -19,7 +19,7 @@ import * as nodeLoad from '../plugins/node-load'
 import * as router from '../plugins/router'
 import { withheldNote } from './agent-env'
 import { setHostFolder } from './git'
-import { sweepMergeTemps } from './run-temp'
+import { sweepMergeTemps, workTempRoot } from './run-temp'
 import { Bots } from './bots'
 import { Chats } from './chats'
 import { Checks } from './checks'
@@ -51,6 +51,7 @@ import { Repair } from './repair'
 import { watchLessons } from './lessons'
 import { Health } from './health'
 import { Housekeeping } from './housekeeping'
+import { linkGrants, sharesLog } from '../link-permission'
 import { Stats, type StatsWorker } from './stats'
 import { Plans } from './plan'
 import { Roster } from './roster'
@@ -175,12 +176,17 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   // Work can begin reconciling queued reviews while the other services load.
   if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics })
   await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
+  // Copies left by a closed app in the work folder's temporary folder, now that Work has chosen it.
+  const workTemp = workTempRoot()
+  if (workTemp !== undefined) await sweepMergeTemps(ctx.log, workTemp)
   ctx.get('nodeLoad')?.refreshDiskSoon()
+  // Once a day, on an idle computer: leftover folders, dead worktrees, merged branches and old proof images.
   ctx.provide('housekeeping')
   ctx.set('housekeeping', new Housekeeping({
     dataDir: options.dataDir,
     workFolder: ctx.work.workFolder,
-    busy: () => ctx.work.computerBusy(),
+    // A live chat, Sparky or seat turn counts too: its programs write their temporary files in the work folder.
+    busy: () => ctx.work.computerBusy() || ctx.chats.answeringIn(() => true),
     repos: () => ctx.projects.list().flatMap(project => project.folder === undefined ? [] : [project.folder]),
     keepBranch: branch => ctx.projects.list().some(project => ctx.projects.board(project.id).some(task => task.branch === branch && task.status !== 'Done')),
     expiredProofImages: now => {
@@ -195,6 +201,11 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
       return [...expired].filter(id => !live.has(id))
     },
     tidy: (now, dryRun) => ctx.work.tidy(now, undefined, dryRun),
+    // Compaction and the one-time rewrite of the file run on the main thread: only with no work and no live turn.
+    compact: (now, dryRun) => ctx.oplog.compact(now, dryRun, (peer, scope) => {
+      const grant = linkGrants.get(ctx.root)?.(peer)
+      return grant === undefined || sharesLog(grant, scope)
+    }, () => !ctx.work.computerBusy() && ctx.live.list().length === 0),
     log: (event, msg, data) => ctx.get('log')?.write('info', event, { msg, data }),
     diskChanged: () => ctx.get('nodeLoad')?.refreshDiskSoon(),
   }))
