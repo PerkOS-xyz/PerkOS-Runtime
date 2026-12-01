@@ -141,6 +141,13 @@ export class WorkFolder {
     return path
   }
 
+  /** One tool's cache, such as npm's, under the work folder's `cache`. */
+  workCache(name: string): string {
+    const path = this.child(this.child(this.workFolder(), 'cache'), name)
+    this.assertAvailable()
+    return path
+  }
+
   /** Create one child at a time so an unplugged volume's mount path is never recreated. */
   prepareCheckout(parent: string): void {
     this.assertAvailable(parent)

@@ -1,10 +1,11 @@
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join, relative } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE, type ApiHost } from '../src/main/api'
 import { WorkFolder, WorkFolderUnavailable } from '../src/main/core/work-folder'
+import { makeMergeTemp, makeTempOrSystem, npmCacheEnvironment, releaseWorkFolderTemp, tempEnvironment, tempRoots, useWorkFolderTemp } from '../src/main/core/run-temp'
 
 let root: string
 let data: string
@@ -72,4 +73,40 @@ it('refuses work folder changes from a linked computer, phone, or coordinator', 
     expect(() => handlers['nodes.chooseWorkFolder']!(null)).toThrow(NOT_FROM_A_DEVICE)
   }
   expect(pickFolder).not.toHaveBeenCalled()
+})
+
+it('makes a merge check\'s temporary folder in the work folder, and waits while its disk is missing', async () => {
+  const storage = new WorkFolder(data)
+  const chosen = join(root, 'other disk')
+  mkdirSync(chosen)
+  storage.select(chosen)
+  useWorkFolderTemp(storage)
+  try {
+    const temporary = await makeMergeTemp('perkos-merge-')
+    expect(dirname(temporary)).toBe(storage.workTmp())
+    expect(tempRoots()).toContain(join(chosen, 'tmp'))
+    expect(npmCacheEnvironment()).toEqual({ npm_config_cache: join(chosen, 'cache', 'npm') })
+
+    // The disk is unplugged and an empty folder takes its mount path: work waits and nothing is made there.
+    renameSync(chosen, join(root, 'disconnected'))
+    mkdirSync(chosen)
+    await expect(makeMergeTemp('perkos-merge-')).rejects.toThrow(WorkFolderUnavailable)
+    expect(readdirSync(chosen)).toEqual([])
+    // The app's own chores fall back to the system's temporary folder, and programs keep their inherited one.
+    const chore = await makeTempOrSystem('perkos-chore-')
+    expect(dirname(chore)).toBe(tmpdir())
+    rmSync(chore, { recursive: true })
+    expect(tempEnvironment()).toEqual({})
+    expect(npmCacheEnvironment()).toEqual({})
+    expect(tempRoots()).toEqual([tmpdir()])
+  } finally { releaseWorkFolderTemp(storage) }
+})
+
+it('reads the system\'s temporary folder only in the temporary folder helper', () => {
+  const sources = join(__dirname, '..', 'src')
+  const callers = readdirSync(sources, { recursive: true, encoding: 'utf8' })
+    .filter(file => /\.[cm]?[jt]sx?$/.test(file) && !/\.test\.[cm]?[jt]sx?$/.test(file))
+    .filter(file => /\btmpdir\s*\(|mkdtemp(?:Sync)?\s*\(\s*join\s*\(\s*tmpdir/.test(readFileSync(join(sources, file), 'utf8')))
+    .map(file => relative(sources, join(sources, file)).split('\\').join('/'))
+  expect(callers).toEqual(['main/core/run-temp.ts'])
 })

@@ -12,12 +12,11 @@ import type { MergeAttemptOutcome } from '../../shared/journal-events'
 import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
-import { mkdtemp, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { MergeTurnOverruns, Project, TaskReview, Task, TaskProof } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
-import { makeMergeTemp, removeMergeTemp, removeRunTemp } from './run-temp'
+import { makeMergeTemp, makeTemp, removeMergeTemp, removeRunTemp } from './run-temp'
 import type { LogFields } from '../../shared/logs'
 import { git, gitFresh, hostGithub } from './git'
 import { causeOf } from './health'
@@ -63,7 +62,7 @@ export async function requireGithubChecks(repo: string, head: string, github = h
 
 /** Capture all content, including untracked files, without changing the real index. */
 export async function reviewedTree(folder: string): Promise<string> {
-  const temporary = await mkdtemp(join(tmpdir(), 'perkos-review-index-'))
+  const temporary = await makeTemp('perkos-review-index-')
   const isolated = agentEnvironment()
   try {
     for (const key of Object.keys(isolated.env)) if (key.startsWith('GIT_')) delete isolated.env[key]

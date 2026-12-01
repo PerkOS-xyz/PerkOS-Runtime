@@ -108,6 +108,33 @@ describe('housekeeping', () => {
     expect(branches()).toEqual(expect.arrayContaining(['perkos/unmerged', 'perkos/merged', 'perkos/in-use']))
   })
 
+  it('also sweeps everything old and closed in the work folder\'s temporary folder', async () => {
+    const work = join(dir, 'work-tmp')
+    mkdirSync(work)
+    mkdirSync(join(work, 'vitest-old'))
+    writeFileSync(join(work, 'npm-old.log'), 'x')
+    mkdirSync(join(work, 'perkos-merge-group-open'))
+    mkdirSync(join(work, 'fresh'))
+    for (const name of ['vitest-old', 'npm-old.log', 'perkos-merge-group-open']) age(join(work, name), 2)
+    const { housekeeping, state } = make({ workTemporaryFolder: () => work })
+    expect((await housekeeping.run())!.tempFolders).toBe(1 + KINDS.length + 2)
+    state.now += DAY + 1
+    for (const name of ['vitest-old', 'npm-old.log']) age(join(work, name), 4)
+    for (const fresh of [join(work, 'fresh'), join(temp, 'perkos-merge-new')]) utimesSync(fresh, new Date(state.now), new Date(state.now))
+    expect((await housekeeping.run())!.tempFolders).toBe(1 + KINDS.length + 2)
+    expect(existsSync(join(work, 'vitest-old'))).toBe(false)
+    expect(existsSync(join(work, 'npm-old.log'))).toBe(false)
+    expect(existsSync(join(work, 'perkos-merge-group-open'))).toBe(true)
+    expect(existsSync(join(work, 'fresh'))).toBe(true)
+    // In the system's temporary folder only the app's own folders go.
+    expect(existsSync(join(temp, 'unrelated'))).toBe(true)
+  })
+
+  it('leaves the work folder\'s temporary folder alone while its disk is missing', async () => {
+    const { housekeeping } = make({ workTemporaryFolder: () => undefined })
+    expect((await housekeeping.run())!.tempFolders).toBe(1 + KINDS.length)
+  })
+
   it('does nothing while a build, review, merge check or merge runs', async () => {
     const { housekeeping, log, tidy } = make({ busy: () => true })
     expect(await housekeeping.run()).toBeUndefined()

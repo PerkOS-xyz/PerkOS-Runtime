@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { lstat, readdir, rm, stat } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { systemTempRoot, workTempRoot } from './run-temp'
 import { readJson, writeJson } from './store'
 import { git, removeMergedTaskBranch } from './git'
 
@@ -34,15 +34,20 @@ export interface HousekeepingOptions {
   tidy?: (now: number, dryRun?: boolean) => Promise<number>
   log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed', message: string, data: Record<string, unknown>) => void
   now?: () => number
+  /** The system's temporary folder, where only the app's own `perkos-` folders are swept. */
   temporaryFolder?: string
-  /** Whether any process has the folder open. Unknown counts as open. */
-  inUse?: (folder: string) => Promise<boolean>
+  /** The work folder's temporary folder, or undefined while it cannot be used. Everything in it is the app's or a program's it started. */
+  workTemporaryFolder?: () => string | undefined
+  /** Whether any process has the folder or file open. Unknown counts as open. */
+  inUse?: (path: string) => Promise<boolean>
 }
 
-/** Does `lsof` find a process with a file open under the folder? Without `lsof` nothing is removed. */
-function openByProcess(folder: string): Promise<boolean> {
+/** Does `lsof` find a process with the file, or a file under the folder, open? Without `lsof` nothing is removed. */
+async function openByProcess(path: string): Promise<boolean> {
+  // Silent: a path that vanished is not open; lsof below says so too.
+  const folder = (await lstat(path).catch(() => undefined))?.isDirectory() !== false
   return new Promise(resolve => {
-    execFile('lsof', ['-t', '+D', folder], { timeout: 30_000 }, (error, out) => {
+    execFile('lsof', folder ? ['-t', '+D', path] : ['-t', '--', path], { timeout: 30_000 }, (error, out) => {
       // `lsof` exits with 1 when it finds nothing open; any other failure counts as open.
       const code: unknown = (error as { code?: unknown } | null)?.code
       resolve(error === null ? out.trim() !== '' : code !== 1 || out.trim() !== '')
@@ -104,15 +109,27 @@ export class Housekeeping {
     return result
   }
 
+  /**
+   * Old leftovers of the app's temporary folders: its own `perkos-` folders in the system's, and in the work
+   * folder's every folder and file, since builders, checks and tools write their temporary files there too.
+   * Each is a day old and open in no process.
+   */
   private async temporaryFolders(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
-    const root = this.options.temporaryFolder ?? tmpdir()
+    const system = this.options.temporaryFolder ?? systemTempRoot()
+    const work = (this.options.workTemporaryFolder ?? workTempRoot)()
+    let count = await this.sweepTemporary(system, false, now, dryRun, current)
+    if (work !== undefined && work !== system && current()) count += await this.sweepTemporary(work, true, now, dryRun, current)
+    return count
+  }
+
+  private async sweepTemporary(root: string, everything: boolean, now: number, dryRun: boolean, current: () => boolean): Promise<number> {
     const inUse = this.options.inUse ?? openByProcess
     let count = 0
     for (const name of await readdir(root).catch(() => [] as string[])) { // Silent: an unreadable temporary folder has nothing to sweep.
-      if (!TEMPORARY.test(name) || !current()) continue
+      if ((!everything && !TEMPORARY.test(name)) || !current()) continue
       const path = join(root, name)
       const entry = await lstat(path).catch(() => undefined) // Silent: a folder that vanished needs no sweep.
-      if (!entry?.isDirectory() || now - entry.mtimeMs < DAY_MS || await inUse(path)) continue
+      if (!(entry?.isDirectory() || (everything && entry?.isFile())) || now - entry.mtimeMs < DAY_MS || await inUse(path)) continue
       if (!dryRun) {
         if (!current()) continue
         const removed = await rm(path, { recursive: true, force: true }).then(() => true, () => false) // Silent: a folder that cannot be removed is tried again tomorrow.

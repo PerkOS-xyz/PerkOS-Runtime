@@ -4,11 +4,11 @@ import { promisify } from 'node:util'
 import { createServer } from 'node:http'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import type { AddressInfo } from 'node:net'
-import { tmpdir } from 'node:os'
 import { realpath, readFile } from 'node:fs/promises'
 import { resolve, join } from 'node:path'
 import { git as hardenedGit, githubRepo, notItsOwn } from '../../core/git'
 import { findCli } from '../../core/cli'
+import { tempRootOrSystem } from '../../core/run-temp'
 
 const exec = promisify(execFile)
 export const GITHUB_TOKEN_ENV = 'PERKOS_GITHUB_MCP_BEARER'
@@ -119,7 +119,7 @@ export async function startGitHubServer(options: GitHubOptions) {
     const binary = findCli('gh')
     if (!binary) throw new Error('GitHub CLI is unavailable.')
     try {
-      const result = await exec(binary, ['api', '--hostname', 'github.com', '--method', 'GET', path, '--jq', projection(path)], { cwd: tmpdir(), signal, timeout: 15000, maxBuffer: 16 * 1024 * 1024 })
+      const result = await exec(binary, ['api', '--hostname', 'github.com', '--method', 'GET', path, '--jq', projection(path)], { cwd: tempRootOrSystem(), signal, timeout: 15000, maxBuffer: 16 * 1024 * 1024 })
       return JSON.parse(result.stdout) as unknown
     } catch (error) {
       if ((error as { code?: string }).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new Error('GitHub response too large.')

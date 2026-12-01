@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { agentEnvironment, holdsSecret, withheldFrom, withheldNote } from '../src/main/core/agent-env'
 import { git } from '../src/main/core/git'
@@ -10,6 +10,8 @@ import { cliLines } from '../src/main/core/cli'
 import { CLAUDE_CODE, CODEX, GROK } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { runChecks } from '../src/main/core/proof'
 import { runWorktreeSetup } from '../src/main/core/worktree-setup'
+import { releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
+import { WorkFolder } from '../src/main/core/work-folder'
 
 it('scrubs credentials from edited project checks and setup', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-check-env-'))
@@ -264,3 +266,45 @@ it('lets project commands read a bare Git repository with Git settings in the ap
   } finally { vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) }
 })
 
+
+it('starts builders, checks and git with TMPDIR, TMP and TEMP in the work folder, and keeps the inherited ones while it is unavailable', async () => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-agent-temp-')))
+  mkdirSync(join(root, 'data'))
+  const chosen = join(root, 'work disk')
+  mkdirSync(chosen)
+  const storage = new WorkFolder(join(root, 'data'))
+  storage.select(chosen)
+  const program = join(root, 'vendor-program')
+  writeFileSync(program, `#!/bin/sh\nprintf '{"tmpdir":"%s","tmp":"%s","temp":"%s","gh":"%s"}\\n' "$TMPDIR" "$TMP" "$TEMP" "$GH_CONFIG_DIR"\n`, { mode: 0o755 })
+  const system = join(root, 'system')
+  mkdirSync(system)
+  vi.stubEnv('TMPDIR', system)
+  useWorkFolderTemp(storage)
+  const builder = async (): Promise<Record<string, string>> => {
+    const lines: unknown[] = []
+    for await (const line of cliLines(program, [], { cwd: root, signal: new AbortController().signal })) lines.push(line)
+    return lines[0] as Record<string, string>
+  }
+  try {
+    const temp = join(chosen, 'tmp')
+    const seen = await builder()
+    expect(seen).toMatchObject({ tmpdir: temp, tmp: temp, temp })
+    expect(dirname(seen['gh']!)).toBe(temp)
+    const check = await runShell({ command: 'printf %s "$TMPDIR"', cwd: root })
+    expect(check.output).toBe(temp)
+    const { env, dispose } = agentEnvironment()
+    dispose()
+    expect(env).toMatchObject({ TMPDIR: temp, TMP: temp, TEMP: temp })
+
+    // The disk goes: the program keeps the temporary folder it inherited, and nothing is made where the disk was.
+    renameSync(chosen, join(root, 'disconnected'))
+    const unplugged = await builder()
+    expect(unplugged['tmpdir']).toBe(system)
+    expect(dirname(unplugged['gh']!)).toBe(system)
+    expect(existsSync(chosen)).toBe(false)
+  } finally {
+    releaseWorkFolderTemp(storage)
+    vi.unstubAllEnvs()
+    rmSync(root, { recursive: true, force: true })
+  }
+})

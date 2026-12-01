@@ -7,6 +7,8 @@ import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { runChecks } from '../src/main/core/proof'
 import { IMPLICIT_NPM_SETUP, isSafeSetup, runWorktreeSetup } from '../src/main/core/worktree-setup'
+import { releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
+import { WorkFolder } from '../src/main/core/work-folder'
 
 let dir: string
 let projectRoot: string
@@ -120,6 +122,19 @@ it('runs in the worktree with both environment variables, captures output, and s
   config(worktreePath, 'exit 1')
   await run()
   expect(existsSync(marker('failed'))).toBe(false)
+})
+
+it('installs with the npm cache in the work folder', async () => {
+  const data = join(dir, 'data')
+  mkdirSync(data)
+  const storage = new WorkFolder(data)
+  useWorkFolderTemp(storage)
+  try {
+    config(worktreePath, command('require("fs").writeFileSync("cache", String(process.env.npm_config_cache))'))
+    await run()
+    expect(readFileSync(join(worktreePath, 'cache'), 'utf8')).toBe(join(realpathSync(dir), 'cache', 'npm'))
+    expect(existsSync(join(realpathSync(dir), 'cache', 'npm'))).toBe(true)
+  } finally { releaseWorkFolderTemp(storage) }
 })
 
 it('falls back to the project config', async () => {

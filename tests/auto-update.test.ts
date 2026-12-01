@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, realpathSync } from 'node:fs'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
@@ -6,6 +6,8 @@ import { tmpdir } from 'node:os'
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
 import { AutoUpdate, runUpdateCommand, settleMs, updateEnabled, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
+import { releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
+import { WorkFolder } from '../src/main/core/work-folder'
 import { CheckLine, checkLine } from '../src/main/core/check-line'
 import { Work } from '../src/main/core/work'
 import type { Project, Task } from '../src/shared/contract'
@@ -905,6 +907,22 @@ it.each(['install', 'ci'])('rejects npm %s stderr warnings even when it exits su
   try {
     await expect(runUpdateCommand(bin, 'npm', [subcommand])).rejects.toThrow('Install scripts were skipped')
   } finally { vi.unstubAllEnvs() }
+})
+
+it('runs an update\'s npm with the cache in the work folder', async () => {
+  const root = realpathSync(await mkdtemp(join(tmpdir(), 'perkos-update-cache-')))
+  folders.push(root)
+  await mkdir(join(root, 'data'))
+  const bin = join(root, 'bin')
+  await mkdir(bin)
+  await writeFile(join(bin, 'npm'), '#!/bin/sh\nprintf %s "$npm_config_cache"\n')
+  await chmod(join(bin, 'npm'), 0o755)
+  vi.stubEnv('PATH', bin + ':' + process.env.PATH)
+  const storage = new WorkFolder(join(root, 'data'))
+  useWorkFolderTemp(storage)
+  try {
+    expect(await runUpdateCommand(root, 'npm', ['run', 'build'])).toBe(join(root, 'cache', 'npm'))
+  } finally { releaseWorkFolderTemp(storage); vi.unstubAllEnvs() }
 })
 
 it('keeps the stdout and stderr tail of a failed command', async () => {
