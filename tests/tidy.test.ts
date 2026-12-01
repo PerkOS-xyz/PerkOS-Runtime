@@ -8,7 +8,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
-import { Projects } from '../src/main/core/projects'
+import { CLEANUP_DECISION, Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { findCli } from '../src/main/core/cli'
 import { projectWorktreeRoots } from '../src/main/core/git'
@@ -243,6 +243,78 @@ it('combines safe space from linked computers into one offer, measured once per 
     await owner.ctx.fiber.dispose()
     await peer.ctx.fiber.dispose()
   }
+})
+
+it('keeps both computers’ folders when their windows decide the same offer before syncing', async () => {
+  const [owner, peer] = await Promise.all([cleanupComputer('Studio'), cleanupComputer('Mini')])
+  try {
+    const project = owner.ctx.projects.create({ orgId: owner.ctx.orgs.active(), name: 'Site' })
+    const scope = `project:${project.id}`
+    const sync = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
+    owner.ctx.projects.setFolder(project.id, owner.repo)
+    owner.ctx.projects.update(project.id, { cleanupFinishedTasks: false })
+    peer.ctx.projects.adopt(project)
+    peer.ctx.projects.setFolder(project.id, peer.repo)
+    const task = owner.ctx.projects.createTask({ projectId: project.id, name: 'Finished', ownerNode: owner.ctx.nodes.self().id })
+    const branch = 'perkos/site'
+    const home = owner.checkout(project.id, task.id, branch)
+    const away = peer.checkout(project.id, task.id, branch)
+    owner.ctx.projects.record(task.id, { status: 'Done', proof: [merged], branch, worktree: home })
+    sync(owner.ctx, peer.ctx)
+    expect(await owner.ctx.work.tidy()).toBe(0)
+    expect(await peer.ctx.work.tidy()).toBe(0)
+    sync(owner.ctx, peer.ctx)
+    sync(peer.ctx, owner.ctx)
+
+    const offer = owner.ctx.projects.project(project.id)!.cleanupOffer!
+    expect(offer.computers).toEqual(['Mini', 'Studio'])
+    expect(peer.ctx.projects.project(project.id)?.cleanupOffer).toEqual(offer)
+    // Clean sorts first by record id and has a later log clock than Keep.
+    const [cleaner, keeper] = owner.ctx.nodes.self().id < peer.ctx.nodes.self().id ? [owner, peer] : [peer, owner]
+    keeper.ctx.projects.decideCleanup(project.id, offer.id, 'keep')
+    cleaner.ctx.oplog.write(scope, 'test', 'clock', { value: 1 })
+    cleaner.ctx.projects.decideCleanup(project.id, offer.id, 'clean')
+    sync(cleaner.ctx, keeper.ctx)
+    sync(keeper.ctx, cleaner.ctx)
+
+    for (const { ctx, repo } of [owner, peer]) {
+      expect(ctx.projects.cleanupDecision(project.id, offer.id)).toBe('keep')
+      expect(ctx.projects.project(project.id)?.cleanupOffer).toBeUndefined()
+      expect(await ctx.work.tidy()).toBe(0)
+      expect(git(repo, 'branch', '--list', branch)).not.toBe('')
+      // Older readers need these top-level fields to act on a record.
+      const records = ctx.oplog.list(scope, CLEANUP_DECISION)
+      expect(records.map(({ id }) => id).sort()).toEqual([owner, peer].map(({ ctx }) => `${offer.id}:${ctx.nodes.self().id}`).sort())
+      expect(records.every(({ fields }) => fields.completion === undefined && fields.decision === undefined)).toBe(true)
+    }
+    expect([home, away].every(existsSync)).toBe(true)
+  } finally {
+    await owner.ctx.fiber.dispose()
+    await peer.ctx.fiber.dispose()
+  }
+})
+
+it('reads legacy cleanup decisions and leaves an unreadable choice open', async () => {
+  const { ctx } = await cleanupComputer('Studio')
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Site' })
+    ctx.projects.update(project.id, { cleanupFinishedTasks: false })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Finished' })
+    ctx.projects.record(task.id, { status: 'Done' })
+    const scope = `project:${project.id}`
+    const { id: completion } = ctx.projects.cleanupCompletion(project.id)!
+    const node = ctx.nodes.self().id
+    ctx.projects.reportCleanup(project.id, completion, 100, 1)
+    ctx.oplog.write(scope, CLEANUP_DECISION, `${completion}:${node}`, {
+      choice: { completion, nodes: [node], decision: 'unrecognized' },
+    })
+    expect(ctx.projects.cleanupDecision(project.id, completion)).toBeUndefined()
+    expect(ctx.projects.project(project.id)?.cleanupOffer?.id).toBe(completion)
+
+    ctx.oplog.write(scope, CLEANUP_DECISION, completion, { completion, nodes: [node], decision: 'clean' })
+    expect(ctx.projects.cleanupDecision(project.id, completion)).toBe('clean')
+    expect(ctx.projects.project(project.id)?.cleanupOffer).toBeUndefined()
+  } finally { await ctx.fiber.dispose() }
 })
 
 it('applies Clean up only on the computers the offer counted, and offers the space of a computer that reported later', async () => {
