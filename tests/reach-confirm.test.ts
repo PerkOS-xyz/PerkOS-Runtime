@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { confirmReach, PAGE_CHARS, PAGE_LINES, QuestionQueue, reachPages, type ReachMessage } from '../src/main/reach-confirm'
+import { LINK_REACH_PART_MS } from '../src/shared/linked-timeout'
 
 const commands = Array.from({ length: 13 }, (_, index) => `npm run step${index + 1}`)
 
@@ -59,6 +60,21 @@ describe('asking about a change that widens reach', () => {
     await confirmReach({ computer: 'Stu‮dio', change: { summary: 'Allow​?', detail: 'npm\u0007 test' } }, show)
     expect(shown[0]).toMatchObject({ message: 'Studio is asking to change agent access', detail: 'Allow?\n\nnpm test' })
   })
+
+  it('refuses a late approval when a part runs out of reading time', async () => {
+    vi.useFakeTimers()
+    try {
+      const show = vi.fn((_message: ReachMessage, signal: AbortSignal) => new Promise<number>(resolve => {
+        signal.addEventListener('abort', () => resolve(1), { once: true })
+      }))
+      const result = confirmReach({ computer: 'Studio', change: { summary: 'New instructions', detail: 'x'.repeat(PAGE_CHARS * 2) } }, show)
+      await vi.advanceTimersByTimeAsync(LINK_REACH_PART_MS)
+      await expect(result).resolves.toBeUndefined()
+      expect(show).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('the queue of questions at the window', () => {
@@ -70,13 +86,18 @@ describe('the queue of questions at the window', () => {
     const asked = vi.fn(async () => 'asked')
     const waiting = queue.run(asked, controller.signal)
     const after = queue.run(async () => 'after')
+    const idle = vi.fn()
+    const drained = queue.whenIdle().then(idle)
     expect(queue.size).toBe(3)
     controller.abort(new Error('expired'))
     await expect(waiting).rejects.toThrow('expired')
     expect(queue.size).toBe(2)
+    expect(idle).not.toHaveBeenCalled()
     finish()
     await first
     await expect(after).resolves.toBe('after')
+    await drained
+    expect(idle).toHaveBeenCalledTimes(1)
     expect(asked).not.toHaveBeenCalled()
     expect(queue.size).toBe(0)
   })
