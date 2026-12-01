@@ -95,6 +95,54 @@ afterEach(async () => {
   for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
 
+it.each([
+  { link: 'an own-computer link with no incoming grant', may: undefined, allowed: true },
+  { link: 'an own-computer link with a see-only incoming grant', may: ['see state'], allowed: false },
+  { link: 'a full incoming grant', may: LINK_ACTIONS, allowed: true },
+] as const)('applies pulled changes from $link when allowed is $allowed', async ({ may, allowed }) => {
+  const { home, laptop, homeId } = await pair()
+  if (may !== undefined) {
+    linkGrants.set(laptop.ctx.root, nodeId => nodeId === homeId
+      ? { agents: 'all', projects: 'all', may: [...may], givenAt: Date.now(), givenBy: 'person', completed: 0 } : undefined)
+  } else {
+    expect(linkGrants.get(laptop.ctx.root)?.(homeId)).toBeUndefined()
+    expect(markersFrom(laptop.ctx, homeId, 'global')).toBe('own')
+  }
+  const scope = 'global'
+  const fields = { text: 'From the computer we dialed' }
+  const [op] = home.ctx.oplog.write(scope, 'note', 'pulled', fields)
+  const before = laptop.ctx.oplog.vector(scope)
+
+  const pulled = allowed ? { applied: 1, refused: 0 } : { applied: 0, refused: 1, refusedBy: { notShared: 1 } }
+  await expect(laptop.ctx.oplogSync.sync(homeId, [scope])).resolves.toMatchObject([{ scope, pulled }])
+  expect(laptop.ctx.oplog.get(scope, 'note', 'pulled')).toEqual(allowed ? fields : undefined)
+  expect(laptop.ctx.oplog.vector(scope)).toEqual(allowed ? { ...before, [homeId]: op!.seq } : before)
+})
+
+it('pulls a project through a one-way read-only link after saving its lender', async () => {
+  const { home, laptop, homeId } = await pair()
+  const project = home.ctx.projects.create({ orgId: home.ctx.orgs.active(), name: 'Lent project' })
+  laptop.ctx.projects.adopt(project)
+  const scope = `project:${project.id}`
+  const remote = home.remote!
+  remote.setLinkPermission(remote.status().devices[0]!.id, { agents: 'all', projects: [project.id], may: ['see state'] })
+  await until(() => laptop.ctx.nodes.sharingFrom(homeId)?.syncWrites === false)
+  expect(laptop.ctx.nodes.takesOplogCheckpointsFrom(homeId)).toBe(false)
+  expect(linkGrants.get(laptop.ctx.root)?.(homeId)).toBeUndefined()
+  const note = { text: 'From the project lender' }
+  home.ctx.oplog.write(scope, 'note', 'lent', note)
+
+  await expect(laptop.ctx.oplogSync.sync(homeId, [scope])).resolves.toMatchObject([
+    { scope, pulled: { applied: 0, refusedBy: { notShared: expect.any(Number) } } },
+  ])
+  expect(laptop.ctx.oplog.get(scope, 'note', 'lent')).toBeUndefined()
+
+  laptop.ctx.projects.adopt(project, homeId)
+  expect(markersFrom(laptop.ctx, homeId, scope)).toBe('lender')
+  await expect(laptop.ctx.oplogSync.refreshProject(project.id)).resolves.toBe(homeId)
+  expect(laptop.ctx.oplog.get(scope, 'note', 'lent')).toEqual(note)
+})
+
 it('catching up an offline laptop after 40 days sends current values and keeps unacknowledged history on the source', async () => {
   const { home, laptop, homeId } = await pair()
   const source = home.ctx.oplog
@@ -279,7 +327,7 @@ it.runIf(process.env.PERKOS_SYNC_BENCHMARK === '1')('measures loopback oplog syn
   for (const links of [1, 4]) {
     while (peers.length < links) {
       const peer = await machine(false)
-      peer.ctx.projects.adopt(project)
+      peer.ctx.projects.adopt(project, hostId)
       // Keep scheduled passes from competing with the explicit syncs for operations.
       const syncService = peer.ctx.oplogSync as unknown as { schedule: () => void }
       vi.spyOn(syncService, 'schedule').mockImplementation(() => {})
