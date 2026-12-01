@@ -2544,7 +2544,6 @@ export class Work extends Service {
                 controller.signal.throwIfAborted()
                 turn?.assertHeld()
                 if (result === 'passed') {
-                  clearHold()
                   turn?.progress?.()
                   return true
                 }
