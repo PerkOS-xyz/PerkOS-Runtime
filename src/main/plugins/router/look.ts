@@ -5,7 +5,7 @@ import type { JournalEvent } from '../../../shared/journal-events'
 import { LINK_LAG_ALLOWANCE_MS, linkedTimeout } from '../../../shared/linked-timeout'
 import type { LogFields } from '../../../shared/logs'
 import { reviewHold, reviewHoldLine } from '../../../shared/review-limit'
-import { buildNodeExclusion, EXPIRED_TASK_LEASE_RULE, neverStarted, placeNew, readyToRoute, routeMoves, silentOwner, silentOwnerNotice, skippedBuilders, taskLeaseExpired, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouteInput, type RouterOverview, type RouterStatus } from '../../../shared/routing'
+import { buildNodeExclusion, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, placeNew, readyToRoute, routeMoves, silentOwner, silentOwnerNotice, skippedBuilders, taskLeaseExpired, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouteInput, type RouterOverview, type RouterStatus } from '../../../shared/routing'
 import { projectScope, TASK } from '../../core/board'
 import { listenBoard } from '../../core/board-queue'
 import type { BoardPass, PassWrite } from '../../core/projects'
@@ -457,12 +457,12 @@ export class RouterLook {
         const result = this.ctx.router.reclaim(move.taskId, to, why, { nodeId: move.from, ...move.silentOwner })
         return result.moved ? undefined : result.reason
       }
-      const result = move.from === self
+      const result = await (move.from === self
         ? this.ctx.router.handover(move.taskId, to, why)
-        : await Promise.race([
-          this.ctx.nodes.call(move.from, 'router.handover', [move.taskId, to, why], BY_ITSELF) as Promise<ReturnType<Context['router']['handover']>>,
+        : Promise.race([
+          this.ctx.nodes.call(move.from, 'router.handover', [move.taskId, to, why], BY_ITSELF) as Promise<Awaited<ReturnType<Context['router']['handover']>>>,
           new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), HANDOVER_MS) }),
-        ])
+        ]))
       if (move.from !== self && result === undefined) {
         return linkedTimeout(this.ctx.nodes.list().find(node => node.id === move.from)?.name ?? move.from)
       }
@@ -480,7 +480,7 @@ export class RouterLook {
     const fields = (taskId: string) => ({ projectId: project.id, taskId, taskCode: byId.get(taskId)?.code })
     for (const task of board) {
       const since = this.ready.get(task.id)
-      if (since === undefined || task.status !== 'In progress' || task.statusAt === undefined) continue
+      if (since === undefined || task.status !== 'In progress' || task.statusAt === undefined || isQueuedForRouting(task)) continue
       this.write('router.started', { ...fields(task.id), data: { waitedMs: task.statusAt - since, wouldMove: this.moved.has(task.id) } })
     }
     const shadow = project.router?.moves !== true && this.ctx.projects.router(project.id)?.moves !== true

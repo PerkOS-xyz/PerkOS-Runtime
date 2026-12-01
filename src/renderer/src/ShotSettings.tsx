@@ -83,6 +83,13 @@ if (shotSettingsTab !== undefined && !window.perkos) {
         } : {}),
       }),
       builderLimit: async () => 2,
+      workFolder: async () => ({
+        path: '/Users/studio/Library/Application Support', defaultPath: '/Users/studio/Library/Application Support', available: true,
+        disks: [
+          { path: '/', name: 'Internal disk', internal: true, freeBytes: 36e9, totalBytes: 460e9 },
+          { path: '/Volumes/HD', name: 'HD', internal: false, freeBytes: 1.6e12, totalBytes: 2e12 },
+        ],
+      }),
       watchLoad: async (open: boolean) => {
         if (open) for (const tell of loadListeners) {
           tell({ type: 'nodes/load', local: { latest: load, series: [load], memoryPressure: held }, linked: {} })

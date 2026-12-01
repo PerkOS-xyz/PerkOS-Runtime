@@ -5,7 +5,7 @@ import { buildStatus, latestKnownBuild } from '../../../shared/build-version'
 import { computerLabel, useComputer } from './useComputer'
 import { useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Link2, MessageSquare, MonitorSmartphone, Unlink } from 'lucide-react'
-import type { Bot, CheckSlots, ComputerUpdateAnswer, NodeView, Project, UpdateAnswer } from '../../../shared/contract'
+import type { Bot, CheckSlots, ComputerUpdateAnswer, NodeUnlinkCleanup, NodeView, Project, UpdateAnswer } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { BotDialog } from '../BotDialog'
 import { useOnDevice } from '../remote/device'
@@ -481,12 +481,18 @@ function UnlinkDialog({ node, onClose }: { node: NodeView; onClose: () => void }
   const title = useId()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
-  const unlink = async (removeNotes: boolean): Promise<void> => {
+  const [cleanup, setCleanup] = useState<NodeUnlinkCleanup>()
+  const confirm = async (): Promise<void> => {
     setBusy(true)
     setError(undefined)
     try {
-      await window.perkos.nodes.unlink(node.id, removeNotes)
-      onClose()
+      const offer = cleanup === undefined ? await window.perkos.nodes.unlink(node.id)
+        : await window.perkos.nodes.cleanUnlinkedKnowledge(node.id, cleanup.revision)
+      if (offer === undefined) onClose()
+      else {
+        setCleanup(offer)
+        if (cleanup !== undefined) setError('The items changed. Review the updated list before removing them.')
+      }
     } catch (failure) {
       setError(reason(failure))
     } finally {
@@ -496,13 +502,22 @@ function UnlinkDialog({ node, onClose }: { node: NodeView; onClose: () => void }
   return (
     <div className="scrim" role="presentation" onKeyDown={event => { if (event.key === 'Escape' && !busy) onClose() }}>
       <div className="dialog" role="alertdialog" aria-modal="true" aria-labelledby={title}>
-        <h2 id={title}>Unlink {node.name}?</h2>
-        <p className="dialog-lead">You can keep the knowledge notes received from this computer or move them to the trash here.</p>
+        <h2 id={title}>{cleanup === undefined ? `Unlink ${node.name}?` : `${node.name} was unlinked`}</h2>
+        {cleanup === undefined ? <p className="dialog-lead">This ends the link to {node.name}.</p> : <>
+          {cleanup.notes.length > 0 && <p className="dialog-lead">Removing these notes permanently deletes their local copies.</p>}
+          <ul>
+            {cleanup.notes.map(note => <li key={`${note.scopeId}:${note.id}`}>{note.title} · {note.scope}</li>)}
+            {cleanup.syncHistory && <li>Saved sync history for {node.name}, including sync copies used only by that computer</li>}
+          </ul>
+        </>}
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
         <div className="dialog-actions">
-          <button type="button" className="ghost" disabled={busy} onClick={onClose} autoFocus>Cancel</button>
-          <button type="button" className="ghost" disabled={busy} onClick={() => void unlink(false)}>Unlink and keep notes</button>
-          <button type="button" className="danger" disabled={busy} onClick={() => void unlink(true)}>Unlink and remove notes</button>
+          <button key={cleanup === undefined ? 'cancel' : 'keep'} type="button" className="ghost" disabled={busy} onClick={onClose} autoFocus>
+            {cleanup === undefined ? 'Cancel' : 'Keep everything'}
+          </button>
+          <button key={cleanup === undefined ? 'unlink' : 'remove'} type="button" className="danger" disabled={busy} onClick={() => void confirm()}>
+            {cleanup === undefined ? 'Unlink' : 'Remove from this computer'}
+          </button>
         </div>
       </div>
     </div>

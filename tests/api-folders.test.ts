@@ -16,6 +16,7 @@ import * as projectEnv from '../src/main/core/project-env'
 import { sharedData } from './shared-data'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Terminals } from '../src/main/core/terminals'
+import { Work } from '../src/main/core/work'
 import { linkCall } from '../src/main/link-permission'
 import type { LinkPermission, ProjectFolderPreview } from '../src/shared/contract'
 
@@ -68,6 +69,24 @@ afterEach(async () => {
   await ctx.fiber.dispose()
   vi.unstubAllEnvs()
   rmSync(dataDir, { recursive: true, force: true })
+})
+
+it('lets only the local window choose or reset the work folder', async () => {
+  await ctx.plugin(Work, { dataDir })
+  const pickFolder = vi.fn(async () => site)
+  const desktop = createApi(ctx, { ...windowHost(site), pickFolder })
+  const peer = createApi(ctx, linkedComputer)
+  const selected = realpathSync(site)
+  await expect(call(peer.handlers, 'nodes.workFolder')).rejects.toThrow('on the computer itself')
+  await expect(call(peer.handlers, 'nodes.chooseWorkFolder', site)).rejects.toThrow('on the computer itself')
+  const api = buildApi(async <T>(name: string, ...args: unknown[]) => desktop.handlers[name]!(...args) as T, () => () => {})
+  await expect(api.nodes.chooseWorkFolder(site)).resolves.toMatchObject({ path: selected, available: true })
+  expect(pickFolder).toHaveBeenCalledWith(site, 'Choose a work folder')
+  await expect(api.nodes.workFolder()).resolves.toMatchObject({ path: selected })
+  pickFolder.mockClear()
+  const { defaultPath } = await api.nodes.chooseWorkFolder(null)
+  expect((await api.nodes.workFolder()).path).toBe(defaultPath)
+  expect(pickFolder).not.toHaveBeenCalled()
 })
 
 it('shares only the verified GitHub identity in an adoption and requires approval to replace it', async () => {

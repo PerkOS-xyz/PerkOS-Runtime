@@ -58,10 +58,10 @@ describe('what a paired device may do', () => {
     return { socket, ask }
   }
 
-  it('lets a new device act, and keeps the choice made on the computer', async () => {
+  it('lets a new device only look, and keeps the choice made on the computer', async () => {
     await pair({ name: 'Phone' })
     const phone = remote.status().devices[0]
-    expect(phone).toMatchObject({ name: 'Phone', scope: 'act' })
+    expect(phone).toMatchObject({ name: 'Phone', scope: 'view' })
 
     expect(remote.setScope(phone?.id ?? '', 'view').devices[0]).toMatchObject({ name: 'Phone', scope: 'view' })
     // Kept on disk: it holds after the app restarts.
@@ -77,6 +77,7 @@ describe('what a paired device may do', () => {
     expect(remote.someoneMayAct()).toBe(false)
     const token = await pair({ name: 'Phone' })
     const phone = remote.status().devices[0]?.id ?? ''
+    remote.setScope(phone, 'act')
     // Paired and not connected: nobody is there.
     expect(remote.someoneMayAct()).toBe(false)
     const acting = await connect(token)
@@ -94,6 +95,7 @@ describe('what a paired device may do', () => {
   it('ends an open connection when its limits change, and holds the new ones when the device comes back', async () => {
     const token = await pair({ name: 'Phone' })
     const phone = remote.status().devices[0]?.id ?? ''
+    remote.setScope(phone, 'act')
     const first = await connect(token)
     expect((await first.ask('remote.me')).result).toEqual({ scope: 'act' })
     expect((await first.ask('orgs.create', 'Two-Table Cafe')).error).toBeUndefined()
