@@ -15,7 +15,7 @@
  * person decides. A later write that saw the current value settles it.
  */
 import { createHash, randomUUID } from 'node:crypto'
-import type { DatabaseSync, StatementSync } from 'node:sqlite'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { TaskConflict } from '../../shared/contract'
 import { nextOwnerCounter, staleTaskWrite, TASK_LEASE } from '../../shared/routing'
@@ -835,18 +835,17 @@ export class OpLog {
     if (!idle()) return {}
     const pragma = (name: string): number => Number(Object.values(this.database.prepare(`PRAGMA ${name}`).get() ?? {})[0])
     if (pragma('auto_vacuum') !== 2) {
+      const file = this.database.location()
+      if (!file) return {}
       const bytes = pragma('page_count') * pragma('page_size')
       const limitBytes = options.maxBytes ?? VACUUM_LIMIT_BYTES
       if (bytes > limitBytes) return { skippedBytes: bytes, limitBytes }
-      const store = pragma('temp_store')
+      // Changing temp_store drops the connection's temporary tables, including the knowledge search index.
       const started = performance.now()
-      this.database.exec('PRAGMA temp_store = FILE')
-      try {
-        this.database.exec('PRAGMA auto_vacuum = INCREMENTAL')
-        this.database.exec('VACUUM')
-      } finally {
-        this.database.exec(`PRAGMA temp_store = ${Number.isInteger(store) ? store : 0}`)
-      }
+      using rewrite = new DatabaseSync(file, { timeout: pragma('busy_timeout') })
+      rewrite.exec('PRAGMA temp_store = FILE; PRAGMA auto_vacuum = INCREMENTAL; VACUUM')
+      // Read the rewritten header so the live connection sees the new auto_vacuum mode.
+      pragma('main.schema_version')
       return { vacuumMs: Math.round(performance.now() - started) }
     }
     let left = pragma('freelist_count')
