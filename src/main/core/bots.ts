@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { readAgentAccess, type AgentAccessResult } from '../../shared/agent-access'
 import { defaultAvatar, isAgentAvatar, SPARKY_AVATAR } from '../../shared/avatars'
+import { COMMAND_REFUSAL_MS } from '../../shared/command-status'
 import type { Bot, BotDraft, CommandOutcome } from '../../shared/contract'
 import { lastRunModel, readRuntimeIdentity } from '../../shared/model'
 import { copyNames } from '../../shared/sparky-proposal'
@@ -69,7 +70,7 @@ function readBot(value: unknown): Bot | undefined {
   const observedRuntime = readRuntimeIdentity(bot.observedRuntime)
   const denied = bot.commandDeniedUntil
   const commandDeniedUntil = typeof denied === 'object' && denied !== null
-    ? Object.fromEntries(Object.entries(denied).filter(([, until]) => typeof until === 'number' && Number.isFinite(until))) : {}
+    ? Object.fromEntries(Object.entries(denied).filter(([, at]) => typeof at === 'number' && Number.isFinite(at) && at + COMMAND_REFUSAL_MS > Date.now())) : {}
   const accessCheck = readAgentAccess(bot.accessCheck)
   const codexAutoEffort = runtime === 'codex' && typeof bot.codexAutoEffort === 'boolean' ? bot.codexAutoEffort : undefined
   return { id, name, role, avatar, ...(accessCheck && { accessCheck }), ...(bot.commandOutcome === 'ran' ? { commandOutcome: 'ran' as const } : {}), ...(Object.keys(commandDeniedUntil).length === 0 ? {} : { commandDeniedUntil }), ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot['effort'] === 'string' && bot['effort'] ? { effort: bot['effort'] } : {}), ...(codexAutoEffort === undefined ? {} : { codexAutoEffort }), ...(observedRuntime === undefined ? {} : { observedRuntime }), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
@@ -181,7 +182,7 @@ export class Bots extends Service {
     bot.accessCheck = result
     if (result.passed.run) {
       bot.commandOutcome = 'ran'
-      delete bot.commandDeniedUntil
+      this.clearCommandRefusal(bot, result.projectId)
     }
     this.save()
   }
@@ -190,17 +191,29 @@ export class Bots extends Service {
     const bot = this.get(id)
     if (!bot || (runtime !== undefined && bot.runtime !== runtime)) return
     if (outcome === 'ran') {
-      if (bot.commandOutcome === 'ran' && bot.commandDeniedUntil === undefined) return
+      if (!this.clearCommandRefusal(bot, projectId) && bot.commandOutcome === 'ran') return
       bot.commandOutcome = 'ran'
-      delete bot.commandDeniedUntil
     } else {
       if (outcome === undefined && bot.commandOutcome === undefined) return
       if (outcome === 'denied' && projectId !== undefined) {
-        bot.commandDeniedUntil = { ...bot.commandDeniedUntil, [projectId]: Date.now() }
+        const now = Date.now()
+        bot.commandDeniedUntil = Object.fromEntries([
+          ...Object.entries(bot.commandDeniedUntil ?? {}).filter(([, at]) => at + COMMAND_REFUSAL_MS > now),
+          [projectId, now],
+        ])
       }
       delete bot.commandOutcome
     }
     this.save()
+  }
+
+  private clearCommandRefusal(bot: Bot, projectId?: string): boolean {
+    const refusals = bot.commandDeniedUntil
+    if (refusals === undefined || (projectId !== undefined && !Object.hasOwn(refusals, projectId))) return false
+    const remaining = projectId === undefined ? {} : Object.fromEntries(Object.entries(refusals).filter(([id]) => id !== projectId))
+    if (Object.keys(remaining).length === 0) delete bot.commandDeniedUntil
+    else bot.commandDeniedUntil = remaining
+    return true
   }
 
   observe(agent: Bot, identity: NonNullable<Bot['observedRuntime']>): void {

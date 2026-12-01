@@ -241,8 +241,13 @@ export interface Project {
   /**
    * Commands the person lets the project's agents run in Ask first besides
    * the build and test ones, such as `npm run e2e`; shared by every computer.
+   * Only the commands in effect on this computer: approved here, or written here.
    */
   allow?: string[]
+  /** Commands another computer allowed that wait for this computer's person. */
+  allowWaiting?: string[]
+  /** Commands another computer allowed that this computer's person declined; kept out of effect here. */
+  allowDeclined?: string[]
   mergeSensitivePaths?: string[]
   mergeAfterApproval?: boolean
   mergeMaxLines?: number
@@ -1732,6 +1737,9 @@ export interface ComputerUpdateAnswer {
 /** The public half of a computer's X25519 key, advertised on its authenticated links. */
 export interface EncryptionPublicJwk { kty: 'OKP'; crv: 'X25519'; x: string }
 
+/** A linked computer's encryption key was replaced: when, and the short fingerprints of the old and new key. */
+export interface EncryptionKeyChange { at: number; from: string; to: string }
+
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
   fingerprint?: string
@@ -1781,6 +1789,8 @@ export interface NodeView extends ComputerVersion {
   lastSeenAt?: number
   /** Why it cannot be used now, such as when it no longer knows this computer. */
   problem?: string
+  /** The last time its encryption key was replaced. */
+  encryptionKeyChanged?: EncryptionKeyChange
   permissionEnded?: number
   /** Omitted when the connected computer does not advertise remote builder-limit changes. */
   builderLimitEditable?: boolean
@@ -2210,6 +2220,10 @@ export interface PerkosApi {
     setRouter(id: string, router: true | { here?: true; moves?: boolean; settings?: RouterSettings } | null): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
     setAllowed(id: string, commands: string[]): Promise<Project>
+    /** Put commands another computer allowed in effect on this computer, or keep them out. From this computer's window. */
+    decideAllowed(id: string, commands: string[], approved: boolean): Promise<Project>
+    /** Take commands off the shared list, on every computer. From this computer's window. */
+    removeAllowed(id: string, commands: string[]): Promise<Project>
     /**
      * Git for the project's folder. Each step is the person's: work goes on a
      * branch, and the base branch (main) is never pushed from here.

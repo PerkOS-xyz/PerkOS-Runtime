@@ -395,7 +395,7 @@ export class Coordinator extends Service {
     // Only agents the project lets build: a task given to an excluded agent or computer would wait there for good.
     const roster = this.ctx.roster.list().map(node => ({
       ...node,
-      agents: buildNodeExclusion(project, node.nodeId) !== undefined ? [] : node.agents.filter(agent => agent.sparky !== true && !cannotRunCommands(agent)
+      agents: buildNodeExclusion(project, node.nodeId) !== undefined ? [] : node.agents.filter(agent => agent.sparky !== true && !cannotRunCommands(agent, project.id)
         && buildAgentExclusion(project, node.nodeId, agent.id) === undefined && (agent.business === undefined || same(agent.business, business))
         && supportsRemoteAccess(project, node, agent.runtime, agent.accessLevels)),
     }))
