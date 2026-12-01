@@ -220,8 +220,9 @@ it('gives each step of a task its own folder in the task\'s folder and removes i
     expect(await removeTaskTemp(folder, 'task-1')).toBe(false)
     expect(existsSync(step)).toBe(true)
   })
-  expect(existsSync(step!)).toBe(false)
-  expect(taskFolderInUse(folder)).toBe(false)
+  // The step's files go in the background; its task's folder counts as in use until they are gone.
+  await expect.poll(() => existsSync(step!)).toBe(false)
+  await expect.poll(() => taskFolderInUse(folder)).toBe(false)
   expect(currentTaskStep()).toBeUndefined()
   // Only the folder whose marker names the task goes, and it leaves nothing behind.
   expect(await removeTaskTemp(folder, 'task-2')).toBe(false)

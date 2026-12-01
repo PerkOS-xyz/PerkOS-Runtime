@@ -65,8 +65,9 @@ function stepFolder(step: TaskStep): string {
  * Run one step of a task with its own temporary folder in the task's folder, removed when the step ends. The folder
  * is only made when the step asks for a temporary folder, so a step that never does needs no work disk. A step
  * of the same task already running is used as it is.
+ * @param removed - called once the step's folder is gone, or right away when the step made none.
  */
-export async function withTaskStep<T>(taskId: string, kind: TaskStepKind, taskFolder: () => string, run: () => Promise<T>): Promise<T> {
+export async function withTaskStep<T>(taskId: string, kind: TaskStepKind, taskFolder: () => string, run: () => Promise<T>, removed?: () => void): Promise<T> {
   if (currentTaskStep()?.taskId === taskId) return run()
   const step: TaskStep = { taskId, kind, taskFolder, active: true }
   try {
@@ -74,11 +75,15 @@ export async function withTaskStep<T>(taskId: string, kind: TaskStepKind, taskFo
   } finally {
     step.active = false
     const { path, parentFolder } = step
-    if (path !== undefined && parentFolder !== undefined) {
-      await removeRunTemp(path, { taskId })
-      const using = taskFoldersInUse.get(parentFolder)!
-      if (using === 1) taskFoldersInUse.delete(parentFolder)
-      else taskFoldersInUse.set(parentFolder, using - 1)
+    if (path === undefined || parentFolder === undefined) removed?.()
+    else {
+      // The step's result never waits on removing its files. Its task's folder counts as in use until they are gone.
+      void removeRunTemp(path, { taskId }).then(() => {
+        const using = taskFoldersInUse.get(parentFolder)!
+        if (using === 1) taskFoldersInUse.delete(parentFolder)
+        else taskFoldersInUse.set(parentFolder, using - 1)
+        removed?.()
+      })
     }
   }
 }

@@ -218,7 +218,7 @@ it('gives a confined command in a task step that step\'s folder on the work disk
     }))
     expect(outcome).toEqual({ kind: 'completed' })
     expect(step).toBeDefined()
-    expect(existsSync(step!)).toBe(false)
+    await expect.poll(() => existsSync(step!)).toBe(false)
     expect(dirname(resolve().env!['TMPDIR']!)).toBe(join(dir, 'data-worktrees', '.runtime', 'scratch'))
   } finally {
     await kernel.dispose()

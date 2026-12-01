@@ -1092,7 +1092,7 @@ esac`)
     expect(readFileSync(join(dir, 'turn-args'), 'utf8')).toMatch(new RegExp(`^${vendor.id === CODEX.id ? 'exec' : '-p'} --add-dir ${step} `))
     expect(readFileSync(join(dir, 'temp-env'), 'utf8').trim().split('\n')).toEqual([step, vendor.id === CLAUDE_CODE.id ? step : 'none'])
     // Neither the step's folder nor a folder in the workspace is left.
-    expect(existsSync(step)).toBe(false)
+    await expect.poll(() => existsSync(step)).toBe(false)
     expect(existsSync(join(dir, '.perkos'))).toBe(false)
 
     writeFileSync(join(dir, 'turn-args'), '')

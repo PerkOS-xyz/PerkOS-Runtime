@@ -1368,7 +1368,8 @@ export class Work extends Service {
     // A service made without its work folder, as some callers' stand-ins are, runs the step in the shared folders.
     const storage = this.workFolder as WorkFolder | undefined
     if (storage === undefined) return run()
-    return withTaskStep(taskId, kind, () => storage.taskTmp(taskId), run).finally(() => {
+    // Once the step's folder is gone, a task that ended meanwhile loses its folder too.
+    return withTaskStep(taskId, kind, () => storage.taskTmp(taskId), run, () => {
       if (this.gone()) return
       const task = this.ctx.projects.task(taskId)
       if (task === undefined || task.status === 'Done') this.clearTaskTemps(taskId)

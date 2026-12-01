@@ -412,7 +412,7 @@ it('makes a merge check for another computer in its step\'s folder of the task a
     expect(passed).toBe(true)
     expect(checkouts).toHaveLength(1)
     expect(dirname(dirname(checkouts[0]!))).toBe(taskFolder)
-    expect(existsSync(dirname(checkouts[0]!))).toBe(false)
+    await expect.poll(() => existsSync(dirname(checkouts[0]!))).toBe(false)
     expect(existsSync(taskFolder)).toBe(true)
     expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-peer-')
   } finally { releaseWorkFolderTemp(storage) }
@@ -1293,7 +1293,7 @@ it('runs a merge check in its step\'s folder of the task and keeps the warm chec
       // The checks' programs write in the step's folder inside the task's folder; that folder went with the step.
       expect(dirname(tmp!)).toBe(taskFolder)
       expect(tmp!.startsWith(join(taskFolder, 'm-'))).toBe(true)
-      expect(existsSync(tmp!)).toBe(false)
+      await expect.poll(() => existsSync(tmp!)).toBe(false)
       // The checkout the warm pool keeps is beside the task folders, never in one.
       expect(dirname(cwd)).toBe(join(disk, WORK_TMP))
     }

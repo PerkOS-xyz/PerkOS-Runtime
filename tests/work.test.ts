@@ -627,7 +627,7 @@ it('keeps the computer awake while a local reviewer works, and removes the revie
     expect(blocker.stop).not.toHaveBeenCalled()
     finish('Looks good.\nVERDICT: approve')
     await until(() => ctx.work.states().length === 0)
-    expect(existsSync(step!)).toBe(false)
+    await until(() => !existsSync(step!))
     expect(existsSync(dirname(step!))).toBe(true)
     expect(blocker.stop).toHaveBeenCalledExactlyOnceWith(4)
   } finally {
