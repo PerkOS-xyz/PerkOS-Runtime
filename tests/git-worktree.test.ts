@@ -83,6 +83,7 @@ describe('worktrees', () => {
     const restarted = new WorkFolder(data)
     const second = await worktreeAdd({ ...options, workFolder: restarted, taskId: 'b', shortId: '2' })
     expect(second.worktreePath).toBe(join(disk, 'data-worktrees', 'p', 'b'))
+    expect(sh(repo, 'worktree', 'list', '--porcelain')).not.toContain('locked PerkOS work folder')
     expect(await worktreeAdd({ ...options, workFolder: restarted, savedPath: first.worktreePath })).toEqual({ ...first, retained: true })
 
     restarted.select(null)
@@ -93,6 +94,38 @@ describe('worktrees', () => {
     await expect(worktreeAdd({ ...options, workFolder: restarted, taskId: 'b', shortId: '2' })).rejects.toThrow('work folder is unavailable')
     expect(existsSync(join(dir, 'data-worktrees', 'p', 'b'))).toBe(false)
     expect(sh(repo, 'worktree', 'list')).toContain(second.worktreePath)
+  })
+
+  it('locks checkouts on another disk and unlocks them for intentional removal', async () => {
+    mkdirSync(data)
+    const disk = join(dir, 'Other disk')
+    mkdirSync(disk)
+    otherDisks.push(disk)
+    const workFolder = new WorkFolder(data)
+    workFolder.select(disk)
+    const options = { ...taskOptions(), workFolder }
+    const first = await worktreeAdd(options)
+    const { worktreePath, branch } = first
+    const list = () => sh(repo, 'worktree', 'list', '--porcelain')
+    expect(list()).toContain('locked PerkOS work folder')
+
+    renameSync(disk, disk + '-disconnected')
+    sh(repo, 'worktree', 'prune', '--expire', 'now')
+    expect(list()).toContain(worktreePath)
+    renameSync(disk + '-disconnected', disk)
+
+    const dirty = join(worktreePath, 'draft.txt')
+    writeFileSync(dirty, 'unsaved')
+    await expect(worktreeRemove({ repoPath: repo, worktreePath })).rejects.toThrow()
+    expect(readFileSync(dirty, 'utf8')).toBe('unsaved')
+    expect(list()).toContain('locked PerkOS work folder')
+
+    rmSync(worktreePath, { recursive: true })
+    expect(await worktreeAdd({ ...options, branch, savedPath: worktreePath })).toEqual(first)
+    expect(list()).toContain('locked PerkOS work folder')
+    await expect(worktreeRemove({ repoPath: repo, worktreePath, beforeRemove: async () => true })).resolves.toBe(true)
+    expect(existsSync(worktreePath)).toBe(false)
+    expect(list()).not.toContain(worktreePath)
   })
 
   const moveToLegacy = (path: string): string => {

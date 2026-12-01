@@ -240,7 +240,10 @@ function reviewSource(task: Task): string {
 }
 
 // Persist the sharing restriction before any project or board change is published.
-type SavedProject = Project & { localWorkflow?: true; adopted?: true }
+/** `lender`: the linked computer an adopted project came from, kept on this computer only, never in the shared log. */
+type SavedProject = Project & { localWorkflow?: true; adopted?: true; lender?: string }
+
+const isNodeId = (value: unknown): value is string => typeof value === 'string' && /^[\w.:-]{1,128}$/.test(value)
 
 function readProject(value: unknown): SavedProject | undefined {
   const [id, orgId, name, goal] = ['id', 'orgId', 'name', 'goal'].map(key => text(field(value, key)))
@@ -256,6 +259,7 @@ function readProject(value: unknown): SavedProject | undefined {
     ...(folder === undefined || folder === '' ? {} : { folder }),
     ...(field(value, 'localWorkflow') === true ? { localWorkflow: true as const } : {}),
     ...(field(value, 'adopted') === true ? { adopted: true as const } : {}),
+    ...(isNodeId(field(value, 'lender')) ? { lender: field(value, 'lender') as string } : {}),
     ...(field(value, 'access') === 'full' ? { access: 'full' as const } : {}),
     createdAt,
     updatedAt: typeof updatedAt === 'number' ? updatedAt : createdAt,
@@ -279,6 +283,7 @@ export type WorkRecord = Partial<{
   checksWithout: Task['checksWithout'] | null
   mergeAgain: Task['mergeAgain'] | null
   mergeTurnOverruns: Task['mergeTurnOverruns'] | null
+  mergeTurnWait: Task['mergeTurnWait'] | null
   mergeGroup: Task['mergeGroup'] | null
   reviewRounds: number | null
   catchUps: number | null
@@ -724,7 +729,7 @@ export class Projects extends Service {
   }
 
   /** A project with its board's shared settings. */
-  private readProjectSettings({ localWorkflow: _localWorkflow, adopted: _adopted, ...saved }: SavedProject): BoardProject & { boardColumns?: BoardColumn[] } {
+  private readProjectSettings({ localWorkflow: _localWorkflow, adopted: _adopted, lender: _lender, ...saved }: SavedProject): BoardProject & { boardColumns?: BoardColumn[] } {
     const plainFolderHost = this.plainFolderHost(saved.id)
     let project: ProjectWithFolderHost = { ...saved, ...(plainFolderHost === undefined ? {} : { plainFolderHost }) }
     const columns = this.boardColumns(project.id)
@@ -886,6 +891,11 @@ export class Projects extends Service {
       })
       : undefined
     return { ...(origin === undefined ? {} : { desk: origin }), ...(team === undefined || team.length === 0 ? {} : { team }) }
+  }
+
+  /** The linked computer this adopted project came from, if it was adopted with one. See `adopt`. */
+  lender(id: string): string | undefined {
+    return this.items.find(project => project.id === id)?.lender
   }
 
   isLocalOnly(id: string): boolean {
@@ -1166,15 +1176,24 @@ export class Projects extends Service {
   }
 
   /** @param by - who set this step of the merge going, for the journal. */
-  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>, by?: Initiator, summary?: MergeSummary | null): void {
+  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>, by?: Initiator, summary?: MergeSummary | null, wait?: Task['mergeTurnWait']): void {
     if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the selected computer prepares a merge.')
     const previous = this.mergeRequest(task.projectId, task.id)
-    this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
+    const fieldsToSave = {
       ...value, mergeTurnOverruns: value.mergeTurnOverruns ?? null, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
       resumeManualMerge: value.resumeManualMerge ?? null, mergeCheckReuse: value.mergeCheckReuse ?? '',
       checksPassed: value.state === 'merged' ? value.checksPassed ?? null : null,
       mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),
-    })
+    }
+    const scope = projectScope(task.projectId)
+    if (wait !== undefined || (previous?.state === 'merging' && isMergeTurnWaiting(previous.reason)
+      && (value.state !== 'merging' || !isMergeTurnWaiting(value.reason))
+      && this.task(task.id, task.projectId)?.mergeTurnWait !== undefined)) {
+      this.ctx.oplog.writeBatch(scope, [
+        { entity: 'merge-request', id: task.id, fields: fieldsToSave },
+        { entity: TASK, id: task.id, fields: { mergeTurnWait: wait ?? null } },
+      ])
+    } else this.ctx.oplog.write(scope, 'merge-request', task.id, fieldsToSave)
     this.recordPersonWait(task.projectId, { taskId: task.id, by, decision: value.state === 'merging' ? 'approved' : value.state === 'dismissed' ? 'dismissed' : undefined })
     const log = this.ctx.get('log')
     const fields = { ...mergeJournal(task), pr: value.pr, by }
@@ -1522,10 +1541,15 @@ export class Projects extends Service {
    * the same name here, creating it when needed; its folder here is chosen here.
    * Repeat adoption preserves local settings and can bring a newer repository revision.
    * @param shared - project metadata from the source computer.
+   * @param lender - the linked computer that asked for the adoption. Only it, besides this person's own
+   *   computers, may vouch for other computers' compacted changes of the project. It is kept once saved: a
+   *   repeat adoption only fills it in for a project adopted before lenders were saved.
    * @returns the project here.
    */
-  adopt(shared: { id: string; name: string; goal?: string; business?: string; localWorkflow?: boolean; repository?: unknown; plainFolderHost?: string }): Project {
+  adopt(shared: { id: string; name: string; goal?: string; business?: string; localWorkflow?: boolean; repository?: unknown; plainFolderHost?: string },
+    lender?: string): Project {
     if (!/^[\w-]{1,64}$/.test(shared.id)) throw new Error('Invalid project id.')
+    if (lender !== undefined && (!isNodeId(lender) || lender === this.ctx.nodes.self().id)) throw new Error('Invalid lending computer.')
     if (shared.localWorkflow || this.isLocalOnly(shared.id)) throw new Error('Custom board workflows require a local project.')
     const known = this.items.find(project => project.id === shared.id)
     const business = shared.business?.trim() || this.sharedBusiness(shared.id)
@@ -1537,11 +1561,17 @@ export class Projects extends Service {
       fields.plainFolderHost = shared.plainFolderHost
     }
     if (Object.keys(fields).length > 0) this.ctx.oplog.write(projectScope(shared.id), PROJECT, shared.id, fields)
-    if (known !== undefined) return this.withBoard(known)
+    if (known !== undefined) {
+      // Only an adopted project has a lender: a link never becomes the lender of a project made here.
+      if (lender === undefined || known.lender !== undefined || known.adopted !== true) return this.withBoard(known)
+      this.change(shared.id, project => ({ ...project, lender }))
+      return this.withBoard(this.items.find(project => project.id === shared.id)!)
+    }
     const org = business === undefined ? this.ctx.orgs.defaultOrg()
       : this.ctx.orgs.list().find(item => item.name.trim().toLowerCase() === business.toLowerCase()) ?? this.ctx.orgs.create(business)
     const now = Date.now()
-    const project: SavedProject = { id: shared.id, orgId: org.id, name: cleanName(shared.name, 'project'), goal: (shared.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now, adopted: true }
+    const project: SavedProject = { id: shared.id, orgId: org.id, name: cleanName(shared.name, 'project'), goal: (shared.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now, adopted: true,
+      ...(lender === undefined ? {} : { lender }) }
     this.items.push(project)
     this.saveProjects()
     const scope = projectScope(project.id)
@@ -1752,7 +1782,7 @@ export class Projects extends Service {
       this.items[index] = current
       throw error
     }
-    const { adopted: _adopted, ...project } = next
+    const { adopted: _adopted, lender: _lender, ...project } = next
     return project
   }
 
@@ -2738,6 +2768,12 @@ export class Projects extends Service {
     else if (current.mergeChecks && ((record.pr !== undefined && record.pr !== current.pr)
       || (current.status === 'Done' && record.status !== undefined && record.status !== 'Done'))) fields.mergeChecks = null
     if (record.changeSummary !== undefined) fields['changeSummary'] = record.changeSummary?.slice(0, 600) ?? null
+    if (record.mergeTurnWait !== undefined) fields.mergeTurnWait = record.mergeTurnWait
+    else if (current.mergeTurnWait && (
+      (record.reviewNotice !== undefined && !isMergeTurnWaiting(record.reviewNotice ?? undefined))
+      || (record.status !== undefined && record.status !== 'Review')
+      || (record.dispatchState !== undefined && record.dispatchState !== 'awaiting_merge')
+    )) fields.mergeTurnWait = null
     for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'mergeCheckReuse', 'approvalBy', 'startedBy'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)

@@ -7,6 +7,7 @@ import { AutoUpdate, runUpdateCommand, updateEnabled } from './core/auto-update'
 import { checkLine } from './core/check-line'
 import { Housekeeping } from './core/housekeeping'
 import { backupDatabase } from './core/update-backup'
+import { linkGrants, sharesLog } from './link-permission'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
@@ -131,6 +132,7 @@ async function main(): Promise<void> {
   // Once a day, on an idle computer: leftover folders, dead worktrees, merged branches and old proof images.
   const housekeeping = new Housekeeping({
     dataDir,
+    workFolder: ctx.work.workFolder,
     busy: () => ctx.work.computerBusy(),
     repos: () => ctx.projects.list().flatMap(project => project.folder === undefined ? [] : [project.folder]),
     keepBranch: branch => ctx.projects.list().some(project => ctx.projects.board(project.id).some(task => task.branch === branch && task.status !== 'Done')),
@@ -146,6 +148,11 @@ async function main(): Promise<void> {
       return [...expired].filter(id => !live.has(id))
     },
     tidy: (now, dryRun) => ctx.work.tidy(now, undefined, dryRun),
+    // Compaction and the one-time rewrite of the file run on the main thread: only with no work and no live turn.
+    compact: (now, dryRun) => ctx.oplog.compact(now, dryRun, (peer, scope) => {
+      const grant = linkGrants.get(ctx.root)?.(peer)
+      return grant === undefined || sharesLog(grant, scope)
+    }, () => !ctx.work.computerBusy() && ctx.live.list().length === 0),
     log: (event, msg, data) => ctx.get('log')?.write('info', event, { msg, data }),
   })
   ctx.effect(() => housekeeping.start())
