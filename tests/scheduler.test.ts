@@ -1079,6 +1079,7 @@ it('keeps the slot wait when healthy builders are busy and every slot is taken',
     const cards = [
       ctx.projects.createTask({ projectId: project.id, name: 'Unassigned', ownerNode: ctx.nodes.self().id }),
       ctx.projects.createTask({ projectId: project.id, name: 'Assigned', agentId: refused.id }),
+      ctx.projects.createTask({ projectId: project.id, name: 'Assigned to a busy builder', agentId: healthy.id }),
     ]
     ctx.bots.saveAccessCheck(blocked.id, { at: Date.now(), folderReady: true,
       passed: { read: true, edit: false, run: true, commit: true, github: true } })
@@ -1088,14 +1089,15 @@ it('keeps the slot wait when healthy builders are busy and every slot is taken',
     expect(await ctx.scheduler.look()).toEqual([])
     const notices = () => cards.map(card => ctx.projects.task(card.id)?.waitNotice)
     const slotWait = 'Waits: every builder slot is taken (1 of 1 working)'
-    expect(notices()).toEqual([slotWait, slotWait])
+    expect(notices()).toEqual([slotWait, slotWait, slotWait])
     ctx.work.setBuilderLimit(2)
     expect(await ctx.scheduler.look()).toEqual([])
     const accessWait = 'Waiting for a builder. Edit blocked: Access check failed for editing files. Command refused: Permission to run commands was denied.'
-    expect(notices()).toEqual([accessWait, accessWait])
+    // An assigned card names only its own builder; one waiting for a busy healthy builder names none.
+    expect(notices()).toEqual([accessWait, 'Waiting for a builder. Command refused: Permission to run commands was denied.', undefined])
     ctx.work.setBuilderLimit(1)
     expect(await ctx.scheduler.look()).toEqual([])
-    expect(notices()).toEqual([slotWait, slotWait])
+    expect(notices()).toEqual([slotWait, slotWait, slotWait])
   } finally {
     await ctx.fiber.dispose()
   }

@@ -1,6 +1,7 @@
 import type { Log } from './log'
 
 export const PEER_LINK_HEADER = 'x-perkos-peer-link'
+export const BOARD_RESUME_HEADER = 'x-perkos-board-resume'
 
 export type LinkEnd = 'closed' | 'stopped' | 'silence' | 'socket-error' | 'revoked' | 'session-restarted'
 

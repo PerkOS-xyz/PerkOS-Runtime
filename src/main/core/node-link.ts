@@ -8,13 +8,13 @@ import { applyBoardEvent, BOARD_VERSION, type BoardSnapshot } from '../../shared
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { request } from 'node:https'
-import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, encryptionPublicJwk, publicJwk, signedBy, thumbprintOf, type PublicJwk } from './node-key'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, publicJwk, signedBy, thumbprintOf, type EncryptionKeyRefusal, type PublicJwk } from './node-key'
 import { LINK_ENDED, type EndDelivery } from './link-ended'
 import { WebSocket } from 'ws'
 import type { CoreEvent, EncryptionPublicJwk } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
 import { heartbeatExpired, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_LAG_ALLOWANCE_MS, linkedTimeout } from '../../shared/linked-timeout'
-import { linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
+import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
 import { timed } from './perf'
 import { readJson, writeJson } from './store'
 import { MAIN_TEST_CALL, MAIN_TEST_RUN_MS } from './main-test-call'
@@ -61,7 +61,12 @@ export interface LinkOptions {
   /** Remember a verified key when the socket opens. */
   learnKey?: (key: PublicJwk) => void
   encryptionKey?: () => EncryptionPublicJwk | undefined
-  learnEncryptionKey?: (key: EncryptionPublicJwk) => void
+  /** This computer's encryption key signed with its identity key, sent with the key. */
+  encryptionKeySignature?: () => string | undefined
+  /** Save the other computer's encryption key; `unsigned` when an older computer sent it with no signature. */
+  learnEncryptionKey?: (key: EncryptionPublicJwk, unsigned: boolean) => void
+  /** The other computer sent an encryption key whose signature cannot be checked or does not check. */
+  refuseEncryptionKey?: (key: EncryptionPublicJwk, reason: EncryptionKeyRefusal) => void
   pin?: () => { key?: PublicJwk; tlsRequired?: boolean; tlsPort?: number }
   requireTls?: (port: number) => void
   retryMinMs?: number
@@ -75,12 +80,13 @@ export interface LinkOptions {
 interface Message {
   seq?: number
   event?: CoreEvent
-  peerLink?: { version?: string; at?: number; queuedCalls?: boolean; encryptionKey?: unknown }
+  peerLink?: { version?: string; at?: number; queuedCalls?: boolean; encryptionKey?: unknown; encryptionKeySignature?: unknown }
   eventChunk?: string
   lastChunk?: boolean
   permissionEnded?: number | null
   linkEnded?: unknown
   hello?: { seq: number; boot?: string }
+  boardResume?: string[]
   reset?: boolean
   boot?: string
   tick?: number
@@ -384,7 +390,7 @@ export class NodeLink {
     const startedAt = Date.now()
     const started = performance.now()
     const socket = new WebSocket(target, { agent, handshakeTimeout: 15_000,
-      headers: { [PEER_LINK_HEADER]: '1', [LINK_EVENT_CHUNKS]: '1' }, allowSynchronousEvents: false })
+      headers: { [PEER_LINK_HEADER]: '1', [LINK_EVENT_CHUNKS]: '1', [BOARD_RESUME_HEADER]: '1' }, allowSynchronousEvents: false })
     this.socket = socket
     let reason: LinkEnd | undefined
     let reported = false
@@ -431,20 +437,32 @@ export class NodeLink {
     })
     let chunks: string[] = []
     let chunkChars = 0
+    let sentBoardPositions = false
     socket.on('message', raw => {
       if (this.socket !== socket) return
       this.heard = performance.now()
       const handshake = (data: Message): void => {
+        if (!sentBoardPositions && Array.isArray(data.boardResume) && (data.hello !== undefined || data.reset === true)) {
+          sentBoardPositions = true
+          // Share changes have already been applied. Board revisions are independent of the event cursor.
+          const shared = new Set(data.boardResume)
+          for (const id of this.boards.keys()) if (!shared.has(id)) this.boards.delete(id)
+          const boardPositions = [...this.boards.values()].flatMap(({ projectId, epoch, revision }) =>
+            epoch === undefined || revision === undefined ? [] : [[projectId, epoch, revision]])
+          socket.send(JSON.stringify({ boardPositions }))
+        }
         if (reported) return
         const peer = data.peerLink
         if (peer != null && typeof peer === 'object') {
           this.callQueueSupported = peer.queuedCalls === true
           const at = Date.now()
-          // The socket authenticates the advertisement with the pinned signing key.
+          // The socket is pinned to the other computer's identity key, which also signs its encryption key.
           const encryptionKey = agent === undefined ? undefined : this.options.encryptionKey?.()
-          const offered = agent === undefined ? undefined : encryptionPublicJwk(peer.encryptionKey)
-          if (offered !== undefined) this.options.learnEncryptionKey?.(offered)
-          socket.send(JSON.stringify({ peerLinkAck: { at, version: this.options.version?.(), encryptionKey } }))
+          const encryptionKeySignature = encryptionKey === undefined ? undefined : this.options.encryptionKeySignature?.()
+          const offered = agent === undefined ? undefined : offeredEncryptionKey(peer.encryptionKey, peer.encryptionKeySignature, key)
+          if (offered?.refused !== undefined) this.options.refuseEncryptionKey?.(offered.key, offered.refused)
+          else if (offered !== undefined) this.options.learnEncryptionKey?.(offered.key, offered.unsigned === true)
+          socket.send(JSON.stringify({ peerLinkAck: { at, version: this.options.version?.(), encryptionKey, encryptionKeySignature } }))
           connected(linkHandshake(peer.version, peer.at, startedAt, performance.now() - started))
         } else if (data.hello !== undefined || data.reset === true) connected()
       }
@@ -503,6 +521,7 @@ export class NodeLink {
       return
     }
     if (data.linkEnded !== undefined && this.on.ended?.(data.linkEnded, 'told-now')) return
+    if (data.reset === true && (!Array.isArray(data.boardResume) || data.boot !== this.boot)) this.boards.clear()
     handshake(data)
     if (data.permissionEnded === null || (typeof data.permissionEnded === 'number' && Number.isFinite(new Date(data.permissionEnded).getTime()))) {
       this.on.permissionEnded?.(data.permissionEnded)
@@ -511,7 +530,6 @@ export class NodeLink {
     if (data.reset === true) {
       this.lastSeq = data.seq ?? 0
       this.boot = data.boot
-      this.boards.clear()
       this.on.reset()
       this.savePosition()
       return

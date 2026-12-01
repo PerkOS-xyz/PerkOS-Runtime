@@ -4,11 +4,12 @@ import type { Bot, Project, Task } from '../../../shared/contract'
 import { agentAccessBlock } from '../../../shared/agent-access'
 import { buildAccessNotice } from '../../../shared/command-status'
 import { reviewHold } from '../../../shared/review-limit'
-import { buildAgentExclusion, buildNodeExclusion, neverStarted, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, ROUTING_VERSION, taskLeaseExpired, type RouterStatus } from '../../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, isQueuedForRouting, neverStarted, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, routingDecisionText, ROUTING_VERSION, taskLeaseExpired, type RouterStatus } from '../../../shared/routing'
 import { waitingForTask } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
 import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
-import type { BoardPass } from '../../core/projects'
+import { builderTargetLimit } from '../../core/capacity'
+import { isFolderWait, type BoardPass } from '../../core/projects'
 import { localRuntimeAccess, projectBuilders } from '../../core/runtime'
 import type { RouterLook } from './look'
 
@@ -42,6 +43,7 @@ type ReclaimOwner = { nodeId: string; name: string; at: number } | { nodeId: str
 export function journalHandover(ctx: Context, taskId: string, task: Task | undefined, to: string | undefined, rule: string | undefined, reason: string, moved: boolean): void {
   ctx.get('log')?.write('info', moved ? 'router.handed_over' : 'router.handover_refused', {
     taskId, taskCode: task?.code, projectId: task?.projectId,
+    ...(moved && rule !== undefined ? { msg: routingDecisionText(rule, reason) } : {}),
     data: { task: taskId, from: task?.ownerNode ?? ctx.nodes.self().id, to, rule, reason },
   })
 }
@@ -157,8 +159,17 @@ export class RouterHand extends Service {
     return pickBuilder((eligible === undefined ? candidates : candidates.filter(eligible)).map(bot => this.builder(bot)))
   }
 
-  handover(taskId: string, to: HandoverTarget, why: HandoverWhy): HandoverResult {
+  handover(taskId: string, to: HandoverTarget, why: HandoverWhy): HandoverResult | Promise<HandoverResult> {
+    const task = this.ctx.projects.task(taskId)
+    if (why.rule !== 'placed' && task?.ownerNode === this.ctx.nodes.self().id && isQueuedForRouting(task) && this.hasWorkAhead(task)) {
+      return this.ctx.work.canRebalance(task, 'queued').then(clean => this.moveTask(taskId, to, why, undefined, clean ? task : undefined))
+    }
     return this.moveTask(taskId, to, why)
+  }
+
+  private hasWorkAhead(task: Task): boolean {
+    return this.ctx.work.states().some(run => run.agentId === task.agentId && run.taskId !== task.id
+      && (run.state === 'working' || !isFolderWait(run.text)))
   }
 
   /** The local project router can reclaim an unstarted task after a linked owner goes silent. */
@@ -170,7 +181,7 @@ export class RouterHand extends Service {
     return this.moveTask(taskId, to, why, owner)
   }
 
-  private moveTask(taskId: string, to: HandoverTarget, why: HandoverWhy, reclaim?: ReclaimOwner): HandoverResult {
+  private moveTask(taskId: string, to: HandoverTarget, why: HandoverWhy, reclaim?: ReclaimOwner, checkedQueue?: Task): HandoverResult {
     const { brakes, bots, nodes, projects, work } = this.ctx
     const self = nodes.self()
     const task = projects.task(taskId)
@@ -224,12 +235,19 @@ export class RouterHand extends Service {
     if (project.rebalanceWaiting === false) return refuse('moving waiting tasks is off')
     const at = Date.now()
     const route = task.route
+    const queued = isQueuedForRouting(task)
     if (!expired) {
-      if (task.status !== 'Backlog' || task.dispatchState !== undefined) return refuse('not waiting in Backlog')
+      if (queued ? !this.hasWorkAhead(task) : task.status !== 'Backlog' || task.dispatchState !== undefined) {
+        return refuse('not waiting in Backlog')
+      }
       if (waitingForTask(task, id => projects.task(id, project.id)).length > 0) return refuse('waiting for a parent')
       if (task.pin !== undefined) return refuse('pinned')
       if (task.placement !== undefined) return refuse('awaiting placement')
-      if (!neverStarted(task) || !work.canRebalance(task)) return refuse('started before')
+      if (queued) {
+        if (checkedQueue !== task || work.states().some(run => run.taskId === taskId && run.state === 'working')) {
+          return refuse('queued task started or its folder was not verified clean')
+        }
+      } else if (!neverStarted(task) || !work.canRebalance(task)) return refuse('started before')
       if ((route?.moves ?? 0) >= 2) return refuse('moved twice')
       if (route !== undefined && at - route.at <= 300_000) return refuse('moved lately')
     }
@@ -264,7 +282,7 @@ export class RouterHand extends Service {
       ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName,
       rebalanceNotice: ownerless ? `Assigned to ${where}: ${why.text}` : `Moved from ${fromName} to ${where}: ${why.text}`,
       route: { moves: (route?.moves ?? 0) + 1, at, runtime, last: [...(route?.last ?? []), move].slice(-3) },
-      ...(expired ? { recoverStarted: true } : {}),
+      ...(expired || queued ? { recoverStarted: true } : {}),
     })
     journalHandover(this.ctx, taskId, task, to.ownerNode, why.rule, why.text, true)
     return { moved: true }
@@ -292,6 +310,13 @@ export class RouterHand extends Service {
     const bots = this.ctx.bots.list()
     const byBusiness = new Map(this.ctx.orgs.list().map(org => [org.id, buildersFor(bots, org.id).candidates.map(bot => bot.id)]))
     const builderIds = new Set([...byBusiness.values()].flat())
+    const assigned = new Set<string>()
+    const workAhead = new Set<string>()
+    for (const run of work.states()) {
+      if (run.state === 'queued' && isFolderWait(run.text)) continue
+      if (run.state === 'working' || assigned.has(run.agentId)) workAhead.add(run.agentId)
+      assigned.add(run.agentId)
+    }
     const builders = bots.filter(bot => builderIds.has(bot.id)).map(bot => this.builder(bot))
     const hasAccessFailure = builders.some(bot => bot.buildAccessNotice !== undefined)
 
@@ -305,12 +330,15 @@ export class RouterHand extends Service {
       updatePending: self.updatePending === true,
       takes: this.takes,
       limit,
+      targetLimit: setting === undefined ? limit : builderTargetLimit(setting, cores),
       builderSetting: setting,
       ...(load === undefined ? {} : { builderLoad: { load, cores } }),
       ...(hold === undefined ? {} : { hold }),
       working: running,
       queued,
       ...(latest == null ? {} : { load: { cpuBusy: latest.cpuBusy, at: latest.at } }),
+      ...(latest == null ? {} : { memory: { freePercent: latest.memoryFreePercent, swapUsedPercent: latest.swapUsedPercent, at: latest.at } }),
+      workAhead: [...workAhead].filter(id => builderIds.has(id)),
       builders,
       projects: Object.fromEntries(Array.from(snapshot.values(), ({ project, tasks }) => {
         const { candidates, accessFailures } = projectBuilders(this.ctx, project, true)

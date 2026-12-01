@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -27,11 +27,16 @@ it('launches Codex reviews with read-only access even when the workspace grants 
     modelCatalog: async () => [],
     account: async () => ({ signedIn: true, detail: '', models: [], defaultModel: '' }),
   }
-  const dir = mkdtempSync(join(tmpdir(), 'perkos-codex-review-'))
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-codex-review-')))
+  const data = join(dir, 'Runtime [Data]')
+  const workspace = join(dir, 'checkout')
+  const legacy = join(data, 'worktrees', 'project', 'task')
   try {
-    writeFileSync(join(dir, 'subscriptions.json'), JSON.stringify({ connected: ['codex'] }))
+    mkdirSync(workspace)
+    mkdirSync(legacy, { recursive: true })
+    writeFileSync(join(data, 'subscriptions.json'), JSON.stringify({ connected: ['codex'] }))
     await ctx.plugin(Runtimes)
-    await ctx.plugin(subscriptions, { dataDir: dir, vendors: [vendor] })
+    await ctx.plugin(subscriptions, { dataDir: data, vendors: [vendor] })
     const runtime = ctx.runtimes.get('codex')!
     const request: RuntimeChatRequest = {
       bot: { id: 'reviewer', name: 'Reviewer', role: 'reviewer', runtime: 'codex', model: 'test-model', instructions: 'Review the change.', createdAt: 0 },
@@ -39,34 +44,37 @@ it('launches Codex reviews with read-only access even when the workspace grants 
       cliVersion: '1.0.0',
       messages: [{ role: 'user', content: 'Task diff', at: 0 }],
       signal: new AbortController().signal,
-      workspace: { folder: dir, access: 'full' },
+      workspace: { folder: workspace, access: 'full' },
     }
 
     const chunks = []
     for await (const chunk of runtime.chat({ ...request, reviewOnly: true })) chunks.push(chunk)
     const [binary, args, options] = vi.mocked(cliLines).mock.lastCall!
     expect(binary).toBe('/fake/codex')
-    expect(args.slice(args.indexOf('--sandbox'), args.indexOf('--sandbox') + 2)).toEqual(['--sandbox', 'read-only'])
+    expect(args).toContain('default_permissions="perkos-data"')
+    expect(args).toContain('permissions.perkos-data.extends=":read-only"')
+    const deny = `${JSON.stringify(data)} = { "." = "deny" }`
+    expect(args).toContain(`permissions.perkos-data.filesystem={ ${deny} }`)
     expect(args).toContain('approval_policy="never"')
     expect(args).not.toContain('--dangerously-bypass-approvals-and-sandbox')
-    expect(options).toMatchObject({ cwd: dir, input: expect.stringContaining('Task diff') })
+    expect(options).toMatchObject({ cwd: workspace, input: expect.stringContaining('Task diff') })
     expect(chunks).toContainEqual({ type: 'text', delta: 'VERDICT: approve' })
 
     for await (const _ of runtime.chat(request)) { /* drain the turn */ }
     const fullArgs = vi.mocked(cliLines).mock.lastCall![1]
-    expect(fullArgs).toContain('--dangerously-bypass-approvals-and-sandbox')
-    expect(fullArgs).not.toContain('--sandbox')
+    expect(fullArgs).toContain(`permissions.perkos-data.filesystem={ ${deny}, ":root" = "write" }`)
+    expect(fullArgs).not.toContain('--dangerously-bypass-approvals-and-sandbox')
 
-    for await (const _ of runtime.chat({ ...request, workspace: { folder: dir, access: 'ask' } })) { /* drain the turn */ }
+    for await (const _ of runtime.chat({ ...request, workspace: { folder: legacy, access: 'ask' } })) { /* drain the turn */ }
     const askArgs = vi.mocked(cliLines).mock.lastCall![1]
-    expect(askArgs.slice(askArgs.indexOf('--sandbox'), askArgs.indexOf('--sandbox') + 2)).toEqual(['--sandbox', 'workspace-write'])
+    expect(askArgs).toContain('permissions.perkos-data.extends=":workspace"')
+    expect(askArgs).toContain(`permissions.perkos-data.filesystem={ ${deny}, ":slash_tmp" = "read", ${JSON.stringify(legacy)} = { "." = "write" } }`)
     expect(askArgs).not.toContain('--dangerously-bypass-approvals-and-sandbox')
 
     const { workspace: _workspace, ...plainChat } = request
     for await (const _ of runtime.chat(plainChat)) { /* drain the turn */ }
     const chatArgs = vi.mocked(cliLines).mock.lastCall![1]
-    expect(chatArgs.slice(chatArgs.indexOf('--sandbox'), chatArgs.indexOf('--sandbox') + 2)).toEqual(['--sandbox', 'read-only'])
-    expect(chatArgs).not.toContain('approval_policy="never"')
+    expect(chatArgs).toContain('permissions.perkos-data.extends=":read-only"')
   } finally {
     await ctx.fiber.dispose()
     rmSync(dir, { recursive: true, force: true })

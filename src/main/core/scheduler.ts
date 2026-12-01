@@ -573,18 +573,19 @@ export class Scheduler extends Service {
             continue
           }
           const assigned = this.ctx.work.assignedAgent(current, project)
-          const accessWait = hasSlot && team?.accessWait !== undefined
+          // Only an unassigned task waits on the whole team; an assigned one waits on its own builder.
+          const accessWait = assigned === undefined && hasSlot && team?.accessWait !== undefined
             && !team.candidates.some(bot => !taken.has(bot.id) && !this.ctx.work.busy(bot.id)) ? team.accessWait : undefined
           const assignedBot = this.ctx.bots.get(assigned ?? '')
           const blocked = buildAccessNotice(assignedBot, project.id)
           if (assignedBot !== undefined && blocked !== undefined) {
             if (hasSlot) {
-              const reason = accessWait ?? `Waiting for a builder. ${assignedBot.name}: ${blocked}`
+              const reason = `Waiting for a builder. ${assignedBot.name}: ${blocked}`
               if (notice(task) !== reason) wait(task, reason)
             }
             continue
           }
-          if (assigned === undefined && accessWait !== undefined) {
+          if (accessWait !== undefined) {
             if (notice(task) !== accessWait) wait(task, accessWait)
             continue
           }
@@ -598,9 +599,7 @@ export class Scheduler extends Service {
           const agent = this.ctx.bots.get(agentId ?? '')
           if (cannotRunCommands(agent, project.id)) continue
           if (agentId === undefined || taken.has(agentId) || this.ctx.work.busy(agentId)) {
-            if (accessWait !== undefined) {
-              if (notice(picked) !== accessWait) wait(picked, accessWait)
-            } else if (hasSlot && notice(picked) !== undefined && notice(picked) !== NO_BUILDER
+            if (hasSlot && notice(picked) !== undefined && notice(picked) !== NO_BUILDER
               && notice(picked) !== NO_ACCESS_BUILDER) wait(picked, null)
             this.ctx.work.noteReady(task, 'no-free-agent', findParent)
             if (agentId === undefined) continue

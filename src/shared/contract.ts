@@ -114,6 +114,8 @@ export interface Bot {
   runtime: string
   /** Model id inside that runtime; empty means the runtime's default. */
   model: string
+  /** Computed for the agent list on the computer that owns this agent. */
+  routeClass?: RouteClass
   /** Preferred reasoning level; applied only when the selected model advertises levels. */
   effort?: string
   /** Let Runtime choose native reasoning effort for Codex builds. */
@@ -239,8 +241,13 @@ export interface Project {
   /**
    * Commands the person lets the project's agents run in Ask first besides
    * the build and test ones, such as `npm run e2e`; shared by every computer.
+   * Only the commands in effect on this computer: approved here, or written here.
    */
   allow?: string[]
+  /** Commands another computer allowed that wait for this computer's person. */
+  allowWaiting?: string[]
+  /** Commands another computer allowed that this computer's person declined; kept out of effect here. */
+  allowDeclined?: string[]
   mergeSensitivePaths?: string[]
   mergeAfterApproval?: boolean
   mergeMaxLines?: number
@@ -773,6 +780,7 @@ export interface Task {
   failures?: number
   /** Shared review rounds, written by the reviewing computer, displayed on this task. */
   mergeTurn?: { startedAt: number; expiresAt: number; computer: string }
+  mergeTurnWait?: { since: number; holder?: string; holderSince?: number }
   mergeTurnOverruns?: MergeTurnOverruns
   mergeGroup?: MergeGroup
   mergeRequest?: { sensitiveApprovals?: string[]; mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
@@ -917,6 +925,12 @@ export interface KnowledgeNoteView {
 /** One note with its text. */
 export interface KnowledgeNote extends KnowledgeNoteView {
   body: string
+}
+
+export interface NodeUnlinkCleanup {
+  notes: Array<{ id: string; scopeId: string; scope: string; title: string }>
+  syncHistory: boolean
+  revision: string
 }
 
 /** A note to write: a new one, or the one with this id. */
@@ -1266,7 +1280,7 @@ export interface Profile {
 }
 
 /** Fields a person sets when creating or editing a bot. */
-export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck'>
+export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck' | 'routeClass'>
 
 /** Whether a runtime can answer now. */
 export type RuntimeState = 'unavailable' | 'needs-setup' | 'busy' | 'ready'
@@ -1356,8 +1370,15 @@ export interface RuntimeModel {
   effortLevels?: string[]
 }
 
+/** User-key providers and PerkOS LLM belong to paid-api, including user-key providers with a free tier. */
+export type RouteClass = 'local' | 'own-vendor' | 'paid-api' | 'free'
+
 /** What the screen shows about a runtime. Every runtime names itself. */
 export interface RuntimeStatus {
+  /** The only class the default choice can route to, including fallbacks. Omitted when unknown. */
+  routeClass?: RouteClass
+  /** The only class each provider/model choice can route to, including fallbacks when disconnected. */
+  providerRouteClasses?: Record<string, RouteClass>
   /** Project access levels this runtime supports for builds. */
   accessLevels?: readonly AccessMode[]
   /** Agents on this runtime can work in a folder with tools. */
@@ -1560,6 +1581,8 @@ export interface HealthHousekeeping {
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
+  /** Where this computer puts new task folders, and how many older folders still sit inside app data. */
+  taskFolders?: { root: string; data: string; insideData: number }
   mainThreadWarnings?: import('./main-thread').MainThreadWarning[]
   /** This computer's survived errors of the last 24 hours, the latest first. */
   errors?: HealthError[]
@@ -1715,6 +1738,9 @@ export interface ComputerUpdateAnswer {
 /** The public half of a computer's X25519 key, advertised on its authenticated links. */
 export interface EncryptionPublicJwk { kty: 'OKP'; crv: 'X25519'; x: string }
 
+/** A linked computer's encryption key was replaced: when, and the short fingerprints of the old and new key. */
+export interface EncryptionKeyChange { at: number; from: string; to: string }
+
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
   fingerprint?: string
@@ -1764,6 +1790,8 @@ export interface NodeView extends ComputerVersion {
   lastSeenAt?: number
   /** Why it cannot be used now, such as when it no longer knows this computer. */
   problem?: string
+  /** The last time its encryption key was replaced. */
+  encryptionKeyChanged?: EncryptionKeyChange
   permissionEnded?: number
   /** Omitted when the connected computer does not advertise remote builder-limit changes. */
   builderLimitEditable?: boolean
@@ -1943,6 +1971,8 @@ export interface NodeWorkLoad {
 
 export interface NodeDiskUsage {
   worktreesBytes: number
+  /** Older computers report the size only. */
+  worktrees?: number
   databaseBytes: number
   backupsBytes: number
   temporaryBytes: number
@@ -1955,6 +1985,11 @@ export interface NodeDiskReading {
   /** Latest measured local footprint of the app's data and copies. */
   diskUsage?: NodeDiskUsage
 }
+
+export type NodeCleanup =
+  | { status: 'running' }
+  | { status: 'failed' }
+  | { status: 'done' | 'busy'; freedBytes?: number }
 
 export interface DiskAlert {
   nodeId: string
@@ -2105,6 +2140,9 @@ export interface PerkosApi {
     list(): Promise<RuntimeStatus[]>
     act(runtimeId: string, actionId: string): Promise<void>
     refresh(): Promise<void>
+    trustedRoutes(): Promise<RouteClass[]>
+    /** Only this computer's own window can change its trust settings. */
+    setTrustedRoute(route: RouteClass, trusted: boolean): Promise<RouteClass[]>
   }
   orgs: {
     list(): Promise<{ orgs: Org[]; activeOrgId: string }>
@@ -2190,6 +2228,10 @@ export interface PerkosApi {
     setRouter(id: string, router: true | { here?: true; moves?: boolean; settings?: RouterSettings } | null): Promise<Project>
     setReview(id: string, review: 'person' | 'reviewer'): Promise<Project>
     setAllowed(id: string, commands: string[]): Promise<Project>
+    /** Put commands another computer allowed in effect on this computer, or keep them out. From this computer's window. */
+    decideAllowed(id: string, commands: string[], approved: boolean): Promise<Project>
+    /** Take commands off the shared list, on every computer. From this computer's window. */
+    removeAllowed(id: string, commands: string[]): Promise<Project>
     /**
      * Git for the project's folder. Each step is the person's: work goes on a
      * branch, and the base branch (main) is never pushed from here.
@@ -2455,6 +2497,8 @@ export interface PerkosApi {
     builderStatus(): Promise<BuilderStatus>
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
+    cleanUp(): Promise<NodeCleanup>
+    cleanupStatus(): Promise<NodeCleanup | null>
     workFolder(): Promise<WorkFolderStatus>
     chooseWorkFolder(disk: string | null): Promise<WorkFolderStatus>
     list(): Promise<NodeView[]>
@@ -2466,7 +2510,9 @@ export interface PerkosApi {
     link(address: string, code: string, accountComputerId?: string): Promise<LinkWaiting>
     finishLink(id: string): Promise<NodeView | undefined>
     cancelLink(id: string): Promise<boolean>
-    unlink(nodeId: string, removeNotes?: boolean): Promise<void>
+    unlink(nodeId: string): Promise<NodeUnlinkCleanup | undefined>
+    /** Remove the displayed local copies and sync history, or return a fresh offer if they changed. */
+    cleanUnlinkedKnowledge(nodeId: string, revision: string): Promise<NodeUnlinkCleanup | undefined>
     /** Call a linked computer's API. While it is unreachable, reads answer from what was saved. */
     call<T>(nodeId: string, method: string, args?: unknown[]): Promise<T>
     /** Write to one of its agents: the message is kept here and goes once, as soon as that computer can take it. */

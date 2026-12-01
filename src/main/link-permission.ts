@@ -43,6 +43,13 @@ function field(value: unknown, key: string): unknown {
 // RemoteAccess starts before the core services and owns the on-disk grants.
 export const linkGrants = new WeakMap<Context, (nodeId: string) => LinkPermission | undefined>()
 
+export const REACH_NEEDS_WINDOW = 'Confirm this change in the PerkOS window on the affected computer.'
+
+export interface LinkReachChange {
+  summary: string
+  detail?: string
+}
+
 function visibleBots(permission: LinkPermission, bots: Bot[]): Bot[] {
   return bots.filter(bot => includesId(permission.agents, bot.id)).map(bot => {
     if (permission.projects === 'all' || bot.commandDeniedUntil === undefined) return bot
@@ -220,6 +227,7 @@ type CallRule = { action: string; allowed: boolean; filter?: (result: unknown) =
 
 /** Authorize the actual call before selecting handlers based on the caller's identity. */
 export function linkCall(ctx: Context, permission: LinkPermission, method: string, args: unknown[], ended = permissionEnd(permission)): CallRule {
+  if (method === 'nodes.cleanUp') return { action: 'clean up this computer', allowed: false }
   if (method === 'tasks.confirmSplit') return { action: approve, allowed: false }
   const action = PERSON_APPROVALS.has(method) ? approve : byMethod.get(method)
     ?? (VIEW_CALLS.has(method) || unscoped.has(method) || syncReads.has(method) ? see : settings)
