@@ -155,7 +155,8 @@ async function computer(options: { wallet?: string; serve?: boolean; dataDir?: s
   const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
-  await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 }, ownedCheckMs: 200 })
+  // These fixtures use real servers, which send heartbeats every 10 seconds.
+  await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150 }, ownedCheckMs: 200 })
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
   await ctx.plugin(Chats, { dataDir })
@@ -224,35 +225,40 @@ it('introduces two own computers that dialed the same computer once each approve
   await linkComputers(studio.ctx.nodes, laptop.remote!, true)
   await linkComputers(mini.ctx.nodes, laptop.remote!, true)
   const linked = (id: string) => mini.ctx.nodes.list().some(node => node.id === id && node.state === 'online')
-  // Same account or not, nothing links before the person at each of the two approved it there.
-  // Mini would dial Studio, so its window answers first; then Studio's, before it lets Mini in.
-  for (const [remote, newcomer] of [[mini.remote!, studioId], [studio.remote!, miniId]] as const) {
-    await until(() => remote.linkRequests().length > 0, 8000)
-    expect(linked(studioId)).toBe(false)
-    expect(remote.linkRequests()).toMatchObject([{ nodeId: newcomer, introducedBy: { id: laptopId }, permissionSource: 'introduction' }])
-    expect(remote.approveLink(remote.linkRequests()[0]!.id, '')).toBe(true)
+  const deadline = { timeout: 8000 }
+  const approveIntroductions = async (introducer: Computer) => {
+    // Mini approves the dial first. Studio approves before it lets Mini in.
+    for (const [remote, newcomer] of [[mini.remote!, studioId], [studio.remote!, miniId]] as const) {
+      const request = await vi.waitFor(() => {
+        const requests = remote.linkRequests()
+        expect(requests).toMatchObject([{ nodeId: newcomer, introducedBy: { id: laptopId }, permissionSource: 'introduction' }])
+        return requests[0]!
+      }, deadline)
+      expect(linked(studioId)).toBe(false)
+      expect(remote.approveLink(request.id, '')).toBe(true)
+    }
+    await vi.waitFor(() => {
+      expect(linked(studioId)).toBe(true)
+      expect(linked(laptopId)).toBe(true)
+      expect(introducer.ctx.nodes.self().missingOwnedLinks).toBeUndefined()
+    }, deadline)
   }
-  await until(() => linked(studioId) && linked(laptopId), 8000)
-  await until(() => laptop.ctx.nodes.self().missingOwnedLinks === undefined)
+  await approveIntroductions(laptop)
   expect(letIn(studio)).toMatchObject([{ nodeId: miniId, account: { deviceId: mini.ctx.account.device()?.deviceId } }])
   expect(JSON.parse(readFileSync(join(mini.dataDir, 'nodes.json'), 'utf8'))).toContainEqual(
     expect.objectContaining({ id: studioId, account: { deviceId: studio.ctx.account.device()?.deviceId, checkedAt: expect.any(Number) } }),
   )
-
   await laptop.remote!.dispose()
   await laptop.ctx.fiber.dispose()
+  await vi.waitFor(() => expect(linked(laptopId)).toBe(false), deadline)
   expect(linked(studioId)).toBe(true)
-  await mini.ctx.nodes.unlink(studioId)
+  expect(await mini.ctx.nodes.unlink(studioId)).toBe(true)
   expect(linked(studioId)).toBe(false)
+  // Wait for Studio to receive the signed unlink and remove its grant before restarting the introducer.
+  await vi.waitFor(() => expect(letIn(studio)).toEqual([]), deadline)
   const restarted = await computer({ dataDir: laptop.dataDir, port: laptop.port, serve: true })
   // The approval ended with the link: the repair asks both windows again.
-  await until(() => {
-    for (const remote of [studio.remote!, mini.remote!]) {
-      for (const request of remote.linkRequests()) if (request.introducedBy?.id === laptopId) remote.approveLink(request.id, '')
-    }
-    return linked(studioId) && linked(laptopId)
-  }, 8000)
-  await until(() => restarted.ctx.nodes.self().missingOwnedLinks === undefined)
+  await approveIntroductions(restarted)
   takeOut(mini)
   await studio.ctx.account.checkLinks()
   expect(letIn(studio)).toEqual([])
