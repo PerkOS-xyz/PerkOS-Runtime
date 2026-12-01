@@ -8,7 +8,7 @@ import { git, removeMergedTaskBranch } from './git'
 const DAY_MS = 24 * 60 * 60_000
 const FIRST_MS = 2 * 60_000
 const CHECK_MS = 10 * 60_000
-const TEMPORARY = /^perkos-(update|merge|merge-group|train-push)-/
+const TEMPORARY = /^perkos-/
 
 /** What one sweep removed, or would remove when it only reports. */
 export interface HousekeepingResult {

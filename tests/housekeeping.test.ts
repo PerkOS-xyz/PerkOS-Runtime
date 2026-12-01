@@ -45,8 +45,9 @@ beforeEach(() => {
   mkdirSync(join(temp, 'perkos-update-old'))
   mkdirSync(join(temp, 'perkos-merge-new'))
   mkdirSync(join(temp, 'perkos-merge-group-open'))
+  for (const kind of KINDS) mkdirSync(join(temp, `perkos-${kind}-old`))
   mkdirSync(join(temp, 'unrelated'))
-  for (const name of ['perkos-update-old', 'perkos-merge-group-open', 'unrelated']) age(join(temp, name), 2)
+  for (const name of ['perkos-update-old', 'perkos-merge-group-open', 'unrelated', ...KINDS.map(kind => `perkos-${kind}-old`)]) age(join(temp, name), 2)
   mkdirSync(join(data, 'proof-images'))
   writeFileSync(join(data, 'proof-images', `${'a'.repeat(64)}.png`), 'x')
 })
@@ -63,11 +64,13 @@ function make(over: Partial<HousekeepingOptions> = {}, state = { now: Date.now()
   return { housekeeping, log, tidy, state }
 }
 
+const KINDS = ['review', 'node-key', 'agent-gh', 'agent-work', 'train-push']
+
 describe('housekeeping', () => {
   it('only reports on its first run, then removes the next day', async () => {
     const { housekeeping, log, tidy, state } = make()
     const first = await housekeeping.run()
-    expect(first).toMatchObject({ dryRun: true, tempFolders: 1, worktrees: 1, proofImages: 1 })
+    expect(first).toMatchObject({ dryRun: true, tempFolders: 1 + KINDS.length, worktrees: 1, proofImages: 1 })
     expect(first!.branches).toBe(1)
     expect(log).toHaveBeenCalledWith('housekeeping.reported', expect.any(String), expect.objectContaining({ dryRun: true }))
     expect(existsSync(join(temp, 'perkos-update-old'))).toBe(true)
@@ -81,9 +84,10 @@ describe('housekeeping', () => {
     const fresh = new Date(state.now)
     utimesSync(join(temp, 'perkos-merge-new'), fresh, fresh)
     const second = await housekeeping.run()
-    expect(second).toMatchObject({ dryRun: false, tempFolders: 1, worktrees: 1, proofImages: 1, tasks: 1 })
+    expect(second).toMatchObject({ dryRun: false, tempFolders: 1 + KINDS.length, worktrees: 1, proofImages: 1, tasks: 1 })
     expect(log).toHaveBeenCalledWith('housekeeping.swept', expect.any(String), expect.objectContaining({ dryRun: false }))
     expect(existsSync(join(temp, 'perkos-update-old'))).toBe(false)
+    for (const kind of KINDS) expect(existsSync(join(temp, `perkos-${kind}-old`))).toBe(false)
     expect(existsSync(join(temp, 'perkos-merge-new'))).toBe(true)
     expect(existsSync(join(temp, 'perkos-merge-group-open'))).toBe(true)
     expect(existsSync(join(temp, 'unrelated'))).toBe(true)
