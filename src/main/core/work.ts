@@ -875,7 +875,9 @@ export class Work extends Service {
   }
 
   /** Reclaim finished and abandoned task worktrees on this computer. */
-  tidy(now = Date.now(), noGrace = this.ctx.get('nodeLoad')?.diskLow === true): Promise<number> {
+  tidy(now = Date.now(), noGrace = this.ctx.get('nodeLoad')?.diskLow === true, dryRun = false): Promise<number> {
+    // A dry run only counts what the pass would remove: it writes nothing to the board.
+    if (dryRun) return this.tidyWorktrees(now, noGrace, true)
     return this.tidying ??= this.ctx.projects.batchBoardChanges(() => this.tidyWorktrees(now, noGrace)).finally(() => { this.tidying = undefined })
   }
 
@@ -909,7 +911,7 @@ export class Work extends Service {
     return this.tidy(Date.now(), true)
   }
 
-  private async tidyWorktrees(now: number, noGrace: boolean): Promise<number> {
+  private async tidyWorktrees(now: number, noGrace: boolean, dryRun = false): Promise<number> {
     if (this.gone() || this.braked()) return 0
     let removed = 0
     const localRoot = (root: string): boolean => {
@@ -977,9 +979,10 @@ export class Work extends Service {
           if (checkout !== undefined) {
             const result = await removePublishedWorktree({ repoPath, worktreePath: checkout, current, mergedHead,
               expectedBranch: owned ? task.branch : undefined,
-              pushRepo: task?.pushRepo ?? (typeof saved?.pushRepo === 'string' ? saved.pushRepo : undefined), kept })
+              pushRepo: task?.pushRepo ?? (typeof saved?.pushRepo === 'string' ? saved.pushRepo : undefined), kept, dryRun })
             if (!result) continue
             removed += 1
+            if (dryRun) continue
             removedFolder = true
             this.tidyReasons.delete(path)
             this.ctx.get('log')?.write('info', 'task.tidied', { ...fields, msg: 'Removed a task folder', data: { path: reportedPath, bytes: result.bytes } })
@@ -989,7 +992,7 @@ export class Work extends Service {
             && (task?.worktree === undefined || !lstatSync(task.worktree, { throwIfNoEntry: false }))
           const branchCurrent = (): boolean => current() && noCheckout()
           if (kind === 'merged' && task?.branch && branchCurrent()) {
-            const branch = await removeMergedTaskBranch(repoPath, task.branch, mergedHead, branchCurrent)
+            const branch = await removeMergedTaskBranch(repoPath, task.branch, mergedHead, branchCurrent, dryRun)
             if (branch === 'removed') {
               this.tidyReasons.delete(path)
               this.ctx.get('log')?.write('info', 'task.tidied', { ...fields, msg: 'Removed a merged task branch', data: { branch: task.branch, bytes: 0 } })
@@ -1013,7 +1016,7 @@ export class Work extends Service {
         }
       }
     }
-    this.ctx.projects.writePass(writes)
+    if (!dryRun) this.ctx.projects.writePass(writes)
     return removed
   }
 

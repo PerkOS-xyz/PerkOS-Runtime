@@ -1528,6 +1528,18 @@ export interface WindowErrorReport {
 }
 
 /** Activity, Health: every computer, what kept failing on them lately, and this computer's last day. */
+/** The last sweep of leftover folders, branches and temporary copies on this computer. */
+export interface HealthHousekeeping {
+  at: number
+  /** True when it only reported what it would remove. */
+  dryRun: boolean
+  tasks: number
+  worktrees: number
+  branches: number
+  tempFolders: number
+  proofImages: number
+}
+
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
@@ -1539,6 +1551,7 @@ export interface HealthReport {
   crashes?: HealthCrash[]
   watchdogEnabled?: boolean
   updateRollback?: { text: string; at: number }
+  housekeeping?: HealthHousekeeping
 }
 
 /** What agents used: today against each one's daily limit, and the last seven days. */
