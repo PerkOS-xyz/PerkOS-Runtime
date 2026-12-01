@@ -7477,17 +7477,25 @@ export class Work extends Service {
   }
 
   private readonly commandRetries = new Set<string>()
-  private readonly commandReplacementAttempts = new Map<string, { agentId: string; at: number }>()
+  private readonly commandReplacementAttempts = new Map<string, { agentId: string; projectId: string; block: string }>()
+
+  /** Names the block a replacement search answers: a failed access check by its time, else the project's refusal by its time. */
+  private replacementBlock(agent: Bot, projectId: string, now = Date.now()): string | undefined {
+    if (agent.accessCheck !== undefined && agentAccessBlock(agent.accessCheck) !== undefined) return `access:${agent.accessCheck.at}`
+    const refusedAt = agent.commandDeniedUntil?.[projectId]
+    return refusedAt !== undefined && refusedAt + COMMAND_REFUSAL_MS > now ? `command:${refusedAt}` : undefined
+  }
 
   commandReplacementTried(task: Task, agent: Bot): boolean {
     const tried = this.commandReplacementAttempts.get(task.id)
-    return tried !== undefined && tried.agentId === agent.id && tried.at + COMMAND_REFUSAL_MS > Date.now()
-      && tried.at === agent.commandDeniedUntil?.[task.projectId]
+    return tried !== undefined && tried.agentId === agent.id && tried.projectId === task.projectId
+      && tried.block === this.replacementBlock(agent, task.projectId)
   }
 
   expireCommandReplacementAttempts(now: number): void {
-    for (const [id, { at }] of this.commandReplacementAttempts) {
-      if (at + COMMAND_REFUSAL_MS <= now) this.commandReplacementAttempts.delete(id)
+    for (const [id, { agentId, projectId, block }] of this.commandReplacementAttempts) {
+      const agent = this.ctx.bots.get(agentId)
+      if (agent === undefined || this.replacementBlock(agent, projectId, now) !== block) this.commandReplacementAttempts.delete(id)
     }
   }
 
@@ -7522,10 +7530,8 @@ export class Work extends Service {
         journalCommandRepair(this.ctx, task, runId, agent, false)
         return
       }
-      const refusedAt = agent.commandDeniedUntil?.[project.id]
-      if (project.autoRun === true && refusedAt !== undefined && refusedAt + COMMAND_REFUSAL_MS > Date.now()) {
-        this.commandReplacementAttempts.set(task.id, { agentId: agent.id, at: refusedAt })
-      }
+      const block = project.autoRun === true ? this.replacementBlock(agent, project.id) : undefined
+      if (block !== undefined) this.commandReplacementAttempts.set(task.id, { agentId: agent.id, projectId: project.id, block })
       const replaced = !bound && await this.replaceBuilder(task, project, signal).catch(error => {
         if (!queuedAutomatically || !signal.aborted) throw error
         return false

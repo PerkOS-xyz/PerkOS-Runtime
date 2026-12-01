@@ -1481,6 +1481,23 @@ it.each([[true, true], [true, false], [false, true]])('handles a marked backlog 
   }
 })
 
+it('looks for a replacement once per failed access check in an auto-run project', async () => {
+  const ctx = await core()
+  try {
+    await ctx.plugin(Scheduler)
+    const { scout, task } = setup(ctx)
+    const queued = task('Waits for a builder')
+    ctx.bots.saveAccessCheck(scout, { at: Date.now(), folderReady: true, projectId: queued.projectId,
+      passed: { read: true, edit: false, run: true, commit: true, github: true } })
+    const retry = vi.spyOn(ctx.work, 'retryWithoutCommands')
+    ctx.projects.setAutoRun(queued.projectId, true)
+    await ctx.scheduler.look()
+    await ctx.scheduler.look()
+    expect(retry).toHaveBeenCalledTimes(1)
+    expect(ctx.projects.task(queued.id)).toMatchObject({ status: 'Backlog', agentId: scout })
+  } finally { await ctx.fiber.dispose() }
+})
+
 it.each([['sparky', false], ['person', false], ['sparky', true]] as const)('handles a queued start by %s when its builder refuses commands (bound: %s)', async (kind, bound) => {
   const ctx = await core()
   vi.useFakeTimers({ toFake: ['Date'] })
