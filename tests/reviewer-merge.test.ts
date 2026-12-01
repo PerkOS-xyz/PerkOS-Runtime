@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { execFileSync } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { cpSync, existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { dirname, join } from 'node:path'
@@ -11,11 +11,13 @@ import { checkLine } from '../src/main/core/check-line'
 import { gitMergeTurnStore, hostGithub, withGitTiming } from '../src/main/core/git'
 import * as gitModule from '../src/main/core/git'
 import { mergeChain } from '../src/main/core/merge-group'
+import type { MergeCheckInput } from '../src/main/core/merge-check-computer'
 import { MERGE_TURN_LEASE_MS, MERGE_TURN_LOCAL, withMergeTurn } from '../src/main/core/merge-turn'
 import { journalPerformance } from '../src/main/core/perf'
 import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
-import { CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree } from '../src/main/core/reviewer-merge'
+import { CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree, type MergeOptions } from '../src/main/core/reviewer-merge'
+import { Work } from '../src/main/core/work'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { scratchPush } from './scratch-push'
@@ -307,6 +309,7 @@ it.each(['combined', 'wrong tree', 'conflict', 'too many heads', 'single head'])
     const tree = single || scenario === 'wrong tree' ? singleTree : chain!.tree
     if (scenario === 'conflict') heads[1] = branch('conflict', 'feature')
     if (scenario === 'too many heads') heads.unshift(...Array<string>(8).fill(first))
+    sh(repo, 'push', '-q', 'origin', '--all')
 
     const check = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
       expect(existsSync(join(cwd, 'feature'))).toBe(true)
@@ -350,6 +353,7 @@ it('runs build proof on the peer only after reconstructing the unpublished task 
 
 it('reuses reviewer proof on the trusted check computer only for the requested exact tree', async () => {
   vi.spyOn(gitModule, 'hostGithub').mockResolvedValue(JSON.stringify({ default_branch: 'main' }))
+  sh(repo, 'push', '-q', 'origin', 'task')
   const cache = new CheckCache(dir, 'reviewer')
   const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
   await runChecks({ folder: repo, full: true, cache, proofProducer: 'manual', expectedTree: tree })
@@ -363,6 +367,79 @@ it('reuses reviewer proof on the trusted check computer only for the requested e
   expect(await checkPeerMerge({ ...project, folder: repo }, task, { ...input, reuseLocalProof: false }, turn, cache)).toBe(true)
   expect(prepare).toHaveBeenCalledOnce()
   expect(check).toHaveBeenCalledOnce()
+})
+
+it.each([
+  { scenario: 'merger linked', mergerSet: true, passes: true },
+  { scenario: 'no merger set', mergerSet: false, passes: true },
+  { scenario: 'linked worker fails a check', mergerSet: true, passes: false },
+])('runs reviewer merge checks on the linked worker when $scenario', async ({ mergerSet, passes }) => {
+  advance('main-only', 'Changed after review\n')
+  const origin = join(dir, 'origin')
+  const studio = { id: 'studio', name: 'Mac Studio', state: 'online', folder: join(dir, 'studio') }
+  const peer = { id: 'peer', name: 'Peer', state: 'online', folder: join(dir, 'peer') }
+  const selected = mergerSet ? studio : peer
+  const computers = mergerSet ? [peer, studio] : [peer]
+  for (const { folder } of computers) {
+    sh(dir, 'clone', '-q', '--single-branch', origin, folder)
+    expect(() => sh(folder, 'cat-file', '-e', head)).toThrow()
+  }
+  sh(repo, 'push', '-q', 'origin', 'task')
+  project = { ...project, folder: repo, ...(mergerSet && { merger: { nodeId: studio.id, agentId: 'merger', name: 'Merger' } }) }
+  Object.assign(task, { approvalBy: 'reviewer', dispatchState: 'awaiting_merge', approvedHead: head, reviewTree: sh(repo, 'rev-parse', 'HEAD^{tree}') })
+  task.reviewedAt = review.finishedAt
+  const earlier: Task = { ...task, id: 'earlier', reviewedAt: review.finishedAt! - 1 }
+  const board = mergerSet ? [task] : [earlier, task]
+
+  vi.spyOn(gitModule, 'hostGithub').mockImplementation(github)
+  const realGit = gitModule.git
+  vi.spyOn(gitModule, 'git').mockImplementation(async (folder, args, ...rest) =>
+    computers.some(computer => computer.folder === folder) && args.join(' ') === 'remote get-url origin'
+      ? { code: 0, stdout: 'https://github.com/a/b.git', stderr: '' }
+      : realGit(folder, args, ...rest))
+  const workOn = (computer: typeof peer): Work => Object.assign(Object.create(Work.prototype), {
+    ctx: {
+      projects: { task: () => task, project: () => ({ ...project, folder: computer.folder }) },
+      nodes: { self: () => computer }, get: () => undefined,
+    },
+    peerMergeJobs: new Map(), freeForMergeChecks: () => 0, workFinished: () => {},
+    recentMergeCheckTime: async () => computer === studio ? 10_000 : 1_000,
+  })
+  const workers = new Map(computers.map(computer => [computer.id, workOn(computer)]))
+  const call = vi.fn(async (id: string, method: string, args: unknown[]) => {
+    const worker = workers.get(id)!
+    if (method === 'tasks.mergeCheckComputer') return worker.mergeCheckComputer(task.projectId, true)
+    const [taskId, token, expiresAt, input] = args as [string, string, number, MergeCheckInput | undefined]
+    return worker.peerMergeCheck(task.ownerNode!, taskId, token, expiresAt, input)
+  })
+  const take = vi.fn(async () => ({ lease: { version: 'lease', expiresAt: Date.now() + 60_000 } }))
+  const check = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    expect(take).not.toHaveBeenCalled()
+    expect(sh(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir')).toBe(realpathSync(join(selected.folder, '.git')))
+    expect(existsSync(join(cwd, 'feature'))).toBe(true)
+    expect(existsSync(join(cwd, 'main-only'))).toBe(true)
+    earlier.status = 'Done'
+    return { code: passes ? 0 : 1, signal: null, timedOut: false, output: '' }
+  })
+  const builder = Object.assign(Object.create(Work.prototype), {
+    ctx: {
+      nodes: { self: () => ({ id: task.ownerNode, name: 'Builder' }), list: () => computers, call },
+      projects: { task: () => task, project: () => project, board: () => board, owns: () => true, record: vi.fn() },
+      oplog: { write: vi.fn() }, get: () => undefined,
+    },
+    mergeCheckStops: new Map(), waitingForMergeTurn: new Set(), mergeLineHolder: new Map(), mergeWaitNotifications: new Map(),
+    mergeTurnStore: () => ({ take, release: async () => {} }),
+    recentMergeCheckTime: async () => undefined, workFinished: () => {},
+    mergeOptions: () => ({}),
+  }) as { inMergeLine<T>(task: Task, job: (options: MergeOptions) => Promise<T>): Promise<T> }
+  const reusedChecks = vi.fn()
+  expect(await builder.inMergeLine(task, routing => mergeReviewedTask(repo, project, task, review, task.ownerNode!, github, approved, undefined, {
+    ...options, ...routing, attempts: 1, reusedChecks,
+  }))).toBe(passes ? "Merged by PerkOS Runtime after Reviewer's review" : 'Waiting for you: checks: linked computer could not pass the merge checks')
+  expect(call.mock.calls.filter(([, method, args]) => method === 'tasks.peerMergeCheck' && args[3]).map(([id]) => id)).toEqual([selected.id])
+  expect(check).toHaveBeenCalledOnce()
+  expect(take).toHaveBeenCalledTimes(passes ? 1 : 0)
+  expect(reusedChecks).toHaveBeenLastCalledWith(`Merge checks ${passes ? 'ran' : 'failed'} on ${selected.name}.`)
 })
 
 it('merges on a legacy computer and then on an updated computer sharing the same project', async () => {

@@ -1500,7 +1500,7 @@ export class Work extends Service {
       }
       return result
     } catch {
-      // Silent: a failed peer check falls back to the local runner if the merge is still active.
+      // Silent: the caller handles an unavailable peer or an expired check request.
     } finally {
       void call(0).catch(() => undefined) // Silent: if cancellation cannot reach the peer, its check has its own deadline.
     }
@@ -1693,6 +1693,50 @@ export class Work extends Service {
       return findCheckComputer(untilStopped(this.mergeCheckComputer(task.projectId, false), probe), peers, id =>
         untilStopped(this.ctx.nodes.call(id, 'tasks.mergeCheckComputer', [task.projectId], BY_ITSELF), probe))
     }
+    const self = this.ctx.nodes.self()
+    const reviewerPeers = () => {
+      const linked = this.ctx.nodes.list().filter(node => node.id !== self.id && node.permissionEnded == null)
+      const mergerId = this.ctx.projects.project(task.projectId)?.merger?.nodeId
+      const merger = linked.find(node => node.id === mergerId)
+      return merger ? [merger] : linked
+    }
+    const routeReviewerChecks = task.approvalBy === 'reviewer' && task.ownerNode === self.id && reviewerPeers().length > 0
+    const requiredPeerChecks: MergeOptions['requiredPeerChecks'] = routeReviewerChecks ? async input => {
+      const wait = AbortSignal.any([controller.signal, AbortSignal.timeout(MERGE_TURN_WAIT_MS)])
+      let notice = ''
+      park()
+      try {
+        while (!wait.aborted) {
+          const peers = reviewerPeers()
+          const waiting = `Waiting for checks on ${peers.length === 1 ? peers[0]!.name : 'a linked computer with the project folder'}`
+          if (notice !== waiting) {
+            notice = waiting
+            this.noteMerge(task.id, notice)
+          }
+          this.mergeWaitNotifications.get(task.id)?.()
+          const probe = AbortSignal.any([wait, AbortSignal.timeout(MERGE_TURN_POLL_MS)])
+          const selected = await findCheckComputer(Promise.resolve(undefined), peers.filter(node => node.state === 'online').map(node => node.id), id =>
+            untilStopped(this.ctx.nodes.call(id, 'tasks.mergeCheckComputer', [task.projectId], BY_ITSELF), probe))
+          if (selected && !wait.aborted) {
+            const minutes = this.ctx.projects.project(task.projectId)?.checkMinutes ?? DEFAULT_CHECK_MINUTES
+            const limit = minutes * 60_000
+            const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(limit)])
+            this.noteMerge(task.id, 'Running merge checks')
+            notice = ''
+            const result = await this.runPeerCheck(selected, task, input, Date.now() + limit, signal)
+            controller.signal.throwIfAborted()
+            if (result === 'passed' || result === 'failed' || signal.aborted) return { name: selected.name, passed: result === 'passed' }
+          }
+          await delay(MERGE_TURN_POLL_MS, undefined, { signal: wait })
+        }
+      } catch (error) {
+        if (!wait.aborted) throw error
+      } finally {
+        unpark()
+      }
+      controller.signal.throwIfAborted()
+      throw new MergeTurnWaitExpired(notice || 'Waiting for checks on a linked computer with the project folder')
+    } : undefined
     const runAttempt: NonNullable<MergeOptions['runAttempt']> = <Result>(
       run: (turn?: MergeTurn) => Promise<Result>, validate: () => void, waiting?: (notice: string) => void, fullTime = false, beforeTake?: (signal: AbortSignal) => Promise<void>, mergeAttemptId?: string,
     ): Promise<Result> => {
@@ -1778,8 +1822,8 @@ export class Work extends Service {
                 const project = this.ctx.projects.project(task.projectId)
                 const localTime = untilStopped(this.recentMergeCheckTime(task.projectId), probe)
                   .catch(() => undefined) // Silent: use the default estimate if local history exceeds the probe deadline.
-                computer = await chooseComputer(probe)
-                if (!computer && localHold() !== undefined) return undefined
+                computer = requiredPeerChecks ? undefined : await chooseComputer(probe)
+                if (!requiredPeerChecks && !computer && localHold() !== undefined) return undefined
                 budget = {
                   computer: computer?.name ?? this.ctx.nodes.self().name, fullTime,
                   limitMs: fullTime ? (project?.checkMinutes ?? DEFAULT_CHECK_MINUTES) * 60_000
@@ -1833,7 +1877,7 @@ export class Work extends Service {
     const start = async (): Promise<T> => {
       if (this.gone()) throw new Error('Work stopped.')
       return withGitTiming({ projectId: task.projectId, taskId: task.id, taskCode: task.code, signal: controller.signal },
-        () => job({ ...this.mergeOptions(task, controller, fields, saveOutput), runAttempt, beforeTurn: clearBaseFailure,
+        () => job({ ...this.mergeOptions(task, controller, fields, saveOutput), runAttempt, beforeTurn: clearBaseFailure, requiredPeerChecks,
           waitForEarlier: () => {
             const current = this.ctx.projects.task(task.id)
             const approvedAt = current?.mergeApproval?.at ?? current?.reviewedAt
@@ -1986,7 +2030,7 @@ export class Work extends Service {
   }
 
   private readonly testedTrains = new Map<string, {
-    base: string; heads: string[]; tree: string; settings: string
+    base: string; heads: string[]; tree: string; settings: string; checkComputer?: string
   }>()
   private readonly mergeCheckStops = new Map<string, Set<AbortController>>()
   private readonly waitingForMergeTurn = new Set<AbortController>()
@@ -3466,6 +3510,7 @@ export class Work extends Service {
       }
       return mergeReviewedTask(folder, project, shipped, record, this.ctx.nodes.self().id, github, stillApproved, undefined, {
         ...options, currentProject: () => this.ctx.projects.project(project.id),
+        builderComputer: this.ctx.nodes.self().name,
         reusedChecks: note => { mergeCheckReuse = note },
         turnOverruns: value => { mergeTurnOverruns = value },
         attemptFinished: attempt => {
