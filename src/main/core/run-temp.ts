@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process'
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { accessSync, constants, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { lstat, mkdtemp, readdir, realpath, rm, stat } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import type { NodeDiskUsage } from '../../shared/contract'
 import type { LogFields } from '../../shared/logs'
 import type { Log } from './log'
@@ -141,25 +141,76 @@ function samePath(a: string, b: string): boolean {
 
 const NPM_CACHE_READ_MS = 5_000
 const NPM_CACHE_KEEP_MS = 10 * 60_000
+const NPM_CACHE_ENTRIES = 200
 const npmCaches = new Map<string, { at: number; cache: Promise<string | undefined> }>()
+
+function isInside(path: string, root: string): boolean {
+  const fromRoot = relative(root, path)
+  return fromRoot === '' || (!isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith('..' + sep))
+}
+
+function runnable(path: string, windows: boolean): boolean {
+  try {
+    if (!statSync(path).isFile()) return false
+    if (!windows) accessSync(path, constants.X_OK)
+    return true
+  } catch { /* Silent: A missing or unusable program is looked for in the next folder. */ return false }
+}
+
+/**
+ * The npm to ask, and the PATH to give it: only absolute PATH folders outside `cwd`, so a project's own `npm`,
+ * `node` or `npm.cmd` is never run. On Windows npm's script is run by the `node.exe` beside it, without cmd.exe.
+ */
+function npmProgram(cwd: string, env: NodeJS.ProcessEnv): { file: string; args: string[]; env: NodeJS.ProcessEnv } | undefined {
+  const windows = process.platform === 'win32'
+  const pathName = Object.keys(env).find(name => name.toUpperCase() === 'PATH') ?? 'PATH'
+  const folders = (env[pathName] ?? '').split(delimiter).filter(folder => isAbsolute(folder) && !isInside(resolve(folder), resolve(cwd)))
+  const safe: NodeJS.ProcessEnv = { ...env, [pathName]: folders.join(delimiter), ...(windows ? { NoDefaultCurrentDirectoryInExePath: '1' } : {}) }
+  for (const folder of folders) {
+    if (windows) {
+      const node = join(folder, 'node.exe'), cli = join(folder, 'node_modules', 'npm', 'bin', 'npm-cli.js')
+      if (runnable(node, true) && runnable(cli, true)) return { file: node, args: [cli], env: safe }
+    } else if (runnable(join(folder, 'npm'), false)) return { file: join(folder, 'npm'), args: [], env: safe }
+  }
+  return undefined
+}
+
+/** Asks npm where its cache is. A seam for tests that must not wait on the real npm. */
+export const npmProbe = {
+  /**
+   * `npm config get cache` in `cwd`, without a shell; undefined when npm cannot be found or does not answer in time.
+   * @param env - an environment already without the app's secrets.
+   */
+  read(cwd: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
+    const program = npmProgram(cwd, env)
+    if (program === undefined) return Promise.resolve(undefined)
+    return new Promise(done => {
+      let settled = false
+      const finish = (path: string | undefined) => { if (!settled) { settled = true; clearTimeout(timer); done(path) } }
+      const child = execFile(program.file, [...program.args, 'config', 'get', 'cache'], { cwd, env: program.env, windowsHide: true }, (error, stdout) => {
+        // Silent: npm that cannot say where its cache is keeps its own; the install reports its own failures.
+        const path = error === null ? String(stdout).trim() : ''
+        finish(path === '' ? undefined : path)
+      })
+      // A stuck npm, or a child holding its pipes open, never holds the install up beyond this.
+      const timer = setTimeout(() => { child.kill('SIGKILL'); finish(undefined) }, NPM_CACHE_READ_MS)
+    })
+  },
+}
 
 /**
  * The cache npm itself would use in `cwd` with `env`, as `npm config get cache` resolves it from the environment
- * and the npmrc files. Read once per folder and setting for a few minutes; undefined when npm cannot say in time.
+ * and the npmrc files. Read once per folder and setting for a few minutes.
  */
 function npmResolvedCache(cwd: string, env: NodeJS.ProcessEnv): Promise<string | undefined> {
   const settings = Object.entries(env).filter(([name]) => /^npm_config_/i.test(name)).sort().map(([name, value]) => name + '=' + value)
-  const key = [cwd, env['PATH'] ?? '', ...settings].join('\0')
+  const key = [cwd, env['PATH'] ?? env['Path'] ?? '', ...settings].join('\0')
   const now = Date.now()
   const known = npmCaches.get(key)
   if (known !== undefined && now - known.at < NPM_CACHE_KEEP_MS) return known.cache
-  const cache = new Promise<string | undefined>(done => {
-    execFile('npm', ['config', 'get', 'cache'], { cwd, env, timeout: NPM_CACHE_READ_MS, shell: process.platform === 'win32' }, (error, stdout) => {
-      // Silent: npm that cannot say where its cache is keeps its own; the install reports its own failures.
-      const path = error === null ? String(stdout).trim() : ''
-      done(path === '' ? undefined : path)
-    })
-  })
+  for (const [old, entry] of npmCaches) if (now - entry.at >= NPM_CACHE_KEEP_MS) npmCaches.delete(old)
+  while (npmCaches.size >= NPM_CACHE_ENTRIES) npmCaches.delete(npmCaches.keys().next().value!)
+  const cache = npmProbe.read(cwd, env)
   npmCaches.set(key, { at: now, cache })
   return cache
 }
@@ -168,10 +219,11 @@ function npmResolvedCache(cwd: string, env: NodeJS.ProcessEnv): Promise<string |
  * The npm cache for an install the app runs in `cwd`: the work folder's `.perkos-cache/npm` only when npm would
  * otherwise use its own default cache and the work folder is on another disk than that cache. A cache the person
  * set, in the environment or an npmrc file, is kept, and so is npm's own while the work folder cannot be used.
+ * Call it only for an install that may run: it asks npm, in `cwd`.
  * @param cwd - the folder the install runs in, whose npmrc files count.
- * @param env - the environment the install runs with.
+ * @param env - the environment the install runs with, already without the app's secrets (see `agentEnvironment`).
  */
-export async function npmCacheEnvironment(cwd: string, env: NodeJS.ProcessEnv = process.env): Promise<Record<string, string>> {
+export async function npmCacheEnvironment(cwd: string, env: NodeJS.ProcessEnv): Promise<Record<string, string>> {
   const folder = workFolder
   if (folder === undefined) return {}
   let root: string

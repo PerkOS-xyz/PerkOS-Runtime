@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process'
 import { rm, symlink, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { promisify, stripVTControlCharacters } from 'node:util'
+import { agentEnvironment } from './agent-env'
 import { projectEnvironment } from './project-env'
 import { trackGitMutation } from './git'
 import { redact } from './log'
@@ -50,11 +51,17 @@ export function updateOutputTail(output: string): string {
 }
 
 const execute = promisify(execFile)
+/** The npm cache for an update's install, asked of npm without the app's secrets. */
+async function npmCacheFor(cwd: string, base: NodeJS.ProcessEnv): Promise<Record<string, string>> {
+  const isolated = agentEnvironment(base)
+  try { return await npmCacheEnvironment(cwd, isolated.env) }
+  finally { isolated.dispose() }
+}
 export const runUpdateCommand = async (cwd: string, command: string, args: string[]): Promise<string> => {
   try {
     // npm keeps its downloads in the work folder's cache, so an update's install does not fill the internal disk.
     const base = updateEnvironment()
-    const env = command === 'npm' ? { ...base, ...await npmCacheEnvironment(cwd, base) } : base
+    const env = command === 'npm' ? { ...base, ...await npmCacheFor(cwd, base) } : base
     const run = () => execute(command, args, { cwd, timeout: 15 * 60_000, maxBuffer: 2 * 1024 * 1024, env })
     const result = command === 'git' ? await trackGitMutation(cwd, args, run) : await run()
     if (command === 'npm' && (args[0] === 'install' || args[0] === 'ci')) assertInstallScripts(result.stdout + '\n' + result.stderr)

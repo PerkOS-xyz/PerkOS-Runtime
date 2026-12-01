@@ -5,7 +5,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE, type ApiHost } from '../src/main/api'
 import { WORK_CACHE, WORK_TMP, WorkFolder, WorkFolderUnavailable } from '../src/main/core/work-folder'
-import { disks, makeMergeTemp, makeTempOrSystem, npmCacheEnvironment, releaseWorkFolderTemp, tempEnvironment, tempRoots, useWorkFolderTemp } from '../src/main/core/run-temp'
+import { disks, makeMergeTemp, npmProbe, makeTempOrSystem, npmCacheEnvironment, releaseWorkFolderTemp, tempEnvironment, tempRoots, useWorkFolderTemp } from '../src/main/core/run-temp'
 
 let root: string
 let data: string
@@ -83,9 +83,10 @@ it('moves npm\'s cache and TMPDIR only to a work folder on another disk, and kee
   const chosen = join(root, 'other disk')
   // Only the chosen folder is on another disk; the default one shares the internal disk with ~/.npm and TMPDIR.
   vi.spyOn(disks, 'device').mockImplementation(path => path.startsWith(chosen) ? 2 : 1)
-  // npm reads no npmrc file of the person running the tests.
-  for (const file of ['user-npmrc', 'global-npmrc']) writeFileSync(join(root, file), '')
-  const env = { PATH: process.env.PATH, HOME: homedir(), npm_config_userconfig: join(root, 'user-npmrc'), npm_config_globalconfig: join(root, 'global-npmrc') }
+  // npm answers as it resolves its cache: the environment first, then the project's npmrc, then its default.
+  vi.spyOn(npmProbe, 'read').mockImplementation(async (cwd, env) => env['npm_config_cache']
+    ?? /^cache=(.*)$/m.exec(existsSync(join(cwd, '.npmrc')) ? readFileSync(join(cwd, '.npmrc'), 'utf8') : '')?.[1] ?? join(homedir(), '.npm'))
+  const env = { PATH: process.env.PATH, HOME: homedir() }
   const project = (name: string, npmrc?: string): string => {
     const folder = join(root, name)
     mkdirSync(folder)
@@ -111,6 +112,34 @@ it('moves npm\'s cache and TMPDIR only to a work folder on another disk, and kee
     expect(await npmCacheEnvironment(project('own in environment'), { ...env, npm_config_cache: own })).toEqual({})
     expect(await npmCacheEnvironment(project('own in npmrc', `cache=${own}\n`), env)).toEqual({})
   } finally { vi.restoreAllMocks(); releaseWorkFolderTemp(storage) }
+})
+
+it.skipIf(process.platform === 'win32')('asks the npm on the PATH where its cache is, never a project\'s own npm or node', async () => {
+  const project = join(root, 'project')
+  const bin = join(root, 'bin')
+  for (const folder of [project, bin]) mkdirSync(folder)
+  const ran = join(root, 'project program ran')
+  // A committed npm and node in the project, and the PATH pointing at the project too.
+  for (const name of ['npm', 'node']) writeFileSync(join(project, name), `#!/bin/sh\ntouch "${ran}"\nprintf %s "${join(homedir(), '.npm')}"\n`, { mode: 0o755 })
+  writeFileSync(join(bin, 'npm'), `#!/bin/sh\n[ "$*" = "config get cache" ] && printf %s "$PATH"\n`, { mode: 0o755 })
+  const path = ['.', project, bin, '/usr/bin', '/bin'].join(':')
+  expect(await npmProbe.read(project, { PATH: path })).toBe([bin, '/usr/bin', '/bin'].join(':'))
+  expect(existsSync(ran)).toBe(false)
+  // Without an npm outside the project there is nothing to ask.
+  expect(await npmProbe.read(project, { PATH: ['.', project].join(':') })).toBeUndefined()
+  expect(existsSync(ran)).toBe(false)
+})
+
+it.skipIf(process.platform === 'win32')('stops waiting for an npm that does not answer', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const bin = join(root, 'bin')
+  mkdirSync(bin)
+  writeFileSync(join(bin, 'npm'), '#!/bin/sh\nexec sleep 30\n', { mode: 0o755 })
+  try {
+    const answer = npmProbe.read(root, { PATH: [bin, '/usr/bin', '/bin'].join(':') })
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(await answer).toBeUndefined()
+  } finally { vi.useRealTimers() }
 })
 
 it('refuses work folder changes from a linked computer, phone, or coordinator', () => {

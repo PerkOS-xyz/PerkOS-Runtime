@@ -1,13 +1,15 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { runChecks } from '../src/main/core/proof'
 import { IMPLICIT_NPM_SETUP, isSafeSetup, runWorktreeSetup } from '../src/main/core/worktree-setup'
-import { disks, releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
+import { disks, npmProbe, releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
+
+let probe: import('vitest').MockInstance<typeof npmProbe.read> | undefined
 import { WorkFolder } from '../src/main/core/work-folder'
 
 let dir: string
@@ -124,14 +126,13 @@ it('runs in the worktree with both environment variables, captures output, and s
   expect(existsSync(marker('failed'))).toBe(false)
 })
 
-/** A work folder in `dir`, on another disk than npm's own cache when asked, with npm reading no person's settings. */
+/** A work folder in `dir`, on another disk than npm's own cache when asked, and an npm that answers as it resolves its cache. */
 function workFolderForNpm(otherDisk: boolean): WorkFolder {
   const data = join(dir, 'data')
   mkdirSync(data)
-  for (const file of ['user-npmrc', 'global-npmrc']) writeFileSync(join(dir, file), '')
   vi.stubEnv('npm_config_cache', undefined)
-  vi.stubEnv('npm_config_userconfig', join(dir, 'user-npmrc'))
-  vi.stubEnv('npm_config_globalconfig', join(dir, 'global-npmrc'))
+  probe = vi.spyOn(npmProbe, 'read').mockImplementation(async (cwd, env) => env['npm_config_cache']
+    ?? /^cache=(.*)$/m.exec(existsSync(join(cwd, '.npmrc')) ? readFileSync(join(cwd, '.npmrc'), 'utf8') : '')?.[1] ?? join(homedir(), '.npm'))
   const work = realpathSync(dir)
   vi.spyOn(disks, 'device').mockImplementation(path => otherDisk && path === work ? 2 : 1)
   const storage = new WorkFolder(data)
@@ -148,6 +149,21 @@ it('installs with the npm cache in a work folder on another disk', async () => {
     expect(existsSync(join(realpathSync(dir), '.perkos-cache', 'npm'))).toBe(true)
     // No generic `cache` folder is made in the work folder: it could be the person's or another program's.
     expect(existsSync(join(realpathSync(dir), 'cache'))).toBe(false)
+  } finally { releaseWorkFolderTemp(storage); vi.restoreAllMocks() }
+})
+
+it('asks npm only for a setup that may run, and without the app\'s secrets', async () => {
+  const storage = workFolderForNpm(true)
+  vi.stubEnv('OPENAI_API_KEY', 'sk-should-not-reach-npm')
+  vi.stubEnv('GH_TOKEN', 'ghp-should-not-reach-npm')
+  try {
+    config(worktreePath, 'npm ci')
+    expect(await runWorktreeSetup({ projectRoot, worktreePath, allow: () => false })).toBe('skipped')
+    expect(probe!).not.toHaveBeenCalled()
+    config(worktreePath, command('require("fs").writeFileSync("cache", String(process.env.npm_config_cache))'))
+    await run()
+    expect(probe!).toHaveBeenCalledWith(worktreePath, expect.not.objectContaining({ OPENAI_API_KEY: expect.anything() }))
+    expect(probe!.mock.calls[0]![1]['GH_TOKEN']).not.toBe('ghp-should-not-reach-npm')
   } finally { releaseWorkFolderTemp(storage); vi.restoreAllMocks() }
 })
 
