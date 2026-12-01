@@ -503,6 +503,27 @@ describe('the log of one node', () => {
     expect(receiver.get(scope, 'task', 'task')).toMatchObject({ ownerNode: 'third', error: null, worktree: null, pr: null })
   })
 
+  it('ends with the same task on both computers when the router gives it to another agent on the same computer', () => {
+    const [router, builder] = [log('router'), log('builder')] as const
+    const scope = 'project:shared'
+    router.write(scope, 'task', 'task', { createdAt: 1, name: 'Same computer' })
+    builder.apply(scope, router.since(scope, {}))
+    // The builder claims the task and leaves values from its run.
+    builder.write(scope, 'task', 'task', { ownerNode: builder.node, agentId: 'first' })
+    builder.write(scope, 'task', 'task', { worktree: '/work/task', error: 'Checks failed', attempt: { runId: 'run-1' } })
+    router.apply(scope, builder.since(scope, router.vector(scope)))
+    // The owner stays, so no new claim: the router clears the run under the builder's claim.
+    router.write(scope, 'task', 'task', { agentId: 'second', agentName: 'Second', error: null, worktree: null, attempt: null })
+    expect(builder.apply(scope, router.since(scope, builder.vector(scope)))).toMatchObject({ refused: 0, applied: 5 })
+    expect(builder.get(scope, 'task', 'task')).toEqual(router.get(scope, 'task', 'task'))
+    expect(builder.get(scope, 'task', 'task')).toMatchObject({ ownerNode: builder.node, agentId: 'second', error: null, worktree: null, attempt: null })
+    // A clear that comes with no new assignment stays the owner's to write.
+    builder.write(scope, 'task', 'task', { worktree: '/work/again' })
+    router.apply(scope, builder.since(scope, router.vector(scope)))
+    router.write(scope, 'task', 'task', { name: 'Renamed', worktree: null })
+    expect(builder.apply(scope, router.since(scope, builder.vector(scope)))).toMatchObject({ applied: 1, refused: 1, refusedBy: { unauthorizedField: 1 } })
+  })
+
   it('takes the owner of a claimed task from its claim, not from a plain owner change', () => {
     const [owner, receiver] = [log('owner'), log('receiver')] as const
     const scope = 'project:shared'

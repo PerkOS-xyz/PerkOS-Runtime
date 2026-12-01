@@ -281,8 +281,10 @@ const FIELD_WRITERS = {
   ]),
 }
 
-/** Assignment also clears these values when moving a build to a different computer. */
+/** Assignment also clears these values when moving a build to a different computer or agent. */
 const ASSIGNMENT_RESETS = new Set(['attempt', 'diffBase', 'diffStart', 'error', 'pr', 'worktree', TASK_LEASE])
+/** Most fields one task write looks back over for its assignment. */
+const ONE_WRITE = 128
 
 interface TaskEpoch {
   counter: number
@@ -320,6 +322,7 @@ export class OpLog {
   private readonly hasRefusals: boolean
   private readonly refusedRequest?: StatementSync
   private readonly firstCreated: StatementSync
+  private readonly authorChange: StatementSync
   private readonly lastSignature?: StatementSync
   private readonly lastCompactedSignature?: StatementSync
   private readonly sinceOps: StatementSync
@@ -421,6 +424,7 @@ export class OpLog {
     // creation times were shared have no `createdAt`.
     this.firstCreated = database.prepare(`SELECT node FROM ${this.historyTable} o WHERE scope = ? AND entity = 'task' AND entity_id = ?
       AND base IS NULL AND value IS NOT NULL AND ${this.accepted('o')} ORDER BY lamport, node, seq LIMIT 1`)
+    this.authorChange = database.prepare(`SELECT entity, entity_id, field, lamport FROM ${this.historyTable} WHERE scope = ? AND node = ? AND seq = ?`)
     if (this.hasCheckpoints || this.hasRefusals) {
       this.skippedBase = database.prepare(`SELECT base FROM ${this.historyTable} o WHERE id = ? AND (value IS NULL OR NOT (${this.accepted('o')}))`)
     }
@@ -571,6 +575,20 @@ export class OpLog {
     return (this.firstCreated.get(scope, id) as { node: string } | undefined)?.node
   }
 
+  /**
+   * Whether `op` belongs to a write by its author that first changed the task's agent or computer, after
+   * that author saw the value `op` clears: the changes of one write have consecutive sequence numbers.
+   */
+  private clearsAfterAssignment(op: OpMetadata): boolean {
+    const previous = this.current(op.scope, op.entity, op.entityId, op.field)
+    for (let seq = op.seq - 1; seq > 0 && seq >= op.seq - ONE_WRITE; seq--) {
+      const row = this.authorChange.get(op.scope, op.node, seq) as Pick<OpRow, 'entity' | 'entity_id' | 'field' | 'lamport'> | undefined
+      if (row?.entity !== op.entity || row.entity_id !== op.entityId) return false
+      if (row.field === 'agentId' || row.field === 'ownerNode') return previous === undefined || previous.lamport < row.lamport
+    }
+    return false
+  }
+
   private fieldWriter(op: OpMetadata, json: string): 'allowed' | 'refused' | 'waiting' {
     const { scope, entity, entityId, field, node } = op
     if (!scope.startsWith('project:')) return 'allowed'
@@ -591,6 +609,8 @@ export class OpLog {
         const previous = this.current(scope, entity, entityId, field)
         if (previous === undefined || previous.lamport < row.lamport) return 'allowed'
       }
+      // Giving the task to another agent on the same computer makes no new claim, but clears the same values.
+      if (json === 'null' && ASSIGNMENT_RESETS.has(field) && this.clearsAfterAssignment(op)) return 'allowed'
       return 'refused'
     }
     if (entity !== 'review') return 'allowed'
