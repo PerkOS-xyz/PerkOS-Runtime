@@ -11,11 +11,16 @@ export function mergeTurnWaitNotice(holder?: string): string {
   return holder ? `${MERGE_TURN_WAITING} (held by ${holder}).` : `${MERGE_TURN_WAITING}.`
 }
 
+/** A wait for this computer to cool, free memory or free disk space: the notice carries no holder. */
+export function isMachineHoldNotice(notice: string | undefined): notice is string {
+  return notice === MERGE_TURN_COOLING || notice === MERGE_TURN_MEMORY || notice?.startsWith(MERGE_TURN_LOW_DISK) === true
+}
+
 /** Format the saved wait in the window, leaving legacy notices intact. */
 export function formatMergeTurnWait(notice: string | undefined, wait: Task['mergeTurnWait'], now: number): string | undefined {
   if (!wait) return notice
   const waiting = `${MERGE_TURN_WAITING} for ${mergeElapsed(now - wait.since)}`
-  if (notice === MERGE_TURN_COOLING || notice === MERGE_TURN_MEMORY || notice?.startsWith(MERGE_TURN_LOW_DISK)) {
+  if (isMachineHoldNotice(notice)) {
     return waiting + notice.slice(MERGE_TURN_WAITING.length)
   }
   if (notice !== mergeTurnWaitNotice(wait.holder)) return notice

@@ -11,7 +11,7 @@ import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import type { Project, Task } from '../src/shared/contract'
 import { formatMergeTurnWait } from '../src/shared/merges'
-import { isMergeTurnWaiting, MERGE_RUNNING, MERGE_TURN_RETRY_MS, reviewExit } from '../src/shared/review-exits'
+import { isMergeTurnWaiting, MERGE_RUNNING, MERGE_TURN_COOLING, MERGE_TURN_LOW_DISK, MERGE_TURN_MEMORY, MERGE_TURN_RETRY_MS, reviewExit } from '../src/shared/review-exits'
 
 const approved = (code: string, ownerNode: string, at: number): Task => ({
   id: code, code, name: code, ownerNode, projectId: 'project', status: 'Review', dispatchState: 'awaiting_merge',
@@ -400,4 +400,25 @@ it.each([
   const watch = new MergeStallWatch()
   watch.observe([task], now)
   expect(watch.current(now)).toMatchObject({ since, text: expect.stringContaining('TASK-868 holds the merge turn.') })
+})
+
+it('ignores a mismatched wait timestamp and reads the holder from the notice', () => {
+  const now = since + 31 * 60_000
+  const task = { ...waiting, mergeApproval: undefined, mergeTurnWait: { since: since - 60_000, holder: 'TASK-999' } }
+  expect(mergeStallForBoard([task], now)).toBeUndefined()
+
+  const legacyWait = { ...task, mergeRequest: { ...waiting.mergeRequest!,
+    reason: 'Waiting for the project merge turn for 31m 0s (held by TASK-868 for 32m 0s).' } }
+  expect(mergeStallForBoard([legacyWait], now)).toMatchObject({ since, text: expect.stringContaining('TASK-868 holds the merge turn.') })
+})
+
+it.each([
+  ['cooling', MERGE_TURN_COOLING],
+  ['memory', MERGE_TURN_MEMORY],
+  ['low-disk', MERGE_TURN_LOW_DISK],
+  ['low-disk with a figure', MERGE_TURN_LOW_DISK + ' 2 GB free.'],
+])('uses the saved wait timestamp for a %s notice', (_hold, reason) => {
+  const task = { ...waiting, mergeApproval: undefined, mergeTurnWait: { since },
+    mergeRequest: { ...waiting.mergeRequest!, reason } }
+  expect(mergeStallForBoard([task], since + 31 * 60_000)).toMatchObject({ since })
 })
