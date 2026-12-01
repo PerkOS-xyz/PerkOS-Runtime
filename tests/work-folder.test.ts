@@ -1,11 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, join, relative } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE, type ApiHost } from '../src/main/api'
-import { WORK_CACHE, WORK_TMP, WorkFolder, WorkFolderUnavailable } from '../src/main/core/work-folder'
-import { disks, makeMergeTemp, npmProbe, makeTempOrSystem, npmCacheEnvironment, releaseWorkFolderTemp, tempEnvironment, tempRoots, useWorkFolderTemp } from '../src/main/core/run-temp'
+import { isTaskTempFolder, WORK_CACHE, WORK_TMP, WorkFolder, WorkFolderUnavailable } from '../src/main/core/work-folder'
+import { currentTaskStep, disks, makeMergeTemp, npmProbe, makeTempOrSystem, npmCacheEnvironment, releaseWorkFolderTemp, removeTaskTemp, STEP_TMPDIR_MAX, stepTempEnvironment, taskFolderInUse, tempEnvironment, tempRoot, tempRoots, useWorkFolderTemp, withTaskStep } from '../src/main/core/run-temp'
 
 let root: string
 let data: string
@@ -194,6 +195,115 @@ it('makes a merge check\'s temporary folder in the work folder, and waits while 
     expect(await npmCacheEnvironment(root, {})).toEqual({})
     expect(tempRoots()).toEqual([tmpdir()])
   } finally { releaseWorkFolderTemp(storage) }
+})
+
+it('gives each step of a task its own folder in the task\'s folder and removes it when the step ends', async () => {
+  const storage = new WorkFolder(data)
+  const folder = storage.taskTmp('task-1')
+  expect(dirname(folder)).toBe(join(root, WORK_TMP))
+  expect(basename(folder)).toMatch(/^[a-f0-9]{12}$/)
+  expect(storage.taskTmp('task-1')).toBe(folder)
+  // Another copy of the app with its own data folder never shares the task's folder.
+  const otherData = join(root, 'other data')
+  mkdirSync(otherData)
+  expect(new WorkFolder(otherData).taskTmp('task-1')).not.toBe(folder)
+  let step: string | undefined
+  await withTaskStep('task-1', 'merge', () => storage.taskTmp('task-1'), async () => {
+    // Nothing is made until the step asks for a temporary folder.
+    expect(currentTaskStep()?.path).toBeUndefined()
+    step = tempRoot()
+    expect(dirname(step)).toBe(folder)
+    expect(basename(step)).toMatch(/^m-[a-zA-Z0-9]{6}$/)
+    // A step of the same task inside it uses the same folder.
+    await withTaskStep('task-1', 'check', () => storage.taskTmp('task-1'), async () => { expect(tempRoot()).toBe(step) })
+    expect(taskFolderInUse(folder)).toBe(true)
+    expect(await removeTaskTemp(folder, 'task-1')).toBe(false)
+    expect(existsSync(step)).toBe(true)
+  })
+  expect(existsSync(step!)).toBe(false)
+  expect(taskFolderInUse(folder)).toBe(false)
+  expect(currentTaskStep()).toBeUndefined()
+  // Only the folder whose marker names the task goes, and it leaves nothing behind.
+  expect(await removeTaskTemp(folder, 'task-2')).toBe(false)
+  expect(existsSync(folder)).toBe(true)
+  expect(await removeTaskTemp(folder, 'task-1')).toBe(true)
+  expect(existsSync(folder)).toBe(false)
+  expect(readdirSync(join(root, WORK_TMP)).filter(name => name.startsWith('perkos-task-cleanup-'))).toEqual([])
+})
+
+it('never removes an unmarked or linked folder as a task\'s, nor one on a disk that is not the chosen one', async () => {
+  const storage = new WorkFolder(data)
+  const unmarked = join(storage.workTmp(), 'abcdef012345')
+  mkdirSync(unmarked)
+  writeFileSync(join(unmarked, 'keep'), 'x')
+  const target = storage.taskTmp('task-1')
+  const linked = join(storage.workTmp(), 'abcdef012346')
+  symlinkSync(target, linked)
+  for (const path of [unmarked, linked]) {
+    expect(isTaskTempFolder(path)).toBe(false)
+    expect(await removeTaskTemp(path)).toBe(false)
+  }
+  expect(existsSync(join(unmarked, 'keep'))).toBe(true)
+  expect(existsSync(target)).toBe(true)
+
+  const chosen = join(root, 'other disk')
+  mkdirSync(chosen)
+  storage.select(chosen)
+  const onDisk = storage.taskTmp('task-1')
+  expect(storage.existingTaskTemps('task-1').sort()).toEqual([target, onDisk].sort())
+  // Another disk at the chosen disk's mount path, with the same folders on it, is not the work disk.
+  renameSync(chosen, join(root, 'disconnected'))
+  mkdirSync(join(chosen, WORK_TMP, basename(onDisk)), { recursive: true })
+  writeFileSync(join(chosen, WORK_TMP, basename(onDisk), '.perkos-task-temp'), 'task-1')
+  expect(storage.existingTaskTemps('task-1')).toEqual([target])
+})
+
+it('needs no work disk for a step that never asks for a temporary folder, and waits for it in one that does', async () => {
+  const storage = new WorkFolder(data)
+  const chosen = join(root, 'other disk')
+  mkdirSync(chosen)
+  storage.select(chosen)
+  renameSync(chosen, join(root, 'disconnected'))
+  const answer = await withTaskStep('task-1', 'ask', () => storage.taskTmp('task-1'), async () => {
+    expect(stepTempEnvironment()).toBeUndefined()
+    expect(tempEnvironment()).toEqual({})
+    expect(() => tempRoot()).toThrow(WorkFolderUnavailable)
+    return 'answered'
+  })
+  expect(answer).toBe('answered')
+  expect(existsSync(chosen)).toBe(false)
+})
+
+it('gives a step\'s programs its folder as TMPDIR only while a socket path under it fits', async () => {
+  const short = realpathSync(mkdtempSync(join('/tmp', 'pk-')))
+  try {
+    const shortData = join(short, 'd')
+    mkdirSync(shortData)
+    const storage = new WorkFolder(shortData)
+    await withTaskStep('task-1', 'build', () => storage.taskTmp('task-1'), async () => {
+      const env = stepTempEnvironment()!
+      expect(env).toEqual({ TMPDIR: tempRoot(), TMP: tempRoot(), TEMP: tempRoot() })
+      expect(Buffer.byteLength(env['TMPDIR']!)).toBeLessThanOrEqual(STEP_TMPDIR_MAX)
+      expect(tempEnvironment()).toEqual(env)
+      // A program's socket under it, like tsx's, can be made.
+      mkdirSync(join(env['TMPDIR']!, 'tsx-501'))
+      const server = createServer()
+      await new Promise<void>((resolve, reject) => server.once('error', reject).listen(join(env['TMPDIR']!, 'tsx-501', '99999.pipe'), resolve))
+      await new Promise(resolve => server.close(resolve))
+    })
+
+    const long = join(root, 'a work folder whose path is long enough to overflow a socket name')
+    mkdirSync(long)
+    const storageOnLongPath = new WorkFolder(data)
+    storageOnLongPath.select(long)
+    await withTaskStep('task-1', 'build', () => storageOnLongPath.taskTmp('task-1'), async () => {
+      // The step's own folders still go in its folder; its programs keep the temporary folder they had without one.
+      expect(dirname(dirname(tempRoot()))).toBe(join(long, WORK_TMP))
+      expect(Buffer.byteLength(tempRoot())).toBeGreaterThan(STEP_TMPDIR_MAX)
+      expect(stepTempEnvironment()).toBeUndefined()
+      expect(tempEnvironment()).toEqual({})
+    })
+  } finally { rmSync(short, { recursive: true, force: true }) }
 })
 
 it('reads the system\'s temporary folder only in the temporary folder helper', () => {

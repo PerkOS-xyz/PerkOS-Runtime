@@ -1,7 +1,7 @@
 import { mkdtempSync } from 'node:fs'
 import { join } from 'node:path'
 import SandboxBashExecutor from '@deepseek-ai/dsh-bash-sandbox'
-import { tempEnvironment } from '../core/run-temp'
+import { stepTempEnvironment, tempEnvironment } from '../core/run-temp'
 
 type Request = Parameters<SandboxBashExecutor['resolve']>[0]
 
@@ -19,7 +19,17 @@ export function sessionBash(scratch: string): typeof SandboxBashExecutor {
         const temp = tempEnvironment()
         return Object.keys(temp).length === 0 ? spec : { ...spec, env: { ...spec.env, ...temp } }
       }
-      if (policy.mode !== 'workspace-write' || policy.sessionId === undefined) return spec
+      if (policy.mode !== 'workspace-write') return spec
+      // In a task step a confined command writes its temporary files in the step's folder, which its sandbox grants.
+      const step = stepTempEnvironment()
+      if (step !== undefined) {
+        return {
+          ...spec,
+          env: { ...spec.env, ...step },
+          sandboxPolicy: { ...policy, additionalWritableRoots: [...(policy.additionalWritableRoots ?? []), step['TMPDIR']!] },
+        }
+      }
+      if (policy.sessionId === undefined) return spec
       let folder = this.temporaryFolders.get(policy.sessionId)
       if (folder === undefined) {
         folder = mkdtempSync(join(scratch, 'session-'))

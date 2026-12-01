@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -11,7 +11,7 @@ import { Log } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
-import { readDiskUsage } from '../src/main/core/run-temp'
+import { readDiskUsage, tempRoot, withTaskStep } from '../src/main/core/run-temp'
 import { Work } from '../src/main/core/work'
 import { WorkFolder } from '../src/main/core/work-folder'
 import { sharedData } from './shared-data'
@@ -273,6 +273,42 @@ describe('housekeeping', () => {
     expect(existsSync(join(work, 'fresh'))).toBe(true)
     // In the system's temporary folder only the app's own folders go.
     expect(existsSync(join(temp, 'unrelated'))).toBe(true)
+  })
+
+  it('removes a task\'s abandoned temporary folder and keeps one a running step uses, however old', async () => {
+    const storage = new WorkFolder(data)
+    const work = storage.workTmp()
+    const abandoned = storage.taskTmp('crashed-task')
+    mkdirSync(join(abandoned, 'b-AbC123'))
+    const busy = storage.taskTmp('running-task')
+    const ageAll = (folder: string): void => {
+      for (const path of [folder, ...readdirSync(folder, { recursive: true, encoding: 'utf8' }).map(name => join(folder, name))]) age(path, 5)
+    }
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    let started!: (path: string) => void
+    const stepMade = new Promise<string>(resolve => { started = resolve })
+    const step = withTaskStep('running-task', 'build', () => storage.taskTmp('running-task'), async () => {
+      started(tempRoot())
+      await held
+    })
+    try {
+      const stepFolder = await stepMade
+      const state = { now: Date.now() }
+      const { housekeeping } = make({ workTemporaryFolder: () => work }, state)
+      for (const folder of [abandoned, busy]) ageAll(folder)
+      await housekeeping.run()
+      state.now += DAY + 1
+      for (const folder of [abandoned, busy]) ageAll(folder)
+      await housekeeping.run()
+      expect(existsSync(abandoned)).toBe(false)
+      expect(existsSync(stepFolder)).toBe(true)
+      expect(readdirSync(work).filter(name => name.startsWith('perkos-task-cleanup-'))).toEqual([])
+    } finally {
+      release()
+      await step
+    }
+    expect(existsSync(busy)).toBe(true)
   })
 
   it('keeps an old folder whose files changed recently, and gives the work folder\'s temporary folder three days', async () => {

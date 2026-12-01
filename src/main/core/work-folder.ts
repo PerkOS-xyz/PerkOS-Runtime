@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
-import { accessSync, constants, lstatSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { createHash, randomUUID } from 'node:crypto'
+import { accessSync, constants, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { statfs } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path'
 import { promisify } from 'node:util'
@@ -19,6 +19,10 @@ export const WORK_TMP = '.perkos-tmp'
 export const WORK_CACHE = '.perkos-cache'
 /** The generic name earlier versions created in a work folder: read only to sweep the app's own `perkos-` leftovers. */
 const LEGACY_TMP = 'tmp'
+/** The file that marks a folder in `.perkos-tmp` as one task's temporary folder. It holds the task's id. */
+const TASK_TEMP_MARKER = '.perkos-task-temp'
+/** A task's folder name: short, so a socket path under a step's TMPDIR still fits. */
+const TASK_TEMP_NAME = /^[a-f0-9]{12}$/
 export const WORK_FOLDER_WAIT = 'The work folder is unavailable. Reconnect its disk or choose a folder in Computer settings.'
 
 interface Location { path: string; id: string }
@@ -31,6 +35,20 @@ function isLocation(value: unknown): value is Location {
 
 function isDirectory(path: string): boolean {
   return lstatSync(path, { throwIfNoEntry: false })?.isDirectory() === true && realpathSync(path) === path
+}
+
+/**
+ * Is `path` a task's temporary folder: a real folder, not a link, with a task folder's name and its marker file,
+ * which names `taskId` when one is given? Anything else is never treated as one, and so never removed as one.
+ */
+export function isTaskTempFolder(path: string, taskId?: string): boolean {
+  if (!TASK_TEMP_NAME.test(basename(path))) return false
+  try {
+    if (!isDirectory(path)) return false
+    const marker = join(path, TASK_TEMP_MARKER)
+    const entry = lstatSync(marker, { throwIfNoEntry: false })
+    return entry?.isFile() === true && entry.size <= 512 && (taskId === undefined || readFileSync(marker, 'utf8') === taskId)
+  } catch { /* Silent: A folder that vanished or cannot be read is not treated as a task's. */ return false }
 }
 
 function inside(path: string, root: string): boolean {
@@ -106,6 +124,11 @@ export class WorkFolder {
 
   private worktrees(path: string): string { return join(path, basename(this.dataDir) + '-worktrees') }
 
+  /** A task's folder name. The data folder counts, so two copies of the app sharing a work folder never share one. */
+  private taskTempName(taskId: string): string {
+    return createHash('sha256').update(this.dataDir + '\0' + taskId).digest('hex').slice(0, 12)
+  }
+
   /** The task checkout root in the default folder, beside the data folder. */
   get defaultWorktreeRoot(): string { return this.worktrees(this.defaultPath) }
 
@@ -163,6 +186,38 @@ export class WorkFolder {
     const path = this.child(this.child(this.workFolder(), WORK_CACHE), name)
     this.assertAvailable()
     return path
+  }
+
+  /**
+   * One task's temporary folder in `.perkos-tmp`, made when missing with a marker that names the task, so only
+   * the app's own task folders are ever removed as such.
+   * @throws WorkFolderUnavailable while the work folder's disk is missing.
+   */
+  taskTmp(taskId: string): string {
+    const path = join(this.workTmp(), this.taskTempName(taskId))
+    try { mkdirSync(path, { mode: 0o700 }) }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+    // A folder made just before the disk went, or by an interrupted run, is marked once it is known to be empty.
+    if (isDirectory(path) && lstatSync(join(path, TASK_TEMP_MARKER), { throwIfNoEntry: false }) === undefined && readdirSync(path).length === 0) {
+      writeFileSync(join(path, TASK_TEMP_MARKER), taskId, { flag: 'wx', mode: 0o600 })
+    }
+    if (!isTaskTempFolder(path, taskId)) throw new Error('The task’s temporary folder is redirected or belongs to another program.')
+    this.assertAvailable()
+    return path
+  }
+
+  /**
+   * The task's temporary folders that exist in the work folders used on this computer, only on disks whose
+   * identity still matches. Nothing is made.
+   */
+  existingTaskTemps(taskId: string): string[] {
+    const locations = new Map<string, Location | undefined>([[this.defaultPath, undefined]])
+    for (const location of this.settings.previous) locations.set(location.path, location)
+    if (this.settings.selected?.id) locations.set(this.settings.selected.path, this.settings.selected)
+    return [...locations].flatMap(([path, location]) => {
+      const folder = join(path, WORK_TMP, this.taskTempName(taskId))
+      return this.reachable(path, location) && isTaskTempFolder(folder, taskId) ? [folder] : []
+    })
   }
 
   /**
