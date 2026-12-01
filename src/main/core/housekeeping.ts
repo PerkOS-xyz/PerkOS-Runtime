@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { statSync } from 'node:fs'
-import { lstat, readdir, rm, stat, statfs, unlink } from 'node:fs/promises'
+import { lstat, readdir, rm, rmdir, stat, statfs, unlink } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join } from 'node:path'
 import { legacyWorkTempRoots, removeTaskTemp, systemTempRoot, taskFolderInUse, workTempRoot } from './run-temp'
 import { isTaskTempFolder, WORK_TMP, type WorkFolder } from './work-folder'
@@ -233,6 +233,9 @@ export class Housekeeping {
         const file = await lstat(path).catch(() => undefined) // Silent: a trashed file that vanished needs no sweep.
         if (!file?.isFile() || Math.max(file.mtimeMs, file.ctimeMs) >= cutoff || !current()) continue
         if (dryRun || await unlink(path).then(() => true, () => false)) count += 1 // Silent: a file that cannot be removed is tried again tomorrow.
+      }
+      if (!dryRun && basename(folder) !== '.trash' && current()) {
+        await rmdir(folder).catch(() => undefined) // Silent: a nonempty, vanished, or inaccessible folder needs no further cleanup now.
       }
     }
     for (const folder of knowledgeTrashFolders(dir)) await visit(folder)
