@@ -1,4 +1,5 @@
 import type { AgentAccessResult } from './agent-access'
+import type { PersonalData } from './knowledge-scan'
 import type { ProjectTheme, ThemeTemplate } from './themes'
 
 export interface PublishedThemeTemplate {
@@ -1528,6 +1529,18 @@ export interface WindowErrorReport {
 }
 
 /** Activity, Health: every computer, what kept failing on them lately, and this computer's last day. */
+/** The last sweep of leftover folders, branches and temporary copies on this computer. */
+export interface HealthHousekeeping {
+  at: number
+  /** True when it only reported what it would remove. */
+  dryRun: boolean
+  tasks: number
+  worktrees: number
+  branches: number
+  tempFolders: number
+  proofImages: number
+}
+
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
@@ -1539,6 +1552,7 @@ export interface HealthReport {
   crashes?: HealthCrash[]
   watchdogEnabled?: boolean
   updateRollback?: { text: string; at: number }
+  housekeeping?: HealthHousekeeping
 }
 
 /** What agents used: today against each one's daily limit, and the last seven days. */
@@ -1681,6 +1695,9 @@ export interface ComputerUpdateAnswer {
   name: string
   answer: UpdateAnswer
 }
+
+/** The public half of a computer's X25519 key, advertised on its authenticated links. */
+export interface EncryptionPublicJwk { kty: 'OKP'; crv: 'X25519'; x: string }
 
 /** Another computer with PerkOS Runtime, linked from this one so its agents can be used here. */
 export interface ComputerVersion {
@@ -2016,6 +2033,7 @@ export type CoreEvent =
   | { type: 'nodes/load'; local: NodeLoad; linked: Record<string, NodeLoad> }
   // Notes in a knowledge scope changed, here or in the folder.
   | { type: 'knowledge'; scopeId: string }
+  | { type: 'knowledge/personal'; scopeId: string; noteId: string; found: PersonalData[]; at: number }
   // Shared data in a scope (`global` or `project:<id>`) changed, here or from a linked computer.
   | { type: 'oplog'; scope: string }
   // An event from a linked computer, as that computer sent it.

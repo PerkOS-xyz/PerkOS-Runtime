@@ -20,7 +20,7 @@ import { mkdirSync, renameSync, rmSync } from 'node:fs'
 import { platform } from 'node:os'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type IdleUpdateAnswer, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedLinkedCall, type QueuedMessage, type RuntimeStatus, type UpdateAnswer } from '../../shared/contract'
+import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type EncryptionPublicJwk, type IdleUpdateAnswer, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedLinkedCall, type QueuedMessage, type RuntimeStatus, type UpdateAnswer } from '../../shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
 import { activityLimit, incomingActivity, isBuilderWait, type Activity } from '../../shared/activity'
@@ -28,7 +28,7 @@ import type {} from './roster'
 import { linkEvent, linkGrants, versionForLink } from '../link-permission'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
-import { KEY_CHANGED, nodeKey, publicJwk, signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
+import { KEY_CHANGED, nodeEncryptionKey, nodeKey, publicJwk, signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
 import { discoverTls, encryptedAddress, pinnedPost, PinnedLinkAgent, tlsAddress, validTlsPort, WRONG_COMPUTER, WrongComputer } from './link-tls'
 import { objectOf, startExchange, type LinkChannel } from './link-exchange'
 import { nodeFingerprint } from '../../shared/key'
@@ -134,6 +134,7 @@ export function closedNotice(name: string, why: LinkClosed): string {
 interface Linked {
   grant?: string
   key?: PublicJwk
+  encryptionKey?: EncryptionPublicJwk
   tlsRequired?: true
   tlsPort?: number
   encrypted?: boolean
@@ -373,6 +374,7 @@ export class Nodes extends Service {
   private readonly nodeFile: string
   private readonly storedId: string | undefined
   key?: NodeKey
+  encryptionKey?: EncryptionPublicJwk
   private readonly links = new Map<string, NodeLink>()
   private readonly seenJoins = new Set<string>()
   private readonly waiting = new Map<string, { url: string; channel: LinkChannel; key: PublicJwk; expiresAt: number; accountId?: string; tlsPort?: number }>()
@@ -435,6 +437,7 @@ export class Nodes extends Service {
   async [Service.init](): Promise<void> {
     const key = await nodeKey(this.ctx.secrets, true, this.ctx.get('log'))
     if (key !== undefined) this.key = key
+    this.encryptionKey = (await nodeEncryptionKey(this.ctx.secrets, true))?.jwk
     // Existing IDs index local and shared records. New computers use the full key hash.
     if (this.storedId === undefined) {
       this.identity.id = key?.thumbprint ?? randomUUID()
@@ -1715,6 +1718,14 @@ export class Nodes extends Service {
       positionFile: join(this.folder(nodeId), 'position.json'),
       acceptKey: key => this.acceptKey(nodeId, key),
       learnKey: key => this.learnKey(nodeId, key),
+      encryptionKey: () => this.encryptionKey,
+      learnEncryptionKey: encryptionKey => {
+        if (this.links.get(nodeId) !== link || this.adopting.has(nodeId)) return
+        const nodes = this.linked()
+        if (nodes.some(node => node.id === nodeId && node.encryptionKey?.x !== encryptionKey.x)) {
+          this.save(nodes.map(node => node.id === nodeId ? { ...node, encryptionKey } : node))
+        }
+      },
       pin: () => this.linked().find(each => each.id === nodeId) ?? {},
       requireTls: port => {
         const nodes = this.linked()

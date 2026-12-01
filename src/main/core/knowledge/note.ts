@@ -3,6 +3,7 @@
  * reads and keeps (`perkos-id`, `category`, `source`, `updated`; any other
  * key the person or Obsidian added stays as it was), then the text.
  */
+import { looksSecret as secretReason } from '../../../shared/knowledge-scan'
 
 /** A note's file split into its frontmatter lines and its text. */
 export interface ParsedNote {
@@ -69,23 +70,7 @@ export function fileTitle(title: string): string {
   return clean === '' ? 'Untitled' : clean
 }
 
-/** Text that looks like a key, a token or a password: it belongs in Settings, never in a note that may travel. */
-const SECRETS = [
-  /\bsk-[A-Za-z0-9_-]{20,}/,
-  /\bsk-ant-[A-Za-z0-9_-]{20,}/,
-  /\bgh[pousr]_[A-Za-z0-9]{30,}/,
-  /\bgithub_pat_[A-Za-z0-9_]{40,}/,
-  /\bAKIA[0-9A-Z]{16}\b/,
-  /\bxox[abprs]-[A-Za-z0-9-]{10,}/,
-  /\bAIza[0-9A-Za-z_-]{35}\b/,
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----/,
-  /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/,
-]
-
-/**
- * @param text - what would be written.
- * @returns whether it looks like it carries a key, a token or a private key.
- */
+/** Boolean form for callers that only need to know whether a secret was found. */
 export function looksSecret(text: string): boolean {
-  return SECRETS.some(pattern => pattern.test(text))
+  return secretReason(text) !== undefined
 }

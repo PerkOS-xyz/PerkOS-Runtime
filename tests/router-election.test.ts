@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest'
+import type { Task } from '../src/shared/contract'
 import { electRouter, routerPredecessors, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
 
 const projectId = 'project'
@@ -16,9 +17,9 @@ function report(nodeId: string, patch: Partial<RouterStatus> = {}): RouterStatus
   }
 }
 
-function takeover(selfId: string, at: number, lastReplies: Map<string, number>, status = report(selfId, { at })) {
-  return electRouter(projectId, selfId, status, at, routerPredecessors(order, 'laptop', selfId), id =>
-    at - (lastReplies.get(id) ?? at) >= fiveMinutes)
+function takeover(selfId: string, at: number, lastReplies: Map<string, number>, status = report(selfId, { at }), board: Task[] = [], reachable: string[] = []) {
+  return electRouter(projectId, selfId, status, at, routerPredecessors(order, 'laptop', selfId),
+    id => at - (lastReplies.get(id) ?? at) >= fiveMinutes, board, id => reachable.includes(id))
 }
 
 it('lets only the next computer take over when both can check only the silent router', () => {
@@ -38,7 +39,7 @@ it('checks from the current router and wraps around the saved order', () => {
   expect(routerPredecessors(order, 'studio', 'mini')).toEqual(['studio'])
   const ahead = routerPredecessors(order, 'studio', 'laptop')
   expect(ahead).toEqual(['studio', 'mini'])
-  expect(electRouter(projectId, 'laptop', report('laptop'), now, ahead, id => id !== 'studio')).toBeUndefined()
+  expect(electRouter(projectId, 'laptop', report('laptop'), now, ahead, id => id !== 'studio', [], () => true)).toBeUndefined()
   expect(routerPredecessors(order, 'studio', 'studio')).toBeUndefined()
   expect(routerPredecessors(order, 'laptop', 'unlisted')).toBeUndefined()
 })
@@ -63,4 +64,18 @@ it('allows the next computer to route while all its builder slots are busy', () 
   const full = report('studio', { working: 4, takes: false })
   const replies = new Map([['laptop', now - fiveMinutes]])
   expect(takeover('studio', now, replies, full)).toBe(full)
+})
+
+it('requires a connection to every remote owner with work ready to route', () => {
+  const replies = new Map([['laptop', now - fiveMinutes]])
+  const status = report('studio')
+  const waiting: Task = {
+    id: 'waiting', projectId, name: 'Waiting', prompt: '', status: 'Backlog', priority: 'Medium', ownerNode: 'mini', createdAt: 1, updatedAt: 1,
+  }
+  const working: Task = { ...waiting, id: 'working', status: 'In progress', ownerNode: 'laptop' }
+  const blocked: Task = { ...waiting, id: 'blocked', parents: ['working'], ownerNode: 'laptop' }
+  const local: Task = { ...waiting, id: 'local', ownerNode: 'studio' }
+  const board = [waiting, working, blocked, local]
+  expect(takeover('studio', now, replies, status, board)).toBeUndefined()
+  expect(takeover('studio', now, replies, status, board, ['mini'])).toBe(status)
 })
