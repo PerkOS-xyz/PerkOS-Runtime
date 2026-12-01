@@ -761,7 +761,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     : header.row2.flatMap<HeaderControl>(control => control === 'settings' ? ['newWindow', control] : [control])
   const notifications = <ProjectNotifications key={project.id} count={attention.length} open={notificationsOpen} onToggle={toggleNotifications}
     onOpenComputers={onOpenNodes}
-    projectId={project.id} mergeStall={mergeStall} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />
+    projectId={project.id} mergeStall={mergeStall} cleanupOffer={project.cleanupOffer} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />
   const controls: Record<HeaderControl, ReactNode> = {
     title: <h1 className="board-name" title={project.name}>{project.name}</h1>,
     progress: <div className="board-progress">

@@ -31,7 +31,7 @@ import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync
 import { cpus } from 'node:os'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectCleanupOffer, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
 import { readRoutine } from '../../shared/routines'
 import { canMoveBeforeBuild, hasFreshRouterStatus, neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, reportedBuildAccessNotice, staleTaskWrite, TASK_LEASE, taskLease, taskLeaseExpired, type RouterStatus } from '../../shared/routing'
@@ -138,6 +138,9 @@ export function readBoardPass(projects: Pick<Projects, 'list' | 'board'> & Parti
   }))
 }
 const TAKEOVER_COMPUTER = 'takeover-computer'
+const CLEANUP_REPORT = 'cleanup-report'
+export const CLEANUP_DECISION = 'cleanup-decision'
+type CleanupCompletion = { id: string; at: number }
 const BOARD_TOPICS = new Map<string, BoardTopic>([
   [TASK, 'tasks'], ['review', 'reviews'], ['merge-request', 'merge-requests'],
   ['coordination', 'messages'], ['lead', 'messages'], ['plan', 'plans'], [TAKEOVER_COMPUTER, 'computers'],
@@ -477,7 +480,9 @@ export class Projects extends Service {
         for (const { entity, entityId } of touched) if (entity === 'theme-image') images?.delete(entityId)
       }
       const cached = this.projectReads.get(projectId)?.project
-      if (projectChanged || cyclesChanged || touched?.some(({ entity, node }) =>
+      const cleanupChanged = cached?.cleanupFinishedTasks === false && touched?.some(({ entity, field }) =>
+        entity === CLEANUP_REPORT || entity === CLEANUP_DECISION || entity === TASK && ['status', 'statusAt', 'createdAt', 'deleted'].includes(field))
+      if (projectChanged || cyclesChanged || cleanupChanged || touched?.some(({ entity, node }) =>
         entity === TAKEOVER_COMPUTER || entity === 'theme-image' ||
         (cached && (!cached.routingOrder.includes(node) || !cached.mergingOrder.includes(node))
           && (!this.projectSettings.get(projectId)?.routingOrder || !this.projectSettings.get(projectId)?.mergingOrder)))) {
@@ -671,6 +676,86 @@ export class Projects extends Service {
     return this.boards.get(projectId)?.row(id)?.task
   }
 
+  private readonly cleanupCompletions = new WeakMap<readonly Task[], CleanupCompletion>()
+
+  /**
+   * The moment every task of the project became Done, the same on every computer, even after a task's checkout
+   * or branch fields are cleared. Undefined while any task is open or the board is empty.
+   */
+  cleanupCompletion(projectId: string, tasks: readonly Task[] = this.board(projectId)): CleanupCompletion | undefined {
+    if (tasks.length === 0 || tasks.some(task => task.status !== 'Done')) return
+    const cached = this.cleanupCompletions.get(tasks)
+    if (cached) return cached
+    const scope = projectScope(projectId)
+    const statuses = this.ctx.oplog.changedAt(scope, TASK, 'status')
+    const deleted = [...this.ctx.oplog.changedAt(scope, TASK, 'deleted')].sort(([a], [b]) => a < b ? -1 : 1)
+    const finished = tasks.map(task => [task.id, task.statusAt ?? (Date.parse(statuses.get(task.id) ?? '') || task.createdAt)] as const)
+      .sort(([a], [b]) => a < b ? -1 : 1)
+    const at = finished.reduce((latest, [, at]) => Math.max(latest, at),
+      deleted.reduce((latest, [, at]) => Math.max(latest, Date.parse(at) || 0), 0))
+    const completion = { id: createHash('sha256').update(JSON.stringify([finished, deleted])).digest('hex'), at }
+    this.cleanupCompletions.set(tasks, completion)
+    return completion
+  }
+
+  /**
+   * The person's Clean up or Keep for this computer's share of one completion, made in a window. A choice covers
+   * only the computers whose reports the offer counted: a computer that had not reported yet measures and reports
+   * first, so the person sees its space in a new offer before it removes anything.
+   */
+  cleanupDecision(projectId: string, completion: string, nodeId = this.ctx.nodes.self().id): 'clean' | 'keep' | undefined {
+    const scope = projectScope(projectId)
+    const report = this.ctx.oplog.get(scope, CLEANUP_REPORT, nodeId, 'report')?.report
+    if (field(report, 'completion') !== completion) return
+    for (const { fields } of this.ctx.oplog.list(scope, CLEANUP_DECISION)) {
+      const nodes = fields.nodes
+      if (fields.completion !== completion || !Array.isArray(nodes) || !nodes.includes(nodeId)) continue
+      if (fields.decision === 'clean' || fields.decision === 'keep') return fields.decision
+    }
+    return undefined
+  }
+
+  /** This computer's share of an open offer: what its own cleanup would free. */
+  reportCleanup(projectId: string, completion: string, bytes: number, count: number): void {
+    const self = this.ctx.nodes.self()
+    const scope = projectScope(projectId)
+    const report = { completion, name: self.name, bytes, count }
+    const previous = this.ctx.oplog.get(scope, CLEANUP_REPORT, self.id, 'report')?.report
+    if (!isDeepStrictEqual(previous, report) && (count > 0 || field(previous, 'completion') === completion)) {
+      this.ctx.oplog.write(scope, CLEANUP_REPORT, self.id, { report })
+    }
+  }
+
+  /** The reports of the computers the person has not decided for yet, as one offer. */
+  private openCleanup(projectId: string): (ProjectCleanupOffer & { completion: string; nodes: string[] }) | undefined {
+    const completion = this.cleanupCompletion(projectId)
+    if (!completion) return
+    const scope = projectScope(projectId)
+    const decided = this.ctx.oplog.list(scope, CLEANUP_DECISION).filter(({ fields }) => fields.completion === completion.id)
+    const reports = this.ctx.oplog.list(scope, CLEANUP_REPORT).flatMap(({ id: node, fields }) => {
+      const { completion: id, bytes, count, name } = fields.report as Partial<{ completion: string; bytes: number; count: number; name: string }> ?? {}
+      return id === completion.id && typeof name === 'string' && typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes >= 0
+        && typeof count === 'number' && count > 0 && this.cleanupDecision(projectId, completion.id, node) === undefined ? [{ node, name, bytes }] : []
+    })
+    if (reports.length === 0) return
+    // The first offer of a completion keeps its id; each later one gets its own.
+    const id = decided.length === 0 ? completion.id : createHash('sha256').update(JSON.stringify([completion.id, decided.length])).digest('hex')
+    return { id, completion: completion.id, nodes: reports.map(report => report.node).sort(),
+      bytes: reports.reduce((sum, report) => sum + report.bytes, 0), computers: reports.map(report => report.name).sort() }
+  }
+
+  private cleanupOffer(projectId: string): ProjectCleanupOffer | undefined {
+    const open = this.openCleanup(projectId)
+    return open && { id: open.id, bytes: open.bytes, computers: open.computers }
+  }
+
+  /** Record the person's choice for the open offer. Each computer it counted then cleans, or keeps, its own folders. */
+  decideCleanup(projectId: string, offer: string, decision: 'clean' | 'keep'): void {
+    const open = this.openCleanup(projectId)
+    if (open?.id !== offer) throw new Error('This project cleanup offer is no longer open.')
+    this.ctx.oplog.write(projectScope(projectId), CLEANUP_DECISION, offer, { decision, completion: open.completion, nodes: open.nodes })
+  }
+
   /** Commit the pass's field updates together, skipping decisions invalidated in the meantime. */
   writePass(writes: readonly PassWrite[]): void {
     const byScope = new Map<string, BoardRepair[]>()
@@ -753,6 +838,10 @@ export class Projects extends Service {
     const excludedReviewAgents = settings?.excludedReviewAgents
     project.cleanupFinishedTasks = settings?.cleanupFinishedTasks !== false
     project.cleanupGraceHours = isCleanupGraceHours(settings?.cleanupGraceHours) ? settings.cleanupGraceHours : DEFAULT_CLEANUP_GRACE_HOURS
+    if (!project.cleanupFinishedTasks) {
+      const offer = this.cleanupOffer(project.id)
+      if (offer) project.cleanupOffer = offer
+    }
     return { ...project, ...(Array.isArray(excludedReviewAgents) ? { excludedReviewAgents: excludedReviewAgents.filter((id): id is string => typeof id === 'string') } : {}), ...(columns === undefined ? {} : { boardColumns: columns }), ...(excludedBuildAgents.length === 0 ? {} : { excludedBuildAgents }), ...(excludedBuildNodes.length === 0 ? {} : { excludedBuildNodes }), ...(theme === undefined ? {} : { theme }), ...(router === undefined ? {} : { router }), rebalanceWaiting: settings?.rebalanceWaiting !== false, fixStoppedTasks: settings?.fixStoppedTasks === true, learnAlone: settings?.learnAlone !== false, cycles: this.cycles(project.id), currentCycleId: this.currentCycleId(project.id), key: text(settings?.key) ?? projectKey(project.name), ...this.mergePolicy(project.id), merger, ...takeover, review: this.review(project.id), ...(this.selfRepair(project.id) ? {} : { selfRepair: false }), reviewLimit: this.reviewLimit(project.id), reviewRoundLimit: this.reviewRoundLimit(project.id), ...(this.autoRun(project.id) ? { autoRun: true } : {}), ...(allow.length === 0 ? {} : { allow }), ...(allowWaiting.length === 0 ? {} : { allowWaiting }), ...(allowDeclined.length === 0 ? {} : { allowDeclined }), ...desk }
   }
 

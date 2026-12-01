@@ -56,6 +56,8 @@ export default [
   { name: 'board-maximized', component: 'ShotBoard', query: { shot: 'board', maximized: 'true' }, measure },
   { name: 'desk-sparky', component: 'ShotBoard', prepare: context => checkDeskLayout(context) },
   { name: 'desk-project-chat', component: 'ShotBoard' },
+  { name: 'project-cleanup-chat', component: 'ShotBoard', ready: '.room [aria-label="Project cleanup"]' },
+  { name: 'project-cleanup-bell', component: 'ShotBoard', ready: '.project-notifications-panel[role="dialog"] [aria-label="Project cleanup"]' },
   { name: 'sparky-workload', component: 'ShotBoard', ready: '[data-shot-ready] .sparky-workload' },
   { name: 'sparky-workload-light', component: 'ShotBoard', ready: '[data-shot-ready] .sparky-workload' },
   { name: 'sparky-task-stop', component: 'ShotBoard', ready: '[data-shot-ready] .sparky-proposal-buttons' },
