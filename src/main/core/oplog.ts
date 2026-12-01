@@ -16,7 +16,6 @@
  */
 import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, constants, statfsSync, statSync } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { type Context, Service } from '@deepseek-ai/cordis'
@@ -26,6 +25,7 @@ import { dbSubject, type Transaction } from './db'
 import { savedNodeLinks, verifiesOplogProof, type NodeKey } from './node-key'
 import type {} from './nodes'
 import { timed } from './perf'
+import { systemTempRoot } from './run-temp'
 import type { BoardChange } from './board-queue'
 
 declare module '@deepseek-ai/cordis' {
@@ -121,7 +121,7 @@ function fileBytes(file: string): number {
  * SQLITE_TMPDIR, TMPDIR, /var/tmp, /usr/tmp, /tmp and the current folder. It can be another disk, or memory.
  */
 export function sqliteTempFolder(env: NodeJS.ProcessEnv = process.env): string | undefined {
-  if (process.platform === 'win32') return tmpdir()
+  if (process.platform === 'win32') return systemTempRoot()
   for (const folder of [env.SQLITE_TMPDIR, env.TMPDIR, '/var/tmp', '/usr/tmp', '/tmp', '.']) {
     if (!folder) continue
     try {
