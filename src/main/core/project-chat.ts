@@ -274,7 +274,7 @@ export class ProjectChat extends Service {
    * @param botId - an agent, for its own chat inside the project; none for the project chat.
    * @returns the first answer's turn id.
    */
-  send(projectId: string, text: string, botId?: string): { turnId: string } {
+  send(projectId: string, text: string, botId?: string, projectOnlyKnowledge = false): { turnId: string } {
     const project = this.projectOf(projectId)
     const sparky = sparkyOf(this.ctx.bots.list())
     if (botId !== undefined) {
@@ -284,7 +284,9 @@ export class ProjectChat extends Service {
         id: projectChatId(projectId, botId),
         projectId,
         botId: agent.id,
-        brief: () => this.brief(projectId, agent.id, 'own', text),
+        readOnly: projectOnlyKnowledge,
+        projectOnlyKnowledge,
+        brief: () => this.brief(projectId, agent.id, 'own', text, projectOnlyKnowledge),
         folder: () => this.ctx.projects.project(projectId)?.folder,
         access: () => this.ctx.projects.project(projectId)?.access ?? 'ask',
         allow: () => this.ctx.projects.project(projectId)?.allow,
@@ -296,7 +298,8 @@ export class ProjectChat extends Service {
       projectId,
       botId: sparky.id,
       shared: true,
-      brief: speaker => this.brief(projectId, speaker, 'team', text),
+      projectOnlyKnowledge,
+      brief: speaker => this.brief(projectId, speaker, 'team', text, projectOnlyKnowledge),
       next: ({ message, answer }) => mentioned(this.team(project).filter(bot => bot.id !== sparky.id), [message, answer]),
     }, text)
   }
@@ -319,7 +322,7 @@ export class ProjectChat extends Service {
     for (const id of this.ctx.chats.ids(`${projectChatId(projectId)}-`)) this.ctx.chats.clear(id)
   }
 
-  private brief(projectId: string, speaker: string, where: 'team' | 'own', asked: string): string {
+  private brief(projectId: string, speaker: string, where: 'team' | 'own', asked: string, projectOnlyKnowledge: boolean): string {
     const project = this.ctx.projects.project(projectId)
     const sparky = sparkyOf(this.ctx.bots.list())
     const agent = this.ctx.bots.get(speaker)
@@ -331,7 +334,7 @@ export class ProjectChat extends Service {
       tasks: this.ctx.projects.board(projectId),
       sparky,
     }
-    const known = this.ctx.get('knowledge')?.relevant(asked, projectId, 'What this project knows (its knowledge notes):') ?? ''
+    const known = this.ctx.get('knowledge')?.relevant(asked, projectId, 'What this project knows (its knowledge notes):', projectOnlyKnowledge) ?? ''
     const brief = where === 'team' && agent.id === sparky.id ? projectBrief(input) : memberBrief({ ...input, agent }, where)
     return known === '' ? brief : `${brief}\n\n${known}`
   }

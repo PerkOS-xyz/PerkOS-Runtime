@@ -222,6 +222,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(id, fields['proof'])
   const optional: Partial<Task> = {}
+  if (fields.projectOnlyKnowledge === true) optional.projectOnlyKnowledge = true
   const planning = readTaskPlanning(fields.planning)
   if (planning !== undefined) optional.planning = planning
   const reviewApproval = readTaskReviewApproval(fields.reviewApproval)
