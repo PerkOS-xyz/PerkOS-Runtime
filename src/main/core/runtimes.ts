@@ -3,8 +3,27 @@
  * A plugin registers inside `ctx.effect()` so unloading it removes it.
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { RuntimeStatus } from '../../shared/contract'
+import { join } from 'node:path'
+import type { RouteClass, RuntimeStatus } from '../../shared/contract'
+import { DEFAULT_TRUSTED_ROUTES, ROUTE_CLASSES, ROUTE_CLASS_LABELS } from '../../shared/model-choice'
 import type { BotRuntime } from './runtime'
+import { readJson, writeJson } from './store'
+
+/** A computer's own preferences. No shared operation carries these. */
+export function trustedRoutes(dataDir: string): RouteClass[] {
+  const stored = readJson(join(dataDir, 'trusted-routes.json'), DEFAULT_TRUSTED_ROUTES)
+  return Array.isArray(stored) ? ROUTE_CLASSES.filter(route => stored.includes(route)) : []
+}
+
+export function setTrustedRoute(dataDir: string, route: unknown, trusted: unknown): RouteClass[] {
+  if (typeof route !== 'string' || !Object.hasOwn(ROUTE_CLASS_LABELS, route) || typeof trusted !== 'boolean') {
+    throw new Error('Choose a valid model route class and trust setting.')
+  }
+  const previous = trustedRoutes(dataDir)
+  const next = ROUTE_CLASSES.filter(item => item === route ? trusted : previous.includes(item))
+  writeJson(join(dataDir, 'trusted-routes.json'), next)
+  return next
+}
 
 declare module '@deepseek-ai/cordis' {
   interface Context {

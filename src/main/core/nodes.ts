@@ -29,7 +29,7 @@ import { linkEvent, linkGrants, versionForLink } from '../link-permission'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
 import { KEY_CHANGED, nodeEncryptionKey, nodeKey, publicJwk, signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
-import { discoverTls, pinnedPost, PinnedLinkAgent, tlsAddress, validTlsPort, WRONG_COMPUTER, WrongComputer } from './link-tls'
+import { discoverTls, encryptedAddress, pinnedPost, PinnedLinkAgent, tlsAddress, validTlsPort, WRONG_COMPUTER, WrongComputer } from './link-tls'
 import { objectOf, startExchange, type LinkChannel } from './link-exchange'
 import { nodeFingerprint } from '../../shared/key'
 import { grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash, verifiesEnd, verifiesEndAck, type EndDelivery } from './link-ended'
@@ -773,7 +773,7 @@ export class Nodes extends Service {
   private ownedAddresses(peer: OwnedPeer, report: OwnedReport): string[] {
     if (!validTlsPort(report.port)) return []
     const observed = peer.address?.replace(/^::ffff:/, '')
-    const address = observed === undefined ? undefined : `http://${observed.includes(':') ? '[' + observed + ']' : observed}:${report.port}`
+    const address = observed === undefined ? undefined : `https://${observed.includes(':') ? '[' + observed + ']' : observed}:${report.port}`
     return [...new Set([peer.url, address, ...report.urls].filter((url): url is string => typeof url === 'string'))]
   }
 
@@ -819,7 +819,7 @@ export class Nodes extends Service {
     if (!/^\d{6}$/.test(code)) throw new Error('Enter the six-digit invitation code.')
     if (this.key === undefined) throw new Error('Unlock this computer’s key before linking.')
     const exchange = startExchange(this.key)
-    const first = await this.ask(url, '/pair/computer', exchange.hello)
+    const first = await this.ask(url, '/pair/computer', exchange.hello, fingerprint)
     const answer = await this.linkAnswer(first, 'That computer did not open a computer invitation.')
     const { channel, peer, reveal, tlsPort } = exchange.finish(answer, { ...this.linkIdentity(), code }, fingerprint)
     const second = await this.ask(url, '/pair/computer/finish', reveal, peer, tlsPort)
@@ -888,12 +888,18 @@ export class Nodes extends Service {
   }
 
   /** Ask the other computer one thing while linking. */
-  private async ask(url: string, path: string, body: unknown, key?: PublicJwk, tlsPort?: number): Promise<Response> {
+  private async ask(url: string, path: string, body: unknown, key?: PublicJwk | string, tlsPort?: number): Promise<Response> {
     try {
       const headers = { 'content-type': 'application/json' }
       const json = JSON.stringify(body)
-      if (tlsPort !== undefined && key !== undefined) return await pinnedPost(new URL(path, tlsAddress(url, tlsPort)), new PinnedLinkAgent(key), headers, json)
+      const secure = () => pinnedPost(new URL(path, tlsPort === undefined ? encryptedAddress(url) : tlsAddress(url, tlsPort)),
+        new PinnedLinkAgent(key ?? null), headers, json)
+      if (tlsPort !== undefined || new URL(url).protocol === 'https:') return await secure()
       return await fetch(`${url}${path}`, { method: 'POST', headers, body: json, redirect: 'error', signal: AbortSignal.timeout(15_000) })
+        .catch((error: unknown) => {
+          if (path === '/pair/computer' || path === '/pair/account') return secure()
+          throw error
+        })
     } catch (error) {
       if (error instanceof WrongComputer) throw error
       throw new Error(`Could not reach ${url}. Check that PerkOS Runtime is open there with Devices turned on, and that both computers are on the same network or Tailscale.`)
@@ -982,20 +988,21 @@ export class Nodes extends Service {
     return this.list().find(each => each.id === id) as NodeView
   }
 
-  /** End this grant locally before trying to tell the other computer. */
-  async unlink(nodeId: string): Promise<void> {
+  /** End this grant locally before trying to tell the other computer. Returns false if the link was left alone. */
+  async unlink(nodeId: string): Promise<boolean> {
     const node = this.find(nodeId)
     const ref = `node/${nodeId}`
     const token = node.grant === undefined ? await this.ctx.secrets.get(ref) : undefined
     const grant = node.grant ?? (token === undefined ? undefined : grantId(tokenHash(token)))
     const messages = this.outbox(nodeId).length
-    if (messages > 0 && !await this.confirmDiscardOutbox?.(node.name, messages, false)) return
+    if (messages > 0 && !await this.confirmDiscardOutbox?.(node.name, messages, false)) return false
     const current = this.linked().find(each => each.id === nodeId)
-    if (current === undefined || current.grant !== node.grant || this.adopting.has(nodeId)) return
+    if (current === undefined || current.grant !== node.grant || this.adopting.has(nodeId)) return false
     const note = grant === undefined || this.key === undefined ? undefined
       : this.linkEnds.keep(this.key, { from: this.identity.id, to: nodeId, grant }, { url: node.url, key: current.key })
     this.removeLink(nodeId)
     if (note !== undefined) await this.deliverLinkEnds(note.proof)
+    return true
   }
 
   /**
@@ -1159,16 +1166,20 @@ export class Nodes extends Service {
       if (note.target === undefined || this.sendingEnds.has(note.proof)) return
       this.sendingEnds.add(note.proof)
       try {
-        const reply = await fetch(`${note.target.url}${LINK_END_PATH}`, {
-          method: 'POST',
-          headers: {
-            [LINK_GRANT]: note.grant,
-            [LINK_ENDED]: note.proof,
-            [LINK_END_DELIVERY]: note.proof === first ? 'told-now' : 'told-at-next-contact',
-          },
-          redirect: 'error',
-          signal: AbortSignal.timeout(3000),
-        })
+        const { url, key } = note.target
+        const page = new URL(LINK_END_PATH, url)
+        const headers = {
+          [LINK_GRANT]: note.grant, [LINK_ENDED]: note.proof,
+          [LINK_END_DELIVERY]: note.proof === first ? 'told-now' : 'told-at-next-contact',
+        }
+        const secure = (key: PublicJwk) => pinnedPost(new URL(LINK_END_PATH, encryptedAddress(url)),
+          new PinnedLinkAgent(key), headers, undefined, 3000)
+        const reply = page.protocol === 'https:' && key !== undefined ? await secure(key)
+          : await fetch(page, { method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(3000) })
+            .catch((error: unknown) => {
+              if (key === undefined) throw error
+              return secure(key)
+            })
         if (reply.status === 204 && verifiesEndAck(reply.headers.get(LINK_END_ACK), note)) this.linkEnds.forget(note.proof)
         await reply.body?.cancel()
       } catch {

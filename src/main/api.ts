@@ -15,6 +15,8 @@ import type { DeskAction } from '../shared/sparky-status'
 import { deskFromProject } from '../shared/desk-export'
 import { serializeDeskForPublish } from '../shared/desks'
 import { canRetryOwnerMerge } from '../shared/merges'
+import { modelRouteClass } from '../shared/model-choice'
+import { setTrustedRoute, trustedRoutes } from './core/runtimes'
 import { waitingFor } from '../shared/tasks'
 import { readRoutine } from '../shared/routines'
 /**
@@ -98,7 +100,7 @@ export interface ApiHost {
    * @param current - the folder chosen before, if any.
    * @returns the chosen folder, or undefined when they cancel.
    */
-  pickFolder(current: string | undefined): Promise<string | undefined>
+  pickFolder(current: string | undefined, title?: string): Promise<string | undefined>
   /** Open a web link in the person's browser. */
   openExternal(url: string): Promise<void>
   /** Set when the client is another computer with PerkOS Runtime, linked to this one: its node id. */
@@ -151,7 +153,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'projects.shareRepository',
+  'projects.shareRepository', 'runtimes.setTrustedRoute', 'nodes.workFolder', 'nodes.chooseWorkFolder',
   'projects.setRouter', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
@@ -230,6 +232,7 @@ export const WINDOW_DECIDES = 'Update PerkOS Runtime on this computer. The compu
  * carries against this list.
  */
 export const VIEW_CALLS: ReadonlySet<string> = new Set([
+  'runtimes.trustedRoutes',
   'reports.digest', 'reports.dailyHour', 'recap.seen', 'recap.markSeen',
   'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'health.disk', 'stats.get',
   'desks.list', 'desks.picker', 'desks.get',
@@ -979,7 +982,15 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       const prefs = Object.fromEntries(NOTICE_KINDS.flatMap(({ id }) => (typeof field(patch, id) === 'boolean' ? [[id, field(patch, id)]] : [])))
       return { ...ctx.profile.setNoticePrefs(prefs), ...webhookPrefs() }
     },
-    'bots.list': () => ctx.bots.list(),
+    'bots.list': () => {
+      const bots = ctx.bots.list()
+      const runtimes = ctx.get?.('runtimes')?.known?.()
+      if (!runtimes?.length) return bots
+      return bots.map(bot => {
+        const routeClass = modelRouteClass(runtimes.find(runtime => runtime.id === bot.runtime), bot.model)
+        return routeClass === undefined ? bot : { ...bot, routeClass }
+      })
+    },
     'bots.checkAccess': (id, projectId) => {
       if (!host.local && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_FROM_A_DEVICE)
       const project = projectId == null ? undefined : projectForAction(projectId)
@@ -1002,6 +1013,8 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.runtimes.act(text(runtimeId, 'runtime'), text(actionId, 'action'))
     },
     'runtimes.refresh': () => ctx.runtimes.refresh(undefined, true),
+    'runtimes.trustedRoutes': () => trustedRoutes(ctx.db.dataDir),
+    'runtimes.setTrustedRoute': (route, trusted) => setTrustedRoute(ctx.db.dataDir, route, trusted),
     'orgs.list': () => ({ orgs: ctx.orgs.list(), activeOrgId: ctx.orgs.active() }),
     'orgs.create': name => ctx.orgs.create(text(name, 'name')),
     'orgs.rename': (id, name) => ctx.orgs.rename(text(id, 'business'), text(name, 'name')),
@@ -1950,10 +1963,17 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
     // Shared data: only a linked computer (or this computer's own window) may, never a paired phone,
     // and only for the global scope and the projects this computer has.
     'oplog.vector': scope => ctx.oplog.vector(sharedScope(scope)),
-    'oplog.since': (scope, vector, limit) => ctx.oplog.since(sharedScope(scope), cleanVector(vector), typeof limit === 'number' ? limit : undefined),
+    'oplog.since': (scope, vector, limit) => {
+      const shared = sharedScope(scope)
+      const cursor = cleanVector(vector)
+      const ops = ctx.oplog.since(shared, cursor, typeof limit === 'number' ? limit : undefined)
+      if (host.peer !== undefined && behind?.for.kind === 'sparky') ctx.get('scheduler')?.incomingSharedRead(shared, host.peer, cursor)
+      return ops
+    },
     'oplog.apply': (scope, ops) => {
       const shared = sharedScope(scope)
       const report = ctx.oplog.apply(shared, sharedOps(Array.isArray(ops) ? ops : []), host.peer)
+      if (host.peer !== undefined && behind?.for.kind === 'sparky') ctx.get('scheduler')?.incomingSharedRead(shared, host.peer)
       return { report, vector: ctx.oplog.vector(shared) }
     },
     'nodes.updateNow': () => {
@@ -1987,6 +2007,16 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return ctx.nodes.keepLatest(enabled)
     },
     'nodes.builderStatus': () => ctx.work.builderStatus(),
+    'nodes.workFolder': () => {
+      if (!host.local) throw new Error(NOT_AT_THE_WINDOW)
+      return ctx.work.workFolder.status()
+    },
+    'nodes.chooseWorkFolder': async disk => {
+      if (!host.local) throw new Error(NOT_AT_THE_WINDOW)
+      const path = disk === null ? null : await host.pickFolder(text(disk, 'disk'), 'Choose a work folder')
+      if (path !== undefined) ctx.work.setWorkFolder(path)
+      return ctx.work.workFolder.status()
+    },
     'nodes.builderLimit': () => {
       if (!host.local) throw new Error('Read this setting on this computer.')
       return ctx.work.getBuilderLimit()
@@ -2075,9 +2105,11 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
         ...(typeof explanation.expectedAgentId === 'string' || explanation.expectedAgentId === null
           ? { expectedAgentId: explanation.expectedAgentId } : {}),
       }
-      return ctx.projects.computerFolderReady(task.projectId, destination.ownerNode)
-        .then(ready => ready ? router.handover(taskId, destination, reason)
-          : refuse(plainFolderReason(ctx.projects.project(task.projectId)?.plainFolderHost, destination.ownerNode) ?? 'no folder'))
+      return ctx.projects.computerFolderReady(task.projectId, destination.ownerNode).then(ready => {
+        if (ctx.projects.router(task.projectId)?.nodeId !== host.peer) return refuse('only the project router may ask by itself')
+        return ready ? router.handover(taskId, destination, reason)
+          : refuse(plainFolderReason(ctx.projects.project(task.projectId)?.plainFolderHost, destination.ownerNode) ?? 'no folder')
+      })
     },
     // A coordinator the person let link computers joins two computers already linked here. The window still uses nodes.link.
     'nodes.linkOwned': (left, right) => {
@@ -2098,11 +2130,14 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       linksHere()
       return ctx.nodes.finishLink(text(id, 'request'))
     },
-    'nodes.unlink': async (nodeId, removeNotes) => {
+    'nodes.unlink': async nodeId => {
       linksHere()
       const id = text(nodeId, 'computer')
-      await ctx.nodes.unlink(id)
-      if (removeNotes === true && !ctx.nodes.hasOutgoingLink(id)) ctx.knowledge.removeFrom(id)
+      if (await ctx.nodes.unlink(id)) return ctx.knowledgeSync.unlinkCleanup(id)
+    },
+    'nodes.cleanUnlinkedKnowledge': (nodeId, revision) => {
+      linksHere()
+      return ctx.knowledgeSync.unlinkCleanup(text(nodeId, 'computer'), text(revision, 'cleanup revision'))
     },
     'nodes.call': (nodeId, method, args) => {
       if (method === 'projects.adopt' && Array.isArray(args)) {

@@ -10,6 +10,7 @@ type ProjectSource = { online: boolean; projects: string[] }
 
 const boardKey = (projectId: string, nodeId?: string): string => JSON.stringify([nodeId, projectId])
 const boardSource = (online: boolean): BoardSource => ({ online, listed: new Set(), boards: new Map() })
+export const BOARD_POLL_MS = 10_000
 
 function retainTasks(previous: Task[], next: Task[]): Task[] {
   const byId = new Map(previous.map(task => [task.id, task]))
@@ -53,6 +54,8 @@ function advanceBoard(board: BoardSnapshot, event: BoardEvent): BoardSnapshot | 
 /** One store per window. Revisions are independent for each computer's copy of a project. */
 export class BoardStore {
   private readonly snapshots = new KeyedStore<BoardSnapshot>()
+  private readonly taskIndexes = new WeakMap<Task[], Map<string, Task>>()
+  private readonly taskListeners = new Map<string, Map<string, Set<() => void>>>()
   private readonly sources = new Map<string | undefined, BoardSource>()
   private readonly listeners = new Set<(projectId: string, nodeId?: string) => void>()
 
@@ -64,6 +67,34 @@ export class BoardStore {
 
   subscribe(projectId: string, listener: () => void, nodeId?: string): () => void {
     return this.snapshots.subscribe(boardKey(projectId, nodeId), listener)
+  }
+
+  getTask(projectId: string, taskId: string, nodeId?: string): Task | undefined {
+    return this.taskIndex(this.get(projectId, nodeId)?.tasks)?.get(taskId)
+  }
+
+  private taskIndex(tasks: Task[] | undefined): Map<string, Task> | undefined {
+    if (tasks === undefined) return undefined
+    let index = this.taskIndexes.get(tasks)
+    if (index === undefined) {
+      index = new Map(tasks.map(task => [task.id, task]))
+      this.taskIndexes.set(tasks, index)
+    }
+    return index
+  }
+
+  subscribeTask(projectId: string, taskId: string, listener: () => void, nodeId?: string): () => void {
+    const key = boardKey(projectId, nodeId)
+    const tasks = this.taskListeners.get(key) ?? new Map<string, Set<() => void>>()
+    const listeners = tasks.get(taskId) ?? new Set<() => void>()
+    listeners.add(listener)
+    tasks.set(taskId, listeners)
+    this.taskListeners.set(key, tasks)
+    return () => {
+      listeners.delete(listener)
+      if (listeners.size === 0) tasks.delete(taskId)
+      if (tasks.size === 0) this.taskListeners.delete(key)
+    }
   }
 
   subscribeBoards(listener: (projectId: string, nodeId?: string) => void): () => void {
@@ -157,8 +188,11 @@ export class BoardStore {
   }
 
   private remove(projectId: string, nodeId?: string): void {
-    if (this.get(projectId, nodeId) === undefined) return
-    this.snapshots.set(boardKey(projectId, nodeId), undefined)
+    const key = boardKey(projectId, nodeId)
+    const before = this.snapshots.get(key)
+    if (before === undefined) return
+    this.snapshots.set(key, undefined)
+    this.notifyTasks(key, before.tasks, undefined)
     for (const listener of this.listeners) listener(projectId, nodeId)
   }
 
@@ -212,7 +246,19 @@ export class BoardStore {
       board = { ...board, tasks }
     }
     this.snapshots.set(key, board)
-    if (tasks !== board.tasks) for (const listener of this.listeners) listener(board.projectId, nodeId)
+    if (tasks === board.tasks) return
+    this.notifyTasks(key, tasks, board.tasks)
+    for (const listener of this.listeners) listener(board.projectId, nodeId)
+  }
+
+  private notifyTasks(key: string, before: Task[] | undefined, after: Task[] | undefined): void {
+    const listeners = this.taskListeners.get(key)
+    if (listeners === undefined) return
+    const previous = this.taskIndex(before)
+    const next = this.taskIndex(after)
+    for (const [id, subscribers] of listeners) {
+      if (previous?.get(id) !== next?.get(id)) for (const subscriber of subscribers) subscriber()
+    }
   }
 }
 

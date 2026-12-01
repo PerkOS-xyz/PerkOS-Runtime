@@ -1,6 +1,6 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, sep } from 'node:path'
 import { expect, it, vi } from 'vitest'
 import { DshKernel } from '../src/main/engine/dsh'
 
@@ -55,7 +55,7 @@ it('keeps note text out of the session files while the model still gets it', asy
 
 it('gives each session its own temporary environment and grants only its folder; Full access stays unchanged', async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-session-temp-')))
-  const kernel = await DshKernel.start(dir)
+  const kernel = await DshKernel.start(join(dir, 'data'))
   try {
     const route = { id: 'test', label: 'Test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
     const folder = join(dir, 'work')
@@ -69,7 +69,7 @@ it('gives each session its own temporary environment and grants only its folder;
     const a = resolve(first)
     const b = resolve(second)
     const temp = a.env!['TMPDIR']!
-    expect(dirname(temp)).toBe(join(dir, 'engine', 'scratch'))
+    expect(dirname(temp)).toBe(join(dir, 'data-worktrees', '.runtime', 'scratch'))
     expect(statSync(temp).isDirectory()).toBe(true)
     expect(a.env).toMatchObject({ TMPDIR: temp, TMP: temp, TEMP: temp })
     const child = kernel.ctx.get('subprocess')!.spawn({
@@ -155,6 +155,30 @@ it('registers a command only in its engine seat for one turn', async () => {
     expect(kernel.ctx.tools.get(name, first)).toBeUndefined()
   } finally {
     await kernel.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 60_000)
+
+it('keeps the engine starting when the scratch root beside the data folder cannot be used', async () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-session-fallback-')))
+  const data = join(dir, 'data')
+  mkdirSync(data)
+  writeFileSync(join(dir, 'data-worktrees'), 'not a folder')
+  const kernel = await DshKernel.start(data)
+  let temp: string | undefined
+  try {
+    const route = { id: 'test', label: 'Test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
+    const agent = await kernel.open(undefined, dir, route)
+    kernel.setAccess(agent, 'ask')
+    const shell = kernel.ctx.get('shell')!
+    temp = shell.resolve({ command: 'env', sandboxPolicy: kernel.ctx.get('sandboxPolicy')!.resolve({ session: agent.session }) }).env!['TMPDIR']!
+    const scratch = dirname(temp)
+    expect(dirname(scratch)).toBe(realpathSync(tmpdir()))
+    expect(scratch.startsWith(data + sep)).toBe(false)
+    expect(statSync(temp).isDirectory()).toBe(true)
+  } finally {
+    await kernel.dispose()
+    if (temp !== undefined) rmSync(dirname(temp), { recursive: true, force: true })
     rmSync(dir, { recursive: true, force: true })
   }
 }, 60_000)

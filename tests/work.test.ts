@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import * as os from 'node:os'
@@ -37,7 +37,7 @@ import { Scheduler } from '../src/main/core/scheduler'
 import { Repair } from '../src/main/core/repair'
 import { reviewedTree } from '../src/main/core/reviewer-merge'
 import * as mergeOperations from '../src/main/core/reviewer-merge'
-import { MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP, NETWORK_RETRY_MS, reviewExit } from '../src/shared/review-exits'
+import { BASE_PROBE_MS, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP, NETWORK_RETRY_MS, reviewExit } from '../src/shared/review-exits'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 import * as gitOperations from '../src/main/core/git'
 import { journalPerformance } from '../src/main/core/perf'
@@ -48,6 +48,7 @@ import { Desks } from '../src/main/plugins/desks'
 import { SeatToolScope } from '../src/main/plugins/tool-plugins/seat'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { checkLine } from '../src/main/core/check-line'
+import { WORK_FOLDER_WAIT } from '../src/main/core/work-folder'
 
 vi.mock(import('node:fs/promises'), { spy: true })
 
@@ -135,6 +136,54 @@ function setup(ctx: Context, checkout = true): { scout: string; task: (name: str
   if (checkout) ctx.projects.setFolder(project.id, testCheckout(dataDir))
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
+
+it('changes the work folder while idle and resumes a held build when its disk returns', async () => {
+  const ctx = await core()
+  const disk = join(temp, 'External disk')
+  const parked = join(temp, 'Unplugged disk')
+  mkdirSync(disk)
+  let builds = 0
+  let release!: () => void
+  const running = new Promise<void>(resolve => { release = resolve })
+  reply = async function* () {
+    if (++builds === 1) await running
+    yield 'Finished.'
+  }
+  try {
+    const { task } = setup(ctx)
+    const first = task('Already working')
+    ctx.work.start(first.id)
+    await until(() => builds === 1)
+    const firstPath = ctx.projects.task(first.id)?.worktree
+    expect(firstPath).toBe(join(temp, 'data-worktrees', first.projectId, first.id))
+    expect(() => ctx.work.setWorkFolder(disk)).toThrow('work to finish')
+    release()
+    await until(() => ctx.work.states().length === 0)
+    ctx.work.setWorkFolder(disk)
+    expect(await ctx.work.mergeCheckComputer(first.projectId, false)).toMatchObject({ id: ctx.nodes.self().id })
+
+    renameSync(disk, parked)
+    mkdirSync(disk)
+    const second = task('Wait for its disk')
+    ctx.work.start(second.id)
+    await until(() => ctx.work.states().some(run => run.taskId === second.id && run.activity === WORK_FOLDER_WAIT))
+    expect(ctx.work.builderStatus()).toMatchObject({ running: 0, queued: 1, limit: 0, hold: { kind: 'work-folder' } })
+    expect(ctx.projects.task(second.id)?.worktree).toBeUndefined()
+    expect(builds).toBe(1)
+    expect(await ctx.work.mergeCheckComputer(second.projectId, false)).toBeUndefined()
+    expect(existsSync(join(disk, 'data-worktrees'))).toBe(false)
+
+    rmSync(disk, { recursive: true })
+    renameSync(parked, disk)
+    await until(() => ctx.projects.task(second.id)?.status === 'Review')
+    expect(ctx.projects.task(second.id)?.worktree).toBe(join(disk, 'data-worktrees', second.projectId, second.id))
+    expect(ctx.projects.task(first.id)?.worktree).toBe(firstPath)
+    expect(builds).toBe(2)
+  } finally {
+    release()
+    await ctx.fiber.dispose()
+  }
+})
 
 it('writes the owner lease on start and renews it every minute until the task stops', async () => {
   const ctx = await core()
@@ -1433,6 +1482,31 @@ it('keeps tasks with a branch, pull request, review history, or a pin out of rem
   } finally { await ctx.fiber.dispose() }
 })
 
+it('allows a queued retry with a clean checkout and refuses loose edits or even an empty commit', async () => {
+  const ctx = await core()
+  try {
+    const { task, scout } = setup(ctx)
+    const item = task('Previously run')
+    const checkout = await gitOperations.worktreeAdd({
+      repoPath: ctx.projects.readyFolder(item.projectId)!.path, dataDir, projectId: item.projectId,
+      taskId: item.id, shortId: item.id.slice(0, 8), name: item.name,
+    })
+    const queued = ctx.projects.record(item.id, {
+      status: 'In progress', dispatchState: 'queued', worktree: checkout.worktreePath, branch: checkout.branch,
+      diffStart: checkout.startCommit, attempt: { runNumber: 1, attemptId: 'earlier', runId: 'earlier', agentId: scout },
+    })
+    expect(await ctx.work.canRebalance(queued, 'queued')).toBe(true)
+    const edit = join(checkout.worktreePath, 'new-file.txt')
+    writeFileSync(edit, 'unfinished work')
+    expect(await ctx.work.canRebalance(queued, 'queued')).toBe(false)
+    rmSync(edit)
+    const commit = await gitOperations.git(checkout.worktreePath,
+      ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'Previous run'])
+    expect(commit.code).toBe(0)
+    expect(await ctx.work.canRebalance(queued, 'queued')).toBe(false)
+  } finally { await ctx.fiber.dispose() }
+})
+
 it('finishes an interrupted run without accessing disposed services or starting queued work', async () => {
   const ctx = await core()
   const work = ctx.work
@@ -2256,6 +2330,21 @@ it.each([200_000, 32_768])('reroutes a small diff after the full Ollama prompt o
   }
 })
 
+it('tells reviewers that untouched tests passing alone are no reason to send work back', () => {
+  const task: Task = {
+    id: 'task', projectId: 'project', name: 'Update the greeting', prompt: 'Change the greeting.',
+    status: 'Review', priority: 'Medium', createdAt: 1, updatedAt: 2,
+    proof: [
+      { status: 'failed', label: 'Tests', command: 'npm test', at: 2, ownFailedFiles: [], untouchedFailedFiles: ['tests/quiet.test.ts'] },
+      { status: 'passed', label: 'Tests passed alone', command: 'npm test', at: 2, note: 'tests/quiet.test.ts' },
+    ],
+  }
+
+  const prompt = reviewPrompt(task, '-old greeting\n+new greeting\n')
+
+  expect(prompt).toContain('If a failed Tests line is followed by a "Tests passed alone" line listing only files the task did not change, do not send the task back for that failure alone.')
+})
+
 it('trims optional review evidence for Claude when desk guidance uses the remaining context budget', async () => {
   const ctx = await core()
   try {
@@ -3024,6 +3113,36 @@ describe('agents working their tasks', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('holds a shared base recheck while the updater is draining', async () => {
+    const ctx = await core()
+    const fetch = vi.spyOn(mergeOperations, 'fetchMergeBase').mockResolvedValue('new-base')
+    const check = vi.spyOn(mergeOperations, 'recheckMergeBase').mockResolvedValue(false)
+    const updater = { draining: true, applying: false }
+    try {
+      const item = setup(ctx, false).task('Blocked by a shared base failure')
+      ctx.projects.setFolder(item.projectId, dataDir)
+      const at = Date.now() - BASE_PROBE_MS
+      ctx.projects.record(item.id, {
+        status: 'Review', pushRepo: 'test/repo',
+        reviewNotice: `${mergeOperations.CHECKS_WITHOUT_CHANGE} Typecheck: missing types`,
+        checksWithout: { key: 'types', base: 'old-base', checks: ['Typecheck'], firstError: 'missing types', at },
+      })
+      Object.assign(ctx.nodes, { updater })
+      await ctx.work.recheckBase(item.projectId)
+      expect(fetch).not.toHaveBeenCalled()
+      expect(check).not.toHaveBeenCalled()
+
+      updater.draining = false
+      await ctx.work.recheckBase(item.projectId)
+      expect(check).toHaveBeenCalledOnce()
+    } finally {
+      ctx.nodes.updater = undefined
+      fetch.mockRestore()
+      check.mockRestore()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('reconciles merged work while an update waits', async () => {
     const pr = { state: 'MERGED', number: 1, url: 'https://github.com/test/repo/pull/1' }
     const ctx = await core({ view: async () => pr } as unknown as PullRequests)
@@ -3515,7 +3634,52 @@ describe('agents working their tasks', () => {
     }
   })
 
-  it('isolates a new task from a legacy worktree and keeps the legacy task working through approval', async () => {
+  it('records the moved task folder when a restart is requested while the legacy checkout moves', async () => {
+    const repo = join(dataDir, 'repo')
+    const origin = join(dataDir, 'origin.git')
+    const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
+    git(dataDir, 'init', '-q', '--bare', '-b', 'main', origin)
+    git(dataDir, 'clone', '-q', origin, repo)
+    writeFileSync(join(repo, 'shared.txt'), 'original')
+    git(repo, 'add', '.')
+    git(repo, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Initial')
+    git(repo, 'push', '-qu', 'origin', 'main')
+    const ctx = await core()
+    const realAdd = gitOperations.worktreeAdd
+    const add = vi.spyOn(gitOperations, 'worktreeAdd')
+    try {
+      const { task } = setup(ctx, false)
+      const item = task('Move during restart')
+      ctx.projects.setFolder(item.projectId, repo)
+      const legacy = join(dataDir, 'worktrees', item.projectId, item.id)
+      const { worktreePath, branch, startCommit } = await realAdd({
+        repoPath: repo, dataDir, projectId: item.projectId, taskId: item.id, shortId: item.id.slice(0, 8), name: item.name,
+      })
+      mkdirSync(dirname(legacy), { recursive: true })
+      git(repo, 'worktree', 'move', worktreePath, legacy)
+      ctx.projects.record(item.id, { worktree: legacy, branch, diffStart: startCommit })
+      const saved: (string | undefined)[] = []
+      add.mockImplementation(async options => {
+        saved.push(options.savedPath)
+        const result = await realAdd(options)
+        // A restart is requested while Git finishes moving the folder.
+        if (saved.length === 1) ctx.work.sendBack(item.id, 'Restart now', 'reviewer')
+        return result
+      })
+      reply = async function* () { yield 'Finished' }
+      ctx.work.start(item.id)
+      await until(() => saved.length >= 2)
+      expect(existsSync(legacy)).toBe(false)
+      expect(saved).toEqual([legacy, worktreePath])
+      await until(() => ctx.work.states().length === 0)
+      expect(ctx.projects.task(item.id)?.worktree).toBe(worktreePath)
+    } finally {
+      add.mockRestore()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each(['clean', 'dirty'])('isolates new work and keeps a legacy task working through a %s restart and approval', async restart => {
     const repo = join(dataDir, 'repo')
     const origin = join(dataDir, 'origin.git')
     const git = (cwd: string, ...args: string[]): string => execFileSync('git', args, { cwd, encoding: 'utf8' }).trim()
@@ -3545,6 +3709,7 @@ describe('agents working their tasks', () => {
       mkdirSync(dirname(legacy), { recursive: true })
       git(repo, 'worktree', 'move', worktreePath, legacy)
       ctx.projects.record(first.id, { worktree: legacy, branch, diffStart: startCommit })
+      writeFileSync(join(legacy, 'shared.txt'), 'first task change')
       const requests: RuntimeChatRequest[] = []
       const releases: (() => void)[] = []
       reply = async function* (request) {
@@ -3570,7 +3735,6 @@ describe('agents working their tasks', () => {
         expect(request?.workspace?.access).toBe('full')
         expect(request?.messages.at(-1)?.content).toContain(saved.worktree)
       }
-      writeFileSync(join(a.worktree!, 'shared.txt'), 'first task change')
       expect(readFileSync(join(b.worktree!, 'shared.txt'), 'utf8')).toBe('original')
       expect(readFileSync(join(repo, 'shared.txt'), 'utf8')).toBe('original')
       releases.forEach(release => release())
@@ -3584,6 +3748,11 @@ describe('agents working their tasks', () => {
       await reloaded.plugin(Log, { dataDir })
       try {
         expect(reloaded.projects.task(a.id)).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Review' })
+        if (restart === 'clean') {
+          git(legacy, 'add', 'shared.txt')
+          git(legacy, 'commit', '-qm', 'Save the task’s work')
+        }
+        const restarted = restart === 'clean' ? worktreePath : legacy
         const reviewer = reloaded.nodes.self()
         const review = (round: number, state: 'sent back' | 'approved'): void => {
           const record: ReviewRecord = {
@@ -3599,15 +3768,16 @@ describe('agents working their tasks', () => {
         review(1, 'sent back')
         reloaded.work.sendBack(a.id, 'Keep going', 'reviewer')
         await expect.poll(() => requests.length, { timeout: workTimeout }).toBe(3)
-        expect(requests[2]?.workspace?.folder).toBe(a.worktree)
-        expect(readFileSync(join(a.worktree!, 'shared.txt'), 'utf8')).toBe('first task change')
+        expect(requests[2]?.workspace?.folder).toBe(restarted)
+        expect(readFileSync(join(restarted, 'shared.txt'), 'utf8')).toBe('first task change')
+        expect(existsSync(legacy)).toBe(restart === 'dirty')
         releases[2]!()
         await until(() => reloaded.work.states().length === 0)
         review(2, 'approved')
         const approved = await reloaded.work.approve(a.id)
-        expect(approved).toMatchObject({ branch: a.branch, worktree: a.worktree, status: 'Done' })
+        expect(approved).toMatchObject({ branch: a.branch, worktree: restarted, status: 'Done' })
         expect(approved.proof).toContainEqual(expect.objectContaining({
-          label: command, status: 'passed', tree: git(a.worktree!, 'rev-parse', 'HEAD^{tree}'),
+          label: command, status: 'passed', tree: git(restarted, 'rev-parse', 'HEAD^{tree}'),
         }))
         const secondAttempt = approved.attempt!
         expect(secondAttempt).toMatchObject({ attemptId: `${a.id}:2`, runNumber: 2, agentId: a.agentId })
@@ -3646,11 +3816,11 @@ describe('agents working their tasks', () => {
           ]))
           const mergeEvents = entries.filter(line => line.event.startsWith('merge.')).reverse()
           expect(mergeEvents).toEqual(attempt.runNumber === 1 ? [] : [
-            expect.objectContaining({ event: 'merge.attempt_finished', data: { attempt: 1, head: git(a.worktree!, 'rev-parse', 'HEAD'), outcome: 'committed', reason: null, permanent: false, retryAt: null, durationMs: expect.any(Number) } }),
+            expect.objectContaining({ event: 'merge.attempt_finished', data: { attempt: 1, head: git(restarted, 'rev-parse', 'HEAD'), outcome: 'committed', reason: null, permanent: false, retryAt: null, durationMs: expect.any(Number) } }),
             expect.objectContaining({ event: 'merge.merged', data: { via: 'local', attempts: 1, sinceApprovedMs: expect.any(Number), durationMs: expect.any(Number) } }),
           ])
         }
-        expect(existsSync(a.worktree!)).toBe(true)
+        expect(existsSync(restarted)).toBe(true)
         expect(git(repo, 'branch', '--list', a.branch!)).toContain(a.branch)
       } finally {
         await reloaded.fiber.dispose()

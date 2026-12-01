@@ -81,6 +81,20 @@ export function HealthView({ report, onSave, onWatchdog }: { report: HealthRepor
         </ul>
       </section>
 
+      {report.taskFolders !== undefined && (
+        <section className="settings-section health" aria-labelledby="health-task-folders">
+          <div className="conn-section-head">
+            <h3 id="health-task-folders">Task folders on this computer</h3>
+          </div>
+          <ul className="health-day" style={{ overflowWrap: 'anywhere' }}>
+            <li>New task folders go in <b>{report.taskFolders.root}</b>.</li>
+            {report.taskFolders.insideData > 0 && <li style={{ color: 'var(--warn)' }}>
+              <span role="status">{report.taskFolders.insideData} {report.taskFolders.insideData === 1 ? 'task folder is' : 'task folders are'} still inside the app’s data folder at <b>{report.taskFolders.data}</b>.</span>
+            </li>}
+          </ul>
+        </section>
+      )}
+
       {report.mainThreadWarnings !== undefined && report.mainThreadWarnings.length > 0 && (
         <section className="settings-section health" aria-labelledby="health-main-thread">
           <div className="conn-section-head">
@@ -127,7 +141,7 @@ export function HealthView({ report, onSave, onWatchdog }: { report: HealthRepor
                 <li key={problem.id} data-over={problem.over}>
                   <b>{problem.text}</b>
                   {!problem.over && <span>{problem.fix}</span>}
-                  <small>{problem.over ? 'Has not come back' : 'Still happening'} · {when(problem.at)} · version {problem.version}{problem.times > 1 ? ` · told in ${problem.times} versions` : ''} · {problem.projects.join(', ')}</small>
+                  <small>{problem.over ? 'Has not come back' : 'Still happening'} · {when(problem.at)} · version {problem.version}{problem.times > 1 ? ` · told in ${problem.times} versions` : ''}{problem.projects.length > 0 && ` · ${problem.projects.join(', ')}`}</small>
                 </li>
               ))}
             </ul>

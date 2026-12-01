@@ -131,15 +131,6 @@ it('routes waiting work away from a computer that cannot read the project on Git
   expect(routeMoves(plan).moves).toMatchObject([{ to: { nodeId: 'dest', agentId: 'builder' } }])
 })
 
-it('routes an expired lease even when the owner is answering and has capacity', () => {
-  const running = task('running', { status: 'In progress', dispatchState: 'working' })
-  const plan = input({
-    board: [running], expiredLeases: new Set([running.id]),
-    statuses: { owner: status('owner'), dest: status('dest') },
-  })
-  expect(routeMoves(plan).moves).toMatchObject([{ taskId: running.id, to: { nodeId: 'dest' }, rule: EXPIRED_TASK_LEASE_RULE }])
-})
-
 it.each(['editing files', 'running the project check'])('skips a destination whose only builder cannot perform %s', capability => {
   const dest = status('dest')
   const plan = input({ statuses: { ...input().statuses, dest } })
@@ -158,15 +149,18 @@ it('places behind the first parent even when its computer is full and its builde
   expect(placeNew(plan)).toEqual([{ taskId: 'new', from: 'owner', to: { nodeId: 'dest', name: 'dest' }, reason: 'parent' }])
 })
 
-it('balances never-started Backlog tasks per slot', () => {
+it('balances never-started Backlog tasks by weighted target capacity', () => {
   const pending = task('new', { agentId: undefined, placement: { at: now } })
   const plan = input({
     board: [pending, task('other'), task('dest-one', { ownerNode: 'dest' }), task('dest-two', { ownerNode: 'dest' }),
       task('started', { ownerNode: 'dest', firstStartedAt: 2 }), task('done', { ownerNode: 'dest', status: 'Done' })],
-    statuses: { owner: status('owner', { limit: 2 }), dest: status('dest', { limit: 5 }) },
+    statuses: {
+      owner: status('owner', { limit: 1, targetLimit: 4, builderLoad: { load: 0, cores: 8 } }),
+      dest: status('dest', { limit: 1, targetLimit: 5, builderLoad: { load: 0, cores: 14 } }),
+    },
   })
   const placements = placeNew(plan)
-  expect(placements).toMatchObject([{ to: { nodeId: 'dest' }, reason: 'count' }])
+  expect(placements).toMatchObject([{ to: { nodeId: 'dest' }, reason: 'capacity' }])
   expect(placeNew(plan)).toEqual(placements)
 })
 
@@ -177,10 +171,22 @@ it('breaks equal loads by computer id and counts each assignment in the batch', 
   })
   const placements = placeNew(plan)
   expect(placements).toMatchObject([
-    { taskId: 'first', to: { nodeId: 'dest' }, reason: 'count' },
-    { taskId: 'second', to: { nodeId: 'owner' }, reason: 'count' },
+    { taskId: 'first', to: { nodeId: 'dest' }, reason: 'capacity' },
+    { taskId: 'second', to: { nodeId: 'owner' }, reason: 'capacity' },
   ])
   expect(placeNew({ ...plan, statuses: { dest: status('dest'), owner: status('owner') } })).toEqual(placements)
+})
+
+it('places a new chain first and skips a computer whose target room is taken', () => {
+  const placement = { agentId: undefined, placement: { at: now } }
+  const board = [task('newer', { ...placement, priority: 'High' }), task('chain', { ...placement, priority: 'Low' }),
+    task('child', { ...placement, parents: ['chain'] })]
+  const owner = status('owner', { working: 2, queued: 1, builderLoad: { cores: 14, load: 0 } })
+  expect(placeNew(input({ board, statuses: { owner, dest: status('dest') } }))).toMatchObject([
+    { taskId: 'chain', to: { nodeId: 'dest' }, reason: 'capacity' },
+    { taskId: 'newer', to: { nodeId: 'dest' }, reason: 'capacity' },
+    { taskId: 'child', to: { nodeId: 'owner' }, reason: 'parent' },
+  ])
 })
 
 it('skips computers that are excluded, updating, or not answering', () => {
@@ -192,7 +198,7 @@ it('skips computers that are excluded, updating, or not answering', () => {
   })
   expect(placeNew(plan)).toEqual([])
   expect(placeNew({ ...plan, statuses: { ...plan.statuses, owner: status('owner') } })).toMatchObject([
-    { to: { nodeId: 'owner' }, reason: 'count' },
+    { to: { nodeId: 'owner' }, reason: 'capacity' },
   ])
 })
 
@@ -304,7 +310,7 @@ it.each<[Partial<RouterStatus> | undefined, Partial<RouteInput>, string]>([
   expect(routeMoves(args)).toEqual({ moves: [], kept: [{ taskId: 'ready', reason: 'no computer can take it' }] })
 })
 
-it('prefers the most free slots and uses the original runtime when slots are tied', () => {
+it('prefers the most available capacity and uses the original runtime when capacity is tied', () => {
   const snapshot = input()
   const freer = status('freer', { limit: 8, working: 6, builders: [{ id: 'builder', name: 'Remote', runtime: 'remote', free: true }] })
   const dest = status('dest', {
@@ -313,7 +319,7 @@ it('prefers the most free slots and uses the original runtime when slots are tie
     projects: { p: { folder: true, held: false, builders: ['builder', 'local'] } },
   })
   const args = { ...snapshot, statuses: { ...snapshot.statuses, dest, freer } }
-  expect(routeMoves(args).moves[0]).toMatchObject({ to: { nodeId: 'freer' }, rule: 'free slots' })
+  expect(routeMoves(args).moves[0]).toMatchObject({ to: { nodeId: 'freer' }, rule: 'capacity' })
   expect(routeMoves({ ...args, promised: { freer: { slots: 1, agents: [] } } }).moves[0])
     .toMatchObject({ to: { nodeId: 'dest', agentId: 'local' }, rule: 'runtime' })
 })
@@ -353,7 +359,7 @@ it('routes at most three tasks to distinct computers in priority and age order',
   const board = [
     task('low', { priority: 'Low', parents: ['done'] }), task('medium'), task('new-high', { priority: 'High', createdAt: 2 }),
     task('old-high', { priority: 'High' }), task('done', { status: 'Done' }),
-    task('blocked', { parents: ['low'] }), task('held', { dispatchState: 'held' }),
+    task('blocked', { parents: ['held'] }), task('held', { dispatchState: 'held' }),
   ]
   const snapshot = input({ board })
   const statuses = { ...snapshot.statuses, a: status('a'), b: status('b'), c: status('c') }
@@ -380,6 +386,129 @@ it('prefers no pending update, then fresh lower CPU load, then computer id', () 
   expect(pick(a, b)).toMatchObject({ to: { nodeId: 'b' }, rule: 'cpu' })
   expect(pick(a, { ...b, load: { cpuBusy: 20, at: now - 60_000 } })).toMatchObject({ to: { nodeId: 'a' }, rule: 'id' })
 })
+
+const studio = status('studio', { limit: 1, targetLimit: 3, builderLoad: { cores: 14, load: 0 } })
+const mini = status('mini', { limit: 1, targetLimit: 3, builderLoad: { cores: 12, load: 0 } })
+const omarchy = status('owner', {
+  limit: 3, targetLimit: 3, working: 1, builderLoad: { cores: 8, load: 1 }, workAhead: ['original'],
+  builders: [{ id: 'original', name: 'Codex 3', runtime: 'local', free: false }],
+  projects: { p: { folder: true, held: false, builders: ['original'] } },
+})
+
+it('recovers an expired lease on the strongest free computer and keeps the lease reason when tasks are waiting', () => {
+  const expired = task('expired', { status: 'In progress', dispatchState: 'working' })
+  const running = task('running', { status: 'In progress', dispatchState: 'working' })
+  const plan = input({
+    board: [expired, running, task('waiting', { parents: [expired.id] })],
+    expiredLeases: new Set([expired.id]),
+    statuses: { owner: status('owner'), mini, studio },
+  })
+  expect(routeMoves(plan).moves).toMatchObject([{
+    taskId: expired.id, to: { nodeId: 'studio' }, rule: EXPIRED_TASK_LEASE_RULE,
+    text: 'The task lease was last renewed at least 30 minutes ago.',
+  }])
+})
+
+it('routes from an eight-core busy computer to the fourteen-core computer ahead of the twelve-core one', () => {
+  expect(routeMoves(input({ statuses: { owner: omarchy, mini, studio } })).moves)
+    .toMatchObject([{ taskId: 'ready', to: { nodeId: 'studio' }, rule: 'capacity',
+      text: expect.stringContaining('studio had more available builder capacity than mini') }])
+})
+
+it('moves to a stronger computer even when the original builder can start', () => {
+  const owner = { ...omarchy, workAhead: [], working: 0, builders: [{ ...omarchy.builders[0]!, free: true }] }
+  expect(routeMoves(input({ statuses: { owner, mini, studio } })).moves)
+    .toMatchObject([{ taskId: 'ready', to: { nodeId: 'studio' }, rule: 'capacity', text: 'studio had more builder capacity than owner.' }])
+})
+
+it('keeps an owner at capacity 10 against capacity 12 and moves at capacity 15', () => {
+  const owner = status('owner', { limit: 1, builderLoad: { cores: 10, load: 0 } })
+  const plan = input({ statuses: { owner, mini: { ...mini, targetLimit: 1 } } })
+  expect(routeMoves(plan)).toEqual({ moves: [], kept: [{ taskId: 'ready', reason: 'owner can start it' }] })
+  const stronger = { ...mini, targetLimit: 1, builderLoad: { cores: 15, load: 0 } }
+  expect(routeMoves({ ...plan, statuses: { owner, mini: stronger } }).moves)
+    .toMatchObject([{ to: { nodeId: 'mini' }, rule: 'capacity' }])
+})
+
+it('compares capacity when the owner has a free replacement for an incompatible builder', () => {
+  const grok = { id: 'original', name: 'Grok', runtime: 'grok', free: false }
+  const local = { id: 'local', name: 'Local', runtime: 'local', free: true }
+  const owner = status('owner', {
+    limit: 1, builderLoad: { cores: 10, load: 0 }, builders: [grok, local],
+    projects: { p: { folder: true, held: false, builders: [grok.id, local.id] } },
+  })
+  const plan = input({ statuses: { owner, mini: { ...mini, targetLimit: 1 }, studio } })
+  expect(routeMoves({ ...plan, statuses: { ...plan.statuses, studio: undefined } }).kept)
+    .toEqual([{ taskId: 'ready', reason: 'owner can start it' }])
+  expect(routeMoves(plan).moves).toMatchObject([
+    { taskId: 'ready', to: { nodeId: 'studio' }, rule: 'capacity', text: 'studio had more builder capacity than owner.' },
+  ])
+})
+
+it.each<[string, Partial<RouterStatus>]>([
+  ['load hold', { hold: { kind: 'load', cores: 14, load: 30 } }],
+  ['pressure hold', { hold: { kind: 'pressure' } }],
+  ['merge hold', { hold: { kind: 'merge' } }],
+  ['installation hold', { hold: { kind: 'installing' } }],
+  ['load above one per core without a hold', { builderLoad: { cores: 14, load: 15 } }],
+  ['15% free memory', { memory: { freePercent: 15, swapUsedPercent: 0, at: now } }],
+  ['81% swap', { memory: { freePercent: 60, swapUsedPercent: 81, at: now } }],
+])('gives the fourteen-core computer zero move capacity with %s', (_reason, patch) => {
+  const blocked = { ...studio, targetLimit: 15, ...patch }
+  const weak = status('weak', { limit: 1, builderLoad: { cores: 8, load: 0 } })
+  const plan = input({ statuses: { owner: omarchy, studio: blocked } })
+  expect(routeMoves(plan).moves).toEqual([])
+  expect(whyNot('studio', plan)).toBe('no free slot')
+  expect(routeMoves({ ...plan, statuses: { ...plan.statuses, weak } }).moves)
+    .toMatchObject([{ to: { nodeId: 'weak' } }])
+})
+
+it('excludes a held parent computer from placement even when all healthy computers are full', () => {
+  const board = [task('new', { agentId: undefined, placement: { at: now }, parents: ['parent'] }),
+    task('parent', { ownerNode: 'studio' })]
+  const held = { ...studio, hold: { kind: 'installing' } as const }
+  const plan = input({ board, statuses: { studio: held } })
+  expect(placeNew(plan)).toEqual([])
+  expect(placeNew({ ...plan, statuses: { studio: held, owner: status('owner', { working: 3 }) } }))
+    .toMatchObject([{ to: { nodeId: 'owner' }, reason: 'capacity' }])
+})
+
+it('sends the task with five distinct direct and transitive waiters to the strongest computer first', () => {
+  const board = [task('newer', { createdAt: 2, priority: 'High' }), task('chain', { priority: 'Low' }),
+    task('left', { parents: ['chain'] }), task('right', { parents: ['chain'] }),
+    task('diamond', { parents: ['left', 'right'] }), task('fourth', { parents: ['diamond'] }), task('fifth', { parents: ['fourth'] }),
+    task('done', { status: 'Done', parents: ['chain'] }), task('downstream of done', { status: 'Review', parents: ['done'] })]
+  expect(routeMoves(input({ board, statuses: { owner: omarchy, mini, studio } })).moves).toMatchObject([
+    { taskId: 'chain', to: { nodeId: 'studio' }, rule: 'chain', text: expect.stringContaining('5 tasks wait') },
+    { taskId: 'newer', to: { nodeId: 'mini' } },
+  ])
+})
+
+it('routes a previously started queued task and keeps queued work with recorded changes or commits', () => {
+  const queued: Partial<Task> = { status: 'In progress', dispatchState: 'queued', firstStartedAt: 2,
+    attempt: { runNumber: 1, attemptId: 'earlier', runId: 'earlier', agentId: 'original' } }
+  const board = [task('clean', queued), task('committed', { ...queued, approvedHead: 'commit' }),
+    task('edited', { ...queued, editedFiles: ['file.ts'] }), task('running', { ...queued, dispatchState: 'working' })]
+  const result = routeMoves(input({ board, statuses: { owner: omarchy, mini, studio } }))
+  expect(result.moves).toMatchObject([{ taskId: 'clean', to: { nodeId: 'studio' },
+    text: expect.stringContaining('Codex 3 on owner was unavailable.') }])
+  expect(result.kept).toEqual([{ taskId: 'committed', reason: 'started before' }, { taskId: 'edited', reason: 'started before' }])
+})
+
+it('does not count a queued task waiting on its own start as work ahead of it', () => {
+  const owner = { ...omarchy, workAhead: [], targetLimit: 3, limit: 1, working: 0, queued: 1, builderLoad: { cores: 14, load: 0 } }
+  const board = [task('queued', { status: 'In progress', dispatchState: 'queued', firstStartedAt: 2 })]
+  expect(routeMoves(input({ board, statuses: { owner, mini } })).kept).toEqual([{ taskId: 'queued', reason: 'owner can start it' }])
+})
+
+it.each([{ freePercent: 60, swapUsedPercent: 80 }, { freePercent: 20, swapUsedPercent: 0 }])(
+  'prefers the equal computer with more memory headroom (%j)', memory => {
+    const a = { ...studio, nodeId: 'a', memory: { ...memory, at: now } }
+    const b = { ...studio, nodeId: 'b', memory: { freePercent: 60, swapUsedPercent: 0, at: now } }
+    expect(routeMoves(input({ statuses: { owner: omarchy, a, b } })).moves)
+      .toMatchObject([{ to: { nodeId: 'b' }, rule: 'capacity' }])
+  },
+)
 
 it('moves work away from zero slots and prefers a free builder to a reviewer-named runtime match', () => {
   const owner = status('owner', { limit: 0 })

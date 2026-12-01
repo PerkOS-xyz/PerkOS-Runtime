@@ -56,7 +56,21 @@ it.each([
       expect(host.querySelector('select, input[type="checkbox"]')).toBeNull()
     }
     if (view === 'profile') expect(host.querySelector('#profile-name').value).toBe('Alex Rivera')
-    if (shotSettingsTab === 'computer') expect(host.querySelector('#computer-name').value).toBe('Studio Mac')
+    if (shotSettingsTab === 'computer') {
+      expect(host.querySelector('#computer-name').value).toBe('Studio Mac')
+      const trigger = host.querySelector('button[aria-label="Work folder disk"]')
+      await act(async () => { trigger.click() })
+      const disks = [...host.querySelectorAll('[role="listbox"][aria-label="Work folder disk"] [role="option"]')]
+      expect(disks.map(disk => disk.textContent)).toContain('HD · 1600.0 GB free')
+      const choose = vi.fn(async () => ({ path: '/Volumes/HD/Work', defaultPath: '/data', available: false, disks: [] }))
+      window.perkos.nodes.chooseWorkFolder = choose
+      await act(async () => { disks.find(disk => disk.textContent.startsWith('HD')).click() })
+      const button = [...host.querySelectorAll('button')].find(each => each.textContent === 'Choose folder')
+      await act(async () => { button.click() })
+      expect(choose).toHaveBeenCalledWith('/Volumes/HD')
+      expect(host.textContent).toContain('/Volumes/HD/Work')
+      expect(host.textContent).toContain('Work folder unavailable')
+    }
   } finally {
     act(() => root.unmount())
     host.remove()

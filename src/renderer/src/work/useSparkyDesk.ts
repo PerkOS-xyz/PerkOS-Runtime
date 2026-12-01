@@ -5,9 +5,7 @@
 import { type Dispatch, type SetStateAction, useCallback, useEffect, useState } from 'react'
 import type { ChatMessage, CoreEvent } from '../../../shared/contract'
 import { sparkyChatId, sparkyChatProject } from '../../../shared/chats'
-
-/** How long the counts wait for more messages before they are read again. */
-const SETTLE_MS = 300
+import { BOARD_POLL_MS } from './activity-store'
 
 /** @returns each project's unread count, and how to say the person read one. */
 export function useSparkyUnread(enabled = true): { unread: Record<string, number>; markRead: (projectId: string) => void } {
@@ -16,14 +14,19 @@ export function useSparkyUnread(enabled = true): { unread: Record<string, number
     if (!enabled) return
     let alive = true
     let timer: ReturnType<typeof setTimeout> | undefined
-    const load = (): void => {
-      if (timer !== undefined) clearTimeout(timer)
+    let lastRead = -Infinity
+    const read = (): void => {
+      timer = undefined
+      lastRead = Date.now()
       // A core that cannot count yet (an older one, at the far end of a link) leaves the counts at none.
-      timer = setTimeout(() => void Promise.resolve().then(() => window.perkos.projects.sparky.unread()).then(next => { if (alive) setUnread(next) }, () => undefined), SETTLE_MS)
+      void Promise.resolve().then(() => window.perkos.projects.sparky.unread())
+        .then(next => { if (alive) setUnread(next) }, () => undefined)
     }
-    load()
+    read()
     const off = window.perkos.onEvent((event: CoreEvent) => {
-      if (event.type === 'turn/done' && sparkyChatProject(event.chatId) !== undefined) load()
+      if (event.type === 'turn/done' && sparkyChatProject(event.chatId) !== undefined) {
+        timer ??= setTimeout(read, Math.max(0, lastRead + BOARD_POLL_MS - Date.now()))
+      }
     })
     return () => {
       alive = false

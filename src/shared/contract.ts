@@ -45,6 +45,7 @@ export type BuilderHold =
   | { kind: 'load'; load: number; cores: number }
   | { kind: 'memory'; freePercent: number }
   | { kind: 'merge' }
+  | { kind: 'work-folder'; reason: string }
   | { kind: 'disk'; reason: string }
   | { kind: 'limit'; limit: number }
   | { kind: 'installing' }
@@ -57,6 +58,21 @@ export interface BuilderStatus {
   queued: number
   setting?: BuilderLimit
   hold?: BuilderHold
+}
+
+export interface WorkDisk {
+  path: string
+  name: string
+  internal: boolean
+  freeBytes: number
+  totalBytes: number
+}
+
+export interface WorkFolderStatus {
+  path: string
+  defaultPath: string
+  available: boolean
+  disks: WorkDisk[]
 }
 
 /**
@@ -98,6 +114,8 @@ export interface Bot {
   runtime: string
   /** Model id inside that runtime; empty means the runtime's default. */
   model: string
+  /** Computed for the agent list on the computer that owns this agent. */
+  routeClass?: RouteClass
   /** Preferred reasoning level; applied only when the selected model advertises levels. */
   effort?: string
   /** Let Runtime choose native reasoning effort for Codex builds. */
@@ -903,6 +921,12 @@ export interface KnowledgeNote extends KnowledgeNoteView {
   body: string
 }
 
+export interface NodeUnlinkCleanup {
+  notes: Array<{ id: string; scopeId: string; scope: string; title: string }>
+  syncHistory: boolean
+  revision: string
+}
+
 /** A note to write: a new one, or the one with this id. */
 export interface KnowledgeDraft {
   id?: string
@@ -1250,7 +1274,7 @@ export interface Profile {
 }
 
 /** Fields a person sets when creating or editing a bot. */
-export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck'>
+export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck' | 'routeClass'>
 
 /** Whether a runtime can answer now. */
 export type RuntimeState = 'unavailable' | 'needs-setup' | 'busy' | 'ready'
@@ -1340,8 +1364,15 @@ export interface RuntimeModel {
   effortLevels?: string[]
 }
 
+/** User-key providers and PerkOS LLM belong to paid-api, including user-key providers with a free tier. */
+export type RouteClass = 'local' | 'own-vendor' | 'paid-api' | 'free'
+
 /** What the screen shows about a runtime. Every runtime names itself. */
 export interface RuntimeStatus {
+  /** The default route's class. Older computers and runtimes with an unknown model destination omit it. */
+  routeClass?: RouteClass
+  /** Classes by provider id when model ids take the form provider/model. */
+  providerRouteClasses?: Record<string, RouteClass>
   /** Project access levels this runtime supports for builds. */
   accessLevels?: readonly AccessMode[]
   /** Agents on this runtime can work in a folder with tools. */
@@ -1544,6 +1575,8 @@ export interface HealthHousekeeping {
 export interface HealthReport {
   computers: HealthComputer[]
   problems: HealthProblem[]
+  /** Where this computer puts new task folders, and how many older folders still sit inside app data. */
+  taskFolders?: { root: string; data: string; insideData: number }
   mainThreadWarnings?: import('./main-thread').MainThreadWarning[]
   /** This computer's survived errors of the last 24 hours, the latest first. */
   errors?: HealthError[]
@@ -2089,6 +2122,9 @@ export interface PerkosApi {
     list(): Promise<RuntimeStatus[]>
     act(runtimeId: string, actionId: string): Promise<void>
     refresh(): Promise<void>
+    trustedRoutes(): Promise<RouteClass[]>
+    /** Only this computer's own window can change its trust settings. */
+    setTrustedRoute(route: RouteClass, trusted: boolean): Promise<RouteClass[]>
   }
   orgs: {
     list(): Promise<{ orgs: Org[]; activeOrgId: string }>
@@ -2439,6 +2475,8 @@ export interface PerkosApi {
     builderStatus(): Promise<BuilderStatus>
     builderLimit(): Promise<BuilderLimit>
     setBuilderLimit(limit: BuilderLimit): Promise<BuilderLimit>
+    workFolder(): Promise<WorkFolderStatus>
+    chooseWorkFolder(disk: string | null): Promise<WorkFolderStatus>
     list(): Promise<NodeView[]>
     /** The latest sample and up to ten minutes of this computer’s load. */
     load(): Promise<NodeLoad>
@@ -2448,7 +2486,9 @@ export interface PerkosApi {
     link(address: string, code: string, accountComputerId?: string): Promise<LinkWaiting>
     finishLink(id: string): Promise<NodeView | undefined>
     cancelLink(id: string): Promise<boolean>
-    unlink(nodeId: string, removeNotes?: boolean): Promise<void>
+    unlink(nodeId: string): Promise<NodeUnlinkCleanup | undefined>
+    /** Remove the displayed local copies and sync history, or return a fresh offer if they changed. */
+    cleanUnlinkedKnowledge(nodeId: string, revision: string): Promise<NodeUnlinkCleanup | undefined>
     /** Call a linked computer's API. While it is unreachable, reads answer from what was saved. */
     call<T>(nodeId: string, method: string, args?: unknown[]): Promise<T>
     /** Write to one of its agents: the message is kept here and goes once, as soon as that computer can take it. */

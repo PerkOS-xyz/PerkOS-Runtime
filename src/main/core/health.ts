@@ -14,9 +14,11 @@
  * `health/crashes.jsonl`, for the crash list of the Health view.
  */
 import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { readdir, realpath, stat } from 'node:fs/promises'
+import { join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import type { BoardPass, PassWrite } from './projects'
+import { agentWorkRoot, folderContains } from './git'
 import { setTimeout as delay } from 'node:timers/promises'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
@@ -51,6 +53,7 @@ import type {} from './runtimes'
 import { localRuntimeAccess, projectBuilders } from './runtime'
 import { UPDATE_RESTORED } from './update-restore'
 import { isMainTestResult, MAIN_TEST_CALL, type MainTestResult } from './main-test-call'
+import { roomierWorkDisk } from './work-folder'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -862,6 +865,21 @@ export class Health extends Service {
         told.add(`${key}\0${version}`)
       }
     }
+    const storage = await this.ctx.get('work')?.workFolder?.status()
+    if (storage) {
+      const roomier = storage.available ? roomierWorkDisk(storage.disks, storage.path) : undefined
+      const diskProblem = (id: string, text: string, fix: string): void => {
+        problems.set(id, { id, nodeId: self.id, computer: self.name, text, fix, version: self.version ?? 'unknown',
+          at: now, times: 1, over: false, projects: [] })
+      }
+      if (!storage.available) {
+        diskProblem('work-folder-unavailable', 'This computer’s work folder is unavailable. New builds, reviews and merge checks are waiting.',
+          'Reconnect its disk or choose an available work folder in Computer settings.')
+      } else if (roomier) {
+        diskProblem('roomier-work-disk', `The internal disk is low on space. ${roomier.name} has ${(roomier.freeBytes / 1e9).toFixed(0)} GB free.`,
+          `Choose a work folder on ${roomier.name} in Computer settings.`)
+      }
+    }
     const housekeeping = readHousekeepingReport(this.config.dataDir)
     for (const computer of computers) {
       const disk = this.disks.get(computer.nodeId)
@@ -871,6 +889,7 @@ export class Health extends Service {
     return {
       computers,
       problems: [...problems.values()].sort((a, b) => Number(a.over) - Number(b.over) || b.at - a.at).slice(0, 30),
+      taskFolders: await this.taskFolders(),
       day: await this.day(now),
       crashes: this.crashes(now),
       errors: await this.errors(now),
@@ -879,6 +898,30 @@ export class Health extends Service {
       ...(housekeeping === undefined ? {} : { housekeeping }),
       ...(this.restored?.msg ? { updateRollback: { text: this.restored.msg, at: Date.parse(this.restored.ts) } } : {}),
     }
+  }
+
+  private async taskFolders(): Promise<NonNullable<HealthReport['taskFolders']>> {
+    const configured = resolve(this.config.dataDir)
+    // Silent: Health can still show the configured location when its real path is unavailable.
+    const data = await realpath(configured).catch(() => configured)
+    const legacyRoot = join(data, 'worktrees')
+    const local = new Set<string>()
+    // Silent: The legacy root is optional, and cleanup can remove project folders during the scan.
+    const subfolders = async (folder: string) => (await readdir(folder, { withFileTypes: true }).catch(() => []))
+      .filter(entry => entry.isDirectory()).map(entry => join(folder, entry.name))
+    for (const project of await subfolders(legacyRoot)) {
+      for (const folder of await subfolders(project)) local.add(folder)
+    }
+    for (const { tasks } of this.ctx.projects.boardSnapshot().values()) {
+      for (const { worktree } of tasks) {
+        if (!worktree || !(folderContains(configured, worktree) || folderContains(data, worktree))) continue
+        // Silent: A saved path can outlive its checkout after cleanup or migration.
+        const path = await realpath(worktree).catch(() => undefined)
+        // Silent: A checkout removed between realpath and stat no longer needs a warning.
+        if (path !== undefined && (await stat(path).catch(() => undefined))?.isDirectory()) local.add(path)
+      }
+    }
+    return { root: this.ctx.get('work')?.workFolder?.worktreeRoots[0] ?? agentWorkRoot(data), data, insideData: local.size }
   }
 
   /**
