@@ -145,6 +145,8 @@ const TIDY_MS = 10 * 60_000
 const TIDY_FIRST_MS = 90_000
 const HOUR_MS = 60 * 60_000
 const ABANDONED_WORKTREE_MS = 7 * 24 * HOUR_MS
+/** How long the proof images of a Done task are kept. */
+const PROOF_IMAGE_MS = 30 * 24 * HOUR_MS
 type TidyTask = 'finished' | 'merged' | 'deleted' | 'moved'
 /** Failed runs in a row before a board that runs on its own stops trying a task. */
 export const RETRIES = 2
@@ -958,29 +960,35 @@ export class Work extends Service {
     return (project.cleanupGraceHours ?? DEFAULT_CLEANUP_GRACE_HOURS) * HOUR_MS
   }
 
-  /** Proof images the daily sweep may remove. A finished project's images are left to its own cleanup. */
+  /**
+   * Proof images the daily sweep may remove: those only tasks Done for more than 30 days use, in every project,
+   * whatever its cleanup setting or the person's choice.
+   */
   expiredProofImages(now: number, imageId?: string): Set<string> {
     const { expired, live } = this.proofImageUse(now, undefined, imageId)
     for (const id of live) expired.delete(id)
     return expired
   }
 
+  /** A finished project's own cleanup keeps proof images at least as long as the daily sweep does. */
+  private proofGrace(project: Project): number {
+    return Math.max(this.cleanupGrace(project), PROOF_IMAGE_MS)
+  }
+
   private proofImageUse(now: number, target?: string, imageId?: string): { expired: Set<string>; live: Set<string> } {
     const expired = new Set<string>()
     const live = new Set<string>()
     for (const { project, tasks } of this.ctx.projects.boardSnapshot().values()) {
-      const completion = this.ctx.projects.cleanupCompletion(project.id, tasks)
-      const selected = target === project.id || target === undefined && completion === undefined
-      const grace = completion ? this.cleanupGrace(project) : 30 * 24 * HOUR_MS
-      const eligible = target === project.id || (project.cleanupFinishedTasks !== false
-        ? !completion || now - completion.at >= grace
-        : !!completion && this.ctx.projects.cleanupDecision(project.id, completion.id) === 'clean')
+      const own = project.id === target
+      const grace = this.proofGrace(project)
       for (const task of tasks) {
+        const doneAt = task.statusAt ?? task.updatedAt
         for (const line of task.proof ?? []) {
           const id = line.image?.id
           if (!id || imageId !== undefined && imageId !== id) continue
-          if (!eligible || task.status !== 'Done' || now - Math.max(task.statusAt ?? task.updatedAt, line.at) < grace) live.add(id)
-          else if (selected) expired.add(id)
+          const old = task.status === 'Done' && (own ? now - Math.max(doneAt, line.at) >= grace : now - doneAt > PROOF_IMAGE_MS)
+          if (!old) live.add(id)
+          else if (target === undefined || own) expired.add(id)
         }
       }
     }
@@ -990,17 +998,20 @@ export class Work extends Service {
   private async tidyProjectProof(project: Project, now: number, current: () => boolean, dryRun: boolean): Promise<{ count: number; bytes: number } | undefined> {
     if (!existsSync(join(this.dataDir, 'proof-images'))) return
     const { expired, live } = this.proofImageUse(now, project.id)
+    const tasks = new Map(this.ctx.projects.board(project.id).map(task => [task.id, task]))
     const recorded = new Map<string, number>()
     // A task can replace or remove its proof. Its older captures still belong to this project.
-    for (const { value } of this.ctx.oplog.history(projectScope(project.id), TASK, 'proof')) {
+    for (const { entityId, value } of this.ctx.oplog.history(projectScope(project.id), TASK, 'proof')) {
       if (!Array.isArray(value)) continue
+      const task = tasks.get(entityId)
+      const doneAt = task === undefined ? 0 : task.statusAt ?? task.updatedAt
       for (const line of value) {
         const image = field(line, 'image')
         const at = field(line, 'at')
-        if (validProofImage(image) && typeof at === 'number') recorded.set(image.id, Math.max(recorded.get(image.id) ?? 0, at))
+        if (validProofImage(image) && typeof at === 'number') recorded.set(image.id, Math.max(recorded.get(image.id) ?? 0, at, doneAt))
       }
     }
-    const grace = this.cleanupGrace(project)
+    const grace = this.proofGrace(project)
     for (const [id, at] of recorded) {
       if (now - at >= grace) expired.add(id)
       else expired.delete(id)

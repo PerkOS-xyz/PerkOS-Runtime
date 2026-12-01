@@ -155,7 +155,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'projects.shareRepository', 'runtimes.setTrustedRoute', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp',
+  'projects.shareRepository', 'runtimes.setTrustedRoute', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
@@ -1203,8 +1203,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return ctx.projects.initializeTaskRouting(project.id)
     },
     'projects.update': updateProject,
+    // Window only (see `WINDOW_ONLY`): a paired phone or browser, or a linked computer, never frees this computer's disk.
     'projects.decideCleanup': (id, offer, decision) => {
-      if (host.peer !== undefined) throw new Error(NOT_FROM_A_DEVICE)
       if (coordinate) throw new Error(COORDINATOR_CANNOT_APPROVE)
       if (decision !== 'clean' && decision !== 'keep') throw new Error('Choose Clean up or Keep.')
       ctx.projects.decideCleanup(text(id, 'project'), text(offer, 'cleanup offer'), decision)

@@ -698,10 +698,21 @@ export class Projects extends Service {
     return completion
   }
 
-  /** The person's Clean up or Keep for one completion, made in a window. */
-  cleanupDecision(projectId: string, completion: string): 'clean' | 'keep' | undefined {
-    const decision = this.ctx.oplog.get(projectScope(projectId), CLEANUP_DECISION, completion, 'decision')?.decision
-    return decision === 'clean' || decision === 'keep' ? decision : undefined
+  /**
+   * The person's Clean up or Keep for this computer's share of one completion, made in a window. A choice covers
+   * only the computers whose reports the offer counted: a computer that had not reported yet measures and reports
+   * first, so the person sees its space in a new offer before it removes anything.
+   */
+  cleanupDecision(projectId: string, completion: string, nodeId = this.ctx.nodes.self().id): 'clean' | 'keep' | undefined {
+    const scope = projectScope(projectId)
+    const report = this.ctx.oplog.get(scope, CLEANUP_REPORT, nodeId, 'report')?.report
+    if (field(report, 'completion') !== completion) return
+    for (const { fields } of this.ctx.oplog.list(scope, CLEANUP_DECISION)) {
+      const nodes = fields.nodes
+      if (fields.completion !== completion || !Array.isArray(nodes) || !nodes.includes(nodeId)) continue
+      if (fields.decision === 'clean' || fields.decision === 'keep') return fields.decision
+    }
+    return undefined
   }
 
   /** This computer's share of an open offer: what its own cleanup would free. */
@@ -715,22 +726,34 @@ export class Projects extends Service {
     }
   }
 
-  private cleanupOffer(projectId: string): ProjectCleanupOffer | undefined {
+  /** The reports of the computers the person has not decided for yet, as one offer. */
+  private openCleanup(projectId: string): (ProjectCleanupOffer & { completion: string; nodes: string[] }) | undefined {
     const completion = this.cleanupCompletion(projectId)
-    if (!completion || this.cleanupDecision(projectId, completion.id)) return
-    const reports = this.ctx.oplog.list(projectScope(projectId), CLEANUP_REPORT).flatMap(({ fields }) => {
+    if (!completion) return
+    const scope = projectScope(projectId)
+    const decided = this.ctx.oplog.list(scope, CLEANUP_DECISION).filter(({ fields }) => fields.completion === completion.id)
+    const reports = this.ctx.oplog.list(scope, CLEANUP_REPORT).flatMap(({ id: node, fields }) => {
       const { completion: id, bytes, count, name } = fields.report as Partial<{ completion: string; bytes: number; count: number; name: string }> ?? {}
       return id === completion.id && typeof name === 'string' && typeof bytes === 'number' && Number.isSafeInteger(bytes) && bytes >= 0
-        && typeof count === 'number' && count > 0 ? [{ name, bytes }] : []
+        && typeof count === 'number' && count > 0 && this.cleanupDecision(projectId, completion.id, node) === undefined ? [{ node, name, bytes }] : []
     })
     if (reports.length === 0) return
-    return { id: completion.id, bytes: reports.reduce((sum, report) => sum + report.bytes, 0), computers: reports.map(report => report.name).sort() }
+    // The first offer of a completion keeps its id; each later one gets its own.
+    const id = decided.length === 0 ? completion.id : createHash('sha256').update(JSON.stringify([completion.id, decided.length])).digest('hex')
+    return { id, completion: completion.id, nodes: reports.map(report => report.node).sort(),
+      bytes: reports.reduce((sum, report) => sum + report.bytes, 0), computers: reports.map(report => report.name).sort() }
   }
 
-  /** Record the person's choice for the open offer. Each computer then cleans, or keeps, its own folders. */
+  private cleanupOffer(projectId: string): ProjectCleanupOffer | undefined {
+    const open = this.openCleanup(projectId)
+    return open && { id: open.id, bytes: open.bytes, computers: open.computers }
+  }
+
+  /** Record the person's choice for the open offer. Each computer it counted then cleans, or keeps, its own folders. */
   decideCleanup(projectId: string, offer: string, decision: 'clean' | 'keep'): void {
-    if (this.project(projectId)?.cleanupOffer?.id !== offer) throw new Error('This project cleanup offer is no longer open.')
-    this.ctx.oplog.write(projectScope(projectId), CLEANUP_DECISION, offer, { decision })
+    const open = this.openCleanup(projectId)
+    if (open?.id !== offer) throw new Error('This project cleanup offer is no longer open.')
+    this.ctx.oplog.write(projectScope(projectId), CLEANUP_DECISION, offer, { decision, completion: open.completion, nodes: open.nodes })
   }
 
   /** Commit the pass's field updates together, skipping decisions invalidated in the meantime. */

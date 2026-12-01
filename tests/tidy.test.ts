@@ -16,7 +16,7 @@ import { Log } from '../src/main/core/log'
 import { folderBytes, readDiskUsage, releaseWorkFolderTemp, removeMergeTemp, sweepMergeTemps, useWorkFolderTemp } from '../src/main/core/run-temp'
 import { Work } from '../src/main/core/work'
 import { WorkFolder } from '../src/main/core/work-folder'
-import { createApi } from '../src/main/api'
+import { createApi, NOT_FROM_A_DEVICE } from '../src/main/api'
 import { leftover, LEFTOVER_GRACE_MS, wasMerged } from '../src/shared/leftover'
 import { sharedData, testCheckout } from './shared-data'
 
@@ -98,12 +98,18 @@ it('queues all-Done cleanup for the grace deadline and cleans nothing of the pro
     expect(existsSync(copy)).toBe(true)
     const clock = vi.spyOn(Date, 'now').mockReturnValue(completion.at + DAY)
     try {
-      await vi.waitFor(() => expect(existsSync(earlierPath!)).toBe(false), { timeout: 3_000 })
+      // The folders go first, then the branches, in the same pass.
+      await vi.waitFor(() => {
+        expect([worktree, copy].some(existsSync)).toBe(false)
+        expect(git(repo, 'branch', '--list', 'perkos/site') + git(repo, 'branch', '--list', 'perkos/foreign')).toBe('')
+      }, { timeout: 3_000 })
     } finally { clock.mockRestore() }
-    expect(existsSync(worktree)).toBe(false)
-    expect(existsSync(copy)).toBe(false)
-    expect(git(repo, 'branch', '--list', 'perkos/site')).toBe('')
-    expect(git(repo, 'branch', '--list', 'perkos/foreign')).toBe('')
+    // Proof images keep the 30 days of every Done task, even past the shorter folder grace period.
+    expect([oldPath, earlierPath, sharedPath, recentPath].every(path => existsSync(path!))).toBe(true)
+    await vi.waitFor(async () => {
+      await ctx.work.tidy(completion.at + 30 * DAY, false)
+      expect(existsSync(earlierPath!)).toBe(false)
+    }, { timeout: 3_000 })
     expect(existsSync(oldPath!)).toBe(false)
     expect(existsSync(sharedPath!)).toBe(true)
     expect(existsSync(recentPath!)).toBe(true)
@@ -179,7 +185,8 @@ it('combines safe space from linked computers into one offer, measured once per 
     const home = owner.checkout(project.id, task.id, branch)
     const away = peer.checkout(project.id, task.id, branch)
     writeFileSync(join(away, 'draft'), 'unsaved')
-    const finish = () => owner.ctx.projects.record(task.id, { status: 'Done', proof: [merged], branch, worktree: home })
+    const picture = { ...merged, label: 'Screenshot', image: { id: 'e'.repeat(64), name: 'Board', width: 1, height: 1 } }
+    const finish = () => owner.ctx.projects.record(task.id, { status: 'Done', proof: [merged, picture], branch, worktree: home })
     finish()
     let now = Date.now()
     const estimate = async () => {
@@ -205,9 +212,16 @@ it('combines safe space from linked computers into one offer, measured once per 
     const together = (await estimate())!
     expect(together).toMatchObject({ id: local.id, computers: ['Mini', 'Studio'] })
     expect(together.bytes).toBe(local.bytes + await folderBytes(away))
+    // A paired phone or browser may act on tasks, but never frees this computer's disk.
+    const phone = createApi(owner.ctx, { local: false, scope: 'act', pickFolder: async () => undefined, openExternal: async () => {} }).handlers
+    expect(() => phone['projects.decideCleanup']!(project.id, together.id, 'clean')).toThrow(NOT_FROM_A_DEVICE)
+    expect(owner.ctx.projects.project(project.id)?.cleanupOffer).toEqual(together)
     await api['projects.decideCleanup']!(project.id, together.id, 'keep')
     expect(await estimate()).toBeUndefined()
     expect([home, away].every(existsSync)).toBe(true)
+    // Keep holds the folders and branches, not the proof images: those still go after 30 days.
+    expect(owner.ctx.work.expiredProofImages(Date.now()).has(picture.image.id)).toBe(false)
+    expect(owner.ctx.work.expiredProofImages(Date.now() + 31 * DAY).has(picture.image.id)).toBe(true)
 
     owner.ctx.projects.record(task.id, { status: 'Backlog' })
     expect(await estimate()).toBeUndefined()
@@ -225,6 +239,49 @@ it('combines safe space from linked computers into one offer, measured once per 
     expect([home, away].some(existsSync)).toBe(false)
     expect(git(peer.repo, 'branch', '--list', branch)).toBe('')
     expect(git(peer.repo, 'branch', '--list', 'perkos/branch-only')).toBe('')
+  } finally {
+    await owner.ctx.fiber.dispose()
+    await peer.ctx.fiber.dispose()
+  }
+})
+
+it('applies Clean up only on the computers the offer counted, and offers the space of a computer that reported later', async () => {
+  const [owner, peer] = await Promise.all([cleanupComputer('Studio'), cleanupComputer('Mini')])
+  try {
+    const project = owner.ctx.projects.create({ orgId: owner.ctx.orgs.active(), name: 'Site' })
+    const scope = `project:${project.id}`
+    const sync = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
+    const api = createApi(owner.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} }).handlers
+    owner.ctx.projects.setFolder(project.id, owner.repo)
+    owner.ctx.projects.update(project.id, { cleanupFinishedTasks: false })
+    peer.ctx.projects.adopt(project)
+    peer.ctx.projects.setFolder(project.id, peer.repo)
+    const task = owner.ctx.projects.createTask({ projectId: project.id, name: 'Finished', ownerNode: owner.ctx.nodes.self().id })
+    const branch = 'perkos/site'
+    const home = owner.checkout(project.id, task.id, branch)
+    const away = peer.checkout(project.id, task.id, branch)
+    owner.ctx.projects.record(task.id, { status: 'Done', proof: [merged], branch, worktree: home })
+    expect(await owner.ctx.work.tidy()).toBe(0)
+    const first = owner.ctx.projects.project(project.id)!.cleanupOffer!
+    expect(first).toMatchObject({ computers: ['Studio'] })
+    // The person chooses before the other computer has measured anything.
+    await api['projects.decideCleanup']!(project.id, first.id, 'clean')
+    sync(owner.ctx, peer.ctx)
+    expect(await peer.ctx.work.tidy()).toBe(0)
+    expect(existsSync(away)).toBe(true)
+    expect(git(peer.repo, 'branch', '--list', branch)).not.toBe('')
+    expect(await owner.ctx.work.tidy()).toBe(1)
+    expect(existsSync(home)).toBe(false)
+    sync(peer.ctx, owner.ctx)
+    const second = owner.ctx.projects.project(project.id)!.cleanupOffer!
+    expect(second).toMatchObject({ computers: ['Mini'], bytes: await folderBytes(away) })
+    expect(second.id).not.toBe(first.id)
+    await api['projects.decideCleanup']!(project.id, second.id, 'clean')
+    expect(owner.ctx.projects.project(project.id)?.cleanupOffer).toBeUndefined()
+    sync(owner.ctx, peer.ctx)
+    expect(await peer.ctx.work.tidy()).toBe(1)
+    expect(existsSync(away)).toBe(false)
+    expect(git(peer.repo, 'branch', '--list', branch)).toBe('')
   } finally {
     await owner.ctx.fiber.dispose()
     await peer.ctx.fiber.dispose()
