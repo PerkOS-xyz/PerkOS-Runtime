@@ -482,6 +482,26 @@ describe('knowledge scopes', () => {
     expect(ctx.knowledge.search('global', 'snapshots').map(result => result.id)).toEqual([note.id])
   })
 
+  it('keeps knowledge searchable after two weekly database passes on the same connection', async () => {
+    const { database } = ctx.db
+    database.exec('PRAGMA auto_vacuum = NONE; VACUUM')
+    const note = ctx.knowledge.write('global', { title: 'Procedure', body: 'Rollback uses snapshots.' })
+    expect(ctx.knowledge.search('global', 'snapshots').map(result => result.id)).toEqual([note.id])
+    // Free pages for each pass to give back: the first rewrites the file, the second frees pages in steps.
+    const freePages = () => database.exec(`CREATE TABLE filler (x); INSERT INTO filler
+      WITH RECURSIVE rows(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM rows WHERE n < 200) SELECT randomblob(4000) FROM rows; DROP TABLE filler`)
+    freePages()
+    expect(await ctx.oplog.reclaim(() => true)).toMatchObject({ vacuumMs: expect.any(Number) })
+    expect(database.prepare('PRAGMA auto_vacuum').get()).toEqual({ auto_vacuum: 2 })
+    expect(ctx.knowledge.search('global', 'snapshots').map(result => result.id)).toEqual([note.id])
+    freePages()
+    expect(database.prepare('PRAGMA freelist_count').get()).not.toEqual({ freelist_count: 0 })
+    expect(await ctx.oplog.reclaim(() => true)).toEqual({ freedBytes: expect.any(Number) })
+    expect(database.prepare('PRAGMA freelist_count').get()).toEqual({ freelist_count: 0 })
+    expect(database.prepare('PRAGMA temp_store').get()).toEqual({ temp_store: 2 })
+    expect(ctx.knowledge.search('global', 'snapshots').map(result => result.id)).toEqual([note.id])
+  })
+
   it('caps matched bodies and does not repeat matched notes in the remaining list', () => {
     ctx.knowledge.write('global', { title: 'Long procedure', body: 'Rollback ' + 'detail '.repeat(1000) + 'UNSENT END' })
     const text = ctx.knowledge.relevant('rollback')
