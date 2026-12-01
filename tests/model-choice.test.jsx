@@ -42,11 +42,13 @@ describe('the models an agent can think with', () => {
   })
 
   it('leaves routes without declared information unknown', () => {
-    expect(modelRouteClass(undefined, '')).toBeUndefined()
+    expect(modelRouteClass(undefined)).toBeUndefined()
     expect(modelRouteClass(runtime('session', 'Outside session'), '')).toBeUndefined()
-    expect(modelRouteClass(runtime('free', 'Free models', {
+    const free = runtime('free', 'Free models', {
       routeClass: 'free', providerRouteClasses: { keyless: 'free', keyed: 'paid-api' },
-    }), 'keyed/a model')).toBe('paid-api')
+    })
+    expect(modelRouteClass(free)).toBe('free')
+    expect(modelRouteClass(free, 'keyed/a model')).toBe('paid-api')
   })
 })
 

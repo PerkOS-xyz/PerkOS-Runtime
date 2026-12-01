@@ -15,11 +15,12 @@ export const ROUTE_CLASSES = Object.keys(ROUTE_CLASS_LABELS) as RouteClass[]
 export const DEFAULT_TRUSTED_ROUTES: readonly RouteClass[] = ['local', 'own-vendor']
 
 /** Class of the selected model on this runtime, including its default when no specific provider is available. */
-export function modelRouteClass(runtime: RuntimeStatus | undefined, model: string): RouteClass | undefined {
+export function modelRouteClass(runtime: RuntimeStatus | undefined, model = ''): RouteClass | undefined {
   const providers = runtime?.providerRouteClasses
+  if (providers === undefined) return runtime?.routeClass
   const slash = model.indexOf('/')
   const provider = slash < 0 ? '' : model.slice(0, slash)
-  return providers !== undefined && Object.hasOwn(providers, provider) ? providers[provider] : runtime?.routeClass
+  return Object.hasOwn(providers, provider) ? providers[provider] : runtime?.routeClass
 }
 
 export interface ModelOption {

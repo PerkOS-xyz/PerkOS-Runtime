@@ -14,6 +14,7 @@ import { Secrets } from '../src/main/core/secrets'
 import * as builtin from '../src/main/plugins/runtime-builtin'
 import * as free from '../src/main/plugins/runtime-free'
 import * as ollama from '../src/main/plugins/runtime-ollama'
+import { buildApi } from '../src/shared/client'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { modelRouteClass } from '../src/shared/model-choice'
 import type { RuntimeStatus } from '../src/shared/contract'
@@ -97,7 +98,8 @@ it('saves trust per computer and refuses writes from linked windows, phones and 
   }
   try {
     const here = call({})
-    expect(here[read]!()).toEqual(['local', 'own-vendor'])
+    const api = buildApi(async <T>(method: string, ...args: unknown[]) => here[method]!(...args) as T, () => () => {})
+    await expect(api.runtimes.trustedRoutes()).resolves.toEqual(['local', 'own-vendor'])
     const coordinator = call({ local: false, scope: 'coordinate', manageAgents: true, linkRouter: true })
     for (const remote of [call({ local: false, peer: 'linked', sameAccount: true, asking: AT_THE_WINDOW }), call({ local: false, scope: 'act' }), coordinator]) {
       expect(remote[read]!()).toEqual(['local', 'own-vendor'])
@@ -107,12 +109,21 @@ it('saves trust per computer and refuses writes from linked windows, phones and 
     expect(() => here[write]!('__proto__', true)).toThrow('valid model route class')
     expect(() => here[write]!('free', 'true')).toThrow('valid model route class')
     expect(here[read]!()).toEqual(['local', 'own-vendor'])
-    expect(here[write]!('paid-api', true)).toEqual(['local', 'own-vendor', 'paid-api'])
+    await expect(api.runtimes.setTrustedRoute('paid-api', true)).resolves.toEqual(['local', 'own-vendor', 'paid-api'])
     expect(here[write]!('local', false)).toEqual(['own-vendor', 'paid-api'])
     expect(call({})[read]!()).toEqual(['own-vendor', 'paid-api'])
     expect(call({}, another)[read]!()).toEqual(['local', 'own-vendor'])
   } finally {
     rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+it('lists agents before runtime statuses are available', () => {
+  const agents = [{ id: 'sparky', name: 'Sparky', runtime: 'builtin' }]
+  const bots = { list: () => agents }
+  for (const services of [{ bots }, { bots, get: () => ({}) }, { bots, get: () => ({ known: () => [] }) }]) {
+    const { handlers } = createApi(services as unknown as Context, windowHost)
+    expect(handlers['bots.list']!()).toEqual(agents)
   }
 })
 

@@ -983,8 +983,10 @@ export function createApi(ctx: Context, host: ApiHost): { handlers: Record<strin
       return { ...ctx.profile.setNoticePrefs(prefs), ...webhookPrefs() }
     },
     'bots.list': () => {
-      const runtimes = ctx.get('runtimes')?.known() ?? []
-      return ctx.bots.list().map(bot => {
+      const bots = ctx.bots.list()
+      const runtimes = ctx.get?.('runtimes')?.known?.()
+      if (!runtimes?.length) return bots
+      return bots.map(bot => {
         const routeClass = modelRouteClass(runtimes.find(runtime => runtime.id === bot.runtime), bot.model)
         return routeClass === undefined ? bot : { ...bot, routeClass }
       })
