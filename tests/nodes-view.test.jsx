@@ -125,7 +125,36 @@ it('shows the successful unlink when the cleanup list is unavailable', async () 
   expect(unlinkDialog().querySelector('h2').textContent).toBe('Studio Mac was unlinked')
   expect(unlinkDialog().textContent).toContain('The list of notes and sync history to remove is unavailable.')
   expect(unlinkButton('Remove from this computer')).toBeUndefined()
+  expect(unlinkButton('Try again').disabled).toBe(false)
   await chooseUnlink('Keep everything')
+  expect(unlinkDialog()).toBeNull()
+})
+
+it('retries an unavailable cleanup offer and asks for confirmation before removal', async () => {
+  vi.useFakeTimers()
+  const unlink = vi.fn().mockResolvedValue({ notes: [], syncHistory: false, revision: '', unavailable: true })
+  const cleanUnlinkedKnowledge = vi.fn().mockRejectedValueOnce(new Error('Cannot read the cleanup list'))
+    .mockResolvedValueOnce(cleanupOffer).mockResolvedValueOnce(undefined)
+  window.perkos.nodes.unlink = unlink
+  window.perkos.nodes.cleanUnlinkedKnowledge = cleanUnlinkedKnowledge
+  await render()
+  await openUnlink()
+  await chooseUnlink('Unlink')
+  await chooseUnlink('Try again')
+  expect(cleanUnlinkedKnowledge).toHaveBeenCalledExactlyOnceWith('studio', '')
+  expect(unlinkDialog().querySelector('[role="alert"]').textContent).toBe('Cannot read the cleanup list')
+
+  await chooseUnlink('Try again')
+  expect(unlink).toHaveBeenCalledExactlyOnceWith('studio')
+  expect(cleanUnlinkedKnowledge.mock.calls).toEqual([['studio', ''], ['studio', '']])
+  expect(unlinkDialog().querySelector('[role="alert"]')).toBeNull()
+  expect(unlinkButton('Try again')).toBeUndefined()
+  expect(unlinkDialog().textContent).toContain('Studio schedule')
+  expect(unlinkButton('Remove from this computer').disabled).toBe(true)
+
+  await act(async () => vi.advanceTimersByTimeAsync(500))
+  await chooseUnlink('Remove from this computer')
+  expect(cleanUnlinkedKnowledge).toHaveBeenLastCalledWith('studio', cleanupOffer.revision)
   expect(unlinkDialog()).toBeNull()
 })
 

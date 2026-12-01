@@ -489,7 +489,7 @@ function UnlinkDialog({ node, onClose }: { node: NodeView; onClose: () => void }
   const [error, setError] = useState<string>()
   const [cleanup, setCleanup] = useState<NodeUnlinkCleanup>()
   const [readyOffer, setReadyOffer] = useState<NodeUnlinkCleanup>()
-  const unavailable = cleanup !== undefined && 'unavailable' in cleanup && cleanup.unavailable === true
+  const unavailable = cleanup?.unavailable === true
   const canRemove = cleanup !== undefined && !unavailable && cleanup === readyOffer
   useEffect(() => {
     if (cleanup === undefined || unavailable) return
@@ -498,7 +498,7 @@ function UnlinkDialog({ node, onClose }: { node: NodeView; onClose: () => void }
   }, [cleanup, unavailable])
 
   const confirm = async (): Promise<void> => {
-    if (busy || (cleanup !== undefined && !canRemove)) return
+    if (busy || (cleanup !== undefined && !unavailable && !canRemove)) return
     setBusy(true)
     setError(undefined)
     try {
@@ -507,7 +507,7 @@ function UnlinkDialog({ node, onClose }: { node: NodeView; onClose: () => void }
       if (offer === undefined) onClose()
       else {
         setCleanup(offer)
-        if (cleanup !== undefined) setError('The items changed. Review the updated list before removing them.')
+        if (cleanup !== undefined && !unavailable) setError('The items changed. Review the updated list before removing them.')
       }
     } catch (failure) {
       setError(reason(failure))
@@ -537,6 +537,7 @@ function UnlinkDialog({ node, onClose }: { node: NodeView; onClose: () => void }
             {cleanup === undefined ? 'Cancel' : 'Keep everything'}
           </button>
           {cleanup === undefined && <button key="unlink" type="button" className="danger" disabled={busy} onClick={() => void confirm()}>Unlink</button>}
+          {unavailable && <button key="retry" type="button" disabled={busy} onClick={() => void confirm()}>Try again</button>}
         </div>
       </div>
     </div>
