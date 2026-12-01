@@ -141,17 +141,16 @@ it('replaces a revised Home card in its original transcript position', async () 
   expect(history()).toBe('Retry for Gift shop completed. | Later answer.')
 })
 
-it('reads Home again after the cache window when the last change may have shared an old summary', async () => {
+it('coalesces Home summary invalidations until ten seconds after the previous read', async () => {
   await start()
   const summary = window.perkos.home.summary
   summary.mockClear()
   act(() => listeners.forEach(fn => fn({ type: 'runtimes', runtimes: thinksWith })))
-  await act(async () => { vi.advanceTimersByTime(300) })
-  expect(summary).toHaveBeenCalledTimes(1)
-  await act(async () => { vi.advanceTimersByTime(4_999) })
-  expect(summary).toHaveBeenCalledTimes(1)
+  await act(async () => { vi.advanceTimersByTime(9_999) })
+  expect(summary).not.toHaveBeenCalled()
+  act(() => listeners.forEach(fn => fn({ type: 'runtimes', runtimes: thinksWith })))
   await act(async () => { vi.advanceTimersByTime(1) })
-  expect(summary).toHaveBeenCalledTimes(2)
+  expect(summary).toHaveBeenCalledTimes(1)
 })
 
 it('keeps the welcome open through playback and the fade when a clip starts late', async () => {
@@ -534,6 +533,8 @@ it('counts a computer alert once above project alerts and opens Nodes from it', 
 })
 
 it.each([false, true])('shows live disk warnings in the bell with project open = %s', async (inProject) => {
+  // Home is read at once now, so the top bar gets a whole summary.
+  homeSummary = { projects: [], review: [] }
   projectQuestions = new Map()
   try {
     await start(inProject ? { id: 'p', orgId: 'perkos' } : undefined)
@@ -1000,8 +1001,8 @@ it('streams chat updates and progress from three runs without rendering the boar
       expect(live().approval).toBe(approval)
       expect(boardRenders).toBe(before)
     }
-    // Approval changes still refresh the waiting count, once per round.
-    expect(window.perkos.projects.overview).toHaveBeenCalledTimes(reads + 25)
+    // A burst of approval changes refreshes the overview once per ten-second window.
+    expect(window.perkos.projects.overview).toHaveBeenCalledTimes(reads + 1)
   })
 })
 
