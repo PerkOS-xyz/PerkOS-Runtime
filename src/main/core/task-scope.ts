@@ -1,5 +1,5 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs'
-import { basename, join, relative, resolve, sep } from 'node:path'
+import { basename, dirname, join, relative, resolve, sep } from 'node:path'
 import ts from 'typescript'
 import type { Project, Task } from '../../shared/contract'
 import { sensitiveMergePath } from './merge-sensitive'
@@ -8,6 +8,7 @@ import { protectedPath } from './task-files'
 
 export const scopeSource = /\.[cm]?[jt]sx?$/i
 const test = /(?:^|\/)(?:tests?|__tests__)(?:\/|$)|\.(?:test|spec)\.[^.]+$/i
+const requestedTest = /^tests\/|\.(?:test|spec)\.[^/]+$/i
 const ignored = new Set(['.agents', '.aws', '.codex', 'node_modules', 'vendor', 'dist', 'out', 'coverage'])
 
 function safePath(path: string): boolean {
@@ -19,6 +20,44 @@ function stem(path: string): string {
   return basename(path).replace(scopeSource, '').replace(/\.(?:test|spec)$/, '')
 }
 
+const defaults = { moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true }
+
+function scopeResolver(root: string, options: ts.CompilerOptions = defaults) {
+  return { options, cache: ts.createModuleResolutionCache(root, path => path, options) }
+}
+
+type ScopeResolver = ReturnType<typeof scopeResolver>
+
+function configResolver(root: string, config: string, inherited: ScopeResolver): ScopeResolver {
+  const parsed = ts.getParsedCommandLineOfConfigFile(config, {}, {
+    ...ts.sys, readDirectory: () => [], onUnRecoverableConfigFileDiagnostic: () => {},
+  })
+  return parsed ? scopeResolver(root, { ...defaults, ...parsed.options }) : inherited
+}
+
+function moduleReferences(root: string, full: string, code: string, { options, cache }: ScopeResolver,
+  add: (dependency: string, reExport: boolean) => void): void {
+  const parsed = ts.createSourceFile(full, code, ts.ScriptTarget.Latest, true)
+  function link(specifier: ts.Node | undefined, reExport = false): void {
+    if (!specifier || !ts.isStringLiteralLike(specifier)
+      || (!specifier.text.startsWith('.') && !options.paths && !options.baseUrl)) return
+    const resolved = ts.resolveModuleName(specifier.text, full, options, ts.sys, cache).resolvedModule
+    if (!resolved) return
+    const dependency = relative(root, resolved.resolvedFileName).split(sep).join('/')
+    if (safePath(dependency)) add(dependency, reExport)
+  }
+  function visit(node: ts.Node): void {
+    if (ts.isImportDeclaration(node)) link(node.moduleSpecifier)
+    if (ts.isExportDeclaration(node)) link(node.moduleSpecifier, true)
+    if (ts.isExternalModuleReference(node)) link(node.expression)
+    if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) link(node.argument.literal)
+    if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword
+      || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) link(node.arguments[0])
+    ts.forEachChild(node, visit)
+  }
+  visit(parsed)
+}
+
 /** Build a file-scope expander with a shared scan for callers and related tests. */
 export function taskScope(folder: string | undefined, { testsOnly = false } = {}): (files: string[]) => string[] {
   const imports = new Map<string, Set<string>>()
@@ -27,25 +66,18 @@ export function taskScope(folder: string | undefined, { testsOnly = false } = {}
   let indexed = false
 
   function index(root: string): void {
-    const defaults = { moduleResolution: ts.ModuleResolutionKind.Bundler, allowJs: true }
-    const resolver = (options: ts.CompilerOptions) => ({
-      options, cache: ts.createModuleResolutionCache(root, path => path, options),
-    })
-    function walk(directory: string, inherited: ReturnType<typeof resolver>): void {
+    function walk(directory: string, inherited: ScopeResolver): void {
       let entries
       // Silent: an unreadable directory contributes no import or test paths.
       try { entries = readdirSync(directory, { withFileTypes: true }) } catch { return }
       const config = entries.find(entry => entry.isFile() && entry.name === 'tsconfig.json')
-      const parsedConfig = config && ts.getParsedCommandLineOfConfigFile(join(directory, config.name), {}, {
-        ...ts.sys, readDirectory: () => [], onUnRecoverableConfigFileDiagnostic: () => {},
-      })
-      const { options, cache } = parsedConfig ? resolver({ ...defaults, ...parsedConfig.options }) : inherited
+      const resolver = config ? configResolver(root, join(directory, config.name), inherited) : inherited
       for (const entry of entries) {
         const full = join(directory, entry.name)
         const path = relative(root, full).split(sep).join('/')
         if (!safePath(path)) continue
         if (entry.isDirectory()) {
-          if (!entry.name.startsWith('.')) walk(full, { options, cache })
+          if (!entry.name.startsWith('.')) walk(full, resolver)
           continue
         }
         if (!entry.isFile() || !scopeSource.test(path)) continue
@@ -53,31 +85,15 @@ export function taskScope(folder: string | undefined, { testsOnly = false } = {}
         let code: string
         // Silent: an unreadable source file contributes no import links.
         try { code = readFileSync(full, 'utf8') } catch { continue }
-        const parsed = ts.createSourceFile(full, code, ts.ScriptTarget.Latest, true)
-        function add(specifier: ts.Node | undefined, graph: Map<string, Set<string>>): void {
-          if (!specifier || !ts.isStringLiteralLike(specifier)
-            || (!specifier.text.startsWith('.') && !options.paths && !options.baseUrl)) return
-          const resolved = ts.resolveModuleName(specifier.text, full, options, ts.sys, cache).resolvedModule
-          if (!resolved) return
-          const dependency = relative(root, resolved.resolvedFileName).split(sep).join('/')
-          if (!safePath(dependency)) return
+        moduleReferences(root, full, code, resolver, (dependency, reExport) => {
+          const graph = reExport ? exports : imports
           const users = graph.get(dependency) ?? new Set<string>()
           users.add(path)
           graph.set(dependency, users)
-        }
-        function visit(node: ts.Node): void {
-          if (ts.isImportDeclaration(node)) add(node.moduleSpecifier, imports)
-          if (ts.isExportDeclaration(node)) add(node.moduleSpecifier, exports)
-          if (ts.isExternalModuleReference(node)) add(node.expression, imports)
-          if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) add(node.argument.literal, imports)
-          if (ts.isCallExpression(node) && (node.expression.kind === ts.SyntaxKind.ImportKeyword
-            || (ts.isIdentifier(node.expression) && node.expression.text === 'require'))) add(node.arguments[0], imports)
-          ts.forEachChild(node, visit)
-        }
-        visit(parsed)
+        })
       }
     }
-    walk(root, resolver(defaults))
+    walk(root, scopeResolver(root))
   }
 
   return files => {
@@ -129,7 +145,7 @@ function readScopeStop(answer: string): unknown {
 }
 
 /** An existing or new file path inside the folder, with no symbolic links. */
-export function scopePath(folder: string, path: unknown): string | undefined {
+export function scopePath(folder: string, path: unknown, { existingOnly = false } = {}): string | undefined {
   if (typeof path !== 'string' || !safePath(path)) return
   let current = resolve(folder)
   const parts = path.split('/')
@@ -137,7 +153,7 @@ export function scopePath(folder: string, path: unknown): string | undefined {
     current = join(current, part)
     try {
       const stat = lstatSync(current, { throwIfNoEntry: false })
-      if (stat === undefined) return path
+      if (stat === undefined) return existingOnly ? undefined : path
       if (index === parts.length - 1 ? !stat.isFile() : !stat.isDirectory()) return
     // Silent: an inaccessible path cannot be added automatically.
     } catch { return undefined }
@@ -160,6 +176,43 @@ export function scopeExpansion(
   return 'error' in checked ? checked : { added: checked.paths.filter(path => !files.includes(path)) }
 }
 
+/** Read imports only for the requested tests. Each test must independently match the task. */
+export function requestedTestImports(asked: readonly unknown[], folder: string, files: readonly string[], project: Project):
+  { imports: Map<string, Set<string>> } | { error: string } | undefined {
+  if (!asked.every(path => typeof path === 'string' && requestedTest.test(path))) return
+  const request = scopeExpansion(asked, folder, files, project)
+  if ('error' in request) return request
+  if (!request.added.length) return
+  const root = resolve(folder)
+  const resolvers = new Map<string, ScopeResolver>()
+  const rootResolver = scopeResolver(root)
+  function resolver(directory: string): ScopeResolver {
+    const cached = resolvers.get(directory)
+    if (cached) return cached
+    const inherited = directory === root ? rootResolver : resolver(dirname(directory))
+    const config = join(directory, 'tsconfig.json')
+    const local = relative(root, config).split(sep).join('/')
+    const resolved = scopePath(root, local, { existingOnly: true }) ? configResolver(root, config, inherited) : inherited
+    resolvers.set(directory, resolved)
+    return resolved
+  }
+  const imports = new Map<string, Set<string>>()
+  for (const path of request.added) {
+    if (!scopePath(root, path, { existingOnly: true })) return
+    const full = join(root, path)
+    let code: string
+    // Silent: without readable imports, leave the whole request to the existing check.
+    try { code = readFileSync(full, 'utf8') } catch { return undefined }
+    const dependencies = new Set<string>()
+    moduleReferences(root, full, code, resolver(dirname(full)), (dependency, reExport) => {
+      if (!reExport && dependency !== path) dependencies.add(dependency)
+    })
+    if (!dependencies.size) return
+    imports.set(path, dependencies)
+  }
+  return { imports }
+}
+
 export function validateScopePaths(asked: readonly unknown[], folder: string, project?: Project): { paths: string[] } | { error: string } {
   const invalid = asked.filter(path => scopePath(folder, path) === undefined
     || (project !== undefined && typeof path === 'string' && sensitiveMergePath(project, path)))
@@ -176,11 +229,16 @@ function prosePaths(text: string): string[] {
     .filter(path => pathLike.test(path))
 }
 
-/** Keep safe suggested files available when an unscoped task gets a file-scope retry. */
-export function suggestedScopeFiles(prompt: string, folder: string, project?: Project): string[] {
+/** Include existing paths from inline code as well as the brief's Files line. */
+export function suggestedScopeFiles(prompt: string, folder: string, project?: Project, { existingOnly = false } = {}): string[] {
   const line = /^[ \t]*(?:\*\*)?Files:(?:\*\*)?[ \t]*(.*)$/im.exec(prompt)?.[1]
-  return line === undefined ? [] : prosePaths(line).filter(path =>
-    scopePath(folder, path) !== undefined && (project === undefined || !sensitiveMergePath(project, path)))
+  const allowed = (path: string, mustExist: boolean) => scopePath(folder, path, { existingOnly: mustExist }) !== undefined
+    && (project === undefined || !sensitiveMergePath(project, path))
+  const files = new Set(prosePaths(line ?? '').filter(path => allowed(path, existingOnly)))
+  for (const [, path] of prompt.matchAll(/`([^`\r\n]+)`/g)) {
+    if (path !== undefined && allowed(path, true)) files.add(path)
+  }
+  return [...files]
 }
 
 /** Keep the board's scope, or seed it from the brief when it has no allowed list yet. */
