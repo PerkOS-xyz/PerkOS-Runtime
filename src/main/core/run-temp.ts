@@ -68,16 +68,18 @@ export const isRuntimeTemporary = (name: string): boolean => name.startsWith('pe
 
 /** Allocated bytes for the app's data and runtime copies, counting hard links once and never following symlinks. */
 export async function readDiskUsage(dataDir: string, root = tmpdir(), signal?: AbortSignal, workFolder?: WorkFolder): Promise<NodeDiskUsage> {
-  const missing = (error: NodeJS.ErrnoException): undefined => {
-    if (error.code !== 'ENOENT') throw error
+  const unavailable = (error: NodeJS.ErrnoException): undefined => {
+    if (error.code !== 'ENOENT' && error.code !== 'EACCES' && error.code !== 'EPERM') throw error
     return undefined
   }
+  const uid = process.getuid?.()
   const linked = new Set<string>()
   let worktrees = 0
-  const size = async (path: string, taskDepth = -1): Promise<number> => {
+  const size = async (path: string, taskDepth = -1, temporaryCopy = false): Promise<number> => {
     signal?.throwIfAborted()
-    const entry = await lstat(path).catch(missing)
+    const entry = await lstat(path).catch(unavailable)
     if (entry === undefined) return 0
+    if (temporaryCopy && (!entry.isDirectory() || (uid !== undefined && entry.uid !== uid))) return 0
     if (entry.isFile() && entry.nlink > 1) {
       const key = `${entry.dev}:${entry.ino}`
       if (linked.has(key)) return 0
@@ -86,7 +88,7 @@ export async function readDiskUsage(dataDir: string, root = tmpdir(), signal?: A
     const bytes = entry.blocks === undefined ? entry.size : entry.blocks * 512
     if (!entry.isDirectory()) return bytes
     if (taskDepth === 0) worktrees += 1
-    return bytes + await sum(path, await readdir(path).catch(missing) ?? [], taskDepth - 1)
+    return bytes + await sum(path, await readdir(path).catch(unavailable) ?? [], taskDepth - 1)
   }
   const sum = async (dir: string, names: string[], taskDepth = -1): Promise<number> => {
     let bytes = 0
@@ -99,9 +101,10 @@ export async function readDiskUsage(dataDir: string, root = tmpdir(), signal?: A
   for (const path of new Set([...roots, join(data, 'worktrees')])) worktreesBytes += await size(path, 2)
   const databaseBytes = await sum(data, ['perkos.db', 'perkos.db-wal', 'perkos.db-shm'])
   const backupsBytes = await size(join(data, 'backups'))
-  const copies = (await readdir(root, { withFileTypes: true }).catch(missing) ?? [])
-    .filter(entry => entry.isDirectory() && isRuntimeTemporary(entry.name)).map(entry => entry.name)
-  const temporaryBytes = await size(join(data, 'host-git')) + await sum(root, copies)
+  let temporaryBytes = await size(join(data, 'host-git'))
+  for (const entry of await readdir(root, { withFileTypes: true }).catch(unavailable) ?? []) {
+    if (entry.isDirectory() && isRuntimeTemporary(entry.name)) temporaryBytes += await size(join(root, entry.name), -1, true)
+  }
   return { worktrees, worktreesBytes, databaseBytes, backupsBytes, temporaryBytes }
 }
 

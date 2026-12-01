@@ -524,10 +524,12 @@ function diskSample(free, count) {
 it('shows free disk, the PerkOS breakdown and read-only cleanup status on linked cards', async () => {
   vi.useFakeTimers()
   window.perkos.nodes.cleanupStatus = async () => null
-  let cleanupStatus
+  const cleanupStatus = vi.fn().mockResolvedValueOnce(undefined)
+    .mockRejectedValueOnce(new Error('The linked call timed out.'))
+    .mockResolvedValue({ status: 'done', freedBytes: 300e6 })
   const invoke = call.getMockImplementation()
   call.mockImplementation((id, method, args) => method === 'nodes.cleanupStatus'
-    ? Promise.resolve(cleanupStatus) : invoke(id, method, args))
+    ? cleanupStatus() : invoke(id, method, args))
   const loads = { local: diskSample(60, 5), linked: { studio: diskSample(22, 18) } }
   await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={loads} onChat={() => {}} />))
   const disk = name => container.querySelector(`[aria-label="${name}"] [aria-label="Disk use"]`)
@@ -541,13 +543,28 @@ it('shows free disk, the PerkOS breakdown and read-only cleanup status on linked
   expect(studio.querySelector('button')).toBeNull()
   expect(studio.textContent).toContain('Run Clean up now in PerkOS Runtime on that computer')
   expect(studio.querySelector('[role="status"]')).toBeNull()
-  cleanupStatus = { status: 'done', freedBytes: 300e6 }
+  await act(async () => vi.advanceTimersByTimeAsync(10_000))
+  expect(cleanupStatus).toHaveBeenCalledTimes(2)
+  expect(studio.querySelector('[role="status"]')).toBeNull()
   await act(async () => vi.advanceTimersByTimeAsync(10_000))
   expect(studio.querySelector('[role="status"]').textContent).toBe('300 MB freed.')
   expect(call).toHaveBeenCalledWith('studio', 'nodes.cleanupStatus', [])
   expect(disk('Laptop').textContent).toContain('Free disk space unavailable')
   expect(call.mock.calls.some(([, method]) => method === 'nodes.cleanUp')).toBe(false)
 })
+
+it.each(['Unknown call nodes.cleanupStatus.', 'This computer is not allowed to see state here.'])(
+  'stops polling linked cleanup status after %s', async message => {
+    vi.useFakeTimers()
+    window.perkos.nodes.cleanupStatus = async () => null
+    const cleanupStatus = vi.fn().mockRejectedValue(new Error(message))
+    const invoke = call.getMockImplementation()
+    call.mockImplementation((id, method, args) => method === 'nodes.cleanupStatus' ? cleanupStatus() : invoke(id, method, args))
+    await render()
+    await act(async () => vi.advanceTimersByTimeAsync(30_000))
+    expect(cleanupStatus).toHaveBeenCalledOnce()
+  },
+)
 
 it('starts cleanup from the local window and displays the reported space freed', async () => {
   vi.useFakeTimers()
@@ -558,7 +575,8 @@ it('starts cleanup from the local window and displays the reported space freed',
     return { status: 'running' }
   })
   window.perkos.nodes.cleanUp = cleanUp
-  window.perkos.nodes.cleanupStatus = async () => done ? { status: 'done', freedBytes: 200e6 } : running ? { status: 'running' } : null
+  const cleanupStatus = vi.fn(async () => done ? { status: 'done', freedBytes: 200e6 } : running ? { status: 'running' } : null)
+  window.perkos.nodes.cleanupStatus = cleanupStatus
   await act(async () => root.render(<NodesView nodes={nodes} teams={{}} loads={{ linked: {} }} onChat={() => {}} />))
   const disk = container.querySelector('[aria-label="This computer"] [aria-label="Disk use"]')
   const button = disk.querySelector('button')
@@ -567,8 +585,12 @@ it('starts cleanup from the local window and displays the reported space freed',
   expect(disk.querySelector('[role="status"]').textContent).toBe('Cleaning up…')
   expect(button.disabled).toBe(true)
   done = true
+  cleanupStatus.mockRejectedValueOnce(new Error('Cleanup status timed out.'))
   await act(async () => vi.advanceTimersByTimeAsync(2000))
+  expect(disk.querySelector('[role="alert"]').textContent).toBe('Cleanup status timed out.')
+  await act(async () => vi.advanceTimersByTimeAsync(10_000))
   expect(disk.querySelector('[role="status"]').textContent).toBe('200 MB freed.')
+  expect(disk.querySelector('[role="alert"]')).toBeNull()
   expect(button.disabled).toBe(false)
 })
 

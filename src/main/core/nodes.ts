@@ -1819,7 +1819,7 @@ export class Nodes extends Service {
       !== JSON.stringify([share.agents, share.projects])
     this.shares.set(nodeId, share)
     // Editing support belongs to this connection. A reconnect may be to an older version.
-    const { builderLimitEditable: _builderLimit, ...savedShare } = share
+    const { builderLimitEditable: _live, ...savedShare } = share
     this.save(linked.map(node => node.id === nodeId ? {
       ...node, share: savedShare, computer: share.roster === undefined ? node.computer : versionForLink({ ...node.computer, version: share.roster.version }, true),
     } : node))

@@ -52,8 +52,10 @@ export function DiskUse({ store, node, fixture }: {
         else if (id !== undefined) timer = setTimeout(() => void read(), 10_000)
       } catch (failure) {
         if (!active) return
-        if (id === undefined) setStatusError(failure instanceof Error ? failure.message : String(failure))
+        const message = failure instanceof Error ? failure.message : String(failure)
+        if (id === undefined) setStatusError(message)
         else setResult(null)
+        if (!/\b(?:unknown call|not allowed|no handler registered)\b/i.test(message)) timer = setTimeout(() => void read(), 10_000)
       }
     }
     void read()

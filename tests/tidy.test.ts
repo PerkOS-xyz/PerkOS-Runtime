@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process'
 import { existsSync, linkSync, mkdirSync, mkdtempSync, symlinkSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
@@ -18,6 +19,8 @@ import { WorkFolder } from '../src/main/core/work-folder'
 import { createApi } from '../src/main/api'
 import { leftover, LEFTOVER_GRACE_MS, wasMerged } from '../src/shared/leftover'
 import { sharedData } from './shared-data'
+
+vi.mock(import('node:fs/promises'), { spy: true })
 
 let dataDir: string
 beforeEach(() => { dataDir = mkdtempSync(join(tmpdir(), 'perkos-tidy-')) })
@@ -259,6 +262,51 @@ it('measures the app’s task folders, SQLite files, backups and temporary copie
   const alias = join(dataDir, 'alias')
   symlinkSync(data, alias, 'junction')
   expect(await readDiskUsage(alias, root)).toEqual(usage)
+})
+
+it('skips other users’ temporary folders and measures what it can read', async () => {
+  const data = join(dataDir, 'app')
+  const root = join(dataDir, 'tmp')
+  const copy = join(root, 'perkos-owned')
+  const foreign = join(root, 'perkos-foreign')
+  const unreadable = join(root, 'perkos-unreadable')
+  const wal = join(data, 'perkos.db-wal')
+  const bytes = Buffer.alloc(4096, 1)
+  mkdirSync(data)
+  mkdirSync(copy, { recursive: true })
+  writeFileSync(join(data, 'perkos.db'), bytes)
+  writeFileSync(join(copy, 'checkout'), bytes)
+  const readable = await readDiskUsage(data, root)
+
+  const uid = process.getuid?.()
+  if (uid !== undefined) {
+    mkdirSync(foreign)
+    writeFileSync(join(foreign, 'checkout'), bytes)
+  }
+  mkdirSync(unreadable)
+  writeFileSync(join(unreadable, 'checkout'), bytes)
+  writeFileSync(wal, bytes)
+  const { lstat, readdir } = await vi.importActual<typeof fsPromises>('node:fs/promises')
+  const dir = await lstat(unreadable)
+  const stat = vi.mocked(fsPromises.lstat).mockImplementation(async (path, options) => {
+    if (path === wal) throw Object.assign(new Error('Permission denied'), { code: 'EACCES' })
+    const entry = await lstat(path, options)
+    if (path === foreign && uid !== undefined) entry.uid = uid + 1
+    return entry
+  })
+  const list = vi.mocked(fsPromises.readdir).mockImplementation(async (path, options) => {
+    if (path === unreadable) throw Object.assign(new Error('Operation not permitted'), { code: 'EPERM' })
+    return readdir(path, options)
+  })
+  try {
+    expect(await readDiskUsage(data, root)).toEqual({
+      ...readable, temporaryBytes: readable.temporaryBytes + (dir.blocks === undefined ? dir.size : dir.blocks * 512),
+    })
+    expect(list).not.toHaveBeenCalledWith(foreign)
+  } finally {
+    stat.mockReset()
+    list.mockReset()
+  }
 })
 
 it('counts task folders at the chosen and previous locations with available disks', async () => {
