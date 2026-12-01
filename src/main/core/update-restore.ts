@@ -6,7 +6,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { BY_ITSELF } from '../../shared/initiator'
 import type { RollbackOp } from './oplog'
 import { linkGrants, sharesLog } from '../link-permission'
-import { markersFrom, pullOps } from './oplog-sync'
+import { pullOps } from './oplog-sync'
 import { readJson, writeJson } from './store'
 import { restoreMarker } from './update-backup'
 
@@ -77,9 +77,9 @@ export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void
       for (const [scope, rows] of pending) {
         if (signal.aborted) break
         const own = new Map(rows.map(row => [row.id, row.seq]))
-        await pullOps(scope, call, () => ctx.oplog.vector(scope),
-          (ops, checkpoint) => ctx.oplog.recover(scope, ops, own, checkpoint ? { sender: peer.id, markers: markersFrom(ctx, peer.id, scope) } : undefined),
-          signal)
+        await pullOps(ctx, peer.id, scope, call,
+          (ops, markers) => ctx.oplog.recover(scope, ops, own, markers === undefined ? undefined : { sender: peer.id, markers }),
+          { signal })
           .catch((error: unknown) => { ctx.log.error('sync.oplog', 'update-restore.ts pullOps', error, { expected: true }) })
       }
     }))

@@ -5,6 +5,7 @@
  * and treats a silent socket as a dead one.
  */
 import { applyBoardEvent, BOARD_VERSION, type BoardSnapshot } from '../../shared/board-events'
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { request } from 'node:https'
@@ -13,7 +14,7 @@ import { LINK_ENDED, type EndDelivery } from './link-ended'
 import { WebSocket } from 'ws'
 import type { CoreEvent, EncryptionPublicJwk } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
-import { heartbeatExpired, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_LAG_ALLOWANCE_MS, linkedTimeout } from '../../shared/linked-timeout'
+import { heartbeatExpired, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_LAG_ALLOWANCE_MS, linkedTimeout, waitsForLinkReach } from '../../shared/linked-timeout'
 import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
 import { timed } from './perf'
 import { readJson, writeJson } from './store'
@@ -28,6 +29,9 @@ const RETRY_MAX_MS = 15_000
 const POSITION_SAVE_MS = 5_000
 /** The longest a call may take before it fails. */
 const CALL_MS = 60_000
+
+/** Relay confirmation progress to the outer call, or keep its fixed deadline if it cannot receive progress. */
+export const linkedReachProgress = new AsyncLocalStorage<(() => void) | false>()
 
 export interface LinkEvents {
   /** The link opened or closed. */
@@ -90,6 +94,7 @@ interface Message {
   reset?: boolean
   boot?: string
   tick?: number
+  reachWaiting?: number
   id?: number
   result?: unknown
   error?: string
@@ -109,7 +114,7 @@ export class NodeLink {
   private watchdog: NodeJS.Timeout | undefined
   private positionSave: NodeJS.Timeout | undefined
   private nextId = 1
-  private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout }>()
+  private readonly pending = new Map<number, { resolve: (value: unknown) => void; reject: (error: Error) => void; timer: NodeJS.Timeout; reachProgress?: () => void }>()
   private stopped = false
   private round = 0
   private closeLink?: (reason: LinkEnd) => void
@@ -216,9 +221,14 @@ export class NodeLink {
         reject(Object.assign(new LinkUnavailable(linkedTimeout(this.options.computerName?.() ?? this.url)), { name: 'TimeoutError' }))
       }, CALL_MS + LINK_LAG_ALLOWANCE_MS + (method === MAIN_TEST_CALL ? MAIN_TEST_RUN_MS : 0))
       timer.unref()
-      this.pending.set(id, { resolve: value => resolve(value as T), reject, timer })
+      const forwardProgress = linkedReachProgress.getStore()
+      const reachProgress = forwardProgress !== false && waitsForLinkReach(method) ? () => {
+        timer.refresh()
+        forwardProgress?.()
+      } : undefined
+      this.pending.set(id, { resolve: value => resolve(value as T), reject, timer, reachProgress })
       try {
-        socket.send(JSON.stringify({ id, method, args, as: asking, requestId }), error => {
+        socket.send(JSON.stringify({ id, method, args, as: asking, requestId, reachProgress: reachProgress === undefined ? undefined : true }), error => {
           if (!error || !this.pending.delete(id)) return
           clearTimeout(timer)
           reject(new LinkUnavailable(error.message))
@@ -566,6 +576,10 @@ export class NodeLink {
           || (event.type === 'node/event' && event.event.type === 'task/milestone')) this.savePosition()
         else this.schedulePositionSave()
       }
+      return
+    }
+    if (typeof data.reachWaiting === 'number') {
+      this.pending.get(data.reachWaiting)?.reachProgress?.()
       return
     }
     if (typeof data.id !== 'number') return

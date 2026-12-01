@@ -4,9 +4,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
-import { CommitSecretError, git, gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, gitRecordTaskWork, githubRepo, gitStatus, gitWorkDiff, parseStatus } from '../src/main/core/git'
+import { CommitSecretError, git, gitAdvanceCheckedMain, gitBranch, gitCommit, gitDiff, gitFinishMerge, gitMergeBase, gitPull, gitPush, gitRecordTaskWork, githubRepo, gitStatus, gitWorkDiff, parseStatus } from '../src/main/core/git'
 import * as projectEnv from '../src/main/core/project-env'
 import { journalPerformance, MINUTE_MS } from '../src/main/core/perf'
+import * as perf from '../src/main/core/perf'
 import { SHOT_MANIFEST } from '../src/main/core/proof-manifest'
 import { runShots } from '../src/main/core/proof'
 import * as shell from '../src/main/core/shell'
@@ -588,4 +589,23 @@ describe('bringing a task branch up to date with main', () => {
     expect(await gitMergeBase(repo)).toEqual({ kind: 'dirty' })
     expect(readFileSync(join(repo, 'task.md'), 'utf8')).toBe('not committed\n')
   })
+})
+
+it('reports a checked merge as published when the stop comes right after the push', async () => {
+  scratchPush(dir, origin)
+  const base = sh(repo, 'rev-parse', 'HEAD').trim()
+  const commit = sh(repo, 'commit-tree', base + '^{tree}', '-p', base, '-m', 'Checked merge').trim()
+  const stop = new AbortController()
+  const timed = perf.timed
+  // The stop lands after git has pushed and before the result is read.
+  const spy = vi.spyOn(perf, 'timed').mockImplementation((async (...args: Parameters<typeof timed>) => {
+    const result = await timed(...args)
+    if (args[0] === 'git.push') stop.abort()
+    return result
+  }) as typeof timed)
+  try {
+    expect(await gitAdvanceCheckedMain(repo, 'test/cafe', 'main', base, commit, stop.signal)).toBe('advanced')
+  } finally { spy.mockRestore() }
+  expect(stop.signal.aborted).toBe(true)
+  expect(sh(origin, 'rev-parse', 'main').trim()).toBe(commit)
 })

@@ -14,9 +14,9 @@
 import { BY_ITSELF } from '../../shared/initiator'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { NodeView, Project } from '../../shared/contract'
-import type {} from './nodes'
+import { ownComputerLink } from './nodes'
 import { type ApplyReport, type MarkerSource, type OplogBatch, type Vector, CHECKPOINT_SYNC, cleanVector, LENDER_CATCH_UP, MAX_BATCH, OPLOG_REFUSAL_REASONS, OplogCatchUpError } from './oplog'
-import { fullShare, linkGrants, readsScope, sharesLog } from '../link-permission'
+import { allowsOplogPush, fullShare, linkGrants, readsScope, sharesLog } from '../link-permission'
 import { projectScope, scopeProject } from './board'
 import { journalSync } from './sync-journal'
 
@@ -96,16 +96,35 @@ class LinkDoesNotShare extends Error {
  * one the project (saved when the project was adopted); any other link vouches only for its own.
  */
 export function markersFrom(ctx: Context, nodeId: string, scope: string): MarkerSource {
-  if (ctx.nodes.takesOplogCheckpointsFrom?.(nodeId) === true) return 'own'
+  const grant = linkGrants.get(ctx.root)?.(nodeId)
+  if ((grant !== undefined && ownComputerLink(grant) && ctx.nodes.sharingFrom?.(nodeId)?.syncWrites !== false)
+    || ctx.nodes.takesOplogCheckpointsFrom?.(nodeId) === true) return 'own'
   return lentBy(ctx, nodeId, scope) ? 'lender' : 'author'
 }
 
-/** Whether `nodeId` is the saved lender of the project of `scope` and still has a full grant here. */
-export function lentBy(ctx: Context, nodeId: string, scope: string): boolean {
+function savedLender(ctx: Context, nodeId: string, scope: string): boolean {
   const project = scopeProject(scope)
-  if (project === undefined || ctx.projects.lender?.(project) !== nodeId) return false
+  return project !== undefined && ctx.get('projects')?.lender?.(project) === nodeId
+}
+
+/**
+ * Whether `nodeId` is the saved lender of the project of `scope` and still has a full grant here. Only a
+ * computer with a full grant can lend a project, so a saved lender with no grant had its access removed.
+ */
+export function lentBy(ctx: Context, nodeId: string, scope: string): boolean {
   const grant = linkGrants.get(ctx.root)?.(nodeId)
-  return grant !== undefined && fullShare(grant)
+  return grant !== undefined && fullShare(grant) && savedLender(ctx, nodeId, scope)
+}
+
+/** Whether this computer takes raw log changes of `scope` from `nodeId`, as it would if that computer pushed them. */
+function allowsOplogPull(ctx: Context, nodeId: string, scope: string): boolean {
+  const projects = ctx.get('projects')
+  if (projects !== undefined && !isSharedScope(scope, projects)) return false
+  const grant = linkGrants.get(ctx.root)?.(nodeId)
+  // A full grant covers the project's lender (see lentBy).
+  if (grant !== undefined) return allowsOplogPush(ctx, grant, scope)
+  // A one-way link has no incoming grant: only the person's own computers send changes over one.
+  return ctx.nodes.takesOplogCheckpointsFrom?.(nodeId) === true
 }
 
 /** The catch-up problem to tell the person when a link sent markers this computer may not take from it. */
@@ -121,26 +140,33 @@ export function coversVector(here: Vector, target: Vector): boolean {
  * Pull from the receiver's actual vector, including its own missing records during recovery. Every pull
  * offers the checkpoint protocol: a computer that compacted its log answers with a checkpoint batch, and
  * a previous version ignores the offer and answers with a plain list.
- * @param apply - takes one batch; `checkpoint` is true for a checkpoint batch, which may hold markers.
+ * @param apply - takes one authorized batch, with the marker source set for checkpoint batches.
  */
 export async function pullOps(
+  ctx: Context,
+  nodeId: string,
   scope: string,
   call: (method: string, args: unknown[]) => Promise<unknown>,
-  vector: () => Vector,
-  apply: (ops: readonly unknown[], checkpoint: boolean) => ApplyReport,
-  signal?: AbortSignal,
+  apply: (ops: readonly unknown[], markers?: MarkerSource) => ApplyReport,
+  { signal, total = none() }: { signal?: AbortSignal; total?: ApplyReport } = {},
 ): Promise<ApplyReport> {
-  const total = none()
   for (let round = 0; round < MAX_ROUNDS && !signal?.aborted; round++) {
-    const before = vector()
+    // Not asked at all, so nothing is downloaded or refused: this computer's own setting decides it.
+    if (!allowsOplogPull(ctx, nodeId, scope)) break
+    const before = ctx.oplog.vector(scope)
     const batch = await call('oplog.since', [scope, before, MAX_BATCH, CHECKPOINT_SYNC])
     // Finish an in-flight read even after the deadline. Recovery must apply
     // its result before reserving sequence numbers for missing changes.
     const ops = Array.isArray(batch) ? batch : checkpointOps(batch)
     if (ops === undefined) break
-    const taken = apply(ops, !Array.isArray(batch))
-    add(total, taken)
-    if (ops.length < MAX_BATCH || !Object.entries(vector()).some(([node, seq]) => seq > (before[node] ?? 0))) break
+    // The local grant may have changed while the read was in flight.
+    if (!allowsOplogPull(ctx, nodeId, scope)) {
+      add(total, { refused: ops.length, refusedBy: { notShared: ops.length } })
+      break
+    }
+    const markers = Array.isArray(batch) ? undefined : markersFrom(ctx, nodeId, scope)
+    add(total, apply(sharedOps(ops), markers))
+    if (ops.length < MAX_BATCH || !Object.entries(ctx.oplog.vector(scope)).some(([node, seq]) => seq > (before[node] ?? 0))) break
   }
   return total
 }
@@ -221,23 +247,22 @@ export class OplogSync extends Service {
     return Promise.any(online.map(async ({ id }) => {
       const call = async (method: string, args: unknown[]) => {
         const share = this.ctx.nodes.sharingFrom(id)
-        const grant = linkGrants.get(this.ctx.root)?.(id)
-        if (!isSharedScope(scope, this.ctx.projects) || !readsScope(share, scope)
-          || (share !== undefined && share.agents !== 'all') || (grant !== undefined && !sharesLog(grant, scope))) {
+        if (!readsScope(share, scope) || (share !== undefined && share.agents !== 'all')
+          || !allowsOplogPull(this.ctx, id, scope)) {
           throw new LinkDoesNotShare()
         }
         return this.ctx.nodes.call(id, method, args, BY_ITSELF)
       }
       const target = cleanVector(await call('oplog.vector', [scope]))
       if (Object.keys(target).length === 0) throw new Error('The link has no record of this project.')
-      const vector = () => this.ctx.oplog.vector(scope)
       // A peer that compacted its log answers with checkpoints, which cover its compacted ranges.
-      const taken = await pullOps(scope, async (method, args) => {
+      const taken = await pullOps(this.ctx, id, scope, async (method, args) => {
         const batch = await call(method, args)
         if (!Array.isArray(batch) && checkpointOps(batch) === undefined) throw new Error('The link did not return a project log.')
         return batch
-      }, vector, (ops, checkpoint) => this.ctx.oplog.apply(scope, sharedOps(ops), id, checkpoint ? markersFrom(this.ctx, id, scope) : undefined))
-      if (!coversVector(vector(), target) || !this.ctx.nodes.onlineIds().includes(id)) {
+      }, (ops, markers) => this.ctx.oplog.apply(scope, ops, id, markers))
+      if (taken.refusedBy?.notShared || !allowsOplogPull(this.ctx, id, scope)) throw new LinkDoesNotShare()
+      if (!coversVector(this.ctx.oplog.vector(scope), target) || !this.ctx.nodes.onlineIds().includes(id)) {
         throw untrustedMarkers(taken) ?? new Error('The project log did not catch up over this link.')
       }
       return id
@@ -300,15 +325,11 @@ export class OplogSync extends Service {
     const { scope } = report
     const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args, BY_ITSELF)
     // Take first: what arrives here and the other node lacks goes back in the same sync.
-    const pull = () => pullOps(scope, (method, args) => {
+    const pull = () => pullOps(this.ctx, nodeId, scope, (method, args) => {
       // The vector in a pull request also describes this computer's log.
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
       return grant !== undefined && !sharesLog(grant, scope) ? Promise.resolve([]) : call(method, args)
-    }, () => this.ctx.oplog.vector(scope), (ops, checkpoint) => {
-      const taken = this.ctx.oplog.apply(scope, sharedOps(ops), nodeId, checkpoint ? markersFrom(this.ctx, nodeId, scope) : undefined)
-      add(report.pulled, taken)
-      return taken
-    })
+    }, (ops, markers) => this.ctx.oplog.apply(scope, ops, nodeId, markers), { total: report.pulled })
     await pull()
     // Expected: the person catches up by adopting the project again from its lender, or through an own computer.
     const untrusted = untrustedMarkers(report.pulled)
