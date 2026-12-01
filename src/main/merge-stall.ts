@@ -102,11 +102,12 @@ export class MergeStallWatch {
       if (!waiting && !startingRetry && (task.dispatchState !== 'awaiting_merge' || approvedAt === undefined
         || /^(?:Waiting for you:|Needs a manual merge|Merge checks (?:failed|keep failing|take longer)|Nothing to merge)/.test(task.reviewNotice ?? ''))) continue
       const elapsed = notice?.match(/ for (?:(\d+)m )?(\d+)s \(/)
-      const attemptSince = elapsed ? now - (Number(elapsed[1] ?? 0) * 60 + Number(elapsed[2])) * 1_000
-        : timedOut ? (matchingCard?.blockedAt ?? task.updatedAt) - MERGE_TURN_WAIT_MINUTES * 60_000 : now
+      const wait = isMergeTurnWaiting(notice) ? task.mergeTurnWait : undefined
+      const attemptSince = wait?.since ?? (elapsed ? now - (Number(elapsed[1] ?? 0) * 60 + Number(elapsed[2])) * 1_000
+        : timedOut ? (matchingCard?.blockedAt ?? task.updatedAt) - MERGE_TURN_WAIT_MINUTES * 60_000 : now)
       const since = sameApproval ? prior.since : Math.min(now, approvedAt ?? attemptSince)
       waits.set(task.id, { head, since })
-      this.holder ??= notice?.match(/\(held by (.+?)(?: for (?:(?:\d+)m )?\d+s)?\)\.$/)?.[1]
+      this.holder ??= wait?.holder ?? notice?.match(/\(held by (.+?)(?: for (?:(?:\d+)m )?\d+s)?\)\.$/)?.[1]
     }
     if (liveHolder?.mergeTurn) {
       this.holder = `${liveHolder.code ?? liveHolder.name} holds the merge turn on ${liveHolder.mergeTurn.computer}.`

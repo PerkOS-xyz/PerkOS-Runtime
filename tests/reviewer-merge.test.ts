@@ -606,7 +606,9 @@ it.each([false, true])('checks while another computer holds the turn and recheck
     runAttempt: (finish, validate, notice) => withMergeTurn(store, stop, validate, notice!, journal, finish, { pollMs: 30 }),
   })
   try {
-    await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(expect.stringContaining('held by TASK-1')), { timeout: 15_000 })
+    await vi.waitFor(() => expect(waiting).toHaveBeenCalledWith(
+      `${MERGE_TURN_WAITING} (held by TASK-1).`, expect.objectContaining({ holder: 'TASK-1', since: expect.any(Number), holderSince: expect.any(Number) }),
+    ), { timeout: 15_000 })
     expect(checked).toEqual([{ base: seedBase, holder: 'TASK-1', feature: 'new' }])
     expect(merged).toBe(false)
     if (moved) advance('main-only.txt', 'A different task merged\n')
@@ -1026,7 +1028,7 @@ done
   expect(merged).toBe(true)
   expect(take).toHaveBeenCalledTimes(3)
   expect(storeError.mock.calls).toEqual(Array.from({ length: 3 }, () => ['take', expect.any(Error)]))
-  expect(notice).toHaveBeenCalledWith(expect.stringMatching(new RegExp('^' + MERGE_TURN_WAITING + ' .*held by Workshop')))
+  expect(notice).toHaveBeenCalledWith(`${MERGE_TURN_WAITING} (held by Workshop).`, { holder: 'Workshop', since: expect.any(Number) })
   expect(notice).toHaveBeenLastCalledWith(MERGE_TURN_LOCAL)
   expect(journal).not.toHaveBeenCalled()
 })
