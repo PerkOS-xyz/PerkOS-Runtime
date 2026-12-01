@@ -139,6 +139,20 @@ it('adds successive tests importing a file the builder changed during the task',
   expect(questions()).toEqual([])
 })
 
+it('sends an edited build to Review when the final report mentions a test it skipped', async () => {
+  track({ [source]: 'export const setting = true\n', 'tests/run.sh': '#!/bin/sh\n' })
+  const report = 'I did not run `tests/run.sh` because it requires Docker.'
+  const { prompts, judge, current, questions, settled } = start([report], {
+    files: [source],
+    edit: folder => writeFileSync(join(folder, source), 'export const setting = false\n'),
+  })
+  await settled('Review')
+  expect(prompts).toHaveLength(1)
+  expect(current().files).toEqual([source])
+  expect(judge).not.toHaveBeenCalled()
+  expect(questions()).toEqual([])
+})
+
 it('leaves a task with no board files unrestricted through review', async () => {
   track({ [source]: 'export const setting = true\n', [related[1]!]: importsSettings })
   const { prompts, judge, current, questions, settled, project } = start([notice(related[1]!)], {

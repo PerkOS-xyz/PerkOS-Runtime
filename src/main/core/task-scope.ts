@@ -144,6 +144,11 @@ function readScopeStop(answer: string): unknown {
   }
 }
 
+export function explicitMissingFileReply(answer: string): boolean {
+  const reply = readScopeStop(answer)
+  return typeof reply === 'object' && reply !== null && 'action' in reply && reply.action === 'missing_allowed_file'
+}
+
 /** An existing or new file path inside the folder, with no symbolic links. */
 export function scopePath(folder: string, path: unknown, mode?: 'mention' | 'file-list' | 'existing'): string | undefined {
   if (typeof path !== 'string' || !safePath(path)) return

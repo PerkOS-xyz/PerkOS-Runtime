@@ -1,6 +1,6 @@
 import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
-import { backtickedScopeFiles, MOST_SCOPE_FILES, readMissingFilePaths, requestedTestImports, scopeExpansion, scopePathList, scopeWithAdditions, taskScope } from './task-scope'
+import { backtickedScopeFiles, explicitMissingFileReply, MOST_SCOPE_FILES, readMissingFilePaths, requestedTestImports, scopeExpansion, scopePathList, scopeWithAdditions, taskScope } from './task-scope'
 import { searchBuilderScope } from './scope-search'
 import { readText } from './task-files'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -7615,10 +7615,13 @@ export class Work extends Service {
         && this.ctx.projects.owns(scopeTask) && !denied && !run.controller.signal.aborted) {
         const scopeTree = tree
         const scopeSettings = this.ctx.projects.project(project.id)
-        const testScope = scopeSettings && await this.automaticBuilderTests(scopeTask, worktree, answer, scopeSettings)
+        // After edits, a final report may mention test files without requesting them.
+        const explicit = before !== tree && explicitMissingFileReply(answer)
+        const testScope = scopeSettings && (before === tree || explicit)
+          ? await this.automaticBuilderTests(scopeTask, worktree, answer, scopeSettings) : undefined
         const automatic = testScope === 'check' ? undefined : testScope
         const tests = automatic !== undefined && 'added' in automatic
-        const searchedScope = !tests && (before === tree || testScope === 'check')
+        const searchedScope = !tests && (before === tree || (testScope === 'check' && explicit))
           ? await searchBuilderScope(answer, scopeTask, worktree, mainCommit, project, run.controller.signal) : undefined
         const request: Awaited<ReturnType<typeof searchBuilderScope>> = searchedScope && 'error' in searchedScope
           ? searchedScope : automatic ?? searchedScope
