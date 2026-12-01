@@ -262,7 +262,12 @@ export function cleanVector(value: unknown): Vector {
 
 export const TASK_OWNERSHIP = 'ownership'
 
-/** Writers of protected fields in a project's shared log. */
+/**
+ * Writers of protected fields in a project's shared log. The task's copies of the verdict (`reviewApproval`,
+ * `approvedHead`, `reviewedBy`, `reviewedOn`, `reviewedAt`, `mergeApproval`, `dispatchState`) are not listed:
+ * the merger computer clears them when the merged work no longer matches the review, and the router clears
+ * `reviewApproval`, `approvedHead` and `dispatchState` when it moves a task.
+ */
 const FIELD_WRITERS = {
   taskOwner: new Set([
     'attempt', 'blockedProof', 'branch', 'changeSummary', 'commandAttempt', 'diffBase', 'diffStart', 'editedAt',
