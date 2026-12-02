@@ -69,6 +69,8 @@ export interface HousekeepingOptions {
    * after the daily sweep's compaction. It stops between steps once `current` says the computer is busy.
    */
   reclaim?: (current: () => boolean) => Promise<ReclaimOutcome>
+  /** Where knowledge keeps its notes; `<dataDir>/knowledge` when absent, undefined while unknown. */
+  knowledgeDir?: () => string | undefined
   /** Where knowledge sync keeps its objects, bases and reviews; `<dataDir>/knowledge-sync` when absent, undefined while unknown. */
   knowledgeSyncDir?: () => string | undefined
   log: (event: 'housekeeping.reported' | 'housekeeping.swept' | 'housekeeping.failed' | 'housekeeping.prune_skipped' | 'housekeeping.sync_prune_skipped' | 'housekeeping.vacuumed', message: string, data: Record<string, unknown>) => void
@@ -336,7 +338,9 @@ export class Housekeeping {
   }
 
   private async knowledgeTrash(now: number, dryRun: boolean, current: () => boolean): Promise<number> {
-    const dir = join(this.options.dataDir, 'knowledge')
+    const { knowledgeDir = () => join(this.options.dataDir, 'knowledge') } = this.options
+    const dir = knowledgeDir()
+    if (dir === undefined) return 0
     if (!(await lstat(dir).catch(() => undefined))?.isDirectory()) return 0 // Silent: no knowledge folder means no trash to sweep.
     const cutoff = now - TRASH_RETENTION_MS
     let count = 0

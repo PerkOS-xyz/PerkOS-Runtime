@@ -722,10 +722,19 @@ export class Knowledge extends Service {
     const deletedAt = new Date()
     let target = join(this.dir, TRASH, path)
     if (existsSync(target)) target = target.replace(/\.md$/i, ` ${deletedAt.getTime()}.md`)
-    mkdirSync(dirname(target), { recursive: true })
-    // Rename preserves mtime. Start the undo window when the note goes into the trash.
-    utimesSync(source, deletedAt, deletedAt)
-    renameSync(source, target)
+    const move = (): void => {
+      mkdirSync(dirname(target), { recursive: true })
+      // Rename preserves mtime. Start the undo window when the note goes into the trash.
+      utimesSync(source, deletedAt, deletedAt)
+      renameSync(source, target)
+    }
+    try {
+      move()
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+      // Housekeeping may have removed the empty destination folder before the rename.
+      move()
+    }
   }
 
   /** Only an unchanged file with recorded provenance can be offered for removal. */

@@ -671,6 +671,27 @@ describe('housekeeping', () => {
     for (const path of [recent, live, outside]) expect(readFileSync(path, 'utf8')).toBe('Note body')
   })
 
+  it('previews and sweeps trash in the configured knowledge folder outside the data folder', async () => {
+    const vault = join(dir, 'server', 'notes')
+    const trash = join(vault, '.trash')
+    const moved = join(trash, 'Global', 'Old note.md')
+    const fallback = join(data, 'knowledge', '.trash', 'Global', 'Other note.md')
+    for (const path of [moved, fallback]) {
+      mkdirSync(dirname(path), { recursive: true })
+      writeFileSync(path, 'Note body')
+    }
+
+    const state = { now: Date.now() + 31 * DAY }
+    const { housekeeping } = make({ repos: () => [], knowledgeDir: () => vault }, state)
+    expect(await housekeeping.run()).toMatchObject({ trashDryRun: true, trashFiles: 1 })
+    expect(readFileSync(moved, 'utf8')).toBe('Note body')
+
+    state.now += DAY
+    expect(await housekeeping.run()).toMatchObject({ trashDryRun: false, trashFiles: 1 })
+    expect(readdirSync(trash)).toEqual([])
+    expect(readFileSync(fallback, 'utf8')).toBe('Note body')
+  })
+
   it('reports unreferenced sync objects on the first run and removes only those objects the next day', async () => {
     const orphan = syncObject('a')
     const base = syncObject('b')
