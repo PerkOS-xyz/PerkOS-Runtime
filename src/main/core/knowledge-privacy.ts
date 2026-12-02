@@ -8,8 +8,9 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { DEFAULT_KNOWLEDGE_PRIVACY, labelAllows, type KnowledgePrivacy, type KnowledgePrivacyLabel, type KnowledgePrivacyTarget, type RouteClass } from '../../shared/contract'
+import { DEFAULT_KNOWLEDGE_PRIVACY, labelAllows, type KnowledgePrivacy, type KnowledgePrivacyLabel, type KnowledgePrivacyTarget, type RouteClass, type RuntimeStatus } from '../../shared/contract'
 import { businessScope, isPrivacyLabel, noteLabel, strictestLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
+import { modelRouteClass } from '../../shared/model-choice'
 import { field } from './json'
 import { trustedRoutes } from './runtimes'
 import { writeJson } from './store'
@@ -17,6 +18,10 @@ import { writeJson } from './store'
 export const KNOWLEDGE_PRIVACY_FILE = 'knowledge-privacy.json'
 
 type Labels = Record<string, KnowledgePrivacyLabel>
+type PrivacyFilter = ((note: PrivacyNote) => boolean) & {
+  readonly sessionKey?: string
+  readonly isRestricted?: (note: PrivacyNote) => boolean
+}
 
 function isLabels(value: unknown): value is Labels {
   return typeof value === 'object' && value !== null && !Array.isArray(value) && Object.values(value).every(isPrivacyLabel)
@@ -102,23 +107,41 @@ export function mergeKnowledgePrivacy(dataDir: string, scopeId: string, scopeLab
   return { updated, refused }
 }
 
+/** The route selected for a knowledge prompt, including a runtime fallback. */
+export function knowledgeRouteClass(status: RuntimeStatus, model: string): RouteClass | undefined {
+  // The local Ollama server can forward requests for cloud models.
+  if (status.id === 'ollama' && /(?:[:-]cloud)$/i.test(model)) return undefined
+  // A runtime may choose a new default provider after reporting its status.
+  if (status.providerRouteClasses !== undefined && (status.modelRouteClasses === undefined || model === '')) {
+    const slash = model.indexOf('/')
+    if (slash < 0 || !Object.hasOwn(status.providerRouteClasses, model.slice(0, slash))) return undefined
+  }
+  return modelRouteClass(status, model)
+}
+
 /**
  * Read the labels and the trusted routes once.
  * @param dataDir - this computer's data folder.
  * @param routeClass - where the notes would go; an unknown route is trusted with nothing but Open notes.
  * @param orgOf - the business of a project scope, for any other scope undefined.
- * @returns whether a note may go to that route: `noteLabel` decides its label.
+ * @returns whether a note may go to that route, with a session key when privacy restricts conversation reuse.
  */
-export function privacyFilter(dataDir: string, routeClass: RouteClass | undefined, orgOf: (scopeId: string) => string | undefined): (note: PrivacyNote) => boolean {
-  return privacyAccess(dataDir, routeClass, orgOf).canRead
+export function privacyFilter(dataDir: string, routeClass: RouteClass | undefined, orgOf: (scopeId: string) => string | undefined): PrivacyFilter {
+  const { privacy, trusted, canRead, labelFor } = privacyAccess(dataDir, routeClass, orgOf)
+  const hasRestrictions = privacy.unreadable || [privacy.scopes, privacy.notes].some(labels => Object.values(labels).some(label => label !== 'open'))
+  if (!hasRestrictions) return canRead
+  const permissions = [labelAllows('private', routeClass, trusted), labelAllows('trusted', routeClass, trusted)]
+  const sessionKey = createHash('sha256').update(JSON.stringify([privacy, permissions])).digest('hex')
+  return Object.assign(canRead, { sessionKey, isRestricted: (note: PrivacyNote) => labelFor(note) !== 'open' })
 }
 
 function privacyAccess(dataDir: string, routeClass: RouteClass | undefined, orgOf?: (scopeId: string) => string | undefined) {
   const privacy = readKnowledgePrivacy(dataDir)
   // Losing the labels must not send notes the person labelled off this computer: `noteLabel` makes them Private.
   const trusted = privacy.unreadable ? [] : trustedRoutes(dataDir)
-  const canRead = (note: PrivacyNote): boolean => labelAllows(noteLabel(privacy, note, orgOf?.(note.scopeId)), routeClass, trusted)
-  return { privacy, trusted, canRead }
+  const labelFor = (note: PrivacyNote): KnowledgePrivacyLabel => noteLabel(privacy, note, orgOf?.(note.scopeId))
+  const canRead = (note: PrivacyNote): boolean => labelAllows(labelFor(note), routeClass, trusted)
+  return { privacy, trusted, canRead, labelFor }
 }
 
 /** A single policy snapshot for the automatic Global brief and any reply or session derived from it. */

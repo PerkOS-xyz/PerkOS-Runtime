@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
+import type { PrivacyNote } from '../src/shared/knowledge-privacy'
+import { privacyFilter, saveKnowledgePrivacy } from '../src/main/core/knowledge-privacy'
 import { watchLessons } from '../src/main/core/lessons'
 
 const dirs: string[] = []
@@ -19,16 +21,26 @@ function fixture(answer: string, roles: { router?: { nodeId: string }; merger?: 
   const consult = vi.fn(async (_prompt: string) => answer)
   const addLesson = vi.fn()
   const write = vi.fn()
+  const known = (id: string, text: string) => (_project: string, canRead: (note: PrivacyNote) => boolean) =>
+    canRead({ id, scopeId: 'project:p' }) ? text : ''
   const ctx = {
     nodes: { self: () => ({ id: nodeId }) },
     projects: { list: () => [{ id: 'p', ...roles }], board: () => board.slice(0, count) },
-    work: { consult }, knowledge: { addLesson, privacyFilter: () => () => true, lessons: () => 'Known lesson', rules: () => 'Known rule' },
+    work: { consult },
+    knowledge: {
+      addLesson, lessons: known('lesson', 'Known lesson'), rules: known('rule', 'Known rule'),
+      privacyFilter: (routeClass: Parameters<typeof privacyFilter>[1]) => privacyFilter(dataDir, routeClass, () => undefined),
+    },
     log: { write, query: async ({ taskId }: { taskId: string }) => ({ cursor: null, entries: taskId === '0' ? [
       { event: 'task.sent_back', data: { note: 'x'.repeat(400) } },
       ...['merge.checks_failed', 'repair.split', 'task.needs_person'].map(event => ({ event })),
     ] : [{ event: 'task.needs_person', data: { reasonKind: 'ready-for-review' } }] }) },
   } as unknown as Context
-  return { start: () => watchLessons(ctx, dataDir, 0), finish: (n: number) => { count = n }, consult, addLesson, write }
+  const makePrivate = () => {
+    saveKnowledgePrivacy(dataDir, { kind: 'note', id: 'lesson' }, 'private')
+    saveKnowledgePrivacy(dataDir, { kind: 'note', id: 'rule' }, 'trusted')
+  }
+  return { start: () => watchLessons(ctx, dataDir, 0), finish: (n: number) => { count = n }, consult, addLesson, write, makePrivate }
 }
 
 it.each([
@@ -87,6 +99,18 @@ it('consumes a bad answer across restarts and waits for ten more Done tasks', as
   expect(f.consult).toHaveBeenCalledTimes(2)
   expect(f.addLesson).not.toHaveBeenCalled()
   expect(f.write).toHaveBeenLastCalledWith('info', 'sparky.lessons', { projectId: 'p', data: { stored: 0 } })
+})
+
+it('uses only Open knowledge to generate a lesson', async () => {
+  const f = fixture('[{"text":"Name the test.","tasks":["P-0"]}]')
+  f.makePrivate()
+  const pass = f.start()
+  await pass()
+  f.finish(10)
+  await pass()
+  const prompt = JSON.parse(f.consult.mock.calls[0]![0].split('\n').at(-1)!)
+  expect(prompt).toMatchObject({ lessons: '', rules: '' })
+  expect(f.addLesson).toHaveBeenCalledExactlyOnceWith('p', { text: 'Name the test.', evidence: ['P-0'] })
 })
 
 it('baselines existing Done tasks and consults only after ten new completions', async () => {

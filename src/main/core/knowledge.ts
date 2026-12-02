@@ -335,7 +335,7 @@ export class Knowledge extends Service {
    * @param routeClass - the route the notes would go to; unknown routes get Open notes only.
    * @returns whether each note may go there.
    */
-  privacyFilter(routeClass: RouteClass | undefined): (note: PrivacyNote) => boolean {
+  privacyFilter(routeClass: RouteClass | undefined): ReturnType<typeof privacyFilter> {
     return privacyFilter(this.dataDir, routeClass, this.privacyBusinesses())
   }
 

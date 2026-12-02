@@ -94,6 +94,7 @@ import { WorkFolder, WorkFolderUnavailable, WORK_FOLDER_WAIT } from './work-fold
 import { journalCommandRepair } from './repair'
 import type {} from './scheduler'
 import type {} from './knowledge'
+import { knowledgeRouteClass } from './knowledge-privacy'
 import { knowledgeSanitizer, type KnowledgeSanitizer } from './knowledge-sanitize'
 import { looksSecret } from './knowledge/note'
 import { redact } from './log'
@@ -198,8 +199,9 @@ function buildKnowledgeChange(task: Task, by?: StartInitiator, resumed = false):
   return { projectOnlyKnowledge: projectOnly ? true : null }
 }
 
-function buildChatId(taskId: string, projectOnlyKnowledge = false): string {
-  return projectOnlyKnowledge ? `task-project-only-${taskId}` : `task-${taskId}`
+function buildChatId(taskId: string, projectOnlyKnowledge = false, privacyKey?: string): string {
+  const base = projectOnlyKnowledge ? `task-project-only-${taskId}` : `task-${taskId}`
+  return privacyKey === undefined ? base : `${base}-${privacyKey}`
 }
 
 const PLAN_TIMEOUT_MS = 120_000
@@ -249,7 +251,7 @@ interface Run {
   controller: AbortController
   /** Who had the task started, kept from the moment it was queued until its run begins. */
   by?: StartInitiator
-  projectOnlyKnowledge?: true
+  chatId?: string
   review?: true
   started?: { name: string; at: number }
   lostOwnership?: true
@@ -277,7 +279,7 @@ function readBuildChecks(folder: string, projectRoot: string | undefined, base: 
     return file.code === 0 ? file.stdout : undefined
   })
 }
-type RunWorkspace = ReturnType<typeof buildWorkspace> & { knowledgeProject?: string; sanitizer?: KnowledgeSanitizer }
+type RunWorkspace = ReturnType<typeof buildWorkspace> & { knowledgeProject?: string; chatId?: string; sanitizer?: KnowledgeSanitizer }
 type BuildTimeout = 'build-silent' | 'build-deadline'
 type BuilderRetry = ConnectionDrop | BuildTimeout | 'codex-temp-cleanup'
 
@@ -5539,8 +5541,20 @@ export class Work extends Service {
     }
   }
 
+  private ownerApprovedReviewRules(task: Task, reviewId: string, agentId: string, prompt: string): boolean {
+    if (task.status !== 'Review' || task.ownerNode === undefined) return false
+    const record = this.ctx.projects.reviewRecord(task.projectId, reviewId)
+    if (record === undefined || task.reviewAttempt !== (record.part?.group ?? record.id)
+      || record.expiredAt !== undefined || (record.state !== 'queued' && record.state !== 'reviewing')
+      || record.taskId !== task.id || record.agentId !== agentId || record.nodeId !== this.ctx.nodes.self().id
+      || record.source !== reviewSource(task) || record.attempt?.attemptId !== task.attempt?.attemptId
+      || record.attempt?.runId !== task.attempt?.runId || record.prompt !== prompt) return false
+    // A takeover can finish an old review, but only the current owner can attest to its Open rules.
+    return this.ctx.oplog.authored(projectScope(task.projectId), 'review', reviewId, task.ownerNode, 'evidence').prompt === prompt
+  }
+
   /** A read-only turn, executed locally from the shared queue. */
-  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, mode: boolean | { emptyChange: boolean; scopeReview?: boolean } = false, fullDiff?: string, onIdentity?: (identity: RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: LogFields, onRead?: (digest: NonNullable<ReviewRecord['read']>) => void, promptTrims: ContextTrim[] = [], onStart?: (runtime: string, identity: RuntimeIdentity) => void, folder?: string): Promise<string> {
+  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, mode: boolean | { emptyChange: boolean; scopeReview?: boolean } = false, fullDiff?: string, onIdentity?: (identity: RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: LogFields, onRead?: (digest: NonNullable<ReviewRecord['read']>) => void, promptTrims: ContextTrim[] = [], onStart?: (runtime: string, identity: RuntimeIdentity, restrictedRules: boolean) => void, folder?: string): Promise<string> {
     this.requireDiskSpace()
     const summaryOnly = mode !== false
     const agent = this.ctx.bots.get(agentId)
@@ -5587,9 +5601,10 @@ export class Work extends Service {
       const window = await modelWindow(picked.runtime, picked.model)
       if (this.gone()) throw new Error('Review stopped.')
       let sentRules = ''
+      let restrictedRules = false
       const trims = Array.isArray(promptTrims) ? [...promptTrims] : []
       const capture = (trim: ContextTrim) => trims.push(trim)
-      const task = typeof subject?.taskId === 'string' ? this.ctx.projects.task(subject.taskId) : undefined
+      const task = typeof subject?.taskId === 'string' && project !== undefined ? this.ctx.projects.task(subject.taskId, project.id) : undefined
       const pluginFolder = folder ?? (task?.ownerNode === this.ctx.nodes.self().id ? task?.worktree : undefined) ?? project?.folder
       if (project) {
         seatTools = await this.ctx.get('desks')?.seatTools(project.id,
@@ -5611,18 +5626,47 @@ export class Work extends Service {
         : namedServers.length ? 'Read only. Use only the configured desk plugin tools.' : undefined
       // Ollama checks the complete request against its own runtime limit.
       const fitAtDispatch = picked.runtime.id !== 'ollama'
-      const data = summaryOnly ? undefined : prompt.split('\n\n').findLast(part => part.startsWith('{'))
+      const paragraphs = summaryOnly ? [] : prompt.split('\n\n')
+      const dataIndex = paragraphs.findLastIndex(part => part.startsWith('{'))
+      const data = paragraphs[dataIndex]
       const evidence = data === undefined ? undefined : JSON.parse(data) as ReviewEvidence & { diff: string; reviewPart?: ReviewPartContext; reviewNotes?: ReviewNote[] }
       const diff = fullDiff !== undefined && fullDiff.length >= (evidence?.diff?.length ?? 0) ? fullDiff : evidence?.diff
       const alreadyCut = fullDiff === undefined && reviewDiffWasCut(prompt)
       const rebuild = !alreadyCut && typeof diff === 'string' && typeof evidence?.name === 'string'
-      if (rebuild) {
-        const sanitizer = knowledgeSanitizer(modelRouteClass(picked.status, picked.model))
-        if (sanitizer !== undefined && evidence.rules !== undefined) {
-          evidence.rules = sanitizer.mask(evidence.rules)
-          sanitizer.clear()
+      if (evidence !== undefined) {
+        const hasOpenRules = evidence.rulesPrivacy === OWNER_OPEN_REVIEW_RULES
+        delete evidence.rulesPrivacy
+        const current = task === undefined ? undefined : this.ctx.projects.task(task.id, task.projectId)
+        const owner = current !== undefined && this.ctx.projects.owns(current)
+        const routeClass = knowledgeRouteClass(picked.status, picked.model)
+        if (typeof subject?.taskId === 'string' || hasOpenRules) {
+          const verified = hasOpenRules && !owner && current !== undefined && typeof subject?.reviewId === 'string'
+            && this.ownerApprovedReviewRules(current, subject.reviewId, agentId, prompt)
+          if (!verified) delete evidence.rules
         }
-        sentRules = evidence.rules ?? ''
+        const vault = this.ctx.get('knowledge')
+        if (rebuild && vault && project && owner) {
+          const canRead = vault.privacyFilter(routeClass)
+          evidence.rules = vault.rules(project.id, note => {
+            if (!canRead(note)) return false
+            if (canRead.isRestricted?.(note)) restrictedRules = true
+            return true
+          })
+        }
+        if (typeof evidence.rules === 'string') {
+          const sanitizer = knowledgeSanitizer(routeClass)
+          if (sanitizer !== undefined) {
+            evidence.rules = sanitizer.mask(evidence.rules)
+            sanitizer.clear()
+          }
+          sentRules = evidence.rules
+        }
+        if (!rebuild) {
+          paragraphs[dataIndex] = JSON.stringify(evidence)
+          prompt = paragraphs.join('\n\n')
+        }
+      }
+      if (rebuild) {
         const reviewWindow = evidence.reviewPart ? window ?? 60_000 : window
         prompt = reviewPrompt(evidence, diff, reviewWindow, agent.runtime, capture, evidence.reviewPart,
           { instructions: fitAtDispatch ? instructions : undefined, toolRule })
@@ -5647,7 +5691,7 @@ export class Work extends Service {
       }
       const journal = trims.length ? await this.promptTrimJournal({ ...subject, agentId: agent.id }, trims) : undefined
       signal.throwIfAborted()
-      onStart?.(picked.runtime.id, identity)
+      onStart?.(picked.runtime.id, identity, restrictedRules && sentRules !== '')
       journal?.()
       for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions }, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal: reviewSignal, seatTools, reviewOnly: true, ...(responseSchema === undefined ? {} : { responseSchema }), ...(readsFolder ? { workspace: { folder: folder!, access: 'ask' as const } } : {}) })) {
         if (this.gone() || reviewSignal.aborted) throw new Error('Review stopped or timed out.')
@@ -6543,7 +6587,14 @@ export class Work extends Service {
         if (eligible.length === 0) throw storageNotice()
       }
       if (!largeDiff) this.reviewerWait.delete(task.id)
-      const evidence = { ...task, scopeChanges, rules: this.ctx.get('knowledge')?.rules(project.id), ...(resolution === undefined ? {} : { resolution: { reviewer: resolution.reviewer, at: resolution.at, files: resolution.files } }) }
+      // Older reviewers read these rules directly from the queue, so include only Open rules.
+      const vault = this.ctx.get('knowledge')
+      const rules = vault?.rules(project.id, vault.privacyFilter(undefined))
+      const evidence: ReviewEvidence = {
+        ...task, scopeChanges, rules,
+        ...(rules ? { rulesPrivacy: OWNER_OPEN_REVIEW_RULES } : {}),
+        ...(resolution === undefined ? {} : { resolution: { reviewer: resolution.reviewer, at: resolution.at, files: resolution.files } }),
+      }
       const resolve = async (candidate: (typeof candidates)[number]) => {
         if (this.gone()) return undefined
         const route = await this.reviewerRoute(candidate, project)
@@ -6713,8 +6764,10 @@ export class Work extends Service {
     const changedLines = record.changedLines ?? changedLineCount(record.diff ?? '')
     record = { ...record, runtime, changedLines, deadlineMs: record.deadlineMs ?? reviewTimeout(runtime ?? '', changedLines) }
     let began: number | undefined
-    const start = (runtime: string, observedRuntime: RuntimeIdentity): void => {
+    let restrictedRules = false
+    const start = (runtime: string, observedRuntime: RuntimeIdentity, protectedRules: boolean): void => {
       began = Date.now()
+      restrictedRules = protectedRules
       record = { ...record, runtime }
       this.ctx.projects.recordReview(record, { state: 'reviewing', startedAt: began, observedRuntime }, REVIEWER)
     }
@@ -6742,7 +6795,8 @@ export class Work extends Service {
       if (run.controller.signal.aborted) throw new Error('Review stopped.')
       const emptyChange = record.prompt.split('\n\n').includes(EMPTY_CHANGE_REVIEW)
       let verdict = readVerdict(answer, emptyChange)
-      if (verdict === undefined) {
+      // A formatter can resolve a different route. A fresh review can filter its own context.
+      if (verdict === undefined && !restrictedRules) {
         answer = await this.reviewAnswer(record.agentId, answer, run.controller.signal, text => {
           run.state.text += text; this.push(false)
         }, { emptyChange, ...(record.scopeFiles?.length ? { scopeReview: true } : {}) }, undefined, undefined, undefined, undefined, reviewJournal(record))
@@ -7016,7 +7070,7 @@ export class Work extends Service {
       return
     }
     const run = this.runs.get(taskId)
-    const delivered = run !== undefined && !run.controller.signal.aborted && await this.ctx.get('engine')?.steer(buildChatId(taskId, run.projectOnlyKnowledge), `Note from ${note.author} while you worked:\n${note.text}`) === true
+    const delivered = run?.chatId !== undefined && !run.controller.signal.aborted && await this.ctx.get('engine')?.steer(run.chatId, `Note from ${note.author} while you worked:\n${note.text}`) === true
     const current = this.ctx.projects.task(taskId)!
     if (delivered) {
       this.ctx.projects.record(taskId, { notes: current.notes?.map(item => item.id === note.id ? { ...item, state: 'delivered' } : item) })
@@ -8005,11 +8059,11 @@ export class Work extends Service {
     }
     const checkFields = taskJournal(task)
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
-    const sanitizer = 'error' in picked ? undefined : knowledgeSanitizer(modelRouteClass(picked.status, picked.model))
+    const routeClass = 'error' in picked ? undefined : knowledgeRouteClass(picked.status, picked.model)
+    const sanitizer = knowledgeSanitizer(routeClass)
     let seatTools: SeatTools | undefined
     try {
-      run.projectOnlyKnowledge = task.projectOnlyKnowledge
-      const knowledge = this.ctx.get('knowledge')?.relevant(`${task.name}\n${task.prompt}`, project.id, undefined, run.projectOnlyKnowledge, undefined, sanitizer) ?? ''
+      const projectOnlyKnowledge = task.projectOnlyKnowledge
       const checkout = this.ctx.projects.readyFolder(project.id)
       if (checkout === undefined || (worktree === undefined ? checkout.path !== path || checkout.common !== undefined
         : folderRepository(worktree)?.common !== checkout.common || checkout.common === undefined)) {
@@ -8020,8 +8074,8 @@ export class Work extends Service {
       // Read the project's check commands so the agent can run them in Ask first without prompts.
       // Silent: unreadable checks only mean no command is allowed ahead; the checks after the run say their own errors.
       const checks = await readBuildChecks(folder, checkout.path, mainCommit, run.controller.signal).catch(() => [])
-      const workspace = { ...buildWorkspace(project, folder, taskId, checks),
-        ...(run.projectOnlyKnowledge ? { knowledgeProject: project.id } : {}) }
+      const workspace: RunWorkspace = { ...buildWorkspace(project, folder, taskId, checks),
+        ...(projectOnlyKnowledge ? { knowledgeProject: project.id } : {}) }
       try {
         const current = this.ctx.projects.project(project.id)
         if (!('error' in picked) && current?.desk?.descriptor?.seats.some(seat => seat.uses?.length)) {
@@ -8072,7 +8126,14 @@ export class Work extends Service {
       const promptTask = this.ctx.projects.task(taskId)
       if (promptTask?.status !== 'In progress' || promptTask.agentId !== agent.id || promptTask.attempt?.runId !== attempt.runId
         || !this.ctx.projects.owns(promptTask)) return
-      const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: promptTask, agent, reviewBudget, knowledge, rules: this.ctx.get('knowledge')?.rules(project.id, undefined, sanitizer), shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
+      const vault = this.ctx.get('knowledge')
+      const policy = vault?.privacyFilter(routeClass)
+      // The live engine history can still contain note bodies from earlier turns.
+      const privacyKey = policy?.sessionKey
+      const canRead = privacyKey === undefined ? undefined : policy
+      run.chatId = workspace.chatId = buildChatId(taskId, projectOnlyKnowledge, privacyKey === undefined ? undefined : `${project.orgId}-${privacyKey}`)
+      const knowledge = vault?.relevant(`${task.name}\n${task.prompt}`, project.id, undefined, projectOnlyKnowledge, canRead, sanitizer)
+      const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: promptTask, agent, reviewBudget, knowledge, rules: vault?.rules(project.id, canRead, sanitizer), shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
       const included = new Set((promptTask.notes ?? []).filter(note => note.state === 'queued').map(note => note.id))
       const taskNamesCommand = (command: string) => [promptTask.prompt, promptTask.acceptance].some(text => text?.includes(command))
       let ran = false
@@ -8837,7 +8898,7 @@ export class Work extends Service {
     const engine = this.ctx.get('engine')
     if (workspace !== undefined && engine !== undefined && engine.serves(picked.runtime)) {
       const result = await engine.turn({
-        chatId: buildChatId(workspace.taskId, workspace.knowledgeProject !== undefined),
+        chatId: workspace.chatId ?? buildChatId(workspace.taskId, workspace.knowledgeProject !== undefined),
         folder: workspace.folder,
         runtime: picked.runtime,
         model: picked.model,
@@ -9117,8 +9178,11 @@ interface ReviewPartContext {
   total: number
   manifest: string
 }
+const OWNER_OPEN_REVIEW_RULES = 'owner-open-v1'
+
 type ReviewEvidence = Omit<Task, 'proof'> & {
   proof?: TaskProof[] | string; rules?: string; resolution?: ReviewResolution
+  rulesPrivacy?: typeof OWNER_OPEN_REVIEW_RULES
   scopeChanges?: Array<{ file: string; path: string }>
   /** The changed files on the board's allowed list, as a rendered review prompt carries them. */
   allowedFiles?: string[]
@@ -9393,6 +9457,7 @@ export function reviewPrompt(task: ReviewEvidence & { reviewNotes?: ReviewNote[]
   const evidence = {
     ...(uncounted ? { uncountedReviews: [uncounted.id], reviews: [{ id: uncounted.id, finishedAt: uncounted.finishedAt, reasons: uncounted.reasons }] } : {}),
     name: task.name, prompt: task.prompt, acceptance: task.acceptance, rules: task.rules?.slice(0, 2020),
+    ...(task.rules && task.rulesPrivacy === OWNER_OPEN_REVIEW_RULES ? { rulesPrivacy: task.rulesPrivacy } : {}),
     ...(reviewNotes.length ? { reviewNotes } : {}),
     ...(task.resolution === undefined ? {} : { resolution: task.resolution }),
     ...(task.splitFrom === undefined ? {} : { splitFrom: task.splitFrom }),
