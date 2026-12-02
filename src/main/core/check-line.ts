@@ -5,6 +5,7 @@ import type { Log, LogFields } from './log'
 import { readJson, writeJson } from './store'
 
 export const CHECK_SLOT_SETTINGS: readonly CheckSlotSetting[] = ['auto', 1, 2, 3, 4]
+const MERGE_SLOTS = 2
 
 export type CheckPhase = 'setup' | 'work' | 'proof' | 'merge'
 
@@ -12,6 +13,7 @@ export interface CheckTurn {
   code: string
   /** Merge checks of approved work finish work, so they take the next free slot before build checks. */
   kind?: 'build' | 'merge'
+  mergeTrain?: boolean
   phase?: CheckPhase
   /** Deferred retries wait for all running and ordinary queued checks to finish. */
   whenIdle?: boolean
@@ -113,6 +115,15 @@ export class CheckLine {
     if (this.setting !== 'auto') return this.setting
     const cores = Math.max(1, this.machine.cores())
     return autoSlots(cores, this.machine.load() / cores)
+  }
+
+  private activeMerges(): number {
+    return this.active.filter(({ turn }) => turn.kind === 'merge').length
+  }
+
+  freeMergeSlots(): number {
+    if (this.holdMerges || this.pending.length || this.workers(Math.max(1, this.machine.cores()), this.active) <= 0) return 0
+    return Math.max(0, Math.min(MERGE_SLOTS - this.activeMerges(), this.slots() - this.running))
   }
 
   private workers(cores: number, active: readonly { slot: CheckSlot }[] = []): number {
@@ -229,7 +240,10 @@ export class CheckLine {
       if (this.active.length >= slots) break
       const workers = this.workers(Math.max(1, this.machine.cores()), this.active)
       if (workers === 0) break
-      const mayStart = ({ turn }: Entry): boolean => (turn.kind === 'merge' ? !this.holdMerges : !this.holdBuilders)
+      const trainRunning = this.active.some(({ turn }) => turn.mergeTrain)
+      const mergeSlotsFull = this.activeMerges() >= MERGE_SLOTS
+      const mayStart = ({ turn }: Entry): boolean => (turn.kind === 'merge'
+        ? !this.holdMerges && (!(turn.mergeTrain || trainRunning) || !mergeSlotsFull) : !this.holdBuilders)
         && turn.canStart?.() !== false
       let index = this.pending.findIndex(entry => !entry.turn.whenIdle && entry.turn.kind === 'merge' && mayStart(entry))
       if (index === -1) index = this.pending.findIndex(entry => !entry.turn.whenIdle && mayStart(entry))

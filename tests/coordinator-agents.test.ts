@@ -257,7 +257,7 @@ describe('coordinator project settings and cycles', () => {
     const agent = here.bots.create({ name: 'Merger', role: 'merger', runtime: 'codex', model: '', instructions: '' })
     expect(await callTool(client, 'project_settings', { project })).toEqual({
       project, currentCycle: 1, review: 'reviewer', reviewLimit: 5, reviewRoundLimit: 3,
-      router: null, routerMoves: false, merger: null, mergeAfterApproval: false, autoRun: false,
+      router: null, routerMoves: false, merger: null, mergeAfterApproval: false, mergeTrain: true, autoRun: false,
       excludedBuildAgents: [], excludedReviewAgents: [],
       mergeMaxLines: 700, mergeMaxDiff: 80_000, checkMinutes: 12, selfRepair: true, rebalanceWaiting: true, learnAlone: true,
     })
@@ -316,6 +316,8 @@ describe('coordinator project settings and cycles', () => {
     await expect(call(here, host, 'projects.changeSetting', project, { field: 'review', value: 'person', access: 'full' })).rejects.toThrow(personOnlySettings)
     await expect(call(here, host, 'projects.setReview', project, 'person')).rejects.toThrow(COORDINATOR_CANNOT_APPROVE)
     await expect(call(here, host, 'projects.setMergePolicy', project, [], 100)).rejects.toThrow(COORDINATOR_CANNOT_APPROVE)
+    await expect(change('mergeTrain', false)).rejects.toThrow(personOnlySettings)
+    await expect(call(here, host, 'projects.changeSetting', project, { field: 'mergeTrain', value: false })).rejects.toThrow(personOnlySettings)
     await expect(call(here, host, 'tasks.approve', 'task')).rejects.toThrow(COORDINATOR_CANNOT_APPROVE)
     await expect(change('merger', { nodeId: 'missing', agentId: 'missing' })).rejects.toThrow('available merging agent')
     await expect(change('routerMoves', true)).rejects.toThrow('routing computer first')

@@ -290,8 +290,10 @@ function projectPatch(value: unknown): Parameters<Context['projects']['update']>
   const key = field(value, 'key')
   const theme = field(value, 'theme')
   const fixStoppedTasks = field(value, 'fixStoppedTasks')
+  const mergeTrain = field(value, 'mergeTrain')
   return {
     ...(typeof fixStoppedTasks === 'boolean' ? { fixStoppedTasks } : {}),
+    ...(typeof mergeTrain === 'boolean' ? { mergeTrain } : {}),
     cleanupFinishedTasks: field(value, 'cleanupFinishedTasks'),
     cleanupGraceHours: field(value, 'cleanupGraceHours'),
     theme,
@@ -390,6 +392,7 @@ function projectSettings(project: Project) {
     excludedReviewAgents: project.excludedReviewAgents ?? [],
     merger: project.merger ?? null,
     mergeAfterApproval: project.mergeAfterApproval === true,
+    mergeTrain: project.mergeTrain !== false,
     autoRun: project.autoRun === true,
     mergeMaxLines: project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES,
     mergeMaxDiff: project.mergeMaxDiff ?? DEFAULT_MERGE_MAX_DIFF,
@@ -825,7 +828,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   // Keep the setters shared with Sparky's confirmed calls behind the transport-specific guards.
   const updateProject = (id: unknown, patch: unknown) => {
     const update = projectPatch(patch)
-    if ((update.fixStoppedTasks !== undefined || update.routingOrder !== undefined || update.mergingOrder !== undefined
+    if ((update.fixStoppedTasks !== undefined || update.mergeTrain !== undefined || update.routingOrder !== undefined || update.mergingOrder !== undefined
       || update.cleanupFinishedTasks !== undefined || update.cleanupGraceHours !== undefined)
       && (!host.local || agent || coordinate || viewOnly || host.peer !== undefined)) {
       throw new Error('Change this setting in the PerkOS Runtime window.')
@@ -1524,10 +1527,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
-    'tasks.mergeCheckComputer': (projectId, suiteCommand) => {
+    'tasks.mergeCheckComputer': (projectId, suiteCommand, train) => {
       if (host.peer !== undefined && behind?.for.kind === 'sparky') {
         if (typeof suiteCommand === 'string') return ctx.work.buildSuiteComputer(text(projectId, 'project'), suiteCommand)
-        return ctx.work.mergeCheckComputer(text(projectId, 'project'), true)
+        return train === true ? ctx.work.mergeCheckComputer(text(projectId, 'project'), true, true)
+          : ctx.work.mergeCheckComputer(text(projectId, 'project'), true)
       }
     },
     'tasks.peerMergeCheck': (id, token, expiresAt, request) => {
@@ -1538,18 +1542,21 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const base = field(request, 'base'), head = field(request, 'head'), tree = field(request, 'tree'), full = field(request, 'full')
       const sha = (value: unknown): value is string => typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
       const heads = field(request, 'heads')
+      const train = field(request, 'train') === true
       const suite = field(request, 'buildSuite')
       const patch = field(suite, 'patch'), command = field(suite, 'command'), runId = field(suite, 'runId')
       const buildSuite = typeof patch === 'string' && Buffer.byteLength(patch) <= MAX_PROOF_PATCH_BYTES
         && typeof command === 'string' && command.length <= 1024 && typeof runId === 'string' && runId.length <= 128
         ? { patch, command, runId } : undefined
-      if (suite !== undefined && (!buildSuite || heads !== undefined)) return
-      if (heads !== undefined && (!Array.isArray(heads) || heads.length < 2 || heads.length > 10
+      if (suite !== undefined && (!buildSuite || heads !== undefined || train)) return
+      if (train && heads === undefined) return
+      if (heads !== undefined && (!Array.isArray(heads) || heads.length < (train ? 1 : 2) || heads.length > (train ? 4 : 10)
         || heads.at(-1) !== head || !Array.from(heads).every(sha))) return
       if (sha(base) && sha(head) && sha(tree) && typeof full === 'boolean') {
         const reuseLocalProof = field(request, 'reuseLocalProof') === true
         const mergeAttemptId = field(request, 'mergeAttemptId')
         return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full,
+          ...(train ? { train: true } : {}),
           ...(heads === undefined ? {} : { heads }), ...(reuseLocalProof ? { reuseLocalProof } : {}),
           ...(typeof mergeAttemptId === 'string' ? { mergeAttemptId } : {}), ...(buildSuite ? { buildSuite } : {}) })
       }

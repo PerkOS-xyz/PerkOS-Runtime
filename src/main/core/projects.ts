@@ -1091,7 +1091,7 @@ export class Projects extends Service {
     this.ctx.oplog.write(projectScope(id), PROJECT, id, { team: [...(this.desk(id).team ?? []), ...seats] })
   }
 
-  private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines' | 'mergeMaxDiff' | 'checkMinutes' | 'mergeAfterApproval'> {
+  private mergePolicy(id: string): Pick<Project, 'mergeSensitivePaths' | 'mergeMaxLines' | 'mergeMaxDiff' | 'checkMinutes' | 'mergeAfterApproval' | 'mergeTrain'> {
     const saved = this.sharedSettings(id)
     const defaults = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum']
     const maxLines = saved?.['mergeMaxLines']
@@ -1101,6 +1101,7 @@ export class Projects extends Service {
       ? Math.min(savedMaxDiff, MAX_MERGE_MAX_DIFF) : savedMaxDiff
     return {
       mergeAfterApproval: saved?.['mergeAfterApproval'] === true,
+      mergeTrain: saved?.mergeTrain !== false,
       mergeSensitivePaths: Array.isArray(saved?.['mergeSensitivePaths']) ? saved['mergeSensitivePaths'].filter((p): p is string => typeof p === 'string') : defaults,
       mergeMaxLines: typeof maxLines === 'number' && Number.isInteger(maxLines) && maxLines >= 0 && maxLines <= MAX_MERGE_MAX_LINES ? maxLines : DEFAULT_MERGE_MAX_LINES,
       mergeMaxDiff: isMergeMaxDiff(maxDiff) ? maxDiff : DEFAULT_MERGE_MAX_DIFF,
@@ -1700,13 +1701,14 @@ export class Projects extends Service {
    * @param patch - changes to the project and its shared settings.
    * @returns the updated project.
    */
-  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown; excludedReviewAgents?: unknown; cleanupFinishedTasks?: unknown; cleanupGraceHours?: unknown } & Partial<Record<typeof takeoverOrders[number], unknown>>): Project {
+  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks' | 'mergeTrain'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown; excludedReviewAgents?: unknown; cleanupFinishedTasks?: unknown; cleanupGraceHours?: unknown } & Partial<Record<typeof takeoverOrders[number], unknown>>): Project {
     const index = this.items.findIndex(project => project.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That project no longer exists.')
     const theme = field(patch.theme, 'version') === 2 ? readThemeTemplate(patch.theme) : validateProjectTheme(patch.theme)
     const shared: Record<string, unknown> = {}
     if (patch.fixStoppedTasks !== undefined) shared.fixStoppedTasks = patch.fixStoppedTasks
+    if (patch.mergeTrain !== undefined) shared.mergeTrain = patch.mergeTrain
     if (patch.cleanupFinishedTasks !== undefined) {
       if (typeof patch.cleanupFinishedTasks !== 'boolean') throw new Error('Choose whether to clean up finished tasks.')
       shared.cleanupFinishedTasks = patch.cleanupFinishedTasks
@@ -2060,11 +2062,26 @@ export class Projects extends Service {
     const task = readTask(projectId, id, fields, changedAt, conflicts)
     if (task === undefined) return undefined
     this.showOwnerMergeTurn(task)
+    if (task.dispatchState === 'awaiting_merge') {
+      const train = fields.mergeTrain
+      const computer = field(train, 'computer'), position = field(train, 'position'), size = field(train, 'size')
+      const state = field(train, 'state'), expiresAt = field(train, 'expiresAt')
+      if (typeof computer === 'string' && typeof position === 'number' && Number.isInteger(position)
+        && typeof size === 'number' && Number.isInteger(size) && position > 0 && position <= size && size <= 4
+        && (state === 'checking' || state === 'passed' || state === 'failed' || state === 'unavailable')
+        && typeof expiresAt === 'number' && Number.isFinite(expiresAt)) task.mergeTrain = { computer, position, size, state, expiresAt }
+    }
     if (task.reviewNotice && (UNTOUCHED_FAILURES.test(task.reviewNotice) || MERGE_CHECK_TIMEOUT.test(task.reviewNotice))) {
       const at = Date.parse(noticeDate() ?? '')
       if (Number.isFinite(at)) task.reviewNoticeAt = at
     }
     return { ...task, ...(createdOn === undefined ? {} : { createdOn }), mergeRequest: this.readMergeRequest(projectId, merge), reviews: this.taskReviews(projectId, id) }
+  }
+
+  recordMergeTrain(projectId: string, entries: readonly { id: string; state: NonNullable<Task['mergeTrain']> | null }[]): void {
+    // The merge scan can await checks for minutes. Publish live train activity during the pass.
+    this.passChanges.exit(() => this.ctx.oplog.writeBatch(projectScope(projectId),
+      entries.map(({ id, state }) => ({ entity: TASK, id, fields: { mergeTrain: state } }))))
   }
 
   cycles(projectId: string): import('../../shared/contract').Cycle[] {

@@ -32,6 +32,7 @@ const labels = {
   excludedBuildNodes: 'Computers left out of new tasks',
   builders: 'Builders the router may use', mergerBuilds: 'The merging computer builds',
   automatic: 'After you approve', selfRepair: 'Stuck work', learnAlone: 'Automatic rule acceptance', fixStoppedTasks: 'Sparky may fix stopped tasks on its own', paths: 'Sensitive paths',
+  mergeTrain: 'Merge train',
   lines: 'Maximum changed lines', diff: 'Maximum diff size', checkMinutes: 'Longest time for one check',
   rebalance: 'Move waiting tasks to free agents',
   cleanupFinishedTasks: 'Clean up finished tasks', cleanupGraceHours: 'Merged task grace period (hours)',
@@ -67,6 +68,7 @@ function readSettings(project: Project, localId: string, crews: readonly Crew[])
     builders: project.router?.settings?.builders,
     mergerBuilds: project.router?.settings?.mergerBuilds ?? 'last',
     automatic: project.mergeAfterApproval === true,
+    mergeTrain: project.mergeTrain !== false,
     selfRepair: project.selfRepair !== false,
     learnAlone: project.learnAlone !== false,
     fixStoppedTasks: project.fixStoppedTasks === true,
@@ -119,7 +121,7 @@ type Section = typeof sections[number]
 const sectionForField: Record<Field, Section> = {
   theme: 'Appearance', folder: 'Workspace', access: 'Workspace', allow: 'Workspace',
   cleanupFinishedTasks: 'Workspace', cleanupGraceHours: 'Workspace',
-  review: 'Review and merge', merger: 'Review and merge', automatic: 'Review and merge',
+  review: 'Review and merge', merger: 'Review and merge', automatic: 'Review and merge', mergeTrain: 'Review and merge',
   selfRepair: 'Review and merge', learnAlone: 'Review and merge', fixStoppedTasks: 'Review and merge', paths: 'Review and merge', lines: 'Review and merge',
   diff: 'Review and merge', checkMinutes: 'Review and merge',
   router: 'Routing', excluded: 'Routing', builders: 'Routing', mergerBuilds: 'Routing',
@@ -328,6 +330,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       ...(changed('mergingOrder') ? { mergingOrder: values.mergingOrder } : {}),
     }))
     queue(['automatic'], () => api.setMergeAfterApproval(id, values.automatic))
+    queue(['mergeTrain'], () => api.update(id, { mergeTrain: values.mergeTrain }))
     queue(['fixStoppedTasks'], () => api.update(id, { fixStoppedTasks: values.fixStoppedTasks }))
     queue(['learnAlone'], () => api.setLearnAlone(id, values.learnAlone))
     queue(['selfRepair'], () => api.setSelfRepair(id, values.selfRepair))
@@ -502,6 +505,10 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       <Setting {...feedback('merger')} hint="Choose an agent and computer, or merge yourself on GitHub.">{id => <select id={id} value={values.merger} disabled={disabled} onChange={event => edit('merger', event.target.value)}><option value="">You, on GitHub</option>{values.merger && !merger && <option value={values.merger}>{mergerName ?? values.merger}</option>}{candidates.map(item => <option key={item.nodeId + ':' + item.agentId} value={item.nodeId + ':' + item.agentId}>{item.name}</option>)}</select>}</Setting>
       <Setting {...feedback('automatic')} hint="Automatic merging still follows your merge limits.">{id => <select id={id} value={values.automatic ? 'auto' : 'ask'} disabled={disabled} onChange={event => edit('automatic', event.target.value === 'auto')}><option value="ask">Ask me to merge</option><option value="auto">Merge on its own</option></select>}</Setting>
       <p className="project-merge-summary">{reviewMergeSummary(values.review, values.automatic, mergerName)}</p>
+      <Setting {...feedback('mergeTrain')} hint="Check up to four approved tasks at once when two or more linked computers can check.">{id =>
+        <select id={id} aria-describedby={id + '-hint'} disabled={disabled || readOnly} value={values.mergeTrain ? 'on' : 'off'}
+          onChange={event => edit('mergeTrain', event.target.value === 'on')}><option value="on">On</option><option value="off">Off</option></select>
+      }</Setting>
       <Setting {...feedback('selfRepair')} hint="Choose whether Sparky moves stuck work or asks you first.">{id => <select id={id} value={values.selfRepair ? 'sparky' : 'ask'} disabled={disabled} onChange={event => edit('selfRepair', event.target.value === 'sparky')}><option value="sparky">Sparky moves it</option><option value="ask">Ask me</option></select>}</Setting>
       <Setting {...feedback('fixStoppedTasks')} hint="Let Sparky widen allowed files or add a wait and send the task back without confirmation.">{id => <select id={id} value={values.fixStoppedTasks ? 'auto' : 'ask'} disabled={disabled} onChange={event => edit('fixStoppedTasks', event.target.value === 'auto')}><option value="ask">Ask me</option><option value="auto">Apply automatically</option></select>}</Setting>
       <Setting {...feedback('learnAlone')} hint="Sparky can accept a rule when three different tasks lead to it.">{id => <select id={id} value={values.learnAlone ? 'auto' : 'ask'} disabled={disabled} onChange={event => edit('learnAlone', event.target.value === 'auto')}><option value="auto">Accept automatically</option><option value="ask">Ask me</option></select>}</Setting>
