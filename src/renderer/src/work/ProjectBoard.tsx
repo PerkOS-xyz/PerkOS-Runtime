@@ -512,7 +512,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   }
   const questions = coordination.messages.filter(message => message.to === 'person' && message.ok !== true && message.action?.kind !== 'accept-rule')
   const askedTasks = new Set(questions.map(question => question.taskId))
-  const cardProject = { excludedBuildAgents: project.excludedBuildAgents, id: project.id, review: project.review, selfRepair: project.selfRepair, merger: project.merger }
+  const cardProject = { excludedBuildAgents: project.excludedBuildAgents, id: project.id, review: project.review, selfRepair: project.selfRepair, merger: project.merger, mergeTrain: project.mergeTrain }
   const question = openQuestion?.projectId === project.id ? questions.find(message => message.id === openQuestion.id) : undefined
   // What the lead decided lately, shown for half a day.
   const decided = coordination.messages.filter(message => message.ok === true && message.answer?.startsWith('Sparky ') === true && Date.now() - message.ts < 12 * 60 * 60_000).slice(0, 5)
@@ -1078,7 +1078,7 @@ function LiveTaskDialog({ liveWork, run, ...props }: ComponentProps<typeof TaskD
 
 const CARD_TASK_FIELDS = [
   'id', 'cycleId', 'code', 'name', 'prompt', 'status', 'priority', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'pin',
-  'proof', 'mergeChecks', 'reviewClosed', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'rebalanceNotice', 'connectionRetry', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'mergeTurnWait',
+  'proof', 'mergeChecks', 'reviewClosed', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'rebalanceNotice', 'connectionRetry', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'mergeTurnWait', 'mergeTrain',
   'reviewDiffSize', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'conflicts', 'result', 'error', 'observedRuntime',
   'planning', 'pushRepo', 'worktree', 'notes', 'approvalBy', 'lookAfterMerge', 'mergeCheckOutput', 'mergeCheckReuse', 'conflictCardRepair',
 ] as const satisfies readonly (keyof Task)[]
@@ -1109,7 +1109,7 @@ interface TaskCardProps {
   task: Task
   boards?: BoardStore
   index: number
-  project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger' | 'reviewRoundLimit' | 'excludedBuildAgents'>
+  project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger' | 'reviewRoundLimit' | 'excludedBuildAgents' | 'mergeTrain'>
   crews: Crew[]
   compact: boolean
   stage: ReturnType<typeof resolveBoardColumn>
@@ -1158,7 +1158,9 @@ const TaskCard = memo(function TaskCard({
   </div>
   const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
   const savedTurnNotice = mergeTurnLine(task)
-  const mergeNow = useMergeTurnClock(task.mergeTurnWait !== undefined && isMergeTurnWaiting(savedTurnNotice))
+  const train = project.mergeTrain !== false ? task.mergeTrain : undefined
+  const mergeNow = useMergeTurnClock((task.mergeTurnWait !== undefined && isMergeTurnWaiting(savedTurnNotice))
+    || (train !== undefined && train.expiresAt > Date.now()))
   const ownerMerge = formatMergeTurnWait(ownerMergeLine(project, task), task.mergeTurnWait, mergeNow)
   const reviewNotice = formatMergeTurnWait(task.reviewNotice, task.mergeTurnWait, mergeNow)
   const repairNote = repairLine(task, asked ? [{ taskId: task.id }] : [])
@@ -1245,6 +1247,9 @@ const TaskCard = memo(function TaskCard({
   const withoutOldHolder = (notice: string | undefined) => mergeHolder ? notice?.replace(/ \(held by .+\)\.$/, '.') : notice
   const turnNotice = withoutOldHolder(formatMergeTurnWait(savedTurnNotice, task.mergeTurnWait, mergeNow))
   const holderStatus = mergeHolder && <span className="board-card-live" role="status">{mergeHolder}</span>
+  const trainStatus = train && train.expiresAt > mergeNow && <span className="board-card-live" role="status">
+    Merge train {train.position} of {train.size} · {{ checking: 'Checking', passed: 'Passed', failed: 'Failed', unavailable: 'Check unavailable' }[train.state]} on {train.computer}
+  </span>
   const approveAction = !proofHandoff && approval === undefined && mayApprove && task.status === 'Review'
     && !['awaiting_merge', 'working', 'queued'].includes(task.dispatchState ?? '') && run === undefined && away === undefined && !wasMerged(task)
     && <button type="button" className="ghost board-card-approve"
@@ -1280,7 +1285,7 @@ const TaskCard = memo(function TaskCard({
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" data-sentence={reviewSentence} title={mergeOutput ?? reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{stageNotice}{linkedNotice}{status}{holderStatus}{excludedAgentLine}{reuseStatus}{captureStatus}{proofActions}{custom && approveAction}{(custom || proofHandoff) && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{stageNotice}{linkedNotice}{status}{holderStatus}{trainStatus}{excludedAgentLine}{reuseStatus}{captureStatus}{proofActions}{custom && approveAction}{(custom || proofHandoff) && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
@@ -1323,6 +1328,7 @@ const TaskCard = memo(function TaskCard({
           </span>
         )}
         {holderStatus}
+        {trainStatus}
         {ownerMerge !== undefined && <span className="board-card-live" role="status">{withoutOldHolder(ownerMerge)}</span>}
         {ownerMerge === undefined && turnNotice !== undefined && mergeCardState(project, task) === undefined && <span className="board-card-live" role="status">{turnNotice}</span>}
         {ownerMerge === undefined && turnNotice === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && (showPersonDecision || task.status === 'Review' && (project.review !== 'person' || task.result !== undefined || isReviewAfterMain(task.reviewNotice))) && task.status !== 'Done' && <span className="board-card-review" data-sentence={reviewSentence} data-long={reviewText.length > 40} title={mergeOutput ?? reviewNotice ?? reviewText}>{reviewText}</span>}

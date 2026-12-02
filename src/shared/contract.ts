@@ -251,6 +251,7 @@ export interface Project {
   allowDeclined?: string[]
   mergeSensitivePaths?: string[]
   mergeAfterApproval?: boolean
+  mergeTrain?: boolean
   mergeMaxLines?: number
   /** Maximum diff size in characters for automatic merge after reviewer approval. */
   mergeMaxDiff?: number
@@ -786,6 +787,7 @@ export interface Task {
   mergeTurnWait?: { since: number; holder?: string; holderSince?: number }
   mergeTurnOverruns?: MergeTurnOverruns
   mergeGroup?: MergeGroup
+  mergeTrain?: { computer: string; position: number; size: number; state: 'checking' | 'passed' | 'failed' | 'unavailable'; expiresAt: number }
   mergeRequest?: { sensitiveApprovals?: string[]; mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
@@ -2235,7 +2237,7 @@ export interface PerkosApi {
     exportDesk(projectId: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks' | 'routingOrder' | 'mergingOrder' | 'cleanupFinishedTasks' | 'cleanupGraceHours'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks' | 'routingOrder' | 'mergingOrder' | 'cleanupFinishedTasks' | 'cleanupGraceHours' | 'mergeTrain'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Clean up or Keep a finished project's open cleanup offer. Only from a window on this computer. */
     decideCleanup(id: string, offer: string, decision: 'clean' | 'keep'): Promise<void>
     /** Delete the project and its board. */

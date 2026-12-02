@@ -12,12 +12,25 @@ export interface MergeChain {
   heads: string[]
 }
 
+export const MERGE_TRAIN_MAX = 4
+
+export interface MergeTrainCandidate extends MergeChain {
+  parent: string
+}
+
+export interface MergeTrainCheck {
+  candidate: MergeTrainCandidate
+  computer: string
+  result: 'passed' | 'checks-failed' | undefined
+}
+
 /** Build an ordered chain of merge commits in the object store. */
 export async function mergeChain(
   folder: string,
   base: string,
   heads: readonly string[],
-  options?: { skipConflicts?: boolean; signal?: AbortSignal; onConflict?: (head: string, files: string[]) => void },
+  options?: { skipConflicts?: boolean; signal?: AbortSignal; onConflict?: (head: string, files: string[]) => void;
+    onMerged?: (candidate: MergeTrainCandidate) => void },
 ): Promise<MergeChain | undefined> {
   const { skipConflicts, signal } = options ?? {}
   const run = (args: readonly string[]) => git(folder, args, undefined, signal)
@@ -52,9 +65,11 @@ export async function mergeChain(
       'commit-tree', nextTree, '-p', commit, '-p', head, '-m', 'PerkOS combined check',
     ])
     if (next.code !== 0) return undefined
+    const parent = commit
     commit = next.stdout.trim()
     tree = nextTree
     mergedHeads.push(head)
+    options?.onMerged?.({ parent, commit, tree, heads: [...mergedHeads] })
   }
 
   return signal?.aborted ? undefined : { commit, tree, heads: mergedHeads }

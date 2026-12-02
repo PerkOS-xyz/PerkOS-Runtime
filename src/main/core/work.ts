@@ -7,6 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { BY_ITSELF } from '../../shared/initiator'
 import { sensitiveMergeApproval, DEFAULT_CHECK_MINUTES, MAX_CHECK_MINUTES, legacyPersonSendBack, taskReviewNotes } from '../../shared/review'
 import { buildSuiteMinutes, checkBudget, checkLoad, findCheckComputer, MAX_PROOF_PATCH_BYTES, peerMayCheck, recentSuiteTimes, typicalCheckTime, untilStopped, type MergeCheckComputer, type MergeCheckInput, type PeerCheckResult } from './merge-check-computer'
+import { MERGE_TRAIN_MAX, type MergeTrainCandidate, type MergeTrainCheck } from './merge-group'
 import type { UpdateRelaunch } from './auto-update'
 import { connectionDrop, connectionRetryNotice, CONNECTION_RETRY_MS, CONNECTION_TRIES, type ConnectionDrop } from '../../shared/runtime-exits'
 import { CLEANUP_DECISION, isFolderWait, readBoardPass, type BoardPass, type PassWrite, type ProjectBoard, type WorkRecord } from './projects'
@@ -139,7 +140,14 @@ const MERGE_BASE_RETRY_STEP_MS = 250
 const MERGEABLE_RETRY_MS = 3_000
 type PullRequestState = 'OPEN' | 'CLOSED' | 'MERGED' | undefined
 /** A check this computer runs for a linked computer; `started` once its checks began. */
-type PeerMergeJob = { stop: AbortController; result: PeerCheckResult; merge: boolean; progress?: number; started?: boolean; pressure?: boolean }
+type PeerMergeJob = { stop: AbortController; result: PeerCheckResult; merge: boolean; progress?: number; started?: boolean; pressure?: boolean; finished?: Promise<void> }
+type MergeTrainEntry = { task: Task; candidate: MergeTrainCandidate; check: Promise<MergeTrainCheck> }
+type ActiveMergeTrain = {
+  entries: MergeTrainEntry[]
+  settings: string
+  stop: AbortController
+  timer?: ReturnType<typeof setTimeout>
+}
 /** How often what finished tasks left behind is taken away, and how soon after starting the first time. */
 const TIDY_MS = 10 * 60_000
 const TIDY_FIRST_MS = 90_000
@@ -663,6 +671,7 @@ export class Work extends Service {
       this.mergeCheckStops.clear()
       for (const job of this.peerMergeJobs.values()) job.stop.abort()
       for (const reservation of this.peerMergeReservations.values()) reservation.release()
+      for (const projectId of this.mergeTrains.keys()) this.clearMergeTrain(projectId)
       for (const check of this.freshChecks.values()) check.abort()
       this.baseCheckStop.abort()
     })
@@ -754,6 +763,10 @@ export class Work extends Service {
       if (scope === 'global') reviewersChanged()
       const projectId = scopeProject(scope)
       if (projectId === undefined) return
+      if (this.mergeTrains.has(projectId) && (!touched || touched.some(change => change.entity === 'project'
+        || (change.entity === TASK && ['approvedHead', 'mergeApproval', 'dispatchState', 'ownerNode', 'deleted'].includes(change.field))))) {
+        queueMicrotask(() => { if (!this.gone()) this.discardChangedMergeTrain(projectId) })
+      }
       // The builder and merger can be on different computers. Stop when the task's approval is withdrawn.
       for (const [id, merges] of this.mergeCheckStops) {
         if (touched && !touched.some(change => change.entity === TASK && change.entityId === id
@@ -1784,9 +1797,23 @@ export class Work extends Service {
     return sample.time
   }
 
-  async mergeCheckComputer(projectId: string, remote: boolean): Promise<MergeCheckComputer | undefined> {
+  private freeForTrainChecks(): number {
+    if (this.gone() || this.braked() || this.mergePressure() || !this.workFolderReady()
+      || this.ctx.nodes.updater?.updating || this.ctx.nodes.updater?.holdingStarts) return 0
+    return checkLine.freeMergeSlots()
+  }
+
+  async mergeCheckComputer(projectId: string, remote: boolean, train = false): Promise<MergeCheckComputer | undefined> {
     if (this.gone()) return undefined
-    if (remote && !this.ctx.projects.project(projectId)?.folder) return undefined
+    if (remote || train) {
+      const project = this.ctx.projects.project(projectId)
+      if (!project?.folder || (train && project.mergeTrain === false)) return undefined
+    }
+    if (train) {
+      const trainSlots = this.freeForTrainChecks()
+      const { id, name } = this.ctx.nodes.self()
+      return trainSlots ? { id, name, cpuBusy: 0, trainSlots } : undefined
+    }
     if (this.freeForMergeChecks(remote) === undefined) return undefined
     const typicalMs = await this.recentMergeCheckTime(projectId)
     const cpuBusy = this.freeForMergeChecks(remote)
@@ -1838,7 +1865,8 @@ export class Work extends Service {
       if (!input && (expiresAt === 0 || (existing.merge && existing.result === 'running' && !existing.started && this.mergePressure()))) {
         existing.stop.abort()
         // Only a caller that reserved reads `pressure`; an earlier version reads nothing, as before.
-        if (expiresAt === 0 || existing.progress === undefined) return undefined
+        if (expiresAt === 0) return existing.finished?.then(() => undefined)
+        if (existing.progress === undefined) return undefined
         existing.pressure = true
         return 'pressure'
       }
@@ -1862,9 +1890,14 @@ export class Work extends Service {
       ? this.reservePeerMerge(key, taskId, -expiresAt) : undefined
     if (input.full !== (project.access === 'full')) return undefined
     const suite = input.buildSuite
+    if (input.train) {
+      const heads = input.heads
+      if (suite || project.mergeTrain === false || heads?.at(-1) !== input.head || task.approvedHead !== input.head
+        || heads.length > MERGE_TRAIN_MAX || this.freeForTrainChecks() === 0) return undefined
+    }
     if (suite ? task.ownerNode !== peer || task.status !== 'In progress' || task.attempt?.runId !== suite.runId
-      : !peerMayCheck(task, peer, project.merger?.nodeId) || task.approvedHead !== (input.heads?.[0] ?? input.head)) return undefined
-    if (reserved ? reserved.taskId !== taskId || suite : this.freeForMergeChecks(true) === undefined) return undefined
+      : !peerMayCheck(task, peer, project.merger?.nodeId) || task.approvedHead !== (input.train ? input.head : input.heads?.[0] ?? input.head)) return undefined
+    if (reserved ? reserved.taskId !== taskId || suite || input.train : !input.train && this.freeForMergeChecks(true) === undefined) return undefined
     if (reserved && this.mergePressure()) return 'pressure'
     const minutes = project.checkMinutes ?? DEFAULT_CHECK_MINUTES
     const remaining = Math.min(expiresAt - Date.now(), (suite ? MAX_CHECK_MINUTES + 5 : minutes) * 60_000)
@@ -1897,15 +1930,21 @@ export class Work extends Service {
             stop.abort()
           }
         },
-      }, this.checkCache, reserved?.runCheck, reserved && (() => { job.progress = (job.progress ?? 0) + 1 }))
+      }, this.checkCache, reserved?.runCheck, reserved && (() => { job.progress = (job.progress ?? 0) + 1 }), input.train && (heads => {
+        const board = this.ctx.projects.board(project.id)
+        return heads.filter(head => board.some(member => member.approvedHead === head && member.pushRepo === task.pushRepo
+          && peerMayCheck(member, peer, project.merger?.nodeId)))
+      }))
     }
-    void this.inTaskStep(taskId, suite ? 'check' : 'merge', run).then(result => {
+    const finished = this.inTaskStep(taskId, suite ? 'check' : 'merge', run).then(result => {
       job.result = job.pressure ? 'pressure' : typeof result === 'object' || result === 'checks-failed' ? result : result ? 'passed' : 'failed'
     }, () => { job.result = job.pressure ? 'pressure' : 'failed' }).finally(() => {
       reserved?.release()
       this.workFinished()
       setTimeout(() => this.peerMergeJobs.delete(key), 60_000).unref()
     })
+    if (input.train) job.finished = finished
+    void finished
     return job.result
   }
 
@@ -1928,7 +1967,10 @@ export class Work extends Service {
     } catch {
       // Silent: the caller handles an unavailable peer or an expired check request.
     } finally {
-      void call(0).catch(() => undefined) // Silent: if cancellation cannot reach the peer, its check has its own deadline.
+      const cancel = call(0).catch(() => undefined) // Silent: if cancellation cannot reach the peer, its check has its own deadline.
+      if (input.train && signal.aborted) {
+        await untilStopped(cancel, AbortSignal.timeout(MERGE_TURN_POLL_MS)).catch(() => undefined) // Silent: the linked computer still owns cleanup.
+      }
     }
   }
 
@@ -2022,6 +2064,9 @@ export class Work extends Service {
   }
 
   private earlierMerge(task: Task, approvedAt: number, remotePullRequestEnded?: (url: string) => boolean): Task | undefined {
+    const train = this.mergeTrains?.get(task.projectId)
+    const front = train?.entries[0]?.task
+    if (front && front.id !== task.id && train?.entries.some(entry => entry.task.id === task.id)) return front
     let first: Task | undefined
     let firstAt = approvedAt
     let firstRepairs = this.repairsMain(task)
@@ -2056,7 +2101,119 @@ export class Work extends Service {
   private trainSettings(projectId: string): string {
     const project = this.ctx.projects.project(projectId)
     return JSON.stringify(project && [project.folder, project.access, project.review, project.merger,
-      project.mergeAfterApproval, project.mergeSensitivePaths, project.mergeMaxLines, project.mergeMaxDiff, project.checkMinutes])
+      project.mergeAfterApproval, project.mergeSensitivePaths, project.mergeMaxLines, project.mergeMaxDiff, project.checkMinutes,
+      project.mergeTrain, project.mergingOrder])
+  }
+
+  private readonly mergeTrains = new Map<string, ActiveMergeTrain>()
+  private readonly retiringMergeTrains = new Map<string, Promise<unknown>>()
+
+  private clearMergeTrain(projectId: string, train = this.mergeTrains?.get(projectId)): void {
+    if (!train || this.mergeTrains.get(projectId) !== train) return
+    this.mergeTrains.delete(projectId)
+    clearTimeout(train.timer)
+    train.stop.abort()
+    if (!this.gone() && train.entries.length) {
+      const retired = Promise.allSettled(train.entries.map(entry => entry.check))
+      this.retiringMergeTrains.set(projectId, retired)
+      void retired.then(() => {
+        if (this.retiringMergeTrains.get(projectId) === retired) this.retiringMergeTrains.delete(projectId)
+      })
+      this.ctx.projects.recordMergeTrain(projectId, train.entries.map(({ task }) => ({ id: task.id, state: null })))
+    }
+  }
+
+  private sameTrainApproval(task: Task): boolean {
+    const current = this.ctx.projects.task(task.id)
+    return !!current && this.inApprovalLine(current) && current.approvedHead === task.approvedHead
+      && current.pr === task.pr && current.ownerNode === task.ownerNode
+      && current.mergeApproval?.at === task.mergeApproval?.at && current.reviewedAt === task.reviewedAt
+  }
+
+  private discardChangedMergeTrain(projectId: string): void {
+    const train = this.mergeTrains.get(projectId)
+    if (train && (train.settings !== this.trainSettings(projectId) || train.entries.some(entry => !this.sameTrainApproval(entry.task)))) {
+      this.clearMergeTrain(projectId, train)
+    }
+  }
+
+  private async startMergeTrain(task: Task, base: string, candidates: MergeTrainCandidate[], full: boolean,
+    signal: AbortSignal): Promise<MergeTrainCheck | undefined> {
+    const projectId = task.projectId
+    const project = this.ctx.projects.project(projectId)
+    if (!project?.folder || project.mergeTrain === false || this.mergeTrains.has(projectId)) return undefined
+    const settings = this.trainSettings(projectId)
+    const retired = this.retiringMergeTrains.get(projectId)
+    if (retired) await untilStopped(retired, signal)
+    const self = this.ctx.nodes.self()
+    const online = new Set(this.ctx.nodes.list().filter(node => node.state === 'online').map(node => node.id))
+    const order = [...new Set([project.merger?.nodeId ?? self.id, ...(project.mergingOrder ?? online)])]
+    const probe = AbortSignal.any([signal, AbortSignal.timeout(MERGE_TURN_POLL_MS)])
+    const answers = await Promise.all(order.map(async id => {
+      const read = id === self.id ? this.mergeCheckComputer(projectId, false, true)
+        : online.has(id) ? this.ctx.nodes.call(id, 'tasks.mergeCheckComputer', [projectId, null, true], BY_ITSELF) : undefined
+      const report = read && await untilStopped(read, probe).catch(() => undefined) // Silent: unavailable computers offer no slots.
+      const name = field(report, 'name'), slots = field(report, 'trainSlots')
+      return typeof name === 'string' && typeof slots === 'number' && Number.isInteger(slots) && slots > 0
+        ? { id, name, slots: Math.min(slots, 2) } : undefined
+    }))
+    signal.throwIfAborted()
+    if (this.gone() || this.mergeTrains.has(projectId) || settings !== this.trainSettings(projectId)) return undefined
+    const computers = answers.filter(answer => answer !== undefined)
+    if (computers.length < 2) return undefined
+    const slots = computers.flatMap(computer => Array.from({ length: computer.slots }, () => computer))
+    const board = this.ctx.projects.board(projectId)
+    const assigned = []
+    for (const [index, candidate] of candidates.slice(0, slots.length).entries()) {
+      const member = board.find(card => card.approvedHead === candidate.heads.at(-1) && card.pushRepo === task.pushRepo)
+      const computer = slots[index]!
+      if (!member || !this.sameTrainApproval(member) || !peerMayCheck(member, self.id, project.merger?.nodeId)) break
+      assigned.push({ task: member, candidate, computer })
+    }
+    if (assigned.length < 2 || assigned[0]?.task.id !== task.id) return undefined
+
+    const train: ActiveMergeTrain = { stop: new AbortController(), settings, entries: [] }
+    const limit = (project.checkMinutes ?? DEFAULT_CHECK_MINUTES) * 60_000
+    const expiresAt = Date.now() + limit
+    this.mergeTrains.set(projectId, train)
+    train.timer = setTimeout(() => this.clearMergeTrain(projectId, train), limit).unref()
+    const trainSignal = train.stop.signal
+    const states = assigned.map(({ task, computer }, index) => ({
+      id: task.id, state: { computer: computer.name, position: index + 1, size: assigned.length, expiresAt, state: 'checking' as const },
+    }))
+    this.ctx.projects.recordMergeTrain(projectId, states)
+    train.entries = assigned.map(({ task, candidate, computer }, index) => {
+      const started = performance.now()
+      const fields = mergeJournal(task)
+      const log = this.ctx.get('log')
+      const input: MergeCheckInput = { base, head: task.approvedHead!, heads: candidate.heads, tree: candidate.tree, full, train: true }
+      const run = async (): Promise<MergeTrainCheck> => {
+        const localStop = new AbortController()
+        const checked = await (computer.id === self.id ? checkPeerMerge(project, task, input, {
+          code: task.code ?? task.id, kind: 'merge', signal: AbortSignal.any([trainSignal, localStop.signal]), log, fields,
+          canStart: () => this.workFolderReady(),
+          waiting: () => { throw new MergeTurnDeferred(this.mergeCheckWait()) },
+          ready: () => { if (this.mergePressure()) localStop.abort() },
+        }) : this.runPeerCheck({ ...computer, cpuBusy: 0 }, task, input, expiresAt, trainSignal))
+          .catch(() => undefined) // Silent: an unavailable slot or runner falls back to the regular merge path.
+        const result = checked === 'checks-failed' ? checked : checked === true || checked === 'passed' ? 'passed' : undefined
+        if (!this.gone() && this.mergeTrains.get(projectId) === train) {
+          const state = states[index]!.state
+          this.ctx.projects.recordMergeTrain(projectId, [{ id: task.id, state: {
+            ...state, state: result === 'checks-failed' ? 'failed' : result ?? 'unavailable',
+          } }])
+          log?.write('info', 'merge.group_checked', { ...fields, data: {
+            base, heads: candidate.heads, tree: candidate.tree, computer: computer.name, position: index + 1,
+            passed: result === 'passed', result: result ?? 'unavailable', durationMs: Math.round(performance.now() - started),
+          } })
+        }
+        return { candidate, computer: computer.name, result }
+      }
+      const check = run()
+      void check.catch(() => undefined) // Silent: the front entry consumes its result, or the retired train drains it.
+      return { task, candidate, check }
+    })
+    return untilStopped(train.entries[0]!.check, signal)
   }
 
   /** Run a merge in approval order using the board shared by the computers. */
@@ -2286,6 +2443,7 @@ export class Work extends Service {
               waitingHolder,
               prepare: async signal => {
                 peerToken = undefined
+                if (!finishOnly) await beforeTake?.(signal)
                 const probe = AbortSignal.any([signal, AbortSignal.timeout(MERGE_TURN_POLL_MS)])
                 const project = this.ctx.projects.project(task.projectId)
                 const localTime = untilStopped(this.recentMergeCheckTime(task.projectId), probe)
@@ -2311,7 +2469,7 @@ export class Work extends Service {
                   limitMs: fullTime ? (project?.checkMinutes ?? DEFAULT_CHECK_MINUTES) * 60_000
                     : checkBudget(computer ? computer.typicalMs : await localTime, project?.checkMinutes),
                 }
-                await beforeTake?.(signal)
+                if (finishOnly) await beforeTake?.(signal)
                 // Checked before the turn: take a check slot only if main moved and the merge checks again.
                 if (checkedFirst) return local ? { ...budget, runCheck: this.mergeCheckNow(taskCode, whenIdle, controller.signal) } : budget
                 if (local) {
@@ -2430,7 +2588,7 @@ export class Work extends Service {
             const self = this.ctx.nodes.self().id
             if ((project.merger && project.merger.nodeId !== self) || this.ctx.projects.boardColumns?.(task.projectId)) return []
             const board = this.ctx.projects.board(task.projectId)
-            return followersInLine(board, current, Date.now(), board.length).flatMap(follower => {
+            return followersInLine(board, current, Date.now(), MERGE_TRAIN_MAX).flatMap(follower => {
               const here = this.ownerHandlesMerge(project, follower)
                 ? this.ctx.projects.owns(follower)
                 : project?.merger?.nodeId === self && follower.approvalBy === 'person' && project.mergeAfterApproval
@@ -2442,7 +2600,34 @@ export class Work extends Service {
               if (!this.trainAdvance) throw new Error('The merge train update is unavailable.')
               return this.trainAdvance(...args)
             },
-            invalidate: () => { this.testedTrains.delete(task.projectId) },
+            invalidate: () => {
+              this.testedTrains.delete(task.projectId)
+              const train = this.mergeTrains?.get(task.projectId)
+              if (train?.entries[0]?.task.id === task.id) this.clearMergeTrain(task.projectId, train)
+            },
+            parallel: {
+              has: (head, frontOnly) => this.mergeTrains?.get(task.projectId)?.entries.some((entry, index) =>
+                (!frontOnly || index === 0) && entry.task.id === task.id && entry.task.approvedHead === head) ?? false,
+              start: (base, candidates, full) => this.startMergeTrain(task, base, candidates, full, controller.signal),
+              take: (base, head) => {
+                const train = this.mergeTrains?.get(task.projectId)
+                const entry = train?.entries[0]
+                if (!train || entry?.task.id !== task.id) return undefined
+                if (entry.task.approvedHead !== head || entry.candidate.parent !== base
+                  || train.settings !== this.trainSettings(task.projectId) || !this.sameTrainApproval(entry.task)) {
+                  this.clearMergeTrain(task.projectId, train)
+                  return undefined
+                }
+                return untilStopped(entry.check, controller.signal)
+              },
+              landed: head => {
+                const train = this.mergeTrains.get(task.projectId)
+                if (train?.entries[0]?.task.approvedHead !== head) return
+                train.entries.shift()
+                this.ctx.projects.recordMergeTrain(task.projectId, [{ id: task.id, state: null }])
+                if (!train.entries.length) this.clearMergeTrain(task.projectId, train)
+              },
+            },
             taskCodes: heads => {
               const board = this.ctx.projects.board(task.projectId)
               return heads.map(head => {
@@ -2597,6 +2782,8 @@ export class Work extends Service {
         }))
     }
     return start().finally(() => {
+      const train = this.mergeTrains?.get(task.projectId)
+      if (train?.entries[0]?.task.id === task.id) this.clearMergeTrain(task.projectId, train)
       this.waitingForMergeTurn.delete(controller)
       controllers.delete(controller)
       if (controllers.size === 0 && this.mergeCheckStops.get(task.id) === controllers) this.mergeCheckStops.delete(task.id)
@@ -4263,10 +4450,12 @@ export class Work extends Service {
   private mergeAgainSince(project: Project, task: Task, noticeAt: Map<string, string>): number | undefined {
     const notice = task.reviewNotice
     if (this.ctx.projects.boardColumns?.(project.id) || project.review !== 'reviewer' || task.status !== 'Review' || task.reviewedBy === undefined || !this.ctx.projects.owns(task)) return undefined
+    if (this.merging.has(task.id) || this.mergeBusy.has(task.id) || this.mergeCheckStops.has(task.id) || this.shipping.has(task.id) || this.freshChecks.has(task.id)) return undefined
+    const staged = this.mergeTrains?.get(project.id)?.entries[0]?.task
+    if (staged?.id === task.id && task.approvalBy === 'reviewer' && this.sameTrainApproval(staged)) return task.reviewedAt
     const retryingPublication = task.dispatchState === undefined && task.approvalBy === undefined && isNetworkRetryNotice(notice)
     if (notice === undefined ? task.dispatchState !== undefined
       : !retryingPublication && (task.approvalBy !== 'reviewer' || task.dispatchState !== 'awaiting_merge')) return undefined
-    if (this.merging.has(task.id) || this.mergeBusy.has(task.id) || this.mergeCheckStops.has(task.id) || this.shipping.has(task.id) || this.freshChecks.has(task.id)) return undefined
     const tries = task.mergeAgain?.tries ?? 0
     const wait = mergeAgainAfter(notice, tries)
     const stood = notice === undefined ? task.reviewedAt : Date.parse(noticeAt.get(task.id) ?? '')
@@ -4816,6 +5005,7 @@ export class Work extends Service {
     const snapshot = readBoardPass(projects)
     for (const { project, tasks } of snapshot.values()) {
       if (this.gone()) return merged
+      if (this.mergeTrains?.has(project.id)) this.discardChangedMergeTrain(project.id)
       const board = tasks.filter(task => task.status === 'Review' || task.pr !== undefined).sort((a, b) =>
         (a.mergeApproval?.at ?? a.reviewedAt ?? Infinity) - (b.mergeApproval?.at ?? b.reviewedAt ?? Infinity) || a.id.localeCompare(b.id))
       const prioritize = (current: Task[]) => this.refreshBrokenMain(project.id, current)?.then(() => {

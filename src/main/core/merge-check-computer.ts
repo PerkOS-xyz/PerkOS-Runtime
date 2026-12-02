@@ -15,12 +15,15 @@ export interface MergeCheckComputer {
   cpuBusy: number
   /** The computer reserves a check slot before the caller takes the project turn. Earlier versions do not. */
   reserve?: boolean
+  /** Free merge slots on a computer that supports checked train prefixes. */
+  trainSlots?: number
 }
 
 export interface MergeCheckInput {
   base: string
   head: string
   heads?: string[]
+  train?: true
   tree: string
   full: boolean
   reuseLocalProof?: boolean

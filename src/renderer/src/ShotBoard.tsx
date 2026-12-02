@@ -150,6 +150,19 @@ if (shotOptions.has('mergeTurn')) {
     } satisfies Partial<Task>)
   }
 }
+if (shotOptions.has('mergeTrain')) {
+  project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
+  project.mergeAfterApproval = true
+  for (const [index, task] of [tasks[0]!, tasks[1]!, tasks[2]!, tasks[4]!].entries()) {
+    const pr = `https://github.com/perkos/runtime/pull/${400 + index}`
+    Object.assign(task, { status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', pr,
+      result: 'Approved and awaiting merge.',
+      mergeTrain: { position: index + 1, size: 4, computer: index < 2 ? 'Mac Studio' : 'Laptop',
+        state: index === 1 ? 'passed' : 'checking', expiresAt: now + 300_000 },
+      mergeRequest: { id: task.id, head: 'approved', pr, summary: '', state: 'merging', reason: '' },
+    } satisfies Partial<Task>)
+  }
+}
 if (shotOptions.has('mergeOverrun')) {
   project.merger = { nodeId: 'demo', agentId: agents[0]!.id, name: agents[0]!.name }
   const task = tasks[4]!
