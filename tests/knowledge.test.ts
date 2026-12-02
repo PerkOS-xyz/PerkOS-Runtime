@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, watch, writeFileSync, type WatchListener, type WatchOptions } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmdirSync, rmSync, watch, writeFileSync, type WatchListener, type WatchOptions } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
@@ -20,7 +20,7 @@ import { forOthers, forwardEvents } from '../src/main/events'
 
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>()
-  return { ...fs, watch: vi.fn() }
+  return { ...fs, renameSync: vi.fn(fs.renameSync), watch: vi.fn() }
 })
 
 class TestWatcher extends EventEmitter {
@@ -34,6 +34,7 @@ let vault: string
 let ctx: Context
 
 beforeEach(async () => {
+  vi.mocked(renameSync).mockReset()
   vi.mocked(watch).mockReset()
   vi.mocked(watch).mockImplementation(() => new TestWatcher())
   dataDir = mkdtempSync(join(tmpdir(), 'perkos-knowledge-'))
@@ -548,6 +549,23 @@ describe('knowledge scopes', () => {
     expect(existsSync(join(vault, '.trash', 'Global', 'Team', 'Ana Ruiz.md'))).toBe(true)
     expect(ctx.knowledge.notes('global').map(each => each.title)).toEqual(['Ana Ruiz 2'])
     expect(() => ctx.knowledge.write('global', { title: 'Keys', body: 'ghp' + '_' + 'a'.repeat(36) })).toThrow('a GitHub token')
+  })
+
+  it('retries moving a note to trash when the sweep removes its destination folder', async () => {
+    const note = ctx.knowledge.write('global', { title: 'Old note', category: 'Team', body: 'Keep for undo.' })
+    const source = join(vault, note.path)
+    const target = join(vault, '.trash', note.path)
+    const contents = readFileSync(source, 'utf8')
+    const fs = await vi.importActual<typeof import('node:fs')>('node:fs')
+    vi.mocked(renameSync).mockImplementationOnce((from, to) => {
+      rmdirSync(dirname(target))
+      fs.renameSync(from, to)
+    })
+
+    ctx.knowledge.remove('global', note.id)
+
+    expect(readFileSync(target, 'utf8')).toBe(contents)
+    expect(existsSync(source)).toBe(false)
   })
 
   it('reads notes made in Obsidian, and keeps finding a project folder renamed in Finder', () => {

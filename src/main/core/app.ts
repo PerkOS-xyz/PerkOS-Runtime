@@ -204,6 +204,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
     }, databaseIdle),
     // The weekly pass takes the same path as after a compaction, with its size and free-space limits.
     reclaim: current => ctx.oplog.reclaim(() => current() && databaseIdle()),
+    knowledgeDir: () => ctx.get('knowledge')?.dir,
     // Sync keeps its folder beside the knowledge folder, which a server can place elsewhere.
     knowledgeSyncDir: () => ctx.get('knowledge')?.syncDir,
     log: (event, msg, data) => ctx.get('log')?.write('info', event, { msg, data }),
