@@ -182,6 +182,7 @@ export class KnowledgeSanitizer {
     const before = await workspacePlaceholders(root, rootInfo, new Set(this.#values.keys()), undefined, signal)
     return async () => {
       if (this.#values.size === 0) return
+      // Silent: An unavailable or changed folder is already reported as an incomplete inspection.
       if (await realpath(folder).catch(() => undefined) !== root) return incomplete()
       const after = await workspacePlaceholders(root, rootInfo, new Set(this.#values.keys()), before)
       const paths: string[] = []
