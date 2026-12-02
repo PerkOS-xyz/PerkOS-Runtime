@@ -294,22 +294,25 @@ export async function fetchMergeBase(folder: string, repo: string, github: typeo
 }
 
 export async function recheckMergeBase(folder: string, base: string, labels: string[], turn: CheckTurn, currentProject: () => Project | undefined): Promise<boolean> {
-  const passed = await runMainChecks(folder, base, { ...turn, whenIdle: true }, () => {
+  const result = await runMainChecks(folder, base, { ...turn, whenIdle: true }, () => {
     const project = currentProject()
     return project?.folder === folder ? project : undefined
   }, { labels })
-  return passed !== undefined
+  return result.status === 'passed'
 }
+
+export type MainCheckResult = { status: 'passed'; count: number; testCount?: MergeTestCount }
+  | { status: 'failed' | 'not-configured' | 'cancelled' | 'setup-skipped' | 'unavailable' }
 
 async function runMainChecks(folder: string, base: string, turn: CheckTurn, currentProject: () => Project | undefined,
   { labels, tree, progress, reserved, scope }: {
     labels?: string[]; tree?: string; progress?: () => void; reserved?: RunReservedMergeCheck; scope?: 'comparison'
   }
-): Promise<{ passed: number; testCount?: MergeTestCount } | undefined> {
+): Promise<MainCheckResult> {
   const { signal, log, fields } = turn
-  return runMergeCheck({ ...turn, kind: 'merge' }, async ({ workers }) => {
+  return runMergeCheck<MainCheckResult>({ ...turn, kind: 'merge' }, async ({ workers }) => {
     const project = currentProject()
-    if (!project) return undefined
+    if (!project) return { status: 'unavailable' }
     const full = project.access === 'full'
     const candidate = { base, tree, scope: 'base-recheck' as const }
     const temporary = await makeMergeTemp('perkos-base-recheck-')
@@ -320,27 +323,41 @@ async function runMainChecks(folder: string, base: string, turn: CheckTurn, curr
       })
       const configured = await readChecks(temporary)
       const checks = labels ? configured.filter(check => labels.includes(check.label)) : configured
-      if (!checks.length || labels?.some(label => !checks.some(check => check.label === label))) return undefined
+      if (!checks.length || labels?.some(label => !checks.some(check => check.label === label))) return { status: 'not-configured' }
       const journal = { kind: 'merge' as const, tree, ...(scope && { scope }) }
       const onFinished = checkJournal(log, fields ?? {}, journal)
       const setup = await prepareMergeChecks({ projectRoot: project.folder ?? folder, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd),
         onFinished: checkJournal(log, fields ?? {}, { ...journal, phase: 'setup' }) })
-      if (setup === 'skipped') return undefined
+      if (setup === 'skipped') return { status: 'setup-skipped' }
       const executions: CheckExecution[] = []
+      let exitCode: number | undefined
+      let failed = false
       const results = await runChecks({ folder: temporary, base, checks, full, retryUntouchedInPlace: false,
-        checkMinutes: project.checkMinutes, workers, measureWorkers: true, signal, onFinished, onLine: progress,
-        onExecution: (_check, execution) => executions.push(execution),
+        checkMinutes: project.checkMinutes, workers, measureWorkers: true, signal, onLine: progress,
+        onCheck: () => { exitCode = undefined },
+        onExecution: (_check, execution) => {
+          executions.push(execution)
+          exitCode = execution.exitCode
+        },
+        onFinished: (...completion) => {
+          const [check, , output, , , , metrics] = completion
+          // Shell statuses 126 and 127 mean the command itself could not run.
+          if (check.status === 'failed' && exitCode !== undefined && exitCode !== 0 && exitCode !== 126 && exitCode !== 127
+            && !metrics?.setupError && !checkStartupError(output)) failed = true
+          onFinished(...completion)
+        },
       })
       signal?.throwIfAborted()
-      if (results.length !== checks.length || !results.every(check => check.status === 'passed')) return undefined
+      if (failed) return { status: 'failed' }
+      if (results.length !== checks.length || !results.every(check => check.status === 'passed')) return { status: 'unavailable' }
       const testCount = labels === undefined && tree ? mergeTestCount(checks, executions) : undefined
       if (testCount) {
         const indexed = await git(temporary, ['write-tree'], undefined, signal)
         if (indexed.code === 0 && indexed.stdout.trim() === tree && (await git(temporary, ['diff', '--quiet'], undefined, signal)).code === 0) {
-          return { passed: results.length, testCount }
+          return { status: 'passed', count: results.length, testCount }
         }
       }
-      return { passed: results.length }
+      return { status: 'passed', count: results.length }
     } finally {
       await removeCheckWorktree(folder, temporary, { log, fields }, candidate)
     }
@@ -613,6 +630,7 @@ export interface MergeOptions {
   checkCache?: CheckCache
   mainTestCountDir?: string
   reusedChecks?: (note: string) => void
+  mainChecked?: (result: MainCheckResult) => void
   currentProject?: () => Project | undefined
   attemptFinished?: (result: MergeAttempt) => void
   /** Passing project checks for a successful merge, including verified reuse. */
@@ -687,7 +705,7 @@ class RecheckTogether extends Error {
   }
 }
 
-type MergeResult = { outcome: 'merged' | 'already_merged' | 'blocked'; notice: string; recheckMain?: (turn: CheckTurn) => Promise<void> }
+type MergeResult = { outcome: 'merged' | 'already_merged' | 'blocked'; notice: string; recheckMain?: (turn: CheckTurn) => Promise<MainCheckResult> }
 type FinishCheckedMerge = (turn?: MergeTurn) => Promise<MergeResult>
 export const NOTHING_TO_MERGE = 'Nothing to merge: the branch has no change over main.'
 export const MERGE_CHECK_RETRY_STOPPED = 'Merge checks stopped after the automatic retry'
@@ -1084,7 +1102,10 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     }
     if (head && result.outcome !== 'blocked') soloAfterGroupFailure.delete(soloKey(head))
     finished(result.outcome, result.outcome === 'blocked' ? result.notice : null)
-    await result.recheckMain?.({ code: task.code ?? task.id, log: telemetry.log, fields: attemptFields, signal })
+    if (result.recheckMain) {
+      const mainCheck = await result.recheckMain({ code: task.code ?? task.id, log: telemetry.log, fields: attemptFields, signal })
+      options.mainChecked?.(mainCheck)
+    }
     return result.notice
   }
 }
@@ -1834,7 +1855,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         (await runGit(folder, ['merge-base', '--is-ancestor', previous.commit, base])).code === 0)) baseline = previous
       if (baseline !== previous || previous?.commit !== base) {
         progress?.('Checking the test count on main.')
-        let main: Awaited<ReturnType<typeof runMainChecks>>
+        let main: MainCheckResult | undefined
         try {
           main = await runMainChecks(folder, base, { code: task.code ?? task.id, ...options.checkTurn,
             fields: { projectId: project.id, mergeAttemptId: fields.mergeAttemptId },
@@ -1843,7 +1864,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           signal?.throwIfAborted()
           if (error instanceof MergeTurnDeferred || error instanceof MergeTurnOverrun) throw error
         }
-        if (main?.testCount?.suite === testCount.suite) {
+        if (main?.status === 'passed' && main.testCount?.suite === testCount.suite) {
           baseline = main.testCount
           saveMainTestCount(mainCountFile, base, baseline, previous)
         }
@@ -2016,10 +2037,15 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
             return current?.folder === project.folder ? current : undefined
           }
           // Silent: a failed recheck is reported on the card and leaves the merge recorded.
-          const passed = await runMainChecks(folder, main, turn, currentProject, { tree: mergedTree }).catch(() => undefined)
-          if (passed !== undefined) options.checksMerged?.(passed.passed)
-          if (passed?.testCount) saveMainTestCount(mainCountFile, main, passed.testCount, previous)
-          reportAfterMerge(warning, passed === undefined ? 'Checks on main did not pass.' : 'Checks on main passed.')
+          const checked = await runMainChecks(folder, main, turn, currentProject, { tree: mergedTree })
+            .catch<MainCheckResult>(() => ({ status: 'unavailable' }))
+          const result: MainCheckResult = turn.signal?.aborted ? { status: 'cancelled' } : checked
+          if (result.status === 'passed') {
+            options.checksMerged?.(result.count)
+            if (result.testCount) saveMainTestCount(mainCountFile, main, result.testCount, previous)
+          }
+          reportAfterMerge(warning, result.status === 'passed' ? 'Checks on main passed.' : 'Checks on main did not pass.')
+          return result
         } }
       } else {
         options.checksMerged?.(checksToRun.length)
