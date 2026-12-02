@@ -13,12 +13,13 @@
  */
 import { BY_ITSELF } from '../../shared/initiator'
 import { randomUUID } from 'node:crypto'
-import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, type Dirent } from 'node:fs'
+import { existsSync, lstatSync, readdirSync, rmSync, type Dirent } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { KnowledgePrivacyLabel, NodeUnlinkCleanup, NodeView, Project } from '../../shared/contract'
 import { strictestLabel } from '../../shared/knowledge-privacy'
 import { GLOBAL_SCOPE, hashOf, secretInNote, type KnowledgeSyncEntries, type KnowledgeSyncEntry } from './knowledge'
+import { protectKnowledgeScope } from './knowledge-keys'
 import { canSyncScope, holdsBackSync, pendingPrivateRemovals, PRIVATE_SCOPE_SYNC_VERSION, privateRemoval, privateSyncAccess, samePrivateAccess, type PrivateRemoval, type PrivateSyncAccess } from './knowledge-privacy'
 import { conflictPath, KNOWLEDGE_LABELS_VERSION, mergeNote, planSync, readSyncLabel, type SyncChange, type SyncContent, type SyncEntry, withId } from './knowledge/sync'
 import type {} from './nodes'
@@ -104,12 +105,26 @@ export function pruneKnowledgeSyncObjects(dir: string, dryRun: boolean): number 
     if (!shard.isDirectory() || !/^[a-f0-9]{2}$/.test(shard.name)) continue
     const folder = join(dir, 'objects', shard.name)
     for (const file of syncDirectory(folder)) {
-      if (!file.isFile() || !OBJECT_HASH.test(file.name) || !file.name.startsWith(shard.name) || referenced.has(file.name)) continue
+      const hash = /^\.([a-f0-9]{64})\.perkos-tmp$/.exec(file.name)?.[1] ?? file.name
+      if (!file.isFile() || !OBJECT_HASH.test(hash) || !hash.startsWith(shard.name) || referenced.has(hash)) continue
       if (!dryRun) rmSync(join(folder, file.name))
       count += 1
     }
   }
   return count
+}
+
+export function discardOpenKnowledgeHistory(dir: string, scopeId: string): void {
+  const name = scopeId.replace(/[^\w-]/g, '-') + '.json'
+  const peers = join(dir, 'peers')
+  for (const peer of syncDirectory(peers)) {
+    if (!peer.isDirectory() && !peer.isSymbolicLink()) continue
+    // Validate the directory the same way the reference scan does before removing a base.
+    syncDirectory(join(peers, peer.name))
+    rmSync(join(peers, peer.name, name), { force: true })
+    rmSync(join(peers, peer.name, name + '.tmp'), { force: true })
+  }
+  pruneKnowledgeSyncObjects(dir, false)
 }
 
 /** Compare object versions. A path collision can leave the same text at different paths. */
@@ -377,18 +392,16 @@ export class KnowledgeSync extends Service {
     return join(dir, hash.slice(0, 2), hash)
   }
 
-  private keep(hash: string, content: string, dir?: string): void {
+  private keep(scopeId: string, id: string, hash: string, content: string, dir?: string): void {
     const file = this.objectFile(hash, dir)
-    if (!existsSync(file)) {
-      mkdirSync(join(file, '..'), { recursive: true })
-      writeFileSync(file, content, { mode: 0o600 })
-    }
+    if (!existsSync(file)) this.ctx.knowledge.noteFile(scopeId, file, { id, content })
   }
 
-  private object(hash: string | undefined, dir?: string): string | undefined {
+  private object(scopeId: string, id: string, hash: string | undefined, dir?: string): string | undefined {
     if (hash === undefined || hash === '') return undefined
     try {
-      return readFileSync(this.objectFile(hash, dir), 'utf8')
+      const content = this.ctx.knowledge.noteFile(scopeId, this.objectFile(hash, dir), { id })
+      return hashOf(content) === hash ? content : undefined
     } catch {
       return undefined
     }
@@ -416,6 +429,9 @@ export class KnowledgeSync extends Service {
     const baseFile = privateHistory === undefined ? this.baseFile(nodeId, scopeId) : join(privateHistory, 'base.json')
     const remoteSnapshot = await peerEntries(initial.access)
     if (remoteAccess === undefined && remoteSnapshot.scopeLabel === 'private') return report
+    if (privateHistory !== undefined && samePrivateAccess(policy().access, initial.access)) {
+      await protectKnowledgeScope(this.ctx, scopeId)
+    }
     const localPolicy = policy()
     if (!samePrivateAccess(localPolicy.access, initial.access)) return report
     const localSnapshot = this.ctx.knowledge.syncEntries(scopeId, true, localPolicy.visible)
@@ -520,7 +536,7 @@ export class KnowledgeSync extends Service {
         continue
       }
       if (step.kind === 'merge' && mine !== undefined && theirs !== undefined) {
-        const original = this.object(originalEntry?.hash, privateHistory)
+        const original = this.object(scopeId, step.id, originalEntry?.hash, privateHistory)
         const merged = original === undefined ? { clean: false as const } : mergeNote(mine.content, original, theirs.content)
         if (merged.clean) {
           // A move on one side keeps its place; a move on both sides keeps this node's.
@@ -579,9 +595,9 @@ export class KnowledgeSync extends Service {
         else next.set(id, previous)
       }
     }
-    for (const { hash } of next.values()) {
+    for (const { id, hash } of next.values()) {
       const content = objects.get(hash)
-      if (content !== undefined) this.keep(hash, content, privateHistory)
+      if (content !== undefined) this.keep(scopeId, id, hash, content, privateHistory)
     }
     writeJson(baseFile, Object.fromEntries(next))
     return report

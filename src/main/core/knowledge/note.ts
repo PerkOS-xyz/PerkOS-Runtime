@@ -14,6 +14,21 @@ export interface ParsedNote {
 
 const FENCE = '---'
 
+/** Give a legacy Markdown file a stable id while preserving its frontmatter and body. */
+export function withNoteId(content: string, id: string): string {
+  const heading = /^(?:\uFEFF)?---\r?\n/.exec(content)?.[0]
+  const end = heading === undefined ? -1 : content.indexOf('\n---', heading.length - 1)
+  const field = 'perkos-id: ' + id
+  if (heading === undefined || end < 0) {
+    const bom = content.startsWith('\uFEFF') ? '\uFEFF' : ''
+    const eol = content.includes('\r\n') ? '\r\n' : '\n'
+    return bom + [FENCE, field, FENCE, content.slice(bom.length)].join(eol)
+  }
+  const eol = heading.endsWith('\r\n') ? '\r\n' : '\n'
+  const frontmatter = content.slice(heading.length, end + 1).replace(/^perkos-id:.*(?:\r?\n|$)/gm, '')
+  return heading + frontmatter + field + eol + content.slice(end + 1)
+}
+
 /**
  * @param content - the whole file.
  * @returns its frontmatter keys and its text. A file without frontmatter is all text.
@@ -24,7 +39,7 @@ export function parseNote(content: string): ParsedNote {
   if (!text.startsWith(`${FENCE}\n`) && !text.startsWith(`${FENCE}\r\n`)) return { fields, body: text }
   const end = text.indexOf(`\n${FENCE}`, FENCE.length)
   if (end < 0) return { fields, body: text }
-  for (const line of text.slice(FENCE.length + 1, end).split(/\r?\n/)) {
+  for (const line of text.slice(FENCE.length + 1, end).replace(/\r$/, '').split(/\r?\n/)) {
     const match = /^([\w-]+):\s*(.*)$/.exec(line)
     if (match === null) continue
     const raw = (match[2] ?? '').trim()

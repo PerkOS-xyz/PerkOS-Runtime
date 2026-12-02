@@ -64,7 +64,9 @@ it('shows the server warning before accepting a separate confirmation for the sa
   const lines: string[] = []
   const say = (line: string): void => { lines.push(line) }
   const session = knowledgePrivacyConsole((scope, label, confirm) => {
-    if (label !== 'private' || confirm('The wrapping key is stored on the same disk as the knowledge files.')) applied.push(scope + ' ' + label)
+    const warning = label === 'private' ? 'The wrapping key is stored on the same disk as the knowledge files.'
+      : 'Turning off Private writes note files to disk as plain text.'
+    if (confirm(warning)) applied.push(scope + ' ' + label)
   })
   const global = 'knowledge-privacy global private'
   const run = (text: string) => runCommand(parseCommand(text), fakeRuntimes([]), say, undefined, undefined, session)
@@ -80,7 +82,15 @@ it('shows the server warning before accepting a separate confirmation for the sa
   await run(global + ' confirm')
   await run(global + ' confirm')
   expect(applied).toEqual(['global private'])
-  await run('knowledge-privacy global open')
+  const opening = 'knowledge-privacy global open'
+  await run(opening + ' confirm')
+  await run(opening)
+  expect(lines).toContain('Turning off Private writes note files to disk as plain text.')
+  expect(lines.at(-1)).toBe('Type knowledge-privacy global open confirm to continue.')
+  await run('knowledge-privacy global trusted confirm')
+  expect(applied).toEqual(['global private'])
+  await run(opening)
+  await run(opening + ' confirm')
   expect(applied).toEqual(['global private', 'global open'])
   expect(await runCommand(parseCommand(global), fakeRuntimes([]), say)).toBeUndefined()
   expect(lines.at(-1)).toMatch(/interactive console/)
