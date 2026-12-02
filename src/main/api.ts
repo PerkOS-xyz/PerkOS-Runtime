@@ -17,7 +17,7 @@ import { deskFromProject } from '../shared/desk-export'
 import { answerFor, checkAnswers, serializeDeskForPublish } from '../shared/desks'
 import { canRetryOwnerMerge } from '../shared/merges'
 import { modelRouteClass } from '../shared/model-choice'
-import { businessScope, noteLabel, strictestLabel } from '../shared/knowledge-privacy'
+import { businessScope, noteLabel, strictestLabel, type PrivacyNote } from '../shared/knowledge-privacy'
 import { setTrustedRoute, trustedRoutes } from './core/runtimes'
 import { taskHasMergeTarget, waitingFor } from '../shared/tasks'
 import { readRoutine } from '../shared/routines'
@@ -52,16 +52,17 @@ import type {} from './core/account'
 import type {} from './core/listeners'
 import type {} from './core/listener-webhook'
 import type {} from './core/knowledge-sync'
+import { canSyncScope, isPrivateProject, pendingPrivateRemovals, PRIVATE_SCOPE_SYNC_VERSION, privateRemoval, privateSyncAccess, type KnowledgePrivateSyncView } from './core/knowledge-privacy'
 import { KNOWLEDGE_LABELS_VERSION, readSyncLabel } from './core/knowledge/sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
 import { SparkyDesk } from './core/sparky-desk'
-import { grantedTaskChat, guestGrant, linkCall, linkGrants, type LinkReachChange } from './link-permission'
+import { grantedTaskChat, guestGrant, linkCall, linkGrants, sharesScope, type LinkReachChange } from './link-permission'
 import { sparkyOf } from '../shared/setup'
 import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type CheckedAction, type SettingCall } from './core/sparky-proposals'
 import { CHECKPOINT_SYNC, cleanVector, type MarkerSource } from './core/oplog'
 import { checkpointOps, isSharedScope, lentBy, sharedOps } from './core/oplog-sync'
-import { ownComputerLink } from './core/nodes'
+import { ownComputerLink, ownedListeners } from './core/nodes'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
 import { projectScope } from './core/board'
 import { windowErrors } from './core/window-errors'
@@ -591,6 +592,66 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   const windowCaller = host.local && host.peer === undefined
   const requireWindowSetting = (): void => {
     if (!windowCaller) throw new Error(CHANGE_AT_THE_WINDOW)
+  }
+  const privateSyncView = (scopeId: string): KnowledgePrivateSyncView => {
+    const label = ctx.knowledge.syncPolicy(scopeId).scopeLabel ?? 'open'
+    if (!isPrivateProject(scopeId)) return { label, computers: [], revoked: [], removed: [] }
+    const { chosen, revoked, removed, copies } = ctx.knowledge.privateScopeSync(scopeId)
+    const peers = new Map<string, string>(Object.entries(chosen).map(([id, computer]) => [id, computer.name]))
+    for (const { id, name } of host.remote?.incomingComputers() ?? []) peers.set(id, name)
+    for (const { id, name } of ctx.nodes.list()) peers.set(id, name)
+    return {
+      label,
+      computers: [...peers].map(([id, name]) => ({ id, name, chosen: Object.hasOwn(chosen, id) })).sort((a, b) => a.name.localeCompare(b.name)),
+      revoked: Object.entries(revoked).flatMap(([id, { name, pending }]) => {
+        const queued = pending && Object.hasOwn(chosen, id)
+        return pending || !Object.hasOwn(chosen, id) ? [{ id, name, pending, queued }] : []
+      }),
+      removed: Object.entries(removed).flatMap(([id, { name }]) => Object.hasOwn(copies, id) ? [] : [{ id, name }]),
+    }
+  }
+  const setPrivateSync = (value: unknown, ids: unknown): KnowledgePrivateSyncView => {
+    const scopeId = text(value, 'scope')
+    const computers = new Map(privateSyncView(scopeId).computers.map(computer => [computer.id, computer]))
+    if (!Array.isArray(ids)) throw new Error('Choose linked computers for this scope.')
+    const chosen = [...new Set(ids)].map(id => {
+      const computer = typeof id === 'string' ? computers.get(id) : undefined
+      if (computer === undefined) throw new Error('Choose a computer linked to this one.')
+      return computer
+    })
+    ctx.knowledge.choosePrivateComputers(scopeId, chosen)
+    return privateSyncView(scopeId)
+  }
+  const knowledgeSyncPolicy = (scopeId: string, value: unknown) => {
+    if (host.peer === undefined || !isPrivateProject(scopeId)) return undefined
+    const remote = privateSyncAccess(value)
+    if (value != null && remote === undefined) throw new Error('Invalid Private scope access.')
+    const policy = ctx.knowledge.privateSyncPolicy(scopeId, host.peer, remote !== undefined, remote)
+    if (remote !== undefined && !canSyncScope(policy.access, remote)) throw new Error('This Private scope is not shared with this computer.')
+    return policy
+  }
+  const knowledgeReadPolicy = (): ((note: PrivacyNote) => boolean) | undefined => {
+    const coordinatorRead = coordinatorKnowledge ? ctx.knowledge.privacyFilter(undefined) : undefined
+    const peer = host.peer
+    if (peer === undefined) return coordinatorRead
+    const grant = linkGrants.get(ctx.root)?.(peer)
+    const scopes = new Map<string, (id: string) => boolean>()
+    return note => {
+      if (note.scopeId.startsWith('project:') && ctx.projects.isLocalOnly?.(note.scopeId.slice('project:'.length))) return false
+      if (coordinatorRead?.(note) === false || (grant !== undefined && !sharesScope(grant, note.scopeId))) return false
+      let visible = scopes.get(note.scopeId)
+      if (visible === undefined) {
+        if (note.scopeId === 'global') {
+          const { holdsBack } = ctx.knowledge.syncPolicy(note.scopeId)
+          visible = id => !holdsBack(id || undefined, true)
+        } else {
+          const policy = ctx.knowledge.privateSyncPolicy(note.scopeId, peer, true)
+          visible = id => (policy.access.mode === 'open' || policy.access.mode === 'chosen') && policy.visible(id)
+        }
+        scopes.set(note.scopeId, visible)
+      }
+      return visible(note.id)
+    }
   }
   const requireWindowApproval = (): void => {
     if (!windowCaller && !desktopPeer) throw new Error(NOT_AT_THE_WINDOW)
@@ -2108,7 +2169,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     },
     'knowledge.folder': () => ctx.knowledge.folder(),
     'knowledge.scopes': includePrivacy => {
-      const scopes = ctx.knowledge.scopes()
+      const canRead = knowledgeReadPolicy()
+      const scopes = ctx.knowledge.scopes().filter(scope => canRead?.({ scopeId: scope.id, id: '' }) !== false)
       if (!includeKnowledgePrivacy(includePrivacy)) return scopes
       const privacy = ctx.knowledge.privacy()
       return scopes.map(scope => ({
@@ -2121,7 +2183,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     },
     'knowledge.notes': (scopeId, includePrivacy) => {
       const id = text(scopeId, 'scope')
-      const notes = ctx.knowledge.notes(id, coordinatorKnowledge ? ctx.knowledge.privacyFilter(undefined) : undefined)
+      const notes = ctx.knowledge.notes(id, knowledgeReadPolicy())
       if (!includeKnowledgePrivacy(includePrivacy)) return notes
       const privacy = ctx.knowledge.privacy()
       const orgId = id.startsWith('project:') ? ctx.projects.project(id.slice('project:'.length))?.orgId : undefined
@@ -2129,7 +2191,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     },
     'knowledge.read': (scopeId, noteId, includePrivacy) => {
       const id = text(scopeId, 'scope')
-      const note = ctx.knowledge.read(id, text(noteId, 'note'), coordinatorKnowledge ? ctx.knowledge.privacyFilter(undefined) : undefined)
+      const note = ctx.knowledge.read(id, text(noteId, 'note'), knowledgeReadPolicy())
       if (!includeKnowledgePrivacy(includePrivacy)) return note
       const orgId = id.startsWith('project:') ? ctx.projects.project(id.slice('project:'.length))?.orgId : undefined
       return { ...note, privacyLabel: noteLabel(ctx.knowledge.privacy(), note, orgId) }
@@ -2137,18 +2199,30 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'knowledge.search': (projectId, request) => {
       if (!coordinatorKnowledge) throw new Error(NOT_FROM_A_DEVICE)
       const scope = projectScope(text(projectId, 'project'))
-      return ctx.knowledge.search(scope, text(request, 'query'), ctx.knowledge.privacyFilter(undefined))
+      return ctx.knowledge.search(scope, text(request, 'query'), knowledgeReadPolicy())
     },
     'knowledge.overview': scopeId => {
       const scope = text(scopeId, 'scope')
-      return coordinatorKnowledge && !ctx.knowledge.readableBy({ scopeId: scope, id: '' }, undefined) ? '' : ctx.knowledge.overview(scope)
+      return knowledgeReadPolicy()?.({ scopeId: scope, id: '' }) === false ? '' : ctx.knowledge.overview(scope)
     },
-    'knowledge.write': (scopeId, value) => ctx.knowledge.write(text(scopeId, 'scope'), {
-      ...(typeof field(value, 'id') === 'string' ? { id: field(value, 'id') as string } : {}),
-      title: text(field(value, 'title'), 'title'),
-      ...(typeof field(value, 'category') === 'string' ? { category: field(value, 'category') as string } : {}),
-      body: typeof field(value, 'body') === 'string' ? field(value, 'body') as string : '',
-    }),
+    'knowledge.write': (value, draft) => {
+      const scopeId = text(value, 'scope')
+      const id = typeof field(draft, 'id') === 'string' ? field(draft, 'id') as string : undefined
+      if (host.peer !== undefined && knowledgeReadPolicy()?.({ scopeId, id: id ?? '' }) === false) throw new Error('That note is gone.')
+      const revision = field(draft, 'expected')
+      let expected: { path: string; updatedAt: number } | undefined
+      if (revision !== undefined) {
+        const updatedAt = field(revision, 'updatedAt')
+        if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt)) throw new Error('Open the note again before saving.')
+        expected = { path: text(field(revision, 'path'), 'note path'), updatedAt }
+      }
+      return ctx.knowledge.write(scopeId, {
+        ...(id === undefined ? {} : { id }),
+        ...(expected === undefined ? {} : { expected }),
+        title: text(field(draft, 'title'), 'title'), body: text(field(draft, 'body'), 'body'),
+        ...(typeof field(draft, 'category') === 'string' ? { category: field(draft, 'category') as string } : {}),
+      }, 'person', Date.now(), true)
+    },
     'knowledge.privacy': () => ctx.knowledge.privacy(),
     // Window only (see `WINDOW_ONLY`): a label says where this computer's notes may go, so only the person at it sets one.
     'knowledge.setPrivacy': (target, label) => {
@@ -2156,12 +2230,25 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (kind !== 'scope' && kind !== 'note') throw new Error('Choose a knowledge scope or note.')
       return ctx.knowledge.setPrivacy({ kind, id: text(field(target, 'id'), kind) }, label)
     },
+    'knowledge.privateSync': value => {
+      requireWindowSetting()
+      return privateSyncView(text(value, 'scope'))
+    },
+    'knowledge.setPrivateSync': (value, ids) => {
+      requireWindowSetting()
+      return setPrivateSync(value, ids)
+    },
     'knowledge.accept': (scopeId, noteId, revision) => {
       if (!host.local || host.peer !== undefined) throw new Error(NOT_AT_THE_WINDOW)
       return ctx.knowledge.accept(text(scopeId, 'scope'), text(noteId, 'note'), text(revision, 'revision'))
     },
-    'knowledge.export': scopeId => ctx.knowledge.export(text(scopeId, 'scope'), coordinatorKnowledge ? ctx.knowledge.privacyFilter(undefined) : undefined),
-    'knowledge.remove': (scopeId, noteId) => ctx.knowledge.remove(text(scopeId, 'scope'), text(noteId, 'note')),
+    'knowledge.export': scopeId => ctx.knowledge.export(text(scopeId, 'scope'), knowledgeReadPolicy()),
+    'knowledge.remove': (value, noteId) => {
+      const scopeId = text(value, 'scope')
+      const id = text(noteId, 'note')
+      if (host.peer !== undefined && knowledgeReadPolicy()?.({ scopeId, id }) === false) throw new Error('That note is gone.')
+      ctx.knowledge.remove(scopeId, id)
+    },
     'knowledge.open': async scopeId => {
       if (!host.local || host.openFolder === undefined) throw new Error('Show the knowledge folder on the computer itself.')
       await host.openFolder(ctx.knowledge.path(text(scopeId, 'scope')))
@@ -2178,28 +2265,72 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     // How this client chooses folders: the native picker on the computer itself, a typed path elsewhere.
     'folders.info': () => ({ picker: host.local, home: homedir(), example: folderExample() }),
     // Knowledge sync: only a linked computer (or this computer's own window) may, never a paired phone.
-    'knowledge.sync.hello': () => {
+    'knowledge.sync.hello': (version, command, work) => {
       linkedOnly()
-      return { id: ctx.nodes.self().id, links: ctx.nodes.list().map(node => node.id), privacyLabels: KNOWLEDGE_LABELS_VERSION }
+      if (version === undefined && host.peer !== undefined && behind?.for.kind === 'sparky'
+        && ctx.knowledgeSync.isRecoveringLegacySync(host.peer)) throw new Error('This computer is finishing the knowledge sync.')
+      const hello = { id: ctx.nodes.self().id, links: ctx.nodes.list().map(node => node.id) }
+      if (version !== PRIVATE_SCOPE_SYNC_VERSION) return { ...hello, privacyLabels: KNOWLEDGE_LABELS_VERSION }
+      if (host.peer === undefined || behind?.for.kind !== 'sparky') throw new Error('Only linked Runtime sync can exchange Private copy status.')
+      // The existing link filter retains privacyLabels on restricted links. Only explicit v2
+      // requests get the expanded envelope, so old peers still receive the numeric label version.
+      const privacyLabels = { version: KNOWLEDGE_LABELS_VERSION, privateScopes: PRIVATE_SCOPE_SYNC_VERSION }
+      if (command === undefined) return { ...hello, privacyLabels: { ...privacyLabels,
+        removals: pendingPrivateRemovals(ctx.knowledge.syncDir, host.peer) } }
+      const request = privateRemoval(work)
+      if (request === undefined) throw new Error('Invalid Private copy removal request.')
+      const accepted = ctx.knowledgeSync.privateRemovalAction(host.peer, command, request)
+      return { ...hello, privacyLabels: { ...privacyLabels, accepted } }
     },
-    'knowledge.sync.entries': (scopeId, privacyLabels) => {
+    'knowledge.sync.entries': (value, privacyLabels, mode, probe) => {
       linkedOnly()
       const withLabels = privacyLabels === KNOWLEDGE_LABELS_VERSION
-      const { entries, scopeLabel } = ctx.knowledge.syncEntries(text(scopeId, 'scope'), withLabels)
+      const scopeId = text(value, 'scope')
+      if (withLabels && probe === PRIVATE_SCOPE_SYNC_VERSION && host.peer !== undefined && isPrivateProject(scopeId)) {
+        const remote = privateSyncAccess(mode)
+        if (remote === undefined) throw new Error('Invalid Private scope access.')
+        return ctx.knowledge.privateSyncPolicy(scopeId, host.peer, true, remote).access
+      }
+      const policy = knowledgeSyncPolicy(scopeId, withLabels ? mode : undefined)
+      if (policy?.access.mode === 'blocked') {
+        if (withLabels) {
+          if (mode === undefined && probe === undefined && host.peer !== undefined && behind?.for.kind === 'sparky'
+            && ctx.knowledge.syncPolicy(scopeId).scopeLabel === 'private') ctx.knowledgeSync.recoverLegacySync(host.peer)
+          throw new Error('This Private scope is not shared with this computer.')
+        }
+        return []
+      }
+      const { entries, scopeLabel } = ctx.knowledge.syncEntries(scopeId, withLabels, policy?.visible)
       return withLabels ? { entries, scopeLabel } : entries
     },
-    'knowledge.sync.read': (scopeId, ids, privacyLabels) => {
+    'knowledge.sync.read': (value, ids, privacyLabels, mode) => {
       linkedOnly()
-      return ctx.knowledge.syncRead(text(scopeId, 'scope'), Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [],
-        privacyLabels === KNOWLEDGE_LABELS_VERSION)
+      const scopeId = text(value, 'scope')
+      const withLabels = privacyLabels === KNOWLEDGE_LABELS_VERSION
+      const policy = knowledgeSyncPolicy(scopeId, withLabels ? mode : undefined)
+      if (policy?.access.mode === 'blocked') return []
+      const wanted = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string' && (policy?.visible(id) ?? true)) : []
+      return ctx.knowledge.syncRead(scopeId, wanted, withLabels)
     },
-    'knowledge.sync.apply': (scopeId, changes, privacyLabels, scopeLabel) => {
+    'knowledge.sync.apply': (value, changes, privacyLabels, scopeLabel, mode) => {
       linkedOnly()
       const peer = host.peer
       if (peer === undefined) throw new Error('Only a linked computer can send synced notes.')
+      const scopeId = text(value, 'scope')
+      const withLabels = privacyLabels === KNOWLEDGE_LABELS_VERSION
+      const policy = knowledgeSyncPolicy(scopeId, withLabels ? mode : undefined)
+      if (policy?.access.mode === 'blocked') return
       const name = ctx.nodes.list().find(node => node.id === peer)?.name
-      const labels = privacyLabels === KNOWLEDGE_LABELS_VERSION ? { scopeLabel: readSyncLabel(scopeLabel) } : undefined
-      ctx.knowledge.syncApply(text(scopeId, 'scope'), (Array.isArray(changes) ? changes : []).flatMap(change => {
+        ?? ownedListeners.get(ctx.root)?.peers().find(node => node.id === peer)?.name
+      const labels = withLabels ? { scopeLabel: readSyncLabel(scopeLabel === null && mode !== undefined ? undefined : scopeLabel) } : undefined
+      const access = policy?.access
+      const chosen = privateSyncAccess(mode)
+      const receiveOffer = access?.mode === 'copy' ? access.offer : undefined
+      if (isPrivateProject(scopeId) && labels?.scopeLabel === 'private' && receiveOffer === undefined
+        && !(access?.mode === 'chosen' && chosen?.mode === 'copy')) return
+      if (receiveOffer !== undefined && ctx.knowledge.syncPolicy(scopeId).scopeLabel !== 'private'
+        && labels?.scopeLabel !== 'private') throw new Error('Private scope sharing requires a Private label.')
+      ctx.knowledge.syncApply(scopeId, (Array.isArray(changes) ? changes : []).flatMap(change => {
         const id = field(change, 'id')
         if (typeof id !== 'string') return []
         const path = field(change, 'path')
@@ -2207,7 +2338,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         const noteLabel = labels === undefined ? undefined : readSyncLabel(field(change, 'noteLabel'))
         return [{ id, ...(typeof path === 'string' ? { path } : {}), ...(typeof content === 'string' ? { content } : {}),
           ...(field(change, 'deleted') === true ? { deleted: true } : {}), ...(noteLabel === undefined ? {} : { noteLabel }) }]
-      }), { id: peer, ...(name === undefined ? {} : { name }) }, labels)
+      }), { id: peer, ...(name === undefined ? {} : { name }) }, labels, policy === undefined ? undefined
+        : { visible: policy.visible, receiveOffer })
     },
     'knowledge.sync.now': async () => {
       linkedOnly()
@@ -2426,6 +2558,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return ctx.knowledgeSync.unlinkCleanup(text(nodeId, 'computer'), text(revision, 'cleanup revision'))
     },
     'nodes.call': (nodeId, method, args) => {
+      if (nodeId === '' && (method === 'knowledge.privateSync' || method === 'knowledge.setPrivateSync')) {
+        requireWindowSetting()
+        const [scopeId, ids] = Array.isArray(args) ? args : []
+        return method === 'knowledge.privateSync' ? privateSyncView(text(scopeId, 'scope')) : setPrivateSync(scopeId, ids)
+      }
       if (method === 'projects.adopt' && Array.isArray(args)) {
         const id = field(args[0], 'id')
         if (typeof id === 'string' && ctx.projects.isLocalOnly?.(id)) throw new Error('Custom boards stay on this computer.')

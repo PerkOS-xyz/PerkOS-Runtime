@@ -8,6 +8,7 @@ import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { hashOf, Knowledge, syncPath } from '../src/main/core/knowledge'
+import { PRIVATE_SCOPE_SYNC_VERSION, pendingPrivateRemovals } from '../src/main/core/knowledge-privacy'
 import { KnowledgeSync, pruneKnowledgeSyncObjects } from '../src/main/core/knowledge-sync'
 import { KNOWLEDGE_LABELS_VERSION, mergeNote, planSync, type SyncEntry } from '../src/main/core/knowledge/sync'
 import { Log } from '../src/main/core/log'
@@ -18,8 +19,9 @@ import { sharedData } from './shared-data'
 import { Secrets } from '../src/main/core/secrets'
 import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
-import type { NodeUnlinkCleanup } from '../src/shared/contract'
-import { BY_ITSELF } from '../src/shared/initiator'
+import { LINK_ACTIONS, type LinkPermission, type NodeUnlinkCleanup } from '../src/shared/contract'
+import { linkCall, linkGrants } from '../src/main/link-permission'
+import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { businessScope } from '../src/shared/knowledge-privacy'
 
 vi.mock('node:fs', async importOriginal => {
@@ -61,7 +63,7 @@ describe('deciding each note', () => {
 interface Machine { ctx: Context; dataDir: string; remote?: RemoteAccess; port: number }
 const machines: Machine[] = []
 
-async function machine(serve: boolean): Promise<Machine> {
+async function machine(serve: boolean, useSocket = true): Promise<Machine> {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-ksync-'))
   const ctx = new Context()
   await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
@@ -73,7 +75,7 @@ async function machine(serve: boolean): Promise<Machine> {
   await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
   await ctx.plugin(Log, { dataDir })
   await ctx.plugin(KnowledgeSync)
-  const made: Machine = { ctx, dataDir, port: await freePort() }
+  const made: Machine = { ctx, dataDir, port: useSocket ? await freePort() : 0 }
   if (serve) {
     made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: made.port })
     await made.remote.enable()
@@ -88,17 +90,58 @@ async function until(check: () => boolean): Promise<void> {
 }
 
 /** A laptop linked to a home node, with the automatic syncs settled. */
-async function pair(): Promise<{ laptop: Machine; home: Machine; homeId: string }> {
+async function pair(laptopServes = false): Promise<{ laptop: Machine; home: Machine; homeId: string }> {
   const home = await machine(true)
-  const laptop = await machine(false)
+  const laptop = await machine(laptopServes)
   const node = await linkComputers(laptop.ctx.nodes, home.remote!)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   await laptop.ctx.knowledgeSync.sync(node.id)
   return { laptop, home, homeId: node.id }
 }
 
+/** Exercise dispatch and link filtering with isolated runtimes and an in-process transport. */
+async function inProcessPair() {
+  const [laptop, home] = await Promise.all([machine(false, false), machine(false, false)])
+  const laptopId = 'fixture-a'
+  const homeId = 'fixture-b'
+  const full: LinkPermission = { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], givenAt: Date.now(), givenBy: 'fixture', completed: 0 }
+  let homeGrant = full
+  const wire = (from: Machine, id: string, to: Machine, peer: string, permission: () => LinkPermission, incoming: () => LinkPermission) => {
+    const self = { ...from.ctx.nodes.self(), id, name: id }
+    vi.spyOn(from.ctx.nodes, 'self').mockReturnValue(self)
+    vi.spyOn(from.ctx.nodes, 'list').mockReturnValue([{ id: peer, name: peer, url: '', state: 'online', linkedAt: 0, queued: [] }])
+    vi.spyOn(from.ctx.nodes, 'hasOutgoingLink').mockImplementation(nodeId => nodeId === peer)
+    linkGrants.set(from.ctx.root, nodeId => nodeId === peer ? incoming() : undefined)
+    const deliver: typeof from.ctx.nodes.call = async (nodeId, method, args, asking) => {
+      if (nodeId !== peer) throw new Error('Unknown fixture computer.')
+      const rule = linkCall(to.ctx, permission(), method, args)
+      if (!rule.allowed) throw new Error(`This computer is not allowed to ${rule.action} here.`)
+      const api = createApi(to.ctx, { local: false, peer: id, asking, pickFolder: async () => undefined, openExternal: async () => undefined })
+      const handler = api.handlers[method]
+      if (handler === undefined) throw new Error(`Unknown call ${method}.`)
+      const result = await handler(...args)
+      return (rule.filter === undefined ? result : rule.filter(result)) ?? null
+    }
+    vi.spyOn(from.ctx.nodes, 'sharingFrom').mockImplementation(nodeId => {
+      const { agents, projects } = permission()
+      return nodeId === peer ? { agents, projects, syncWrites: permission() === full } : undefined
+    })
+    const calls = vi.spyOn(from.ctx.nodes, 'call').mockImplementation(deliver)
+    return { calls, deliver }
+  }
+  const laptopLink = wire(laptop, laptopId, home, homeId, () => homeGrant, () => full)
+  wire(home, homeId, laptop, laptopId, () => full, () => homeGrant)
+  return { laptop, home, laptopId, homeId, laptopLink, restrictHome: () => { homeGrant = { ...full, agents: [], projects: [], may: ['see state'] } } }
+}
+
+function fixtureProject(owner: Machine, other: Machine): string {
+  const project = owner.ctx.projects.create({ name: 'Fixture project', orgId: owner.ctx.orgs.defaultOrg().id })
+  other.ctx.projects.adopt({ id: project.id, name: project.name })
+  return `project:${project.id}`
+}
+
 const titles = (m: Machine, scopeId: string): string[] => m.ctx.knowledge.notes(scopeId).map(note => note.title).sort()
-const desktop = (m: Machine) => createApi(m.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+const desktop = (m: Machine) => createApi(m.ctx, { local: true, ...(m.remote === undefined ? {} : { remote: m.remote }), pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
 const bodyOf = (m: Machine, scopeId: string, title: string): string => {
   const note = m.ctx.knowledge.notes(scopeId).find(each => each.title === title)
   return note === undefined ? '' : m.ctx.knowledge.read(scopeId, note.id).body
@@ -128,7 +171,463 @@ afterEach(async () => {
   vi.restoreAllMocks()
 })
 
+describe('bounded Private project repair (in-process links)', () => {
+  it('cancels an advertised, unclaimed removal on reselect and rejects its generation', async () => {
+    const { laptop, home, laptopId, homeId, laptopLink } = await inProcessPair()
+    const scope = fixtureProject(home, laptop)
+    const owner = desktop(home)
+    const select = (ids: string[]) => owner['nodes.call']?.('', 'knowledge.setPrivateSync', [scope, ids])
+    const note = home.ctx.knowledge.write(scope, { title: 'Transferred', body: 'Original instructions.' })
+    const local = laptop.ctx.knowledge.write(scope, { title: 'Local instructions', body: 'Stay here.' })
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
+    const recipientBusiness = businessScope(laptop.ctx.projects.project(scope.slice('project:'.length))!.orgId)
+    laptop.ctx.knowledge.setPrivacy({ kind: 'scope', id: recipientBusiness }, 'private')
+    await expect(laptop.ctx.nodes.call(homeId, 'knowledge.notes', [scope], AT_THE_WINDOW)).resolves.toEqual([])
+    await expect(laptop.ctx.nodes.call(homeId, 'knowledge.read', [scope, note.id], AT_THE_WINDOW)).rejects.toThrow('gone')
+    await expect(laptop.ctx.nodes.call(homeId, 'knowledge.overview', [scope], AT_THE_WINDOW)).resolves.toBe('')
+    await expect(laptop.ctx.nodes.call(homeId, 'knowledge.export', [scope], AT_THE_WINDOW)).resolves.not.toContain(note.title)
+    select([laptopId])
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(laptop, scope)).toEqual([local.title, note.title])
+    expect(titles(home, scope)).toEqual([note.title])
+    expect(home.ctx.knowledge.privateScopeSync(scope).copies).toEqual({})
+    laptop.ctx.knowledge.setPrivacy({ kind: 'scope', id: recipientBusiness }, 'open')
+    expect(laptop.ctx.knowledge.privacy().scopes[scope]).toBe('private')
+    expect(laptop.ctx.knowledge.privacyFilter(undefined)(note)).toBe(false)
+    laptop.ctx.knowledge.write(scope, { id: note.id, title: note.title, body: 'Unsynced edits.' })
+
+    select([])
+    const [stale] = pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)
+    expect(stale).toBeDefined()
+    const call = laptopLink.deliver
+    laptopLink.calls.mockImplementation(async (id, method, args, asking) => {
+      const result = await call(id, method, args, asking)
+      if (method === 'knowledge.sync.hello' && args.length === 1) select([laptopId])
+      return result
+    })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(bodyOf(laptop, scope, note.title)).toBe('Unsynced edits.\n')
+    expect(pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)).toEqual([])
+    select([])
+    const [current] = pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)
+    expect(current?.offer).toBe(stale?.offer)
+    expect(current?.generation).not.toBe(stale?.generation)
+    for (const action of ['claim', 'acknowledge']) {
+      await expect(call(homeId, 'knowledge.sync.hello', [PRIVATE_SCOPE_SYNC_VERSION, action, stale], BY_ITSELF))
+        .resolves.toMatchObject({ privacyLabels: { accepted: false } })
+    }
+    await expect(call(homeId, 'knowledge.sync.hello', [PRIVATE_SCOPE_SYNC_VERSION, 'acknowledge', current], BY_ITSELF))
+      .resolves.toMatchObject({ privacyLabels: { accepted: false } })
+    expect(pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)).toEqual([current])
+  })
+
+  it('queues a selection after claim, retries a lost acknowledgement, and rejects old work after reauthorization', async () => {
+    const { laptop, home, laptopId, homeId, laptopLink } = await inProcessPair()
+    const scope = fixtureProject(home, laptop)
+    const note = home.ctx.knowledge.write(scope, { title: 'Transferred', body: 'Keep on owner.' })
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
+    const owner = desktop(home)
+    const select = (ids: string[]) => owner['nodes.call']?.('', 'knowledge.setPrivateSync', [scope, ids])
+    select([laptopId])
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    select([])
+    const [work] = pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)
+    const call = laptopLink.deliver
+    const interrupted = laptopLink.calls.mockImplementation(async (id, method, args, asking) => {
+      if (method === 'knowledge.sync.hello' && args[1] === 'acknowledge') throw new Error('Lost acknowledgement.')
+      const result = await call(id, method, args, asking)
+      if (method === 'knowledge.sync.hello' && args[1] === 'claim') {
+        expect(select([laptopId])).toMatchObject({ revoked: [{ pending: true, queued: true }] })
+        expect(home.ctx.knowledge.privateSyncPolicy(scope, laptopId, true).access.mode).toBe('blocked')
+      }
+      return result
+    })
+    await expect(laptop.ctx.knowledgeSync.sync(homeId)).rejects.toThrow('Lost acknowledgement.')
+    expect(titles(laptop, scope)).toEqual([])
+    expect(pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)).toEqual([work])
+    interrupted.mockImplementation(call)
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(laptop, scope)).toEqual([note.title])
+    expect(pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)).toEqual([])
+    expect(home.ctx.knowledge.privateSyncPolicy(scope, laptopId, true).access).toEqual({ mode: 'chosen', offer: 2 })
+    const request = (action: string, item: unknown) => home.ctx.nodes.call(laptopId, 'knowledge.sync.hello', [PRIVATE_SCOPE_SYNC_VERSION, action, item], BY_ITSELF)
+    await expect(request('remove', work)).resolves.toMatchObject({ privacyLabels: { accepted: false } })
+    await expect(request('remove', { ...work, generation: '00000000-0000-0000-0000-000000000002' }))
+      .resolves.toMatchObject({ privacyLabels: { accepted: false } })
+    const delayed = { id: 'delayed', path: 'Delayed.md', content: '---\nperkos-id: delayed\n---\nDelayed instructions.\n' }
+    await expect(home.ctx.nodes.call(laptopId, 'knowledge.sync.apply',
+      [scope, [delayed], KNOWLEDGE_LABELS_VERSION, 'private', { mode: 'chosen', offer: 1 }], BY_ITSELF)).rejects.toThrow('not shared')
+    expect(titles(laptop, scope)).toEqual([note.title])
+  })
+
+  it('removes every cached Private revision before acknowledgement and preserves shared objects', async () => {
+    const { laptop, home, laptopId, homeId } = await inProcessPair()
+    const scope = fixtureProject(home, laptop)
+    const openScope = fixtureProject(home, laptop)
+    const draft = { id: 'note-cache', title: 'Controlled cache fixture', body: 'Older revision.' }
+    const timestamp = Date.UTC(2026, 11, 2)
+    const note = home.ctx.knowledge.write(scope, draft, 'person', timestamp)
+    home.ctx.knowledge.write(openScope, draft, 'person', timestamp)
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
+    const owner = desktop(home)
+    const select = (ids: string[]) => owner['nodes.call']?.('', 'knowledge.setPrivateSync', [scope, ids])
+    const sync = () => laptop.ctx.knowledgeSync.sync(homeId)
+    const syncDir = laptop.ctx.knowledge.syncDir
+    const privateObjects = join(syncDir, 'private-history', hashOf(homeId), encodeURIComponent(scope))
+    const object = (dir: string, hash: string) => join(dir, hash.slice(0, 2), hash)
+    const latestHash = () => home.ctx.knowledge.syncEntries(scope).entries.find(entry => entry.id === note.id)!.hash
+    const oldHash = latestHash()
+    select([laptopId])
+    await sync()
+    const shared = object(join(syncDir, 'objects'), oldHash)
+    expect(readFileSync(shared, 'utf8')).toContain('Older revision.')
+    expect(readFileSync(object(privateObjects, oldHash), 'utf8')).toContain('Older revision.')
+
+    home.ctx.knowledge.write(scope, { ...draft, body: 'Current private revision.' }, 'person', timestamp + 1000)
+    const newHash = latestHash()
+    await sync()
+    expect(readFileSync(object(privateObjects, newHash), 'utf8')).toContain('Current private revision.')
+    expect(existsSync(object(join(syncDir, 'objects'), newHash))).toBe(false)
+
+    select([])
+    const [work] = pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)
+    const remove = vi.mocked(rmSync)
+    const removeFile = remove.getMockImplementation()!
+    remove.mockImplementation((path, options) => {
+      if (path === privateObjects) throw new Error('Cannot clear the Private merge history.')
+      removeFile(path, options)
+    })
+    try {
+      await expect(sync()).rejects.toThrow('Cannot clear the Private merge history.')
+      expect(pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)).toEqual([work])
+      expect(laptop.ctx.knowledge.privateScopeSync(scope).removed[homeId]).toBeUndefined()
+      expect(existsSync(object(privateObjects, oldHash))).toBe(true)
+      expect(existsSync(object(privateObjects, newHash))).toBe(true)
+    } finally {
+      remove.mockImplementation(removeFile)
+    }
+
+    await sync()
+    expect(pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)).toEqual([])
+    expect(laptop.ctx.knowledge.privateScopeSync(scope).removed[homeId]).toMatchObject({ offer: work?.offer })
+    expect(existsSync(privateObjects)).toBe(false)
+    expect(readFileSync(shared, 'utf8')).toContain('Older revision.')
+    expect(titles(laptop, scope)).toEqual([])
+    expect(bodyOf(laptop, openScope, note.title)).toBe('Older revision.\n')
+  })
+
+  it('revokes the received file, interrupted install and overflow trash while preserving a locally regenerated Learned note', async () => {
+    const { laptop, home, laptopId, homeId, restrictHome } = await inProcessPair()
+    const scope = fixtureProject(home, laptop)
+    const draft = { id: 'task-fixture', category: 'Learned', title: 'Fixture approval', body: 'Transferred result.' }
+    const learned = home.ctx.knowledge.write(scope, draft, 'task:fixture')
+    const editable = home.ctx.knowledge.write(scope, { title: 'Transfer to edit', body: 'Original.' })
+    const installing = home.ctx.knowledge.write(scope, { title: 'Interrupted install', body: 'Transferred bytes.' })
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
+    const owner = desktop(home)
+    owner['nodes.call']?.('', 'knowledge.setPrivateSync', [scope, [laptopId]])
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    const copied = laptop.ctx.knowledge.read(scope, learned.id)
+    laptop.ctx.knowledge.remove(scope, learned.id)
+    const oldTrash = join(laptop.ctx.knowledge.dir, '.trash', copied.path)
+    const trash = join(oldTrash, '..')
+    const overflow = join(trash, 'zz-transfer.md')
+    renameSync(oldTrash, overflow)
+    const installed = join(laptop.ctx.knowledge.dir, installing.path)
+    const temporary = join(installed, '..', '.perkos-00000000-0000-0000-0000-000000000004.tmp')
+    const unrelated = join(installed, '..', '.perkos-00000000-0000-0000-0000-000000000005.tmp')
+    renameSync(installed, temporary)
+    writeFileSync(unrelated, 'Untracked local bytes.\n')
+    for (let i = 0; i < 2000; i++) writeFileSync(join(trash, `a-${i}.md`), 'Unrelated fixture.\n')
+    const local = laptop.ctx.knowledge.write(scope, { ...draft, body: 'Locally generated result.' }, 'task:fixture', copied.updatedAt + 1000)
+    const edited = laptop.ctx.knowledge.write(scope, { id: editable.id, title: 'Renamed edit', body: 'Edited transfer.' })
+    owner['nodes.call']?.('', 'knowledge.setPrivateSync', [scope, []])
+    restrictHome()
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(existsSync(overflow)).toBe(false)
+    expect(existsSync(temporary)).toBe(false)
+    expect(readFileSync(unrelated, 'utf8')).toBe('Untracked local bytes.\n')
+    expect(existsSync(join(trash, 'a-1999.md'))).toBe(true)
+    expect(bodyOf(laptop, scope, local.title)).toBe('Locally generated result.\n')
+    expect(() => desktop(laptop)['knowledge.write']?.(scope, { ...draft, expected: { path: copied.path, updatedAt: copied.updatedAt } }))
+      .toThrow('changed')
+    expect(titles(laptop, scope)).toEqual([local.title])
+    expect(() => desktop(laptop)['knowledge.write']?.(scope, { id: edited.id, title: edited.title, body: 'Stale draft.' })).toThrow('gone')
+    expect(titles(home, scope)).toEqual([learned.title, installing.title, editable.title])
+    expect(pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)).toEqual([])
+  })
+
+  it('keeps a source-initiated claim pending after a partial file removal and finishes on retry', async () => {
+    const { laptop, home, laptopId, homeId, laptopLink, restrictHome } = await inProcessPair()
+    const scope = fixtureProject(laptop, home)
+    const first = laptop.ctx.knowledge.write(scope, { title: 'First transfer', body: 'Owner retains this.' })
+    const second = laptop.ctx.knowledge.write(scope, { title: 'Second transfer', body: 'Owner retains this too.' })
+    laptop.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
+    const owner = desktop(laptop)
+    owner['nodes.call']?.('', 'knowledge.setPrivateSync', [scope, [homeId]])
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(home, scope)).toEqual([first.title, second.title])
+    const transferred = new Map([first, second].map(note => [join(home.ctx.knowledge.dir, home.ctx.knowledge.read(scope, note.id).path), note.title]))
+    let removedTitle: string | undefined
+    owner['nodes.call']?.('', 'knowledge.setPrivateSync', [scope, []])
+    const [work] = pendingPrivateRemovals(laptop.ctx.knowledge.syncDir, homeId)
+    restrictHome()
+    laptopLink.calls.mockImplementation(async (id, method, args, asking) => {
+      if (method === 'knowledge.sync.hello' && args[1] === 'remove') {
+        const mismatch = { ...work, generation: '00000000-0000-0000-0000-000000000003' }
+        await expect(laptopLink.deliver(id, method, [PRIVATE_SCOPE_SYNC_VERSION, 'remove', mismatch], asking))
+          .resolves.toMatchObject({ privacyLabels: { accepted: false } })
+      }
+      return laptopLink.deliver(id, method, args, asking)
+    })
+    const remove = vi.mocked(rmSync)
+    const original = remove.getMockImplementation()!
+    remove.mockImplementation((file, options) => {
+      const title = typeof file === 'string' ? transferred.get(file) : undefined
+      if (title !== undefined) {
+        if (removedTitle !== undefined) throw new Error('Fixture interruption.')
+        removedTitle = title
+      }
+      original(file, options)
+    })
+    try {
+      await expect(laptop.ctx.knowledgeSync.sync(homeId)).rejects.toThrow('Fixture interruption.')
+      expect(titles(home, scope)).toEqual([first.title, second.title].filter(title => title !== removedTitle))
+      expect(laptop.ctx.knowledge.privateScopeSync(scope).revoked[homeId]).toMatchObject({ pending: true, claimed: true })
+      expect(home.ctx.knowledge.privateScopeSync(scope).incoming[laptopId]).toMatchObject({ offer: work?.offer, generation: work?.generation })
+    } finally {
+      remove.mockImplementation(original)
+    }
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(home, scope)).toEqual([])
+    expect(titles(laptop, scope)).toEqual([first.title, second.title])
+    expect(pendingPrivateRemovals(laptop.ctx.knowledge.syncDir, homeId)).toEqual([])
+  })
+
+  it('keeps Private Global local and accepts previous-version calls through to an Open project', async () => {
+    const { laptop, home, laptopId, homeId, laptopLink } = await inProcessPair()
+    const global = home.ctx.knowledge.write('global', { title: 'Global fixture', body: 'Previously Open.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: 'global' }, 'private')
+    const owner = desktop(home)
+    expect(() => owner['nodes.call']?.('', 'knowledge.setPrivateSync', ['global', [laptopId]])).toThrow()
+    expect(() => owner['nodes.call']?.('', 'knowledge.setPrivateSync', ['global', []])).toThrow('Only projects')
+    expect(home.ctx.knowledge.privateScopeSync('global').copies).toEqual({})
+    await expect(laptop.ctx.nodes.call(homeId, 'knowledge.sync.entries', ['global', KNOWLEDGE_LABELS_VERSION], BY_ITSELF))
+      .resolves.toEqual({ scopeLabel: 'private', entries: [{ id: global.id, path: '', hash: '', discarded: true }] })
+    await expect(laptop.ctx.nodes.call(homeId, 'knowledge.sync.read', ['global', [global.id], KNOWLEDGE_LABELS_VERSION], BY_ITSELF)).resolves.toEqual([])
+    const scope = fixtureProject(home, laptop)
+    const projectNote = home.ctx.knowledge.write(scope, { title: 'Open project note', body: 'Still available.' })
+    const call = laptopLink.deliver
+    laptopLink.calls.mockImplementation((id, method, args, asking) =>
+      call(id, method, method === 'knowledge.sync.hello' ? [] : args, asking))
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(laptop, scope)).toEqual([projectNote.title])
+    expect(titles(laptop, 'global')).toEqual([global.title])
+    const peer = createApi(home.ctx, { local: false, peer: laptopId, asking: BY_ITSELF, pickFolder: async () => undefined, openExternal: async () => undefined })
+    expect(() => peer.handlers['nodes.call']?.('', 'knowledge.setPrivateSync', [scope, []])).toThrow()
+  })
+})
+
 describe('knowledge between two nodes', () => {
+  it('recovers Open scopes after a lower-ID v1 peer is denied a Private manifest', async () => {
+    const [first, second] = await Promise.all([machine(true), machine(true)])
+    const [legacy, upgraded] = first.ctx.nodes.self().id < second.ctx.nodes.self().id
+      ? [first, second] as const : [second, first] as const
+    const legacyId = legacy.ctx.nodes.self().id
+    const upgradedId = upgraded.ctx.nodes.self().id
+    const legacyCall = (method: string, args: unknown[]) => legacy.ctx.nodes.call(upgradedId, method, args, BY_ITSELF)
+    // The old initiator is exercised below with its exact v1 calls over paired sockets.
+    vi.spyOn(legacy.ctx.knowledgeSync, 'sync').mockResolvedValue([])
+    await linkComputers(legacy.ctx.nodes, upgraded.remote!)
+    await until(() => legacy.ctx.nodes.list().some(node => node.id === upgradedId && node.state === 'online'))
+
+    const privateScope = fixtureProject(upgraded, legacy)
+    const openScope = fixtureProject(upgraded, legacy)
+    const privateNote = upgraded.ctx.knowledge.write(privateScope, { title: 'Unshared notes', body: 'Synthetic Private text.' })
+    const oldEditorNote = legacy.ctx.knowledge.write(privateScope, { title: 'Old editor work', body: 'Independent legacy text.' })
+    const note = upgraded.ctx.knowledge.write(openScope, { title: 'Open guide', body: 'First paragraph.\n\nLast paragraph.' })
+    upgraded.ctx.knowledge.setPrivacy({ kind: 'scope', id: privateScope }, 'private')
+    const scopeOrder = legacy.ctx.projects.list().map(project => `project:${project.id}`)
+    expect(scopeOrder).toEqual([privateScope, openScope])
+
+    const requestPrivate = () => legacyCall('knowledge.sync.entries', [privateScope, KNOWLEDGE_LABELS_VERSION])
+    await expect(requestPrivate()).rejects.toThrow('not shared')
+    expect(upgraded.ctx.knowledgeSync.isRecoveringLegacySync(legacyId)).toBe(false)
+
+    let releaseFailure = () => {}
+    const firstAttempt = new Promise<void>(resolve => { releaseFailure = resolve })
+    let attempts = 0
+    const call = upgraded.ctx.nodes.call.bind(upgraded.ctx.nodes)
+    vi.spyOn(upgraded.ctx.nodes, 'call').mockImplementation(async (id, method, args, asking) => {
+      if (id === legacyId && method === 'knowledge.sync.hello') return call(id, method, [], asking)
+      if (id === legacyId && method === 'projects.list' && ++attempts === 1) {
+        await firstAttempt
+        throw new Error('Controlled outbound failure')
+      }
+      return call(id, method, args, asking)
+    })
+    await linkComputers(upgraded.ctx.nodes, legacy.remote!)
+    await until(() => upgraded.ctx.nodes.list().some(node => node.id === legacyId && node.state === 'online'))
+    await expect(upgraded.ctx.knowledgeSync.sync(legacyId)).resolves.toEqual([])
+    expect(attempts).toBe(0)
+    await expect(legacy.ctx.nodes.call(upgradedId, 'knowledge.sync.entries',
+      [privateScope, KNOWLEDGE_LABELS_VERSION], AT_THE_WINDOW)).rejects.toThrow('not shared')
+    expect(upgraded.ctx.knowledgeSync.isRecoveringLegacySync(legacyId)).toBe(false)
+
+    const legacyPass = async () => {
+      await expect(legacyCall('knowledge.sync.hello', [])).resolves.toMatchObject({
+        id: upgradedId, links: expect.arrayContaining([legacyId]), privacyLabels: KNOWLEDGE_LABELS_VERSION,
+      })
+      for (const scope of ['global', ...scopeOrder]) await legacyCall('knowledge.sync.entries', [scope, KNOWLEDGE_LABELS_VERSION])
+    }
+    await expect(legacyPass()).rejects.toThrow('not shared')
+    try {
+      await until(() => attempts === 1)
+      await expect(legacyCall('knowledge.sync.hello', [])).rejects.toThrow('finishing the knowledge sync')
+      await expect(requestPrivate()).rejects.toThrow('not shared')
+      expect(titles(legacy, openScope)).toEqual([])
+    } finally {
+      releaseFailure()
+    }
+    await until(() => !upgraded.ctx.knowledgeSync.isRecoveringLegacySync(legacyId))
+
+    await expect(legacyPass()).rejects.toThrow('not shared')
+    await until(() => !upgraded.ctx.knowledgeSync.isRecoveringLegacySync(legacyId) && titles(legacy, openScope).length === 1)
+    const edit = (machine: Machine, original: string, replacement: string) => {
+      const copy = machine.ctx.knowledge.read(openScope, note.id)
+      const path = join(machine.ctx.knowledge.dir, copy.path)
+      writeFileSync(path, readFileSync(path, 'utf8').replace(original, replacement))
+    }
+    edit(legacy, 'First paragraph.', 'Old editor changed the first paragraph.')
+    edit(upgraded, 'Last paragraph.', 'The upgraded editor changed the last paragraph.')
+    await expect(legacyPass()).rejects.toThrow('not shared')
+    await until(() => !upgraded.ctx.knowledgeSync.isRecoveringLegacySync(legacyId))
+    const merged = 'Old editor changed the first paragraph.\n\nThe upgraded editor changed the last paragraph.\n'
+    for (const machine of [legacy, upgraded]) {
+      expect(titles(machine, openScope)).toEqual([note.title])
+      expect(bodyOf(machine, openScope, note.title)).toBe(merged)
+    }
+    await expect(legacyCall('knowledge.sync.read', [privateScope, [privateNote.id], KNOWLEDGE_LABELS_VERSION])).resolves.toEqual([])
+    expect(titles(legacy, privateScope)).toEqual([oldEditorNote.title])
+    expect(titles(upgraded, privateScope)).toEqual([privateNote.title])
+  })
+
+  it('syncs a Private scope only to chosen computers and removes the copy on the next sync', async () => {
+    const { laptop, home, homeId } = await pair(true)
+    const other = await machine(false)
+    await linkComputers(other.ctx.nodes, home.remote!)
+    await until(() => other.ctx.nodes.list()[0]?.state === 'online')
+    const laptopId = laptop.ctx.nodes.self().id
+    const owner = desktop(home)
+    const recipient = desktop(laptop)
+    const orgId = home.ctx.orgs.defaultOrg().id
+    const project = home.ctx.projects.create({ name: 'Shared project', orgId })
+    laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+    other.ctx.projects.adopt({ id: project.id, name: project.name })
+    const scope = `project:${project.id}`
+    const note = home.ctx.knowledge.write(scope, { title: 'Private runbook', body: 'Scope shared by invitation.' })
+    home.ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'trusted')
+    const homeNote = home.ctx.knowledge.write(scope, { title: 'Private checklist', body: 'Another shared note.' })
+    const local = laptop.ctx.knowledge.write(scope, { title: 'Local note', body: 'This note was created on the laptop.' })
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
+    const global = home.ctx.knowledge.write('global', { title: 'Private Global fixture', body: 'This stays on the owner.' })
+    owner['knowledge.setPrivacy']?.({ kind: 'note', id: global.id }, 'private')
+    const peerRead = (machine: Machine, method: string, ...args: unknown[]) => machine.ctx.nodes.call(homeId, method, args, AT_THE_WINDOW)
+
+    expect(owner['knowledge.privateSync']?.(scope)).toMatchObject({ computers: expect.arrayContaining([
+      expect.objectContaining({ id: laptopId, chosen: false }), expect.objectContaining({ id: other.ctx.nodes.self().id, chosen: false }),
+    ]) })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(laptop, scope)).toEqual([local.title])
+    owner['knowledge.setPrivateSync']?.(scope, [laptopId])
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    await other.ctx.knowledgeSync.sync(homeId)
+    expect(titles(laptop, scope)).toEqual([local.title, homeNote.title, note.title])
+    expect(laptop.ctx.knowledge.privacy().scopes[scope]).toBe('private')
+    expect(laptop.ctx.knowledge.privacy().notes[note.id]).toBe('trusted')
+    expect(titles(other, scope)).toEqual([])
+    await expect(peerRead(other, 'knowledge.scopes')).resolves.not.toContainEqual(expect.objectContaining({ id: scope }))
+    await expect(peerRead(other, 'knowledge.notes', scope)).resolves.toEqual([])
+    await expect(peerRead(other, 'knowledge.read', scope, note.id)).rejects.toThrow('gone')
+    await expect(peerRead(other, 'knowledge.overview', scope)).resolves.toBe('')
+    await expect(peerRead(other, 'knowledge.export', scope)).resolves.not.toContain(note.title)
+    await expect(peerRead(laptop, 'knowledge.read', scope, note.id)).resolves.toMatchObject({ id: note.id, title: note.title })
+    await expect(peerRead(laptop, 'knowledge.export', scope)).resolves.toContain(note.title)
+    await expect(peerRead(laptop, 'knowledge.read', 'global', global.id)).rejects.toThrow('gone')
+    await expect(other.ctx.nodes.call(homeId, 'knowledge.sync.entries', [scope, KNOWLEDGE_LABELS_VERSION, { mode: 'open' }], BY_ITSELF))
+      .rejects.toThrow('not shared')
+    // An inbound offer can establish receive-only access, which returns no local content.
+    await expect(other.ctx.nodes.call(homeId, 'knowledge.sync.read', [scope, [note.id], KNOWLEDGE_LABELS_VERSION, { mode: 'chosen', offer: 1 }], BY_ITSELF))
+      .resolves.toEqual([])
+    const replica = await linkComputers(other.ctx.nodes, laptop.remote!)
+    await until(() => other.ctx.nodes.list().find(node => node.id === replica.id)?.state === 'online')
+    await other.ctx.knowledgeSync.sync(laptopId)
+    expect(titles(other, scope)).toEqual([])
+    await expect(other.ctx.nodes.call(laptopId, 'knowledge.sync.hello', [PRIVATE_SCOPE_SYNC_VERSION, 'remove',
+      { scopeId: scope, offer: 1, generation: '00000000-0000-0000-0000-000000000001' }], BY_ITSELF))
+      .resolves.toMatchObject({ privacyLabels: { accepted: false } })
+    expect(titles(laptop, scope)).toContain(note.title)
+
+    const copy = laptop.ctx.knowledge.read(scope, note.id)
+    laptop.ctx.knowledge.accept(scope, note.id, copy.review!.pendingRevision!)
+    laptop.ctx.knowledge.write(scope, { id: note.id, title: 'Edited copy', body: 'Changed on the chosen computer.' })
+    laptop.ctx.knowledge.remove(scope, homeNote.id)
+    const trash = join(laptop.ctx.knowledge.dir, '.trash', homeNote.path)
+    expect(existsSync(trash)).toBe(true)
+    expect(owner['knowledge.setPrivateSync']?.(scope, [])).toMatchObject({ revoked: [{ id: laptopId, pending: true }] })
+    await expect(peerRead(laptop, 'knowledge.read', scope, note.id)).rejects.toThrow('gone')
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(laptop, scope)).toEqual([local.title])
+    expect(existsSync(trash)).toBe(false)
+    expect(titles(home, scope)).toEqual([homeNote.title, note.title])
+    expect(owner['knowledge.privateSync']?.(scope)).toMatchObject({ revoked: [{ id: laptopId, pending: false }] })
+    expect(recipient['knowledge.privateSync']?.(scope)).toMatchObject({ removed: [{ id: homeId }] })
+
+    owner['knowledge.setPrivateSync']?.(scope, [laptopId])
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(laptop, scope)).toEqual([local.title, homeNote.title, note.title])
+    expect(recipient['knowledge.privateSync']?.(scope)).toMatchObject({ removed: [] })
+  })
+
+  it('delivers and revokes a Private scope when the sharing computer initiates sync', async () => {
+    const { laptop, home, homeId } = await pair()
+    const orgId = laptop.ctx.orgs.defaultOrg().id
+    const project = laptop.ctx.projects.create({ name: 'Shared project', orgId })
+    home.ctx.projects.adopt({ id: project.id, name: project.name })
+    const scope = `project:${project.id}`
+    const owner = desktop(laptop)
+    const note = laptop.ctx.knowledge.write(scope, { title: 'Laptop runbook', body: 'Private scope on the laptop.' })
+    laptop.ctx.knowledge.setPrivacy({ kind: 'scope', id: businessScope(orgId) }, 'private')
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(home, scope)).toEqual([])
+    owner['knowledge.setPrivateSync']?.(scope, [homeId])
+    const call = laptop.ctx.nodes.call.bind(laptop.ctx.nodes)
+    const legacy = vi.spyOn(laptop.ctx.nodes, 'call').mockImplementation((nodeId, method, args, initiator) =>
+      method === 'knowledge.sync.hello' ? Promise.resolve({ id: homeId, privacyLabels: KNOWLEDGE_LABELS_VERSION }) : call(nodeId, method, args, initiator))
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(home, scope)).toEqual([])
+    legacy.mockRestore()
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(home, scope)).toEqual([note.title])
+
+    const remote = home.remote!
+    remote.setLinkPermission(remote.status().devices[0]!.id, { agents: [], projects: [], may: ['see state'] })
+    await until(() => laptop.ctx.nodes.sharingFrom(homeId)?.syncWrites === false)
+    owner['knowledge.setPrivateSync']?.(scope, [])
+    const missed = vi.spyOn(laptop.ctx.nodes, 'call').mockImplementation((nodeId, method, args, initiator) =>
+      method === 'knowledge.sync.hello' && args[1] === 'remove' ? Promise.reject(new Error('Connection lost.')) : call(nodeId, method, args, initiator))
+    await expect(laptop.ctx.knowledgeSync.sync(homeId)).rejects.toThrow('Connection lost.')
+    expect(titles(home, scope)).toEqual([note.title])
+    expect(owner['knowledge.privateSync']?.(scope)).toMatchObject({ revoked: [{ id: homeId, pending: true }] })
+    missed.mockRestore()
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(home, scope)).toEqual([])
+    expect(titles(laptop, scope)).toEqual([note.title])
+    expect(owner['knowledge.privateSync']?.(scope)).toMatchObject({ revoked: [{ id: homeId, pending: false }] })
+    expect(desktop(home)['knowledge.privateSync']?.(scope)).toMatchObject({ removed: [{ id: laptop.ctx.nodes.self().id, name: laptop.ctx.nodes.self().name }] })
+  })
+
   it('syncs note and scope labels along with new notes, including a label on an empty scope', async () => {
     const { laptop, home, homeId } = await pair()
     const orgId = laptop.ctx.orgs.defaultOrg().id
@@ -141,13 +640,17 @@ describe('knowledge between two nodes', () => {
     laptop.ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'trusted')
     laptop.ctx.knowledge.setPrivacy({ kind: 'scope', id: 'global' }, 'trusted')
     home.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
-    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: `project:${empty.id}` }, 'private')
-    const projectNote = laptop.ctx.knowledge.write(scope, { title: 'Project guide', body: 'Project instructions.' })
-    laptop.ctx.knowledge.setPrivacy({ kind: 'note', id: projectNote.id }, 'private')
+    laptop.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
+    desktop(home)['knowledge.setPrivateSync']?.(scope, [laptop.ctx.nodes.self().id])
+    const emptyScope = `project:${empty.id}`
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: emptyScope }, 'private')
+    desktop(home)['knowledge.setPrivateSync']?.(emptyScope, [laptop.ctx.nodes.self().id])
+    const projectNote = home.ctx.knowledge.write(scope, { title: 'Project guide', body: 'Project instructions.' })
+    home.ctx.knowledge.setPrivacy({ kind: 'note', id: projectNote.id }, 'private')
 
     await laptop.ctx.knowledgeSync.sync(homeId)
     expect(home.ctx.knowledge.read('global', note.id).body).toBe('Service instructions.\n')
-    expect(home.ctx.knowledge.read(scope, projectNote.id).body).toBe('Project instructions.\n')
+    expect(laptop.ctx.knowledge.read(scope, projectNote.id).body).toBe('Project instructions.\n')
     expect(home.ctx.knowledge.privacy()).toEqual({
       scopes: { global: 'trusted', [scope]: 'private', [`project:${empty.id}`]: 'private' },
       notes: { [note.id]: 'trusted', [projectNote.id]: 'private' },
@@ -162,7 +665,7 @@ describe('knowledge between two nodes', () => {
     await until(() => laptop.ctx.nodes.sharingFrom(homeId)?.syncWrites === false)
     await expect(laptop.ctx.nodes.call(homeId, 'knowledge.sync.hello', [], BY_ITSELF))
       .resolves.toMatchObject({ privacyLabels: KNOWLEDGE_LABELS_VERSION, links: [] })
-    await expect(laptop.ctx.nodes.call(homeId, 'knowledge.sync.entries', [`project:${empty.id}`, KNOWLEDGE_LABELS_VERSION], BY_ITSELF))
+    await expect(laptop.ctx.nodes.call(homeId, 'knowledge.sync.entries', [emptyScope, KNOWLEDGE_LABELS_VERSION, { mode: 'copy', offer: 1 }], BY_ITSELF))
       .resolves.toMatchObject({ scopeLabel: 'private', entries: [] })
   })
 
@@ -179,12 +682,12 @@ describe('knowledge between two nodes', () => {
     laptop.ctx.knowledge.setPrivacy({ kind: 'note', id: second.id }, 'open')
     home.ctx.knowledge.setPrivacy({ kind: 'note', id: first.id }, 'trusted')
     home.ctx.knowledge.setPrivacy({ kind: 'note', id: second.id }, 'trusted')
-    laptop.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'trusted')
-    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
+    laptop.ctx.knowledge.setPrivacy({ kind: 'scope', id: 'global' }, 'open')
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: 'global' }, 'trusted')
 
     await laptop.ctx.knowledgeSync.sync(homeId)
     for (const { ctx } of [laptop, home]) {
-      expect(ctx.knowledge.privacy()).toEqual({ scopes: { [scope]: 'private' }, notes: { [first.id]: 'private', [second.id]: 'trusted' } })
+      expect(ctx.knowledge.privacy()).toEqual({ scopes: { global: 'trusted' }, notes: { [first.id]: 'private', [second.id]: 'trusted' } })
     }
     expect(home.ctx.knowledge.read(scope, first.id).review).toEqual(before)
     expect((await laptop.ctx.log.query({ eventPrefix: 'sync.refused_change' })).entries).toContainEqual(expect.objectContaining({
@@ -196,6 +699,9 @@ describe('knowledge between two nodes', () => {
     const { laptop, home, homeId } = await pair()
     const note = home.ctx.knowledge.write('global', { title: 'Home note', body: 'Current text.' })
     home.ctx.knowledge.setPrivacy({ kind: 'scope', id: 'global' }, 'private')
+    expect(() => desktop(home)['knowledge.setPrivateSync']?.('global', [])).toThrow('Only projects')
+    expect(() => desktop(home)['knowledge.setPrivateSync']?.('global', [laptop.ctx.nodes.self().id])).toThrow()
+    expect(home.ctx.knowledge.privateScopeSync('global')).toMatchObject({ chosen: {}, copies: {}, revoked: {} })
     home.ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
     await laptop.ctx.nodes.call(homeId, 'knowledge.sync.apply', [
       'global', [{ id: note.id, noteLabel: 'open' }], KNOWLEDGE_LABELS_VERSION, 'trusted',
