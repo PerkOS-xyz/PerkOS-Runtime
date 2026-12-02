@@ -426,6 +426,8 @@ if (shot === 'board' || noBuilderShot || deskShot) {
     } : {} },
     coordination: { get: async () => ({ messages }) },
     knowledge: {
+      scopes: async () => [{ id: 'project:demo', kind: 'project', label: project.name }],
+      privacy: async () => ({ scopes: {}, notes: { 'note-0': 'private', 'note-1': 'trusted' } }),
       overview: async () => project.goal,
       notes: async () => [
         { title: 'Release readiness', category: 'Goal', excerpt: 'Review the runtime changes before release.' },

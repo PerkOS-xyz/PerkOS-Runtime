@@ -17,6 +17,7 @@ import { deskFromProject } from '../shared/desk-export'
 import { answerFor, checkAnswers, serializeDeskForPublish } from '../shared/desks'
 import { canRetryOwnerMerge } from '../shared/merges'
 import { modelRouteClass } from '../shared/model-choice'
+import { businessScope, noteLabel, strictestLabel } from '../shared/knowledge-privacy'
 import { setTrustedRoute, trustedRoutes } from './core/runtimes'
 import { taskHasMergeTarget, waitingFor } from '../shared/tasks'
 import { readRoutine } from '../shared/routines'
@@ -594,6 +595,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   const requireWindowApproval = (): void => {
     if (!windowCaller && !desktopPeer) throw new Error(NOT_AT_THE_WINDOW)
   }
+  // A linked person's Knowledge view gets only the effective labels on the rows its grant lets it read.
+  const includeKnowledgePrivacy = (asked: unknown): boolean => asked === true && host.peer !== undefined && behind?.for.kind === 'person'
   // The caller's statement restricts a linked call. Only a grant stored here gives it approval authority.
   const approvalBy = (method: 'tasks.approve' | 'tasks.windowMergeDecision', args: unknown[]): ApprovalInitiator => {
     if (!desktopPeer || host.peer === undefined) return by
@@ -2104,9 +2107,33 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       }
     },
     'knowledge.folder': () => ctx.knowledge.folder(),
-    'knowledge.scopes': () => ctx.knowledge.scopes(),
-    'knowledge.notes': scopeId => ctx.knowledge.notes(text(scopeId, 'scope'), coordinatorKnowledge ? ctx.knowledge.privacyFilter(undefined) : undefined),
-    'knowledge.read': (scopeId, noteId) => ctx.knowledge.read(text(scopeId, 'scope'), text(noteId, 'note'), coordinatorKnowledge ? ctx.knowledge.privacyFilter(undefined) : undefined),
+    'knowledge.scopes': includePrivacy => {
+      const scopes = ctx.knowledge.scopes()
+      if (!includeKnowledgePrivacy(includePrivacy)) return scopes
+      const privacy = ctx.knowledge.privacy()
+      return scopes.map(scope => ({
+        ...scope,
+        privacyLabel: privacy.unreadable ? 'private' : strictestLabel([
+          privacy.scopes[scope.id],
+          scope.orgId === undefined ? undefined : privacy.scopes[businessScope(scope.orgId)],
+        ]),
+      }))
+    },
+    'knowledge.notes': (scopeId, includePrivacy) => {
+      const id = text(scopeId, 'scope')
+      const notes = ctx.knowledge.notes(id, coordinatorKnowledge ? ctx.knowledge.privacyFilter(undefined) : undefined)
+      if (!includeKnowledgePrivacy(includePrivacy)) return notes
+      const privacy = ctx.knowledge.privacy()
+      const orgId = id.startsWith('project:') ? ctx.projects.project(id.slice('project:'.length))?.orgId : undefined
+      return notes.map(note => ({ ...note, privacyLabel: noteLabel(privacy, note, orgId) }))
+    },
+    'knowledge.read': (scopeId, noteId, includePrivacy) => {
+      const id = text(scopeId, 'scope')
+      const note = ctx.knowledge.read(id, text(noteId, 'note'), coordinatorKnowledge ? ctx.knowledge.privacyFilter(undefined) : undefined)
+      if (!includeKnowledgePrivacy(includePrivacy)) return note
+      const orgId = id.startsWith('project:') ? ctx.projects.project(id.slice('project:'.length))?.orgId : undefined
+      return { ...note, privacyLabel: noteLabel(ctx.knowledge.privacy(), note, orgId) }
+    },
     'knowledge.search': (projectId, request) => {
       if (!coordinatorKnowledge) throw new Error(NOT_FROM_A_DEVICE)
       const scope = projectScope(text(projectId, 'project'))

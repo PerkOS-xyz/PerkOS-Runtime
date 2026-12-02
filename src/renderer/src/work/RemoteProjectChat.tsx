@@ -1,9 +1,10 @@
-import { CloudOff, MonitorSmartphone } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { BookOpen, CloudOff, MonitorSmartphone } from 'lucide-react'
+import { useCallback, useEffect, useId, useState } from 'react'
 import type { Bot, ChatMessage, CoreEvent, LiveTurnView, NodeView } from '../../../shared/contract'
 import { projectChatId } from '../../../shared/chats'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { Conversation, type LiveTurn } from '../chat/Conversation'
+import { KnowledgeView } from '../knowledge/KnowledgeView'
 import { ago } from '../nodes/useNodes'
 import { useOnDevice } from '../remote/device'
 
@@ -35,6 +36,8 @@ export function RemoteProjectChat({ node, projectId, projectName, bot }: {
   const [history, setHistory] = useState<ChatMessage[]>([])
   const [live, setLive] = useState<LiveTurn | undefined>()
   const [notice, setNotice] = useState<string | undefined>()
+  const [showKnowledge, setShowKnowledge] = useState(false)
+  const knowledgeTitle = useId()
   const online = node.state === 'online'
   const onDevice = useOnDevice()
 
@@ -111,7 +114,25 @@ export function RemoteProjectChat({ node, projectId, projectName, bot }: {
             {bot !== undefined && ` · ${bot.role === '' ? 'Generalist' : bot.role}`}
           </div>
         </div>
+        <div className="head-actions">
+          <button type="button" className="ghost icon-label" aria-haspopup="dialog" disabled={!online} onClick={() => setShowKnowledge(true)}>
+            <BookOpen aria-hidden="true" />Knowledge
+          </button>
+        </div>
       </header>
+
+      {showKnowledge && (
+        <dialog className="dialog home-card-detail kn-linked-dialog" aria-labelledby={knowledgeTitle}
+          ref={element => { if (element && !element.open) element.showModal() }}
+          onClose={() => setShowKnowledge(false)}>
+          <header className="home-card-detail-head">
+            <h2 id={knowledgeTitle}>Knowledge on {node.name}</h2>
+            <button type="button" className="ghost" autoFocus onClick={event => event.currentTarget.closest('dialog')?.close()}>Close</button>
+          </header>
+          {!online && <p className="kn-privacy-reason">{node.name} is offline.</p>}
+          <KnowledgeView scope={{ id: `project:${projectId}`, kind: 'project', label: projectName }} linkedComputer={node} />
+        </dialog>
+      )}
 
       {!online && (
         <div className="node-chat-offline" role="status">

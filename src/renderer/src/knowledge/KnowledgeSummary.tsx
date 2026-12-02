@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react'
 import type { KnowledgeNoteView } from '../../../shared/contract'
 import sparkyHead from '../avatars/sparky-head.webp'
 import { drawGraphDiamond, drawGraphFace, drawGraphLabel, drawGraphSquare, graphColor } from '../graphDrawing'
@@ -83,11 +83,13 @@ function KnowledgePicture({ notes, projects }: { notes: KnowledgeNoteView[]; pro
   )
 }
 
-export function KnowledgeSummary({ notes, projects, onNote, formatUpdated }: {
+export function KnowledgeSummary({ notes, projects, onNote, formatUpdated, scopeChip, noteChip }: {
   notes: KnowledgeNoteView[]
   projects: BrainScope[]
   onNote: (note: KnowledgeNoteView) => void
   formatUpdated: (updatedAt: number) => string
+  scopeChip: (scope: BrainScope['scope']) => ReactNode
+  noteChip: (note: KnowledgeNoteView) => ReactNode
 }) {
   const recent = [...notes, ...projects.flatMap(project => project.notes)]
     .sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 3)
@@ -106,6 +108,7 @@ export function KnowledgeSummary({ notes, projects, onNote, formatUpdated }: {
             <li key={scope.id}>
               <span>{scope.label}</span>
               <span>{notes.length}</span>
+              {scopeChip(scope)}
               <span className="kn-summary-bar" aria-hidden="true"
                 style={{ '--note-share': `${notes.length / max * 100}%` } as CSSProperties} />
             </li>
@@ -115,11 +118,12 @@ export function KnowledgeSummary({ notes, projects, onNote, formatUpdated }: {
       {recent.length > 0 && (
         <ul className="kn-summary-notes" aria-label="Recently updated notes">
           {recent.map(note => (
-            <li key={JSON.stringify([note.scopeId, note.id])}>
+            <li className="kn-privacy-row" key={JSON.stringify([note.scopeId, note.id])}>
               <button type="button" className="ghost" onClick={() => onNote(note)}>
                 <span>{note.title}</span>
                 <span className="kn-row-meta">{formatUpdated(note.updatedAt)}</span>
               </button>
+              {noteChip(note)}
             </li>
           ))}
         </ul>

@@ -15,7 +15,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { RemoteAccess } from '../src/main/remote'
 import { buildApi } from '../src/shared/client'
 import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
-import { AT_THE_WINDOW } from '../src/shared/initiator'
+import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { ROUTE_CLASSES } from '../src/shared/model-choice'
 import { freePort } from './free-port'
 import { linkComputers } from './link-fixture'
@@ -181,13 +181,15 @@ it('shows the labels to the window and a phone, announces each change, and keeps
   stop()
   const labels = { scopes: {}, notes: { [note.id]: 'private' } }
   expect(saved).toEqual(labels)
-  expect(sent).toEqual([{ type: 'knowledge/privacy', privacy: labels }])
-  expect(changed).not.toHaveBeenCalled()
+  expect(sent).toEqual([{ type: 'knowledge/privacy', privacy: labels }, { type: 'knowledge', scopeId: 'global' }])
+  expect(changed).toHaveBeenCalledOnce()
+  expect(changed).toHaveBeenCalledWith('global', true)
 
   const { handlers } = createApi(ctx, { ...windowHost, local: false, scope: 'view' })
   expect(await handlers['knowledge.privacy']!()).toEqual(labels)
   const linked = { agents: 'all' as const, projects: 'all' as const, may: [...LINK_ACTIONS], completed: 0, givenAt: 1, givenBy: 'Test' }
   expect(linkEvent(ctx, linked, sent[0]!)).toBeUndefined()
+  expect(linkEvent(ctx, linked, sent[1]!)).toEqual({ type: 'knowledge', scopeId: 'global' })
   expect(linkCall(ctx, linked, 'knowledge.privacy', []).allowed).toBe(false)
 })
 
@@ -226,7 +228,7 @@ it('labels only notes and scopes that exist', async () => {
   expect(ctx.knowledge.privacy()).toEqual({ scopes: { [project]: 'trusted' }, notes: { [note.id]: 'trusted', [projectNote.id]: 'private' } })
 })
 
-it('never sends the labels to a linked computer, even one sharing everything', async () => {
+it('only sends effective labels with knowledge rows requested by a linked person', async () => {
   const remote = new RemoteAccess(ctx, { dataDir, webRoot: join(root, 'web'), port: await freePort() })
   const laptop = new Context()
   const laptopDir = join(root, 'laptop')
@@ -250,14 +252,31 @@ it('never sends the labels to a linked computer, even one sharing everything', a
       .toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
     await expect.poll(() => laptop.nodes.list()[0]?.state, { timeout: 8000 }).toBe('online')
 
-    const note = noteIn()
-    const seen = () => frames.filter(frame => frame.type === 'knowledge').length
+    const org = ctx.orgs.defaultOrg()
+    const project = projectScope(org.id)
+    const note = noteIn(project)
+    const global = noteIn()
+    const seen = () => frames.filter(frame => frame.type === 'knowledge' && frame.scopeId === project).length
     const before = seen()
     ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
-    // A later event on the same socket: once it arrives, the labels would have arrived before it.
-    ctx.emit('knowledge/changed', 'global')
+    ctx.knowledge.setPrivacy({ kind: 'scope', id: businessScope(org.id) }, 'trusted')
+    // The remote computer receives a scoped refresh, never the privacy map.
     await expect.poll(seen, { timeout: 8000 }).toBeGreaterThan(before)
     expect(frames.some(frame => frame.type === 'knowledge/privacy')).toBe(false)
+    await expect(laptop.nodes.call(node.id, 'knowledge.scopes', [true], AT_THE_WINDOW)).resolves.toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: project, privacyLabel: 'trusted' })]),
+    )
+    await expect(laptop.nodes.call(node.id, 'knowledge.notes', [project, true], AT_THE_WINDOW)).resolves.toEqual(
+      [expect.objectContaining({ id: note.id, privacyLabel: 'private' })],
+    )
+    await expect(laptop.nodes.call(node.id, 'knowledge.read', [project, note.id, true], AT_THE_WINDOW)).resolves.toMatchObject({ privacyLabel: 'private' })
+    await expect(laptop.nodes.call(node.id, 'knowledge.read', [project, note.id, true], BY_ITSELF)).resolves.toEqual(ctx.knowledge.read(project, note.id))
+    const listed = ctx.knowledge.notes(project)
+    await expect(laptop.nodes.call(node.id, 'knowledge.notes', [project], AT_THE_WINDOW)).resolves.toEqual(listed)
+    await expect(laptop.nodes.call(node.id, 'knowledge.notes', [project, true], BY_ITSELF)).resolves.toEqual(listed)
+    await expect(laptop.nodes.call(node.id, 'knowledge.notes', ['global', true], AT_THE_WINDOW)).resolves.toEqual(
+      [expect.objectContaining({ id: global.id, privacyLabel: 'open' })],
+    )
 
     // An older computer that still sends them: the laptop keeps them from its own window and phones.
     const relayed = vi.fn()

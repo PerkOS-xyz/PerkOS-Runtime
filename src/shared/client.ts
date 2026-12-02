@@ -9,6 +9,16 @@ import { parseDownloadedDesk } from './desks'
 /** Calls a core method by name. */
 export type Call = <T>(name: string, ...args: unknown[]) => Promise<T>
 
+/** The reads used by a linked computer's Knowledge view. */
+export function linkedKnowledge(api: PerkosApi, nodeId: string): Pick<PerkosApi['knowledge'], 'scopes' | 'notes' | 'read' | 'overview'> {
+  return {
+    scopes: () => api.nodes.call(nodeId, 'knowledge.scopes', [true]),
+    notes: scopeId => api.nodes.call(nodeId, 'knowledge.notes', [scopeId, true]),
+    read: (scopeId, noteId) => api.nodes.call(nodeId, 'knowledge.read', [scopeId, noteId, true]),
+    overview: scopeId => api.nodes.call(nodeId, 'knowledge.overview', [scopeId]),
+  }
+}
+
 /**
  * @param call - sends a call to the core.
  * @param onEvent - subscribes to core events; returns the unsubscribe.
