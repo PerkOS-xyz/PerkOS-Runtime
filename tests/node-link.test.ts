@@ -338,11 +338,15 @@ describe('linking two owned computers through the one that already reaches both'
     const miniJournal = vi.spyOn(mini.ctx.log, 'write')
     const studioId = studio.ctx.nodes.self().id
     const miniId = mini.ctx.nodes.self().id
+    const studioJoined = { type: 'link/joined', id: studioId, name: studio.ctx.nodes.self().name }
+    const miniJoined = { type: 'link/joined', id: miniId, name: mini.ctx.nodes.self().name }
     // Mini's window answers first, before Studio lets anything in.
     await expect(laptop.ctx.nodes.linkOwned(miniId, studioId)).rejects.toThrow(INTRODUCTION_WAITS)
     expect(mini.remote!.linkRequests()).toMatchObject([{ nodeId: studioId, introducedBy: { id: laptop.ctx.nodes.self().id } }])
     expect(studio.remote!.linkRequests()).toEqual([])
     expect(studio.remote!.status().devices.some(each => each.fingerprint === mini.ctx.nodes.self().fingerprint)).toBe(false)
+    // Deliver the same join announcement before Mini finishes accepting the link.
+    expect(mini.ctx.nodes.receiveJoin(studioJoined.id, studioJoined.name)).toBe(true)
     const linked = await linkOnceApproved(() => laptop.ctx.nodes.linkOwned(miniId, studioId), studio.remote!, mini.remote!)
     const askedBy = { id: laptop.ctx.nodes.self().id, name: expect.any(String) }
     expect(linked.permission).toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0 })
@@ -359,8 +363,8 @@ describe('linking two owned computers through the one that already reaches both'
     expect(row?.permission).not.toHaveProperty('until')
     expect(row?.permission).not.toHaveProperty('taskLimit')
     // Studio says the join once Mini connects: until then the laptop could still take it back.
-    await vi.waitFor(() => expect(studioHeard).toEqual([{ type: 'link/joined', id: miniId, name: mini.ctx.nodes.self().name }]), { timeout: 8000 })
-    expect(miniHeard).toEqual([{ type: 'link/joined', id: studioId, name: studio.ctx.nodes.self().name }])
+    await vi.waitFor(() => expect(studioHeard).toEqual([miniJoined]), { timeout: 8000 })
+    expect(miniHeard).toEqual([studioJoined])
     expect(studioJournal).toHaveBeenCalledWith('info', 'link.approved', { data: {
       id: miniId, fingerprint: mini.ctx.nodes.self().fingerprint, approvedBy: device()?.permission?.givenBy, askedBy,
     } })
@@ -379,7 +383,16 @@ describe('linking two owned computers through the one that already reaches both'
     await expect(laptop.ctx.nodes.linkOwned(miniId, studioId)).rejects.toThrow(INTRODUCTION_WAITS)
     expect(mini.remote!.linkRequests()).toHaveLength(1)
     await linkOnceApproved(() => laptop.ctx.nodes.linkOwned(miniId, studioId), studio.remote!, mini.remote!)
-    await vi.waitFor(() => expect(mini.ctx.nodes.list().some(node => node.id === studioId && node.state === 'online')).toBe(true), { timeout: 8000 })
+    await vi.waitFor(() => {
+      expect(mini.ctx.nodes.list().some(node => node.id === studioId && node.state === 'online')).toBe(true)
+      expect(studioHeard).toEqual([miniJoined, miniJoined])
+      expect(miniHeard).toEqual([studioJoined, studioJoined])
+    }, { timeout: 8000 })
+    // Either receiver can hear an announcement after its local join notice, too.
+    expect(studio.ctx.nodes.receiveJoin(miniJoined.id, miniJoined.name)).toBe(true)
+    expect(mini.ctx.nodes.receiveJoin(studioJoined.id, studioJoined.name)).toBe(true)
+    expect(studioHeard).toEqual([miniJoined, miniJoined])
+    expect(miniHeard).toEqual([studioJoined, studioJoined])
     const again = studio.remote!.status().devices.find(each => each.fingerprint === mini.ctx.nodes.self().fingerprint)
     expect(again?.permission).toMatchObject({ agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
     studio.remote!.revoke(again!.id)
