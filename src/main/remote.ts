@@ -572,6 +572,7 @@ export class RemoteAccess {
         ...(nodeId === undefined ? {
           scope: paired?.scope ?? 'act',
           ...(paired === undefined ? {} : { device: paired.name, deviceId: paired.id }),
+          ...(paired?.mcp === true ? { mcp: true } : {}),
           ...(paired?.workProjectId === undefined ? {} : { workProjectId: paired.workProjectId }),
           ...(paired?.scope === 'coordinate' && paired.manageAgents === true ? { manageAgents: true } : {}),
           ...(paired?.scope === 'coordinate' && paired.removeProjects === true ? { removeProjects: true } : {}),

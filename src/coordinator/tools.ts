@@ -54,6 +54,7 @@ export const tools = [
   }, ['project', 'field', 'value']),
   tool('board', 'Read a compact project board. Use IDs for project, agent and computer; tasks accept IDs or codes.', { project: string }, ['project']),
   tool('learning', 'Compare completed tasks and send-backs in the seven days before and after each project rule or lesson.', { project: string }, ['project']),
+  tool('knowledge_search', 'Search Open knowledge notes in a project by title or text.', { project: string, query: string }, ['project', 'query']),
   tool('list_agents', 'List agents on a computer (omit for this computer) and app versions and update status for all linked computers.', { computer: string }),
   tool('computer_update', 'Ask one linked computer to install its pending update now. Use the computer ID from list_agents. Requires May update computers for this device in Settings, Devices. A busy computer reports what it is waiting for without scheduling a restart.', { computer: string }, ['computer']),
   tool('task_create', 'Create a task. Leave out agent and computer to let the router decide. An agent or a computer given here is a suggestion the router may change; add pin: true to keep it. Waits are task IDs or codes in this project.' + outsideWaitsDescription + taskFilesDescription, { project: string, ...taskFields }, ['project', 'name', 'prompt']),
@@ -258,6 +259,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     return client.call('sparky.chat', [input.project, input.message, seconds], seconds * 1000 + 5000)
   }
   if (name === 'sparky_confirm') return client.call('sparky.confirm', [input.project, input.proposal, input.choice])
+  if (name === 'knowledge_search') return client.call('knowledge.search', [input.project, input.query])
   const outsideWaits = (input.outsideWaits as string[] | undefined)?.map(wait => {
     const [projectId, task, extra] = wait.split('/')
     if (!projectId?.trim() || !task?.trim() || extra !== undefined) {

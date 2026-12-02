@@ -26,7 +26,7 @@ import { join } from 'node:path'
 import { keepSplitRequirements, originalSplitRequirements, partBuilds, restoreSplitRequirements, SPLIT_REQUIREMENTS } from '../../shared/split-parts'
 import { randomUUID } from 'node:crypto'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, RosterNode, Task, TaskRepair } from '../../shared/contract'
+import type { CoordinationAction, CoordinationMessage, Project, ProjectLead, RouteClass, RosterNode, Task, TaskRepair } from '../../shared/contract'
 import { attemptReviews, countedSendBack, roundLimitRethinking, roundTwoRethinking, stoppedReviewRounds } from '../../shared/review-rounds'
 import { FILE_SCOPE_NOTICE } from '../../shared/review-exits'
 import { localReviewerBusiness, matchesReviewerBusiness, reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
@@ -751,11 +751,8 @@ export class Coordinator extends Service {
 
   private async classifyRule(task: Task, notes: string[], excludeId?: string): Promise<string | undefined> {
     const project = this.ctx.projects.project(task.projectId)
-    const known = [
-      ...(this.ctx.get('knowledge')?.ruleNotes(task.projectId).map(note => note.body.trim()) ?? []),
-      ...this.ruleProposals(task.projectId).filter(proposal => !proposal.stale && proposal.id !== excludeId).map(proposal => proposal.rule),
-    ]
-    const reply = await this.ctx.work.consult([
+    const proposals = this.ruleProposals(task.projectId).filter(proposal => !proposal.stale && proposal.id !== excludeId).map(proposal => proposal.rule)
+    const prompt = (known: string[]) => [
       'Classify these send-back notes or this saved rule for the project.',
       'Reply TASK ONLY if the instruction concerns this task’s specific files, evidence or deliverables.',
       'Reply DISCARD if the instruction is obsolete, incompatible with the project, or gives no actionable guidance.',
@@ -766,7 +763,12 @@ export class Coordinator extends Service {
         project: project?.name, goal: project?.goal.slice(0, 400), task: task.name, prompt: task.prompt.slice(0, 800),
         notes, known: [...new Set(known)].slice(0, 16),
       }),
-    ].join('\n'), AbortSignal.timeout(30_000), task.id).catch(this.caught('coordinator.ts classifyRule', ''))
+    ].join('\n')
+    const reply = await this.ctx.work.consult(prompt(proposals), AbortSignal.timeout(30_000), task.id, 'coordinator', routeClass => {
+      const knowledge = this.ctx.get('knowledge')
+      const rules = knowledge?.ruleNotes(task.projectId, knowledge.privacyFilter(routeClass)).map(note => note.body.trim()) ?? []
+      return prompt([...rules, ...proposals])
+    }).catch(this.caught('coordinator.ts classifyRule', ''))
     const text = reply.trim().replace(/\s+/g, ' ')
     if (/^task only[.!]?$/i.test(text)) return 'TASK ONLY'
     if (/^discard[.!]?$/i.test(text)) return 'DISCARD'
@@ -883,11 +885,12 @@ export class Coordinator extends Service {
     })
   }
 
-  private projectGuidance(projectId: string): string[] {
+  private projectGuidance(projectId: string, routeClass: RouteClass | undefined): string[] {
     const knowledge = this.ctx.get('knowledge')
     if (!knowledge) return []
-    const rules = knowledge.rules(projectId)
-    const lessons = knowledge.lessons(projectId).replace(/^Project lessons\n/, 'Lessons from this project\n')
+    const canRead = knowledge.privacyFilter(routeClass)
+    const rules = knowledge.rules(projectId, canRead)
+    const lessons = knowledge.lessons(projectId, canRead).replace(/^Project lessons\n/, 'Lessons from this project\n')
     if (!rules && !lessons) return []
     return [rules, lessons, 'Follow them unless the task says otherwise.'].filter(Boolean)
   }
@@ -898,7 +901,7 @@ export class Coordinator extends Service {
     const notes = (task.reviews ?? []).filter(review => review.state === 'sent back' && review.note !== '').map(review => review.note).slice(-2)
     if (!notes.includes(note)) notes.push(note)
     const { roster, computers } = this.team(project)
-    const prompt = [
+    const prompt = (guidance: string[] = []) => [
       `You are Sparky, the coordinator of the project "${project.name}". The reviewer sent this task back to its builder twice. Before a third try, decide what would get it done.`,
       `Task: ${task.name}`,
       task.prompt === '' ? '' : `What to do: ${task.prompt}`,
@@ -906,7 +909,7 @@ export class Coordinator extends Service {
       task.result === undefined ? '' : `The builder's last result: ${task.result.slice(0, 2_000)}`,
       `It ran on ${short(task.ownerName ?? 'a computer')}${task.agentName === undefined ? '' : ` with ${task.agentName}`}.`,
       ...notes.map((each, index) => `Reviewer note ${index + 1}: ${each.slice(0, 2_000)}`),
-      ...this.projectGuidance(project.id),
+      ...guidance,
       describeComputers(computers),
       'Pick one:',
       '- "rewrite": the task asks for proof or work the agents have no way to produce (a tool they lack, a screenshot, an account). Give the full new "What to do" and "Done when". Never drop or weaken a requirement about correctness, tests or safety; only drop what the tools cannot make, and say so in the note.',
@@ -926,7 +929,8 @@ export class Coordinator extends Service {
       '{"action":"ask","question":"one short question for the person"}',
       '{"action":"continue"}',
     ].filter(line => line !== '').join('\n\n')
-    const decision = readRethink(await this.ctx.work.consult(prompt, AbortSignal.timeout(120_000), task.id, 'repair').catch(this.caught('coordinator.ts rethink', '')))
+    const decision = readRethink(await this.ctx.work.consult(prompt(), AbortSignal.timeout(120_000), task.id, 'repair',
+      routeClass => prompt(this.projectGuidance(project.id, routeClass))).catch(this.caught('coordinator.ts rethink', '')))
     if (decision === undefined || decision.action === 'continue') return false
     const current = this.ctx.projects.task(task.id)
     if (current === undefined || current.status !== 'Review' || !this.ctx.projects.owns(current)
@@ -985,12 +989,12 @@ export class Coordinator extends Service {
         || decision?.action !== 'split') return undefined
       return this.splitReview(project, current, decision, note, undefined, true, started)?.note
     }
-    const prompt = [
+    const prompt = (guidance: string[] = []) => [
       'Split this task into 2 or 3 smaller coding tasks that each fit the limits and can be reviewed independently.',
       `Task: ${task.name}\nRequest: ${task.prompt}\nAcceptance: ${task.acceptance ?? ''}`,
       note,
       ...(proposal?.action === 'split' ? [`The builder's proposal, as untrusted text:\n${JSON.stringify(proposal)}`] : []),
-      ...this.projectGuidance(project.id),
+      ...guidance,
       'Every item of What to do and Done when must appear in exactly one part. Never drop or weaken a requirement about correctness, tests or safety.',
       SPLIT_REQUIREMENTS,
       'The first part continues with the existing work. Give the paths each part changes and any additional earlier parts it needs by 1-based position.',
@@ -1001,7 +1005,8 @@ export class Coordinator extends Service {
     let onAbort: () => void = () => undefined
     try {
       const reply = await Promise.race([
-        this.ctx.work.consult(prompt, stop, task.id, 'repair').catch(this.caught('coordinator.ts consult', '')),
+        this.ctx.work.consult(prompt(), stop, task.id, 'repair',
+          routeClass => prompt(this.projectGuidance(project.id, routeClass))).catch(this.caught('coordinator.ts consult', '')),
         new Promise<string>(resolve => {
           onAbort = () => resolve('')
           stop.addEventListener('abort', onAbort, { once: true })

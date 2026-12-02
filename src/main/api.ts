@@ -112,6 +112,8 @@ export interface ApiHost {
   peer?: string
   /** What a paired phone or browser may do; one paired before there was a choice may act. */
   scope?: DeviceScope
+  /** This paired device is an MCP agent, even if it can only look. */
+  mcp?: boolean
   /** With `scope` coordinate: the person let this device create and edit agents (Settings, Devices). */
   manageAgents?: boolean
   /** With `scope` coordinate: the person let this paired device delete projects here. */
@@ -248,7 +250,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', PROJECT_DECISIONS, 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'proof.image', 'checks.list', 'checks.slots',
   'inbox.proposals', 'chats.history', 'chats.live', 'chats.folder', 'chats.access',
-  'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.overview', 'knowledge.export', 'knowledge.privacy', 'folders.info',
+  'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.search', 'knowledge.overview', 'knowledge.export', 'knowledge.privacy', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.cleanupStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
   // Not reads, and still looking: which business is open is where the person is looking, asking the models
   // again whether they are ready changes nothing an agent does, and having read Sparky's chat only clears its count.
@@ -528,6 +530,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   // more than it could do at this one.
   const device = paired || behind?.for.kind === 'coordinator' || (behind?.for.kind === 'person' && behind.for.device !== undefined)
   const coordinate = device && (paired ? host.scope : behind?.scope) === 'coordinate'
+  const coordinatorKnowledge = coordinate || host.mcp === true
   const computerForCaller = <T extends { updateError?: string }>(computer: T): T => coordinate && typeof computer.updateError === 'string'
     ? { ...computer, updateError: updateOutputTail(computer.updateError) } : computer
   const taskWithWarning = (task: Task): Task & { warning?: string } => {
@@ -2083,9 +2086,17 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     },
     'knowledge.folder': () => ctx.knowledge.folder(),
     'knowledge.scopes': () => ctx.knowledge.scopes(),
-    'knowledge.notes': scopeId => ctx.knowledge.notes(text(scopeId, 'scope')),
-    'knowledge.read': (scopeId, noteId) => ctx.knowledge.read(text(scopeId, 'scope'), text(noteId, 'note')),
-    'knowledge.overview': scopeId => ctx.knowledge.overview(text(scopeId, 'scope')),
+    'knowledge.notes': scopeId => ctx.knowledge.notes(text(scopeId, 'scope'), coordinatorKnowledge ? ctx.knowledge.privacyFilter(undefined) : undefined),
+    'knowledge.read': (scopeId, noteId) => ctx.knowledge.read(text(scopeId, 'scope'), text(noteId, 'note'), coordinatorKnowledge ? ctx.knowledge.privacyFilter(undefined) : undefined),
+    'knowledge.search': (projectId, request) => {
+      if (!coordinatorKnowledge) throw new Error(NOT_FROM_A_DEVICE)
+      const scope = projectScope(text(projectId, 'project'))
+      return ctx.knowledge.search(scope, text(request, 'query'), ctx.knowledge.privacyFilter(undefined))
+    },
+    'knowledge.overview': scopeId => {
+      const scope = text(scopeId, 'scope')
+      return coordinatorKnowledge && !ctx.knowledge.readableBy({ scopeId: scope, id: '' }, undefined) ? '' : ctx.knowledge.overview(scope)
+    },
     'knowledge.write': (scopeId, value) => ctx.knowledge.write(text(scopeId, 'scope'), {
       ...(typeof field(value, 'id') === 'string' ? { id: field(value, 'id') as string } : {}),
       title: text(field(value, 'title'), 'title'),
@@ -2103,7 +2114,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (!host.local || host.peer !== undefined) throw new Error(NOT_AT_THE_WINDOW)
       return ctx.knowledge.accept(text(scopeId, 'scope'), text(noteId, 'note'), text(revision, 'revision'))
     },
-    'knowledge.export': scopeId => ctx.knowledge.export(text(scopeId, 'scope')),
+    'knowledge.export': scopeId => ctx.knowledge.export(text(scopeId, 'scope'), coordinatorKnowledge ? ctx.knowledge.privacyFilter(undefined) : undefined),
     'knowledge.remove': (scopeId, noteId) => ctx.knowledge.remove(text(scopeId, 'scope'), text(noteId, 'note')),
     'knowledge.open': async scopeId => {
       if (!host.local || host.openFolder === undefined) throw new Error('Show the knowledge folder on the computer itself.')
@@ -2441,7 +2452,15 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         if (note === '') throw new Error('Say what to change, so the agent knows what to do differently.')
         return ctx.nodes.call(computer, method, [taskId, note], through(), { requestId: sendBackRequestId(sent[2]) })
       }
-      const call = () => ctx.nodes.call(computer, text(method, 'call'), sent, through())
+      const call = () => {
+        const asking = through()
+        // The read-only check above already ran. Carry the MCP identity so the peer filters its own labels.
+        const knowledgeRead = typeof method === 'string' && method.startsWith('knowledge.') && VIEW_CALLS.has(method)
+        const origin: Asking = host.mcp === true && viewOnly && knowledgeRead
+          ? { for: { kind: 'coordinator', name: sayable(host.device ?? '') || 'a paired device' }, scope: 'coordinate' }
+          : asking
+        return ctx.nodes.call(computer, text(method, 'call'), sent, origin)
+      }
       const sync = ctx.get('oplogSync')
       // Share the project's established repository identity before the linked computer selects a checkout.
       if (method === 'projects.setFolderPath' && typeof sent[0] === 'string' && ctx.projects.folderOrigin(sent[0]) !== undefined && sync !== undefined) {

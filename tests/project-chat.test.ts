@@ -7,6 +7,7 @@ import type { CoreEvent } from '../src/shared/contract'
 import { sparkyOf } from '../src/shared/setup'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { Knowledge } from '../src/main/core/knowledge'
 import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat, mentioned, projectBrief, projectChatId } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
@@ -57,6 +58,52 @@ const until = async (check: () => boolean): Promise<void> => {
 }
 
 describe('project chat', () => {
+  it('filters notes and prior replies for each speaker’s route', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+      ctx.runtimes.add({
+        ...echo, id: 'on-device', chatOnly: true,
+        status: async () => ({ ...await echo.status(), id: 'on-device', modelRouteClasses: {} }),
+        route: async model => ({
+          id: 'on-device', label: 'On device', routeClass: 'local', model, baseURL: 'http://127.0.0.1', apiKey: '',
+          contextWindow: 32_000, maxTokens: 4_000,
+        }),
+      })
+      ctx.runtimes.add({ ...echo, id: 'online', status: async () => ({ ...await echo.status(), id: 'online', local: false, routeClass: 'free' }) })
+      ctx.bots.update(sparkyOf(ctx.bots.list())!.id, { runtime: 'on-device' })
+      const scout = ctx.bots.create({ name: 'Scout', role: 'researcher', runtime: 'online', model: '', instructions: '' })
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch day' })
+      const scope = `project:${project.id}`
+      const note = ctx.knowledge.write(scope, { title: 'Private launch venue', body: 'The launch is at Willow Hall.' })
+      ctx.knowledge.write(scope, { title: 'Launch hours', body: 'Doors open at six.' })
+      const menu = ctx.knowledge.write(scope, { title: 'Private menu', body: 'Dinner includes soup.' })
+      answers.Sparky = 'The launch is at Willow Hall. @Scout'
+
+      ctx.projectChat.send(project.id, 'Where is the launch?')
+      await until(() => ctx.projectChat.history(project.id).length === 3)
+      expect(requests[1]?.bot.instructions).toContain('Willow Hall')
+      expect(requests[1]?.messages[0]?.content).toContain('Willow Hall')
+
+      ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+      ctx.knowledge.setPrivacy({ kind: 'note', id: menu.id }, 'private')
+      ctx.projectChat.send(project.id, 'What about the launch?')
+      await until(() => ctx.projectChat.history(project.id).length === 6)
+      expect(requests[2]?.bot.instructions).toContain('Willow Hall')
+      const scoutTurn = requests[3]!
+      expect(scoutTurn.bot.instructions).toContain('Doors open at six.')
+      expect(scoutTurn.bot.instructions).not.toMatch(/Willow Hall|Private launch venue|Private menu/)
+      expect(scoutTurn.messages[0]?.content).not.toContain('Willow Hall')
+
+      ctx.projectChat.send(project.id, 'Where is the launch?', scout.id)
+      await until(() => ctx.projectChat.history(project.id, scout.id).length === 2)
+      expect(requests[4]?.bot.instructions).toContain('Doors open at six.')
+      expect(requests[4]?.bot.instructions).not.toContain('Willow Hall')
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('has Sparky answer with the board in view, in a conversation of its own', async () => {
     const ctx = await core()
     const sparky = sparkyOf(ctx.bots.list())

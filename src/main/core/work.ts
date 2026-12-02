@@ -56,7 +56,8 @@ import { basename, dirname, isAbsolute, join, matchesGlob, relative, sep } from 
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUNTIME_ACCESS_ACTION, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
-import { DEFAULT_CLEANUP_GRACE_HOURS, MAX_BUILDER_LIMIT } from '../../shared/contract'
+import { DEFAULT_CLEANUP_GRACE_HOURS, MAX_BUILDER_LIMIT, type RouteClass } from '../../shared/contract'
+import { modelRouteClass } from '../../shared/model-choice'
 import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, queuedWorkRecorded, TASK_LEASE_RENEW_MS } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
@@ -5316,12 +5317,19 @@ export class Work extends Service {
    * Ask this computer's Sparky one question and get the whole answer, such as for a plan.
    * @param prompt - the question.
    * @param signal - aborts it; three minutes when absent.
+   * @param withRoute - completes the prompt after selecting the runtime that will receive it.
    * @returns Sparky's answer.
    */
-  async consult(prompt: string, signal: AbortSignal = AbortSignal.timeout(180_000), taskId?: string, kind: 'coordinator' | 'repair' = 'coordinator'): Promise<string> {
+  async consult(prompt: string, signal: AbortSignal = AbortSignal.timeout(180_000), taskId?: string, kind: 'coordinator' | 'repair' = 'coordinator', withRoute?: (routeClass: RouteClass | undefined) => string): Promise<string> {
     const sparky = sparkyOf(this.ctx.bots.list())
     if (sparky === undefined) throw new Error('Sparky is not here to plan. Add an agent named Sparky.')
-    return this.ask(sparky, prompt, signal, undefined, undefined, undefined, undefined, undefined, taskId, undefined, undefined, kind)
+    const picked = withRoute === undefined ? undefined : await this.ctx.chats.pick(sparky)
+    if (withRoute !== undefined && picked !== undefined && !('error' in picked)) {
+      const route = picked.runtime.chatOnly === true ? await picked.runtime.route?.(picked.model) : undefined
+      signal.throwIfAborted()
+      prompt = withRoute(route === undefined ? modelRouteClass(picked.status, picked.model) : route.routeClass)
+    }
+    return this.ask(sparky, prompt, signal, undefined, undefined, undefined, undefined, undefined, taskId, picked, undefined, kind)
   }
 
   private async checkBuilderScope(task: Task, folder: string, paths: string[], answer: string, stop: AbortSignal): Promise<{ reason: string; needed: boolean }> {

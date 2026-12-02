@@ -457,6 +457,55 @@ function finishReview(ctx: Context, task: Task, verdict: Pick<ReviewRecord, 'sta
 }
 
 describe("a project's own chat with Sparky", () => {
+  it('filters project and home knowledge using the selected model route', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Knowledge, { dir: join(dataDir, 'Knowledge') })
+      ctx.runtimes.add({
+        ...echo,
+        id: 'test-routes',
+        status: async () => ({
+          ...await echo.status(), id: 'test-routes', models: ['on-device', 'online'], defaultModel: 'on-device',
+          modelRouteClasses: { 'on-device': 'local', online: 'free' },
+        }),
+      })
+      const sparky = sparkyOf(ctx.bots.list())!
+      const { project } = stuck(ctx)
+      const scope = `project:${project.id}`
+      const rule = ctx.knowledge.write(scope, { title: 'Review migrations', body: 'Give migrations their own review.', category: 'Rules' })
+      const lesson = ctx.knowledge.addLesson(project.id, { text: 'Split checkout changes by file.', evidence: [] })
+      const note = ctx.knowledge.write(scope, { title: 'Migration detail', body: 'The migration uses a staging table.' })
+      ctx.knowledge.write(scope, { title: 'Migration schedule', body: 'The migration starts Friday.' })
+      for (const { id } of [rule, lesson, note]) ctx.knowledge.setPrivacy({ kind: 'note', id }, 'private')
+      answer = 'The migration uses a staging table.'
+      ctx.bots.update(sparky.id, { runtime: 'test-routes', model: 'on-device' })
+      ctx.sparkyDesk.send(project.id, 'How is the migration planned?')
+      await until(() => ctx.sparkyDesk.history(project.id).length === 2)
+      for (const line of [rule.title, lesson.title, note.title]) expect(requests[0]?.bot.instructions).toContain(line)
+
+      answer = 'I found the schedule.'
+      ctx.bots.update(sparky.id, { model: 'online' })
+      ctx.sparkyDesk.send(project.id, 'When does the migration start?')
+      await until(() => ctx.sparkyDesk.history(project.id).length === 4)
+      expect(requests[1]?.bot.instructions).toContain('The migration starts Friday.')
+      for (const line of [rule.title, lesson.title, note.title]) expect(requests[1]?.bot.instructions).not.toContain(line)
+      expect(requests[1]?.messages.map(message => message.content).join('\n')).not.toContain('staging table')
+
+      ctx.sparkyDesk.sendHome('What have we learned?')
+      await until(() => ctx.chats.history(sparky.id).length === 2)
+      expect(requests[2]?.bot.instructions).not.toContain(lesson.title)
+
+      ctx.bots.update(sparky.id, { model: 'on-device' })
+      await ctx.sparkyDesk.coordinatorChat(project.id, 'What do we know about the migration?', 3000, {
+        for: { kind: 'coordinator', name: 'Knowledge helper' }, scope: 'coordinate',
+      })
+      expect(requests[3]?.bot.instructions).toContain('The migration starts Friday.')
+      expect(requests[3]?.bot.instructions).not.toContain(note.title)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it.each([true, false])('includes project learning blocks only when populated (%s)', async populated => {
     const ctx = await core()
     try {
@@ -1804,6 +1853,45 @@ describe('Sparky proposals', () => {
       .map(line => JSON.parse(line.slice(prefix.length)))
   }
 
+  it('keeps proposals derived from private notes on a permitted route', async () => {
+    const ctx = await core()
+    try {
+      await ctx.plugin(Knowledge, { dir: join(dataDir, 'Knowledge') })
+      ctx.runtimes.add({
+        ...echo, id: 'proposal-routes',
+        status: async () => ({
+          ...await echo.status(), id: 'proposal-routes', models: ['on-device', 'online'], defaultModel: 'on-device',
+          modelRouteClasses: { 'on-device': 'local', online: 'free' },
+        }),
+      })
+      const sparky = sparkyOf(ctx.bots.list())!
+      const { project } = stuck(ctx)
+      const marker = 'Confirm the loading dock at Willow Hall.'
+      const note = ctx.knowledge.write(`project:${project.id}`, { title: 'Private venue', body: marker })
+      ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+      ctx.bots.update(sparky.id, { runtime: 'proposal-routes', model: 'on-device' })
+      const action = { kind: 'create', name: 'Venue', prompt: marker, acceptance: 'Report back.' }
+      const proposal = await offer(ctx, project.id, [action], undefined, 'Create the venue task.')
+      expect(requests[0]?.bot.instructions).toContain(marker)
+      expect(ctx.sparkyDesk.history(project.id).find(message => message.id === proposal.id)?.sparkyProposal)
+        .toMatchObject([{ action }])
+
+      answer = 'I checked the proposal.'
+      ctx.sparkyDesk.send(project.id, 'What was the previous plan?')
+      await until(() => ctx.sparkyDesk.history(project.id).length === 4)
+      expect(recalled(requests[1]!)).toMatchObject([{ actions: [{ action, outcome: 'pending' }] }])
+
+      ctx.bots.update(sparky.id, { model: 'online' })
+      ctx.sparkyDesk.send(project.id, 'What was the previous plan?')
+      await until(() => ctx.sparkyDesk.history(project.id).length === 6)
+      expect(recalled(requests[2]!)).toEqual([])
+      expect(requests[2]?.bot.instructions).not.toContain(marker)
+      expect(requests[2]?.messages.map(message => message.content).join('\n')).not.toContain(marker)
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
   it.each(['failed', 'cancelled'] as const)('can repeat a %s proposal verbatim after restart', async outcome => {
     let ctx = await core()
     try {
@@ -2614,8 +2702,8 @@ describe('Sparky proposals', () => {
         return { ...part, project }
       })
       const questions: { prompt: string; signal: AbortSignal; answer: (reply: string) => void }[] = []
-      vi.spyOn(ctx.work, 'consult').mockImplementation((prompt, signal) => new Promise(resolve => {
-        questions.push({ prompt, signal: signal!, answer: resolve })
+      vi.spyOn(ctx.work, 'consult').mockImplementation((prompt, signal, _task, _kind, withRoute) => new Promise(resolve => {
+        questions.push({ prompt: withRoute?.(undefined) ?? prompt, signal: signal!, answer: resolve })
       }))
       const offered = offerAtHome(ctx, parts.map(({ project, key, brief }, index) => ({
         project: project.id, key, brief, kind: 'delegate', ...(index === 0 ? { needs: ['@api'], waitReasons: { '@api': outsideNeed } } : {}),
