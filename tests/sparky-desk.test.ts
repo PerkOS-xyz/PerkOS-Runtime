@@ -568,7 +568,8 @@ describe("a project's own chat with Sparky", () => {
         }),
       }
       ctx.runtimes.add(runtime)
-      ctx.bots.update(sparkyOf(ctx.bots.list())!.id, { runtime: runtime.id, model: 'retired/model' })
+      const sparky = sparkyOf(ctx.bots.list())!
+      ctx.bots.update(sparky.id, { runtime: runtime.id, model: 'vendor/model' })
       const project = ctx.projects.create({ name: 'Consult fixture', orgId: ctx.orgs.active() })
       const scope = 'project:' + project.id
       const contact = 'consult-contact@example.test'
@@ -582,9 +583,15 @@ describe("a project's own chat with Sparky", () => {
 
       await consult()
       expect(requests[0]?.messages.at(-1)?.content).toContain(contact)
+      ctx.bots.update(sparky.id, { model: 'retired/model' })
+      await consult()
+      const withoutMasking = requests[1]?.messages.at(-1)?.content
+      expect(withoutMasking).toContain(open)
+      expect(withoutMasking).not.toContain(contact)
+      expect(ctx.projectChat.history(project.id)).toEqual([])
       ctx.projects.update(project.id, { sanitizeKnowledge: true })
       await consult()
-      const unknown = requests[1]?.messages.at(-1)?.content
+      const unknown = requests[2]?.messages.at(-1)?.content
       expect(unknown).toContain(open)
       expect(unknown).not.toContain(contact)
       expect(unknown).not.toContain('[EMAIL_1]')
@@ -595,7 +602,7 @@ describe("a project's own chat with Sparky", () => {
         baseURL: 'http://127.0.0.1.invalid', apiKey: 'fixture', contextWindow: 32_000, maxTokens: 1000,
       })
       await consult()
-      const explicit = requests[2]?.messages.at(-1)?.content
+      const explicit = requests[3]?.messages.at(-1)?.content
       expect(explicit).toContain('The Quasar contact is [EMAIL_1]')
       expect(explicit).not.toContain(contact)
       expect(ctx.projectChat.history(project.id).map(message => message.content)).toEqual(['Personal values masked: 0', 'Personal values masked: 1'])

@@ -290,7 +290,7 @@ describe('knowledge placeholder writes', () => {
       status: async () => ({ ...await fake.status(), id: 'privacy-chat', providerRouteClasses: { vendor: 'own-vendor' } }),
     }
     ctx.effect(() => ctx.runtimes.add(runtime))
-    const bot = ctx.bots.create({ name: 'Scout', role: 'researcher', runtime: runtime.id, model: 'retired/model', instructions: '' })
+    const bot = ctx.bots.create({ name: 'Scout', role: 'researcher', runtime: runtime.id, model: 'vendor/model', instructions: '' })
     const chatId = projectChatId(project.id, bot.id)
     const open = 'Quasar uses a rehearsal channel.'
     const past = 'From the old brief: ' + contact
@@ -319,6 +319,7 @@ describe('knowledge placeholder writes', () => {
       return sent[count - 1]!
     }
     expect((await ask(1)).brief).toContain(contact)
+    ctx.bots.update(bot.id, { model: 'retired/model' })
     ctx.projects.update(project.id, { sanitizeKnowledge: true })
     const unknown = await ask(2)
     expect(unknown.brief).toContain(open)

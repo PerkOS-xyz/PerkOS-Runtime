@@ -673,7 +673,7 @@ export class Chats extends Service {
       : (thread.knowledgeScopes?.() ?? []).filter(scope => scope.startsWith('project:')).map(scope => scope.slice('project:'.length))
     const protectedProjects = new Set(projectIds.filter(id => this.ctx.get('projects')?.project(id)?.sanitizeKnowledge === true))
     const enabled = protectedProjects.size > 0
-    const routeClass = enabled ? knowledgeRouteClass(status, model) : modelRouteClass(status, model)
+    const routeClass = knowledgeRouteClass(status, model)
     // Folder-capable runtimes can retain native tools even without a project workspace.
     if (thread.internal !== undefined && runtime.worksInFolders === true) {
       journalRun.finish(controller.signal, true)
