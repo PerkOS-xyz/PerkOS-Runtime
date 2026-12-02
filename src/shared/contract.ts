@@ -1709,6 +1709,53 @@ export interface LinkPermission extends LinkPermissionDraft {
   endedAt?: number
 }
 
+export const LENDING_ACTIONS = ['submit', 'status', 'events', 'ask', 'cancel', 'result'] as const
+export type LendingAction = typeof LENDING_ACTIONS[number]
+
+export interface LendingGrantDraft {
+  seat: { id: string; modelRoute: string }
+  may: LendingAction[]
+  limits: {
+    until: number
+    taskLimit: number
+    tokenBudget: number
+    minuteBudget: number
+    concurrent: 1
+    maxBundleBytes: number
+    maxPatchBytes: number
+    maxTaskMinutes: number
+  }
+  network: { egress: string[] }
+  terms: { outputOwner: 'borrower' | 'lender'; deletionPromise: string }
+}
+
+export interface LendingGrant extends LendingGrantDraft {
+  id: string
+  issuedAt: number
+  /** Full RFC 7638 fingerprints of the signing and receiving node keys. */
+  issuer: string
+  holder: string
+  signature: string
+}
+
+export interface LendingUsage { tasks: number; tokens: number; minutes: number }
+
+export interface LendingGrantView {
+  grant: LendingGrant
+  peerName: string
+  direction: 'lent' | 'borrowed'
+  usage: LendingUsage
+  endedAt?: number
+}
+
+/** Private to the authenticated lender-to-holder link. */
+export interface LendingGrantUpdate {
+  grant: LendingGrant
+  usage: LendingUsage
+  endedAt?: number
+  endProof?: string
+}
+
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {
   encrypted?: boolean
@@ -1860,6 +1907,8 @@ export interface RemoteStatus {
   /** A one-time code to pair a new device, while one is open. */
   pairing?: { code: string; expiresAt: number }
   devices: DeviceView[]
+  /** Signed grants kept on this computer, visible at its own window. */
+  lendingGrants?: LendingGrantView[]
   /** Why other devices cannot reach it, when they cannot. */
   problem?: string
 }
@@ -2513,6 +2562,9 @@ export interface PerkosApi {
   /** Other devices (the person's phone, another computer) reaching this computer's agents. Only this computer can change it. */
   remote: {
     status(): Promise<RemoteStatus>
+    inviteForLending(address: string): Promise<void>
+    issueLendingGrant(deviceId: string, draft: LendingGrantDraft): Promise<void>
+    endLendingGrant(grantId: string): Promise<void>
     setReach(reach: RemoteReach): Promise<RemoteStatus>
     enable(): Promise<RemoteStatus>
     disable(): Promise<RemoteStatus>

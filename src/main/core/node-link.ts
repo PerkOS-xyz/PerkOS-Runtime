@@ -11,8 +11,9 @@ import type { IncomingMessage } from 'node:http'
 import { request } from 'node:https'
 import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, publicJwk, signedBy, thumbprintOf, type EncryptionKeyRefusal, type PublicJwk } from './node-key'
 import { LINK_ENDED, type EndDelivery } from './link-ended'
+import { LENDING_GRANTS_HEADER } from './lending-grant'
 import { WebSocket } from 'ws'
-import type { CoreEvent, EncryptionPublicJwk } from '../../shared/contract'
+import type { CoreEvent, EncryptionPublicJwk, LendingGrantUpdate } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
 import { heartbeatExpired, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_LAG_ALLOWANCE_MS, linkedTimeout, waitsForLinkReach } from '../../shared/linked-timeout'
 import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
@@ -39,6 +40,7 @@ export interface LinkEvents {
   connected?(handshake?: LinkHandshake): void
   disconnected?(reason: LinkEnd): void
   permissionEnded?(at: number | null): void
+  lendingGrant?(update: LendingGrantUpdate): void
   share?(share: Extract<CoreEvent, { type: 'link/share' }>['share']): boolean
   /** An event from the other computer, once, in order. */
   event(event: CoreEvent, snapshot?: BoardSnapshot): void
@@ -88,6 +90,7 @@ interface Message {
   eventChunk?: string
   lastChunk?: boolean
   permissionEnded?: number | null
+  lendingGrant?: LendingGrantUpdate
   linkEnded?: unknown
   hello?: { seq: number; boot?: string }
   boardResume?: string[]
@@ -400,7 +403,8 @@ export class NodeLink {
     const startedAt = Date.now()
     const started = performance.now()
     const socket = new WebSocket(target, { agent, handshakeTimeout: 15_000,
-      headers: { [PEER_LINK_HEADER]: '1', [LINK_EVENT_CHUNKS]: '1', [BOARD_RESUME_HEADER]: '1' }, allowSynchronousEvents: false })
+      headers: { [PEER_LINK_HEADER]: '1', [LINK_EVENT_CHUNKS]: '1', [BOARD_RESUME_HEADER]: '1',
+        ...(agent === undefined || this.on.lendingGrant === undefined ? {} : { [LENDING_GRANTS_HEADER]: '1' }) }, allowSynchronousEvents: false })
     this.socket = socket
     let reason: LinkEnd | undefined
     let reported = false
@@ -476,7 +480,7 @@ export class NodeLink {
           connected(linkHandshake(peer.version, peer.at, startedAt, performance.now() - started))
         } else if (data.hello !== undefined || data.reset === true) connected()
       }
-      this.receive(String(raw), handshake, (part, last) => {
+      this.receive(String(raw), handshake, agent !== undefined, (part, last) => {
         chunkChars += part.length
         if (part.length === 0 || part.length > LINK_EVENT_CHARS || chunkChars > 100 * 1024 * 1024) {
           this.closeLink?.('socket-error')
@@ -487,7 +491,7 @@ export class NodeLink {
         const event = chunks.join('')
         chunks = []
         chunkChars = 0
-        this.receive(event, handshake)
+        this.receive(event, handshake, agent !== undefined)
       })
     })
     socket.on('ping', () => {
@@ -518,7 +522,7 @@ export class NodeLink {
     })
   }
 
-  private receive(raw: string, handshake: (data: Message) => void, chunk?: (part: string, last: boolean) => void): void {
+  private receive(raw: string, handshake: (data: Message) => void, encrypted: boolean, chunk?: (part: string, last: boolean) => void): void {
     let data: Message
     try {
       data = JSON.parse(raw) as Message
@@ -531,6 +535,10 @@ export class NodeLink {
       return
     }
     if (data.linkEnded !== undefined && this.on.ended?.(data.linkEnded, 'told-now')) return
+    if (data.lendingGrant !== undefined) {
+      if (encrypted && data.lendingGrant !== null && typeof data.lendingGrant === 'object') this.on.lendingGrant?.(data.lendingGrant)
+      return
+    }
     if (data.reset === true && (!Array.isArray(data.boardResume) || data.boot !== this.boot)) this.boards.clear()
     handshake(data)
     if (data.permissionEnded === null || (typeof data.permissionEnded === 'number' && Number.isFinite(new Date(data.permissionEnded).getTime()))) {

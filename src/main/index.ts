@@ -29,7 +29,7 @@ import { restartAfterUpdate } from './update-restart'
 import { SparkyDrafts } from './sparky-drafts'
 import { startWatchdog } from './watchdog'
 import { shutdownBuiltinEngines } from './plugins/runtime-builtin/engine'
-import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyLinkRequests, notifyWork } from './notify'
+import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyLinkRequests, notifyWork, showNotice } from './notify'
 import { noteStopping, startCore } from './core/app'
 import statsWorker from './core/stats-worker?nodeWorker'
 import { journalProcessErrors } from './core/process-errors'
@@ -249,6 +249,17 @@ async function main(): Promise<void> {
   const stopWork = notifyWork(ctx, window)
   const stopClosed = notifyClosedLinks(ctx, window)
   const stopLinkRequests = notifyLinkRequests(ctx, window)
+  const stopLendingNotices = ctx.on('lending/notice', (seat, notice) => {
+    if (window.isDestroyed()) return
+    const message = notice === 'ended' ? 'The grant ended.'
+      : notice === 'warning' ? 'The grant reached 80% of a budget.'
+        : 'Recorded usage reached a grant budget.'
+    try {
+      showNotice(window, 'Lending grant', `${seat} · ${message}`, 'devices')
+    } catch (error) {
+      ctx.log.error('app.notify', 'Lending grant notice', error, { expected: true })
+    }
+  })
   ctx.nodes.confirmDiscardOutbox = async (name, count, ended) => {
     if (window.isDestroyed()) return false
     const messages = `${count} unsent ${count === 1 ? 'message' : 'messages'}`
@@ -268,7 +279,14 @@ async function main(): Promise<void> {
     if (!window.isVisible() || window.isMinimized()) showPrimary()
     return confirmReach(request, async (message, reading) => {
       if (window.isDestroyed() || reading.aborted) return undefined
-      const { response } = await dialog.showMessageBox(window, { type: 'question', title: 'Confirm agent access', ...message, signal: reading })
+      const lending = request.lendingGrant === true
+      const { response } = await dialog.showMessageBox(window, {
+        type: 'question', title: lending ? 'Confirm lending grant' : 'Confirm agent access', ...message, signal: reading,
+        ...(lending ? {
+          message: message.message.replace(/ is asking to change agent access(?= \(part \d+ of \d+\)$|$)/, ' would receive a lending grant'),
+          buttons: message.buttons.map(button => button === 'Allow change' ? 'Issue grant' : button),
+        } : {}),
+      })
       return window.isDestroyed() || reading.aborted ? undefined : response
     }, signal)
   }
@@ -284,6 +302,7 @@ async function main(): Promise<void> {
     stopWork()
     stopClosed()
     stopLinkRequests()
+    stopLendingNotices()
     stopWatching()
   }
   const rendererUrl = process.env['ELECTRON_RENDERER_URL']

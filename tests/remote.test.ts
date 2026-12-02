@@ -1,7 +1,7 @@
-import { legacyComputer } from './link-fixture'
+import { approvePending, legacyComputer } from './link-fixture'
 import { createHash, generateKeyPairSync } from 'node:crypto'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
-import { LINK_ACTIONS, type CoreEvent, type RuntimeStatus } from '../src/shared/contract'
+import { LINK_ACTIONS, type CoreEvent, type LendingGrantDraft, type RuntimeStatus } from '../src/shared/contract'
 import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
 import { LINK_QUEUE_CHARS } from '../src/main/core/link-queue'
 import { Coordinator } from '../src/coordinator/client'
@@ -14,7 +14,7 @@ import { execFile } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { networkInterfaces, platform, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { Server } from 'node:http'
+import type { IncomingMessage, Server } from 'node:http'
 import { get as httpsGet, Server as HttpsServer } from 'node:https'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -34,6 +34,7 @@ import { pinnedPost, PinnedLinkAgent } from '../src/main/core/link-tls'
 import { INTRODUCTION_WAITS, IntroductionWaits } from '../src/main/core/link-requests'
 import { NodeKey, thumbprintOf } from '../src/main/core/node-key'
 import { LINK_ENDED } from '../src/main/core/link-ended'
+import { LENDING_GRANTS_HEADER } from '../src/main/core/lending-grant'
 import { nodeFingerprint } from '../src/shared/key'
 import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS, type LinkReachRequest } from '../src/main/remote'
 import { freePort } from './free-port'
@@ -489,6 +490,139 @@ describe('remote access', () => {
     decisions.at(-1)!(true)
     expect(await pending).toHaveProperty('error', expect.stringContaining('not allowed'))
     expect(ctx.projects.project(project.id)?.access).toBeUndefined()
+  })
+
+  it('issues lending grants from the affected window and delivers their budgets and end to the borrower', async () => {
+    const { connect } = await reachFixture()
+    const borrowerCtx = new Context()
+    const borrowerDir = mkdtempSync(join(tmpdir(), 'perkos-borrower-'))
+    await borrowerCtx.plugin(Secrets, { dataDir: borrowerDir, box: fileBox(borrowerDir) })
+    await borrowerCtx.plugin(Nodes, { dataDir: borrowerDir, link: { retryMinMs: 40, retryMaxMs: 150 } })
+    const borrower = new RemoteAccess(borrowerCtx, { dataDir: borrowerDir, webRoot: join(borrowerDir, 'web') })
+    const coordinator = new Coordinator(port, join(dataDir, 'lending-coordinator.json'))
+    const local = createApi(ctx, { local: true, remote, pickFolder: async () => undefined, openExternal: async () => {} })
+    const earlierPeer = (request: IncomingMessage) => { delete request.headers[LENDING_GRANTS_HEADER] }
+    const negotiated = tlsServer()
+    negotiated.prependListener('upgrade', earlierPeer)
+    try {
+      local.handlers['remote.inviteForLending']!(base)
+      const invitation = remote.currentInvitation()!
+      expect(invitation.permission).toMatchObject({ agents: [], projects: [], may: [] })
+      const node = await approvePending(borrowerCtx.nodes, remote, await borrowerCtx.nodes.link(base, invitation.code))
+      const holder = borrowerCtx.nodes.key!.thumbprint
+      const device = remote.status().devices.find(each => each.fingerprint === nodeFingerprint(borrowerCtx.nodes.key!.jwk))!
+      await vi.waitFor(() => expect(remote.status().devices.find(each => each.id === device.id)).toMatchObject({ online: true, encrypted: true }))
+      const draft: LendingGrantDraft = {
+        seat: { id: 'guest', modelRoute: 'builtin/local' }, may: ['submit', 'result'],
+        limits: { until: Date.now() + 60_000, taskLimit: 5, tokenBudget: 1000, minuteBudget: 10, concurrent: 1,
+          maxBundleBytes: 1000, maxPatchBytes: 2000, maxTaskMinutes: 5 },
+        network: { egress: [] }, terms: { outputOwner: 'borrower', deletionPromise: 'Delete the workspace at the end.' },
+      }
+      const method = 'remote.issueLendingGrant'
+      const args = [device.id, draft]
+      const answers: Array<(allow: boolean) => void> = []
+      const confirm = vi.fn((_request: LinkReachRequest) => new Promise<boolean>(resolve => answers.push(resolve)))
+      remote.confirmReachAtWindow = confirm
+      const { token, deviceId } = await (await pairWith(remote.pair().pairing!.code)).json() as { token: string; deviceId: string }
+      remote.setScope(deviceId, 'act')
+      const phone = await connect(token, true)
+      const phoneFrames: Array<{ event?: CoreEvent }> = []
+      const receivePhoneFrame = (raw: WebSocket.RawData) => phoneFrames.push(JSON.parse(String(raw)))
+      phone.socket.on('message', receivePhoneFrame)
+      expect(await phone.call(method, args)).toHaveProperty('error', expect.stringContaining('on the computer itself'))
+      await coordinator.pair(remote.pairAgent('coordinate').code, 'Lending coordinator')
+      await coordinator.connect()
+      await expect(coordinator.call(method, args)).rejects.toThrow('on the computer itself')
+      const link = borrowerCtx.nodes['links'].get(node.id)!
+      await expect(link.call('bots.list', [], AT_THE_WINDOW)).rejects.toThrow('not allowed')
+      await expect(link.call(method, args, AT_THE_WINDOW)).rejects.toThrow('not allowed')
+      remote.setLinkPermission(device.id, { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
+      await expect(link.call(method, args, AT_THE_WINDOW)).rejects.toThrow('on the computer itself')
+      remote.setLinkPermission(device.id, invitation.permission)
+      expect(confirm).not.toHaveBeenCalled()
+
+      const issue = () => Promise.resolve(local.handlers[method]!(...args))
+      const refused = issue()
+      await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
+      expect(remote.lending.list()).toEqual([])
+      answers[0]!(false)
+      await expect(refused).rejects.toThrow('Confirm the lending grant')
+
+      const accepted = issue()
+      await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
+      expect(confirm.mock.calls[1]?.[0].change.detail).toContain('builtin/local')
+      answers[1]!(true)
+      await accepted
+      const { grant } = remote.lending.list()[0]!
+      expect(grant.holder).toBe(holder)
+      // A TLS peer from before lending can still call over this link, without receiving the private grant frame.
+      await expect(link.call('bots.list', [], AT_THE_WINDOW)).rejects.toThrow('not allowed')
+      expect(borrower.lending.list()).toEqual([])
+      negotiated.off('upgrade', earlierPeer)
+      await remote.disable()
+      await remote.enable()
+      await vi.waitFor(() => expect(borrower.lending.list()[0]).toMatchObject({ grant, direction: 'borrowed' }))
+      const reconnectedPhone = await connect(token, true)
+      reconnectedPhone.socket.on('message', receivePhoneFrame)
+      expect(remote.status().lendingGrants?.[0]?.grant).toEqual(grant)
+      expect(borrower.status().lendingGrants?.[0]?.grant).toEqual(grant)
+      await vi.waitFor(() => expect(phoneFrames.some(frame => frame.event?.type === 'remote')).toBe(true))
+      const lenderNotice = vi.fn()
+      const borrowerNotice = vi.fn()
+      ctx.on('lending/notice', lenderNotice)
+      borrowerCtx.on('lending/notice', borrowerNotice)
+      remote.lending.recordUsage(grant.id, { tasks: 4, tokens: 0, minutes: 0 })
+      expect(lenderNotice).toHaveBeenCalledWith('guest', 'warning')
+      await vi.waitFor(() => expect(borrowerNotice).toHaveBeenCalledWith('guest', 'warning'))
+      remote.lending.recordUsage(grant.id, { tasks: 1, tokens: 0, minutes: 0 })
+      expect(() => remote.lending.authorize(grant.id, holder, 'submit')).toThrow('used its budget')
+      expect(lenderNotice).toHaveBeenCalledWith('guest', 'exhausted')
+      await vi.waitFor(() => expect(borrowerNotice).toHaveBeenCalledWith('guest', 'exhausted'))
+      expect(JSON.stringify(phoneFrames)).not.toContain(grant.id)
+
+      await remote.disable()
+      const end = 'remote.endLendingGrant'
+      local.handlers[end]!(grant.id)
+      expect(() => remote.lending.authorize(grant.id, holder, 'result')).toThrow('does not allow')
+      expect(borrower.lending.list()[0]?.endedAt).toBeUndefined()
+      await remote.enable()
+      await vi.waitFor(() => expect(borrowerNotice).toHaveBeenCalledWith('guest', 'ended'), { timeout: 3000 })
+      expect(borrower.lending.list()[0]?.endedAt).toBe(remote.lending.list()[0]?.endedAt)
+
+      const second = issue()
+      await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(3))
+      answers[2]!(true)
+      await second
+      const current = remote.lending.list().find(each => each.grant.id !== grant.id)!.grant
+      await vi.waitFor(() => expect(borrower.lending.list().some(each => each.grant.id === current.id)).toBe(true))
+      await remote.disable()
+      remote.endLinkPermission(device.id)
+      expect(() => remote.lending.authorize(current.id, holder, 'submit')).toThrow('does not allow')
+      expect(remote.lending.updates(ctx.nodes.key!, holder)).toEqual([])
+      const received = vi.fn()
+      borrowerCtx.on('lending/received', received)
+      await remote.enable()
+      await vi.waitFor(() => expect(borrower.lending.list().find(each => each.grant.id === current.id)?.endedAt).toEqual(expect.any(Number)))
+      remote.setLinkPermission(device.id, invitation.permission)
+      await vi.waitFor(() => expect(borrowerCtx.nodes.list().find(each => each.id === node.id)?.permissionEnded).toBeUndefined())
+      expect(received).not.toHaveBeenCalled()
+
+      const third = issue()
+      await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(4))
+      answers[3]!(true)
+      await third
+      const latest = remote.lending.list().find(each => each.endedAt === undefined)!.grant
+      await vi.waitFor(() => expect(borrower.lending.list().some(each => each.grant.id === latest.id && each.endedAt === undefined)).toBe(true))
+      remote.revoke(device.id)
+      expect(remote.lending.updates(ctx.nodes.key!, holder)).toEqual([])
+      await vi.waitFor(() => expect(borrower.lending.list().find(each => each.grant.id === latest.id)?.endedAt).toEqual(expect.any(Number)))
+    } finally {
+      coordinator.close()
+      local.dispose()
+      await borrower.dispose()
+      await borrowerCtx.fiber.dispose()
+      rmSync(borrowerDir, { recursive: true, force: true })
+    }
   })
 
   it('delegates reach changes only to the link whose switch was turned on', async () => {
