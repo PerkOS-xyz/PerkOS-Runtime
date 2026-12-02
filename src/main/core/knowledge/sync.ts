@@ -9,7 +9,18 @@
  * `perkos-id`, so a rename travels as a move.
  */
 import { diff3Merge } from 'node-diff3'
+import type { KnowledgePrivacyLabel } from '../../../shared/contract'
+import { isPrivacyLabel } from '../../../shared/knowledge-privacy'
 import { formatNote, parseNote } from './note'
+
+/** Advertised by the hello response and sent back on requests that use the labelled protocol. */
+export const KNOWLEDGE_LABELS_VERSION = 1
+
+export function readSyncLabel(value: unknown): KnowledgePrivacyLabel | undefined {
+  if (value === undefined) return undefined
+  if (!isPrivacyLabel(value)) throw new Error('Invalid knowledge sync privacy label.')
+  return value
+}
 
 /** One note as a node sees it: where it is in its scope's folder, and its content's hash; or that it was deleted. */
 export interface SyncEntry {
@@ -19,7 +30,19 @@ export interface SyncEntry {
   /** SHA-256 of the file's content; empty for a deleted note. */
   hash: string
   deleted?: boolean
+  noteLabel?: KnowledgePrivacyLabel
 }
+
+export interface SyncChange {
+  id: string
+  path?: string
+  content?: string
+  deleted?: boolean
+  noteLabel?: KnowledgePrivacyLabel
+}
+
+export type SyncContent = Required<Pick<SyncChange, 'id' | 'path' | 'content'>> &
+  Pick<SyncChange, 'noteLabel'> & { scopeLabel?: KnowledgePrivacyLabel }
 
 /** What to do with one note. */
 export type SyncStep =

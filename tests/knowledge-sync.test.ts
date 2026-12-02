@@ -9,7 +9,7 @@ import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { hashOf, Knowledge, syncPath } from '../src/main/core/knowledge'
 import { KnowledgeSync, pruneKnowledgeSyncObjects } from '../src/main/core/knowledge-sync'
-import { mergeNote, planSync, type SyncEntry } from '../src/main/core/knowledge/sync'
+import { KNOWLEDGE_LABELS_VERSION, mergeNote, planSync, type SyncEntry } from '../src/main/core/knowledge/sync'
 import { Log } from '../src/main/core/log'
 import { Nodes } from '../src/main/core/nodes'
 import { Orgs } from '../src/main/core/orgs'
@@ -19,6 +19,8 @@ import { Secrets } from '../src/main/core/secrets'
 import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
 import type { NodeUnlinkCleanup } from '../src/shared/contract'
+import { BY_ITSELF } from '../src/shared/initiator'
+import { businessScope } from '../src/shared/knowledge-privacy'
 
 vi.mock('node:fs', async importOriginal => {
   const fs = await importOriginal<typeof import('node:fs')>()
@@ -112,6 +114,113 @@ afterEach(async () => {
 })
 
 describe('knowledge between two nodes', () => {
+  it('syncs note and scope labels along with new notes, including a label on an empty scope', async () => {
+    const { laptop, home, homeId } = await pair()
+    const project = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.defaultOrg().id, name: 'Shared project' })
+    home.ctx.projects.adopt({ id: project.id, name: project.name })
+    const scope = `project:${project.id}`
+    const note = laptop.ctx.knowledge.write('global', { title: 'Runbook', body: 'Service instructions.' })
+    laptop.ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+    laptop.ctx.knowledge.setPrivacy({ kind: 'scope', id: 'global' }, 'trusted')
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
+
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(home.ctx.knowledge.read('global', note.id).body).toBe('Service instructions.\n')
+    expect(home.ctx.knowledge.privacy()).toEqual({ scopes: { global: 'trusted', [scope]: 'private' }, notes: { [note.id]: 'private' } })
+    expect(laptop.ctx.knowledge.privacy().scopes[scope]).toBe('private')
+    await expect(laptop.ctx.nodes.call(homeId, 'knowledge.sync.entries', ['global', KNOWLEDGE_LABELS_VERSION], BY_ITSELF))
+      .resolves.toMatchObject({ scopeLabel: 'trusted', entries: [{ id: note.id, noteLabel: 'private' }] })
+
+    const remote = home.remote!
+    remote.setLinkPermission(remote.status().devices[0]!.id, { agents: [], projects: [project.id], may: ['see state'] })
+    await until(() => laptop.ctx.nodes.sharingFrom(homeId)?.syncWrites === false)
+    await expect(laptop.ctx.nodes.call(homeId, 'knowledge.sync.hello', [], BY_ITSELF))
+      .resolves.toMatchObject({ privacyLabels: KNOWLEDGE_LABELS_VERSION, links: [] })
+    await expect(laptop.ctx.nodes.call(homeId, 'knowledge.sync.entries', [scope, KNOWLEDGE_LABELS_VERSION], BY_ITSELF))
+      .resolves.toMatchObject({ scopeLabel: 'private', entries: [] })
+  })
+
+  it('keeps the stricter note labels on both computers when only the labels change', async () => {
+    const { laptop, home, homeId } = await pair()
+    const first = laptop.ctx.knowledge.write('global', { title: 'First', body: 'First note.' })
+    const second = laptop.ctx.knowledge.write('global', { title: 'Second', body: 'Second note.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    const before = home.ctx.knowledge.read('global', first.id).review
+    laptop.ctx.knowledge.setPrivacy({ kind: 'note', id: first.id }, 'private')
+    laptop.ctx.knowledge.setPrivacy({ kind: 'note', id: second.id }, 'open')
+    home.ctx.knowledge.setPrivacy({ kind: 'note', id: first.id }, 'trusted')
+    home.ctx.knowledge.setPrivacy({ kind: 'note', id: second.id }, 'trusted')
+    laptop.ctx.knowledge.setPrivacy({ kind: 'scope', id: 'global' }, 'trusted')
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: 'global' }, 'private')
+
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    for (const { ctx } of [laptop, home]) {
+      expect(ctx.knowledge.privacy()).toEqual({ scopes: { global: 'private' }, notes: { [first.id]: 'private', [second.id]: 'trusted' } })
+    }
+    expect(home.ctx.knowledge.read('global', first.id).review).toEqual(before)
+    expect((await laptop.ctx.log.query({ eventPrefix: 'sync.refused_change' })).entries).toContainEqual(expect.objectContaining({
+      level: 'warn', data: expect.objectContaining({ peerNodeId: homeId, entity: 'knowledge', field: 'privacy', count: 1 }),
+    }))
+  })
+
+  it('refuses and logs a linked peer lowering a saved note and scope label', async () => {
+    const { laptop, home, homeId } = await pair()
+    const note = home.ctx.knowledge.write('global', { title: 'Home note', body: 'Current text.' })
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: 'global' }, 'private')
+    home.ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+    await laptop.ctx.nodes.call(homeId, 'knowledge.sync.apply', [
+      'global', [{ id: note.id, noteLabel: 'open' }], KNOWLEDGE_LABELS_VERSION, 'trusted',
+    ], BY_ITSELF)
+
+    expect(home.ctx.knowledge.privacy()).toEqual({ scopes: { global: 'private' }, notes: { [note.id]: 'private' } })
+    expect((await home.ctx.log.query({ eventPrefix: 'sync.refused_change' })).entries).toContainEqual(expect.objectContaining({
+      level: 'warn', data: expect.objectContaining({
+        entity: 'knowledge', field: 'privacy', peerNodeId: laptop.ctx.nodes.self().id, count: 2,
+      }),
+    }))
+    const incoming = { id: 'incoming', path: 'Incoming.md', content: '---\nperkos-id: incoming\n---\nNew text.\n', noteLabel: 'open' }
+    await laptop.ctx.nodes.call(homeId, 'knowledge.sync.apply', ['global', [incoming], KNOWLEDGE_LABELS_VERSION], BY_ITSELF)
+    const received = home.ctx.knowledge.read('global', incoming.id)
+    expect(received.body).toBe('New text.\n')
+    expect(home.ctx.knowledge.readableBy(received, 'own-vendor')).toBe(false)
+  })
+
+  it('withholds Private entries and text in either direction when a peer omits label support', async () => {
+    const { laptop, home, homeId } = await pair()
+    const shared = laptop.ctx.knowledge.write('global', { title: 'Previously shared', body: 'Old text.' })
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    laptop.ctx.knowledge.setPrivacy({ kind: 'note', id: shared.id }, 'private')
+    laptop.ctx.knowledge.write('global', { id: shared.id, title: shared.title, body: 'Now private.' })
+    const mine = laptop.ctx.knowledge.write('global', { title: 'Laptop private', body: 'Laptop marker.' })
+    laptop.ctx.knowledge.setPrivacy({ kind: 'note', id: mine.id }, 'private')
+    laptop.ctx.knowledge.write('global', { title: 'Laptop open', body: 'Still shares.' })
+    const theirs = home.ctx.knowledge.write('global', { title: 'Home private', body: 'Home marker.' })
+    home.ctx.knowledge.setPrivacy({ kind: 'note', id: theirs.id }, 'private')
+    const open = home.ctx.knowledge.write('global', { title: 'Home open', body: 'Still shares.' })
+    const orgId = home.ctx.orgs.defaultOrg().id
+    const project = home.ctx.projects.create({ orgId, name: 'Private project' })
+    laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+    const scope = `project:${project.id}`
+    const inherited = home.ctx.knowledge.write(scope, { title: 'Inherited private', body: 'Project marker.' })
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: businessScope(orgId) }, 'private')
+
+    const call = laptop.ctx.nodes.call.bind(laptop.ctx.nodes)
+    vi.spyOn(laptop.ctx.nodes, 'call').mockImplementation((nodeId, method, args, initiator) =>
+      method === 'knowledge.sync.hello' ? Promise.resolve({ id: homeId, links: [] }) : call(nodeId, method, args, initiator))
+    const entries = await call(homeId, 'knowledge.sync.entries', ['global'], BY_ITSELF) as SyncEntry[]
+    expect(entries.map(entry => entry.id).sort()).toEqual([shared.id, open.id].sort())
+    await expect(call(homeId, 'knowledge.sync.read', ['global', [theirs.id]], BY_ITSELF)).resolves.toEqual([])
+    await call(homeId, 'knowledge.sync.apply', ['global', [{ id: theirs.id, deleted: true }]], BY_ITSELF)
+    await expect(call(homeId, 'knowledge.sync.entries', [scope], BY_ITSELF)).resolves.toEqual([])
+    await expect(call(homeId, 'knowledge.sync.read', [scope, [inherited.id]], BY_ITSELF)).resolves.toEqual([])
+
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(titles(home, 'global')).toEqual(['Home open', 'Home private', 'Laptop open', 'Previously shared'])
+    expect(titles(laptop, 'global')).toEqual(['Home open', 'Laptop open', 'Laptop private', 'Previously shared'])
+    expect(bodyOf(home, 'global', shared.title)).toBe('Old text.\n')
+    expect(titles(laptop, scope)).toEqual([])
+  })
+
   it('keeps the old object through an in-flight sync and an unconfirmed update', async () => {
     const { laptop, home, homeId } = await pair()
     const { knowledge, knowledgeSync } = laptop.ctx
@@ -184,6 +293,7 @@ describe('knowledge between two nodes', () => {
     const hash = hashOf(content)
     const call = laptop.ctx.nodes.call.bind(laptop.ctx.nodes)
     const spy = vi.spyOn(laptop.ctx.nodes, 'call').mockImplementation((nodeId, method, args, initiator) => {
+      if (method === 'knowledge.sync.hello') return Promise.resolve({ id: homeId, links: [] })
       if (method === 'knowledge.sync.entries') return Promise.resolve([entry(id, hash, path)])
       if (method === 'knowledge.sync.read') return Promise.resolve([{ id, path, content }])
       return call(nodeId, method, args, initiator)
@@ -560,6 +670,7 @@ describe('knowledge between two nodes', () => {
 
     laptop.ctx.knowledge.write('global', { id: note.id, title: 'Menu', category: 'Decisions', body: 'Six dishes.\n\nOpen at 8.\n\nFlan for dessert.' })
     home.ctx.knowledge.write('global', { id: note.id, title: 'Menu', category: 'Decisions', body: 'Four dishes.\n\nOpen at 8.\n\nFlan for dessert.' })
+    home.ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
     const conflicted = await laptop.ctx.knowledgeSync.sync(homeId)
     expect(conflicted.find(report => report.scopeId === 'global')?.conflicts).toBe(1)
     expect((await laptop.ctx.log.query({ eventPrefix: 'sync.finished' })).entries).toContainEqual(expect.objectContaining({
@@ -570,6 +681,7 @@ describe('knowledge between two nodes', () => {
       const copy = each.ctx.knowledge.notes('global').find(item => item.title.startsWith('Menu (conflicted copy'))
       expect(copy, 'conflict copy').toBeDefined()
       expect(copy?.review?.pendingRevision).toEqual(expect.any(String))
+      expect(each.ctx.knowledge.privacy().notes[copy!.id]).toBe('private')
       expect(each.ctx.knowledge.read('global', copy?.id ?? '').body).toContain('Four dishes.')
     }
   })

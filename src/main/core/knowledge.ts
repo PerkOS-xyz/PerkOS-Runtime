@@ -23,15 +23,15 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, type FSWatcher, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, watch, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { CoreEvent, KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgePrivacy, KnowledgePrivacyTarget, KnowledgeScope, Project, RouteClass, Task } from '../../shared/contract'
-import { businessOfScope, isPrivacyLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
+import type { CoreEvent, KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgePrivacy, KnowledgePrivacyLabel, KnowledgePrivacyTarget, KnowledgeScope, Project, RouteClass, Task } from '../../shared/contract'
+import { businessOfScope, isPrivacyLabel, strictestLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
 import { looksPersonal, looksSecret, type PersonalData } from '../../shared/knowledge-scan'
 import type {} from './chats'
 import type {} from './db'
 import type { LogFields } from './log'
-import { privacyFilter, readKnowledgePrivacy, saveKnowledgePrivacy } from './knowledge-privacy'
+import { explicitLabel, mergeKnowledgePrivacy, privacyFilter, readKnowledgePrivacy, saveKnowledgePrivacy, syncScopeLabel } from './knowledge-privacy'
 import { excerptOf, fileTitle, formatNote, parseNote } from './knowledge/note'
-import type { SyncEntry } from './knowledge/sync'
+import type { SyncChange, SyncContent, SyncEntry } from './knowledge/sync'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -42,7 +42,7 @@ declare module '@deepseek-ai/cordis' {
     /** Notes in a scope changed, through the app or in the folder; `*` when it is not known which. */
     'knowledge/changed'(scopeId: string): void
     'knowledge/personal'(notice: Extract<CoreEvent, { type: 'knowledge/personal' }>): void
-    /** The person changed a privacy label: all of this computer's labels. Notes did not change. */
+    /** A privacy label changed: all of this computer's labels. */
     'knowledge/privacy'(privacy: KnowledgePrivacy): void
   }
 }
@@ -69,6 +69,7 @@ const sentenceSegments = new Intl.Segmenter('en', { granularity: 'sentence' })
 
 type SyncComputer = NonNullable<NonNullable<KnowledgeNoteView['review']>['computer']>
 export type KnowledgeSyncEntry = SyncEntry & { discarded?: true }
+export type KnowledgeSyncEntries = { entries: KnowledgeSyncEntry[]; scopeLabel?: KnowledgePrivacyLabel }
 
 interface NoteReview {
   computer?: SyncComputer
@@ -806,6 +807,18 @@ export class Knowledge extends Service {
     return join(this.syncDir, 'state', `${scopeId.replace(/[^\w-]/g, '-')}.json`)
   }
 
+  /** The labels used for one sync operation, with business restrictions included in a project's scope. */
+  syncPolicy(scopeId: string) {
+    const { project } = this.plan(scopeId)
+    const orgId = project?.orgId
+    const privacy = this.privacy()
+    if (privacy.unreadable) throw new Error('The knowledge privacy settings are invalid.')
+    const scopeLabel = syncScopeLabel(privacy, scopeId, orgId)
+    const noteLabelFor = (id: string) => explicitLabel(privacy.notes, id)
+    const isPrivate = (id: string) => strictestLabel([scopeLabel, noteLabelFor(id)]) === 'private'
+    return { orgId, scopeLabel, noteLabelFor, isPrivate }
+  }
+
   private reviewFile(scopeId: string): string {
     return join(this.syncDir, 'reviews', `${hashOf(scopeId)}.json`)
   }
@@ -828,10 +841,11 @@ export class Knowledge extends Service {
    * A note with no `perkos-id` (written by another editor) gets one. A note
    * that looks like it holds a key stays on this computer.
    * @param scopeId - the scope.
+   * @param withLabels - whether the peer understands privacy labels.
    * @returns the notes, and the paths kept back.
    */
-  syncEntries(scopeId: string): { entries: KnowledgeSyncEntry[]; held: string[] } {
-    this.plan(scopeId)
+  syncEntries(scopeId: string, withLabels = true): KnowledgeSyncEntries & { held: string[] } {
+    const { scopeLabel, noteLabelFor, isPrivate } = this.syncPolicy(scopeId)
     const folder = this.locate(scopeId)
     const reviews = this.reviews(scopeId)
     const previous = readJson(this.syncStateFile(scopeId), {}) as Record<string, SyncEntry>
@@ -885,24 +899,37 @@ export class Knowledge extends Service {
       if (now[id] === undefined && !secretInNote(entry.path, id)) now[id] = { id, path: entry.path, hash: '', deleted: true }
     }
     writeJson(this.syncStateFile(scopeId), now)
-    return { entries: Object.values(now), held }
+    const entries = Object.values(now).flatMap(entry => {
+      if (!withLabels) return isPrivate(entry.id) ? [] : [entry]
+      const noteLabel = noteLabelFor(entry.id)
+      return [noteLabel === undefined ? entry : { ...entry, noteLabel }]
+    })
+    return { entries, held, ...(withLabels && scopeLabel !== undefined ? { scopeLabel } : {}) }
   }
 
   /**
    * @param scopeId - the scope.
    * @param ids - notes to read.
+   * @param withLabels - whether the peer understands privacy labels.
    * @returns each note's path in the scope's folder and its file, for the ones that are here.
    */
-  syncRead(scopeId: string, ids: readonly string[]): Array<{ id: string; path: string; content: string }> {
-    this.plan(scopeId)
+  syncRead(scopeId: string, ids: readonly string[], withLabels = true): SyncContent[] {
+    const { scopeLabel, noteLabelFor, isPrivate } = this.syncPolicy(scopeId)
     const wanted = new Set(ids)
     const folder = this.locate(scopeId)
-    const found: Array<{ id: string; path: string; content: string }> = []
+    const found: SyncContent[] = []
     for (const file of folder === undefined ? [] : this.files(folder)) {
       const content = readFileSync(join(this.dir, file.path), 'utf8')
       const id = parseNote(content).fields.get('perkos-id')
       const path = relative(folder ?? '', file.path).split(sep).join('/')
-      if (id !== undefined && wanted.has(id) && !secretInNote(path, content)) found.push({ id, path, content })
+      if (id === undefined || !wanted.has(id) || secretInNote(path, content)) continue
+      if (!withLabels && isPrivate(id)) continue
+      const noteLabel = withLabels ? noteLabelFor(id) : undefined
+      found.push({
+        id, path, content,
+        ...(noteLabel !== undefined ? { noteLabel } : {}),
+        ...(withLabels && scopeLabel !== undefined ? { scopeLabel } : {}),
+      })
     }
     return found
   }
@@ -913,9 +940,32 @@ export class Knowledge extends Service {
    * @param scopeId - the scope.
    * @param changes - each note's new path and file, or that it was deleted.
    * @param computer - the authenticated computer this sync received the changes from.
+   * @param labels - the labelled protocol, with the scope label if the peer sent one.
    */
-  syncApply(scopeId: string, changes: ReadonlyArray<{ id: string; path?: string; content?: string; deleted?: boolean }>, computer: SyncComputer): void {
-    if (changes.length === 0) return
+  syncApply(scopeId: string, changes: readonly SyncChange[], computer: SyncComputer, labels?: { scopeLabel?: KnowledgePrivacyLabel }): void {
+    if (changes.length === 0 && labels?.scopeLabel === undefined) return
+    const { orgId, isPrivate } = this.syncPolicy(scopeId)
+    const files = changes.filter(change => (change.deleted === true || (change.path !== undefined && change.content !== undefined))
+      && (labels !== undefined || !isPrivate(change.id)))
+    const receiveLabels = () => {
+      if (labels === undefined) return
+      const notes: Array<[string, KnowledgePrivacyLabel]> = []
+      for (const { id, noteLabel } of changes) {
+        if (noteLabel === undefined) continue
+        if (!NOTE_ID.test(id)) throw new Error('Invalid synced note id.')
+        notes.push([id, noteLabel])
+      }
+      const { updated, refused } = mergeKnowledgePrivacy(this.dataDir, scopeId, labels.scopeLabel, notes, orgId)
+      if (refused > 0) this.ctx.get('log')?.write('warn', 'sync.refused_change', {
+        msg: 'Refused to lower knowledge privacy labels.',
+        data: { entity: 'knowledge', field: 'privacy', peerNodeId: computer.id, count: refused },
+      })
+      if (updated !== undefined) this.ctx.emit('knowledge/privacy', updated)
+    }
+    if (files.length === 0) {
+      receiveLabels()
+      return
+    }
     const folder = this.ensure(scopeId)
     const where = new Map<string, string>()
     for (const file of this.files(folder)) {
@@ -926,7 +976,7 @@ export class Knowledge extends Service {
     const state = new Map(Object.entries(readJson(this.syncStateFile(scopeId), {}) as Record<string, SyncEntry>))
     const inScope = (file: string): string => relative(folder, file).split(sep).join('/')
     let newReviews = false
-    const ready = changes.flatMap<{ id: string; path?: string; content?: string; received?: true; personal?: PersonalData[] }>(change => {
+    const ready = files.flatMap<{ id: string; path?: string; content?: string; received?: true; personal?: PersonalData[] }>(change => {
       const current = where.get(change.id)
       if (current === undefined && reviews.get(change.id)?.discarded !== undefined) return []
       if (change.deleted === true) return [{ id: change.id }]
@@ -954,6 +1004,7 @@ export class Knowledge extends Service {
       }
       return [{ id: change.id, path, content: change.content, ...(received ? { received: true } : {}), ...(changed ? { personal } : {}) }]
     })
+    receiveLabels()
     // Record provenance before a Markdown file can become visible to prompt readers.
     if (newReviews) writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
     // What arrives is part of the last look too, so a later delete or edit here is seen as one.

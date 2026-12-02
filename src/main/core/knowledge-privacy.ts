@@ -1,7 +1,6 @@
 /**
- * Knowledge privacy labels: this computer's own setting, in `knowledge-privacy.json` in its data folder. They are
- * never written into the notes, so a label does not travel with a note to a linked computer, and only this
- * computer's own window sets one (`WINDOW_ONLY`).
+ * Knowledge privacy labels live in `knowledge-privacy.json` in this computer's data folder. This computer's
+ * own window sets them, and sync can tighten them using the labels sent by a linked computer.
  *
  * Readers ask `privacyFilter` once per request and test each note with the predicate it returns: the labels and
  * the trusted routes are read from disk once, not per note.
@@ -10,7 +9,7 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DEFAULT_KNOWLEDGE_PRIVACY, labelAllows, type KnowledgePrivacy, type KnowledgePrivacyLabel, type KnowledgePrivacyTarget, type RouteClass } from '../../shared/contract'
-import { isPrivacyLabel, noteLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
+import { businessScope, isPrivacyLabel, noteLabel, strictestLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
 import { field } from './json'
 import { trustedRoutes } from './runtimes'
 import { writeJson } from './store'
@@ -58,6 +57,44 @@ export function saveKnowledgePrivacy(dataDir: string, target: KnowledgePrivacyTa
   const next = { ...saved, [key]: { ...saved[key], [target.id]: label } }
   writeJson(join(dataDir, KNOWLEDGE_PRIVACY_FILE), next)
   return next
+}
+
+/** An explicit scope label, including the project restriction inherited from its business. */
+export function syncScopeLabel(privacy: KnowledgePrivacy, scopeId: string, orgId?: string): KnowledgePrivacyLabel | undefined {
+  const own = explicitLabel(privacy.scopes, scopeId)
+  const inherited = orgId === undefined ? undefined : explicitLabel(privacy.scopes, businessScope(orgId))
+  return own === undefined && inherited === undefined ? undefined : strictestLabel([own, inherited])
+}
+
+export function explicitLabel(labels: Labels, id: string): KnowledgePrivacyLabel | undefined {
+  return Object.hasOwn(labels, id) ? labels[id] : undefined
+}
+
+/** Install received labels in one write, before new Markdown can become visible to readers. */
+export function mergeKnowledgePrivacy(dataDir: string, scopeId: string, scopeLabel: KnowledgePrivacyLabel | undefined,
+  notes: ReadonlyArray<readonly [string, KnowledgePrivacyLabel]>, orgId?: string): { updated?: KnowledgePrivacy; refused: number } {
+  if (scopeLabel === undefined && notes.length === 0) return { refused: 0 }
+  const saved = load(dataDir)
+  let refused = 0
+  const accepts = (current: KnowledgePrivacyLabel | undefined, incoming: KnowledgePrivacyLabel): boolean => {
+    if (strictestLabel([current, incoming]) === incoming) return true
+    refused += 1
+    return false
+  }
+  const updateScope = scopeLabel !== undefined && accepts(syncScopeLabel(saved, scopeId, orgId), scopeLabel)
+    && scopeLabel !== explicitLabel(saved.scopes, scopeId)
+  const updateNotes = new Map<string, KnowledgePrivacyLabel>()
+  for (const [id, incoming] of notes) {
+    const current = updateNotes.get(id) ?? explicitLabel(saved.notes, id)
+    if (accepts(current, incoming) && current !== incoming) updateNotes.set(id, incoming)
+  }
+  if (!updateScope && updateNotes.size === 0) return { refused }
+  const updated = {
+    scopes: updateScope ? { ...saved.scopes, [scopeId]: scopeLabel } : saved.scopes,
+    notes: { ...saved.notes, ...Object.fromEntries(updateNotes) },
+  }
+  writeJson(join(dataDir, KNOWLEDGE_PRIVACY_FILE), updated)
+  return { updated, refused }
 }
 
 /**

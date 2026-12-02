@@ -15,9 +15,10 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync, type Dirent } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { NodeUnlinkCleanup, NodeView, Project } from '../../shared/contract'
-import { GLOBAL_SCOPE, hashOf, secretInNote, type KnowledgeSyncEntry } from './knowledge'
-import { conflictPath, mergeNote, planSync, type SyncEntry, withId } from './knowledge/sync'
+import type { KnowledgePrivacyLabel, NodeUnlinkCleanup, NodeView, Project } from '../../shared/contract'
+import { strictestLabel } from '../../shared/knowledge-privacy'
+import { GLOBAL_SCOPE, hashOf, secretInNote, type KnowledgeSyncEntries, type KnowledgeSyncEntry } from './knowledge'
+import { conflictPath, KNOWLEDGE_LABELS_VERSION, mergeNote, planSync, readSyncLabel, type SyncChange, type SyncContent, type SyncEntry, withId } from './knowledge/sync'
 import type {} from './nodes'
 import { readJson, writeJson } from './store'
 import { linkGrants, readsScope, sharesScope } from '../link-permission'
@@ -34,14 +35,6 @@ const EVERY_MS = 5 * 60_000
 /** How long a burst of changes settles before a sync starts. */
 const SETTLE_MS = 1500
 
-/** One change written on one side. */
-interface Change {
-  id: string
-  path?: string
-  content?: string
-  deleted?: boolean
-}
-
 /** What a sync with one node did, scope by scope. */
 export interface SyncReport {
   scopeId: string
@@ -55,6 +48,10 @@ const OBJECT_HASH = /^[a-f0-9]{64}$/
 const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
 const isEntry = (value: unknown): value is KnowledgeSyncEntry => isRecord(value)
   && typeof value.id === 'string' && typeof value.path === 'string' && typeof value.hash === 'string'
+
+function strictestExplicitLabel(labels: readonly (KnowledgePrivacyLabel | undefined)[]): KnowledgePrivacyLabel | undefined {
+  return labels.some(label => label !== undefined) ? strictestLabel(labels) : undefined
+}
 
 function syncDirectory(dir: string): Dirent[] {
   const info = lstatSync(dir, { throwIfNoEntry: false })
@@ -136,9 +133,11 @@ export class KnowledgeSync extends Service {
     ctx.on('nodes/reset', (nodeId, sharingChanged) => {
       if (sharingChanged && this.online.has(nodeId)) this.schedule(nodeId, SETTLE_MS)
     })
-    ctx.on('knowledge/changed', () => {
+    const scheduleOnline = () => {
       for (const nodeId of this.online) this.schedule(nodeId, SETTLE_MS)
-    })
+    }
+    ctx.on('knowledge/changed', scheduleOnline)
+    ctx.on('knowledge/privacy', scheduleOnline)
     ctx.effect(() => {
       const timer = setInterval(() => {
         for (const nodeId of this.online) this.schedule(nodeId, 0)
@@ -198,8 +197,9 @@ export class KnowledgeSync extends Service {
 
   private async syncNode(nodeId: string, reports: SyncReport[]): Promise<SyncReport[]> {
     const self = this.ctx.nodes.self()
-    const hello = await this.ctx.nodes.call(nodeId, 'knowledge.sync.hello', [], BY_ITSELF) as { id?: unknown; links?: unknown }
+    const hello = await this.ctx.nodes.call(nodeId, 'knowledge.sync.hello', [], BY_ITSELF) as { id?: unknown; links?: unknown; privacyLabels?: unknown }
     const links = Array.isArray(hello.links) ? hello.links : []
+    const withLabels = hello.privacyLabels === KNOWLEDGE_LABELS_VERSION
     // Both link each other: the smaller id syncs, so a conflict is never copied twice.
     if (typeof hello.id === 'string' && links.includes(self.id) && hello.id < self.id) return []
     const theirs = await this.ctx.nodes.call(nodeId, 'projects.list', [], BY_ITSELF) as Project[]
@@ -209,7 +209,7 @@ export class KnowledgeSync extends Service {
     for (const scopeId of scopes) {
       if (!readsScope(share, scopeId)) continue
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
-      if (grant === undefined || sharesScope(grant, scopeId)) reports.push(await this.syncScope(nodeId, scopeId))
+      if (grant === undefined || sharesScope(grant, scopeId)) reports.push(await this.syncScope(nodeId, scopeId, withLabels))
     }
     return reports
   }
@@ -292,16 +292,23 @@ export class KnowledgeSync extends Service {
   }
 
   /** Sync one scope with one node, and keep the new base once both sides hold it. */
-  private async syncScope(nodeId: string, scopeId: string): Promise<SyncReport> {
+  private async syncScope(nodeId: string, scopeId: string, withLabels: boolean): Promise<SyncReport> {
     const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args, BY_ITSELF)
-    const peerEntries = async (): Promise<Map<string, KnowledgeSyncEntry>> => {
-      const entries = await call('knowledge.sync.entries', [scopeId])
+    const version = withLabels ? [KNOWLEDGE_LABELS_VERSION] : []
+    const peerEntries = async (): Promise<KnowledgeSyncEntries> => {
+      const reply = await call('knowledge.sync.entries', [scopeId, ...version])
+      const entries = withLabels && isRecord(reply) ? reply.entries : reply
       if (!Array.isArray(entries) || !entries.every(isEntry)) throw new Error('The linked computer returned invalid knowledge sync entries.')
-      return new Map(entries.map(entry => [entry.id, entry]))
+      if (!withLabels) return { entries }
+      if (!isRecord(reply)) throw new Error('The linked computer returned an invalid knowledge sync scope.')
+      for (const entry of entries) readSyncLabel(entry.noteLabel)
+      return { entries, scopeLabel: readSyncLabel(reply.scopeLabel) }
     }
     const report: SyncReport = { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
-    const local = new Map(this.ctx.knowledge.syncEntries(scopeId).entries.map(entry => [entry.id, entry]))
-    const remote = await peerEntries()
+    const remoteSnapshot = await peerEntries()
+    const localSnapshot = this.ctx.knowledge.syncEntries(scopeId)
+    const local = new Map(localSnapshot.entries.map(entry => [entry.id, entry]))
+    const remote = new Map(remoteSnapshot.entries.map(entry => [entry.id, entry]))
     const stored = readJson(this.baseFile(nodeId, scopeId), {}) as Record<string, SyncEntry>
     const base = new Map(Object.values(stored).filter(isEntry).map(entry => [entry.id, entry]))
     const canPush = () => {
@@ -310,18 +317,34 @@ export class KnowledgeSync extends Service {
     }
     const writable = canPush()
     const discarded = (id: string) => local.get(id)?.discarded === true || remote.get(id)?.discarded === true
-    const steps = planSync(local, remote, base).filter(({ id, kind }) => !discarded(id) && (writable || kind === 'pull'))
+    const hiddenFromLegacy = () => withLabels ? () => false : this.ctx.knowledge.syncPolicy(scopeId).isPrivate
+    const hidden = hiddenFromLegacy()
+    // Keep hidden notes out of the plan without treating them as deletions of previously shared copies.
+    const steps = planSync(local, remote, base).filter(({ id }) => !discarded(id) && !hidden(id))
+    const contentSteps = steps.filter(({ kind }) => writable || kind === 'pull')
 
     // Read what each side must send, in one call each.
-    const needRemote = steps.filter(step => (step.kind === 'pull' || step.kind === 'merge') && remote.get(step.id)?.deleted !== true).map(step => step.id)
-    const needLocal = steps.filter(step => step.kind !== 'drop' && local.get(step.id) !== undefined && local.get(step.id)?.deleted !== true).map(step => step.id)
+    const needRemote = contentSteps.filter(step => (step.kind === 'pull' || step.kind === 'merge') && remote.get(step.id)?.deleted !== true).map(step => step.id)
+    const needLocal = contentSteps.filter(step => step.kind !== 'drop' && local.get(step.id) !== undefined && local.get(step.id)?.deleted !== true).map(step => step.id)
     const grant = linkGrants.get(this.ctx.root)?.(nodeId)
     if (grant !== undefined && !sharesScope(grant, scopeId)) return report
-    const fromRemote = new Map(((await call('knowledge.sync.read', [scopeId, needRemote])) as Array<{ id: string; path: string; content: string }>).map(note => [note.id, note]))
-    const fromLocal = new Map(this.ctx.knowledge.syncRead(scopeId, needLocal).map(note => [note.id, note]))
+    const remoteNotes = await call('knowledge.sync.read', [scopeId, needRemote, ...version]) as SyncContent[]
+    if (withLabels) for (const note of remoteNotes) {
+      readSyncLabel(note.noteLabel)
+      readSyncLabel(note.scopeLabel)
+    }
+    const localNotes = this.ctx.knowledge.syncRead(scopeId, needLocal, withLabels)
+    const fromRemote = new Map(remoteNotes.map(note => [note.id, note]))
+    const fromLocal = new Map(localNotes.map(note => [note.id, note]))
+    const nowHidden = hiddenFromLegacy()
 
-    const here: Change[] = []
-    const there: Change[] = []
+    const here: SyncChange[] = []
+    const there: SyncChange[] = []
+    // A label tightened during a read still protects the version of the text returned by that read.
+    const localScopeLabel = strictestExplicitLabel([localSnapshot.scopeLabel, ...localNotes.map(note => note.scopeLabel)])
+    const remoteScopeLabel = withLabels ? strictestExplicitLabel([remoteSnapshot.scopeLabel, ...remoteNotes.map(note => note.scopeLabel)]) : undefined
+    const labelsHere = withLabels ? { scopeLabel: localScopeLabel === remoteScopeLabel ? undefined : remoteScopeLabel } : undefined
+    const scopeLabelThere = withLabels && localScopeLabel !== remoteScopeLabel ? localScopeLabel : undefined
     // Store objects with the base, once the link has survived the last remote call.
     const objects = new Map<string, string>()
     const keep = (content: string): string => {
@@ -334,6 +357,7 @@ export class KnowledgeSync extends Service {
     // As in the plan: a note the base knows that a side no longer lists was deleted on that side.
     const seen = (entry: SyncEntry | undefined, s: SyncEntry | undefined): SyncEntry | undefined => entry ?? (s === undefined ? undefined : deleted(s))
     for (const step of steps) {
+      if (nowHidden(step.id)) continue
       const originalEntry = base.get(step.id)
       const a = seen(local.get(step.id), originalEntry)
       const b = seen(remote.get(step.id), originalEntry)
@@ -344,12 +368,20 @@ export class KnowledgeSync extends Service {
         if (originalEntry !== undefined) next.set(step.id, originalEntry)
         continue
       }
+      const localLabel = withLabels ? strictestExplicitLabel([a?.noteLabel, mine?.noteLabel]) : undefined
+      const remoteLabel = withLabels ? strictestExplicitLabel([b?.noteLabel, theirs?.noteLabel]) : undefined
+      // Compare labels independently of text revisions, and let each receiver reject any lower label.
+      if (localLabel !== remoteLabel) {
+        if (remoteLabel !== undefined) here.push({ id: step.id, noteLabel: remoteLabel })
+        if (writable && localLabel !== undefined) there.push({ id: step.id, noteLabel: localLabel })
+      }
+      if (!writable && step.kind !== 'pull') continue
       if (step.kind === 'drop') {
         next.delete(step.id)
         continue
       }
       if (step.kind === 'same') {
-        if (a !== undefined) next.set(step.id, a)
+        if (a !== undefined) next.set(step.id, a.deleted === true ? deleted(a) : { id: a.id, path: a.path, hash: a.hash })
         if (mine !== undefined) keep(mine.content)
         continue
       }
@@ -388,9 +420,10 @@ export class KnowledgeSync extends Service {
           const copyId = randomUUID()
           const copyPath = conflictPath(theirs.path, this.peerName(nodeId), new Date())
           const copy = withId(theirs.content, copyId)
+          const copyLabel = strictestExplicitLabel([localLabel, remoteLabel])
           there.push({ id: step.id, path: mine.path, content: mine.content })
-          here.push({ id: copyId, path: copyPath, content: copy })
-          there.push({ id: copyId, path: copyPath, content: copy })
+          here.push({ id: copyId, path: copyPath, content: copy, noteLabel: copyLabel })
+          there.push({ id: copyId, path: copyPath, content: copy, noteLabel: copyLabel })
           next.set(step.id, { id: step.id, path: mine.path, hash: keep(mine.content) })
           next.set(copyId, { id: copyId, path: copyPath, hash: keep(copy) })
           report.conflicts += 1
@@ -398,17 +431,19 @@ export class KnowledgeSync extends Service {
       }
     }
     // The peer first: if the link drops now, nothing changed here and the next sync starts over from the same base.
-    if (there.length > 0) {
+    if (there.length > 0 || (writable && scopeLabelThere !== undefined)) {
       if (!canPush()) return { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
-      await call('knowledge.sync.apply', [scopeId, there])
+      const args: unknown[] = [scopeId, there, ...version]
+      if (scopeLabelThere !== undefined) args.push(scopeLabelThere)
+      await call('knowledge.sync.apply', args)
     }
     // Unlinking may have completed while we waited for the other computer.
     if (!this.ctx.nodes.hasOutgoingLink(nodeId)) return { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
-    this.ctx.knowledge.syncApply(scopeId, here, { id: nodeId, name: this.peerName(nodeId) })
+    this.ctx.knowledge.syncApply(scopeId, here, { id: nodeId, name: this.peerName(nodeId) }, labelsHere)
     const changed = [...new Set([...base.keys(), ...next.keys()])].filter(id => !holdsVersion(base.get(id), next.get(id)))
     if (changed.length > 0) {
       // An apply can succeed without installing every change. Check both copies before releasing an old base.
-      const confirmed = await peerEntries()
+      const confirmed = new Map((await peerEntries()).entries.map(entry => [entry.id, entry]))
       if (!this.ctx.nodes.hasOutgoingLink(nodeId)) return report
       const installed = new Map(this.ctx.knowledge.syncEntries(scopeId).entries.map(entry => [entry.id, entry]))
       for (const id of changed) {
