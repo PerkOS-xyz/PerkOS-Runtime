@@ -722,12 +722,15 @@ export class Knowledge extends Service {
     const title = fileTitle(draft.title)
     if (draft.title.trim() === '') throw new Error('Give the note a title.')
     if (draft.id !== undefined && !/^[\w-]{1,80}$/.test(draft.id)) throw new Error('Invalid note id.')
+    const checkingExisting = draft.expected !== undefined || (requireExisting && draft.id !== undefined)
+    // A new scope seeds Learned notes. An upsert must see those notes, while a stale edit must leave the scope alone.
+    const prepared = checkingExisting ? undefined : this.ensure(scopeId)
     const existing = draft.id === undefined ? undefined : this.all(scopeId).find(each => each.id === draft.id)
     if (requireExisting && draft.id !== undefined && existing === undefined) throw new Error('That note is gone. Open it again before saving.')
     if (draft.expected !== undefined && (existing?.path !== draft.expected.path || existing.updatedAt !== draft.expected.updatedAt)) {
       throw new Error('That note has changed. Open it again before saving.')
     }
-    const folder = this.ensure(scopeId)
+    const folder = prepared ?? this.ensure(scopeId)
     const category = categoryOf(draft.category ?? existing?.category)
     const fields = existing === undefined ? new Map<string, string>() : parseNote(readFileSync(join(this.dir, existing.path), 'utf8')).fields
     fields.set('perkos-id', existing?.id ?? draft.id ?? randomUUID())

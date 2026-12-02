@@ -430,6 +430,89 @@ describe('bounded Private project repair (in-process links)', () => {
 })
 
 describe('knowledge between two nodes', () => {
+  it('recovers Open scopes after a lower-ID v1 peer is denied a Private manifest', async () => {
+    const [first, second] = await Promise.all([machine(true), machine(true)])
+    const [legacy, upgraded] = first.ctx.nodes.self().id < second.ctx.nodes.self().id
+      ? [first, second] as const : [second, first] as const
+    const legacyId = legacy.ctx.nodes.self().id
+    const upgradedId = upgraded.ctx.nodes.self().id
+    const legacyCall = (method: string, args: unknown[]) => legacy.ctx.nodes.call(upgradedId, method, args, BY_ITSELF)
+    // The old initiator is exercised below with its exact v1 calls over paired sockets.
+    vi.spyOn(legacy.ctx.knowledgeSync, 'sync').mockResolvedValue([])
+    await linkComputers(legacy.ctx.nodes, upgraded.remote!)
+    await until(() => legacy.ctx.nodes.list().some(node => node.id === upgradedId && node.state === 'online'))
+
+    const privateScope = fixtureProject(upgraded, legacy)
+    const openScope = fixtureProject(upgraded, legacy)
+    const privateNote = upgraded.ctx.knowledge.write(privateScope, { title: 'Unshared notes', body: 'Synthetic Private text.' })
+    const oldEditorNote = legacy.ctx.knowledge.write(privateScope, { title: 'Old editor work', body: 'Independent legacy text.' })
+    const note = upgraded.ctx.knowledge.write(openScope, { title: 'Open guide', body: 'First paragraph.\n\nLast paragraph.' })
+    upgraded.ctx.knowledge.setPrivacy({ kind: 'scope', id: privateScope }, 'private')
+    const scopeOrder = legacy.ctx.projects.list().map(project => `project:${project.id}`)
+    expect(scopeOrder).toEqual([privateScope, openScope])
+
+    const requestPrivate = () => legacyCall('knowledge.sync.entries', [privateScope, KNOWLEDGE_LABELS_VERSION])
+    await expect(requestPrivate()).rejects.toThrow('not shared')
+    expect(upgraded.ctx.knowledgeSync.isRecoveringLegacySync(legacyId)).toBe(false)
+
+    let releaseFailure = () => {}
+    const firstAttempt = new Promise<void>(resolve => { releaseFailure = resolve })
+    let attempts = 0
+    const call = upgraded.ctx.nodes.call.bind(upgraded.ctx.nodes)
+    vi.spyOn(upgraded.ctx.nodes, 'call').mockImplementation(async (id, method, args, asking) => {
+      if (id === legacyId && method === 'knowledge.sync.hello') return call(id, method, [], asking)
+      if (id === legacyId && method === 'projects.list' && ++attempts === 1) {
+        await firstAttempt
+        throw new Error('Controlled outbound failure')
+      }
+      return call(id, method, args, asking)
+    })
+    await linkComputers(upgraded.ctx.nodes, legacy.remote!)
+    await until(() => upgraded.ctx.nodes.list().some(node => node.id === legacyId && node.state === 'online'))
+    await expect(upgraded.ctx.knowledgeSync.sync(legacyId)).resolves.toEqual([])
+    expect(attempts).toBe(0)
+    await expect(legacy.ctx.nodes.call(upgradedId, 'knowledge.sync.entries',
+      [privateScope, KNOWLEDGE_LABELS_VERSION], AT_THE_WINDOW)).rejects.toThrow('not shared')
+    expect(upgraded.ctx.knowledgeSync.isRecoveringLegacySync(legacyId)).toBe(false)
+
+    const legacyPass = async () => {
+      await expect(legacyCall('knowledge.sync.hello', [])).resolves.toMatchObject({
+        id: upgradedId, links: expect.arrayContaining([legacyId]), privacyLabels: KNOWLEDGE_LABELS_VERSION,
+      })
+      for (const scope of ['global', ...scopeOrder]) await legacyCall('knowledge.sync.entries', [scope, KNOWLEDGE_LABELS_VERSION])
+    }
+    await expect(legacyPass()).rejects.toThrow('not shared')
+    try {
+      await until(() => attempts === 1)
+      await expect(legacyCall('knowledge.sync.hello', [])).rejects.toThrow('finishing the knowledge sync')
+      await expect(requestPrivate()).rejects.toThrow('not shared')
+      expect(titles(legacy, openScope)).toEqual([])
+    } finally {
+      releaseFailure()
+    }
+    await until(() => !upgraded.ctx.knowledgeSync.isRecoveringLegacySync(legacyId))
+
+    await expect(legacyPass()).rejects.toThrow('not shared')
+    await until(() => !upgraded.ctx.knowledgeSync.isRecoveringLegacySync(legacyId) && titles(legacy, openScope).length === 1)
+    const edit = (machine: Machine, original: string, replacement: string) => {
+      const copy = machine.ctx.knowledge.read(openScope, note.id)
+      const path = join(machine.ctx.knowledge.dir, copy.path)
+      writeFileSync(path, readFileSync(path, 'utf8').replace(original, replacement))
+    }
+    edit(legacy, 'First paragraph.', 'Old editor changed the first paragraph.')
+    edit(upgraded, 'Last paragraph.', 'The upgraded editor changed the last paragraph.')
+    await expect(legacyPass()).rejects.toThrow('not shared')
+    await until(() => !upgraded.ctx.knowledgeSync.isRecoveringLegacySync(legacyId))
+    const merged = 'Old editor changed the first paragraph.\n\nThe upgraded editor changed the last paragraph.\n'
+    for (const machine of [legacy, upgraded]) {
+      expect(titles(machine, openScope)).toEqual([note.title])
+      expect(bodyOf(machine, openScope, note.title)).toBe(merged)
+    }
+    await expect(legacyCall('knowledge.sync.read', [privateScope, [privateNote.id], KNOWLEDGE_LABELS_VERSION])).resolves.toEqual([])
+    expect(titles(legacy, privateScope)).toEqual([oldEditorNote.title])
+    expect(titles(upgraded, privateScope)).toEqual([privateNote.title])
+  })
+
   it('syncs a Private scope only to chosen computers and removes the copy on the next sync', async () => {
     const { laptop, home, homeId } = await pair(true)
     const other = await machine(false)

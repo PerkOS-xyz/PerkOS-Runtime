@@ -291,6 +291,8 @@ describe('note links', () => {
     const approved = new Date().toISOString().slice(0, 10)
     const parentNote = ctx.knowledge.learn(ctx.projects.record(parent.id, { status: 'Done', result: ' Menu ready. ' }))!
     const outsideNote = ctx.knowledge.learn(ctx.projects.record(outside.id, { status: 'Done', result: 'Endpoint ready.' }))!
+    expect(ctx.knowledge.notes(scopeId).filter(note => note.id === parentNote.id).map(note => note.title)).toEqual(['Menu draft'])
+    expect(ctx.knowledge.notes(otherScopeId).filter(note => note.id === outsideNote.id).map(note => note.title)).toEqual(['Endpoint'])
     ctx.projects.record(missing.id, { status: 'Done' })
     ctx.knowledge.learn({ ...pending, result: 'Still pending.' })
     ctx.projects.record(plain.id, { status: 'Done' })

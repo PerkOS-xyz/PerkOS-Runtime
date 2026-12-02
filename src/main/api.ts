@@ -2267,6 +2267,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     // Knowledge sync: only a linked computer (or this computer's own window) may, never a paired phone.
     'knowledge.sync.hello': (version, command, work) => {
       linkedOnly()
+      if (version === undefined && host.peer !== undefined && behind?.for.kind === 'sparky'
+        && ctx.knowledgeSync.isRecoveringLegacySync(host.peer)) throw new Error('This computer is finishing the knowledge sync.')
       const hello = { id: ctx.nodes.self().id, links: ctx.nodes.list().map(node => node.id) }
       if (version !== PRIVATE_SCOPE_SYNC_VERSION) return { ...hello, privacyLabels: KNOWLEDGE_LABELS_VERSION }
       if (host.peer === undefined || behind?.for.kind !== 'sparky') throw new Error('Only linked Runtime sync can exchange Private copy status.')
@@ -2291,7 +2293,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       }
       const policy = knowledgeSyncPolicy(scopeId, withLabels ? mode : undefined)
       if (policy?.access.mode === 'blocked') {
-        if (withLabels) throw new Error('This Private scope is not shared with this computer.')
+        if (withLabels) {
+          if (mode === undefined && probe === undefined && host.peer !== undefined && behind?.for.kind === 'sparky'
+            && ctx.knowledge.syncPolicy(scopeId).scopeLabel === 'private') ctx.knowledgeSync.recoverLegacySync(host.peer)
+          throw new Error('This Private scope is not shared with this computer.')
+        }
         return []
       }
       const { entries, scopeLabel } = ctx.knowledge.syncEntries(scopeId, withLabels, policy?.visible)

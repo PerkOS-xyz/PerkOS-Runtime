@@ -123,6 +123,7 @@ export class KnowledgeSync extends Service {
   static readonly inject = ['knowledge', 'nodes', 'projects']
 
   private readonly running = new Map<string, Promise<SyncReport[]>>()
+  private readonly recoveringLegacy = new Set<string>()
   private readonly timers = new Map<string, NodeJS.Timeout>()
   private online = new Set<string>()
 
@@ -177,7 +178,22 @@ export class KnowledgeSync extends Service {
    * @param nodeId - a linked node, online.
    * @returns what happened in each scope; empty when the other node is the one that syncs.
    */
-  async sync(nodeId: string): Promise<SyncReport[]> {
+  sync(nodeId: string): Promise<SyncReport[]> {
+    return this.queueSync(nodeId, false)
+  }
+
+  isRecoveringLegacySync(nodeId: string): boolean {
+    return this.recoveringLegacy.has(nodeId)
+  }
+
+  recoverLegacySync(nodeId: string): void {
+    if (nodeId >= this.ctx.nodes.self().id || !this.ctx.nodes.hasOutgoingLink(nodeId) || this.recoveringLegacy.has(nodeId)) return
+    // The denied v1 manifest ends that pass. Refuse a new v1 hello from this peer until our pass exits.
+    this.recoveringLegacy.add(nodeId)
+    void this.queueSync(nodeId, true).catch(() => undefined).finally(() => this.recoveringLegacy.delete(nodeId))
+  }
+
+  private queueSync(nodeId: string, recoverLegacy: boolean): Promise<SyncReport[]> {
     // One sync per node at a time; a sync asked for during one runs right after it, so it sees every change.
     const before = this.running.get(nodeId) ?? Promise.resolve([])
     // Silent: the earlier sync says its own error; this one only waits for it to end.
@@ -188,7 +204,7 @@ export class KnowledgeSync extends Service {
       merged: total.merged + report.merged,
       refused: 0,
       conflicts: total.conflicts + report.conflicts,
-    }), { pulled: 0, pushed: 0, merged: 0, refused: 0, conflicts: 0 }), async () => this.syncNode(nodeId, reports)))
+    }), { pulled: 0, pushed: 0, merged: 0, refused: 0, conflicts: 0 }), async () => this.syncNode(nodeId, reports, recoverLegacy)))
     this.running.set(nodeId, run)
     // Silent: this handler only clears the running entry. The pass journals the failure and the caller receives it.
     void run.catch(() => undefined).finally(() => {
@@ -197,15 +213,18 @@ export class KnowledgeSync extends Service {
     return run
   }
 
-  private async syncNode(nodeId: string, reports: SyncReport[]): Promise<SyncReport[]> {
+  private async syncNode(nodeId: string, reports: SyncReport[], recoverLegacy: boolean): Promise<SyncReport[]> {
+    if (recoverLegacy && !this.ctx.nodes.hasOutgoingLink(nodeId)) return []
     const self = this.ctx.nodes.self()
     const hello = await this.privateHello(nodeId)
     const links = Array.isArray(hello.links) ? hello.links : []
     const capabilities = isRecord(hello.privacyLabels) ? hello.privacyLabels : undefined
     const withLabels = (capabilities?.version ?? hello.privacyLabels) === KNOWLEDGE_LABELS_VERSION
     const withPrivateScopes = withLabels && capabilities?.privateScopes === PRIVATE_SCOPE_SYNC_VERSION
-    // Both link each other: the smaller id syncs, so a conflict is never copied twice.
-    if (typeof hello.id === 'string' && links.includes(self.id) && hello.id < self.id) return []
+    // Both link each other: the smaller id normally syncs, so conflicts are not copied twice.
+    if (recoverLegacy) {
+      if (hello.id !== nodeId || hello.privacyLabels !== KNOWLEDGE_LABELS_VERSION) return []
+    } else if (typeof hello.id === 'string' && links.includes(self.id) && hello.id < self.id) return []
     if (withPrivateScopes) await this.syncPrivateRemovals(nodeId, capabilities.removals)
     const theirs = await this.ctx.nodes.call(nodeId, 'projects.list', [], BY_ITSELF) as Project[]
     const shared = new Set((Array.isArray(theirs) ? theirs : []).map(project => project.id))
