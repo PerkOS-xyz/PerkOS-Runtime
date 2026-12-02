@@ -912,7 +912,8 @@ export class OpLog {
     if (claim && claim.proof === undefined && owner !== node
       && Object.entries(claim.seen).some(([author, seq]) => this.seen(scope, author) < seq)) return 'pending'
     if (owner === undefined || owner === node) return 'allowed'
-    if (!claim || seen === undefined || op.signature === undefined) return 'refused'
+    // Older owners can hand off their own work. A delegated writer must send the new proof fields.
+    if (!claim || claim.proof === undefined || seen === undefined || op.signature === undefined) return 'refused'
 
     const at = Math.min(Date.now(), Date.parse(op.at))
     if (!Number.isFinite(at)) return 'refused'

@@ -537,6 +537,39 @@ describe('the log of one node', () => {
     expect(receiver.get(scope, 'task', 'task')).toMatchObject({ ownerNode: 'next' })
   })
 
+  it.each(['owner', 'router'] as const)('checks a signed handoff without new proof from the %s during migration', role => {
+    const { admin, owner, router, receiver, late } = signedLogs(['admin', 'owner', 'router', 'receiver', 'late'])
+    const scope = 'project:shared'
+    const grant = admin.write(scope, 'project', 'shared', { routingOrder: [router.node] }, 'window')
+    const task = owner.write(scope, 'task', 'task', { ownerNode: owner.node })
+    router.apply(scope, [...grant, ...task])
+    receiver.apply(scope, [...grant, ...task])
+
+    const writer = role === 'owner' ? owner : router
+    const handoff = legacyClaim(writer, () => writer.write(scope, 'task', 'task', {
+      ownership: { ownerNode: 'next', counter: 2, seen: writer.vector(scope) },
+      ownerNode: 'next',
+    }))
+    expect(handoff).toHaveLength(2)
+    expect(handoff[0]?.signature).toBeDefined()
+    expect(handoff[0]?.value).not.toHaveProperty('proof')
+
+    const edit = writer.write(scope, 'task', 'other', { name: 'An ordinary edit' })
+    const received = receiver.apply(scope, [...handoff, ...edit])
+    if (role === 'owner') expect(received).toMatchObject({ applied: 3, refused: 0 })
+    else expect(received).toMatchObject({ applied: 1, refusedBy: { unauthorizedField: 2 } })
+    expect(receiver.get(scope, 'task', 'task')?.ownerNode).toBe(role === 'owner' ? 'next' : owner.node)
+    expect(receiver.get(scope, 'task', 'other')).toEqual({ name: 'An ordinary edit' })
+    if (role === 'router') {
+      late.apply(scope, task)
+      expect(late.apply(scope, [...handoff, ...edit])).toMatchObject({ applied: 1, waiting: 2, refused: 0 })
+      expect(late.get(scope, 'task', 'task')?.ownerNode).toBe(owner.node)
+      late.apply(scope, grant)
+      expect(late.get(scope, 'task', 'task')).toEqual(receiver.get(scope, 'task', 'task'))
+      expect(late.get(scope, 'task', 'other')).toEqual({ name: 'An ordinary edit' })
+    }
+  })
+
   it('uses the same owner when handovers by the owner and the router arrive in different orders', () => {
     const { owner, router, first, second } = signedLogs(['owner', 'router', 'first', 'second'])
     const scope = 'project:shared'
