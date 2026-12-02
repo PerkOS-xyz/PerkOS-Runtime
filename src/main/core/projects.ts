@@ -1265,12 +1265,13 @@ export class Projects extends Service {
 
   private readMergeRequest(projectId: string, value: Record<string, unknown> | undefined): Task['mergeRequest'] {
     if (!value || !['id', 'head', 'pr', 'summary', 'state', 'reason'].every(key => typeof value[key] === 'string')) return undefined
-    const { tries, blockedAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, mergeTurnOverruns, ...card } = value
+    const { tries, blockedAt, retryAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, mergeTurnOverruns, ...card } = value
     if (typeof card.reason === 'string' && card.reason.endsWith(' (holder unknown).')) {
       card.reason = this.legacyMergeTurnNotice(card.reason, this.merger(projectId)?.nodeId)
     }
     const overruns = readMergeTurnOverruns(mergeTurnOverruns)
     return { ...card, ...(overruns ? { mergeTurnOverruns: overruns } : {}), ...(typeof tries === 'number' ? { tries } : {}), ...(typeof blockedAt === 'number' ? { blockedAt } : {}),
+      ...(typeof retryAt === 'number' && Number.isFinite(retryAt) ? { retryAt } : {}),
       ...(typeof checksPassed === 'number' && Number.isSafeInteger(checksPassed) && checksPassed > 0 ? { checksPassed } : {}),
       ...(checksWithout ? { checksWithout } : {}), ...(typeof mergeCheckReuse === 'string' && mergeCheckReuse ? { mergeCheckReuse } : {}),
       ...(resumeManualMerge === true ? { resumeManualMerge } : {}) } as Task['mergeRequest']
@@ -1295,6 +1296,7 @@ export class Projects extends Service {
     const previous = this.mergeRequest(task.projectId, task.id)
     const fieldsToSave = {
       ...value, mergeTurnOverruns: value.mergeTurnOverruns ?? null, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
+      retryAt: value.state === 'retry' ? value.retryAt ?? null : null,
       resumeManualMerge: value.resumeManualMerge ?? null, mergeCheckReuse: value.mergeCheckReuse ?? '',
       checksPassed: value.state === 'merged' ? value.checksPassed ?? null : null,
       mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),

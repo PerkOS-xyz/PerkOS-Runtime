@@ -13,8 +13,8 @@ import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work } from '../src/main/core/work'
-import { checkPeerMerge } from '../src/main/core/reviewer-merge'
+import { reviewSource, Work } from '../src/main/core/work'
+import { checkPeerMerge, githubMergeLimit, reviewedTree } from '../src/main/core/reviewer-merge'
 import type { MergeCheckInput } from '../src/main/core/merge-check-computer'
 import { checkLine } from '../src/main/core/check-line'
 import { Log } from '../src/main/core/log'
@@ -23,6 +23,7 @@ import { sharedData } from './shared-data'
 import { taskSummary } from '../src/shared/review'
 import { MERGE_TURN_WAIT_MS, type MergeTurnStore } from '../src/main/core/merge-turn'
 import { MERGE_TURN_RETRY_MS, MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
+import { mergeTurnLine } from '../src/shared/merges'
 import { needsYou } from '../src/shared/needs-you'
 import { scratchPush } from './scratch-push'
 
@@ -53,14 +54,20 @@ afterEach(async () => {
   await ctx?.fiber.dispose()
   ctx = undefined
   vi.unstubAllEnvs()
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(Number.MAX_SAFE_INTEGER)
+  githubMergeLimit()
+  clock.mockRestore()
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic send-back during checks', 'automatic waiting for turn', 'automatic turn overruns', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move'])('Approve through the window respects merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic send-back during checks', 'automatic waiting for turn', 'automatic turn overruns', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move', 'manual GitHub rate limit', 'automatic GitHub rate limit', 'automatic GitHub rate limit during preparation', 'reviewer GitHub rate limit'])('Approved changes respect merge gates: %s', async scenario => {
   const linkedChecks = scenario === 'automatic linked check computer'
   const legacyChecks = scenario === 'automatic legacy check computer'
   const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
+  const rateLimited = scenario.includes('GitHub rate limit')
+  const limitedDuringPrep = scenario.endsWith('during preparation')
+  const byReviewer = scenario.startsWith('reviewer')
   const sentBack = scenario === 'automatic send-back during checks'
   const overrunsTurn = scenario === 'automatic turn overruns'
   const waitsForTurn = scenario.endsWith('waiting for turn')
@@ -139,15 +146,24 @@ if (!process.argv.includes('./${ownFile}') && !fs.existsSync(marker)) {
   if (failedChecks || isolatedRetry) writeFileSync(join(worktree, ownFile), '// Added by the task\n')
   scratchPush(dir, origin)
   const calls = join(dir, 'gh.jsonl'), merged = join(dir, 'merged')
+  const limited = join(dir, 'limited')
+  const reset = Math.ceil(Date.now() / 1000) + 600
   // Read the remote head, so a late real push changes the API response too.
   writeFileSync(join(dir, 'gh'), `#!${process.execPath}
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const fs = require('node:fs');
 const args = process.argv.slice(2);
+if (args.pop() !== '--include') process.exit(8);
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');
 const head = fs.readFileSync(${JSON.stringify(join(origin, 'refs/heads/task'))}, 'utf8').trim();
 const route = args[1] === '--method' ? args[3] : args[1];
+if (${rateLimited} && (${limitedDuringPrep} ? route.endsWith('/files?per_page=100') : args.includes('PUT')) && !fs.existsSync(${JSON.stringify(limited)})) {
+  fs.writeFileSync(${JSON.stringify(limited)}, '');
+  fs.writeSync(1, 'HTTP/2.0 403 Forbidden\\r\\nX-RateLimit-Remaining: 0\\r\\nX-RateLimit-Reset: ${reset}\\r\\n\\r\\n{}');
+  fs.writeSync(2, 'gh: API rate limit exceeded (HTTP 403)\\n');
+  process.exit(1);
+}
 let value;
 if (args.length === 8 && JSON.stringify(args) === JSON.stringify(['api','--method','PUT','repos/a/b/pulls/1/merge','-f','merge_method=merge','-f','sha=' + head])) {
   fs.writeFileSync(${JSON.stringify(merged)}, head); value = {merged:true};
@@ -160,7 +176,7 @@ if (args.length === 8 && JSON.stringify(args) === JSON.stringify(['api','--metho
   else if (route === 'repos/a/b/git/ref/heads/main') value = {object:{sha:fs.readFileSync(${JSON.stringify(join(origin, 'refs/heads/main'))}, 'utf8').trim()}};
 }
 if (value === undefined) process.exit(9);
-console.log(JSON.stringify(value));
+console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
 `)
   chmodSync(join(dir, 'gh'), 0o755)
   vi.stubEnv('PATH', `${dir}:${process.env.PATH}`)
@@ -221,7 +237,17 @@ console.log(JSON.stringify(value));
   const attempt = { attemptId: `${task.id}:1`, runId: 'builder-run', runNumber: 1, agentId: merger.id }
   ctx.projects.record(task.id, { status: 'Review', worktree, branch: 'task', pushRepo: 'a/b', attempt })
   const window = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
-  await window['tasks.approve']!(task.id)
+  if (byReviewer) {
+    const policy = ctx.projects.setReview(project.id, 'reviewer')
+    const reviewer = ctx.bots.create({ name: 'Reviewer', role: '', runtime: 'codex', model: '', instructions: '' })
+    const now = Date.now()
+    const reviewed = ctx.projects.record(task.id, { reviewTree: await reviewedTree(worktree), reviewedBy: reviewer.name, reviewedAt: now })
+    const record = { id: 'review', projectId: project.id, taskId: task.id, round: 1, agentId: reviewer.id, agentName: reviewer.name,
+      nodeId: ctx.nodes.self().id, nodeName: ctx.nodes.self().name, source: reviewSource(reviewed), prompt: '', state: 'approved' as const, note: '', createdAt: now, finishedAt: now }
+    ctx.projects.createReview(record)
+    ctx.projects.recordReview(record, { state: 'approved', finishedAt: now })
+    await ctx.work['shipAndMerge'](policy, reviewed, record)
+  } else await window['tasks.approve']!(task.id)
   const approvedHead = git(worktree, 'rev-parse', 'HEAD')
   expect(approvedHead).not.toBe(base)
   expect(git(origin, 'rev-parse', 'refs/heads/task')).toBe(approvedHead)
@@ -407,6 +433,45 @@ console.log(JSON.stringify(value));
       try { await ctx.work.checkMerges() } finally { identity.mockRestore() }
     }
   } else await ctx.work.checkMerges()
+  if (rateLimited) {
+    const current = () => ctx!.projects.task(task.id)!
+    if (!automatic && !byReviewer) await window['tasks.mergeDecision']!(task.id, current().mergeRequest!.id, true)
+    const retryAt = reset * 1000
+    const reason = `GitHub's limit for this account is used up; the merge tries again at ${new Date(retryAt).toTimeString().slice(0, 5)}.`
+    if (byReviewer) {
+      expect(current()).toMatchObject({ reviewNotice: reason, mergeAgain: { at: retryAt } })
+    } else {
+      await expect.poll(() => current().mergeRequest, { timeout: 15_000 }).toMatchObject({ state: 'retry', retryAt, reason })
+    }
+    expect(current()).toMatchObject({ status: 'Review', approvalBy: byReviewer ? 'reviewer' : 'person', approvedHead, dispatchState: 'awaiting_merge' })
+    expect(mergeTurnLine(current())).toBe(reason)
+    expect(needsYou(project, [current()])).toEqual([])
+    expect(JSON.parse(readFileSync(join(dir, 'work.json'), 'utf8'))).toMatchObject({ githubMergeRetryAt: retryAt })
+    const pendingRequests = readFileSync(calls, 'utf8')
+    await ctx.work.checkMerges()
+    expect(readFileSync(calls, 'utf8')).toBe(pendingRequests)
+    expect(existsSync(merged)).toBe(false)
+    expect((await ctx.log.query({ eventPrefix: 'merge.github_limited' })).entries)
+      .toEqual([expect.objectContaining({ data: { retryAt } })])
+    if (!limitedDuringPrep) {
+      const attempts = await ctx.log.query({ eventPrefix: 'merge.attempt_finished', taskId: task.id })
+      expect(attempts.entries).toMatchObject([{ data: { outcome: 'stopped', permanent: false, retryAt, reason } }])
+    }
+    const realNow = Date.now.bind(Date)
+    const offset = retryAt - realNow()
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset)
+    try {
+      await ctx.work.checkMerges()
+      await expect.poll(() => current().status, { timeout: 30_000 }).toBe('Done')
+    } finally {
+      githubMergeLimit()
+      clock.mockRestore()
+    }
+    if (!byReviewer) expect(current().mergeRequest).toMatchObject({ state: 'merged', mergedBy: `Merged by Test merger ${automatic ? 'after your approval' : 'after you clicked Merge'}` })
+    expect(current().mergeRequest?.retryAt).toBeUndefined()
+    expect(current().mergeAgain).toBeUndefined()
+    return
+  }
   if (waitsForTurn) {
     const current = () => ctx!.projects.task(task.id)
     const manual = automatic ? undefined : window['tasks.mergeDecision']!(task.id, current()!.mergeRequest!.id, true)

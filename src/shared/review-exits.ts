@@ -142,6 +142,11 @@ export const MERGE_TURN_TIMED_OUT = `The project merge turn did not open within 
 
 export const MERGE_TURN_RESTART = 'The merge checks will try again.'
 export const MERGE_TURN_OVERRUN = 'Merge checks on '
+export const GITHUB_MERGE_RETRY = "GitHub's limit for this account is used up; the merge tries again at "
+
+export function isGithubMergeRetry(notice: string | undefined): boolean {
+  return notice?.startsWith(GITHUB_MERGE_RETRY) === true
+}
 
 export function isMergeTurnOverrun(notice: string | undefined): boolean {
   return notice?.startsWith(MERGE_TURN_OVERRUN) === true && notice.includes(' exceeded the project merge turn limit')
@@ -185,6 +190,7 @@ const GITHUB_SIGN_IN_FAILED = /^Waiting for you: (?:GitHub (?:could not |refused
  * @param tries - the merges again already made for this approval.
  */
 export function mergeAgainAfter(notice: string | undefined, tries: number): number | undefined {
+  if (isGithubMergeRetry(notice)) return 0
   if (isMergeTurnRetry(notice)) return MERGE_TURN_RETRY_MS
   if (isMergeTurnWaiting(notice) || isMergeBaseMoved(notice)) return 0
   if (notice && GITHUB_SIGN_IN_FAILED.test(notice)) return undefined
@@ -327,6 +333,7 @@ export const BLOCKED_PROOF_NOTICE = 'The builder could not run: '
 
 export function reviewExit(notice: string | undefined): ReviewExit {
   if (notice === undefined || notice === '') return { kind: 'none', reason: 'nothing' }
+  if (isGithubMergeRetry(notice)) return { kind: 'none', reason: 'waiting for the GitHub rate limit to reset' }
   if (isMergeBaseMoved(notice)) return { kind: 'none', reason: 'main moved while merging' }
   if (isMergeTurnWaiting(notice) || isMergeTurnRetry(notice)) return { kind: 'none', reason: 'waiting for the project merge turn' }
   if (notice.startsWith(MERGE_TURN_STOP)) return { kind: 'person', reason: 'merge checks take longer than the project allows' }
@@ -404,6 +411,7 @@ function sentenceCase(text: string): string {
  */
 export function noticeLine(notice: string, sparky = true, repair?: Pick<TaskRepair, 'count'>, againTries?: number, today?: number): string {
   if (notice === MERGE_BASE_MOVED || isMergeBaseMoved(notice)) return MERGE_BASE_MOVED
+  if (isGithubMergeRetry(notice)) return notice
   if (isMergeTurnWaiting(notice) || isMergeTurnRetry(notice) || notice.startsWith(BLOCKED_PROOF_NOTICE)) return notice
   if (isNetworkRetryNotice(notice) && (againTries === undefined ? sparky : againTries < NETWORK_RETRY_LIMIT)) {
     return 'GitHub or git cannot connect. The app tries again in an hour.'

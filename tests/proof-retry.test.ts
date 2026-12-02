@@ -11,9 +11,10 @@ import { runWorktreeSetup } from '../src/main/core/worktree-setup'
 import { reviewExit } from '../src/shared/review-exits'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 
-vi.mock('../src/main/core/git', () => {
+vi.mock('../src/main/core/git', async importOriginal => {
+  const { GithubRateLimitError, githubRateLimitRetryAt, guardGithubDispatch } = await importOriginal<typeof import('../src/main/core/git')>()
   const git = vi.fn()
-  return { git, gitFresh: git, hostGithub: vi.fn() }
+  return { git, gitFresh: git, hostGithub: vi.fn(), GithubRateLimitError, githubRateLimitRetryAt, guardGithubDispatch }
 })
 vi.mock('../src/main/core/shell', () => ({ runShell: vi.fn() }))
 vi.mock('node:fs', async importOriginal => ({ ...await importOriginal<typeof import('node:fs')>(), existsSync: vi.fn(() => false) }))

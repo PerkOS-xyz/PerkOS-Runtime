@@ -5,7 +5,7 @@ import { checkGroup, groupCovers, mergeChain, MERGE_TRAIN_MAX, type MergeTrainCa
 import { MERGE_TURN_POLL_MS, MergeTurnDeferred, MergeTurnOverrun, MergeTurnWaitExpired, type MergeTurn, type RunReservedMergeCheck } from './merge-turn'
 import { untilStopped, type MergeCheckInput } from './merge-check-computer'
 import { DEFAULT_CHECK_MINUTES, diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
-import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isMergeBaseMoved, isMergeTurnOverrun, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_CHECK_TIMEOUT, MERGE_TURN_OVERRUN_LIMIT, MERGE_TURN_RETRY_MS, UNTOUCHED_FAILURES, UNTOUCHED_REGRESSION } from '../../shared/review-exits'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, GITHUB_MERGE_RETRY, isMergeBaseMoved, isMergeTurnOverrun, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_CHECK_TIMEOUT, MERGE_TURN_OVERRUN_LIMIT, MERGE_TURN_RETRY_MS, UNTOUCHED_FAILURES, UNTOUCHED_REGRESSION } from '../../shared/review-exits'
 import { coverage } from '../../shared/review-coverage'
 import { MERGE_GROUP_AGE_MS } from '../../shared/merge-group-line'
 import type { MergeAttemptOutcome } from '../../shared/journal-events'
@@ -21,7 +21,7 @@ import type { MergeTurnOverruns, Project, TaskReview, Task, TaskProof } from '..
 import { agentEnvironment } from './agent-env'
 import { makeMergeTemp, makeTemp, removeMergeTemp, removeRunTemp } from './run-temp'
 import type { LogFields } from '../../shared/logs'
-import { CheckedMainPushRefused, git, gitFresh, hostGithub } from './git'
+import { CheckedMainPushRefused, git, gitFresh, GithubRateLimitError, githubRateLimitRetryAt, guardGithubDispatch, hostGithub } from './git'
 import { causeOf } from './health'
 import { redact } from './log'
 import { looksSecret } from './knowledge/note'
@@ -40,6 +40,54 @@ export const warmChecks = new WarmCheckWorktrees()
 const soloAfterGroupFailure = new Map<string, number>()
 
 export { DEFAULT_SENSITIVE_PATHS } from './merge-sensitive'
+
+export class GithubMergeLimited extends Error {
+  constructor(readonly retryAt: number) {
+    super(`${GITHUB_MERGE_RETRY}${new Date(retryAt).toTimeString().slice(0, 5)}.`)
+  }
+}
+
+// The merge API uses the host's github.com login across projects and repositories.
+let githubLimit: { error: GithubMergeLimited; logged: boolean } | undefined
+
+export function githubMergeLimit({ log, fields }: Pick<CheckTurn, 'log' | 'fields'> = {}): GithubMergeLimited | undefined {
+  if (githubLimit && githubLimit.error.retryAt <= Date.now()) githubLimit = undefined
+  if (!githubLimit) return undefined
+  if (log && !githubLimit.logged) {
+    githubLimit.logged = true
+    log.write('warn', 'merge.github_limited', { ...fields, data: { retryAt: githubLimit.error.retryAt } })
+  }
+  return githubLimit.error
+}
+
+export function restoreGithubMergeLimit(retryAt: number): void {
+  if (Number.isSafeInteger(retryAt) && retryAt <= 8.64e15 && retryAt > Date.now() && retryAt > (githubMergeLimit()?.retryAt ?? 0)) {
+    githubLimit = { error: new GithubMergeLimited(retryAt), logged: true }
+  }
+}
+
+export async function mergeGithubRequest<T>(run: () => Promise<T>, journal: Pick<CheckTurn, 'log' | 'fields'>): Promise<T> {
+  const checkLimit = (): void => {
+    const waiting = githubMergeLimit(journal)
+    if (waiting) throw waiting
+  }
+  checkLimit()
+  try {
+    return await guardGithubDispatch(checkLimit, run)
+  } catch (error) {
+    if (error instanceof GithubMergeLimited) throw error
+    const retryAt = error instanceof GithubRateLimitError ? error.retryAt
+      : githubRateLimitRetryAt(error instanceof Error ? error.message : String(error))
+    if (retryAt === undefined) throw error
+    const active = githubMergeLimit()
+    if (active !== undefined && active.retryAt >= retryAt) throw githubMergeLimit(journal) ?? active
+    const limited = new GithubMergeLimited(retryAt)
+    // Other requests may already be in flight. Extend the pause without logging a second window.
+    githubLimit = { error: limited, logged: githubLimit?.logged ?? false }
+    githubMergeLimit(journal)
+    throw limited
+  }
+}
 
 /** Use the current base for dependency acceptance and the PR's diff for path selection. */
 export async function blockedSensitivePath(project: Project, paths: string[], read: (ref: string, path: string) => Promise<string | undefined>,
@@ -159,7 +207,7 @@ export async function checkPeerBuildSuite(project: Project, task: Task, input: M
   const { base, tree, full, buildSuite } = input
   if (!buildSuite || (!full && !isSafeCheck(buildSuite.command))) return undefined
   return checkLine.run(turn, async ({ workers }) => {
-    const main = await fetchMergeBase(folder, task.pushRepo!, hostGithub, signal)
+    const main = await fetchMergeBase(folder, task.pushRepo!, args => mergeGithubRequest(() => hostGithub(args), turn), signal)
     if ((await git(folder, ['merge-base', '--is-ancestor', base, main], undefined, signal)).code !== 0) return undefined
     const checks = await readChecks(folder, undefined, async name => {
       const file = await git(folder, ['show', base + ':' + name], undefined, signal)
@@ -239,7 +287,7 @@ export async function checkPeerMerge(project: Project, task: Task, input: MergeC
       const remote = await git(folder, ['ls-remote', 'origin', 'HEAD'], undefined, signal)
       main = remote.stdout.split('\t', 1)[0]!
       if (remote.code !== 0 || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(main)) return false
-    } else if (await fetchMergeBase(folder, task.pushRepo!, hostGithub, signal) !== base) return false
+    } else if (await fetchMergeBase(folder, task.pushRepo!, args => mergeGithubRequest(() => hostGithub(args), turn), signal) !== base) return false
     const fetch = train ? ['fetch', '--no-tags', 'origin', ...new Set([base, ...heads!, main])] : ['fetch', 'origin', ...(heads ?? [head])]
     if ((await git(folder, fetch, undefined, signal)).code !== 0) return false
     let checkBase = base
@@ -350,6 +398,8 @@ export interface MergeOptions {
   builderComputer?: string
   /** Check the merged tree before requesting the project merge turn. */
   beforeTurn?: () => void
+  /** Wait before dispatching a retry, then check the shared GitHub limit again. */
+  beforeGithubRequest?: () => Promise<void> | undefined
   waitForEarlier?: () => boolean
   groupFollowers?: () => string[]
   groupStarted?: (heads: string[]) => void
@@ -563,15 +613,28 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     }
     const startedAt = performance.now()
     let head = acceptedHead ?? task.approvedHead ?? null
-    const finished = (outcome: MergeAttempt['outcome'], reason: string | null, retryMs?: number): void => {
+    const finished = (outcome: MergeAttempt['outcome'], reason: string | null, retryMs?: number,
+      retryAt = retryMs === undefined ? null : Date.now() + retryMs): void => {
       options.attemptFinished?.({
         attempt, head, ...(mergeAttemptId ? { mergeAttemptId } : {}), durationMs: Math.round(performance.now() - startedAt), outcome, reason,
-        permanent: outcome === 'blocked' && retryMs === undefined && reason !== CATCH_UP_NOTICE && !MERGE_CHECK_TIMEOUT.test(reason ?? ''),
-        retryAt: retryMs === undefined ? null : Date.now() + retryMs,
+        permanent: outcome === 'blocked' && retryAt === null && reason !== CATCH_UP_NOTICE && !MERGE_CHECK_TIMEOUT.test(reason ?? ''),
+        retryAt,
       })
     }
     let result: MergeResult
     try {
+      const validateInWindow = () => {
+        validate()
+        const limited = githubMergeLimit(telemetry)
+        if (limited) throw limited
+      }
+      const limited = githubMergeLimit(telemetry)
+      if (limited) validateInWindow()
+      const mergeGithub: typeof hostGithub = async (...args) => {
+        const wait = options.beforeGithubRequest?.()
+        if (wait !== undefined) await wait
+        return mergeGithubRequest(() => github(...args), telemetry)
+      }
       const run = (turn?: MergeTurn, precheck = false, recheck = false) => {
         const attemptOptions = {
           ...options,
@@ -598,9 +661,9 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         }
         const validateAttempt = () => {
           turn?.assertHeld()
-          validate()
+          validateInWindow()
         }
-        return mergeOnce(folder, project, task, review, nodeId, github, validateAttempt, acceptedHead, attemptOptions, idleRetry, compared, settingsRerun || recheck, precheck, recheck, observed => {
+        return mergeOnce(folder, project, task, review, nodeId, mergeGithub, validateAttempt, acceptedHead, attemptOptions, idleRetry, compared, settingsRerun || recheck, precheck, recheck, observed => {
           head = observed
           if (branch && observed !== branch.head) throw new Error(BRANCH_CHANGED)
         }, (localHead, diff) => {
@@ -645,7 +708,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
         if (options.beforeTurn && head && parallel?.has(head, true)) throw new ResumeTrain()
       }
       if (options.beforeTurn && options.runAttempt && !waitingOnTrain && (options.reviewerChecks || !earlier)) {
-        validate()
+        validateInWindow()
         options.beforeTurn()
         const checked = await run(undefined, true)
         if ('finish' in checked) {
@@ -653,10 +716,10 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
             await resumeTrain()
             await checked.beforeTake(signal)
           }
-          result = await runInTurn(turn => finishInTurn(turn, checked.finish, checked.train), validate, options.waitingToRetry, fullTime, beforeTake, undefined, undefined, true)
+          result = await runInTurn(turn => finishInTurn(turn, checked.finish, checked.train), validateInWindow, options.waitingToRetry, fullTime, beforeTake, undefined, undefined, true)
         } else result = checked
       } else {
-        result = await (options.runAttempt ? runInTurn(finishInTurn, validate, options.waitingToRetry, fullTime, resumeTrain) : finishInTurn())
+        result = await (options.runAttempt ? runInTurn(finishInTurn, validateInWindow, options.waitingToRetry, fullTime, resumeTrain) : finishInTurn())
       }
       saveOverruns(undefined)
     } catch (error) {
@@ -667,6 +730,10 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
       if (signal?.aborted) {
         finished('stopped', 'Merge stopped by the person.')
         return 'Merge stopped by the person.'
+      }
+      if (error instanceof GithubMergeLimited) {
+        finished('stopped', error.message, undefined, error.retryAt)
+        return error.message
       }
       if (error instanceof ResumeTrain) continue
       const reason = error instanceof Error ? error.message : String(error)
@@ -979,6 +1046,10 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       if (typeof result.object?.sha !== 'string' || !result.object.sha) throw new Error('Could not read the current default branch.')
       return result.object.sha
     }
+    const tryHostBase = (activeSignal: AbortSignal | undefined) => hostBase(activeSignal).catch(error => {
+      if (error instanceof GithubMergeLimited) throw error
+      return null
+    })
     const baseComparison = (comparison: string, actual: string): MergeComparison => ({
       comparison, expected: base, actual, reason: 'The live default branch differs from the checked base.',
     })
@@ -986,7 +1057,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const failedComparison = async ({ actual, ...failure }: Omit<MergeComparison, 'actual'> & { actual?: MergeComparison['actual'] },
       group: string[] | undefined, activeSignal = signal): Promise<never> => {
       // Silent: If the live ref lookup fails, report the original failure with the current base unknown.
-      const current = await hostBase(activeSignal).catch(() => null)
+      const current = await tryHostBase(activeSignal)
       activeSignal?.throwIfAborted()
       const details = { ...failure, actual: actual === undefined ? current : actual }
       if (current !== null && current !== base) throw new MergeBaseMoved(current, details)
@@ -1550,7 +1621,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           const pauseMs = GITHUB_DECLINED_PAUSES_MS[refusal]
           if (pauseMs === undefined) return await failedComparison(details, checkedGroupHeads, activeSignal)
           // Silent: an unreadable ref is read again after the pause, and the last refusal reports it.
-          const current = await hostBase(activeSignal).catch(() => null)
+          const current = await tryHostBase(activeSignal)
           activeSignal?.throwIfAborted()
           if (current !== null && current !== base) throw new MergeBaseMoved(current, { ...details, actual: current })
           log?.write('info', 'merge.retry', { ...fields, data: { reason: details.reason } })
