@@ -251,7 +251,7 @@ describe('coordinator project settings and cycles', () => {
     client = { call: async (method: string, args: unknown[] = []) => api[method]!(...fromJson(JSON.parse(JSON.stringify(args)))) } as unknown as Coordinator
   })
 
-  it('reads and changes all supported settings and journals the device', async () => {
+  it('reads project settings and journals the settings the device changes directly', async () => {
     const before = here.projects.setMergePolicy(project, ['private/**'], 700, 80_000, 12)
     const { id: nodeId, name } = here.nodes.self()
     const agent = here.bots.create({ name: 'Merger', role: 'merger', runtime: 'codex', model: '', instructions: '' })
@@ -263,24 +263,22 @@ describe('coordinator project settings and cycles', () => {
     })
 
     const changes = {
-      review: 'person', reviewLimit: 0, reviewRoundLimit: 4, router: 'here', routerMoves: true,
-      merger: { nodeId, agentId: agent.id }, mergeAfterApproval: true, mergeMaxLines: 900, mergeMaxDiff: 100_000,
-      checkMinutes: 20, selfRepair: false, rebalanceWaiting: false, learnAlone: false, autoRun: true,
+      reviewLimit: 0, reviewRoundLimit: 4, router: 'here', routerMoves: true,
+      selfRepair: false, rebalanceWaiting: false, learnAlone: false, autoRun: true,
       excludedBuildAgents: [nodeId + ':' + agent.id], excludedReviewAgents: [nodeId + ':reviewer'],
     }
     for (const [field, value] of Object.entries(changes)) {
       await callTool(client, 'project_set_setting', { project, field, value })
     }
     expect(await callTool(client, 'project_settings', { project })).toMatchObject({
-      ...changes, router: { nodeId, name }, merger: { ...changes.merger, name: agent.name + ' on ' + name.split(' · ')[0] },
+      ...changes, router: { nodeId, name },
     })
     expect(here.projects.project(project)).toMatchObject({ mergeSensitivePaths: ['private/**'], excludedBuildAgents: changes.excludedBuildAgents })
     expect(here.projects.project(project)?.access).toBe(before.access)
-    await expect(callTool(client, 'project_set_setting', { project, field: 'merger', value: null })).resolves.toMatchObject({ merger: null })
     await expect(callTool(client, 'project_set_setting', { project, field: 'router', value: 'nobody' })).resolves.toMatchObject({ router: null, routerMoves: false })
     await expect(callTool(client, 'project_set_setting', { project, field: 'excludedBuildAgents', value: [] })).resolves.toMatchObject({ excludedBuildAgents: [] })
     const entries = (await here.log.query({ projectId: project, eventPrefix: 'project.setting_changed' })).entries
-    expect(entries).toHaveLength(Object.keys(changes).length + 3)
+    expect(entries).toHaveLength(Object.keys(changes).length + 2)
     for (const [field, value] of Object.entries(changes)) {
       expect(entries).toContainEqual(expect.objectContaining({ by: 'coordinator:Helper', data: { field, value } }))
     }

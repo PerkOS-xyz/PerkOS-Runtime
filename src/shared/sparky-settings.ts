@@ -32,6 +32,10 @@ export type SettingAction = { kind: 'setting' } & (
   | { field: 'theme'; value: ProjectTheme | null }
 )
 
+export const windowConfirmedSettings: ReadonlySet<SettingAction['field']> = new Set([
+  'review', 'merger', 'mergeAfterApproval', 'mergeMaxLines', 'mergeMaxDiff', 'checkMinutes',
+])
+
 export function parseSetting(field: unknown, value: unknown): SettingAction {
   const kind = 'setting'
   switch (field) {

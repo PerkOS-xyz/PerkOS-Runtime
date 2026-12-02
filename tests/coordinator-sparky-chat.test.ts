@@ -132,12 +132,38 @@ describe('coordinator Sparky chat', () => {
     expect(ctx.projects.board(projectId)).toHaveLength(0)
   })
 
-  it('applies a checked setting that is also available through the coordinator settings tool', async () => {
+  it('leaves a review setting proposed through Sparky chat for the window to confirm', async () => {
     const { call } = connect()
+    ctx.projects.setReview(projectId, 'person')
     answer = () => 'I can change who reviews.\nPROPOSE: [{"kind":"setting","field":"review","value":"reviewer"}]'
     const { proposal } = await call('sparky_chat', { project: projectId, message: 'Use a reviewer.' }) as { proposal: { id: string } }
-    await call('sparky_confirm', { project: projectId, proposal: proposal.id, choice: 'do' })
+    await expect(call('sparky_confirm', { project: projectId, proposal: proposal.id, choice: 'do' })).rejects.toThrow('in the window')
+    expect(ctx.projects.project(projectId)?.review).toBe('person')
+    const window = createApi(ctx, { ...host, local: true }).handlers
+    await window['projects.sparky.decideProposal']!(projectId, proposal.id, true, 'button')
     expect(ctx.projects.project(projectId)?.review).toBe('reviewer')
+  })
+
+  it('applies a proposed check timeout after changes to other limits but refuses a stale value', async () => {
+    const { call } = connect()
+    const window = createApi(ctx, { ...host, local: true }).handlers
+    ctx.projects.setMergePolicy(projectId, ['first/**'], 700, 80_000, 12)
+    answer = () => 'I can change the timeout.\nPROPOSE: [{"kind":"setting","field":"checkMinutes","value":20}]'
+    const propose = async () => (await call('sparky_chat', { project: projectId, message: 'Use a 20-minute check timeout.' }) as { proposal: { id: string } }).proposal
+
+    const independent = await propose()
+    ctx.projects.setMergePolicy(projectId, ['second/**'], 900, 100_000, 12)
+    await window['projects.sparky.decideProposal']!(projectId, independent.id, true, 'button')
+    expect(ctx.projects.project(projectId)).toMatchObject({
+      mergeSensitivePaths: ['second/**'], mergeMaxLines: 900, mergeMaxDiff: 100_000, checkMinutes: 20,
+    })
+
+    ctx.projects.setMergePolicy(projectId, ['second/**'], 900, 100_000, 12)
+    const stale = await propose()
+    ctx.projects.setMergePolicy(projectId, ['second/**'], 900, 100_000, 18)
+    await window['projects.sparky.decideProposal']!(projectId, stale.id, true, 'button')
+    expect(ctx.projects.project(projectId)?.checkMinutes).toBe(18)
+    expect(ctx.chats.history(sparkyChatId(projectId)).at(-1)?.content).toContain('The board or assignment changed.')
   })
 
   it.each([FINISH_REVIEW, 'tasks.approve', 'tasks.mergeDecision', 'routines.remove', 'tasks.delete'])(

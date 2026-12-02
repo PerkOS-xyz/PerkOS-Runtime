@@ -11,7 +11,7 @@ import type { StatFacts } from '../shared/stats'
 import { workload } from './workload'
 import { performanceReport } from './performance'
 import { overview, type CoordinatorBuild } from './overview'
-import { parseSetting, personOnlySettings, settingFields } from '../shared/sparky-settings'
+import { parseSetting, personOnlySettings, settingFields, windowConfirmedSettings } from '../shared/sparky-settings'
 import { proofImagesOf, recordedShot } from '../shared/proof'
 import { linkedTimeout } from '../shared/linked-timeout'
 import type { TaskStartResult } from '../main/api'
@@ -47,7 +47,7 @@ export const tools = [
   tool('project_settings', 'Read a project’s current cycle number and settings that can be changed with project_set_setting.', { project: string }, ['project']),
   tool('cycle_close', 'Close the current cycle and carry unfinished tasks forward. Use the current cycle number from project_settings.', { project: string, cycle: { type: 'integer', minimum: 1, maximum: Number.MAX_SAFE_INTEGER } }, ['project', 'cycle']),
   tool('link_computers', 'Link two computers you own that are already linked to this one. Both get the same access as One of my computers, with no code. Needs May link computers and choose the router for this device in Settings, Devices. A guest computer is refused. Each computer shows a notice and keeps a journal entry. Either computer can unlink later.', { computer: string, other: string }, ['computer', 'other']),
-  tool('project_set_setting', 'Change one project setting. Review is person or reviewer. Router is here, nobody, or {"nodeId": computer ID} for a linked computer (needs May link computers and choose the router for this device in Settings, Devices). Merger is null for the person or an object with nodeId and agentId. Limits take whole numbers. Switches take booleans. excludedBuildAgents and excludedReviewAgents take a list of computerId:agentId strings. Use an empty list to clear it. ' + personOnlySettings, {
+  tool('project_set_setting', 'Change one project setting. Changes to ' + [...windowConfirmedSettings].join(', ') + ' create a proposal that waits for the person to confirm in the PerkOS Runtime window. Review is person or reviewer. Router is here, nobody, or {"nodeId": computer ID} for a linked computer (needs May link computers and choose the router for this device in Settings, Devices). Merger is null for the person or an object with nodeId and agentId. Limits take whole numbers. Switches take booleans. excludedBuildAgents and excludedReviewAgents take a list of computerId:agentId strings. Use an empty list to clear it. ' + personOnlySettings, {
     project: string,
     field: { ...string, description: 'Supported settings: ' + settingFields.join(', ') },
     value: { type: ['string', 'integer', 'boolean', 'object', 'null', 'array'], items: string },
@@ -68,7 +68,7 @@ export const tools = [
   tool('sparky_questions', 'Read unanswered questions for the person, excluding rule proposals by default. Pass rules: true to read only open rule proposals.', { project: string, rules: { type: 'boolean' } }, ['project']),
   tool('sparky_answer', 'Act on a proposed Sparky question using coordination.act; cannot approve work.', { project: string, message: string }, ['project', 'message']),
   tool('sparky_chat', 'Message Sparky Admin or a project’s Sparky. Requires May work on tasks. Waits 120 seconds by default, up to 600 seconds.', { project: string, message: string, wait_seconds: { type: 'integer', minimum: 1, maximum: 600, default: 120 } }, ['message']),
-  tool('sparky_confirm', 'Choose Do it or Cancel on a Sparky proposal. Requires May work on tasks. Cards with approval, merge or deletion actions stay with the person at the window.', { project: string, proposal: string, choice: { ...string, enum: ['do', 'cancel'] } }, ['proposal', 'choice']),
+  tool('sparky_confirm', 'Choose Do it or Cancel on a Sparky proposal. Requires May work on tasks. Cards with approval, merge or deletion actions, or changes to protected review and merge settings, stay with the person at the window.', { project: string, proposal: string, choice: { ...string, enum: ['do', 'cancel'] } }, ['proposal', 'choice']),
   tool('list_runtimes', 'List the runtimes of a computer (omit for this computer), with their models and default model.', { computer: string }),
   tool('agent_create', 'Create an agent on a computer (omit for this computer). Runtime and model come from list_runtimes; omit model for the default. Needs the person to allow it for this device in Settings, Devices.', { computer: string, ...agentFields }, ['name', 'role', 'runtime']),
   tool('agent_update', 'Change an agent on a computer (omit for this computer): any of name, role, runtime, model, daily_limit, instructions. Needs the person to allow it for this device in Settings, Devices.', { computer: string, agent: string, ...agentFields }, ['agent']),

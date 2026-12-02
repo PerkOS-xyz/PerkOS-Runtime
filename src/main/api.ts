@@ -1,4 +1,5 @@
-import { parseSetting, personOnlySettings } from '../shared/sparky-settings'
+import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
+import { sparkyChatId } from '../shared/chats'
 import { REVIEW_LIMIT } from '../shared/review-limit'
 import { MAX_PROOF_PATCH_BYTES } from './core/merge-check-computer'
 import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../shared/review'
@@ -1348,7 +1349,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const action = parseSetting(field(change, 'field'), field(change, 'value'))
       const project = projectForAction(id)
       const computers = action.field === 'merger' || action.field === 'router' ? assignments(ctx, project) : []
-      const [method, ...args] = checkSetting({ ...project }, computers, action).call
+      const checked = checkSetting({ ...project }, computers, action)
+      if (windowConfirmedSettings.has(action.field)) {
+        const proposalId = ctx.sparkyDesk.proposeCoordinatorSetting(project.id, action, checked)
+        return { proposalId, status: 'pending', message: 'This change is waiting for the person to confirm it in the PerkOS Runtime window.' }
+      }
+      const [method, ...args] = checked.call
       const updated = method === 'projects.update' ? updateProject(args[0], args[1]) : projectActions[method](...args)
       ctx.get('log')?.write('info', 'project.setting_changed', {
         projectId: project.id, by, data: { field: action.field, value: action.value },
@@ -1501,7 +1507,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'projects.sparky.read': id => ctx.sparkyDesk.read(text(id, 'project')),
     'projects.sparky.unread': () => visibleProjects(ctx.sparkyDesk.unread()),
     'projects.sparky.stop': id => ctx.sparkyDesk.stop(text(id, 'project')),
-    'projects.sparky.clear': id => ctx.sparkyDesk.clear(text(id, 'project')),
+    'projects.sparky.clear': id => {
+      const projectId = text(id, 'project')
+      if (!host.local) ctx.sparkyDesk.requireWindowForSettingsOnClear(sparkyChatId(projectId))
+      return ctx.sparkyDesk.clear(projectId)
+    },
     // The project's folder on this computer, read only and kept inside it. Only the computer's own window reads it
     // (see `WINDOW_ONLY`): the person there can read every file of their own folder, and nothing leaves the computer.
     'projects.folder': (id, path) => projectFolder(folderOf(id), path),
@@ -1930,7 +1940,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return ctx.chats.send(id, words, requestId)
     },
     'chats.stop': botId => ctx.chats.stop(text(botId, 'agent')),
-    'chats.clear': botId => ctx.chats.clear(text(botId, 'agent'), { forgetSession: guest() === undefined }),
+    'chats.clear': botId => {
+      const id = text(botId, 'agent')
+      if (!host.local) ctx.get('sparkyDesk')?.requireWindowForSettingsOnClear(id)
+      return ctx.chats.clear(id, { forgetSession: guest() === undefined })
+    },
     'chats.folder': botId => ctx.chats.folder(text(botId, 'agent')),
     'chats.pickFolder': async botId => {
       const chatId = text(botId, 'agent')

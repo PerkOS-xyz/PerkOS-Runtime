@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
+import { sparkyOf } from '../src/shared/setup'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
 import { COORDINATOR_NO_LINK, createApi, NOT_FROM_A_DEVICE, ROUTER_FROM_OWN_COMPUTER } from '../src/main/api'
@@ -1286,6 +1287,125 @@ describe('project rules', () => {
     expect(await journal(builder.id)).toEqual([rulesSent])
     expect(await journal(reviewer.id)).toEqual([rulesSent])
   })
+})
+
+it('waits for the window before applying a coordinator’s review and merge settings', async () => {
+  const { ctx, remote, port } = await machine(true)
+  const dataDir = folders.at(-1)!
+  await ctx.plugin(SparkyDesk, { dataDir })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Review and merge' })
+  ctx.projects.setReview(project.id, 'person')
+  ctx.projects.setMergePolicy(project.id, ['private/**'], 700, 80_000, 12)
+  const nodeId = ctx.nodes.self().id
+  const merger = ctx.bots.create({ ...agent, name: 'Merger', role: 'merger' })
+  const client = new CoordinatorClient(port, join(dataDir, 'coordinator-token'))
+  const window = createApi(ctx, { ...apiHost, local: true }).handlers
+  const read = () => callTool(client, 'project_settings', { project: project.id })
+  const change = (field: string, value: unknown) => ({ project: project.id, field, value })
+  const changes = {
+    review: 'reviewer', merger: { nodeId, agentId: merger.id }, mergeAfterApproval: true,
+    mergeMaxLines: 900, mergeMaxDiff: 100_000, checkMinutes: 20,
+  }
+
+  try {
+    await client.pair(remote!.pairAgent('work', project.id).code, 'Settings coordinator')
+    const before = await read()
+    const proposals = new Map<string, string>()
+    for (const [field, value] of Object.entries(changes)) {
+      const result = await callTool(client, 'project_set_setting', change(field, value)) as { proposalId: string }
+      expect(result).toMatchObject({
+        status: 'pending', proposalId: expect.any(String), message: expect.stringContaining('confirm it in the PerkOS Runtime window'),
+      })
+      proposals.set(field, result.proposalId)
+      expect(await read()).toEqual(before)
+    }
+
+    expect(await window['inbox.proposals']!()).toMatchObject([...proposals.values()].map(proposalId => ({
+      projectId: project.id, proposalId, card: { kind: 'proposal', buttonOnly: true,
+        rows: [{ setting: true, details: [expect.stringMatching(/^Current:/), expect.stringMatching(/^Proposed:/)] }] },
+    })))
+    for (const choice of ['do', 'cancel']) {
+      await expect(callTool(client, 'sparky_confirm', { project: project.id, proposal: proposals.get('review'), choice }))
+        .rejects.toThrow('in the window')
+    }
+    await expect(client.call('projects.sparky.decideProposal', [project.id, proposals.get('review'), true, 'button']))
+      .rejects.toThrow('Confirm Sparky’s proposal in the PerkOS Runtime window.')
+    await expect(client.call('projects.sparky.clear', [project.id])).rejects.toThrow('while a review or merge setting is pending')
+    await expect(client.call('chats.clear', [sparkyChatId(project.id)])).rejects.toThrow('while a review or merge setting is pending')
+    expect(await read()).toEqual(before)
+
+    for (const [field, value] of Object.entries(changes)) {
+      await window['projects.sparky.decideProposal']!(project.id, proposals.get(field), true, 'button')
+      expect(await read()).toMatchObject({ [field]: value })
+    }
+    expect(await read()).toMatchObject(changes)
+    expect(ctx.projects.project(project.id)?.mergeSensitivePaths).toEqual(['private/**'])
+    expect(await window['inbox.proposals']!()).toEqual([])
+    await expect(callTool(client, 'project_set_setting', change('reviewLimit', 0))).resolves.toMatchObject({ reviewLimit: 0 })
+    expect(await window['inbox.proposals']!()).toEqual([])
+
+    const { proposalId } = await client.call('projects.changeSetting', [project.id, { field: 'mergeAfterApproval', value: false }]) as { proposalId: string }
+    await window['projects.sparky.decideProposal']!(project.id, proposalId, false, 'button')
+    expect(await read()).toMatchObject({ mergeAfterApproval: true })
+    expect(await window['inbox.proposals']!()).toEqual([])
+  } finally {
+    client.close()
+  }
+})
+
+it('offers a desktop Inbox decision for a coordinator setting even without Sparky', async () => {
+  const { ctx, remote, port } = await machine(true)
+  const dataDir = folders.at(-1)!
+  await ctx.plugin(SparkyDesk, { dataDir })
+  ctx.bots.remove(sparkyOf(ctx.bots.list())!.id)
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Review decisions' })
+  const client = new CoordinatorClient(port, join(dataDir, 'coordinator-token'))
+  const window = createApi(ctx, { ...apiHost, local: true }).handlers
+  const ask = () => client.call('projects.changeSetting', [project.id, { field: 'mergeAfterApproval', value: true }]) as Promise<{ proposalId: string }>
+
+  try {
+    await client.pair(remote!.pairAgent('work', project.id).code, 'Settings coordinator')
+    const { proposalId } = await ask()
+    expect(await window['inbox.proposals']!()).toEqual([expect.objectContaining({
+      projectId: project.id, chatId: sparkyChatId(project.id), proposalId,
+      card: expect.objectContaining({ kind: 'proposal', available: true, buttonOnly: true }),
+    })])
+    await window['projects.sparky.decideProposal']!(project.id, proposalId, true, 'button')
+    expect(ctx.projects.project(project.id)?.mergeAfterApproval).toBe(true)
+    expect(await window['inbox.proposals']!()).toEqual([])
+
+    await ask()
+    await window['projects.sparky.clear']!(project.id)
+    expect(await window['inbox.proposals']!()).toEqual([])
+  } finally {
+    client.close()
+  }
+})
+
+it('refuses protected setting requests when Runtime has no confirmation window', async () => {
+  const { ctx, remote, port } = await machine(true)
+  const dataDir = folders.at(-1)!
+  await ctx.plugin(SparkyDesk, { dataDir, headless: true })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Standalone server' })
+  ctx.projects.setReview(project.id, 'person')
+  answers = { Sparky: () => 'I can propose using a reviewer.\nPROPOSE: [{"kind":"setting","field":"review","value":"reviewer"}]' }
+  const client = new CoordinatorClient(port, join(dataDir, 'coordinator-token'))
+  const noWindow = 'The standalone server has no confirmation window.'
+
+  try {
+    await client.pair(remote!.pairAgent('work', project.id).code, 'Settings coordinator')
+    await expect(callTool(client, 'project_set_setting', { project: project.id, field: 'review', value: 'reviewer' }))
+      .rejects.toThrow(noWindow)
+    const reply = await callTool(client, 'sparky_chat', { project: project.id, message: 'Use a reviewer.' })
+    expect(reply).toMatchObject({ text: expect.stringContaining(noWindow) })
+    expect(reply).not.toHaveProperty('proposal')
+    expect(ctx.projects.project(project.id)?.review).toBe('person')
+    expect(ctx.sparkyDesk.pendingProposals(true)).toEqual([])
+    await expect(callTool(client, 'project_set_setting', { project: project.id, field: 'reviewLimit', value: 0 }))
+      .resolves.toMatchObject({ reviewLimit: 0 })
+  } finally {
+    client.close()
+  }
 })
 
 describe('choosing a linked computer as project router', () => {

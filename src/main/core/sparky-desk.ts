@@ -30,7 +30,7 @@ import { answers, canAnswer, sparkyOf } from '../../shared/setup'
 import { ASKED_AGAIN, noticeParts } from '../../shared/sparky-notes'
 import { sparkyPmSentence } from '../../shared/sparky-roles'
 import { FINISH_REVIEW, homeProposalBrief, InvalidTaskName, type RememberedAction, proposalBrief, proposalDecision, restoreApprovalSentence, routineSchedule, splitProposal, taskNameRule } from '../../shared/sparky-proposal'
-import { personOnlySettings } from '../../shared/sparky-settings'
+import { personOnlySettings, type SettingAction, windowConfirmedSettings } from '../../shared/sparky-settings'
 import { actionLine, computerStatusText, type DeskAction, mergeBlock, type NewsItem, newsText, REPLACED_PROPOSAL, type SparkyStatus, sparkyStatus, statusText, stuckParent } from '../../shared/sparky-status'
 import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
@@ -77,6 +77,7 @@ declare module '@deepseek-ai/cordis' {
 
 export interface SparkyDeskConfig {
   dataDir: string
+  headless?: boolean
   /** How long a proactive message waits for more news to come with it. For tests. */
   batchMs?: number
   /** The least time between two proactive messages in one project's chat. For tests. */
@@ -356,9 +357,13 @@ type DelegateResult = {
 }
 type DelegatePlan = { entries: DelegateEntries; results: DelegateResult[]; request: string; intro: string }
 type DelegateRetry = { index: number; plan: DelegatePlan; previous: ChatMessage }
-type PendingProposal = { folder?: { projectId: string; consent: string }; id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; taskCodes?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; request?: string; delegatePlan?: DelegatePlan; retryPullRequest?: true; stop?: StopProposal }
+type PendingProposal = { folder?: { projectId: string; consent: string }; id: string; actions: ProposedAction[]; checked: CheckedAction[]; taskSnapshots?: (string | null)[]; taskCodes?: (string | null)[]; cycleId?: string; targets?: ProposalTarget[]; request?: string; delegatePlan?: DelegatePlan; retryPullRequest?: true; stop?: StopProposal; coordinatorSetting?: SettingAction['field'] }
 
 const DELEGATE_ACTION_LIMIT = 12
+
+function hasWindowConfirmedSetting(actions: readonly ProposedAction[]): boolean {
+  return actions.some(action => action.kind === 'setting' && windowConfirmedSettings.has(action.field))
+}
 
 function delegateActionLabel(raw: unknown): string {
   if (raw === null || typeof raw !== 'object') return ''
@@ -527,6 +532,7 @@ export class SparkyDesk extends Service {
   private readonly readFile: string
   private readonly proposalsFile: string
   private readonly requests: SparkyRequests
+  private readonly headless: boolean
   private readonly batchMs: number
   private readonly gapMs: number
   private readonly recoveryChats = new Set<string>()
@@ -545,6 +551,7 @@ export class SparkyDesk extends Service {
     this.readFile = join(config.dataDir, 'sparky-read.json')
     this.proposalsFile = join(config.dataDir, 'sparky-proposals.json')
     this.requests = new SparkyRequests(config.dataDir, ctx.oplog)
+    this.headless = config.headless ?? false
     this.batchMs = config.batchMs ?? BATCH_MS
     this.gapMs = config.gapMs ?? GAP_MS
     const sparky = sparkyOf(ctx.bots.list())
@@ -684,6 +691,24 @@ export class SparkyDesk extends Service {
   private stoppedTask(projectId: string, stop: StopProposal): Task | undefined {
     const task = this.ctx.projects.task(stop.taskId, projectId)
     return task !== undefined && this.taskStop(task)?.key === stop.key ? task : undefined
+  }
+
+  proposeCoordinatorSetting(projectId: string, action: SettingAction, checked: CheckedAction): string {
+    this.requireSettingsWindow()
+    const id = randomUUID()
+    const slot = this.settingSlot(projectId, action.field)
+    const previous = this.proposals()[slot]?.id
+    const actions = [action]
+    const intro = 'A coordinator requested this project setting change.'
+    this.saveProposal(slot, { id, actions, checked: [checked], coordinatorSetting: action.field })
+    this.ctx.chats.postOnce(sparkyChatId(projectId), {
+      id, role: 'assistant', source: 'PerkOS Runtime', at: Date.now(),
+      content: [intro, checked.label, ...checked.details, 'Choose Do it to confirm.'].join('\n'),
+      card: { kind: 'proposal', intro, rows: proposalRows([checked]), available: true, buttonOnly: true,
+        ...(previous === undefined ? {} : { replaces: [previous] }) },
+      sparkyProposal: rememberActions(actions, [checked]),
+    })
+    return id
   }
 
   /**
@@ -873,27 +898,30 @@ export class SparkyDesk extends Service {
 
   pendingProposals(atWindow: boolean): InboxProposal[] {
     const sparky = sparkyOf(this.ctx.bots.list())
-    if (sparky === undefined) return []
+    if (sparky === undefined && !atWindow) return []
 
     const summaries: InboxProposal[] = []
     const append = (chatId: string, history: ChatMessage[], pending: (id: string) => boolean, projectId?: string) => {
       for (const { id, at, card } of history) {
         if (id === undefined || card?.kind !== 'proposal' || !pending(id) || !atWindow && card.folderProjectId !== undefined) continue
         summaries.push({
-          proposalId: id, chatId, botId: sparky.id, at, label: 'Sparky proposal pending',
+          proposalId: id, chatId, at, label: 'Sparky proposal pending',
+          ...(sparky === undefined ? {} : { botId: sparky.id }),
           ...(projectId === undefined ? {} : { projectId }),
           ...(atWindow ? { card: { ...card, available: true } } : {}),
         })
       }
     }
 
-    const home = this.ctx.chats.history(sparky.id)
-    const homePending = this.homeProposals('home:' + sparky.id, home)
-    append(sparky.id, home, id => {
-      const proposal = homePending.get(id)?.proposal
-      return proposal !== undefined && (atWindow
-        || !proposal.targets?.some(target => this.ctx.projects.isLocalOnly(target.projectId)))
-    })
+    if (sparky !== undefined) {
+      const home = this.ctx.chats.history(sparky.id)
+      const homePending = this.homeProposals('home:' + sparky.id, home)
+      append(sparky.id, home, id => {
+        const proposal = homePending.get(id)?.proposal
+        return proposal !== undefined && (atWindow
+          || !proposal.targets?.some(target => this.ctx.projects.isLocalOnly(target.projectId)))
+      })
+    }
 
     for (const { id } of this.ctx.projects.list()) {
       if (!atWindow && this.ctx.projects.isLocalOnly(id)) continue
@@ -901,7 +929,10 @@ export class SparkyDesk extends Service {
       const history = this.ctx.chats.history(chatId)
       const pending = this.projectProposals(id, history)
       const settled = new Set(history.map(message => message.sparkyProposalResult?.proposalId))
-      append(chatId, history, proposalId => pending.has(proposalId) && !settled.has(proposalId), id)
+      append(chatId, history, proposalId => {
+        const proposal = pending.get(proposalId)
+        return proposal !== undefined && !settled.has(proposalId) && (sparky !== undefined || hasWindowConfirmedSetting(proposal.actions))
+      }, id)
     }
     return summaries
   }
@@ -960,7 +991,8 @@ export class SparkyDesk extends Service {
   private projectProposals(projectId: string, history: ChatMessage[]): Map<string, PendingProposal> {
     const stored = this.proposals()
     const messages = new Map(history.map((message, index) => [message.id, { message, index }]))
-    const slots = Object.keys(stored).filter(slot => (slot.startsWith(this.stopSlot(projectId, '')) || slot.startsWith('folder:' + projectId + ':')))
+    const slots = Object.keys(stored).filter(slot => slot.startsWith(this.stopSlot(projectId, ''))
+      || slot.startsWith('folder:' + projectId + ':') || slot.startsWith(this.settingSlot(projectId)))
     slots.sort((a, b) => (messages.get(stored[b]!.id)?.index ?? -1) - (messages.get(stored[a]!.id)?.index ?? -1))
     const active = new Map<string, PendingProposal>()
     const claimed = new Set<string>()
@@ -2100,6 +2132,7 @@ export class SparkyDesk extends Service {
       signal.throwIfAborted()
       const homeActions = expanded?.rows
       const actions = parsed.actions ?? homeActions!.map(({ action }) => action)
+      if (hasWindowConfirmedSetting(actions)) this.requireSettingsWindow()
       const notes = expanded?.notes ?? []
       const existingHandoff = parsed.entries?.some(entry => entry.delegate?.mode === 'existing') === true
       if (actions.length === 0) {
@@ -2407,6 +2440,10 @@ export class SparkyDesk extends Service {
       return
     }
     if (home && this.ctx.chats.answeringIn(chat => chat === chatId)) throw new Error('Wait for Sparky to finish answering.')
+    if (hasWindowConfirmedSetting(proposal.actions)
+      && (by.kind !== 'person' || by.device !== undefined || (proposal.coordinatorSetting !== undefined && via !== 'button'))) {
+      throw new Error('Choose Do it or Cancel in the window for changes to review and merge settings.')
+    }
     const slot = home ? (this.proposals()[scope]?.id === id ? scope : scope + ':' + id)
       : isTaskStopProposal(id) ? this.stopSlot(scope, id) : scope
     if (by.kind === 'coordinator' && proposal.checked.some(({ call: [method] }) =>
@@ -2416,7 +2453,7 @@ export class SparkyDesk extends Service {
     if (this.executing.has(scope)) throw new Error('Wait for the confirmed actions to finish.')
     if (via === 'voice' && (proposal.stop || proposal.checked.some(action => action.call[0] === FINISH_REVIEW))) throw new Error('Choose Do it on the proposal card.')
     // Consume before dispatch, so a second click or a repeated transcript never runs it twice.
-    if (!home) this.saveProposal(slot)
+    if (!home) this.saveProposal(proposal.coordinatorSetting === undefined ? slot : this.settingSlot(scope, proposal.coordinatorSetting))
     this.executing.add(scope)
     try {
       const placesWork = proposal.actions.some(action => (home && action.kind === 'start') || ((action.kind === 'create' || action.kind === 'update')
@@ -2426,7 +2463,9 @@ export class SparkyDesk extends Service {
       const asking: Asking = by.kind === 'coordinator' ? { for: by, scope: 'coordinate' } : AT_THE_WINDOW
       const peers = accept && readsPeers ? await this.peerStatus(asking, { routing: true }) : new Map<string, PeerStatus>()
       const same = (now: CheckedAction, shown: CheckedAction): void => {
-        if (shown.call[0] !== 'tasks.create' && JSON.stringify(now) !== JSON.stringify(shown)) {
+        // Each merge limit changes independently. Rebuild the call with the current values of the other limits.
+        const mergeLimit = shown.call[0] === 'projects.setMergePolicy' && now.call[0] === shown.call[0]
+        if (shown.call[0] !== 'tasks.create' && JSON.stringify(mergeLimit ? now.details : now) !== JSON.stringify(mergeLimit ? shown.details : shown)) {
           throw new Error('The board or assignment changed. Ask Sparky for a new proposal.')
         }
       }
@@ -2603,15 +2642,36 @@ export class SparkyDesk extends Service {
     this.ctx.chats.stop(sparkyChatId(projectId))
   }
 
+  private requireSettingsWindow(): void {
+    if (this.headless) throw new Error('Open the PerkOS Runtime desktop app on this computer to change review or merge settings. The standalone server has no confirmation window.')
+  }
+
+  requireWindowForSettingsOnClear(chatId: string): void {
+    const projectId = sparkyChatProject(chatId)
+    const pending = projectId !== undefined
+      ? [...this.projectProposals(projectId, this.ctx.chats.history(chatId)).values()]
+      : chatId === sparkyOf(this.ctx.bots.list())?.id
+        ? [...this.homeProposals('home:' + chatId, this.ctx.chats.history(chatId)).values()].flatMap(state => state.proposal ?? [])
+        : []
+    if (pending.some(proposal => hasWindowConfirmedSetting(proposal.actions))) {
+      throw new Error('Clear this chat in the PerkOS Runtime window while a review or merge setting is pending.')
+    }
+  }
+
   clear(projectId: string): void {
     if (this.executing.has(projectId)) throw new Error('Wait for the confirmed actions to finish.')
     const proposals = this.proposals()
     const prefix = this.stopSlot(projectId, '')
     for (const slot of Object.keys(proposals)) {
-      if (slot === projectId || slot.startsWith(prefix) || slot.startsWith('folder:' + projectId + ':')) delete proposals[slot]
+      if (slot === projectId || slot.startsWith(prefix) || slot.startsWith('folder:' + projectId + ':')
+        || slot.startsWith(this.settingSlot(projectId))) delete proposals[slot]
     }
     writeJson(this.proposalsFile, proposals)
     this.ctx.chats.clear(sparkyChatId(projectId))
+  }
+
+  private settingSlot(projectId: string, field = ''): string {
+    return 'setting:' + projectId + ':' + field
   }
 
   private stopSlot(projectId: string, id: string): string {

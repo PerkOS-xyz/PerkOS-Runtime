@@ -271,8 +271,8 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
   const may = (each: LinkAction) => permission.may.includes(each)
   if (method === 'inbox.proposals') return allow(true, result => (result as InboxProposal[]).flatMap(
     ({ proposalId, chatId, botId, projectId, at }) => {
-      const visible = projectId === undefined ? fullShare(permission)
-        : includesId(permission.projects, projectId) && includesId(permission.agents, botId) && !localOnly(ctx, projectId)
+      const visible = botId !== undefined && (projectId === undefined ? fullShare(permission)
+        : includesId(permission.projects, projectId) && includesId(permission.agents, botId) && !localOnly(ctx, projectId))
       return visible ? [{
         proposalId, chatId, botId, at, label: 'Sparky proposal pending',
         ...(projectId === undefined ? {} : { projectId }),
