@@ -16,8 +16,9 @@ import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Scheduler } from '../src/main/core/scheduler'
 import { Work } from '../src/main/core/work'
+import { linkGrants } from '../src/main/link-permission'
 import * as router from '../src/main/plugins/router'
-import type { Task } from '../src/shared/contract'
+import { LINK_ACTIONS, type Task } from '../src/shared/contract'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { EXPIRED_TASK_LEASE_RULE, TASK_LEASE_TAKEOVER_MS } from '../src/shared/routing'
 import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
@@ -226,7 +227,10 @@ it.each(['pushed branch', 'main'] as const)('recovers from %s and stops the form
     ctx.projects.setRouter(project.id, { nodeId: self.id, name: self.name, moves: true })
     const scope = projectScope(project.id)
     const sync = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
-    owner.projects.adopt(ctx.projects.project(project.id)!)
+    owner.projects.adopt(ctx.projects.project(project.id)!, self.id)
+    linkGrants.set(owner.root, nodeId => nodeId === self.id ? {
+      agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: 1, givenBy: 'Test project owner',
+    } : undefined)
     sync(ctx, owner)
     const source = join(dataDir, 'source')
     git(dataDir, 'clone', '-q', origin, source)

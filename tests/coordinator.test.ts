@@ -903,17 +903,23 @@ describe('Sparky\'s decision about a failing task', () => {
 })
 
 describe('the lead of a project', () => {
-  async function escalationPair() {
+  async function escalationPair(routingAuthorized = false) {
     const builder = (await machine()).ctx
     const backup = (await machine()).ctx
     const project = builder.projects.create({ orgId: builder.orgs.active(), name: 'Shared build' })
-    backup.projects.adopt(project)
+    const builderNode = builder.nodes.self().id
+    const backupNode = backup.nodes.self().id
+    backup.projects.adopt(project, routingAuthorized ? builderNode : undefined)
     const scope = `project:${project.id}`
+    if (routingAuthorized) {
+      linkGrants.set(backup.root, nodeId => nodeId === builderNode ? {
+        agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: 1, givenBy: 'Test project owner',
+      } : undefined)
+      builder.oplog.write(scope, 'project', project.id, { routingOrder: [backupNode] }, 'window')
+    }
     const sync = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
     sync(builder, backup)
     sync(backup, builder)
-    const builderNode = builder.nodes.self().id
-    const backupNode = backup.nodes.self().id
     vi.spyOn(builder.nodes, 'reachable').mockImplementation(() => new Set([backupNode]))
     vi.spyOn(backup.nodes, 'reachable').mockImplementation(() => new Set([builderNode]))
     return { builder, backup, project, scope, sync }
@@ -928,7 +934,7 @@ describe('the lead of a project', () => {
 
   it.each(['missing', 'expired', 'offline'])('lets a project peer decide when the lead is %s', async lead => {
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
-    const { builder, backup, project, scope, sync } = await escalationPair()
+    const { builder, backup, project, scope, sync } = await escalationPair(true)
     if (lead !== 'missing') {
       builder.oplog.write(scope, 'lead', project.id, { holder: 'away', until: Date.now() + (lead === 'expired' ? -1 : 60_000) })
     }
@@ -952,6 +958,35 @@ describe('the lead of a project', () => {
     expect(builder.projects.task(task.id)).toMatchObject({ agentId: agent.id, ownerNode: backup.nodes.self().id })
     expect(builder.coordinator.messages(project.id)).toEqual([expect.objectContaining({ kind: 'escalation', taskId: task.id, ok: true, answer: expect.stringContaining('Try a different runner.') })])
     expect(builder.coordinator.lead(project.id)?.holder).toBe(lead === 'offline' ? 'away' : undefined)
+  })
+
+  it('leaves an escalation open when an available backup lacks authenticated routing authority', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    const { builder, backup, project, scope, sync } = await escalationPair()
+    const agent = backup.bots.create({ name: 'Other builder', role: 'developer', runtime: 'fake', model: '', instructions: '' })
+    await backup.roster.announce()
+    const consult = vi.spyOn(backup.work, 'consult').mockResolvedValue('{"action":"reassign","agent":"Other builder","note":"Try a different runner."}')
+    vi.spyOn(backup.projects, 'computerFolderReady').mockResolvedValue(true)
+    const ownerNode = builder.nodes.self().id
+    const task = builder.projects.createTask({ projectId: project.id, name: 'Fix dispatch', ownerNode })
+    builder.projects.record(task.id, { dispatchState: 'failed', failures: 2, error: 'The runner stopped.' })
+    await vi.advanceTimersByTimeAsync(2_000)
+
+    sync(builder, backup)
+    const before = backup.oplog.vector(scope)
+    await backup.coordinator.decide()
+    expect(consult).toHaveBeenCalledOnce()
+    expect(backup.oplog.vector(scope)).toEqual(before)
+    sync(backup, builder)
+
+    for (const each of [backup, builder]) {
+      expect(each.projects.task(task.id)).toMatchObject({ ownerNode, dispatchState: 'failed', failures: 2 })
+      expect(each.projects.task(task.id)?.agentId).not.toBe(agent.id)
+      const [escalation] = each.coordinator.messages(project.id)
+      expect(escalation).toMatchObject({ kind: 'escalation', to: 'lead', taskId: task.id })
+      expect(escalation?.ok).toBeUndefined()
+      expect(escalation?.answer).toBeUndefined()
+    }
   })
 
   it('hands an open escalation to the person if the lead disconnects and the backup cannot answer', async () => {

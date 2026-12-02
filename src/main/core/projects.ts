@@ -36,7 +36,7 @@ import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/c
 import { CLOSED_WITHOUT_MERGE, taskHasMergeTarget, taskSatisfiesWait } from '../../shared/tasks'
 import { outsideWaitState } from './outside-waits'
 import { readRoutine } from '../../shared/routines'
-import { canMoveBeforeBuild, hasFreshRouterStatus, neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, reportedBuildAccessNotice, staleTaskWrite, TASK_LEASE, taskLease, taskLeaseExpired, type RouterStatus } from '../../shared/routing'
+import { canMoveBeforeBuild, hasFreshRouterStatus, neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, reportedBuildAccessNotice, staleTaskWrite, TASK_LEASE, taskLease, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, isCheckMinutes, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, isMergeMaxDiff, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, waitingForReviewer, isReviewRoundLimit, MAX_REVIEW_ROUND_LIMIT, REVIEW_ROUND_CAP } from '../../shared/review'
 import { isReviewReason } from '../../shared/review-reasons'
@@ -143,8 +143,9 @@ const TAKEOVER_COMPUTER = 'takeover-computer'
 const CLEANUP_REPORT = 'cleanup-report'
 export const CLEANUP_DECISION = 'cleanup-decision'
 type CleanupCompletion = { id: string; at: number }
+// Use the log entity names here because board.ts can still be loading.
 const BOARD_TOPICS = new Map<string, BoardTopic>([
-  [TASK, 'tasks'], ['review', 'reviews'], ['merge-request', 'merge-requests'],
+  ['task', 'tasks'], ['review', 'reviews'], ['merge-request', 'merge-requests'],
   ['coordination', 'messages'], ['lead', 'messages'], ['plan', 'plans'], [TAKEOVER_COMPUTER, 'computers'],
 ])
 
@@ -509,8 +510,8 @@ export class Projects extends Service {
       const projectId = scopeProject(scope)
       if (projectId === undefined) return
       const self = ctx.nodes.self().id
-      const lost = new Set(incoming?.filter(change => change.entity === TASK && change.field === TASK_OWNERSHIP
-        && change.previousOwner === self).map(change => change.entityId))
+      const lost = new Set(incoming?.filter(change => change.entity === TASK && change.previousOwner === self)
+        .map(change => change.entityId))
       for (const taskId of lost) this.lostTask(projectId, taskId)
       const repair = this.boardRepairs.get(projectId)
       if (repair && incoming) {
@@ -1010,6 +1011,11 @@ export class Projects extends Service {
   /** The linked computer this adopted project came from, if it was adopted with one. See `adopt`. */
   lender(id: string): string | undefined {
     return this.items.find(project => project.id === id)?.lender
+  }
+
+  /** Local origin is saved independently of settings received through the shared log. */
+  projectMadeHere(id: string): boolean {
+    return this.items.some(project => project.id === id && project.adopted !== true)
   }
 
   isLocalOnly(id: string): boolean {
@@ -2861,19 +2867,18 @@ export class Projects extends Service {
   /** Record a heartbeat under the ownership that scheduled it. */
   renewTaskLease(expected: Task): Task | undefined {
     const { id, projectId } = expected
-    const owner = this.checkTaskWrite(expected)
+    this.checkTaskWrite(expected)
     const self = this.ctx.nodes.self().id
     const current = this.task(id, projectId)
     if (current?.status !== 'In progress' || current.ownerNode !== self) return
     // Including ownerNode establishes a claim for tasks assigned before counters existed.
-    const counter = owner?.ownerNode === self ? owner.counter : nextOwnerCounter(owner?.counter)
+    const counter = this.ctx.oplog.taskLeaseCounter(projectScope(projectId), id)
     this.ctx.oplog.write(projectScope(projectId), TASK, id, { ownerNode: self, [TASK_LEASE]: taskLease(self, counter, Date.now()) })
     return this.task(id, projectId)
   }
 
   reviewRepairLeaseExpired(task: Task, now: number): boolean {
-    // Apply the build takeover rule to the lease carried into Review.
-    return task.status === 'Review' && taskLeaseExpired({ ...task, status: 'In progress' }, this.taskLease(task), now)
+    return task.status === 'Review' && this.ctx.oplog.reviewRepairLeaseExpired(projectScope(task.projectId), task.id, now)
   }
 
   /** Transfer the claim, the verified checkout and the review reset together. */
@@ -2889,11 +2894,11 @@ export class Projects extends Service {
     const owner = this.checkTaskWrite(current)
     const records = this.reviewIndex(projectId).records
     const history = Object.fromEntries(this.taskReviews(projectId, id).map(review => [review.id, records.get(review.id)?.owner]))
-    this.writeWork(current, record, undefined, undefined, {
+    const claimed = this.writeWork(current, record, undefined, undefined, {
       ownerNode: self.id, ownerName: self.name, [TASK_LEASE]: taskLease(self.id, nextOwnerCounter(owner?.counter), Date.now()),
       [REPAIR_REVIEW_OWNERS]: history,
     })
-    return true
+    return claimed.ownerNode === self.id
   }
 
   private writeWork(current: Task, record: WorkRecord, by?: Initiator, merge?: { via: MergePath; at?: number }, assignment?: Record<string, unknown>): Task {
@@ -2953,8 +2958,11 @@ export class Projects extends Service {
     if (unmerged) Object.assign(fields, this.closeWithoutMerge())
     else if (current.reviewNotice === CLOSED_WITHOUT_MERGE && status !== undefined && status !== 'Review' && record.reviewNotice === undefined) fields.reviewNotice = null
     this.ctx.oplog.write(scope, TASK, id, fields)
-    this.transition(current, this.task(id)!, by, merge, unmerged ? 'dismissed' : record.journalDecision)
-    return this.task(id) as Task
+    const updated = this.task(id)!
+    if (assignment?.ownerNode === undefined || updated.ownerNode === assignment.ownerNode) {
+      this.transition(current, updated, by, merge, unmerged ? 'dismissed' : record.journalDecision)
+    }
+    return updated
   }
 
   /** Keep the closure note with the status change, then retire any pending merge card. */

@@ -107,6 +107,7 @@ it('audits a missed generation after four minutes even if later patches arrive',
 
 it('patches only tasks touched by a remote batch and publishes a coalesced revision', () => {
   const { project, scope } = makeBoard()
+  ctx.oplog.write(scope, 'task', 'task-0', { ownerNode: 'peer' })
   const board = () => ctx.projects.board(project.id)
   const untouched = board()[1]
   vi.advanceTimersByTime(250)
@@ -119,7 +120,7 @@ it('patches only tasks touched by a remote batch and publishes a coalesced revis
   try {
     const peer = new OpLog(database, 'peer', transactor(database))
     peer.apply(scope, ctx.oplog.since(scope, {}))
-    peer.write(scope, 'task', 'task-0', { ownerNode: 'peer', agentId: 'one', status: 'Review' })
+    peer.write(scope, 'task', 'task-0', { agentId: 'one', status: 'Review' })
     peer.write(scope, 'merge-request', 'task-0', { id: 'merge', head: 'head', pr: 'pr', summary: '', state: 'merging', reason: '' })
     ctx.oplog.apply(scope, peer.since(scope, ctx.oplog.vector(scope)))
     expect(ctx.projects.tasks(project.id, { status: 'Review', owner: 'peer', agent: 'one' })).toEqual([board()[0]])

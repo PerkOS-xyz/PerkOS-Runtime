@@ -97,6 +97,11 @@ it.each([
   const scope = projectScope(project.id)
   const ownerId = owner.nodes.self().id
   const backupId = backup.nodes.self().id
+  for (const [host, peer] of [[owner, backup], [backup, owner]] as const) {
+    const peerId = peer.nodes.self().id
+    writeFileSync(join(host.db.dataDir!, 'devices.json'), JSON.stringify([{ nodeId: peerId, key: peer.nodes.key!.jwk }]))
+    vi.spyOn(host.nodes, 'takesOplogCheckpointsFrom').mockImplementation(id => id === peerId)
+  }
   vi.spyOn(owner.work, 'reviewTasks').mockResolvedValue(undefined)
   const reachable = new Set([ownerId])
   vi.spyOn(backup.nodes, 'reachable').mockReturnValue(reachable)

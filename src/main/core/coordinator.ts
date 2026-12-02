@@ -965,7 +965,8 @@ export class Coordinator extends Service {
       if (found === undefined || !await this.ctx.projects.computerFolderReady(project.id, found.node.nodeId)) return false
       if (this.ctx.projects.task(task.id)?.reviewNotice !== current.reviewNotice) return false
       this.ctx.projects.record(task.id, { feedback: note.slice(0, 4_000), feedbackBy: 'reviewer', reviewNotice: null, reviewAttempt: null })
-      this.ctx.projects.reassign(task.id, { ownerNode: found.node.nodeId, ownerName: found.node.name, agentId: found.agent.id, agentName: found.agent.name, pin: null })
+      const reassigned = this.ctx.projects.reassign(task.id, { ownerNode: found.node.nodeId, ownerName: found.node.name, agentId: found.agent.id, agentName: found.agent.name, pin: null })
+      if (reassigned.ownerNode !== found.node.nodeId || reassigned.agentId !== found.agent.id) return false
       told(`Sparky gave ${task.name} to ${found.agent.name} on ${short(found.node.name)}: ${decision.note}`)
       this.ctx.get('log')?.write('info', 'repair.reassigned', { ...taskJournal(task), msg: decision.note, data: { durationMs: Math.round(performance.now() - started) } })
       return true
@@ -1391,7 +1392,9 @@ export class Coordinator extends Service {
         .find(each => !(each.node.nodeId === task.ownerNode && each.agent.id === task.agentId) && !(project.review === 'reviewer' && each.agent.role.trim().toLowerCase() === 'reviewer'))
       if (found !== undefined && await this.ctx.projects.computerFolderReady(project.id, found.node.nodeId)) {
         if (!mayDecide()) return
-        this.ctx.projects.reassign(task.id, { ownerNode: found.node.nodeId, ownerName: found.node.name, agentId: found.agent.id, agentName: found.agent.name, pin: null })
+        const reassigned = this.ctx.projects.reassign(task.id, { ownerNode: found.node.nodeId, ownerName: found.node.name, agentId: found.agent.id, agentName: found.agent.name, pin: null })
+        if (reassigned.ownerNode !== found.node.nodeId || reassigned.agentId !== found.agent.id
+          || this.stillFailed(reassigned, task.failures)) return
         const answer = `Sparky gave ${task.name} to ${found.agent.name} on ${short(found.node.name)}${decision.note === '' ? '.' : `: ${decision.note}`}`
         this.ctx.oplog.write(scope, MESSAGE, message.id, { ok: true, answer })
         if (leading) this.take(project.id)
