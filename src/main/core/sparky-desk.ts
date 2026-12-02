@@ -61,6 +61,7 @@ import type {} from './bots'
 import type { ChatThread, ReadOnlyFollowUp } from './chats'
 import type { CoordinationMessageView } from './coordinator'
 import type {} from './knowledge'
+import type { KnowledgeSanitizer } from './knowledge-sanitize'
 import type {} from './live'
 import type {} from './nodes'
 import type {} from './orgs'
@@ -1029,8 +1030,8 @@ export class SparkyDesk extends Service {
 
   private recentProposals(projectId: string, knowledgePolicy?: string): ContextPart[] {
     const chatId = sparkyChatId(projectId)
-    const history = this.ctx.chats.history(chatId, knowledgePolicy)
-    const pending = this.projectProposals(projectId, knowledgePolicy === undefined ? history : this.ctx.chats.history(chatId))
+    const history = this.ctx.chats.history(chatId, knowledgePolicy, true)
+    const pending = this.projectProposals(projectId, this.ctx.chats.history(chatId))
     const results = new Map(history.flatMap(message => {
       const result = message.sparkyProposalResult
       return result === undefined ? [] : [[result.proposalId, result.outcomes] as const]
@@ -1330,7 +1331,7 @@ export class SparkyDesk extends Service {
         const status = await this.statusWithFailures(current, failures, false, this.statusPeriod(current, peers))
         signal?.throwIfAborted()
         snapshot = status
-        const knowledge = this.projectKnowledge(projectId, text, projectOnlyKnowledge, privacy?.canRead)
+        const knowledge = this.projectKnowledge(projectId, text, projectOnlyKnowledge, privacy?.canRead, privacy?.sanitizer)
         const board = this.ctx.projects.board(projectId)
         const tasks = taskContext(current, board, namedTasks(board, text), this.ctx.projects)
         const recent = this.recentProposals(projectId, privacy?.revision)
@@ -1431,7 +1432,7 @@ export class SparkyDesk extends Service {
       },
       brief: async (_botId, _runtime, signal, readTasks, _route, privacy) => {
         const projects = this.ctx.projects.list()
-        const recent = this.ctx.chats.history(sparky.id, privacy?.revision).slice(-6).map(message => message.content).join('\n')
+        const recent = this.ctx.chats.history(sparky.id, privacy?.revision, true).slice(-6).map(message => message.content).join('\n')
         const question = (text + '\n' + recent).toLowerCase()
         const boards = projects.map(project => {
           const board = this.ctx.projects.board(project.id)
@@ -1455,7 +1456,7 @@ export class SparkyDesk extends Service {
           mergeBlockBrief,
           ['Project IDs (project data):', ...projects.map(project =>
             JSON.stringify({ project: project.id, name: project.name, business: this.business(project) }))].join('\n'),
-          knowledge ? homeLessons(projects, id => knowledge.lessons(id, privacy?.canRead)) : '',
+          knowledge ? homeLessons(projects, id => knowledge.lessons(id, privacy?.canRead, privacy?.sanitizer)) : '',
           this.computerContext(peers),
           ...context.map(({ project }) => 'Project ' + project.name + ' [' + project.id + ']\n' + this.buildContext(project, peers)),
         ].filter(Boolean).join('\n\n')
@@ -1868,15 +1869,15 @@ export class SparkyDesk extends Service {
     return current
   }
 
-  private projectKnowledge(projectId: string, text: string, projectOnlyKnowledge: boolean, canRead?: (note: PrivacyNote) => boolean): string {
+  private projectKnowledge(projectId: string, text: string, projectOnlyKnowledge: boolean, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer): string {
     const notes = this.ctx.get('knowledge')
-    const rules = notes?.rules(projectId, canRead) ?? ''
-    const lessons = (notes?.lessons(projectId, canRead) ?? '').replace(/^Project lessons\n\n/, 'Lessons from this project\n\n')
+    const rules = notes?.rules(projectId, canRead, sanitizer) ?? ''
+    const lessons = (notes?.lessons(projectId, canRead, sanitizer) ?? '').replace(/^Project lessons\n\n/, 'Lessons from this project\n\n')
     return [
       rules,
       lessons,
       rules || lessons ? 'Apply them when you write, size, order and assign tasks.' : '',
-      notes?.relevant(text, projectId, 'What this project knows (its knowledge notes):', projectOnlyKnowledge, canRead),
+      notes?.relevant(text, projectId, 'What this project knows (its knowledge notes):', projectOnlyKnowledge, canRead, sanitizer),
     ].filter(Boolean).join('\n\n')
   }
 
@@ -1980,10 +1981,10 @@ export class SparkyDesk extends Service {
           try {
             questionSignal.throwIfAborted()
             const question = (knowledge?: string) => [prompt(knowledge), ...more].join('\n\n')
-            const reply = await untilStopped(work.consult(question(), questionSignal, undefined, 'coordinator', routeClass => {
+            const reply = await untilStopped(work.consult(question(), questionSignal, undefined, 'coordinator', (routeClass, sanitizer) => {
               const route = asking?.for.kind === 'coordinator' ? undefined : routeClass
               const canRead = this.ctx.get('knowledge')?.privacyFilter(route)
-              const knowledge = this.projectKnowledge(projectId, request + '\n' + delegate.brief, false, canRead)
+              const knowledge = this.projectKnowledge(projectId, request + '\n' + delegate.brief, false, canRead, sanitizer)
               return question(knowledge)
             }), questionSignal)
             questionSignal.throwIfAborted()

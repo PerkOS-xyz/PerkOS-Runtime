@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { looksPersonal, looksSecret } from '../src/shared/knowledge-scan'
+import { looksPersonal, looksSecret, personalDataMatches } from '../src/shared/knowledge-scan'
 
 const seed12 = [...Array(11).fill('abandon'), 'about']
 const seed24 = [...Array(23).fill('abandon'), 'art']
@@ -65,6 +65,8 @@ describe('personal data scanning', () => {
     ['wallet address', 'Bitcoin: 1' + 'abcd2'.repeat(6)],
     ['government ID', 'SSN: 123-45-6789'],
     ['government ID', 'Passport number: X12345678'],
+    ['person name', 'Full Name: Imani Jones.'],
+    ['amount', 'Paid EUR 2,500.50.'],
   ])('finds a %s', (kind, text) => {
     expect(looksPersonal(text)).toEqual([kind])
   })
@@ -73,5 +75,14 @@ describe('personal data scanning', () => {
     expect(looksPersonal('alex@example.test and sam@example.test can call 202-555-0123.'))
       .toEqual(['email address', 'phone number'])
     expect(looksPersonal('There is 1 easy way to do it. Meet on North Avenue in 12 minutes on 2026-11-30.')).toEqual([])
+  })
+
+  it('finds each occurrence and selects only the value', () => {
+    const text = 'Passport number: X12345678. Email: a@example.test or a@example.test.'
+    expect(personalDataMatches(text).map(({ kind, start, end }) => [kind, text.slice(start, end)])).toEqual([
+      ['email address', 'a@example.test'],
+      ['email address', 'a@example.test'],
+      ['government ID', 'X12345678'],
+    ])
   })
 })

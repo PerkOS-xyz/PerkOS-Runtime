@@ -206,26 +206,47 @@ export function looksSecret(text: string): string | undefined {
   return undefined
 }
 
+const currencyCode = '(?:USD|EUR|GBP|CAD|AUD|JPY|CHF|INR|BTC|ETH)'
+const currencyValue = String.raw`-?\d+(?:[.,]\d+)*`
+const amount = new RegExp(
+  String.raw`\b${currencyCode}[ \t]*${currencyValue}|(?<!\w)${currencyValue}[ \t]+${currencyCode}\b|-?[$€£¥₹][ \t]*${currencyValue}|\b[Aa]mount[ \t]*:[ \t]*(${currencyValue})`,
+  'dg',
+)
+
 const personalPatterns = [
-  ['email address', /\b[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}\b/i],
-  ['phone number', /(?<![\w+])(?:\+?1[ .-]?)?(?:\([2-9]\d{2}\)[ .-]?|[2-9]\d{2}[ .-])\d{3}[ .-]\d{4}\b|\+[1-9](?:[ .-]?\d){7,14}\b/],
-  ['wallet address', /\b(?:0x[\da-fA-F]{40}|[13][1-9A-HJ-NP-Za-km-z]{25,34}|(?:bc1|tb1)[ac-hj-np-z02-9]{11,71})\b/],
-  ['government ID', /\b(?:[0-8]\d{2}-\d{2}-\d{4}|\d{2}-\d{7}|[a-z]{2}\d{2} ?\d{2} ?\d{2} ?[a-d]|(?:passport|government[ \t]+id)[ \t]*(?:number[ \t]*)?[:#][ \t]*[a-z]{0,2}\d{6,9})\b/i],
+  ['email address', /\b[A-Z0-9._%+-]+@[A-Z0-9-]+(?:\.[A-Z0-9-]+)*\.[A-Z]{2,}\b/gi],
+  ['phone number', /(?<![\w+])(?:\+?1[ .-]?)?(?:\([2-9]\d{2}\)[ .-]?|[2-9]\d{2}[ .-])\d{3}[ .-]\d{4}\b|\+[1-9](?:[ .-]?\d){7,14}\b/g],
+  ['wallet address', /\b(?:0x[\da-fA-F]{40}|[13][1-9A-HJ-NP-Za-km-z]{25,34}|(?:bc1|tb1)[ac-hj-np-z02-9]{11,71})\b/g],
+  ['government ID', /\b(?:[0-8]\d{2}-\d{2}-\d{4}|\d{2}-\d{7}|[a-z]{2}\d{2} ?\d{2} ?\d{2} ?[a-d]|(?:passport|government[ \t]+id)[ \t]*(?:number[ \t]*)?[:#][ \t]*([a-z]{0,2}\d{6,9}))\b/dgi],
+  ['person name', /\b(?:(?:[Ff]ull[ \t]+)?[Nn]ame[ \t]*:[ \t]*|(?:Mr|Mrs|Ms|Dr)\.[ \t]+)\*{0,2}[ \t]*(\p{Lu}[\p{L}\p{M}'’-]*(?:[ \t]+\p{Lu}[\p{L}\p{M}'’-]*){0,3})(?![\p{L}\p{M}\d@_%+-]|\.[\p{L}\d])/dgu],
+  ['amount', amount],
 ] as const
 
-const streetAddress = /(?:\b(address)[ \t]*:[ \t]*)?\b\d{1,6}[A-Z]?[ \t]+((?:[\p{L}\d][\p{L}\d'’.-]*[ \t]+){1,5})(?:street|st|avenue|ave|road|rd|boulevard|blvd|lane|ln|drive|dr|court|ct|way|place|pl|terrace|ter|circle|cir|parkway|pkwy)\b/giu
+const streetAddress = /(?:\b(address)[ \t]*:[ \t]*)?(\b\d{1,6}[A-Z]?[ \t]+((?:[\p{L}\d][\p{L}\d'’.-]*[ \t]+){1,5})(?:street|st|avenue|ave|road|rd|boulevard|blvd|lane|ln|drive|dr|court|ct|way|place|pl|terrace|ter|circle|cir|parkway|pkwy)\b)/dgiu
 
 export type PersonalData = typeof personalPatterns[number][0] | 'street address'
+export type PersonalDataMatch = { kind: PersonalData; start: number; end: number }
 
-/** Return every kind of personal data found, once per kind, without the matched values. */
-export function looksPersonal(text: string): PersonalData[] {
-  const found: PersonalData[] = personalPatterns.flatMap(([kind, pattern]) => pattern.test(text) ? [kind] : [])
+/** Return the ranges of personal values, excluding labels such as "Passport number:". */
+export function personalDataMatches(text: string): PersonalDataMatch[] {
+  const found: PersonalDataMatch[] = []
+  for (const [kind, pattern] of personalPatterns) {
+    for (const match of text.matchAll(pattern)) {
+      const [start, end] = match.indices?.[1] ?? [match.index, match.index + match[0].length]
+      found.push({ kind, start, end })
+    }
+  }
   // An address label or a proper street name helps distinguish "1 easy way" and similar prose.
-  for (const [, label, name] of text.matchAll(streetAddress)) {
-    if (label !== undefined || /^[\p{Lu}\d]/u.test(name ?? '')) {
-      found.push('street address')
-      break
+  for (const match of text.matchAll(streetAddress)) {
+    if (match[1] !== undefined || /^[\p{Lu}\d]/u.test(match[3] ?? '')) {
+      const [start, end] = match.indices![2]!
+      found.push({ kind: 'street address', start, end })
     }
   }
   return found
+}
+
+/** Return every kind of personal data found, once per kind, without the matched values. */
+export function looksPersonal(text: string): PersonalData[] {
+  return [...new Set(personalDataMatches(text).map(match => match.kind))]
 }

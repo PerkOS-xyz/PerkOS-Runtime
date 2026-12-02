@@ -55,9 +55,10 @@ export function formatNote(note: ParsedNote): string {
  * @param body - a note's text.
  * @returns its first line of plain text, shortened: what a list shows under the title.
  */
-export function excerptOf(body: string, length = 160): string {
+export function excerptOf(body: string, length = 160, mask?: (text: string) => string): string {
   const line = body.split(/\r?\n/).map(each => each.trim()).find(each => each !== '' && !each.startsWith('#') && each !== FENCE) ?? ''
-  const plain = line.replace(/^[-*>]\s+/, '').replace(/\*\*(.+?)\*\*/g, '$1').replace(/\[\[([^\]|]+)(\|[^\]]+)?\]\]/g, '$1')
+  const excerpt = line.replace(/^[-*>]\s+/, '').replace(/\*\*(.+?)\*\*/g, '$1').replace(/\[\[([^\]|]+)(\|[^\]]+)?\]\]/g, '$1')
+  const plain = mask?.(excerpt) ?? excerpt
   return plain.length > length ? `${plain.slice(0, length - 1).trimEnd()}…` : plain
 }
 

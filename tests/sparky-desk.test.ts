@@ -28,6 +28,7 @@ import { LiveTurns } from '../src/main/core/live'
 import { Log } from '../src/main/core/log'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Knowledge } from '../src/main/core/knowledge'
+import * as sanitization from '../src/main/core/knowledge-sanitize'
 import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
@@ -457,6 +458,50 @@ function finishReview(ctx: Context, task: Task, verdict: Pick<ReviewRecord, 'sta
 }
 
 describe("a project's own chat with Sparky", () => {
+  it('restores an answer for the person while keeping later model turns and the coordinator reply masked', async () => {
+    const ctx = await core()
+    const createSanitizer = sanitization.knowledgeSanitizer
+    const activate = vi.spyOn(sanitization, 'knowledgeSanitizer').mockImplementation(route => createSanitizer(route, true))
+    try {
+      await ctx.plugin(Knowledge, { dir: join(dataDir, 'Knowledge') })
+      ctx.runtimes.add({
+        ...echo, id: 'sanitized-sparky',
+        status: async () => ({ ...await echo.status(), id: 'sanitized-sparky', local: false, routeClass: 'free' }),
+      })
+      ctx.bots.update(sparkyOf(ctx.bots.list())!.id, { runtime: 'sanitized-sparky' })
+      const { project } = stuck(ctx)
+      const scope = 'project:' + project.id
+      const email = 'quasar-contact@example.test'
+      const draft = { title: 'Quasar contact', body: 'The Quasar contact is ' + email }
+      const visibleNote = ctx.knowledge.write(scope, draft)
+      const privateNote = ctx.knowledge.write(scope, { title: 'Quasar confidential', body: 'Quasar private: private@example.test' })
+      ctx.knowledge.setPrivacy({ kind: 'note', id: privateNote.id }, 'private')
+      answer = 'The contact is [EMAIL_1].'
+      ctx.sparkyDesk.send(project.id, 'Who is the Quasar contact?')
+      await until(() => ctx.sparkyDesk.history(project.id).length === 2)
+      expect(requests[0]?.bot.instructions).toContain('The Quasar contact is [EMAIL_1]')
+      expect(requests[0]?.bot.instructions).not.toMatch(/quasar-contact@example\.test|private@example\.test/)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('The contact is ' + email + '.')
+
+      ctx.knowledge.remove(scope, visibleNote.id)
+      answer = 'There is no contact note.'
+      ctx.sparkyDesk.send(project.id, 'What else can you tell me?')
+      await until(() => ctx.sparkyDesk.history(project.id).length === 4)
+      expect(requests[1]?.messages.map(message => message.content).join('\n')).not.toContain(email)
+
+      ctx.knowledge.write(scope, draft)
+      answer = 'The contact is [EMAIL_1].'
+      const reply = await ctx.sparkyDesk.coordinatorChat(project.id, 'Who is the Quasar contact?', 3000, {
+        for: { kind: 'coordinator', name: 'Knowledge helper' }, scope: 'coordinate',
+      })
+      expect(requests[2]?.bot.instructions).toContain('The Quasar contact is [EMAIL_1]')
+      expect(reply).toMatchObject({ text: 'The contact is [EMAIL_1].' })
+    } finally {
+      activate.mockRestore()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('filters project and home knowledge using the selected model route', async () => {
     const ctx = await core()
     try {

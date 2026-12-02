@@ -19,6 +19,7 @@ import { answers } from '../../shared/setup'
 import { computerName } from './computer'
 import type { Engine } from './engine'
 import { globalChatPrivacy, type projectChatPrivacy } from './knowledge-privacy'
+import { knowledgeSanitizer, type KnowledgeSanitizer } from './knowledge-sanitize'
 import { resolveRuntimeIdentity, type BotRuntime } from './runtime'
 import { lastRunModel } from '../../shared/model'
 import { modelRouteClass } from '../../shared/model-choice'
@@ -61,7 +62,7 @@ export interface ChatThread {
   /** The agent who answers first. */
   botId: string
   /** Context added to a speaker's instructions, read as its answer starts. `runs` is the runtime that answers this turn, which is not always the agent's own. */
-  brief?: (botId: string, runs?: string, signal?: AbortSignal, readTasks?: (tasks: string[]) => void, routeClass?: RouteClass, knowledge?: ReturnType<typeof projectChatPrivacy>) => ChatBrief | Promise<ChatBrief>
+  brief?: (botId: string, runs?: string, signal?: AbortSignal, readTasks?: (tasks: string[]) => void, routeClass?: RouteClass, knowledge?: ChatKnowledge) => ChatBrief | Promise<ChatBrief>
   /** The question for the automatic brief in an agent's own chat. */
   ownChat?: string
   /** A chat without a workspace can turn its completed answer into an app card. */
@@ -90,17 +91,18 @@ export interface ChatThread {
 
 type ChatBrief = string | { text: string; required: string; extra?: ContextPart[] }
 
-type StoredChatMessage = ChatMessage & { knowledgePolicy?: string }
+type ChatKnowledge = ReturnType<typeof projectChatPrivacy> & { sanitizer?: KnowledgeSanitizer }
+type StoredChatMessage = ChatMessage & { knowledgePolicy?: string; restoredKnowledge?: true }
 type TurnCheckpoint = SparkyCheckpoint & { knowledgePolicy?: string }
 
 function visibleMessage(stored: StoredChatMessage): ChatMessage {
-  if (!Object.hasOwn(stored, 'knowledgePolicy')) return stored
-  const { knowledgePolicy: _policy, ...message } = stored
+  if (!Object.hasOwn(stored, 'knowledgePolicy') && !stored.restoredKnowledge) return stored
+  const { knowledgePolicy: _policy, restoredKnowledge: _restored, ...message } = stored
   return message
 }
 
 function reusableMessage(message: StoredChatMessage, policy: string | undefined): boolean {
-  return policy === undefined || message.role === 'user' || message.knowledgePolicy === policy
+  return !message.restoredKnowledge && (policy === undefined || message.role === 'user' || message.knowledgePolicy === policy)
 }
 
 function briefParts(brief: ChatBrief): ContextPart[] {
@@ -345,18 +347,25 @@ export class Chats extends Service {
     const history = this.storedHistory(chatId)
     const index = history.findIndex(previous => previous.id === message.id)
     if (index === -1) throw new Error('That proposal is no longer available. Ask Sparky again.')
-    const policy = history[index]?.knowledgePolicy
-    history[index] = policy === undefined ? message : { ...message, knowledgePolicy: policy }
+    const { knowledgePolicy, restoredKnowledge } = history[index]!
+    history[index] = {
+      ...message,
+      ...(knowledgePolicy === undefined ? {} : { knowledgePolicy }),
+      ...(restoredKnowledge === undefined ? {} : { restoredKnowledge }),
+    }
     this.saveHistory(chatId, history)
     this.ctx.emit('turn/event', { type: 'turn/revised', botId: message.botId ?? 'sparky', chatId, turnId: message.id, message })
   }
 
   /**
    * @param chatId - an agent's id, or another conversation's id.
+   * @param forPrompt - omit replies with knowledge values restored for display.
    * @returns the stored conversation, oldest first.
    */
-  history(chatId: string, knowledgePolicy?: string): ChatMessage[] {
-    return this.storedHistory(chatId).filter(message => reusableMessage(message, knowledgePolicy)).map(visibleMessage)
+  history(chatId: string, knowledgePolicy?: string, forPrompt = false): ChatMessage[] {
+    const history = this.storedHistory(chatId)
+    const visible = forPrompt || knowledgePolicy !== undefined ? history.filter(message => reusableMessage(message, knowledgePolicy)) : history
+    return visible.map(visibleMessage)
   }
 
   private storedHistory(chatId: string): StoredChatMessage[] {
@@ -380,8 +389,17 @@ export class Chats extends Service {
     this.ctx.emit('turn/event', { type: 'turn/done', botId, chatId, turnId: randomUUID(), message })
   }
 
-  private append(chatId: string, message: ChatMessage, knowledgePolicy?: string): void {
-    this.saveHistory(chatId, [...this.storedHistory(chatId), knowledgePolicy === undefined ? message : { ...message, knowledgePolicy }])
+  private append(chatId: string, message: ChatMessage, knowledgePolicy?: string, sanitizer?: KnowledgeSanitizer): ChatMessage {
+    const content = sanitizer?.restore(message.content) ?? message.content
+    sanitizer?.clear()
+    const restoredKnowledge = content !== message.content
+    const visible = restoredKnowledge ? { ...message, content } : message
+    this.saveHistory(chatId, [...this.storedHistory(chatId), {
+      ...visible,
+      ...(knowledgePolicy === undefined ? {} : { knowledgePolicy }),
+      ...(restoredKnowledge ? { restoredKnowledge: true } : {}),
+    }])
+    return visible
   }
 
   private saveHistory(chatId: string, messages: StoredChatMessage[]): void {
@@ -451,9 +469,9 @@ export class Chats extends Service {
     return this.converse({
       id: `task-${task.id}`, projectId: task.projectId, botId: task.agentId,
       readOnly: true, projectOnlyKnowledge: true,
-      brief: () => [
+      brief: (_botId, _runs, _signal, _readTasks, _route, knowledge) => [
         `Task: ${task.name}`, task.prompt, task.acceptance,
-        this.ctx.get('knowledge')?.relevant(text, task.projectId, undefined, true),
+        this.ctx.get('knowledge')?.relevant(text, task.projectId, undefined, true, knowledge?.canRead, knowledge?.sanitizer),
       ].filter(Boolean).join('\n\n'),
     }, text, messageId)
   }
@@ -472,7 +490,7 @@ export class Chats extends Service {
     }
   }
 
-  private async turnBrief(thread: ChatThread, bot: Bot, runs: string, routeClass: RouteClass | undefined, signal: AbortSignal, readTasks?: (tasks: string[]) => void): Promise<{
+  private async turnBrief(thread: ChatThread, bot: Bot, runs: string, routeClass: RouteClass | undefined, signal: AbortSignal, sanitizer?: KnowledgeSanitizer, readTasks?: (tasks: string[]) => void): Promise<{
     brief: ChatBrief
     knowledgePolicy?: string
   }> {
@@ -482,12 +500,13 @@ export class Chats extends Service {
     const policy = thread.knowledgeScopes === undefined
       ? undefined
       : knowledge?.chatPrivacy(destination, thread.knowledgeScopes())
-    const extra = await thread.brief?.(bot.id, runs, signal, readTasks, destination, policy) ?? ''
+    const briefKnowledge = sanitizer === undefined ? policy : { ...policy, sanitizer }
+    const extra = await thread.brief?.(bot.id, runs, signal, readTasks, destination, briefKnowledge) ?? ''
     if (asked === undefined) return { brief: extra, knowledgePolicy: policy?.revision }
     signal.throwIfAborted()
     const global = policy ?? globalChatPrivacy(this.dataDir, destination)
     const own = [...this.briefs].map(provider => provider(bot, asked, runs, destination))
-    own.push(knowledge?.relevant(asked, undefined, undefined, false, global.canRead) ?? '')
+    own.push(knowledge?.relevant(asked, undefined, undefined, false, global.canRead, sanitizer) ?? '')
     const text = [typeof extra === 'string' ? extra : extra.text, ...own].filter(Boolean).join('\n\n')
     const knowledgePolicy = policy?.revision ?? (thread.sparky === undefined ? global.revision : undefined)
     return { brief: typeof extra === 'string' ? text : { ...extra, text }, knowledgePolicy }
@@ -684,6 +703,7 @@ export class Chats extends Service {
     let tools: ToolView[] = []
     let failure: string | undefined
     let knowledgePolicy: string | undefined
+    let sanitizer: KnowledgeSanitizer | undefined
     let followUp: ReadOnlyFollowUp | undefined
     try {
       // Chat-only endpoints such as Ollama can classify the selected model more precisely than their runtime status.
@@ -712,7 +732,9 @@ export class Chats extends Service {
       if (this.disposed) return ''
       controller.signal.throwIfAborted()
       // The conversation's context goes after the agent's own instructions.
-      const context = await this.turnBrief(thread, configured, runtime.id, route === undefined ? routeClass : route.routeClass, controller.signal, tasks => {
+      const answeringRoute = route === undefined ? routeClass : route.routeClass
+      sanitizer = knowledgeSanitizer(answeringRoute)
+      const context = await this.turnBrief(thread, configured, runtime.id, answeringRoute, controller.signal, sanitizer, tasks => {
         if (checkpoint !== undefined && !controller.signal.aborted && tasks.length > 0) checkpoint.tasks = tasks.slice(0, 8).map(task => task.slice(0, 180))
       })
       knowledgePolicy = context.knowledgePolicy
@@ -752,7 +774,9 @@ export class Chats extends Service {
       ]
       const render = (texts: string[]): string => [texts.slice(0, offset).filter(Boolean).join('\n\n'), ...messagesOf(texts.slice(offset)).map(m => m.content)].join('\n\n')
       const fitted = buildContext(parts, window, render, journalTrim(this.ctx.get('log'), journalFields, chatId))
-      this.ctx.get('knowledge')?.journal(fitted.slice(1, offset).join('\n\n'), journalFields, knowledgeProject)
+      const fittedBrief = fitted.slice(1, offset).join('\n\n')
+      this.ctx.get('knowledge')?.journal(fittedBrief, journalFields, knowledgeProject)
+      sanitizer?.retain(fittedBrief)
       const instructions = fitted.slice(0, offset).filter(Boolean).join('\n\n')
       const speaker = instructions === bot.instructions ? bot : { ...bot, instructions }
       const messages = messagesOf(fitted.slice(offset))
@@ -848,11 +872,13 @@ export class Chats extends Service {
         return ''
       }
       const message = thread.sparky === undefined ? finished : { ...finished, id: finished.id ?? turnId, replyTo: thread.sparky.resume ?? `request-${turnId}` }
-      this.append(chatId, message, knowledgePolicy)
+      // A coordinator receives the model-safe reply directly and may use it in its next request.
+      if (thread.coordinatorKnowledge) sanitizer?.clear()
+      const visible = this.append(chatId, message, knowledgePolicy, sanitizer)
       if (thread.sparky?.resume !== undefined) this.ctx.get('log')?.write('info', 'sparky.turn_resumed', {
         ...journalFields, data: { requestId: thread.sparky.resume },
       })
-      emit({ type: 'turn/done', botId, chatId, turnId, message })
+      emit({ type: 'turn/done', botId, chatId, turnId, message: visible })
     }
     if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: whose(failure) })
     else if (answer === '' && tools.length === 0) emit({ type: 'turn/error', botId, chatId, turnId, error: controller.signal.aborted ? 'Stopped.' : whose('The agent returned an empty answer.') })
@@ -903,12 +929,15 @@ export class Chats extends Service {
     let tools: ToolView[] = []
     let failure: string | undefined
     let knowledgePolicy: string | undefined
+    let sanitizer: KnowledgeSanitizer | undefined
     let stopped = false
     try {
       const ownRequest = turn.thread.sparky === undefined ? turn.thread.ownChat?.trim() : undefined
       // Use the very route the engine will open, keeping selection and prompt permissions in sync.
       const route = ownRequest !== undefined || turn.thread.knowledgeScopes !== undefined ? await turn.runtime.route?.(turn.model) : undefined
-      const context = await this.turnBrief(turn.thread, bot, turn.runtime.id, route === undefined ? turn.routeClass : route.routeClass, turn.controller.signal)
+      const answeringRoute = route === undefined ? turn.routeClass : route.routeClass
+      sanitizer = knowledgeSanitizer(answeringRoute)
+      const context = await this.turnBrief(turn.thread, bot, turn.runtime.id, answeringRoute, turn.controller.signal, sanitizer)
       knowledgePolicy = context.knowledgePolicy
       const history = this.storedHistory(chatId).filter(message => message.card === undefined)
       const latest = history.at(-1)
@@ -931,7 +960,9 @@ export class Chats extends Service {
         { name: 'Current request', priority: 1, required: true, text: request },
       ], window, undefined, journalTrim(this.ctx.get('log'), journalFields, chatId))
       const knowledge = this.ctx.get('knowledge')
-      knowledge?.journal(fitted.slice(1, offset).join('\n\n'), journalFields, turn.knowledgeProject)
+      const fittedBrief = fitted.slice(1, offset).join('\n\n')
+      knowledge?.journal(fittedBrief, journalFields, turn.knowledgeProject)
+      sanitizer?.retain(fittedBrief)
       persona = fitted.slice(0, offset).filter(Boolean).join('\n\n')
       const sessionPersona = [fitted[0], ...briefs.map(({ name }, index) => {
         const text = fitted[index + 1]!
@@ -943,7 +974,8 @@ export class Chats extends Service {
         runtime: turn.runtime,
         model: turn.model,
         route,
-        knowledgePolicy,
+        // Placeholder numbers can refer to different values in the next turn.
+        knowledgePolicy: sanitizer === undefined ? knowledgePolicy : `sanitized:${turnId}`,
         effort: bot.effort,
         persona,
         sessionPersona,
@@ -995,8 +1027,8 @@ export class Chats extends Service {
     const partial = stopped || failure !== undefined
     if (answer !== '' || tools.length > 0) {
       const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: `${turn.source} · ${turn.folder.split(/[\\/]/).pop() ?? ''}`, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}) }
-      this.append(chatId, message, knowledgePolicy)
-      emit({ type: 'turn/done', botId, chatId, turnId, message })
+      const visible = this.append(chatId, message, knowledgePolicy, sanitizer)
+      emit({ type: 'turn/done', botId, chatId, turnId, message: visible })
     }
     if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: failure })
     else if (answer === '' && tools.length === 0) emit({ type: 'turn/error', botId, chatId, turnId, error: stopped ? 'Stopped.' : 'The agent returned an empty answer.' })
