@@ -118,6 +118,7 @@ export function baseCheckDue(since: number, at: number): number {
 }
 export const CHECKS_OUTSIDE_TEST = 'Checks failed outside any test:'
 export const UNTOUCHED_FAILURES = /^Merge checks failed in tests this task did not change:/
+export const UNTOUCHED_FAILURES_STOP = 'Merge checks keep failing in tests this task did not change:'
 export const UNTOUCHED_REGRESSION = 'This change breaks tests it did not edit'
 export const MERGE_BASE_MOVED = 'Main moved while merging. Checking again.'
 export const MERGE_BASE_MOVED_STOP = 'Main moved during five merge attempts.'

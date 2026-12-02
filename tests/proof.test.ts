@@ -47,7 +47,10 @@ describe('the checks a task goes through', () => {
       expect(fresh?.reusedFrom).toBeUndefined()
       const [reused] = await runChecks({ ...options, proofProducer: 'merge', onExecution })
       expect(reused?.reusedFrom).toBe(fresh?.at)
-      expect(runner).toHaveBeenCalledTimes(2)
+      const checkChanged = { ...options.checks[0]!, command: 'npm run test' }
+      const [different] = await runChecks({ ...options, checks: [checkChanged], proofProducer: 'merge' })
+      expect(different?.reusedFrom).toBeUndefined()
+      expect(runner.mock.calls.map(([run]) => run.command)).toEqual([command, command, checkChanged.command])
       expect(onExecution.mock.calls).toEqual(Array.from({ length: 2 }, () => [options.checks[0],
         { executedCommand: command, exitCode: 0, testTotals: 'Tests  3 passed (3)' }]))
     } finally { runner.mockRestore() }
@@ -122,6 +125,22 @@ describe('the checks a task goes through', () => {
     } finally {
       runner.mockRestore()
     }
+  })
+
+  it('stops after a cancelled full suite before running a targeted diagnostic', async () => {
+    const controller = new AbortController()
+    const stopped = new Error('Cancelled the check')
+    const onRetried = vi.fn()
+    const runner = vi.spyOn(shell, 'runShell').mockImplementation(async () => {
+      controller.abort(stopped)
+      return { code: 1, signal: null, timedOut: false, output: 'FAIL tests/example.test.ts\nTest Files 1 failed' }
+    })
+    try {
+      await expect(runChecks({ folder: dir, full: true, checks: [{ label: 'Tests', command: 'npx vitest run' }],
+        diagnoseUntouched: true, retryUntouchedInPlace: false, measureWorkers: true, signal: controller.signal, onRetried })).rejects.toBe(stopped)
+      expect(runner).toHaveBeenCalledOnce()
+      expect(onRetried).not.toHaveBeenCalled()
+    } finally { runner.mockRestore() }
   })
 
   it.each([undefined, 20])('reports a timed-out test suite separately from test failures (%s minutes configured)', async checkMinutes => {

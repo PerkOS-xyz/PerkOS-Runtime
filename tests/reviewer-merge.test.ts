@@ -23,7 +23,7 @@ import * as setup from '../src/main/core/worktree-setup'
 import { CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, githubMergeLimit, mergeGithubRequest, mergeReviewedTask, mergeTestCount, NOTHING_TO_MERGE, reviewedTree, TEST_REDUCTION_NOTICE, type MergeOptions } from '../src/main/core/reviewer-merge'
 import { Work } from '../src/main/core/work'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
-import { MERGE_BASE_MOVED, MERGE_TURN_STOP_ACTION, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
+import { MERGE_BASE_MOVED, MERGE_TURN_STOP_ACTION, MERGE_TURN_WAITING, UNTOUCHED_FAILURES_STOP, mergeAgainAfter, noticeLine, reviewExit } from '../src/shared/review-exits'
 import { scratchPush } from './scratch-push'
 vi.mock('node:timers/promises', { spy: true })
 // Real Git and check subprocesses can take longer when other checks are running.
@@ -1299,7 +1299,10 @@ it.each([
   { scenario: 'the follower after the first task merges', first: false, firstMerged: true, precheck: true },
   { scenario: 'the follower built and checked by the merger', first: false, firstMerged: true, precheck: true, builderIsMerger: true },
   { scenario: 'the follower inside its turn', first: false, firstMerged: true, precheck: false },
-])('uses a passing group proof when it covers $scenario', async ({ first, firstMerged, precheck, builderIsMerger }) => {
+  { scenario: 'the follower after the leader changed the check command', first: false, firstMerged: true, precheck: true, differentChecks: true },
+])('evaluates passing group proof for $scenario', async ({ first, firstMerged, precheck, builderIsMerger, differentChecks }) => {
+  const changedCommand = 'npx vitest run'
+  if (differentChecks) { write('perkos.json', JSON.stringify({ checks: [changedCommand] })); commit() }
   const leader = head
   sh(repo, 'switch', '-qc', 'follower', 'main')
   write('follower.txt', 'follower change\n')
@@ -1307,7 +1310,7 @@ it.each([
   const follower = head
   const chain = await mergeChain(repo, base, [leader, follower])
   expect(chain?.heads).toEqual([leader, follower])
-  const record = { heads: chain!.heads, tree: chain!.tree, note: 'Merge checks passed for both tasks.' }
+  const record = { base, heads: chain!.heads, tree: chain!.tree, note: 'Merge checks passed for both tasks.' }
   if (firstMerged) {
     sh(repo, 'switch', '-q', 'main')
     sh(repo, 'merge', '--no-ff', '-m', 'Merge first pull request', leader)
@@ -1340,7 +1343,7 @@ it.each([
   expect(merged).toBe(true)
   expect(groupProof).toHaveBeenCalledExactlyOnceWith(head)
   const events = writeJournal.mock.calls.filter(([, event]) => event === 'merge.group_reused')
-  if (first || firstMerged) {
+  if ((first || firstMerged) && !differentChecks) {
     expect(check).not.toHaveBeenCalled()
     expect(groupFollowers).not.toHaveBeenCalled()
     expect(peerChecks).not.toHaveBeenCalled()
@@ -1348,6 +1351,10 @@ it.each([
     expect(events).toEqual([['info', 'merge.group_reused', expect.objectContaining({ data: { tree: record.tree, heads: 2 } })]])
   } else {
     expect(check).toHaveBeenCalledTimes(1)
+    if (differentChecks) {
+      expect(sh(repo, 'merge-tree', '--write-tree', base, head)).toBe(record.tree)
+      expect(check).toHaveBeenCalledWith(expect.objectContaining({ command: expect.stringContaining(changedCommand) }))
+    }
     expect(peerChecks).toHaveBeenCalledTimes(1)
     expect(reusedChecks).not.toHaveBeenCalledWith(record.note)
     expect(events).toEqual([])
@@ -2210,6 +2217,101 @@ it.each(['same tree', 'changed tree', 'legacy notice'])('attributes an idle retr
     expect(reusedChecks).not.toHaveBeenCalledWith(expect.stringContaining('Unstable test'))
   }
 })
+
+it.each(['alternating failures', 'persistent failure', 'changed tree', 'changed command', 'cancelled'] as const)(
+  'bounds full-suite retries after an untouched failure (%s)', async scenario => {
+    const command = 'npx vitest run'
+    const config = (command: string) => JSON.stringify({ checks: [{ label: 'Tests', command }] })
+    advance('perkos.json', config(command))
+    const newCommand = 'npx vitest run --reporter=dot'
+    if (scenario === 'changed command') {
+      sh(repo, 'rebase', 'main')
+      write('perkos.json', config(newCommand))
+      commit()
+    }
+    task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+    const tree = sh(repo, 'merge-tree', '--write-tree', base, head)
+    const controller = new AbortController()
+    const fullRuns: { tree: string; command: string }[] = []
+    const diagnostic = vi.fn()
+    const failed = vi.fn()
+    const attempts = vi.fn()
+    const suiteFailure = (file: string) => ({ code: 1, signal: null, timedOut: false, output: `FAIL ${file}\nAssertionError: broken\nTest Files 1 failed` })
+    const baseline = vi.fn(() => suiteFailure('tests/baseline.test.ts'))
+    vi.spyOn(shell, 'runShell').mockImplementation(async ({ command, cwd }) => {
+      if (cwd.includes('perkos-merge-base-')) return baseline()
+      if (command.includes("'./tests/")) {
+        diagnostic(command)
+        return { code: 0, signal: null, timedOut: false, output: 'Test Files 1 passed' }
+      }
+      fullRuns.push({ tree: sh(cwd, 'write-tree'), command })
+      return suiteFailure(fullRuns.length % 2 || scenario === 'persistent failure' ? 'tests/a.test.ts' : 'tests/b.test.ts')
+    })
+    const pause = vi.fn(async () => {
+      if (pause.mock.calls.length !== 1) return
+      if (scenario === 'changed tree') advance('elsewhere.txt', 'main changed\n')
+      if (scenario === 'changed command') advance('perkos.json', config(newCommand))
+      if (scenario === 'cancelled') controller.abort()
+    })
+    const notice = await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+      ...options, pause, failed, attemptFinished: attempts, checkTurn: { code: task.id, signal: controller.signal },
+      ...(scenario === 'changed command' && { sensitivePaths: ['perkos.json'] }),
+    })
+    expect(merged).toBe(false)
+    const changed = scenario === 'changed tree' || scenario === 'changed command'
+    const cancelled = scenario === 'cancelled'
+    const count = cancelled ? 1 : changed ? 3 : 2
+    expect(fullRuns, notice).toHaveLength(count)
+    expect(pause).toHaveBeenCalledTimes(changed ? 2 : 1)
+    expect(failed).toHaveBeenCalledTimes(count)
+    expect(baseline).toHaveBeenCalledTimes(cancelled ? 0 : 1)
+    expect(diagnostic).toHaveBeenCalledTimes(cancelled ? 0 : 1)
+    if (cancelled) expect(attempts).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: 'stopped' }))
+    const lastFile = count % 2 || scenario === 'persistent failure' ? 'tests/a.test.ts' : 'tests/b.test.ts'
+    expect(notice).toBe(cancelled ? 'Merge stopped by the person.' : `${UNTOUCHED_FAILURES_STOP} ${lastFile}`)
+    expect(mergeAgainAfter(notice, 0)).toBeUndefined()
+    expect(failed).toHaveBeenLastCalledWith([expect.objectContaining({ output: suiteFailure(lastFile).output, files: { own: [], untouched: [lastFile] } })])
+    const latestTree = sh(repo, 'merge-tree', '--write-tree', base, head)
+    expect(latestTree === tree).toBe(scenario !== 'changed tree')
+    expect(fullRuns.map(run => run.tree)).toEqual([tree, ...Array.from({ length: count - 1 }, () => latestTree)])
+    expect(fullRuns.map(run => run.command.includes('--reporter=dot'))).toEqual(scenario === 'changed command' ? [false, true, true] : Array(count).fill(false))
+  },
+)
+
+it('marks the full-suite pass after an untouched failure as unstable', async () => {
+  advance('perkos.json', JSON.stringify({ checks: [{ label: 'Tests', command: 'npx vitest run' }] }))
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const tree = sh(repo, 'merge-tree', '--write-tree', base, head)
+  const reusedChecks = vi.fn()
+  const check = vi.spyOn(shell, 'runShell')
+    .mockResolvedValueOnce({ code: 1, signal: null, timedOut: false, output: 'FAIL tests/a.test.ts\nTest Files 1 failed' })
+    .mockResolvedValue({ code: 0, signal: null, timedOut: false, output: 'Test Files 2 passed (2)' })
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, { ...options, reusedChecks })).toContain('Merged by')
+  expect(check).toHaveBeenCalledTimes(2)
+  expect(check.mock.calls.map(([run]) => run.command)).toEqual(Array(2).fill(expect.stringMatching(/^npx vitest run(?: --maxWorkers=\d+)?$/)))
+  expect(reusedChecks).toHaveBeenLastCalledWith(`Unstable test: Tests failed before passing on retry (tree ${tree}).`)
+})
+
+it('blocks an own-file failure on the idle retry even when the file passes alone', async () => {
+  advance('perkos.json', JSON.stringify({ checks: [{ label: 'Tests', command: 'npx vitest run' }] }))
+  write('tests/own.test.ts', '// changed by this task\n')
+  commit()
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const filesRetried = vi.fn()
+  let suites = 0
+  const check = vi.spyOn(shell, 'runShell').mockImplementation(async ({ command }) => {
+    if (command.includes("'./tests/own.test.ts'")) return { code: 0, signal: null, timedOut: false, output: 'Test Files 1 passed' }
+    const file = ++suites === 1 ? 'tests/untouched.test.ts' : 'tests/own.test.ts'
+    return { code: 1, signal: null, timedOut: false, output: `FAIL ${file}\nTest Files 1 failed` }
+  })
+  const notice = await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, { ...options, filesRetried })
+  expect(suites).toBe(2)
+  expect(check).toHaveBeenCalledTimes(4)
+  expect(filesRetried).toHaveBeenCalledExactlyOnceWith(['tests/own.test.ts'], true)
+  expect(reviewExit(notice).kind).toBe('send back')
+  expect(merged).toBe(false)
+})
+
 it.each([true, false])('takes its first check turn only when the line is idle if asked to (idle: %s)', async idle => {
   const turns: Array<boolean | undefined> = []
   const real = checkLine.run.bind(checkLine)

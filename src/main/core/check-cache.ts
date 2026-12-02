@@ -41,6 +41,7 @@ interface PassingRun {
   at: number
   durationMs: number
   producer?: CheckProofProducer
+  configuration?: string
   execution?: CheckExecution
 }
 
@@ -49,6 +50,7 @@ function validRun(raw: unknown, now: number): raw is PassingRun {
   return (!('producer' in raw) || raw.producer === 'build' || raw.producer === 'manual' || raw.producer === 'merge' || raw.producer === 'group')
     && typeof raw.at === 'number' && raw.at <= now && now - raw.at < MAX_AGE
     && typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) && raw.durationMs >= 0
+    && (!('configuration' in raw) || (typeof raw.configuration === 'string' && /^[a-f0-9]{64}$/.test(raw.configuration)))
     && (!('execution' in raw) || (isCheckExecution(raw.execution) && raw.execution.exitCode === 0))
 }
 

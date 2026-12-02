@@ -79,12 +79,12 @@ import { checksOf, validProofImage } from '../../shared/proof'
 import { tidyProofImages } from './housekeeping'
 import { runtimeSignedOut } from '../../shared/runtime-failure'
 import { FILE_SCOPE_NOTICE, isGithubMergeRetry, isMergeBaseMoveLimit, isNetworkRetryNotice, MERGE_BASE_MOVED_BLOCK, NETWORK_RETRY_LIMIT, REVIEW_DECISIONS, stopNetworkRetry } from '../../shared/review-exits'
-import { INVALID_REVIEW_VERDICT, invalidReviewerVerdict, BUILDER_STOPPED, ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, isMergeTurnWaiting, MERGE_TURN_RESTART, MERGE_TURN_RETRY_MS, MERGE_TURN_STOP, isMergeTurnRetry, OPENING_APPROVED_PR, PERSON_APPROVED, PERSON_SENT_BACK, PERSON_STOPPED, WAITING_FOR_APPROVED_MERGE, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, UNTOUCHED_REGRESSION, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
+import { INVALID_REVIEW_VERDICT, invalidReviewerVerdict, BUILDER_STOPPED, ASKS_TO_DECIDE, BASE_PROBE_MS, baseCheckDue, BLOCKED_PROOF_NOTICE, BUILD_SIZE_NOTICE, BUILD_SIZE_RETRY_STOPPED, CHECKS_OUTSIDE_TEST, commitSecretDetails, commitSecretNotice, decideNotice, isBuildSizeNotice, isReviewDecision, LARGE_REVIEW_STORAGE_NOTICE, mergeAgainAfter, mergeMainNote, MERGE_CARD_CONFLICT, MERGE_CHECK_TIMEOUT, MERGE_RUNNING, MERGE_RUNNING_MS, isMergeTurnWaiting, MERGE_TURN_RESTART, MERGE_TURN_RETRY_MS, MERGE_TURN_STOP, isMergeTurnRetry, OPENING_APPROVED_PR, PERSON_APPROVED, PERSON_SENT_BACK, PERSON_STOPPED, WAITING_FOR_APPROVED_MERGE, resolveConflictsNote, reviewExit, REVIEW_AGAIN, REVIEW_STORAGE_LIMIT, REVIEW_UPDATE_DRAINING, UNTOUCHED_FAILURES, UNTOUCHED_FAILURES_STOP, UNTOUCHED_REGRESSION, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP } from '../../shared/review-exits'
 import { BUILD_MOVE, PROJECT, projectScope, readBuildMove, readTaskFiles, readTaskPlanning, scopeProject, TASK, type BuildMove } from './board'
 import { buildReferences, missingBuildReferences, prerequisiteProducer } from './sparky-references'
 import { peerAgents } from './sparky-proposals'
 import { PAUSED } from './brakes'
-import { blockedSensitivePath, CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, fetchMergeBase, GithubMergeLimited, githubMergeLimit, mergeGithubRequest, mergeTestCount, type MergeAttempt, type MergeOptions, type PeerMergeProof, peerMergeNotes, peerMergeProof, recheckMergeBase, requireGithubChecks, mergeReviewedTask, NOTHING_TO_MERGE, restoreGithubMergeLimit, reviewedTree, TEST_REDUCTION_NOTICE, warmChecks } from './reviewer-merge'
+import { blockedSensitivePath, CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, fetchMergeBase, GithubMergeLimited, githubMergeLimit, mergeGithubRequest, mergeTestCount, MERGE_CHECK_RETRY_STOPPED, type MergeAttempt, type MergeOptions, type PeerMergeProof, peerMergeNotes, peerMergeProof, recheckMergeBase, requireGithubChecks, mergeReviewedTask, NOTHING_TO_MERGE, restoreGithubMergeLimit, reviewedTree, TEST_REDUCTION_NOTICE, warmChecks } from './reviewer-merge'
 import { inspectSensitivePath, readSensitiveBlob, sensitiveMergePath } from './merge-sensitive'
 import { closeEmptyPullRequest, githubPullRequests, PullRequestPublishError, type PullRequests, shipTask } from './ship'
 import { githubFix, isPullRequestHandoff, PULL_REQUEST_OPENED, pullRequestFailure, pullRequestNotice, pullRequestRetryNotice, type PullRequestDiagnosis } from './pull-request-retry'
@@ -2022,9 +2022,11 @@ export class Work extends Service {
     for (const task of board) {
       if (task.status !== 'Review' || task.dispatchState !== 'awaiting_merge') continue
       const card = task.mergeRequest
-      const fromCard = card?.head === task.approvedHead && card && UNTOUCHED_FAILURES.test(card.reason)
+      const cardReason = card?.reason ?? ''
+      const fromCard = card?.head === task.approvedHead && card
+        && (UNTOUCHED_FAILURES.test(cardReason) || cardReason.startsWith(UNTOUCHED_FAILURES_STOP))
       const match = /^Merge checks (?:failed|keep failing) in tests this task did not change: (.+)$/.exec(
-        (fromCard ? card.reason : task.reviewNotice) ?? '')
+        (fromCard ? cardReason : task.reviewNotice) ?? '')
       if (!match) continue
       const scope = projectScope(projectId)
       const at = fromCard ? card.blockedAt ?? Date.parse(
@@ -4393,7 +4395,8 @@ export class Work extends Service {
       const blockedLines = /^Needs a manual merge on GitHub: (\d+) changed lines/.exec(old?.reason ?? '')?.[1]
       const permanentBlock = old?.state === 'blocked' && (
         (blockedLines !== undefined && Number(blockedLines) > (project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES))
-        || TRAIN_SEND_BACK.test(old.reason) || old.reason.startsWith(CHECKS_WITHOUT_CHANGE) || old.reason.startsWith(CHECKS_OUTSIDE_TEST) || old.reason === MERGE_BASE_MOVED_STOP
+        || TRAIN_SEND_BACK.test(old.reason) || old.reason.startsWith(UNTOUCHED_FAILURES_STOP) || old.reason.startsWith(CHECKS_WITHOUT_CHANGE)
+        || old.reason.startsWith(CHECKS_OUTSIDE_TEST) || old.reason.startsWith(MERGE_CHECK_RETRY_STOPPED) || old.reason === MERGE_BASE_MOVED_STOP
         || old.reason.startsWith(TEST_REDUCTION_NOTICE)
         || /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch|Merge checks failed in tests this task did not change:)/.test(old.reason)
       )
@@ -4829,7 +4832,7 @@ export class Work extends Service {
     }
     // The tries are spent: the person is told which tests keep failing.
     if (after?.status === 'Review' && after.reviewNotice !== undefined && UNTOUCHED_FAILURES.test(after.reviewNotice) && mergeAgainAfter(after.reviewNotice, tries) === undefined) {
-      this.ctx.projects.record(taskId, { reviewNotice: after.reviewNotice.replace('failed in tests', 'keep failing in tests') })
+      this.ctx.projects.record(taskId, { reviewNotice: after.reviewNotice.replace(UNTOUCHED_FAILURES, UNTOUCHED_FAILURES_STOP) })
     }
     return true
   }

@@ -8,7 +8,7 @@ import { git } from '../src/main/core/git'
 import { runShell } from '../src/main/core/shell'
 import { mergeReviewedTask } from '../src/main/core/reviewer-merge'
 import { runWorktreeSetup } from '../src/main/core/worktree-setup'
-import { reviewExit } from '../src/shared/review-exits'
+import { mergeAgainAfter, reviewExit, UNTOUCHED_FAILURES_STOP } from '../src/shared/review-exits'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 
 vi.mock('../src/main/core/git', async importOriginal => {
@@ -289,10 +289,12 @@ it('keeps an untouched-only merge failure approved and away from repair, with on
   vi.mocked(runShell).mockResolvedValueOnce({ code: 1, signal: null, timedOut: false, output: 'FAIL tests/quiet.test.ts\nTest Files 1 failed' })
     .mockResolvedValueOnce({ code: 0, signal: null, timedOut: false, output: 'passed' })
   await vi.advanceTimersByTimeAsync(1)
-  expect(await merge).toBe(notice)
+  const blocked = await merge
+  expect(blocked).toBe(`${UNTOUCHED_FAILURES_STOP} tests/quiet.test.ts`)
   expect(reviewExit(notice).kind).toBe('none')
+  expect(mergeAgainAfter(blocked, 0)).toBeUndefined()
   expect(review.state).toBe('approved')
-  expect(runShell).toHaveBeenCalledTimes(3)
+  expect(runShell).toHaveBeenCalledTimes(4)
   expect(filesRetried).toHaveBeenCalledWith(['tests/quiet.test.ts'], true)
   expect(write).toHaveBeenCalledWith('info', 'check.finished', expect.objectContaining({
     data: expect.objectContaining({ status: 'failed', diagnosticMs: expect.any(Number), diagnosticStatus: 'passed' }),
@@ -342,6 +344,7 @@ it('routes a merge failure in a changed file to repair', async () => {
   const waitingToRetry = vi.fn()
   const notice = await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry })
   expect(reviewExit(notice).kind).toBe('send back')
+  expect(runShell).toHaveBeenCalledTimes(2)
   expect(waitingToRetry).not.toHaveBeenCalled()
   expect(vi.mocked(git).mock.calls.some(([, args]) => args[1] === 'add' && args[3]?.includes('perkos-merge-base-'))).toBe(false)
 })
@@ -501,11 +504,11 @@ it('keeps many untouched timeouts away from the builder when their headings scro
   const waitingToRetry = vi.fn()
   const notice = await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry, pause: async () => {} })
   expect((await vi.mocked(runShell).mock.results[0]!.value).output).not.toContain('tests/slow1.test.ts')
-  expect(notice).toBe(`Merge checks failed in tests this task did not change: ${slow.join(', ')}`)
-  expect(reviewExit(notice).kind).toBe('none')
-  expect(waitingToRetry).toHaveBeenCalledExactlyOnceWith(`${notice}. Retrying in 10 minutes.`)
+  expect(notice).toBe(`${UNTOUCHED_FAILURES_STOP} ${slow.join(', ')}`)
+  expect(reviewExit(notice).kind).toBe('person')
+  expect(waitingToRetry).toHaveBeenCalledExactlyOnceWith(`Merge checks failed in tests this task did not change: ${slow.join(', ')}. Retrying in 10 minutes.`)
   expect(review.state).toBe('approved')
-  expect(runShell).toHaveBeenCalledTimes(3)
+  expect(runShell).toHaveBeenCalledTimes(4)
   expect(runShell).toHaveBeenNthCalledWith(2, expect.objectContaining({ command: expect.stringMatching(/^npx vitest run(?: --maxWorkers=\d+)?$/) }))
   expect(runShell).toHaveBeenNthCalledWith(3, expect.objectContaining({ timeoutMs: 60_000, command: expect.stringContaining(slow.map(file => `'./${file}'`).join(' ')) }))
 })
@@ -524,8 +527,8 @@ it('reads stack frames as source files, never as failed test files', async () =>
   vi.mocked(runShell).mockImplementation(streamed(thrown))
   const waitingToRetry = vi.fn()
   const notice = await mergeReviewedTask('/task', project, task, review, 'owner', github, stillApproved, undefined, { waitingToRetry, pause: async () => {} })
-  expect(notice).toBe('Merge checks failed in tests this task did not change: tests/board.test.ts')
-  expect(reviewExit(notice).kind).toBe('none')
+  expect(notice).toBe(`${UNTOUCHED_FAILURES_STOP} tests/board.test.ts`)
+  expect(reviewExit(notice).kind).toBe('person')
   expect(waitingToRetry).toHaveBeenCalledOnce()
 })
 
