@@ -2,7 +2,7 @@ import { NodeFingerprint } from '../nodes/NodeFingerprint'
 import { encryptionLine } from '../nodes/nodeLine'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { useEffect, useState } from 'react'
-import type { CoreEvent, DeviceScope, DeviceView, RemoteStatus } from '../../../shared/contract'
+import { LENDING_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LendingGrantDraft, type LendingGrantView, type RemoteStatus } from '../../../shared/contract'
 import { ConnectAgent } from './ConnectAgent'
 import { InviteComputer } from './InviteComputer'
 import { usePairingQr } from './usePairingQr'
@@ -19,6 +19,119 @@ function ago(at: number | undefined): string {
 
 /** What a paired phone or browser may do, as the person chooses it. */
 const SCOPES: ReadonlyArray<[DeviceScope, string]> = [['view', 'Only look'], ['act', 'Look and act'], ['coordinate', 'Coordinate (no approvals)']]
+
+const LENDING_LIMITS = [
+  ['taskLimit', 'Accepted results'], ['tokenBudget', 'Tokens'], ['minuteBudget', 'Minutes'],
+  ['maxBundleBytes', 'Bundle bytes per task'], ['maxPatchBytes', 'Patch bytes per task'],
+  ['maxTaskMinutes', 'Minutes per task'],
+] as const
+
+const FINGERPRINT_WORDS = 'zero one two three four five six seven eight nine alpha bravo charlie delta echo foxtrot'.split(' ')
+
+function fingerprintWords(fingerprint: string): string {
+  const bytes = atob(fingerprint.slice(0, 12).replace(/-/g, '+').replace(/_/g, '/')).slice(0, 8)
+  return Array.from(bytes, byte => {
+    const value = byte.charCodeAt(0)
+    return `${FINGERPRINT_WORDS[value >> 4]} ${FINGERPRINT_WORDS[value & 15]}`
+  }).join(' · ')
+}
+
+function LendingGrants({ devices, grants, origin }: { devices: DeviceView[]; grants: LendingGrantView[]; origin?: string }) {
+  const [formOpen, setFormOpen] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  const remote = window.perkos.remote
+  const borrowers = devices.filter(device => device.computer && device.fingerprint !== undefined
+    && device.problem === undefined && device.permission?.endedAt === undefined
+    && (device.permission?.until ?? Infinity) > Date.now()
+    && (device.permission?.completed ?? 0) < (device.permission?.taskLimit ?? Infinity))
+  if (grants.length === 0 && borrowers.length === 0 && origin === undefined) return null
+
+  const run = async (action: () => Promise<void>) => {
+    setBusy(true)
+    setError(undefined)
+    try { await action() } catch (failure) {
+      setError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      setBusy(false)
+    }
+  }
+  return <div className="computer-invitation">
+    <h3>Lending grants</h3>
+    {grants.length > 0 && <ul className="devices-list" aria-label="Lending grants">
+      {grants.map(({ grant, direction, peerName, usage, endedAt }) => {
+        const { limits, issuer, holder } = grant
+        const lent = direction === 'lent'
+        const expired = limits.until <= Date.now()
+        const used = Math.max(usage.tasks / limits.taskLimit, usage.tokens / limits.tokenBudget, usage.minutes / limits.minuteBudget)
+        return <li key={grant.id}>
+          <div>
+            <b>{grant.seat.id} · {lent ? 'Lent to' : 'Borrowed from'} {peerName}</b>
+            <span>{grant.seat.modelRoute} · Expires {new Date(limits.until).toLocaleString()}</span>
+            <span>{usage.tasks} / {limits.taskLimit} accepted results · {usage.tokens} / {limits.tokenBudget} tokens · {usage.minutes} / {limits.minuteBudget} minutes</span>
+            {endedAt !== undefined ? <span role="status">Ended {new Date(endedAt).toLocaleString()}</span>
+              : expired ? <span role="status">Expired</span>
+                : used >= 1 ? <span role="status">Recorded usage reached a budget.</span>
+                  : used >= 0.8 ? <span role="status">A budget has reached 80%.</span> : null}
+            <details>
+              <summary>Verify fingerprints and view signed grant</summary>
+              <p>Compare each computer’s words aloud with the other person.</p>
+              <p>This computer <code>{fingerprintWords(lent ? issuer : holder)}</code></p>
+              <p>{peerName} <code>{fingerprintWords(lent ? holder : issuer)}</code></p>
+              <textarea aria-label="Signed lending grant JSON" readOnly rows={12} value={JSON.stringify(grant, null, 2)} />
+            </details>
+          </div>
+          {lent && endedAt === undefined && !expired && <button type="button" className="ghost" disabled={busy}
+            onClick={() => { void run(() => remote.endLendingGrant(grant.id)) }}>End grant</button>}
+        </li>
+      })}
+    </ul>}
+    {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+    {borrowers.length > 0 && (formOpen ? <form className="link-permission-form" aria-label="Issue a lending grant" onSubmit={event => {
+      event.preventDefault()
+      if (busy) return
+      const data = new FormData(event.currentTarget)
+      const field = (name: string) => String(data.get(name) ?? '')
+      const limit = (name: string) => Number(field(name))
+      const draft: LendingGrantDraft = {
+        seat: { id: field('seat'), modelRoute: field('modelRoute') },
+        may: LENDING_ACTIONS.filter(action => data.has(action)),
+        limits: {
+          until: new Date(field('until')).getTime(), taskLimit: limit('taskLimit'), tokenBudget: limit('tokenBudget'),
+          minuteBudget: limit('minuteBudget'), concurrent: 1, maxBundleBytes: limit('maxBundleBytes'),
+          maxPatchBytes: limit('maxPatchBytes'), maxTaskMinutes: limit('maxTaskMinutes'),
+        },
+        network: { egress: field('egress').split(/[,\s]+/).filter(Boolean) },
+        terms: { outputOwner: field('outputOwner') === 'lender' ? 'lender' : 'borrower', deletionPromise: field('deletionPromise') },
+      }
+      void run(async () => {
+        await remote.issueLendingGrant(field('borrower'), draft)
+        setFormOpen(false)
+      })
+    }}>
+      <label>Borrower <select name="borrower" required>{borrowers.map(device =>
+        <option key={device.id} value={device.id}>{device.name} · {device.fingerprint}</option>)}</select></label>
+      <label>Guest seat ID <input name="seat" required maxLength={200} /></label>
+      <label>Model route <input name="modelRoute" required maxLength={200} /></label>
+      <fieldset><legend>Allowed actions</legend>{LENDING_ACTIONS.map(action =>
+        <label key={action}><input name={action} type="checkbox" defaultChecked /> {action}</label>)}</fieldset>
+      <label>Expires <input name="until" type="datetime-local" required /></label>
+      <fieldset><legend>Budgets and limits</legend>{LENDING_LIMITS.map(([name, label]) =>
+        <label key={name}>{label} <input name={name} type="number" min="1" step="1" required /></label>)}
+        <span>Concurrent task limit in the grant: 1</span>
+      </fieldset>
+      <label>Egress hostnames <input name="egress" placeholder="Empty means no egress" /></label>
+      <label>Output owner <select name="outputOwner"><option value="borrower">Borrower</option><option value="lender">Lender</option></select></label>
+      <label>Deletion promise <input name="deletionPromise" required maxLength={1200} /></label>
+      <div className="link-permission-actions">
+        <button type="submit" className="primary" disabled={busy}>Review grant</button>
+        <button type="button" className="ghost" disabled={busy} onClick={() => setFormOpen(false)}>Cancel</button>
+      </div>
+    </form> : <button type="button" className="ghost" disabled={busy} onClick={() => setFormOpen(true)}>Lend a guest seat</button>)}
+    {origin !== undefined && !formOpen && <button type="button" className="ghost" disabled={busy}
+      onClick={() => { void run(() => remote.inviteForLending(origin)) }}>Invite a borrower</button>}
+  </div>
+}
 
 /**
  * Settings, Devices: let the person's phone or another computer reach the
@@ -84,6 +197,8 @@ export function DevicesSection() {
       </div>
 
       <InviteComputer />
+      <LendingGrants devices={devices} grants={status.lendingGrants ?? []}
+        origin={status.enabled && status.reach !== 'local' && status.problem === undefined ? endpoint?.origin : undefined} />
       <NodeFingerprint value={status.fingerprint} local />
       <div className="devices-switch">
         <div>

@@ -36,6 +36,7 @@ import { objectOf, startExchange, type LinkChannel } from './link-exchange'
 import { IntroductionDeclined, IntroductionWaits, introductionError, nearby } from './link-requests'
 import { nodeFingerprint } from '../../shared/key'
 import { grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash, verifiesEnd, verifiesEndAck, type EndDelivery } from './link-ended'
+import type {} from './lending-grant'
 import { LinkUnavailable, NodeLink, type LinkOptions } from './node-link'
 import { linkedQueued } from '../../shared/linked-timeout'
 import { projectScope } from './board'
@@ -1411,7 +1412,9 @@ export class Nodes extends Service {
 
   private removeLink(nodeId: string): void {
     // Linking it again for another computer asks the person here again.
-    ownedListeners.get(this.ctx.root)?.forget(this.linked().find(each => each.id === nodeId)?.key)
+    const key = this.linked().find(each => each.id === nodeId)?.key
+    ownedListeners.get(this.ctx.root)?.forget(key)
+    if (key !== undefined) this.ctx.emit('lending/link-ended', key, Date.now())
     for (const item of this.taskCalls(nodeId)) {
       if (item.error === undefined) this.finishTaskCall(nodeId, item, 'The link to that computer was closed.')
     }
@@ -1866,9 +1869,19 @@ export class Nodes extends Service {
         this.changed()
       },
       event: (event, snapshot) => this.receive(nodeId, event, snapshot),
+      lendingGrant: update => {
+        if (this.links.get(nodeId) !== link || this.key === undefined) return
+        const node = this.linked().find(each => each.id === nodeId)
+        if (node?.key !== undefined && node.encrypted === true && node.permissionEnded == null) {
+          this.ctx.emit('lending/received', node.name, node.key, this.key, update)
+        }
+      },
       share: share => this.receiveShare(nodeId, share),
       permissionEnded: at => {
+        if (this.links.get(nodeId) !== link) return
         const linked = this.linked()
+        const node = linked.find(each => each.id === nodeId)
+        if (at !== null && node?.key !== undefined && node.encrypted === true) this.ctx.emit('lending/link-ended', node.key, at)
         if (!linked.some(node => node.id === nodeId && (node.permissionEnded ?? null) !== at)) return
         this.save(linked.map(node => node.id === nodeId ? { ...node, permissionEnded: at } : node))
         this.changed()

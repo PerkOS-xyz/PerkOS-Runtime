@@ -33,6 +33,7 @@ import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey
 import { encryptedPort, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
+import { LENDING_GRANTS_HEADER, lendingDraft, LendingGrants } from './core/lending-grant'
 import { INTRODUCTION_DECLINED, INTRODUCTION_WAITS, IntroductionDeclined, IntroductionWaits, LinkRequests, linkNetwork, nearby } from './core/link-requests'
 import { nodeFingerprint } from '../shared/key'
 import { LINK_FROM_OWNED, LINK_GUEST, OWNED_METHODS, OWNED_REQUEST, OWNED_ROLLBACK_READ, UNCHECKED_MS, ownComputerLink, ownedListeners, type ByAccount, type LinkClosed, type OwnedCall, type OwnedPeer } from './core/nodes'
@@ -128,7 +129,10 @@ export function snapshotKey(event: CoreEvent): string | undefined {
 }
 /** A tick to every device this often; a device that hears nothing for longer knows its socket died. */
 const TICK_MS = 10_000
-type WatchedSocket = WebSocket & { deviceId?: string; pingAt?: number; tls?: boolean }
+type WatchedSocket = WebSocket & {
+  deviceId?: string; pingAt?: number; tls?: boolean
+  lendingPeer?: { holder: string; network?: ReturnType<typeof linkNetwork> }
+}
 type BoardPosition = { epoch: string; revision: number }
 
 function readBoardPositions(value: unknown): Map<string, BoardPosition> {
@@ -252,6 +256,7 @@ export interface RemoteOptions {
 }
 
 export type { LinkReachRequest } from './reach-confirm'
+type WindowReachRequest = LinkReachRequest & { lendingGrant?: true }
 
 /**
  * What a linked computer is told when what it says of who is behind a call cannot be read. It is shown at that
@@ -272,6 +277,7 @@ interface Session {
 }
 
 export class RemoteAccess {
+  readonly lending: LendingGrants
   private server: Server | undefined
   private hardwarePorts?: Record<string, string>
   private tlsPort: number | undefined
@@ -353,7 +359,7 @@ export class RemoteAccess {
    * Ask the person at this computer's window. True approves, false declines, and undefined leaves it undecided:
    * the question was put off or dismissed, or the window went away.
    */
-  confirmReachAtWindow?: (request: LinkReachRequest, signal: AbortSignal) => Promise<boolean | undefined>
+  confirmReachAtWindow?: (request: WindowReachRequest, signal: AbortSignal) => Promise<boolean | undefined>
   /** Link requests waiting for the window: a linked computer waits on each one. */
   private readonly reachQueue = new QuestionQueue()
   /** Questions about commands another computer allowed. They yield the window to link requests. */
@@ -397,6 +403,13 @@ export class RemoteAccess {
     this.introductionsFile = join(options.dataDir, 'introductions.json')
     if (!existsSync(this.introductionsFile)) this.seedIntroductions(options.dataDir)
     this.linkEnds = new LinkEndNotes(join(options.dataDir, 'incoming-link-ends.json'))
+    this.lending = new LendingGrants(join(options.dataDir, 'lending-grants.json'), (record, notices) => {
+      if (record.direction === 'lent') {
+        for (const socket of this.sockets.clients) this.sendLendingGrants(socket as WatchedSocket, record.grant.id)
+      }
+      this.changed()
+      for (const notice of notices) this.ctx.emit('lending/notice', record.grant.seat.id, notice)
+    })
     this.replayFile = join(options.dataDir, 'remote-events.json')
     this.sequenceFile = join(options.dataDir, 'remote-sequence.json')
     const saved = readJson(this.replayFile, undefined) as SavedReplay | undefined
@@ -420,6 +433,8 @@ export class RemoteAccess {
     })
     // A computer let in by the account stays in while it is in the account and this computer is signed in.
     this.stopAccount = [
+      ctx.on('lending/received', (name, issuer, holder, update) => this.lending.receive(name, issuer, holder, update)),
+      ctx.on('lending/link-ended', (issuer, at) => this.lending.endLink(issuer, 'borrowed', at)),
       listenBoard(ctx, 'remote', { tasks: ['status'] }, 1_000, batch => {
         for (const { projectId, changes } of batch) this.countDone(projectId, changes)
       }),
@@ -499,8 +514,12 @@ export class RemoteAccess {
 
   private publish(told: CoreEvent, snapshot?: CoreEvent): void {
     // What stays with this computer's own window is not sent and not kept for a device catching up.
-    const event = forOthers(told)
+    let event = forOthers(told)
     if (event === undefined) return
+    if (event.type === 'remote') {
+      const { lendingGrants: _privateGrants, ...remote } = event.remote
+      event = { ...event, remote }
+    }
     const seq = ++this.seq
     const full = snapshot ?? event
     if (full.type === 'tasks' && event.type === 'tasks/delta') this.boardDeltas.set(full, event)
@@ -658,6 +677,63 @@ export class RemoteAccess {
     return this.devices().find(device => device.nodeId === nodeId)?.permission
   }
 
+  async issueLendingGrant(deviceId: string, value: unknown): Promise<void> {
+    const draft = lendingDraft(value)
+    const peer = () => {
+      const device = this.devices().find(each => each.id === deviceId)
+      if (device?.nodeId === undefined || device.key === undefined || this.unconfirmed(device) || this.keyMismatches.has(deviceId)
+        || (device.permission !== undefined && permissionEnd(device.permission) !== undefined)) {
+        throw new Error('Choose an active computer link with a verified key.')
+      }
+      return { name: device.name, key: device.key }
+    }
+    const borrower = peer()
+    const key = this.ctx.get('nodes')?.key
+    if (key === undefined) throw new Error('Unlock this computer’s signing key before lending.')
+    if (draft.limits.until <= Date.now()) throw new Error('Choose an expiry in the future.')
+    const network = [...this.sockets.clients].map(socket => socket as WatchedSocket)
+      .find(socket => socket.deviceId === deviceId && socket.readyState === socket.OPEN)?.lendingPeer?.network
+    const { seat, limits, terms } = draft
+    const signal = this.reachLifetime.signal
+    const approved = await this.allowQueue.run(() => this.askKeptReach(() => ({
+      computer: sayable(borrower.name) || 'Linked computer',
+      lendingGrant: true,
+      change: {
+        summary: `Lend guest seat ${JSON.stringify(seat.id)} until ${new Date(limits.until).toLocaleString()}?`,
+        detail: [
+          `Borrower fingerprint ${nodeFingerprint(borrower.key)} · ${network ?? 'Network unavailable'}`,
+          `Model route ${seat.modelRoute}`,
+          'A vendor’s terms may restrict using a personal subscription to serve other people.',
+          `Allowed actions ${draft.may.join(', ')}`,
+          `Budget ${limits.taskLimit} accepted results, ${limits.tokenBudget} tokens, ${limits.minuteBudget} minutes`,
+          `Concurrency limit in the grant: ${limits.concurrent}. Up to ${limits.maxTaskMinutes} minutes per task.`,
+          `Up to ${limits.maxBundleBytes} bundle bytes and ${limits.maxPatchBytes} patch bytes per task`,
+          `Egress ${draft.network.egress.join(', ') || 'None'}`,
+          `The ${terms.outputOwner} owns the output.`,
+          `Deletion promise ${terms.deletionPromise}`,
+        ].join('\n'),
+      },
+    }), signal), signal)
+    if (signal.aborted || approved !== true) throw new Error('Confirm the lending grant in this computer’s window.')
+    const current = peer()
+    if (thumbprintOf(current.key) !== thumbprintOf(borrower.key) || this.ctx.get('nodes')?.key?.thumbprint !== key.thumbprint) {
+      throw new Error('A signing key changed while the grant was being confirmed.')
+    }
+    this.lending.issue(key, current.key, current.name, draft)
+  }
+
+  private sendLendingGrants(socket: WatchedSocket, grantId?: string): void {
+    const key = this.ctx.get('nodes')?.key
+    if (key === undefined || socket.lendingPeer === undefined || socket.readyState !== socket.OPEN) return
+    const device = this.devices().find(each => each.id === socket.deviceId)
+    if (device?.nodeId === undefined || device.key === undefined || thumbprintOf(device.key) !== socket.lendingPeer.holder
+      || this.unconfirmed(device) || this.keyMismatches.has(device.id)
+      || (device.permission !== undefined && permissionEnd(device.permission) !== undefined)) return
+    for (const update of this.lending.updates(key, socket.lendingPeer.holder, grantId)) {
+      socket.send(JSON.stringify({ lendingGrant: update }))
+    }
+  }
+
   /** Liveness of computers that joined this one, keyed by computer identity. */
   incomingComputers(): IncomingComputer[] {
     return this.devices().flatMap(device => device.nodeId === undefined ? [] : [{
@@ -729,6 +805,11 @@ export class RemoteAccess {
       }
     }
     if (expired) writeJson(this.devicesFile, devices)
+    for (const { key, nodeId, permission } of devices) {
+      if (key === undefined || nodeId === undefined || permission === undefined) continue
+      const at = permissionEnd(permission, now)
+      if (at !== undefined) this.lending.endLink(key, 'lent', at)
+    }
     if (next !== Infinity) this.permissionTimer = setTimeout(() => this.permissionsChanged(), Math.min(next - now, 2 ** 31 - 1)).unref()
     const projects = this.ctx.get('projects')
     if (devices.some(({ permission }) => permission?.taskLimit !== undefined && permissionEnd(permission) === undefined)) {
@@ -803,6 +884,8 @@ export class RemoteAccess {
     const devices = this.devices()
     const device = devices.find(each => each.id === deviceId && each.nodeId !== undefined)
     if (device === undefined) throw new Error('That computer is no longer linked.')
+    const endedAt = device.permission === undefined ? undefined : permissionEnd(device.permission)
+    if (device.key !== undefined && endedAt !== undefined) this.lending.endLink(device.key, 'lent', endedAt)
     // A changed permission asks the person again before this computer decides for them.
     if (device.permission === undefined || permissionEnd(device.permission) !== undefined
       || !isDeepStrictEqual(permissionDraft(device.permission), draft)) delete device.decideAgentReach
@@ -927,7 +1010,7 @@ export class RemoteAccess {
     })
   }
 
-  private async askKeptReach(request: () => LinkReachRequest | undefined, signal: AbortSignal): Promise<boolean | undefined> {
+  private async askKeptReach(request: () => WindowReachRequest | undefined, signal: AbortSignal): Promise<boolean | undefined> {
     let dismiss!: (approved: undefined) => void
     const cancelled = new Promise<undefined>(resolve => { dismiss = resolve })
     using abort = addAbortListener(signal, () => dismiss(undefined))
@@ -1062,8 +1145,10 @@ export class RemoteAccess {
     const reach = this.reach()
     const addresses = enabled ? this.urls(reach) : { urls: [], ...(reach === 'network' ? { networks: [] } : {}) }
     const fingerprint = this.ctx.get('nodes')?.self().fingerprint
+    const lendingGrants = this.lending.list()
     return {
       enabled,
+      ...(lendingGrants.length === 0 ? {} : { lendingGrants }),
       ...(fingerprint === undefined ? {} : { fingerprint }),
       reach,
       port: this.port,
@@ -1166,6 +1251,12 @@ export class RemoteAccess {
     if (!['http:', 'https:'].includes(target.protocol) || target.origin !== address) throw new Error('Use the computer’s HTTP or HTTPS address.')
     const permission = { ...this.fullPermission(), ...(draft === undefined ? {} : permissionDraft(draft)) }
     return this.invitations.invite(key, address, permission, this.pairing?.code)
+  }
+
+  inviteForLending(address: string): void {
+    if (this.tlsPort === undefined) throw new Error('Turn on encrypted network access before inviting a borrower.')
+    if (this.currentInvitation() !== undefined) throw new Error('Finish or cancel the open computer invitation first.')
+    this.invite(address, { agents: [], projects: [], may: [] })
   }
 
   currentInvitation(): LinkInvitation | undefined {
@@ -1395,6 +1486,7 @@ export class RemoteAccess {
     const devices = this.devices()
     const removed = devices.find(device => device.id === deviceId)
     const grant = removed?.permission
+    if (removed?.nodeId !== undefined && removed.key !== undefined) this.lending.endLink(removed.key, 'lent')
     writeJson(this.devicesFile, devices.filter(device => device.id !== deviceId))
     if (!keepIntroduction && removed?.nodeId !== undefined) this.forgetIntroduction(removed.key)
     for (const [key, each] of this.tickets) if (each.deviceId === deviceId) this.tickets.delete(key)
@@ -1556,7 +1648,12 @@ export class RemoteAccess {
     if (ended.size > 0) {
       const devices = this.devices()
       const remaining = devices.filter(device => !ended.has(grantId(device.tokenHash)))
-      if (remaining.length !== devices.length) writeJson(this.devicesFile, remaining)
+      if (remaining.length !== devices.length) {
+        for (const device of devices) {
+          if (device.nodeId !== undefined && device.key !== undefined && ended.has(grantId(device.tokenHash))) this.lending.endLink(device.key, 'lent')
+        }
+        writeJson(this.devicesFile, remaining)
+      }
     }
     const localHosts = ['127.0.0.1', '::1']
     const secureHosts = this.reach() === 'local' ? localHosts : ['0.0.0.0']
@@ -1595,8 +1692,9 @@ export class RemoteAccess {
           const peerHandshake = request.headers[PEER_LINK_HEADER] === '1'
           const eventChunks = request.headers[LINK_EVENT_CHUNKS] === '1'
           const boardResume = request.headers[BOARD_RESUME_HEADER] === '1'
+          const lendingGrants = request.headers[LENDING_GRANTS_HEADER] === '1'
           this.sockets.handleUpgrade(request, socket, head, client => {
-            this.connect(client, deviceId, key, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake, eventChunks, boardResume, tls, request.socket.remoteAddress)
+            this.connect(client, deviceId, key, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake, eventChunks, boardResume, lendingGrants, tls, request.socket.remoteAddress)
           })
         })
         await new Promise<void>((done, fail) => {
@@ -1922,7 +2020,7 @@ export class RemoteAccess {
       ...(unsigned ? { encryptionKeyUnsigned: true as const } : { encryptionKeySigned: true as const }) } : each))
   }
 
-  private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, eventChunks: boolean, boardResume: boolean, tls: boolean, address?: string): void {
+  private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, eventChunks: boolean, boardResume: boolean, lendingGrants: boolean, tls: boolean, address?: string): void {
     const bootstrapStarted = performance.now()
     const watched = client as WatchedSocket
     watched.deviceId = deviceId
@@ -1961,11 +2059,16 @@ export class RemoteAccess {
     this.changed()
     const linked = this.devices().find(device => device.id === deviceId)
     const peer = linked?.nodeId
+    if (lendingGrants && tls && peer !== undefined && key !== undefined && linked?.key !== undefined
+      && thumbprintOf(key) === thumbprintOf(linked.key)) {
+      watched.lendingPeer = { holder: thumbprintOf(key), network: address === undefined ? undefined : linkNetwork(address) }
+    }
     const connection = peer === undefined ? undefined : new AbortController()
     const reachSignal = connection === undefined ? undefined : AbortSignal.any([connection.signal, this.reachLifetime.signal])
     if (peer !== undefined && joined !== undefined) joined()
     else if (peer !== undefined && device?.introduced === true && device.lastSeenAt === undefined && key !== undefined) this.ownedJoined(peer, device.name, key)
     let bootstrapBytes = linked?.permission === undefined ? 0 : this.sendPermissionEnd(client, linked.permission)
+    this.sendLendingGrants(watched)
     if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: true })
     const session = this.session(deviceId)
     const { api } = session

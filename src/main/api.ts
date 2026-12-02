@@ -2483,6 +2483,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       ctx.nodes.cancel(text(nodeId, 'computer'), text(messageId, 'message'))
     },
     'remote.status': () => remoteOf(host).status(),
+    'remote.inviteForLending': address => remoteOf(host).inviteForLending(text(address, 'address')),
+    'remote.issueLendingGrant': (id, draft) => remoteOf(host).issueLendingGrant(text(id, 'device'), draft),
+    'remote.endLendingGrant': id => remoteOf(host).lending.end(text(id, 'lending grant')),
     'remote.setReach': reach => {
       if (reach !== 'local' && reach !== 'network') throw new Error('Choose this computer or your network.')
       return remoteOf(host).setReach(reach)

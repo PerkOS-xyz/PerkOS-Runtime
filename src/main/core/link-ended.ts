@@ -13,6 +13,11 @@ const PROOF = 'perkos-link-ended+jwt'
 const ACK = 'perkos-link-end-ack+jwt'
 
 export type EndDelivery = 'told-now' | 'told-at-next-contact'
+interface EndedLink { from: string; to: string; grant: string; at?: number }
+
+export function signEnd(key: NodeKey, link: EndedLink, until = Date.now() + LINK_END_MS): string {
+  return key.sign(PROOF, { ...link, until })
+}
 
 /** Bind the notice to one grant without including the token or its stored verifier. */
 export const grantId = (tokenHash: string): string => createHash('sha256').update('perkos/link/end:').update(tokenHash).digest('hex')
@@ -35,9 +40,9 @@ export class LinkEndNotes {
     return active
   }
 
-  keep(key: NodeKey, link: { from: string; to: string; grant: string }, target?: EndNote['target']): EndNote {
+  keep(key: NodeKey, link: EndedLink, target?: EndNote['target']): EndNote {
     const until = Date.now() + LINK_END_MS
-    const note = { grant: link.grant, proof: key.sign(PROOF, { ...link, until }), until, target }
+    const note = { grant: link.grant, proof: signEnd(key, link, until), until, target }
     writeJson(this.file, [...this.active().filter(each => each.grant !== note.grant), note])
     return note
   }
@@ -48,9 +53,9 @@ export class LinkEndNotes {
   }
 }
 
-export function verifiesEnd(proof: unknown, key: PublicJwk | undefined, link: { from: string; to: string; grant: string }): boolean {
+export function verifiesEnd(proof: unknown, key: PublicJwk | undefined, link: EndedLink): boolean {
   const claims = key === undefined ? undefined : signedBy(proof, key, PROOF)
-  if (claims?.from !== link.from || claims.to !== link.to || claims.grant !== link.grant) return false
+  if (claims?.from !== link.from || claims.to !== link.to || claims.grant !== link.grant || claims.at !== link.at) return false
   const now = Date.now()
   return typeof claims.until === 'number' && claims.until > now && claims.until <= now + LINK_END_MS + 120_000
 }
