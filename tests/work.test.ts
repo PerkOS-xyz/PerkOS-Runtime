@@ -340,8 +340,9 @@ it('waits for the work disk in a review, a merge check for another computer and 
   const disk = join(temp, 'Work disk')
   const parked = join(temp, 'Unplugged disk')
   mkdirSync(disk)
-  let finish!: (passed: boolean) => void
-  const running = new Promise<boolean>(resolve => { finish = resolve })
+  const proof = { checks: [{ command: 'npm test', executedCommand: 'npm test', exitCode: 0, testTotals: 'Tests  1 passed', tree: 'tree' }] }
+  let finish!: (result: typeof proof | false) => void
+  const running = new Promise<typeof proof | false>(resolve => { finish = resolve })
   try {
     ctx.work.setWorkFolder(disk)
     const { scout, task } = setup(ctx)
@@ -352,15 +353,15 @@ it('waits for the work disk in a review, a merge check for another computer and 
     ctx.projects.record(checked.id, { status: 'Review', dispatchState: 'awaiting_merge', approvedHead: 'head', pushRepo: 'test/repo' })
     const origin = vi.spyOn(gitOperations, 'git').mockResolvedValueOnce({ code: 0, stdout: 'https://github.com/test/repo.git', stderr: '' })
     const check = vi.spyOn(mergeOperations, 'checkPeerMerge').mockReturnValueOnce(running)
-    const input = { base: 'base', head: 'head', tree: 'tree', full: false }
+    const input = { base: 'base', head: 'head', tree: 'tree', full: false, executionProof: true } as const
     expect(ctx.work.peerMergeCheck(peer, checked.id, 'check', Date.now() + 60_000, input)).toBe('running')
     await until(() => check.mock.calls.length === 1)
     origin.mockRestore()
     check.mockRestore()
     renameSync(disk, parked)
     expect(ctx.work.peerMergeCheck(peer, checked.id, 'check', Date.now() + 60_000)).toBe('running')
-    finish(true)
-    await until(() => ctx.work.peerMergeCheck(peer, checked.id, 'check', Date.now() + 60_000) === 'passed')
+    finish(proof)
+    await until(() => ctx.work.peerMergeCheck(peer, checked.id, 'check', Date.now() + 60_000) === proof)
     // A new one waits: this computer declines it until the disk is back, so the other computer checks elsewhere.
     expect(ctx.work.peerMergeCheck(peer, checked.id, 'another check', Date.now() + 60_000, input)).toBeUndefined()
 
@@ -813,12 +814,13 @@ it('keeps the computer awake while a local reviewer works, and removes the revie
   }
 })
 
-it('holds system sleep while running a merge check for another computer', async () => {
+it.each([true, false])('holds system sleep for a linked merge check (execution records: %s)', async executionProof => {
   const ctx = await core()
   const blocker = { start: vi.fn(() => 3), stop: vi.fn() }
   ctx.work.keepComputerAwake(blocker)
-  let finish!: (passed: boolean) => void
-  const running = new Promise<boolean>(resolve => { finish = resolve })
+  const proof = { checks: [{ command: 'npm test', executedCommand: 'npm test', exitCode: 0, testTotals: 'Tests  1 passed', tree: 'tree' }] }
+  let finish!: (result: typeof proof | false) => void
+  const running = new Promise<typeof proof | false>(resolve => { finish = resolve })
   try {
     const { scout, task } = setup(ctx)
     const item = task('Change approved elsewhere')
@@ -830,13 +832,15 @@ it('holds system sleep while running a merge check for another computer', async 
     try {
       expect(blocker.start).not.toHaveBeenCalled()
       expect(ctx.work.peerMergeCheck(peer, item.id, 'check', Date.now() + 60_000,
-        { base: 'base', head: 'head', tree: 'tree', full: false })).toBe('running')
+        { base: 'base', head: 'head', tree: 'tree', full: false, ...(executionProof && { executionProof: true }) })).toBe('running')
       await until(() => check.mock.calls.length === 1)
       expect(blocker.start.mock.calls).toEqual([['prevent-app-suspension']])
       expect(blocker.stop).not.toHaveBeenCalled()
-      finish(true)
+      finish(proof)
       await until(() => blocker.stop.mock.calls.length === 1)
       expect(blocker.stop).toHaveBeenCalledWith(3)
+      expect(ctx.work.peerMergeCheck(peer, item.id, 'check', Date.now() + 60_000))
+        .toEqual(executionProof ? proof : 'passed')
     } finally {
       origin.mockRestore()
       check.mockRestore()

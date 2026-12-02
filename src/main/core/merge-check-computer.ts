@@ -27,6 +27,7 @@ export interface MergeCheckInput {
   tree: string
   full: boolean
   reuseLocalProof?: boolean
+  executionProof?: true
   mergeAttemptId?: string | undefined
   buildSuite?: { patch: string; command: string; runId: string }
 }

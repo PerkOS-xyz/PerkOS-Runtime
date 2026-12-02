@@ -307,7 +307,7 @@ it('forwards valid combined peer checks and drops malformed heads', async () => 
     await expect(call(handlers, 'tasks.peerMergeCheck', 'task', token, expiresAt, request)).resolves.toBe('running')
     expect(peerMergeCheck).toHaveBeenLastCalledWith(linkedComputer.peer, 'task', token, expiresAt, request)
   }
-  const reuse = { ...input, reuseLocalProof: true, mergeAttemptId: token }
+  const reuse = { ...input, reuseLocalProof: true, mergeAttemptId: token, executionProof: true }
   await expect(call(handlers, 'tasks.peerMergeCheck', 'task', token, expiresAt, reuse)).resolves.toBe('running')
   expect(peerMergeCheck).toHaveBeenLastCalledWith(linkedComputer.peer, 'task', token, expiresAt, reuse)
   const buildSuite = { patch: 'diff --git a/menu b/menu\n', command: 'npm test', runId: 'run' }

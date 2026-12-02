@@ -60,7 +60,7 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic send-back during checks', 'automatic waiting for turn', 'automatic turn overruns', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move', 'manual GitHub rate limit', 'automatic GitHub rate limit', 'automatic GitHub rate limit during preparation', 'reviewer GitHub rate limit'])('Approved changes respect merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic send-back during checks', 'automatic waiting for turn', 'automatic turn overruns', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move', 'manual GitHub rate limit', 'automatic GitHub rate limit', 'automatic GitHub rate limit during preparation', 'reviewer GitHub rate limit', 'automatic unstable checks'])('Approved changes respect merge gates: %s', async scenario => {
   const linkedChecks = scenario === 'automatic linked check computer'
   const legacyChecks = scenario === 'automatic legacy check computer'
   const remoteOwner = scenario.startsWith('automatic remote owner')
@@ -81,6 +81,7 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   const error = 'error TS2688: Cannot find type definition file'
   const failedChecks = scenario.endsWith('failed checks')
   const isolatedRetry = scenario === 'automatic isolated retry'
+  const unstableChecks = scenario === 'automatic unstable checks'
   const tail = 'x'.repeat(4_100) + ' final assertion'
   const ownFile = 'feature.test.js'
   const untouchedFile = 'existing.test.js'
@@ -97,8 +98,9 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   const turnStarted = join(dir, 'turn-started')
   const check = failedChecks ? { label: 'Tests', command: `node -e "console.log('FAIL ${ownFile}'); console.log('FAIL ${untouchedFile}'); console.log('x'.repeat(4100) + ' final assertion'); process.exitCode = 1"` }
     : baseFailure ? { label: 'Typecheck', command: 'node typecheck.cjs' }
-    : outsideTest ? { label: 'Tests', command: 'node check.cjs' }
+    : outsideTest || unstableChecks ? { label: 'Tests', command: 'node check.cjs' }
     : overrunsTurn ? 'node check.cjs'
+    : linkedChecks ? 'node -e "console.log(\'Tests  2 passed (2)\')"'
     : isolatedRetry ? { label: 'Tests', command: 'vitest run' } : 'node -e "process.exit(0)"'
   if (overrunsTurn) writeFileSync(join(repo, 'check.cjs'),
     `if (require('node:fs').existsSync(${JSON.stringify(turnStarted)})) setTimeout(() => {}, 30_000);`)
@@ -111,6 +113,15 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   `)
   writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: [sentBack ? heldCheck : check] }))
   if (baseFailure) writeFileSync(join(repo, 'typecheck.cjs'), `console.error(${JSON.stringify(error)}); process.exitCode = 1;`)
+  if (unstableChecks) writeFileSync(join(repo, 'check.cjs'), `
+    const fs = require('node:fs')
+    const marker = ${JSON.stringify(join(dir, 'first-check'))}
+    if (!fs.existsSync(marker)) {
+      fs.writeFileSync(marker, '')
+      console.error('Tests  1 failed (1)')
+      process.exitCode = 1
+    }
+  `)
   if (outsideTest) {
     const diagnostic = [
       'Vitest caught 1 unhandled error during the test run.',
@@ -342,9 +353,9 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
       if (method === 'tasks.mergeCheckComputer') return { name: 'Fast computer', typicalMs: 10_000, cpuBusy: 12 }
       const input = args[3] as MergeCheckInput | undefined
       if (method !== 'tasks.peerMergeCheck' || !input) return undefined
-      expect(input).toMatchObject({ base, head: approvedHead, full: true })
-      return await checkPeerMerge({ ...project, folder: peer }, ctx!.projects.task(task.id)!, input,
-        { code: 'peer-check', signal: AbortSignal.timeout(20_000) }) ? 'passed' : 'failed'
+      expect(input).toMatchObject({ base, head: approvedHead, full: true, executionProof: true })
+      return checkPeerMerge({ ...project, folder: peer }, ctx!.projects.task(task.id)!, input,
+        { code: 'peer-check', signal: AbortSignal.timeout(20_000) })
     })
     try {
       await ctx.work.checkMerges()
@@ -355,6 +366,8 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
         expect(calls).toHaveBeenCalledWith('check-computer', 'tasks.peerMergeCheck',
           [task.id, expect.any(String), expect.any(Number), expect.objectContaining({ head: approvedHead })], expect.anything())
         expect(checks).toEqual([])
+        expect(ctx!.projects.task(task.id)?.mergeRequest?.mergeCheckReuse).toContain(
+          `Ran on Fast computer · ${check} · Exit 0 · Tests  2 passed (2) · Tree ${git(worktree, 'merge-tree', '--write-tree', base, approvedHead)}`)
       } else {
         expect(checks).toContainEqual(expect.objectContaining({ data: expect.objectContaining({ status: 'passed' }) }))
       }
@@ -530,6 +543,8 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
   }
   const card = ctx.projects.task(task.id)!.mergeRequest!
   if (scenario === 'automatic retries twice') expect(card.mergeCheckReuse).toContain('Merge checks ran again because main moved.')
+  if (unstableChecks) expect(card.mergeCheckReuse).toContain(
+    `Unstable test: Tests failed before passing on retry (tree ${git(worktree, 'merge-tree', '--write-tree', base, approvedHead)}).`)
   if (failedChecks) {
     expect(card.state).toBe('blocked')
     expect(card.reason).toMatch(/^checks:/)
@@ -649,7 +664,7 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
   if (!baseFailure && ctx.projects.task(task.id)?.status === 'Done') {
     const { entries } = await ctx.log.query({ eventPrefix: 'merge.', taskId: task.id })
     const via = mergedElsewhere ? 'github' : automatic || savedBaseMove ? 'automatic' : 'manual'
-    const reran = isolatedRetry || scenario === 'automatic disabled during merge' || scenario === 'automatic retries twice'
+    const reran = unstableChecks || isolatedRetry || scenario === 'automatic disabled during merge' || scenario === 'automatic retries twice'
     const tries = reran ? 2 : mergedElsewhere ? 0 : 1
     const identity = { attemptId: attempt.attemptId, runId: attempt.runId, agentId: attempt.agentId, taskId: task.id, projectId: project.id, pr: 'https://github.com/a/b/pull/1' }
     expect(entries.filter(line => line.event === 'merge.merged')).toEqual([
