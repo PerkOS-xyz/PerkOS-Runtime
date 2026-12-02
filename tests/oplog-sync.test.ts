@@ -52,7 +52,7 @@ const tempDir = (): string => {
 interface Machine { ctx: Context; dataDir: string; remote?: RemoteAccess; port: number }
 const machines: Machine[] = []
 
-async function machine(serve: boolean, dataDir = tempDir()): Promise<Machine> {
+async function machine(serve: boolean, dataDir = tempDir(), port?: number): Promise<Machine> {
   const ctx = new Context()
   await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
   await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
@@ -63,7 +63,7 @@ async function machine(serve: boolean, dataDir = tempDir()): Promise<Machine> {
   await recoverUpdate(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(OplogSync)
-  const made: Machine = { ctx, dataDir, port: await freePort() }
+  const made: Machine = { ctx, dataDir, port: port ?? await freePort() }
   if (serve) {
     made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: made.port })
     await made.remote.enable()
@@ -905,6 +905,70 @@ describe('shared data between two nodes', () => {
       })))
     }
   })
+
+  it.each(['supported', 'older', 'revoked'] as const)('recovers reserved local writes only from a supported own link ($version)', async version => {
+    const { home, laptop, homeId } = await pair()
+    const sync = laptop.ctx.oplogSync.sync.bind(laptop.ctx.oplogSync)
+    vi.spyOn(laptop.ctx.oplogSync, 'sync').mockResolvedValue([])
+    const project = home.ctx.projects.create({ orgId: home.ctx.orgs.defaultOrg().id, name: 'Incoming rollback board' })
+    laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+    const task = home.ctx.projects.createTask({ projectId: project.id, name: 'Keep this task' })
+    const scope = `project:${project.id}`
+    await sync(homeId)
+    const before = 'a'.repeat(40)
+    const database = backupDatabase(home.ctx.db.database, home.dataDir, before)
+    const [shared] = home.ctx.oplog.write(scope, 'task', task.id, { acceptance: 'Recovered from the caller' })
+    await sync(homeId)
+    const [local] = home.ctx.oplog.write(scope, 'task', task.id, { name: 'Only on this computer before rollback' })
+    const peer = laptop.ctx.nodes.self().id
+    expect(home.ctx.nodes.list()).toEqual([])
+    await home.remote!.dispose()
+    home.remote = undefined
+    await home.ctx.fiber.dispose()
+    machines.splice(machines.indexOf(home), 1)
+    const discarded = join(home.dataDir, 'backups', 'rolled-back-abcd.db')
+    await fs.rename(database.file, discarded)
+    await fs.copyFile(database.snapshot, database.file)
+    await fs.writeFile(database.marker, JSON.stringify({ discarded, before }))
+
+    const restored = await machine(false, home.dataDir, home.port)
+    const pending = pendingRollbackFile(home.dataDir)
+    const pendingOps = async () => (JSON.parse(await fs.readFile(pending, 'utf8')) as Array<{ ops: unknown[] }>).flatMap(entry => entry.ops)
+    expect(await pendingOps()).toEqual([expect.objectContaining({ id: shared!.id }), expect.objectContaining({ id: local!.id })])
+    expect(restored.ctx.projects.board(project.id)).toContainEqual(expect.objectContaining({ id: task.id, name: 'Keep this task' }))
+    expect(restored.ctx.oplog.get(scope, 'task', task.id)?.acceptance).toBeUndefined()
+    const noticed = vi.fn()
+    restored.ctx.on('oplog/changed', noticed)
+    restored.remote = new RemoteAccess(restored.ctx, { dataDir: restored.dataDir, webRoot: join(restored.dataDir, 'web'), port: restored.port })
+    if (version === 'revoked') {
+      const device = restored.remote.status().devices[0]!
+      restored.remote.setLinkPermission(device.id, { agents: 'all', projects: 'all', may: ['see state'] })
+    }
+    const call = NodeLink.prototype.call
+    const ready = vi.fn()
+    const protocol = vi.spyOn(NodeLink.prototype, 'call').mockImplementation(function (this: NodeLink, method, args, ...rest) {
+      if (method !== 'nodes.ownedReady') return call.call(this, method, args, ...rest)
+      return call.call(this, method, version === 'older' ? [] : args, ...rest).then(result => { ready(); return result })
+    })
+    try {
+      await restored.remote.enable()
+      await until(() => restored.remote!.incomingComputers().some(each => each.id === peer && each.online))
+      if (version === 'revoked') await until(() => laptop.ctx.nodes.sharingFrom(homeId)?.syncWrites === false)
+      else await until(() => ready.mock.calls.length > 0)
+      if (version !== 'supported') {
+        expect(restored.ctx.nodes.readIncomingRollback(peer)).toBeUndefined()
+        expect(await pendingOps()).toEqual([expect.objectContaining({ id: shared!.id }), expect.objectContaining({ id: local!.id })])
+        expect(restored.ctx.oplog.get(scope, 'task', task.id)?.acceptance).toBeUndefined()
+        return
+      }
+      await until(() => restored.ctx.oplog.get(scope, 'task', task.id)?.acceptance === 'Recovered from the caller')
+      expect(restored.ctx.projects.board(project.id)).toContainEqual(expect.objectContaining({ id: task.id, acceptance: 'Recovered from the caller' }))
+      expect(noticed).toHaveBeenCalledWith(scope, expect.any(Array))
+      expect(await pendingOps()).toEqual([expect.objectContaining({ id: local!.id })])
+    } finally {
+      protocol.mockRestore()
+    }
+  }, 15_000)
 
   it('rolls back a failed schema upgrade and recovers the changes a peer has', async () => {
     const { laptop, home, homeId } = await pair()

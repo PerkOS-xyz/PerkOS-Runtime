@@ -20,14 +20,59 @@ interface PendingRollback {
 export const pendingRollbackFile = (dataDir: string): string => join(dataDir, 'update-restore-pending.json')
 export const UPDATE_RESTORED = 'update.database_restored'
 
-/** Finish rollback before any service can write into the restored log. */
+type ReadLog = (method: string, args: unknown[]) => Promise<unknown>
+
+async function recoverFrom(ctx: Context, peer: string, pending: ReadonlyMap<string, RollbackOp[]>, call: ReadLog, signal: AbortSignal): Promise<void> {
+  for (const [scope, rows] of pending) {
+    if (signal.aborted) break
+    const own = new Map(rows.map(row => [row.id, row.seq]))
+    await ctx.oplog.syncPass(scope, peer, () => pullOps(ctx, peer, scope, call,
+      (ops, markers) => ctx.oplog.recover(scope, ops, own, { sender: peer, markers }), { signal }))
+      .catch((error: unknown) => { ctx.log.error('sync.oplog', 'update-restore.ts pullOps', error, { expected: true }) })
+  }
+}
+
+function recoverOnIncomingLinks(ctx: Context, pendingFile: string): void {
+  // A desktop listener starts after the restored database and its services. Retry on a supported socket's
+  // readiness, and serialize passes so two computers cannot replace each other's pending recovery file.
+  let running = Promise.resolve()
+  ctx.on('nodes/rollback-ready', peer => {
+    running = running.then(async () => {
+      const read = ctx.nodes.readIncomingRollback(peer)
+      if (read === undefined) return
+      const saved = readJson(pendingFile, []) as PendingRollback[]
+      const pending = new Map<string, RollbackOp[]>()
+      for (const entry of saved.filter(entry => entry.peers.includes(peer))) {
+        for (const row of ctx.oplog.missingRollbackOps(entry.ops)) {
+          const rows = pending.get(row.scope)
+          if (rows === undefined) pending.set(row.scope, [row])
+          else rows.push(row)
+        }
+      }
+      if (pending.size === 0) return
+      await recoverFrom(ctx, peer, pending, (_method, args) => read(args), AbortSignal.timeout(10_000))
+      let recovered = false
+      const left = saved.flatMap(entry => {
+        const ops = ctx.oplog.missingRollbackOps(entry.ops)
+        if (ops.length < entry.ops.length) recovered = true
+        return ops.length === 0 ? [] : [{ ...entry, ops }]
+      })
+      if (recovered) writeJson(pendingFile, left)
+    }).catch((error: unknown) => { ctx.log.error('sync.oplog', 'update-restore.ts incoming rollback', error, { expected: true }) })
+  })
+}
+
+/** Reserve rollback history before services can write; incoming peers can finish it once the listener opens. */
 export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void> {
   const pendingFile = pendingRollbackFile(dataDir)
   const saved = readJson(pendingFile, []) as PendingRollback[]
   for (const entry of saved) ctx.oplog.deferRollback(entry.ops)
   const marker = restoreMarker(dataDir)
   const restore = readJson(marker, null) as { discarded: string; before: string } | null
-  if (restore === null) return
+  if (restore === null) {
+    recoverOnIncomingLinks(ctx, pendingFile)
+    return
+  }
   const recovery = basename(restore.discarded)
   if (!/^rolled-back-[a-f0-9-]+\.db$/.test(recovery) || restore.discarded !== join(dataDir, 'backups', recovery)) {
     throw new Error('Invalid database rollback marker.')
@@ -74,14 +119,7 @@ export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void
         const grant = linkGrants.get(ctx.root)?.(peer.id)
         return grant !== undefined && !sharesLog(grant, args[0]) ? Promise.resolve([]) : ctx.nodes.call(peer.id, method, args, BY_ITSELF)
       }
-      for (const [scope, rows] of pending) {
-        if (signal.aborted) break
-        const own = new Map(rows.map(row => [row.id, row.seq]))
-        await ctx.oplog.syncPass(scope, peer.id, () => pullOps(ctx, peer.id, scope, call,
-          (ops, markers) => ctx.oplog.recover(scope, ops, own, { sender: peer.id, markers }),
-          { signal }))
-          .catch((error: unknown) => { ctx.log.error('sync.oplog', 'update-restore.ts pullOps', error, { expected: true }) })
-      }
+      await recoverFrom(ctx, peer.id, pending, call, signal)
     }))
   }
   const missing = ctx.oplog.missingRollbackOps(candidates)
@@ -108,4 +146,5 @@ export async function recoverUpdate(ctx: Context, dataDir: string): Promise<void
   }
   ctx.log.flush()
   rmSync(marker)
+  recoverOnIncomingLinks(ctx, pendingFile)
 }
