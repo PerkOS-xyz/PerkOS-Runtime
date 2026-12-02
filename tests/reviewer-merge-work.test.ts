@@ -1055,20 +1055,24 @@ it.each(['passes on main', 'fails on main', 'different files'] as const)('handle
   vi.useFakeTimers({ toFake: ['Date'] })
   later(15 * minute)
   await work.work.checkMerges()
-  expect(runs()).toBe(untouchedTests === 'different files' ? 'xx' : 'xxb')
+  expect(runs()).toBe('xxb')
   expect(puts).toHaveLength(0)
-  if (untouchedTests === 'passes on main') {
-    const feedback = 'This change breaks tests it did not edit\n\nFailing files: alpha.test.ts, beta.test.ts\nFirst error: AssertionError: expected 1 to equal 2'
+  if (untouchedTests !== 'fails on main') {
+    const secondFile = untouchedTests === 'different files' ? 'gamma.test.ts' : 'beta.test.ts'
+    const feedback = `This change breaks tests it did not edit\n\nFailing files: alpha.test.ts, ${secondFile}\nFirst error: AssertionError: expected 1 to equal 2`
     expect(now().feedback).toBe(feedback)
     expect(now().sendBackNotes).toContain(feedback)
     expect(now().approvalBy).toBeUndefined()
     expect(now().reviewNotice).toBeUndefined()
     expect(start).toHaveBeenCalledExactlyOnceWith(task.id, { kind: 'sparky' })
   } else {
-    expect(now().reviewNotice).toBe(untouchedTests === 'different files' ? notice.replace('beta.test.ts', 'gamma.test.ts') : notice)
+    expect(now().reviewNotice).toBe('Merge checks keep failing in tests this task did not change: alpha.test.ts, beta.test.ts')
     expect(now().approvalBy).toBe('reviewer')
     expect(now().checksWithout).toBeUndefined()
     expect(start).not.toHaveBeenCalled()
+    later(120 * minute)
+    await work.work.checkMerges()
+    expect(runs()).toBe('xxb')
   }
 }, 60_000)
 

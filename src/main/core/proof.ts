@@ -28,6 +28,10 @@ export interface Check {
   command: string
 }
 
+export function checkConfiguration(checks: Check[], full: boolean, checkMinutes = DEFAULT_CHECK_MINUTES, suiteMinutes = checkMinutes): string {
+  return createHash('sha256').update(JSON.stringify([checks.map(({ label, command }) => [label, command]), full, checkMinutes, suiteMinutes])).digest('hex')
+}
+
 export function suiteOnComputer(proof: TaskProof, computer: string): TaskProof {
   const ranOn = 'Ran on ' + computer
   // The card shows the last line of a passing check's output.
@@ -388,15 +392,18 @@ function cachedCheck(check: Check, tree: string, run: { at: number; durationMs: 
 }
 
 /** Only a complete set of local merge or group passes can replace setup and execution. */
-export async function reuseChecks(folder: string, expectedTree: string, checks: Check[], full: boolean, cache: CheckCache, signal?: AbortSignal,
-  onFinished?: CheckFinished, onExecution?: (check: Check, execution: CheckExecution) => void): Promise<TaskProof[] | undefined> {
+export async function reuseChecks(folder: string, expectedTree: string, checks: Check[], full: boolean, cache: CheckCache, options: {
+  signal?: AbortSignal; onFinished?: CheckFinished; onExecution?: (check: Check, execution: CheckExecution) => void; checkMinutes?: number
+} = {}): Promise<TaskProof[] | undefined> {
+  const { signal, onFinished, onExecution, checkMinutes } = options
   if (!checks.length || (!full && checks.some(check => !isSafeCheck(check.command)))) return undefined
   const identity = await checkIdentity(folder, signal)
   signal?.throwIfAborted()
   if (identity?.tree !== expectedTree) return undefined
+  const configuration = checkConfiguration(checks, full, checkMinutes)
   const runs = await Promise.all(checks.map(check => cache.find(identity, check.command, true)))
   signal?.throwIfAborted()
-  if (!runs.every(run => run !== undefined) || (onExecution && runs.some(run => !run.execution))) return undefined
+  if (!runs.every(run => run !== undefined) || runs.some(run => run.configuration !== configuration || (onExecution && !run.execution))) return undefined
   return runs.map((run, index) => {
     const check = cachedCheck(checks[index]!, identity.tree, run)
     if (run.execution) onExecution?.(checks[index]!, run.execution)
@@ -437,6 +444,8 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
   const cache = options.cache
   const producer = options.proofProducer
   const forMerge = isMergeCheckProducer(producer)
+  const checks = options.checks ?? await readChecks(folder, projectRoot)
+  const configuration = forMerge ? checkConfiguration(checks, full, options.checkMinutes, options.suiteMinutes) : undefined
   const onComputer = (line: TaskProof) => options.computer ? suiteOnComputer(line, options.computer) : line
   const identity = async () => {
     if (!cache) return undefined
@@ -444,7 +453,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     signal?.throwIfAborted()
     return options.expectedTree === undefined || options.expectedTree === snapshot?.tree ? snapshot : undefined
   }
-  for (const check of options.checks ?? await readChecks(folder, projectRoot)) {
+  for (const check of checks) {
     let started = performance.now()
     const startLoad = options.onFinished && loadavg()
     if (!full && !isSafeCheck(check.command)) {
@@ -456,7 +465,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const before = await identity()
     const reused = before && !options.fresh ? await cache?.find(before, check.command, forMerge) : undefined
     signal?.throwIfAborted()
-    if (reused && before && (!options.onExecution || reused.execution)) {
+    if (reused && before && (!forMerge || reused.configuration === configuration) && (!options.onExecution || reused.execution)) {
       const reusedCheck = onComputer(cachedCheck(check, before.tree, reused))
       proof.push(reusedCheck)
       if (reused.execution) options.onExecution?.(check, reused.execution)
@@ -537,6 +546,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
       if (selected) pilot?.report({ ...selected, fullStatus: 'inconclusive' })
       throw error
     }
+    signal?.throwIfAborted()
     const suitePassed = result.code === 0 && !result.timedOut
     const execution = (options.onExecution || (before && forMerge)) && result.code !== null && !result.timedOut
       ? { executedCommand, exitCode: result.code, testTotals: testTotals(result.output) } : undefined
@@ -578,6 +588,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
             signal?.throwIfAborted()
             return undefined
           })
+          signal?.throwIfAborted()
           const passed = retry?.code === 0 && !retry.timedOut
           options.onRetried?.(failedFiles.untouched, passed)
           if (diagnostic) {
@@ -631,7 +642,7 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     const after = before && suitePassed && isolatedPassed ? await identity() : undefined
     const stable = after && after.tree === before?.tree && after.versions === before.versions
     if (before && suitePassed) await cache?.record(before, check.command, stable ? {
-      at, durationMs: duration, ...(producer ? { producer } : {}), ...(execution && { execution }),
+      at, durationMs: duration, ...(producer ? { producer } : {}), ...(configuration && { configuration }), ...(execution && { execution }),
     } : undefined)
     const line = onComputer({ ...check, ...(stable ? { tree: after.tree } : {}), ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}), status: suitePassed ? 'passed' : 'failed', ...(note === '' ? {} : { note }), at })
     proof.push(line)

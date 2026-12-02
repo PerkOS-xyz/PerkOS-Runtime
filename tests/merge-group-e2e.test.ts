@@ -158,7 +158,7 @@ it.each([
         },
         groupProof: head => {
           const group = passedGroup(board, head, Date.now())
-          return group && { ...(train ? { base: group.base } : {}), heads: group.heads, tree: group.tree, note: 'Reused combined merge checks.' }
+          return group && { base: group.base, heads: group.heads, tree: group.tree, note: 'Reused combined merge checks.' }
         },
       })
       expect(notice, task.id).toBe("Merged by PerkOS Runtime after Reviewer's review")
