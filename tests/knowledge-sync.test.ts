@@ -104,6 +104,21 @@ const bodyOf = (m: Machine, scopeId: string, title: string): string => {
   return note === undefined ? '' : m.ctx.knowledge.read(scopeId, note.id).body
 }
 
+function failPeerFolderRemoval(laptop: Machine, homeId: string, offer: NodeUnlinkCleanup): void {
+  const peer = join(laptop.ctx.knowledge.syncDir, 'peers', homeId)
+  const rm = vi.mocked(rmSync)
+  const remove = rm.getMockImplementation()!
+  rm.mockImplementation((path, options) => {
+    if (path === peer) throw new Error('Cannot remove peer folder')
+    remove(path, options)
+  })
+  try {
+    expect(() => desktop(laptop)['nodes.cleanUnlinkedKnowledge']?.(homeId, offer.revision)).toThrow('Cannot remove peer folder')
+  } finally {
+    rm.mockReset()
+  }
+}
+
 afterEach(async () => {
   for (const each of machines.splice(0)) {
     await each.remote?.dispose()
@@ -611,7 +626,7 @@ describe('knowledge between two nodes', () => {
     expect(existsSync(base)).toBe(false)
   })
 
-  it('can finish cleanup when removing the peer folder fails after the sync copies are gone', async () => {
+  it('keeps sync copies when removing the peer folder fails and removes them on retry', async () => {
     const { laptop, home, homeId } = await pair()
     const note = home.ctx.knowledge.write('global', { title: 'Home note', body: 'The home schedule.' })
     await laptop.ctx.knowledgeSync.sync(homeId)
@@ -623,23 +638,40 @@ describe('knowledge between two nodes', () => {
     const api = desktop(laptop)
     const offer = await api['nodes.unlink']?.(homeId) as NodeUnlinkCleanup
     expect(existsSync(object)).toBe(true)
-    const rm = vi.mocked(rmSync)
-    const remove = rm.getMockImplementation()!
-    rm.mockImplementation((path, options) => {
-      if (path === peer) throw new Error('Cannot remove peer folder')
-      remove(path, options)
-    })
-    try {
-      expect(() => api['nodes.cleanUnlinkedKnowledge']?.(homeId, offer.revision)).toThrow('Cannot remove peer folder')
-    } finally {
-      rm.mockReset()
-    }
+    failPeerFolderRemoval(laptop, homeId, offer)
     expect(existsSync(peer)).toBe(true)
-    expect(existsSync(object)).toBe(false)
+    expect(existsSync(object)).toBe(true)
     const retry = api['nodes.cleanUnlinkedKnowledge']?.(homeId, offer.revision) as NodeUnlinkCleanup
     expect(retry).toMatchObject({ notes: [], syncHistory: true })
     expect(api['nodes.cleanUnlinkedKnowledge']?.(homeId, retry.revision)).toBeUndefined()
     expect(existsSync(peer)).toBe(false)
+    expect(existsSync(object)).toBe(false)
+  })
+
+  it('merges edits made on both computers before relinking after peer folder removal fails', async () => {
+    const { laptop, home, homeId } = await pair()
+    const { knowledge, knowledgeSync } = laptop.ctx
+    const title = 'Menu'
+    const original = 'Five dishes.\n\nOpen at 8.\n\nNo dessert.'
+    const { id } = knowledge.write('global', { title, body: original })
+    const imported = home.ctx.knowledge.write('global', { title: 'Home note', body: 'The home schedule.' })
+    await knowledgeSync.sync(homeId)
+    expect(bodyOf(home, 'global', title)).toBe(`${original}\n`)
+    const api = desktop(laptop)
+    const offer = await api['nodes.unlink']?.(homeId) as NodeUnlinkCleanup
+    expect(offer.notes.map(note => note.id)).toEqual([imported.id])
+    failPeerFolderRemoval(laptop, homeId, offer)
+    expect(titles(laptop, 'global')).toEqual([title])
+
+    knowledge.write('global', { id, title, body: original.replace('Five dishes.', 'Six dishes.') })
+    home.ctx.knowledge.write('global', { id, title, body: original.replace('No dessert.', 'Flan for dessert.') })
+    await linkComputers(laptop.ctx.nodes, home.remote!)
+    await until(() => laptop.ctx.nodes.list().some(node => node.id === homeId && node.state === 'online'))
+    await knowledgeSync.sync(homeId)
+
+    expect(titles(laptop, 'global')).toEqual([title])
+    expect(titles(home, 'global')).toEqual(['Home note', title])
+    for (const each of [laptop, home]) expect(bodyOf(each, 'global', title)).toBe('Six dishes.\n\nOpen at 8.\n\nFlan for dessert.\n')
   })
 
   it('finds and removes the remaining sync copy after a partial failure', async () => {
@@ -669,7 +701,7 @@ describe('knowledge between two nodes', () => {
     }
 
     expect(titles(laptop, 'global')).toEqual([])
-    expect(existsSync(base)).toBe(true)
+    expect(existsSync(base)).toBe(false)
     const remaining = copies.filter(existsSync)
     expect(remaining).toHaveLength(1)
     const retry = api['nodes.cleanUnlinkedKnowledge']?.(homeId, offer.revision) as NodeUnlinkCleanup
@@ -677,7 +709,7 @@ describe('knowledge between two nodes', () => {
     expect(copies.filter(existsSync)).toEqual(remaining)
     expect(api['nodes.cleanUnlinkedKnowledge']?.(homeId, retry.revision)).toBeUndefined()
     expect(copies.filter(existsSync)).toEqual([])
-    expect(existsSync(base)).toBe(false)
+    expect(api['nodes.cleanUnlinkedKnowledge']?.(homeId, '')).toBeUndefined()
   })
 
   it('clears discard markers for notes that remain after a partial removal', async () => {

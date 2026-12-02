@@ -248,9 +248,16 @@ export class KnowledgeSync extends Service {
     }
     const notes = this.ctx.knowledge.removableFrom(nodeId)
     const dir = this.peerDir(nodeId)
-    const syncHistory = existsSync(dir)
+    const cleanupFile = `${dir}.cleanup.json`
+    const pending = readJson(cleanupFile, [])
+    if (!Array.isArray(pending) || pending.some(hash => typeof hash !== 'string' || !OBJECT_HASH.test(hash))) {
+      throw new Error('Invalid knowledge sync cleanup records.')
+    }
+    const hasBase = existsSync(dir)
+    const syncHistory = hasBase || pending.length > 0
     if (!syncHistory && notes.length === 0) return undefined
-    const hashes = syncHistory ? this.baseHashes(dir) : new Set<string>()
+    const hashes = hasBase ? this.baseHashes(dir) : new Set<string>()
+    for (const hash of pending) hashes.add(hash)
     const revision = hashOf(JSON.stringify([nodeId, notes.map(({ scopeId, file, entry, changedAt }) => [scopeId, file, entry, changedAt]), syncHistory, [...hashes].sort()]))
     if (confirmed !== revision) {
       return { notes: notes.map(({ scopeId, scope, title, entry }) => ({ scopeId, scope, title, id: entry.id })), syncHistory, revision }
@@ -264,9 +271,11 @@ export class KnowledgeSync extends Service {
     }
     this.ctx.knowledge.removeFrom(notes)
     if (syncHistory) {
-      // Keep the bases until a retry no longer needs them to find any remaining copies.
+      // Retain the hashes for cleanup retries without leaving bases that refer to deleted objects.
+      if (hashes.size > 0) writeJson(cleanupFile, [...hashes])
+      if (hasBase) rmSync(dir, { recursive: true, force: true })
       for (const hash of hashes) rmSync(this.objectFile(hash), { force: true })
-      rmSync(dir, { recursive: true, force: true })
+      rmSync(cleanupFile, { force: true })
     }
     return undefined
   }
