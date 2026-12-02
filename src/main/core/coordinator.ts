@@ -34,6 +34,7 @@ import { sparkyChatId } from '../../shared/chats'
 import { settledBy } from '../../shared/sparky-notes'
 import { canOfferDropWait, stoppedTaskWaiters } from '../../shared/needs-you'
 import { initiatorText, type Initiator } from '../../shared/initiator'
+import type { KnowledgeSanitizer } from './knowledge-sanitize'
 import { finishedSplits } from '../../shared/tasks'
 import { APP_OWNS_GIT, stripGitInstructions } from '../../shared/auto-run-check'
 import { PROJECT, TASK, projectScope } from './board'
@@ -764,10 +765,10 @@ export class Coordinator extends Service {
         notes, known: [...new Set(known)].slice(0, 16),
       }),
     ].join('\n')
-    const reply = await this.ctx.work.consult(prompt(proposals), AbortSignal.timeout(30_000), task.id, 'coordinator', routeClass => {
+    const reply = await this.ctx.work.consult(prompt(proposals), AbortSignal.timeout(30_000), task.id, 'coordinator', (routeClass, sanitizer) => {
       const knowledge = this.ctx.get('knowledge')
       const rules = knowledge?.ruleNotes(task.projectId, knowledge.privacyFilter(routeClass)).map(note => note.body.trim()) ?? []
-      return prompt([...rules, ...proposals])
+      return prompt([...rules.map(rule => sanitizer?.mask(rule) ?? rule), ...proposals])
     }).catch(this.caught('coordinator.ts classifyRule', ''))
     const text = reply.trim().replace(/\s+/g, ' ')
     if (/^task only[.!]?$/i.test(text)) return 'TASK ONLY'
@@ -885,12 +886,12 @@ export class Coordinator extends Service {
     })
   }
 
-  private projectGuidance(projectId: string, routeClass: RouteClass | undefined): string[] {
+  private projectGuidance(projectId: string, routeClass: RouteClass | undefined, sanitizer?: KnowledgeSanitizer): string[] {
     const knowledge = this.ctx.get('knowledge')
     if (!knowledge) return []
     const canRead = knowledge.privacyFilter(routeClass)
-    const rules = knowledge.rules(projectId, canRead)
-    const lessons = knowledge.lessons(projectId, canRead).replace(/^Project lessons\n/, 'Lessons from this project\n')
+    const rules = knowledge.rules(projectId, canRead, sanitizer)
+    const lessons = knowledge.lessons(projectId, canRead, sanitizer).replace(/^Project lessons\n/, 'Lessons from this project\n')
     if (!rules && !lessons) return []
     return [rules, lessons, 'Follow them unless the task says otherwise.'].filter(Boolean)
   }
@@ -930,7 +931,7 @@ export class Coordinator extends Service {
       '{"action":"continue"}',
     ].filter(line => line !== '').join('\n\n')
     const decision = readRethink(await this.ctx.work.consult(prompt(), AbortSignal.timeout(120_000), task.id, 'repair',
-      routeClass => prompt(this.projectGuidance(project.id, routeClass))).catch(this.caught('coordinator.ts rethink', '')))
+      (routeClass, sanitizer) => prompt(this.projectGuidance(project.id, routeClass, sanitizer))).catch(this.caught('coordinator.ts rethink', '')))
     if (decision === undefined || decision.action === 'continue') return false
     const current = this.ctx.projects.task(task.id)
     if (current === undefined || current.status !== 'Review' || !this.ctx.projects.owns(current)
@@ -1006,7 +1007,7 @@ export class Coordinator extends Service {
     try {
       const reply = await Promise.race([
         this.ctx.work.consult(prompt(), stop, task.id, 'repair',
-          routeClass => prompt(this.projectGuidance(project.id, routeClass))).catch(this.caught('coordinator.ts consult', '')),
+          (routeClass, sanitizer) => prompt(this.projectGuidance(project.id, routeClass, sanitizer))).catch(this.caught('coordinator.ts consult', '')),
         new Promise<string>(resolve => {
           onAbort = () => resolve('')
           stop.addEventListener('abort', onAbort, { once: true })

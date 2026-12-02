@@ -30,6 +30,7 @@ import type {} from './chats'
 import type {} from './db'
 import type { LogFields } from './log'
 import { explicitLabel, holdsBackSync, mergeKnowledgePrivacy, privacyFilter, projectChatPrivacy, readKnowledgePrivacy, saveKnowledgePrivacy, syncScopeLabel } from './knowledge-privacy'
+import type { KnowledgeSanitizer } from './knowledge-sanitize'
 import { excerptOf, fileTitle, formatNote, parseNote } from './knowledge/note'
 import type { SyncChange, SyncContent, SyncEntry } from './knowledge/sync'
 import { readJson, writeJson } from './store'
@@ -1215,13 +1216,14 @@ export class Knowledge extends Service {
     return saved
   }
 
-  lessons(projectId: string, canRead?: (note: PrivacyNote) => boolean): string {
+  lessons(projectId: string, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer): string {
     const heading = 'Project lessons'
     const lines: string[] = []
     let size = heading.length
     for (const note of this.all(`project:${projectId}`)) {
       if (note.category !== LESSONS || awaitsAcceptance(note) || canRead?.(note) === false || !this.safe(note)) continue
-      const line = note.body.trim()
+      const body = note.body.trim()
+      const line = sanitizer?.mask(body) ?? body
       if (size + 2 + line.length > 2000) continue
       lines.push(line)
       size += 2 + line.length
@@ -1230,18 +1232,19 @@ export class Knowledge extends Service {
   }
 
   /** Accepted rules have their own fixed context budget. */
-  rules(projectId: string, canRead?: (note: PrivacyNote) => boolean): string {
-    return this.rulesWithOverflow(projectId, canRead).text
+  rules(projectId: string, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer): string {
+    return this.rulesWithOverflow(projectId, canRead, sanitizer).text
   }
 
-  rulesWithOverflow(projectId: string, canRead?: (note: PrivacyNote) => boolean): { text: string; omitted: number } {
+  rulesWithOverflow(projectId: string, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer): { text: string; omitted: number } {
     const heading = 'Project rules'
     // ruleNotes inherits newest-first ordering from all().
     const notes = this.ruleNotes(projectId, canRead)
     const lines: string[] = []
     let size = heading.length
     for (const note of notes) {
-      const line = `### Rules · ${note.title}\n${note.body.trim()}`
+      const body = note.body.trim()
+      const line = `### Rules · ${sanitizer?.mask(note.title) ?? note.title}\n${sanitizer?.mask(body) ?? body}`
       const added = (lines.length === 0 ? 1 : 2) + line.length
       if (size + added > 2000) continue
       lines.push(line)
@@ -1251,13 +1254,22 @@ export class Knowledge extends Service {
   }
 
   /** Project matches, any permitted Global matches, then the remaining familiar lists. */
-  relevant(request: string, projectId?: string, projectHeading = 'What the team already knows in this project (its knowledge notes):', projectOnly = false, ...visibility: [canRead?: (note: PrivacyNote) => boolean]): string {
+  relevant(request: string, projectId?: string, projectHeading = 'What the team already knows in this project (its knowledge notes):', projectOnly = false, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer): string {
     const scopes = projectId ? [{ id: `project:${projectId}`, heading: projectHeading }] : []
     if (!projectOnly) scopes.push({ id: GLOBAL_SCOPE, heading: 'What you know across every business (the global knowledge notes):' })
-    const filter = visibility[0] === undefined ? [] as const : visibility
+    const filter = canRead === undefined ? [] as const : [canRead] as const
     const selected = scopes.map(scope => ({ ...scope, matches: this.search(scope.id, request, ...filter) }))
-    const bodies = selected.flatMap(scope => scope.matches.length ? [scope.heading, ...scope.matches.map(note => forAgent(note, `### ${note.category} · ${note.title}\n${note.body.slice(0, 2400)}`))] : [])
-    const remaining = selected.map(scope => this.brief(scope.id, scope.heading, new Set(scope.matches.map(note => note.id)), ...filter)).filter(Boolean)
+    const bodies = selected.flatMap(scope => scope.matches.length ? [scope.heading, ...scope.matches.map(note => {
+      const title = sanitizer?.mask(note.title) ?? note.title
+      const body = sanitizer?.mask(note.body) ?? note.body
+      return forAgent(note, `### ${note.category} · ${title}\n${body.slice(0, 2400)}`)
+    })] : [])
+    const remaining = selected.map(scope => {
+      const excluded = new Set(scope.matches.map(note => note.id))
+      return sanitizer === undefined
+        ? this.brief(scope.id, scope.heading, excluded, ...filter)
+        : this.brief(scope.id, scope.heading, excluded, canRead, sanitizer)
+    }).filter(Boolean)
     return [...bodies, ...remaining].join('\n\n')
   }
 
@@ -1289,8 +1301,8 @@ export class Knowledge extends Service {
   }
 
   /** The existing short list, excluding matched notes already supplied with text. */
-  brief(scopeId: string, heading: string, excluded = new Set<string>(), canRead?: (note: PrivacyNote) => boolean): string {
-    let notes: KnowledgeNoteView[]
+  brief(scopeId: string, heading: string, excluded = new Set<string>(), canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer): string {
+    let notes: KnowledgeNote[]
     try {
       notes = this.all(scopeId).filter(note => !isSeparateKnowledge(note) && !excluded.has(note.id) && (canRead?.(note) ?? true) && this.safe(note))
     } catch {
@@ -1300,7 +1312,9 @@ export class Knowledge extends Service {
     const lines: string[] = []
     let size = heading.length
     for (const note of notes) {
-      const line = forAgent(note, `- ${note.category} · ${note.title}${note.excerpt === '' ? '' : `: ${note.excerpt}`}`)
+      const title = sanitizer?.mask(note.title) ?? note.title
+      const excerpt = sanitizer === undefined ? note.excerpt : excerptOf(note.body, undefined, text => sanitizer.mask(text))
+      const line = forAgent(note, `- ${note.category} · ${title}${excerpt === '' ? '' : `: ${excerpt}`}`)
       if (size + line.length > BRIEF_CHARS) {
         lines.push(`- …and ${notes.length - lines.length} more in the knowledge folder.`)
         break

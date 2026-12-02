@@ -22,7 +22,7 @@ function fixture(answer: string, roles: { router?: { nodeId: string }; merger?: 
   const ctx = {
     nodes: { self: () => ({ id: nodeId }) },
     projects: { list: () => [{ id: 'p', ...roles }], board: () => board.slice(0, count) },
-    work: { consult }, knowledge: { addLesson, lessons: () => 'Known lesson', rules: () => 'Known rule' },
+    work: { consult }, knowledge: { addLesson, privacyFilter: () => () => true, lessons: () => 'Known lesson', rules: () => 'Known rule' },
     log: { write, query: async ({ taskId }: { taskId: string }) => ({ cursor: null, entries: taskId === '0' ? [
       { event: 'task.sent_back', data: { note: 'x'.repeat(400) } },
       ...['merge.checks_failed', 'repair.split', 'task.needs_person'].map(event => ({ event })),

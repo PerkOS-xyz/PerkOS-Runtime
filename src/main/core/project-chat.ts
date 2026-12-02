@@ -22,6 +22,7 @@ import { sparkyOf } from '../../shared/setup'
 import type { Bot, ChatMessage, Project, Task } from '../../shared/contract'
 import type { PrivacyNote } from '../../shared/knowledge-privacy'
 import type {} from './knowledge'
+import type { KnowledgeSanitizer } from './knowledge-sanitize'
 
 export { projectChatId }
 
@@ -289,7 +290,7 @@ export class ProjectChat extends Service {
         readOnly: projectOnlyKnowledge,
         projectOnlyKnowledge,
         knowledgeScopes,
-        brief: (_speaker, _runtime, _signal, _readTasks, _route, knowledge) => this.brief(projectId, agent.id, 'own', text, projectOnlyKnowledge, knowledge?.canRead),
+        brief: (_speaker, _runtime, _signal, _readTasks, _route, knowledge) => this.brief(projectId, agent.id, 'own', text, projectOnlyKnowledge, knowledge?.canRead, knowledge?.sanitizer),
         folder: () => this.ctx.projects.project(projectId)?.folder,
         access: () => this.ctx.projects.project(projectId)?.access ?? 'ask',
         allow: () => this.ctx.projects.project(projectId)?.allow,
@@ -303,7 +304,7 @@ export class ProjectChat extends Service {
       shared: true,
       projectOnlyKnowledge,
       knowledgeScopes,
-      brief: (speaker, _runtime, _signal, _readTasks, _route, knowledge) => this.brief(projectId, speaker, 'team', text, projectOnlyKnowledge, knowledge?.canRead),
+      brief: (speaker, _runtime, _signal, _readTasks, _route, knowledge) => this.brief(projectId, speaker, 'team', text, projectOnlyKnowledge, knowledge?.canRead, knowledge?.sanitizer),
       next: ({ message, answer }) => mentioned(this.team(project).filter(bot => bot.id !== sparky.id), [message, answer]),
     }, text)
   }
@@ -326,7 +327,7 @@ export class ProjectChat extends Service {
     for (const id of this.ctx.chats.ids(`${projectChatId(projectId)}-`)) this.ctx.chats.clear(id)
   }
 
-  private brief(projectId: string, speaker: string, where: 'team' | 'own', asked: string, projectOnlyKnowledge: boolean, canRead?: (note: PrivacyNote) => boolean): string {
+  private brief(projectId: string, speaker: string, where: 'team' | 'own', asked: string, projectOnlyKnowledge: boolean, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer): string {
     const project = this.ctx.projects.project(projectId)
     const sparky = sparkyOf(this.ctx.bots.list())
     const agent = this.ctx.bots.get(speaker)
@@ -338,7 +339,7 @@ export class ProjectChat extends Service {
       tasks: this.ctx.projects.board(projectId),
       sparky,
     }
-    const known = this.ctx.get('knowledge')?.relevant(asked, projectId, 'What this project knows (its knowledge notes):', projectOnlyKnowledge, canRead) ?? ''
+    const known = this.ctx.get('knowledge')?.relevant(asked, projectId, 'What this project knows (its knowledge notes):', projectOnlyKnowledge, canRead, sanitizer) ?? ''
     const brief = where === 'team' && agent.id === sparky.id ? projectBrief(input) : memberBrief({ ...input, agent }, where)
     return known === '' ? brief : `${brief}\n\n${known}`
   }
