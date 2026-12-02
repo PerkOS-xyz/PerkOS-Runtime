@@ -57,7 +57,6 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUNTIME_ACCESS_ACTION, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { DEFAULT_CLEANUP_GRACE_HOURS, MAX_BUILDER_LIMIT, type RouteClass } from '../../shared/contract'
-import { modelRouteClass } from '../../shared/model-choice'
 import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskCompletion, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, queuedWorkRecorded, TASK_LEASE_RENEW_MS } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
@@ -5570,8 +5569,7 @@ export class Work extends Service {
         signal.throwIfAborted()
         const id = projectId ?? (taskId === undefined ? undefined : this.ctx.projects.task(taskId)?.projectId)
         const enabled = id !== undefined && this.ctx.projects.project(id)?.sanitizeKnowledge === true
-        const routeClass = route !== undefined ? route.routeClass
-          : enabled ? knowledgeRouteClass(picked.status, picked.model) : modelRouteClass(picked.status, picked.model)
+        const routeClass = route === undefined ? knowledgeRouteClass(picked.status, picked.model) : route.routeClass
         if (id !== undefined) {
           const sanitizer = knowledgeSanitizer(routeClass, enabled)
           if (sanitizer !== undefined) protectedKnowledge = { projectId: id, sanitizer }

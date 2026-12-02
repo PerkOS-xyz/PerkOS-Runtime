@@ -7,12 +7,15 @@ import { createApi, NOT_FROM_A_DEVICE, type ApiHost } from '../src/main/api'
 import { forwardEvents } from '../src/main/events'
 import { linkCall, linkEvent } from '../src/main/link-permission'
 import { Bots } from '../src/main/core/bots'
+import { Chats } from '../src/main/core/chats'
+import { Connections } from '../src/main/core/connections'
 import { Knowledge } from '../src/main/core/knowledge'
 import { businessScope, noteLabel, strictestLabel } from '../src/shared/knowledge-privacy'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Secrets } from '../src/main/core/secrets'
+import * as free from '../src/main/plugins/runtime-free'
 import { RemoteAccess } from '../src/main/remote'
 import { buildApi } from '../src/shared/client'
 import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
@@ -124,6 +127,50 @@ it('uses the current trusted routes and keeps Private restricted to local routes
   await api.knowledge.setPrivacy(globalScope, 'private')
   expect(readable()).toEqual(['local'])
   expect(ctx.knowledge.readableBy(note, undefined)).toBe(false)
+})
+
+it('sends only Open notes to a fallback provider for an unknown Free model with Paid API status', async () => {
+  const openBody = 'Quasar launch uses the public checklist.'
+  const trustedBody = 'Quasar launch uses the internal schedule.'
+  ctx.knowledge.write('global', { title: 'Quasar checklist', body: openBody })
+  const trusted = ctx.knowledge.write('global', { title: 'Quasar schedule', body: trustedBody })
+  const api = windowApi()
+  await api.knowledge.setPrivacy({ kind: 'note', id: trusted.id }, 'trusted')
+  await api.runtimes.setTrustedRoute('paid-api', true)
+
+  const fetchModel = vi.fn(async (url: string, _options?: RequestInit) => url.endsWith('/models')
+    ? Response.json({ data: [{ id: 'm', context_length: 8192 }] })
+    : new Response('data: {"choices":[{"delta":{"content":"Done."}}]}\n\ndata: [DONE]\n\n'))
+  vi.stubGlobal('fetch', fetchModel)
+  try {
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Chats, { dataDir })
+    await ctx.plugin(Connections, { dataDir })
+    await ctx.plugin(free, { providers: [
+      { id: 'keyed', label: 'Keyed', summary: '', prefer: ['m'], baseUrl: 'https://keyed.example/v1', keyUrl: 'https://keyed.example/key' },
+      { id: 'keyless', label: 'Keyless', summary: '', prefer: ['m'], baseUrl: 'https://keyless.example/v1', anonymousKey: 'anonymous' },
+    ] })
+    await ctx.connections.connect('keyed', 'test-key')
+    await ctx.connections.connect('keyless')
+    await ctx.runtimes.refresh('free')
+    expect(ctx.runtimes.known().find(status => status.id === 'free')?.routeClass).toBe('paid-api')
+
+    const bot = ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'free', model: 'retired/m', instructions: '' })
+    ctx.on('turn/event', event => {
+      // The turn has read Paid API status, then loses that provider before sending its prompt.
+      if (event.type === 'turn/start' && event.botId === bot.id) ctx.connections.disconnect('keyed')
+    })
+    ctx.chats.send(bot.id, 'What does the Quasar launch use?')
+    await vi.waitFor(() => expect(ctx.chats.history(bot.id).at(-1)?.content).toBe('Done.'))
+
+    const requests = fetchModel.mock.calls.filter(([url]) => url.endsWith('/chat/completions'))
+    expect(requests.map(([url]) => url)).toEqual(['https://keyless.example/v1/chat/completions'])
+    const prompt = requests[0]?.[1]?.body
+    expect(prompt).toContain(openBody)
+    expect(prompt).not.toContain(trustedBody)
+  } finally {
+    vi.unstubAllGlobals()
+  }
 })
 
 it.each([
