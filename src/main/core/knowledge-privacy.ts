@@ -108,7 +108,8 @@ export function mergeKnowledgePrivacy(dataDir: string, scopeId: string, scopeLab
 }
 
 /** The route selected for a knowledge prompt, including a runtime fallback. */
-export function knowledgeRouteClass(status: RuntimeStatus, model: string): RouteClass | undefined {
+export function knowledgeRouteClass(status: RuntimeStatus | undefined, model: string): RouteClass | undefined {
+  if (status === undefined) return undefined
   // The local Ollama server can forward requests for cloud models.
   if (status.id === 'ollama' && /(?:[:-]cloud)$/i.test(model)) return undefined
   // A runtime may choose a new default provider after reporting its status.

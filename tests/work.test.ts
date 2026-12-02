@@ -2476,6 +2476,7 @@ describe('builder slots', () => {
 })
 
 it('keeps task knowledge Open when the selected provider is unresolved', async () => {
+  expect(knowledgeRouteClass(undefined, 'm')).toBeUndefined()
   const status = { ...await fake.status(), id: 'free', routeClass: 'paid-api', providerRouteClasses: { paid: 'paid-api', public: 'free' } } as const
   expect(knowledgeRouteClass(status, 'retired/model')).toBeUndefined()
   expect(knowledgeRouteClass(status, 'paid')).toBeUndefined()
