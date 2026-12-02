@@ -2162,7 +2162,8 @@ export interface FolderInfo {
 export type InboxProposal = {
   proposalId: string
   chatId: string
-  botId: string
+  /** Runtime-authored project cards can reach their desktop Inbox without a Sparky agent. */
+  botId?: string
   projectId?: string
   at: number
   label: 'Sparky proposal pending'

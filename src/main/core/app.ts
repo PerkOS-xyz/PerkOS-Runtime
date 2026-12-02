@@ -72,6 +72,8 @@ export interface CoreOptions {
   mailProvider?: ListenerMailProvider
   /** Folder for bots, chats and settings. */
   dataDir: string
+  /** The standalone server has no local window for desktop-only decisions. */
+  headless?: boolean
   appLoad?: ((cores: number) => nodeLoad.AppLoad) | undefined
   electronMetrics?: (() => nodeLoad.ElectronMetrics) | undefined
   /** Enable the built-in computer load monitor. Defaults to true. */
@@ -215,7 +217,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   watchNoticeWebhook(ctx, options.dataDir)
   await ctx.plugin(ProjectChat)
   // Before the boards are first looked at: a milestone found as the app starts is news in the person's chat too.
-  await ctx.plugin(SparkyDesk, { dataDir: options.dataDir })
+  await ctx.plugin(SparkyDesk, { dataDir: options.dataDir, headless: options.headless ?? false })
   watchMilestones(ctx, options.dataDir)
   watchDigest(ctx, options.dataDir)
   await ctx.plugin(Repair)

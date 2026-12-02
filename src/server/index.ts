@@ -53,7 +53,7 @@ process.once('exit', release)
 
 const knowledgeDir = process.env['PERKOS_KNOWLEDGE_DIR']
 const { ctx, remote } = await startCore({
-  dataDir, box: fileBox(dataDir), defaultName: accountName, openUrl: url => console.log(`  Open this link on any device: ${url}`),
+  dataDir, headless: true, box: fileBox(dataDir), defaultName: accountName, openUrl: url => console.log(`  Open this link on any device: ${url}`),
   ...(knowledgeDir === undefined ? {} : { knowledgeDir: resolve(knowledgeDir) }),
   build: readBuildVersion(resolve(import.meta.dirname, '../..')),
   remote: { webRoot, port, forceOn: true },
