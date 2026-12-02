@@ -1,4 +1,5 @@
 import { linkComputers } from './link-fixture'
+import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -403,9 +404,15 @@ describe('one board across linked computers', () => {
     expect(laptop.ctx.work.states()).toEqual([])
     expect(() => laptop.ctx.projects.record(task.id, { result: 'From the laptop' })).toThrow(/only it records the work/)
 
-    // The studio moves it, and the change comes back.
-    studio.ctx.projects.updateTask(task.id, { status: 'Done' })
+    // The studio verifies that the unchanged task branch is in main, then syncs the result.
+    const studioWindow = createApi(studio.ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }).handlers
+    const branch = studio.ctx.projects.task(task.id)!.branch
+    expect(branch).toBeTruthy()
+    const head = execFileSync('git', ['rev-parse', 'refs/heads/main'], { cwd: studioFolder, encoding: 'utf8' }).trim()
+    const completion = { kind: 'branch-in-main', branch, head }
+    expect(await studioWindow['tasks.update']!(task.id, { status: 'Done' })).toMatchObject({ status: 'Done', completion })
     await until(() => laptop.ctx.projects.task(task.id)?.status === 'Done')
+    expect(laptop.ctx.projects.task(task.id)).toMatchObject({ status: 'Done', completion })
     expect(laptop.ctx.projects.task(task.id)?.conflicts).toBeUndefined()
 
     // A project the studio does not work on cannot send it a task to run.

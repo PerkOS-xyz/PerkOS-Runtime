@@ -1,4 +1,9 @@
-import { expect, it } from 'vitest'
+// @vitest-environment jsdom
+import { act, createElement } from 'react'
+import { createRoot } from 'react-dom/client'
+import { expect, it, vi } from 'vitest'
+// @ts-expect-error The Node test tsconfig has no JSX setting. Vitest loads the renderer component.
+import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { canReviewAgain, doneLine, reviewCardLine, taskSummary } from '../src/shared/review'
 import { noticeLine, PERSON_ACTIONS, REVIEW_EXITS, reviewExit } from '../src/shared/review-exits'
 
@@ -7,7 +12,40 @@ it('offers a repair only while the project has tries left today', () => {
   expect(noticeLine(notice, true, undefined, undefined, 3)).toBe('The reviewer timed out. Sparky tries again by itself.')
   expect(noticeLine(notice, true, undefined, undefined, 20)).toBe('The reviewer timed out. Needs you: review it yourself or send it back.')
 })
-import type { Task } from '../src/shared/contract'
+import type { Project, Task } from '../src/shared/contract'
+
+it.each([false, true])('marks a closed task in the existing Review column (compact: %s)', async compact => {
+  const project = { id: 'p', name: 'Runtime', review: 'person' } as Project
+  const closed = { id: 'closed', projectId: 'p', name: 'Closed task', status: 'Review', priority: 'Medium', createdAt: 1, updatedAt: 1,
+    pr: 'https://github.com/a/b/pull/7', completion: { kind: 'closed-without-merge' } } as Task
+  const waiter = { ...closed, id: 'waiting', name: 'Waiting task', status: 'Backlog', parents: [closed.id], pr: undefined, completion: undefined } as Task
+  const key = 'perkos.projectBoard.compact.p'
+  if (compact) localStorage.setItem(key, 'true')
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('perkos', { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} })
+  const host = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(host)
+  const render = (parent: Task) => act(async () => root.render(createElement(ProjectBoard, {
+    project, tasks: [parent, waiter], crews: [], agents: [], work: [], onEdit: () => {},
+  })))
+  try {
+    await render(closed)
+    expect([...host.querySelectorAll('.board-col')].map(column => column.getAttribute('data-status')))
+      .toEqual(['Backlog', 'In progress', 'Review', 'Done'])
+    const review = host.querySelector('.board-col[data-status="Review"]')
+    expect(review?.querySelector('[title="Closed without merge"]')?.textContent).toBe('Closed without merge')
+    expect(review?.textContent).not.toMatch(/\bmerged\b/i)
+    expect(host.querySelector('.board-col[data-status="Backlog"]')?.textContent).toContain('Waiting: Closed task (Closed without merge)')
+    await render({ ...closed, status: 'Done', completion: { kind: 'pull-request', pr: closed.pr! } })
+    expect(host.querySelector('.board-col[data-status="Done"]')?.textContent).toContain('Merged · PR #7')
+    expect(host.querySelector('.board-col[data-status="Backlog"]')?.textContent).not.toContain('Waiting: Closed task')
+  } finally {
+    act(() => root.unmount())
+    host.remove()
+    localStorage.removeItem(key)
+    vi.unstubAllGlobals()
+  }
+})
 
 it('says the cause in plain words and what the app does next', () => {
   expect(noticeLine('Reviewer timed out.')).toBe('The reviewer timed out. Sparky tries again by itself.')

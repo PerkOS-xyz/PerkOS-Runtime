@@ -18,7 +18,7 @@ import { answerFor, checkAnswers, serializeDeskForPublish } from '../shared/desk
 import { canRetryOwnerMerge } from '../shared/merges'
 import { modelRouteClass } from '../shared/model-choice'
 import { setTrustedRoute, trustedRoutes } from './core/runtimes'
-import { waitingFor } from '../shared/tasks'
+import { taskHasMergeTarget, waitingFor } from '../shared/tasks'
 import { readRoutine } from '../shared/routines'
 /**
  * The core's API as one table of named handlers, for any transport: the
@@ -34,6 +34,7 @@ import { statSync } from 'node:fs'
 import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { createHash } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { homedir, release } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import { beyondAnAgent } from '../shared/auto-run-check'
@@ -538,6 +539,18 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     const warning = beyondAnAgent([task.name, task.prompt, task.acceptance].join('\n')).find(problem => problem.what === 'git commands')
     return warning === undefined ? task : { ...task, warning: warning.instead }
   }
+  const saveTaskUpdate = (id: string, update: Partial<Omit<TaskDraft, 'projectId'>>, from: Initiator, projectId?: string, status?: RouterStatus) => {
+    const task = update.status !== 'Done' ? undefined
+      : projectId === undefined ? ctx.projects.task(id) : ctx.projects.resolveTask(projectId, id)
+    if (task === undefined || !taskHasMergeTarget(task)) return ctx.projects.updateTask(id, update, from, projectId, status)
+    const folder = ctx.projects.project(task.projectId)?.folder
+    return ctx.work.taskCompletion(task).then(completion => {
+      if (!isDeepStrictEqual(ctx.projects.task(task.id, task.projectId), task) || ctx.projects.project(task.projectId)?.folder !== folder) {
+        throw new Error('The task changed while its merge was being checked. Try again.')
+      }
+      return ctx.projects.updateTask(task.id, update, from, task.projectId, status, completion)
+    })
+  }
   const viewOnly = device && (paired ? host.scope : behind?.scope) === 'view'
   const canSetNoticeWebhook = host.local || (paired && !coordinate && !viewOnly)
   const webhookPrefs = (): { webhookUrl?: string | null } => canSetNoticeWebhook ? { webhookUrl: noticeWebhookUrl(ctx.db.dataDir) } : {}
@@ -1012,7 +1025,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     by, invoke: invokeProposal,
     fix: (...call: CheckedAction['call']) => {
       const from = { kind: 'sparky' } as const
-      if (call[0] === 'tasks.update') return ctx.projects.updateTask(call[1], taskPatch(call[2]), from, call[3])
+      if (call[0] === 'tasks.update') return saveTaskUpdate(call[1], taskPatch(call[2]), from, call[3])
       if (call[0] === 'tasks.sendBack') return sendBack(call[1], call[2], from)
       throw new Error('Only a stopped-task fix can run automatically.')
     },
@@ -1667,7 +1680,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
             }
           }
         }
-        return taskWithWarning(ctx.projects.updateTask(taskId, update, by, projectId, status))
+        const saved = saveTaskUpdate(taskId, update, by, projectId, status)
+        return saved instanceof Promise ? saved.then(taskWithWarning) : taskWithWarning(saved)
       }
       if (update.agentId !== undefined || update.ownerNode !== undefined || update.status === 'In progress') {
         const current = projectId === undefined ? ctx.projects.task(taskId) : ctx.projects.resolveTask(projectId, taskId)
@@ -1694,15 +1708,20 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       }
       return save()
     },
-    'tasks.remove': async id => {
+    'tasks.remove': async (id, freeWaiters) => {
       if (coordinate) {
         if (!paired) throw new Error(COORDINATOR_NO_LINKED_TASK_REMOVAL)
         if (host.removeProjects !== true) throw new Error(COORDINATOR_NO_TASK_REMOVAL)
       }
-      pendingStarts.get(text(id, 'task'))?.cancel()
+      if (freeWaiters !== undefined && typeof freeWaiters !== 'boolean') throw new Error('Choose whether waiting tasks keep their waits.')
+      const taskId = text(id, 'task')
+      pendingStarts.get(taskId)?.cancel()
       // Stopping its run where it runs is worth a try; the task goes either way.
       await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch((error: unknown) => { ctx.get('log')?.error('work.step', 'api.ts tasks.remove', error, { expected: true }) })
-      ctx.projects.removeTask(text(id, 'task'))
+      const projectId = ctx.projects.task(taskId)?.projectId
+      const grant = host.peer === undefined ? undefined : linkGrants.get(ctx.root)?.(host.peer)
+      ctx.projects.removeTask(taskId, freeWaiters === true, waiter => host.peer === undefined
+        || (grant === undefined ? waiter.projectId === projectId : linkCall(ctx, grant, 'tasks.update', [waiter.id]).allowed))
     },
     'tasks.work': () => ctx.work.states().filter(run => visibleToCaller(run.projectId)),
     // The run happens on the computer whose agent does the task.

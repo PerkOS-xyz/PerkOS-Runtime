@@ -222,7 +222,7 @@ const NAMES: Array<[string, string, string?]> = [
   ['Approve and open a pull request', 'src/renderer/src/work/Dialogs.tsx'],
   ['Sparky picks', 'src/renderer/src/work/Dialogs.tsx'],
   ['Nobody yet', 'src/renderer/src/work/Dialogs.tsx'],
-  ['Delete task', 'src/renderer/src/work/Dialogs.tsx', 'DeleteButton label="task"'],
+  ['Delete task', 'src/renderer/src/work/Dialogs.tsx', '>Delete task</button>'],
   ['Delete project', 'src/renderer/src/work/Dialogs.tsx', 'DeleteButton label="project"'],
   ['Edit name and goal', 'src/renderer/src/work/ProjectBoard.tsx'],
   ['Waiting for a reviewer', 'src/shared/review.ts'],

@@ -1,4 +1,9 @@
+// @vitest-environment jsdom
+import { act, createElement } from 'react'
+import { createRoot } from 'react-dom/client'
 import { BoardStore } from '../src/renderer/src/work/activity-store'
+// @ts-expect-error The Node test tsconfig has no JSX setting. Vitest loads the renderer component.
+import { TaskDialog } from '../src/renderer/src/work/Dialogs'
 import { describe, expect, it, vi } from 'vitest'
 import type { ChatMessage, CoordinationMessage, ProjectPlan, Task } from '../src/shared/contract'
 import {
@@ -61,6 +66,62 @@ const planAction: InboxDecision = {
   kind: 'plan', nodeId: 'local', projectId: 'p', planId: 'p1', revision: planDecisionRevision(plan),
 }
 const proposal: InboxDecision = { kind: 'proposal', nodeId: 'local', chatId: 'admin', proposalId: 'proposal', accept: true }
+
+it.each(['closed', 'deleted'])('lets the person remove a wait for a %s task by hand', async state => {
+  const parent: Task = { ...task, name: 'First', id: 'first', code: 'TASK-1', status: 'Review', completion: { kind: 'closed-without-merge' } }
+  const waiter: Task = { ...task, name: 'Second', status: 'Backlog', parents: [parent.id],
+    ...(state === 'deleted' ? { deletedParents: [{ id: parent.id, name: parent.name, code: parent.code }] } : {}) }
+  const update = vi.fn(async () => waiter)
+  const onClose = vi.fn()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('perkos', { tasks: { update } })
+  const host = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(host)
+  const press = (label: string) => act(async () => {
+    const button = [...host.querySelectorAll('button')].find(each => (each.getAttribute('aria-label') ?? each.textContent) === label)
+    expect(button).toBeDefined()
+    button!.click()
+  })
+  try {
+    await act(async () => root.render(createElement(TaskDialog, {
+      task: waiter, tasks: state === 'closed' ? [parent, waiter] : [waiter], projectId: 'p', crews: [], onClose,
+    })))
+    await press(state === 'closed' ? 'Stop waiting for First' : 'Remove wait')
+    expect(update).not.toHaveBeenCalled()
+    await press('Save')
+    expect(update).toHaveBeenCalledExactlyOnceWith(waiter.id, expect.objectContaining({ parents: [] }))
+    expect(onClose).toHaveBeenCalledOnce()
+  } finally {
+    act(() => root.unmount())
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
+
+it.each([false, true])('asks what to do with waiting tasks before deleting (%s)', async free => {
+  const remove = vi.fn(async () => {})
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('perkos', { tasks: { remove } })
+  const host = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(host)
+  const press = (label: string) => act(async () => {
+    const button = [...host.querySelectorAll('button')].find(each => each.textContent === label)
+    expect(button).toBeDefined()
+    button!.click()
+  })
+  try {
+    await act(async () => root.render(createElement(TaskDialog, { task, tasks: [task], projectId: 'p', crews: [], onClose: vi.fn() })))
+    await press('Delete task')
+    expect(host.textContent).toContain('what should happen to their waits?')
+    expect(remove).not.toHaveBeenCalled()
+    await press(free ? 'Free waits and delete' : 'Keep existing waits')
+    expect(remove).toHaveBeenCalledExactlyOnceWith(task.id, free)
+  } finally {
+    act(() => root.unmount())
+    host.remove()
+    vi.unstubAllGlobals()
+  }
+})
 
 describe('Inbox decisions', () => {
   it('dispatches approve, send back with trimmed feedback, and mark done', async () => {

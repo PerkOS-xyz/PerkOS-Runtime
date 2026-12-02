@@ -15,7 +15,7 @@ import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, Ta
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
 import { editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
 import { BLOCKED_PROOF_NOTICE, isMergeTurnWaiting, MERGE_RUNNING, MERGE_TURN_WAITING, repairsToday } from '../../../shared/review-exits'
-import { resolveTaskParents, waitingFor } from '../../../shared/tasks'
+import { CLOSED_WITHOUT_MERGE, resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
@@ -403,11 +403,14 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [awaitingPlacement] = useState(routed && task?.placement !== undefined)
   const [choice, setChoice] = useState(awaitingPlacement ? '' : task?.agentId !== undefined ? pick(task.ownerNode ?? here?.nodeId ?? '', task.agentId) : task?.ownerNode !== undefined ? pick(task.ownerNode, '') : '')
   const [parents, setParents] = useState<string[]>(task?.parents ?? [])
+  const [removedOutsideWaits, setRemovedOutsideWaits] = useState<string[]>([])
   const [parentText, setParentText] = useState((task?.parents ?? []).map(id => tasks.find(each => each.id === id)?.code ?? '').filter(Boolean).join(', '))
   const [parentError, setParentError] = useState<string>()
   const [priority, setPriority] = useState<TaskPriority>(task?.priority ?? 'Medium')
   const [column, setColumn] = useState<TaskStatus>(task?.status ?? status ?? 'Backlog')
   const [error, setError] = useState<string | undefined>()
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const [deleting, setDeleting] = useState(false)
   const stage = task && resolveBoardColumn(task, columns)
   const columnLabel = columns?.find(entry => entry.id === (stage?.columnId ?? columns[0]?.id))?.label
   const planning = task?.planning
@@ -421,7 +424,12 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const crew = crewOf(crews, chosen)
   // A computer without an agent: Sparky there picks one when the task starts.
   const sparkyPicks = ownerNode !== '' && agentId === ''
-  const waits = waitingFor([{ id: '', name, status: column, parents }, ...tasks]).get('') ?? []
+  const outsideWaitKey = (wait: NonNullable<Task['outsideWaits']>[number]) => JSON.stringify([wait.projectId, wait.taskId])
+  const outsideWaits = (task?.outsideWaits ?? []).filter(wait => !removedOutsideWaits.includes(outsideWaitKey(wait)))
+  const outsideWaitPatch = removedOutsideWaits.length === 0 ? {} : {
+    outsideWaits: outsideWaits.map(wait => ({ projectId: wait.projectId, task: wait.taskId })),
+  }
+  const waits = waitingFor([{ id: '', name, status: column, parents, deletedParents: task?.deletedParents, outsideWaits }, ...tasks]).get('') ?? []
   const waitNames = waits.map(each => each.code ?? each.name).join(', ')
   // A run on a linked computer: its state comes with the board.
   const away = run === undefined && (task?.dispatchState === 'queued' || task?.dispatchState === 'working' || task?.dispatchState === 'after_update') ? task.dispatchState : undefined
@@ -445,7 +453,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   }
   const commitParents = (): string[] | undefined => {
     try {
-      const resolved = resolveTaskParents(parentText, tasks.filter(each => each.projectId === projectId), task?.id)
+      const resolved = [
+        ...resolveTaskParents(parentText, tasks.filter(each => each.projectId === projectId), task?.id),
+        ...parents.filter(id => !tasks.some(each => each.id === id && each.projectId === projectId)),
+      ]
       setParents(resolved)
       setParentError(undefined)
       return resolved
@@ -467,7 +478,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     setError(undefined)
     const resolved = locked ? [] : commitParents()
     if (resolved === undefined) return
-    const patch = locked ? { priority } : { ...fields, parents: resolved }
+    const patch = locked ? { priority } : { ...fields, parents: resolved, ...outsideWaitPatch }
     const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...fields, parents: resolved }) : window.perkos.tasks.update(task.id, patch)
     saving.then(onClose, (failure: unknown) => setError(reason(failure)))
   }
@@ -476,8 +487,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     setError(undefined)
     const resolved = commitParents()
     if (resolved === undefined) return
-    const blocked = (waitingFor([{ id: '', name, status: column, parents: resolved }, ...tasks]).get('') ?? []).length > 0
-    const startFields = { ...fields, parents: resolved, status: blocked ? 'Backlog' as const : column }
+    const blocked = (waitingFor([{ id: '', name, status: column, parents: resolved, deletedParents: task?.deletedParents, outsideWaits }, ...tasks]).get('') ?? []).length > 0
+    const startFields = { ...fields, parents: resolved, ...outsideWaitPatch, status: blocked ? 'Backlog' as const : column }
     const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...startFields }) : window.perkos.tasks.update(task.id, startFields)
     saving.then(saved => blocked ? undefined : window.perkos.tasks.start(saved.id)).then(onClose, (failure: unknown) => setError(reason(failure)))
   }
@@ -500,8 +511,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     if (!locked && resolved === undefined) return
     void workflowAction(async () => {
       if (resolved !== undefined && (name !== task.name || prompt !== task.prompt
-        || JSON.stringify(resolved) !== JSON.stringify(task.parents ?? []))) {
-        await window.perkos.tasks.update(task.id, { name, prompt, parents: resolved })
+        || JSON.stringify(resolved) !== JSON.stringify(task.parents ?? []) || removedOutsideWaits.length > 0)) {
+        await window.perkos.tasks.update(task.id, { name, prompt, parents: resolved, ...outsideWaitPatch })
       }
       await window.perkos.tasks.start(task.id)
     })
@@ -542,14 +553,21 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     : retryMerge ? task?.reviewNotice
     : mergeProject?.merger && task?.approvalBy === 'person' ? 'PerkOS is getting this pull request ready to merge.' : undefined)
   const needsGitHubMerge = mergeStatus === undefined && mergeProject !== undefined
-  const summary = task === undefined || run !== undefined || away !== undefined ? undefined : taskSummary(task, sparky, today)
+  const summary = task === undefined || run !== undefined || away !== undefined ? undefined
+    : taskSummary(task.completion?.kind === 'pull-request' ? { ...task, pr: task.completion.pr } : task, sparky, today)
   const pace = task?.status === 'Review' ? reviewPace(task, reviewTypical, Date.now(), reviewRoundLimit) : undefined
-  const summaryLine = [mergeProgress === undefined ? summary?.line : undefined, pace].filter(Boolean).join(' · ')
+  const closedWithoutMerge = task?.completion?.kind === 'closed-without-merge'
+  const summaryLine = closedWithoutMerge ? CLOSED_WITHOUT_MERGE
+    : task?.completion?.kind === 'branch-in-main' ? 'Merged into main'
+    : [mergeProgress === undefined ? summary?.line : undefined, pace].filter(Boolean).join(' · ')
   // While its pull request waits for the merge, changes go through Send back, with a note.
-  const canApprove = inReview && (columns === undefined || stage?.kind === 'approve')
-  const canStart = !columns && run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
+  const canApprove = !closedWithoutMerge && inReview && (columns === undefined || stage?.kind === 'approve')
+  const canStart = !closedWithoutMerge && !columns && run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
   const heading = task === undefined ? 'New task' : task.code !== undefined ? `${task.code} · ${task.name}` : 'Edit task'
-  const startLabel = waits.length > 0 ? `${task === undefined ? 'Add' : 'Save'}, start when ${waitNames} ${waits.length === 1 ? 'is' : 'are'} Done` : agentName === undefined ? 'Have Sparky pick and start' : task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`
+  const startLabel = waits.some(wait => wait.deleted || wait.completion?.kind === 'closed-without-merge')
+    ? `${task === undefined ? 'Add' : 'Save'}, start when its waits are cleared`
+    : waits.length > 0 ? `${task === undefined ? 'Add' : 'Save'}, start when ${waitNames} ${waits.length === 1 ? 'is' : 'are'} Done`
+      : agentName === undefined ? 'Have Sparky pick and start' : task?.result === undefined ? `Have ${agentName} do it` : `Have ${agentName} redo it`
   const reviewAt = task === undefined ? undefined : reviewAgainAt(task)
   const [, setReviewClock] = useState(0)
   const offerReviewAgain = reviewAt !== undefined && Date.now() >= reviewAt
@@ -574,7 +592,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
           </div>
         </div>
 
-        <form onSubmit={event => { event.preventDefault(); save() }}>
+        <form onSubmit={event => { event.preventDefault(); if (!confirmDelete) save() }}>
           {error !== undefined && <p className="error-line task-dialog-error" role="alert">{error}</p>}
 
           <div className="task-dialog-body">
@@ -720,7 +738,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               )}
               {run === undefined && away === undefined && task?.result !== undefined && (
                 <div className="work-box">
-                  <div className="work-head"><span>{task.status === 'Done' && !task.reviewClosed ? 'The work, approved' : `${agent?.name ?? 'The agent'}'s work`}</span></div>
+                  <div className="work-head"><span>{task.status === 'Done' && !task.reviewClosed && !closedWithoutMerge ? 'The work, approved' : `${agent?.name ?? 'The agent'}'s work`}</span></div>
                   <pre className="work-text">{task.result}</pre>
                 </div>
               )}
@@ -872,14 +890,21 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 <div className="task-parents">
                   {parents.map(id => {
                     const parent = tasks.find(each => each.id === id)
-                    if (parent === undefined) return null
-                    return <TaskChip key={id} task={parent} onOpen={() => onOpen?.(parent)} onRemove={locked ? undefined : () => {
+                    const remove = () => {
                       const rest = parents.filter(each => each !== id)
                       setParents(rest)
-                      setParentText(rest.map(each => tasks.find(item => item.id === each)?.code ?? '').join(', '))
+                      setParentText(rest.map(each => tasks.find(item => item.id === each)?.code).filter(Boolean).join(', '))
                       setParentError(undefined)
-                    }} />
+                    }
+                    const deleted = task?.deletedParents?.find(each => each.id === id)
+                    return parent === undefined
+                      ? <span key={id}>{deleted?.code ?? deleted?.name ?? 'Missing task'} (unavailable) {!locked && <button type="button" className="ghost" onClick={remove}>Remove wait</button>}</span>
+                      : <TaskChip key={id} task={parent} onOpen={() => onOpen?.(parent)} onRemove={locked ? undefined : remove} />
                   })}
+                  {outsideWaits.map(wait => <span key={outsideWaitKey(wait)}>{wait.label}
+                    {!locked && <button type="button" className="ghost" aria-label={`Remove wait for ${wait.label}`}
+                      onClick={() => setRemovedOutsideWaits(current => [...current, outsideWaitKey(wait)])}>Remove wait</button>}
+                  </span>)}
                 </div>
               </div>
 
@@ -908,12 +933,25 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
             </div>
           </div>
 
-          <div className="task-dialog-footer">
-            {task !== undefined && <DeleteButton label="task" onDelete={() => void window.perkos.tasks.remove(task.id).then(onClose, (failure: unknown) => setError(reason(failure)))} />}
-            <span className="dialog-spacer" />
-            <button type="button" className="ghost" onClick={onClose}>Cancel</button>
-            <button type="submit" className="primary" disabled={name.trim() === ''}>{task === undefined ? 'Add task' : 'Save'}</button>
-          </div>
+          {confirmDelete && task !== undefined
+            ? <div className="task-dialog-footer" role="group" aria-labelledby="delete-task-question" style={{ flexWrap: 'wrap' }}>
+              <p id="delete-task-question" style={{ flexBasis: '100%', margin: 0 }}>If other tasks wait for this one, what should happen to their waits? Keeping any wait keeps this task on the board.</p>
+              <button type="button" className="ghost" disabled={deleting} onClick={() => setConfirmDelete(false)}>Cancel deletion</button>
+              {([false, true] as const).map(free => <button key={String(free)} type="button" className="danger" disabled={deleting} onClick={() => {
+                setDeleting(true)
+                setError(undefined)
+                void window.perkos.tasks.remove(task.id, free).then(onClose, (failure: unknown) => {
+                  setDeleting(false)
+                  setError(reason(failure))
+                })
+              }}>{free ? 'Free waits and delete' : 'Keep existing waits'}</button>)}
+            </div>
+            : <div className="task-dialog-footer">
+              {task !== undefined && <button type="button" className="ghost" onClick={() => setConfirmDelete(true)}>Delete task</button>}
+              <span className="dialog-spacer" />
+              <button type="button" className="ghost" onClick={onClose}>Cancel</button>
+              <button type="submit" className="primary" disabled={name.trim() === ''}>{task === undefined ? 'Add task' : 'Save'}</button>
+            </div>}
         </form>
       </div>
     </div>

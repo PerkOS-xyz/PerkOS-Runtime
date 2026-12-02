@@ -71,7 +71,8 @@ it('refreshes status and journals the last completion once', () => {
 })
 
 it.each(['deleted task', 'missing project', 'remote owner', 'completed waiter'] as const)('refreshes waits with a %s', scenario => {
-  if (scenario === 'deleted task') ctx.projects.removeTask(endpoint.id)
+  // A peer on an earlier version can delete a task without consulting its waiters.
+  if (scenario === 'deleted task') ctx.oplog.write(`project:${endpoint.projectId}`, 'task', endpoint.id, { deleted: true })
   else if (scenario === 'missing project') ctx.projects.remove(endpoint.projectId)
   else {
     ctx.oplog.write(`project:${task.projectId}`, 'task', task.id, scenario === 'remote owner' ? { ownerNode: 'peer' } : { status: 'Done' })
@@ -79,10 +80,20 @@ it.each(['deleted task', 'missing project', 'remote owner', 'completed waiter'] 
   }
   const write = vi.spyOn(ctx.oplog, 'write')
   tick()
-  expect(waits()?.[0]?.status).toBe(scenario === 'deleted task' ? undefined : scenario === 'missing project' ? 'unknown' : 'Review')
-  if (scenario === 'missing project') expect(blockers()).toHaveLength(1)
-  if (scenario === 'deleted task') expect(blockers()).toEqual([])
+  expect(waits()?.[0]?.status).toBe(scenario === 'deleted task' || scenario === 'missing project' ? 'unknown' : 'Review')
+  if (scenario === 'deleted task') expect(waits()?.[0]?.blockedBy).toBe('deleted')
+  if (scenario === 'missing project' || scenario === 'deleted task') expect(blockers()).toHaveLength(1)
   if (scenario === 'remote owner' || scenario === 'completed waiter') expect(write).not.toHaveBeenCalled()
+})
+
+it('keeps a wait on closed work and lets the person remove it', () => {
+  ctx.projects.record(endpoint.id, { status: 'Done', completion: { kind: 'closed-without-merge' } })
+  tick()
+  expect(waits()?.[0]).toMatchObject({ status: 'unknown', blockedBy: 'closed-without-merge' })
+  expect(blockers()).toHaveLength(1)
+  ctx.projects.updateTask(task.id, { outsideWaits: [] })
+  tick()
+  expect(blockers()).toEqual([])
 })
 
 it('asks the person about a cross-project stop from the waiting task’s owner and settles the question when it ends', async () => {

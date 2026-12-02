@@ -684,6 +684,12 @@ export interface ListenerTestResult {
   )
 }
 
+/** Evidence checked when work with a Git branch or pull request is closed. */
+export type TaskCompletion =
+  | { kind: 'pull-request'; pr: string }
+  | { kind: 'branch-in-main'; branch: string; head: string }
+  | { kind: 'closed-without-merge' }
+
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
@@ -707,6 +713,7 @@ export interface Task {
   /** Project-relative paths this task expects to change. */
   files?: string[]
   status: TaskStatus
+  completion?: TaskCompletion
   planning?: TaskPlanning
   reviewApproval?: TaskReviewApproval
   /** The current Done status came from closing a replaced review. */
@@ -745,8 +752,10 @@ export interface Task {
   }
   /** Tasks that must be Done before this one starts. */
   parents?: string[]
+  /** The tasks whose waits the person kept when deleting them. */
+  deletedParents?: Array<Pick<Task, 'id' | 'name' | 'code'>>
   /** Tasks in other projects, with their last known status. */
-  outsideWaits?: { projectId: string; taskId: string; label: string; status: TaskStatus | 'unknown' }[]
+  outsideWaits?: { projectId: string; taskId: string; label: string; status: TaskStatus | 'unknown'; blockedBy?: 'closed-without-merge' | 'deleted' }[]
   /** The smaller tasks Sparky split it into: it is done when they are. */
   splitInto?: string[]
   /** Automatic size recovery already attempted for this change. */
@@ -2438,7 +2447,7 @@ export interface PerkosApi {
     create(draft: TaskDraft): Promise<Task>
     confirmSplit(id: string, attemptId: string, revision: string): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
-    remove(id: string): Promise<void>
+    remove(id: string, freeWaiters?: boolean): Promise<void>
     /** The tasks agents are on now. */
     work(): Promise<WorkState[]>
     /** Have the assigned agent do the task; the work arrives in Review. */

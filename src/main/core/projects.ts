@@ -31,8 +31,10 @@ import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync
 import { cpus } from 'node:os'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectCleanupOffer, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectCleanupOffer, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskCompletion, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
+import { CLOSED_WITHOUT_MERGE, taskHasMergeTarget, taskSatisfiesWait } from '../../shared/tasks'
+import { outsideWaitState } from './outside-waits'
 import { readRoutine } from '../../shared/routines'
 import { canMoveBeforeBuild, hasFreshRouterStatus, neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, reportedBuildAccessNotice, staleTaskWrite, TASK_LEASE, taskLease, taskLeaseExpired, type RouterStatus } from '../../shared/routing'
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../shared/review-limit'
@@ -316,6 +318,7 @@ export type WorkRecord = Partial<{
   editedFiles: string[]
   lookAfterMerge: Task['lookAfterMerge'] | null
   status: TaskStatus
+  completion: TaskCompletion | null
   reviewClosed: true
   result: string | null
   changeSummary: string | null
@@ -2148,11 +2151,13 @@ export class Projects extends Service {
     return task
   }
 
-  private resolveOutsideWaits(projectId: string, taskId: string, waits: NonNullable<TaskDraft['outsideWaits']>): NonNullable<Task['outsideWaits']> {
+  private resolveOutsideWaits(projectId: string, taskId: string, waits: NonNullable<TaskDraft['outsideWaits']>, previous?: Task['outsideWaits']): NonNullable<Task['outsideWaits']> {
     if (waits.length > 20) throw new Error('A task can have at most 20 waits for other projects.')
     const seen = new Set<string>()
     return waits.map(wait => {
       if (wait.projectId === projectId) throw new Error('Use a normal wait for a task of the same project.')
+      const saved = previous?.find(each => each.projectId === wait.projectId && each.taskId === wait.task)
+      if (saved !== undefined) return saved
       const project = this.items.find(item => item.id === wait.projectId)
       if (project === undefined) throw new Error('This computer does not have the project of that wait.')
       const task = this.resolveTask(project.id, wait.task)
@@ -2167,7 +2172,7 @@ export class Projects extends Service {
         for (const parent of dependency?.parents ?? []) pending.push({ projectId: next.projectId, taskId: parent })
         for (const outside of dependency?.outsideWaits ?? []) pending.push(outside)
       }
-      return { projectId: project.id, taskId: task.id, label: `${project.name} ${task.code ?? task.name}`, status: task.status }
+      return { projectId: project.id, taskId: task.id, label: `${project.name} ${task.code ?? task.name}`, ...outsideWaitState(task) }
     })
   }
 
@@ -2482,7 +2487,7 @@ export class Projects extends Service {
    * @param projectId - the project that owns the reference, when supplied.
    * @returns the updated task.
    */
-  updateTask(reference: string, patch: Partial<Omit<TaskDraft, 'projectId'>>, by?: Initiator, projectId?: string, routerStatus?: RouterStatus): Task {
+  updateTask(reference: string, patch: Partial<Omit<TaskDraft, 'projectId'>>, by?: Initiator, projectId?: string, routerStatus?: RouterStatus, completion?: TaskCompletion): Task {
     const current = projectId === undefined ? this.task(reference) : this.resolveTask(projectId, reference)
     if (current === undefined) throw new Error('That task no longer exists.')
     const project = this.items.find(item => item.id === current.projectId)
@@ -2503,10 +2508,10 @@ export class Projects extends Service {
       }
     }
     const codeReferences = reference === id ? [] : [reference]
-    const outsideWaits = patch.outsideWaits === undefined ? undefined : this.resolveOutsideWaits(project.id, id, patch.outsideWaits)
+    const outsideWaits = patch.outsideWaits === undefined ? undefined : this.resolveOutsideWaits(project.id, id, patch.outsideWaits, current.outsideWaits)
     const parents = patch.parents?.map(parent => {
       // An existing dependency can outlive its task.
-      if (current.parents?.includes(parent) && this.ctx.oplog.has(scope, TASK, parent)) return parent
+      if (current.parents?.includes(parent)) return parent
       const resolved = this.resolveTask(project.id, parent)
       if (resolved.id !== parent) codeReferences.push(parent)
       return resolved.id
@@ -2532,14 +2537,22 @@ export class Projects extends Service {
         }
       : undefined
     const transfer = move?.state === 'waiting' && move.to.agentId !== null && (patch.status ?? current.status) === 'In progress'
+    const closing = patch.status === 'Done' && (patch.status !== current.status || completion !== undefined)
+    const outcome = closing ? completion ?? (taskHasMergeTarget(current) ? { kind: 'closed-without-merge' } : null) : undefined
+    const unmerged = outcome?.kind === 'closed-without-merge'
+    const status = unmerged ? 'Review' : patch.status
     this.ctx.oplog.write(scope, TASK, id, {
       ...(place ? { pin: null, placement: { at: Date.now() } } : pinFields(patch.pin, reassigned, assignment, by)),
       ...(!place && current.placement !== undefined && (reassigned || patch.pin === true || (patch.status ?? current.status) !== 'Backlog')
         ? { placement: null } : {}),
       ...(patch.name === undefined ? {} : { name: cleanName(patch.name, 'task') }),
       ...(patch.prompt === undefined ? {} : { prompt: patch.prompt.trim().slice(0, 8000) }),
-      ...(patch.status === undefined || patch.status === current.status ? {} : { status: patch.status, statusAt: Date.now() }),
-      ...(patch.status === 'In progress' && current.firstStartedAt === undefined ? { firstStartedAt: Date.now() } : {}),
+      ...(outcome !== undefined ? { completion: unmerged ? null : outcome }
+        : current.completion !== undefined && status !== undefined && status !== 'Done' ? { completion: null } : {}),
+      ...(unmerged ? this.closeWithoutMerge() : outcome ? { dispatchState: null, mergeAgain: null, reviewAttempt: null } : {}),
+      ...(current.reviewNotice === CLOSED_WITHOUT_MERGE && status !== undefined && status !== 'Review' ? { reviewNotice: null } : {}),
+      ...(status === undefined || status === current.status ? {} : { status, statusAt: Date.now() }),
+      ...(status === 'In progress' && current.firstStartedAt === undefined ? { firstStartedAt: Date.now() } : {}),
       ...(patch.priority === undefined ? {} : { priority: patch.priority }),
       ...plan({ ...patch, parents }),
       ...(columns && changesInputs && current.planning ? { planning: null } : {}),
@@ -2554,7 +2567,7 @@ export class Projects extends Service {
       ...(move === undefined ? {} : { [BUILD_MOVE]: move }),
     })
     const updated = this.task(id, project.id)!
-    this.transition(current, updated, by)
+    this.transition(current, updated, by, outcome && !unmerged ? { via: 'by-hand' } : undefined, unmerged ? 'dismissed' : undefined)
     if (changesBrief && ['name', 'prompt', 'acceptance', 'files'].some(key =>
       !isDeepStrictEqual(updated[key as keyof Task], current[key as keyof Task]))) {
       this.ctx.get('coordinator')?.retireTaskRules(project.id, id)
@@ -2767,6 +2780,11 @@ export class Projects extends Service {
     }
   }
 
+  // Older nodes already keep waits on Review. An unmerged closure must never publish Done.
+  private closeWithoutMerge() {
+    return { ...this.resetWorkflowReview(), mergeAgain: null, mergeTurnWait: null, reviewNotice: CLOSED_WITHOUT_MERGE }
+  }
+
   recordWorkflowDecision(id: string, record: WorkRecord & { status: 'Backlog' | 'Done' }, by?: Initiator, merge?: { via: MergePath; at?: number }): Task {
     const task = this.task(id)
     if (!task || !this.owns(task) || task.status !== 'Review' || !this.boardColumns(task.projectId)
@@ -2881,18 +2899,22 @@ export class Projects extends Service {
     const scope = projectScope(current.projectId)
     this.checkTaskWrite(current)
     const fields: Record<string, unknown> = { ...assignment }
+    const unmerged = record.completion?.kind === 'closed-without-merge'
+    const status = unmerged ? 'Review' : record.status
     if (record.projectOnlyKnowledge !== undefined) fields.projectOnlyKnowledge = record.projectOnlyKnowledge
-    if (record.status !== undefined && record.status !== current.status) {
-      if (record.status === 'In progress' && current.firstStartedAt === undefined) fields.firstStartedAt = Date.now()
-      if (current.placement !== undefined && record.status !== 'Backlog') fields.placement = null
-      if (current.connectionRetry !== undefined && record.status !== 'In progress') {
+    if (record.completion !== undefined) fields.completion = unmerged ? null : record.completion
+    else if (current.completion !== undefined && status !== undefined && status !== 'Done') fields.completion = null
+    if (status !== undefined && status !== current.status) {
+      if (status === 'In progress' && current.firstStartedAt === undefined) fields.firstStartedAt = Date.now()
+      if (current.placement !== undefined && status !== 'Backlog') fields.placement = null
+      if (current.connectionRetry !== undefined && status !== 'In progress') {
         fields.connectionRetry = null
         fields.waitNotice = null
       }
-      fields.status = record.status
+      fields.status = status
       fields.statusAt = Date.now()
-      if (record.reviewClosed) fields.reviewClosedAt = fields.statusAt
-      if (record.status !== 'Review' && current.mergeAgain !== undefined && record.mergeAgain === undefined) fields.mergeAgain = null
+      if (status === 'Done' && record.reviewClosed) fields.reviewClosedAt = fields.statusAt
+      if (status !== 'Review' && current.mergeAgain !== undefined && record.mergeAgain === undefined) fields.mergeAgain = null
     }
     if (record.parents !== undefined) fields.parents = [...new Set(record.parents)].slice(0, 50)
     if (record.files !== undefined) fields.files = readTaskFiles(record.files)
@@ -2926,19 +2948,21 @@ export class Projects extends Service {
       if (record.status === 'Done' || record.status === 'Backlog') fields.reviewApproval = null
       else Object.assign(fields, this.resetWorkflowReview())
     }
+    if (unmerged) Object.assign(fields, this.closeWithoutMerge())
+    else if (current.reviewNotice === CLOSED_WITHOUT_MERGE && status !== undefined && status !== 'Review' && record.reviewNotice === undefined) fields.reviewNotice = null
     this.ctx.oplog.write(scope, TASK, id, fields)
-    this.transition(current, this.task(id)!, by, merge, record.journalDecision)
+    this.transition(current, this.task(id)!, by, merge, unmerged ? 'dismissed' : record.journalDecision)
     return this.task(id) as Task
   }
 
   /** Keep the closure note with the status change, then retire any pending merge card. */
-  finishReplacedReview(task: Task, reason: string, by: Initiator): void {
+  finishReplacedReview(task: Task, reason: string, by: Initiator, completion: TaskCompletion): void {
     const note = { id: randomUUID(), text: reason, author: initiatorText(by), at: Date.now(), state: 'recorded' as const }
     this.record(task.id, {
-      status: 'Done', reviewClosed: true, notes: [...(task.notes ?? []), note], dispatchState: null, waitNotice: null,
+      status: 'Done', completion, reviewClosed: true, notes: [...(task.notes ?? []), note], dispatchState: null, waitNotice: null,
       reviewNotice: null, reviewAttempt: null, reviewRetry: null, checksWithout: null, mergeApproval: null,
       mergeCheckOutput: null, mergeCheckReuse: null, catchUps: null, catchUp: null, error: null,
-    }, by)
+    }, by, completion.kind === 'closed-without-merge' ? undefined : { via: 'by-hand' })
     const request = task.mergeRequest
     if (request !== undefined && request.state !== 'merged' && request.state !== 'dismissed') {
       this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, {
@@ -3035,14 +3059,36 @@ export class Projects extends Service {
     return this.task(id) as Task
   }
 
-  /**
-   * Delete a task on every computer that works on its project.
-   * @param id - the task.
-   */
-  removeTask(id: string): void {
+  /** Delete a task once no dependent still refers to it. */
+  removeTask(id: string, freeWaiters = false, mayFree: (waiter: Task) => boolean = () => true): void {
     const task = this.task(id)
     if (task === undefined) return
-    this.ctx.oplog.write(projectScope(task.projectId), TASK, id, { deleted: true })
+    const writes: PassWrite[] = []
+    let retained = false
+    for (const [projectId, { tasks }] of this.boardSnapshot()) {
+      for (const waiter of tasks) {
+        if (waiter.id === id && projectId === task.projectId) continue
+        const parents = projectId === task.projectId ? waiter.parents?.filter(parent => parent !== id) : undefined
+        const outsideWaits = waiter.outsideWaits?.filter(wait => wait.projectId !== task.projectId || wait.taskId !== id)
+        const fields = {
+          ...(parents !== undefined && parents.length !== waiter.parents?.length ? { parents } : {}),
+          ...(outsideWaits?.length !== waiter.outsideWaits?.length ? { outsideWaits } : {}),
+        }
+        if (Object.keys(fields).length === 0) continue
+        if (!freeWaiters || !mayFree(waiter)) retained = true
+        else writes.push({ scope: projectScope(projectId), entity: TASK, id: waiter.id, fields })
+      }
+    }
+    const scope = projectScope(task.projectId)
+    if (!retained) writes.push({ scope, entity: TASK, id, fields: { deleted: true } })
+    else if (!taskSatisfiesWait(task) || (taskHasMergeTarget(task) && task.completion === undefined)) {
+      // Older computers release waits on missing parents. Keep the shared predecessor in Review.
+      writes.push({ scope, entity: TASK, id, fields: {
+        ...this.closeWithoutMerge(), status: 'Review', completion: null,
+        ...(task.status === 'Review' ? {} : { statusAt: Date.now() }),
+      } })
+    }
+    this.writePass(writes)
   }
 
   /**
@@ -3216,7 +3262,7 @@ export class Projects extends Service {
       this.recordApproval(after, by)
     }
     const decision = explicitDecision ?? (sentBack ? 'sent-back' : approved ? 'approved'
-      : before.status !== 'Done' && after.status === 'Done' ? (after.reviewClosed ? 'dismissed' : 'done') : undefined)
+      : before.status !== 'Done' && after.status === 'Done' ? (after.reviewClosed || after.completion?.kind === 'closed-without-merge' ? 'dismissed' : 'done') : undefined)
     this.recordPersonWait(after.projectId, { taskId: after.id, decision, by })
     if (before.status !== after.status) {
       const event = after.status === 'Review' ? 'task.finished' : after.status === 'Done' ? 'task.done' : sentBack ? 'task.sent_back' : undefined
