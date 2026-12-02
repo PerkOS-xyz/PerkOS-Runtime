@@ -906,6 +906,8 @@ export interface KnowledgeScope {
   label: string
   orgId?: string
   projectId?: string
+  /** Effective label when requested by a linked Knowledge view. */
+  privacyLabel?: KnowledgePrivacyLabel
   /** Its folder inside the knowledge folder, such as `My business/Launch day`. */
   folder: string
   notes: number
@@ -919,6 +921,8 @@ export interface KnowledgeNoteView {
   scopeId: string
   title: string
   category: string
+  /** Effective label when requested by a linked Knowledge view. */
+  privacyLabel?: KnowledgePrivacyLabel
   /** Its file inside the knowledge folder. */
   path: string
   updatedAt: number

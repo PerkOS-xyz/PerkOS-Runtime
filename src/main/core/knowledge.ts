@@ -41,7 +41,7 @@ declare module '@deepseek-ai/cordis' {
   }
   interface Events {
     /** Notes in a scope changed, through the app or in the folder; `*` when it is not known which. */
-    'knowledge/changed'(scopeId: string): void
+    'knowledge/changed'(scopeId: string, metadataOnly?: true): void
     'knowledge/personal'(notice: Extract<CoreEvent, { type: 'knowledge/personal' }>): void
     /** A privacy label changed: all of this computer's labels. */
     'knowledge/privacy'(privacy: KnowledgePrivacy): void
@@ -232,7 +232,8 @@ export class Knowledge extends Service {
       this.fts = ctx.get('db') !== undefined
     } catch { /* SQLite builds without FTS5 use word ranking. */ }
     this.rebuild()
-    ctx.on('knowledge/changed', scope => {
+    ctx.on('knowledge/changed', (scope, metadataOnly) => {
+      if (metadataOnly) return
       if (scope === '*') this.rebuild()
       else this.refresh(scope)
     })
@@ -307,10 +308,16 @@ export class Knowledge extends Service {
   setPrivacy(target: KnowledgePrivacyTarget, label: unknown): KnowledgePrivacy {
     if (!isPrivacyLabel(label)) throw new Error('Choose a valid knowledge privacy label.')
     if (target.kind === 'note' && !NOTE_ID.test(target.id)) throw new Error('Invalid note id.')
-    if (target.kind === 'note' && !this.hasNote(target.id)) throw new Error('That note is gone. It may have been moved or deleted in the folder.')
     if (target.kind === 'scope' && !this.privacyScopeExists(target.id)) throw new Error('That knowledge scope no longer exists.')
+    const orgId = target.kind === 'scope' ? businessOfScope(target.id) : undefined
+    const scopes = target.kind === 'note' ? this.scopesWithNote(target.id)
+      : orgId === undefined ? [target.id]
+        : this.ctx.projects.list().filter(project => project.orgId === orgId).map(project => `project:${project.id}`)
+    if (target.kind === 'note' && scopes.length === 0) throw new Error('That note is gone. It may have been moved or deleted in the folder.')
     const saved = saveKnowledgePrivacy(this.dataDir, target, label)
     this.ctx.emit('knowledge/privacy', saved)
+    // Linked computers get the existing scoped refresh event, with no privacy map in its payload.
+    for (const scopeId of scopes) this.ctx.emit('knowledge/changed', scopeId, true)
     return saved
   }
 
@@ -321,13 +328,14 @@ export class Knowledge extends Service {
     return this.projectOf(scopeId) !== undefined
   }
 
-  private hasNote(noteId: string): boolean {
+  private scopesWithNote(noteId: string): string[] {
+    const scopes: string[] = []
     for (const scopeId of this.located().keys()) {
       try {
-        if (this.all(scopeId).some(note => note.id === noteId)) return true
+        if (this.all(scopeId).some(note => note.id === noteId)) scopes.push(scopeId)
       } catch { /* A folder of a project that is gone holds no note to label. */ }
     }
-    return false
+    return scopes
   }
 
   /**

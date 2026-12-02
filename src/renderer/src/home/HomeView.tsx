@@ -341,7 +341,7 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
               <button type="button" aria-pressed={side === 'notes'} onClick={() => setSide('notes')}><BookOpen aria-hidden="true" />Notes</button>
             </div>
             {side === 'notes'
-              ? <KnowledgeView scope={{ id: 'global', kind: 'global', label: 'Global' }} lead={<ProjectScopes orgs={orgs} onOpen={onOpenProjectKnowledge} />} onOpenProject={onOpenProjectKnowledge} />
+              ? <KnowledgeView scope={{ id: 'global', kind: 'global', label: 'Global' }} lead={(scopes, scopeChip) => <ProjectScopes scopes={scopes} scopeChip={scopeChip} orgs={orgs} onOpen={onOpenProjectKnowledge} />} onOpenProject={onOpenProjectKnowledge} />
               : (
                 <>
                   <header className="home-map-head">
@@ -595,23 +595,21 @@ function CreateProjectProposal({ action, at, intro, bots, runtimes, org, confirm
 }
 
 /** Each project's knowledge on Home: how many notes, in which categories, one click from opening it. */
-function ProjectScopes({ orgs, onOpen }: { orgs: Org[]; onOpen: (projectId: string, orgId: string) => void }) {
-  const [scopes, setScopes] = useState<KnowledgeScope[]>([])
-  useEffect(() => {
-    const load = (): void => void window.perkos.knowledge.scopes().then(all => setScopes(all.filter(scope => scope.kind === 'project')), () => undefined)
-    load()
-    return window.perkos.onEvent((event: CoreEvent) => {
-      if (event.type === 'knowledge' || event.type === 'projects') load()
-    })
-  }, [])
-  if (scopes.length === 0) return null
+function ProjectScopes({ scopes, scopeChip, orgs, onOpen }: {
+  scopes: KnowledgeScope[]
+  scopeChip: (scope: KnowledgeScope) => ReactNode
+  orgs: Org[]
+  onOpen: (projectId: string, orgId: string) => void
+}) {
+  const projects = scopes.filter(scope => scope.kind === 'project')
+  if (projects.length === 0) return null
   return (
     <section className="kn-scopes" aria-label="Each project's knowledge">
       <h3>In your projects</h3>
       <ul>
-        {scopes.map(scope => (
-          <li key={scope.id}>
-            <button type="button" onClick={() => scope.projectId !== undefined && scope.orgId !== undefined && onOpen(scope.projectId, scope.orgId)}>
+        {projects.map(scope => (
+          <li className="kn-privacy-row" key={scope.id}>
+            <button type="button" className="kn-scope-row" onClick={() => scope.projectId !== undefined && scope.orgId !== undefined && onOpen(scope.projectId, scope.orgId)}>
               <span className="kn-scope-name">
                 <span className="project-mark" aria-hidden="true" />
                 {scope.label}
@@ -624,6 +622,7 @@ function ProjectScopes({ orgs, onOpen }: { orgs: Org[]; onOpen: (projectId: stri
               </span>
               <ArrowRight className="kn-scope-go" aria-hidden="true" />
             </button>
+            {scopeChip(scope)}
           </li>
         ))}
       </ul>

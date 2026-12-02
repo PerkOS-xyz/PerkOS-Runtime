@@ -1,9 +1,10 @@
-import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useState } from 'react'
-import { ArrowLeft, Check, Copy, FolderOpen, Info, List, Network, PencilLine, Plus, Trash2 } from 'lucide-react'
-import type { CoreEvent, KnowledgeNote, KnowledgeNoteView, KnowledgePrivacy, KnowledgeScope } from '../../../shared/contract'
+import { type CSSProperties, type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
+import { ArrowLeft, Check, ChevronDown, Copy, FolderOpen, Info, List, Network, PencilLine, Plus, Trash2 } from 'lucide-react'
+import { DEFAULT_KNOWLEDGE_PRIVACY, type CoreEvent, type KnowledgeNote, type KnowledgeNoteView, type KnowledgePrivacy, type KnowledgePrivacyLabel, type KnowledgePrivacyTarget, type KnowledgeScope, type NodeView } from '../../../shared/contract'
+import { linkedKnowledge } from '../../../shared/client'
+import { businessScope, noteLabel, strictestLabel } from '../../../shared/knowledge-privacy'
 import { handbookForReading } from '../../../shared/handbook'
 import { HANDBOOK_VERSION } from '../../../shared/handbook-text'
-import { noteLabel } from '../../../shared/knowledge-privacy'
 import { AnswerText } from '../chat/Conversation'
 import { BrainGraph, type BrainScope } from './BrainGraph'
 import { HomeCardFrame } from '../home/HomeCard'
@@ -14,6 +15,15 @@ import { useOnDevice } from '../remote/device'
 export { categoryHue }
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
+
+const PRIVACY = {
+  private: { title: 'Private', detail: 'Local model routes only' },
+  trusted: { title: 'Trusted', detail: 'This computer’s trusted model routes' },
+  open: { title: 'Open', detail: 'Any model route' },
+} satisfies Record<KnowledgePrivacyLabel, { title: string; detail: string }>
+
+type ScopeTitle = Pick<KnowledgeScope, 'id' | 'kind' | 'label' | 'orgId' | 'privacyLabel'>
+type PrivacyChoice = { target: KnowledgePrivacyTarget; name: string; assigned: KnowledgePrivacyLabel; effective: KnowledgePrivacyLabel }
 
 /** Categories offered when writing a note; any other name works too. */
 const SUGGESTED: Record<KnowledgeScope['kind'], string[]> = {
@@ -62,17 +72,35 @@ function sourceLabel(source: string | undefined): string {
  * list shows the notes newest first. A note opens to read or edit; notes are
  * Markdown files in this computer's knowledge folder.
  */
-export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onBrowse }: {
-  scope: Pick<KnowledgeScope, 'id' | 'kind' | 'label'>
+export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onBrowse, linkedComputer }: {
+  scope: ScopeTitle
   /** What sits above the notes in the list, such as the projects on Home. */
-  lead?: ReactNode
+  lead?: (scopes: KnowledgeScope[], scopeChip: (item: ScopeTitle) => ReactNode) => ReactNode
   compact?: boolean
+  linkedComputer?: Pick<NodeView, 'id' | 'name' | 'state'>
   /** On Home: open a project's knowledge from its hub in the brain. */
   onOpenProject?: (projectId: string, orgId: string) => void
   /** Show the summary in the Home card and open the knowledge panel on request. */
   onBrowse?: () => void
 }) {
   const onDevice = useOnDevice()
+  const linkedId = linkedComputer?.id
+  const online = linkedComputer?.state !== 'offline'
+  const knowledge = useMemo(() => linkedId === undefined ? window.perkos.knowledge : linkedKnowledge(window.perkos, linkedId), [linkedId])
+  const readOnly = onDevice || linkedId !== undefined
+  const readOnlyReason = linkedComputer === undefined
+    ? 'Change privacy labels in PerkOS on the computer itself.'
+    : `Change privacy labels in PerkOS on ${linkedComputer.name}.`
+  const reasonId = useId()
+  const privacyTitle = useId()
+  const privacyDialog = useRef<HTMLDialogElement>(null)
+  const listRequest = useRef(0)
+  const noteRequest = useRef(0)
+  const [privacy, setPrivacy] = useState<KnowledgePrivacy>()
+  const [scopes, setScopes] = useState<KnowledgeScope[]>()
+  const [choice, setChoice] = useState<PrivacyChoice>()
+  const [savingPrivacy, setSavingPrivacy] = useState(false)
+  const [privacyError, setPrivacyError] = useState<string>()
   const [mode, setMode] = useState<'brain' | 'list'>('brain')
   const [satellites, setSatellites] = useState<BrainScope[]>([])
   const [overview, setOverview] = useState('')
@@ -81,7 +109,6 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
   const [notes, setNotes] = useState<KnowledgeNoteView[] | undefined>()
   const [filter, setFilter] = useState<string | undefined>()
   const [open, setOpen] = useState<KnowledgeNote | undefined>()
-  const [privacy, setPrivacy] = useState<KnowledgePrivacy>()
   const [linkedScopes, setLinkedScopes] = useState<{ note: KnowledgeNote; scopes: BrainScope[] }>()
   const [draft, setDraft] = useState<{ id?: string; title: string; category: string; body: string } | undefined>()
   const [error, setError] = useState<string | undefined>()
@@ -91,8 +118,14 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
   const [about, setAbout] = useState(false)
 
   const load = useCallback((): void => {
-    window.perkos.knowledge.notes(scope.id).then(setNotes, (failure: unknown) => setError(reason(failure)))
-  }, [scope.id])
+    const request = ++listRequest.current
+    if (!online) return
+    void knowledge.notes(scope.id).then(value => {
+      if (request === listRequest.current) setNotes(value)
+    }, (failure: unknown) => {
+      if (request === listRequest.current) setError(reason(failure))
+    })
+  }, [knowledge, online, scope.id])
   useEffect(() => {
     setNotes(undefined)
     setOpen(undefined)
@@ -100,47 +133,86 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
     setDraft(undefined)
     setFilter(undefined)
     setExported(undefined)
+    setError(undefined)
     load()
-    window.perkos.knowledge.overview(scope.id).then(text => setOverview(text.replace(/^#[^\n]*\n+/, '').split(/\n\s*\n/)[0]?.trim() ?? ''), () => setOverview(''))
-    return window.perkos.onEvent((event: CoreEvent) => {
-      if (event.type === 'knowledge' && (event.scopeId === scope.id || event.scopeId === '*')) load()
+    if (online) knowledge.overview(scope.id).then(text => setOverview(text.replace(/^#[^\n]*\n+/, '').split(/\n\s*\n/)[0]?.trim() ?? ''), () => setOverview(''))
+    const stop = window.perkos.onEvent((event: CoreEvent) => {
+      if (event.type === 'node/reset' && event.nodeId === linkedId) {
+        if (event.sharingChanged) {
+          noteRequest.current++
+          setOpen(undefined)
+          setNotes(undefined)
+        }
+        load()
+      }
+      const inner = event.type === 'node/event' && event.nodeId === linkedId ? event.event : linkedId === undefined ? event : undefined
+      if (inner?.type === 'knowledge' && (inner.scopeId === scope.id || inner.scopeId === '*')) load()
     })
-  }, [scope.id, load])
+    return () => { listRequest.current++; noteRequest.current++; stop() }
+  }, [scope.id, load, knowledge, linkedId, online])
 
+  const openId = open?.id
   const openScopeId = open?.scopeId
   useEffect(() => {
-    if (openScopeId !== 'global') return
-    let awaiting = true
-    void window.perkos.knowledge.privacy?.().then(labels => {
-      if (awaiting) setPrivacy(labels)
-    }, () => undefined)
-    const unsubscribe = window.perkos.onEvent(event => {
-      if (event.type !== 'knowledge/privacy') return
-      awaiting = false
-      setPrivacy(event.privacy)
+    if (!online || linkedId === undefined || openId === undefined || openScopeId === undefined) return
+    let refresh = 0
+    const stop = window.perkos.onEvent(event => {
+      if (event.type !== 'node/event' || event.nodeId !== linkedId || event.event.type !== 'knowledge'
+          || (event.event.scopeId !== openScopeId && event.event.scopeId !== '*')) return
+      const version = ++refresh
+      const selection = noteRequest.current
+      void knowledge.read(openScopeId, openId).then(note => {
+        if (version !== refresh || selection !== noteRequest.current || note.privacyLabel === undefined) return
+        setOpen(current => current?.id === openId && current.scopeId === openScopeId && current.privacyLabel !== note.privacyLabel
+          ? { ...current, privacyLabel: note.privacyLabel } : current)
+      }, () => undefined)
     })
-    return () => {
-      awaiting = false
-      unsubscribe()
-      setPrivacy(undefined)
-    }
-  }, [openScopeId])
+    return () => { refresh++; stop() }
+  }, [knowledge, linkedId, online, openId, openScopeId])
 
-  // On Home the brain shows every project around the global center.
   useEffect(() => {
-    if (scope.kind !== 'global') return
+    if (linkedId !== undefined) return
+    let current = true
+    const stop = window.perkos.onEvent(event => {
+      if (event.type !== 'knowledge/privacy') return
+      current = false
+      setPrivacy(event.privacy)
+      setPrivacyError(undefined)
+    })
+    void window.perkos.knowledge.privacy?.().then(value => {
+      if (current) setPrivacy(value)
+    }, (failure: unknown) => { if (current) setPrivacyError(reason(failure)) })
+    return () => { current = false; stop() }
+  }, [linkedId])
+
+  useEffect(() => {
+    if (!online) return
+    let latest = 0
     const gather = (): void => {
-      void window.perkos.knowledge.scopes().then(async all => {
+      const request = ++latest
+      void knowledge.scopes().then(async all => {
+        if (request !== latest) return
+        setScopes(all)
+        if (scope.kind !== 'global') return
         const projects = all.filter(item => item.kind === 'project')
-        const loaded = await Promise.all(projects.map(async item => ({ scope: item, notes: await window.perkos.knowledge.notes(item.id).catch(() => []) })))
-        setSatellites(loaded)
+        const loaded = await Promise.all(projects.map(async item => ({ scope: item, notes: await knowledge.notes(item.id).catch(() => []) })))
+        if (request === latest) setSatellites(loaded)
       }).catch(() => undefined)
     }
     gather()
-    return window.perkos.onEvent((event: CoreEvent) => {
-      if ((event.type === 'knowledge' && event.scopeId !== scope.id) || event.type === 'projects') gather()
+    const stop = window.perkos.onEvent((event: CoreEvent) => {
+      if (event.type === 'node/reset' && event.nodeId === linkedId) {
+        if (event.sharingChanged) {
+          setScopes(undefined)
+          setSatellites([])
+        }
+        gather()
+      }
+      const inner = event.type === 'node/event' && event.nodeId === linkedId ? event.event : linkedId === undefined ? event : undefined
+      if (inner?.type === 'projects' || (inner?.type === 'knowledge' && (linkedId !== undefined || inner.scopeId !== scope.id))) gather()
     })
-  }, [scope.id, scope.kind])
+    return () => { latest++; stop() }
+  }, [scope.id, scope.kind, knowledge, linkedId, online])
 
   useEffect(() => {
     if (open === undefined) return
@@ -148,15 +220,15 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
     scopeIds.delete(scope.id)
     if (scopeIds.size === 0) return
     let active = true
-    void window.perkos.knowledge.scopes().then(async all => {
+    void knowledge.scopes().then(async all => {
       const available = await Promise.all(all.filter(item => scopeIds.has(item.id)).map(async item => ({
         scope: item,
-        notes: await window.perkos.knowledge.notes(item.id).catch(() => []),
+        notes: await knowledge.notes(item.id).catch(() => []),
       })))
       if (active) setLinkedScopes({ note: open, scopes: available })
     }).catch((failure: unknown) => { if (active) setError(reason(failure)) })
     return () => { active = false }
-  }, [open, scope.id])
+  }, [open, scope.id, knowledge])
 
   const copy = async (): Promise<void> => {
     setError(undefined)
@@ -186,10 +258,16 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
   const suggestions = [...new Set([...categories.map(([category]) => category), ...SUGGESTED[scope.kind]])]
 
   const read = (note: KnowledgeNoteView): void => {
+    const request = ++noteRequest.current
     setError(undefined)
     setConfirmDelete(false)
     setAbout(false)
-    window.perkos.knowledge.read(note.scopeId, note.id).then(setOpen, (failure: unknown) => setError(reason(failure)))
+    knowledge.read(note.scopeId, note.id).then(full => {
+      if (request === noteRequest.current) setOpen(full.privacyLabel !== undefined || note.privacyLabel === undefined
+        ? full : { ...full, privacyLabel: note.privacyLabel })
+    }, (failure: unknown) => {
+      if (request === noteRequest.current) setError(reason(failure))
+    })
   }
   const save = (): void => {
     if (draft === undefined) return
@@ -227,6 +305,46 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
   const noteSource = open?.review === undefined ? sourceLabel(open?.source)
     : computer === undefined ? 'Previously synced · origin unknown' : `Synced from ${computer.name ?? computer.id}`
 
+  const privacyChip = (target: KnowledgePrivacyTarget, name: string, effective: KnowledgePrivacyLabel | undefined, assigned?: KnowledgePrivacyLabel) => {
+    const title = effective === undefined ? 'Unavailable' : PRIVACY[effective].title
+    const label = `Privacy for ${name}: ${title}`
+    if (readOnly || effective === undefined || assigned === undefined || privacy?.unreadable) {
+      return <span className="kn-privacy" data-label={effective} title={readOnly ? readOnlyReason : label} aria-describedby={readOnly ? reasonId : undefined}>{title}</span>
+    }
+    return <button type="button" className="kn-privacy" data-label={effective} aria-label={label} aria-haspopup="dialog" onClick={() => {
+      setPrivacyError(undefined)
+      setChoice({ target, name, effective, assigned })
+    }}>{title}<ChevronDown aria-hidden="true" /></button>
+  }
+  const scopeChip = (item: ScopeTitle) => {
+    const metadata = scopes?.find(each => each.id === item.id) ?? item
+    const assigned = privacy?.scopes[item.id] ?? DEFAULT_KNOWLEDGE_PRIVACY
+    const inherited = metadata.orgId === undefined ? undefined : privacy?.scopes[businessScope(metadata.orgId)]
+    const effective = linkedId !== undefined ? metadata.privacyLabel
+      : privacy?.unreadable ? 'private' : privacy === undefined || (item.kind === 'project' && scopes === undefined) ? undefined : strictestLabel([assigned, inherited])
+    return privacyChip({ kind: 'scope', id: item.id }, item.label, effective, assigned)
+  }
+  const noteChip = (note: KnowledgeNoteView) => {
+    const orgId = scopes?.find(each => each.id === note.scopeId)?.orgId
+    const effective = linkedId !== undefined ? note.privacyLabel
+      : privacy === undefined || (!privacy.unreadable && note.scopeId !== 'global' && scopes === undefined) ? undefined : noteLabel(privacy, note, orgId)
+    const assigned = privacy !== undefined && Object.hasOwn(privacy.notes, note.id) ? privacy.notes[note.id] : DEFAULT_KNOWLEDGE_PRIVACY
+    return privacyChip({ kind: 'note', id: note.id }, note.title, effective, assigned)
+  }
+  const changePrivacy = async (label: KnowledgePrivacyLabel): Promise<void> => {
+    if (choice === undefined || readOnly || savingPrivacy) return
+    setSavingPrivacy(true)
+    setPrivacyError(undefined)
+    try {
+      setPrivacy(await window.perkos.knowledge.setPrivacy(choice.target, label))
+      privacyDialog.current?.close()
+    } catch (failure) {
+      setPrivacyError(reason(failure))
+    } finally {
+      setSavingPrivacy(false)
+    }
+  }
+
   const chip = (category: string, count: number) => (
     <button
       key={category}
@@ -244,30 +362,51 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
     <div className={onBrowse === undefined ? 'kn' : 'kn home-knowledge'} data-compact={compact}>
       {onBrowse === undefined && <header className="kn-head">
         <div>
-          <h2>{scope.kind === 'global' ? 'Global knowledge' : `${scope.label} knowledge`}</h2>
+          <div className="kn-privacy-line"><h2>{scope.kind === 'global' ? 'Global knowledge' : `${scope.label} knowledge`}</h2>{scopeChip(scope)}</div>
           <p>{scope.kind === 'global'
-            ? 'What Sparky and every agent know across your businesses. Each agent reads it with every message.'
-            : 'What the team knows and decided here. Approved work lands in Learned, and the project\'s agents read it.'}</p>
+            ? 'What Sparky and your agents can draw on across your businesses.'
+            : 'What the team knows and decided here. Approved work lands in Learned.'}</p>
         </div>
         <div className="kn-actions">
           <div className="kn-mode" role="group" aria-label="Show as">
             <button type="button" aria-pressed={mode === 'brain'} onClick={() => setMode('brain')}><Network aria-hidden="true" />Brain</button>
             <button type="button" aria-pressed={mode === 'list'} onClick={() => setMode('list')}><List aria-hidden="true" />List</button>
           </div>
-          <button type="button" className="ghost icon-label" onClick={() => void window.perkos.knowledge.open(scope.id).catch((failure: unknown) => setError(reason(failure)))} title="Show the Markdown files in the file manager">
+          {linkedId === undefined && <button type="button" className="ghost icon-label" onClick={() => void window.perkos.knowledge.open(scope.id).catch((failure: unknown) => setError(reason(failure)))} title="Show the Markdown files in the file manager">
             <FolderOpen aria-hidden="true" />Show folder
-          </button>
+          </button>}
           {/* The handbook is about the app, the same for every business: it sits with the Global knowledge. */}
           {scope.kind === 'global' && (
             <button type="button" className="ghost icon-label" aria-pressed={about} onClick={() => setAbout(shown => !shown)} title="What Sparky is told about this app">
               <Info aria-hidden="true" />About PerkOS
             </button>
           )}
-          <button type="button" className="primary icon-label" onClick={() => { setOpen(undefined); setAbout(false); setDraft(writing => writing ?? { title: '', category: filter ?? '', body: '' }) }}>
+          {linkedId === undefined && <button type="button" className="primary icon-label" onClick={() => { setOpen(undefined); setAbout(false); setDraft(writing => writing ?? { title: '', category: filter ?? '', body: '' }) }}>
             <Plus aria-hidden="true" />New note
-          </button>
+          </button>}
         </div>
       </header>}
+      {onBrowse !== undefined && <div className="kn-privacy-line">Global knowledge {scopeChip(scope)}</div>}
+      {readOnly && <p className="kn-privacy-reason" id={reasonId}>{readOnlyReason}</p>}
+      {choice !== undefined && !readOnly && (
+        <dialog ref={element => { privacyDialog.current = element; if (element && !element.open) element.showModal() }}
+          className="dialog kn-privacy-dialog" aria-labelledby={privacyTitle} onClose={() => setChoice(undefined)}
+          onCancel={event => { if (savingPrivacy) event.preventDefault() }}>
+          <h2 id={privacyTitle}>Privacy for {choice.name}</h2>
+          {choice.assigned !== choice.effective && <p className="dialog-lead">An enclosing scope requires {PRIVACY[choice.effective].title}.</p>}
+          <div className="kn-privacy-options">
+            {(['private', 'trusted', 'open'] as const).map(label => (
+              <button key={label} type="button" className="ghost" aria-pressed={choice.assigned === label} disabled={savingPrivacy} onClick={() => void changePrivacy(label)}>
+                <span>{PRIVACY[label].title}</span><small>{PRIVACY[label].detail}</small>
+              </button>
+            ))}
+          </div>
+          {privacyError !== undefined && <p className="error-line" role="alert">{privacyError}</p>}
+          <div className="dialog-actions"><button type="button" className="ghost" disabled={savingPrivacy} onClick={() => privacyDialog.current?.close()}>Cancel</button></div>
+        </dialog>
+      )}
+      {choice === undefined && privacyError !== undefined && <p className="error-line kn-error" role="alert">{privacyError}</p>}
+      {privacy?.unreadable && <p className="error-line kn-error" role="alert">Privacy settings could not be read. Knowledge is treated as Private.</p>}
       {error !== undefined && <p className="error-line kn-error" role="alert">{error}</p>}
 
       {/* About PerkOS shows over whatever is open and gives it back: a note being written is not thrown away. */}
@@ -310,7 +449,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
           <article className="kn-note" style={{ '--hue': categoryHue(open.category) } as CSSProperties}>
             <button type="button" className="kn-back" onClick={() => setOpen(undefined)}><ArrowLeft aria-hidden="true" />{onBrowse === undefined ? 'All notes' : 'Back to summary'}</button>
             <span className="kn-note-category"><i aria-hidden="true" />{open.category}</span>
-            <h3>{open.title}</h3>
+            <div className="kn-privacy-line"><h3>{open.title}</h3>{noteChip(open)}</div>
             <p className="kn-note-meta">{noteSource} · {ago(open.updatedAt)} · <code>{open.path}</code></p>
             {open.scopeId === 'global' && privacy !== undefined && noteLabel(privacy, open) === 'private' &&
               <p className="kn-note-meta">Private · Stays on this computer.</p>}
@@ -332,19 +471,20 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
                   <h4>{heading}</h4>
                   <ul className="kn-list">
                     {targets.map(({ note, label }) => (
-                      <li key={`${note.scopeId}:${note.id}`} style={{ '--hue': categoryHue(note.category) } as CSSProperties}>
+                      <li className="kn-privacy-row" key={`${note.scopeId}:${note.id}`} style={{ '--hue': categoryHue(note.category) } as CSSProperties}>
                         <button type="button" className="kn-row" onClick={() => read(note)}>
                           <i aria-hidden="true" />
                           <span className="kn-row-title">{note.title}</span>
                           {label !== undefined && <span className="kn-row-meta">{label}</span>}
                         </button>
+                        {noteChip(note)}
                       </li>
                     ))}
                   </ul>
                 </section>
               )
             })}
-            <footer className="kn-note-actions">
+            {linkedId === undefined && <footer className="kn-note-actions">
               {pendingRevision !== undefined && !onDevice && <button type="button" className="primary" disabled={accepting} onClick={() => void accept(open, pendingRevision)}>Accept note</button>}
               <button type="button" className="ghost icon-label" onClick={() => setDraft({ id: open.id, title: open.title, category: open.category, body: open.body })}><PencilLine aria-hidden="true" />Edit</button>
               {confirmDelete
@@ -356,13 +496,13 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
                   </span>
                 )
                 : <button type="button" className="ghost icon-label" onClick={() => setConfirmDelete(true)}><Trash2 aria-hidden="true" />Delete</button>}
-            </footer>
+            </footer>}
           </article>
         )
         : onBrowse !== undefined
         ? notes === undefined
           ? error === undefined && <p className="kn-empty">Loading…</p>
-          : <KnowledgeSummary notes={notes} projects={satellites} onNote={read} formatUpdated={ago} />
+          : <KnowledgeSummary notes={notes} projects={satellites} onNote={read} formatUpdated={ago} scopeChip={scopeChip} noteChip={noteChip} />
         : mode === 'brain' && notes !== undefined && (notes.length > 0 || satellites.length > 0)
         ? (
           <div className="kn-brain">
@@ -402,16 +542,17 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
               )}
               <ol className="kn-facts">
                 {shown.slice(0, 40).map(note => (
-                  <li key={note.id} style={{ '--hue': categoryHue(note.category) } as CSSProperties}>
-                    <button type="button" onClick={() => read(note)}>
+                  <li className="kn-privacy-row" key={note.id} style={{ '--hue': categoryHue(note.category) } as CSSProperties}>
+                    <button type="button" className="kn-fact-row" onClick={() => read(note)}>
                       <span className="kn-fact">{note.excerpt === '' ? note.title : note.excerpt}</span>
                       <span className="kn-fact-kind"><i aria-hidden="true" />{note.category} · {note.title}{note.review?.pendingRevision !== undefined && ' · Awaiting acceptance'}</span>
                     </button>
+                    {noteChip(note)}
                   </li>
                 ))}
                 {notes.length === 0 && <li className="kn-facts-empty">No notes in this scope yet. The projects around keep their own.</li>}
               </ol>
-              {exported !== undefined
+              {linkedId === undefined && (exported !== undefined
                 ? (
                   <div className="kn-export">
                     <span>Copy it from here:</span>
@@ -423,13 +564,13 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
                   <button type="button" className="primary kn-copy" onClick={() => void copy()} disabled={notes.length === 0} title="The whole brain as one Markdown text, for an agent anywhere">
                     {copied ? <><Check aria-hidden="true" />Copied</> : <><Copy aria-hidden="true" />Copy brain for your agent</>}
                   </button>
-                )}
+                ))}
             </aside>}
           </div>
         )
         : (
           <div className="kn-scroll">
-            {lead}
+            {lead?.(scopes ?? [], scopeChip)}
             {notes === undefined
               ? <p className="kn-empty">Loading…</p>
               : notes.length === 0
@@ -449,7 +590,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
                   </div>
                   <ul className="kn-list">
                     {shown.map((note, index) => (
-                      <li key={note.id} style={{ '--hue': categoryHue(note.category), animationDelay: `${Math.min(index, 12) * 25}ms` } as CSSProperties}>
+                      <li className="kn-privacy-row" key={note.id} style={{ '--hue': categoryHue(note.category), animationDelay: `${Math.min(index, 12) * 25}ms` } as CSSProperties}>
                         <button type="button" className="kn-row" onClick={() => read(note)}>
                           <i aria-hidden="true" />
                           <span className="kn-row-text">
@@ -458,6 +599,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
                           </span>
                           <span className="kn-row-meta">{note.category} · {note.review?.pendingRevision === undefined ? ago(note.updatedAt) : 'Awaiting acceptance'}</span>
                         </button>
+                        {noteChip(note)}
                       </li>
                     ))}
                   </ul>
