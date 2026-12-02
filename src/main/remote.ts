@@ -1457,7 +1457,7 @@ export class RemoteAccess {
   private ownedJoined(id: string, name: string, key: PublicJwk, askedBy?: { id: string; name: string }): void {
     this.ctx.get('log')?.write('info', 'link.approved', { data: { id, fingerprint: nodeFingerprint(key), approvedBy: this.permissionGiver(),
       ...(askedBy === undefined ? {} : { askedBy: { id: askedBy.id, name: cleanComputerName(askedBy.name) || 'A linked computer' } }) } })
-    this.ctx.emit('link/joined', { type: 'link/joined', id, name })
+    this.ctx.get('nodes')?.noticeJoin(id, name)
   }
 
   /** Take back a computer just let in, when the other side did not keep the link. A link that has connected stays. */
@@ -1488,7 +1488,10 @@ export class RemoteAccess {
     const grant = removed?.permission
     if (removed?.nodeId !== undefined && removed.key !== undefined) this.lending.endLink(removed.key, 'lent')
     writeJson(this.devicesFile, devices.filter(device => device.id !== deviceId))
-    if (!keepIntroduction && removed?.nodeId !== undefined) this.forgetIntroduction(removed.key)
+    if (removed?.nodeId !== undefined) {
+      this.ctx.get('nodes')?.forgetJoin(removed.nodeId)
+      if (!keepIntroduction) this.forgetIntroduction(removed.key)
+    }
     for (const [key, each] of this.tickets) if (each.deviceId === deviceId) this.tickets.delete(key)
     this.proofs.delete(deviceId)
     if (removed?.mcp === true) {

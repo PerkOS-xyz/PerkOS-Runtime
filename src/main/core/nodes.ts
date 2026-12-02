@@ -438,6 +438,7 @@ export class Nodes extends Service {
   encryptionKey?: EncryptionPublicJwk
   private readonly links = new Map<string, NodeLink>()
   private readonly seenJoins = new Set<string>()
+  private readonly joinedPeers = new Set<string>()
   private readonly waiting = new Map<string, { url: string; channel: LinkChannel; key: PublicJwk; expiresAt: number; accountId?: string; tlsPort?: number }>()
   private readonly adopting = new Set<string>()
   /** Each linked computer's last replacement key that was journaled, so both directions of a link write it once. */
@@ -732,12 +733,27 @@ export class Nodes extends Service {
 
   receiveJoin(id: unknown, name: unknown): boolean {
     if (typeof id !== 'string' || !/^[\w-]{1,64}$/.test(id) || typeof name !== 'string' || name.length > 80) return false
-    if (!this.seenJoins.has(id)) {
+    this.noticeJoin(id, cleanComputerName(name) || 'A computer', false)
+    return true
+  }
+
+  /** Direct joins stay seen until the link ends, even when the announcement cache fills. */
+  noticeJoin(id: string, name: string, direct = true): void {
+    const seen = this.joinedPeers.has(id) || this.seenJoins.has(id)
+    if (direct) {
+      this.joinedPeers.add(id)
+      this.seenJoins.delete(id)
+    } else if (!seen) {
       if (this.seenJoins.size >= 256) this.seenJoins.delete(this.seenJoins.values().next().value!)
       this.seenJoins.add(id)
-      this.ctx.emit('link/joined', { type: 'link/joined', id, name: cleanComputerName(name) || 'A computer' })
     }
-    return true
+    if (!seen) this.ctx.emit('link/joined', { type: 'link/joined', id, name })
+  }
+
+  forgetJoin(id: string): void {
+    if (this.hasOutgoingLink(id) || ownedListeners.get(this.ctx.root)?.has(id) === true) return
+    this.joinedPeers.delete(id)
+    this.seenJoins.delete(id)
   }
 
   private changed(): void {
@@ -1349,7 +1365,7 @@ export class Nodes extends Service {
       data: { id, fingerprint: nodeFingerprint(offered), approvedBy: this.ctx.get('profile')?.get().name ?? 'This computer’s person',
         ...(from === undefined ? {} : { askedBy: { id: from.id, name: cleanComputerName(from.name) || 'A linked computer' } }) },
     })
-    this.ctx.emit('link/joined', { type: 'link/joined', id, name })
+    this.noticeJoin(id, name)
     const view = this.list().find(each => each.id === id)
     if (view === undefined) throw new Error('That computer did not finish the link. Try again.')
     return view
@@ -1432,6 +1448,7 @@ export class Nodes extends Service {
     this.taskCallRetries.delete(nodeId)
     this.again.delete(nodeId)
     this.save(this.linked().filter(each => each.id !== nodeId))
+    this.forgetJoin(nodeId)
     rmSync(this.folder(nodeId), { recursive: true, force: true })
     this.ctx.emit('roster/reviewCapability')
     this.changed()
