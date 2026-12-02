@@ -10,6 +10,7 @@ import { app, type BrowserWindow, dialog, ipcMain, shell } from 'electron'
 import type { CoreEvent } from '../shared/contract'
 import { createApi, NOT_FROM_A_DEVICE, type Handler } from './api'
 import type { AppWindows } from './app-windows'
+import { PRIVATE_EXIT_WARNING } from './core/knowledge-keys'
 import { countWindowEvent, timed } from './core/perf'
 import { forwardEvents } from './events'
 import { showNotice } from './notify'
@@ -33,8 +34,9 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const api = createApi(ctx, {
     local: true,
     confirmPrivateKnowledge: async warning => (await dialog.showMessageBox(dialogWindow(), {
-      type: 'warning', message: 'Make this knowledge scope Private?', detail: warning,
-      buttons: ['Cancel', 'Make Private'], defaultId: 0, cancelId: 0,
+      type: 'warning', detail: warning,
+      message: warning === PRIVATE_EXIT_WARNING ? 'Turn off Private for this knowledge scope?' : 'Make this knowledge scope Private?',
+      buttons: ['Cancel', warning === PRIVATE_EXIT_WARNING ? 'Turn Off Private' : 'Make Private'], defaultId: 0, cancelId: 0,
     })).response === 1,
     saveAudit: async (name, json) => {
       const picked = await dialog.showSaveDialog(dialogWindow(), { title: 'Export audit trail', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })

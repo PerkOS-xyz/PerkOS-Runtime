@@ -8,6 +8,8 @@ import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { hashOf, Knowledge, syncPath } from '../src/main/core/knowledge'
+import { isEncryptedNote } from '../src/main/core/knowledge-crypto'
+import { knowledgeScopeKeyRef, setKnowledgeScopePrivacy } from '../src/main/core/knowledge-keys'
 import { PRIVATE_SCOPE_SYNC_VERSION, pendingPrivateRemovals } from '../src/main/core/knowledge-privacy'
 import { KnowledgeSync, pruneKnowledgeSyncObjects } from '../src/main/core/knowledge-sync'
 import { KNOWLEDGE_LABELS_VERSION, mergeNote, planSync, type SyncEntry } from '../src/main/core/knowledge/sync'
@@ -66,7 +68,8 @@ const machines: Machine[] = []
 async function machine(serve: boolean, useSocket = true): Promise<Machine> {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-ksync-'))
   const ctx = new Context()
-  await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+  const { available, encrypt, decrypt } = fileBox(dataDir)
+  await ctx.plugin(Secrets, { dataDir, box: { available, encrypt, decrypt } })
   await ctx.plugin(Nodes, { dataDir, link: { retryMinMs: 40, retryMaxMs: 150, silenceMs: 2000 } })
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
@@ -100,10 +103,9 @@ async function pair(laptopServes = false): Promise<{ laptop: Machine; home: Mach
 }
 
 /** Exercise dispatch and link filtering with isolated runtimes and an in-process transport. */
-async function inProcessPair() {
+async function inProcessPair(ownerInitiates = false) {
   const [laptop, home] = await Promise.all([machine(false, false), machine(false, false)])
-  const laptopId = 'fixture-a'
-  const homeId = 'fixture-b'
+  const [laptopId, homeId] = ownerInitiates ? ['fixture-b', 'fixture-a'] : ['fixture-a', 'fixture-b']
   const full: LinkPermission = { agents: 'all', projects: 'all', may: [...LINK_ACTIONS], givenAt: Date.now(), givenBy: 'fixture', completed: 0 }
   let homeGrant = full
   const wire = (from: Machine, id: string, to: Machine, peer: string, permission: () => LinkPermission, incoming: () => LinkPermission) => {
@@ -221,6 +223,71 @@ describe('bounded Private project repair (in-process links)', () => {
     expect(pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)).toEqual([current])
   })
 
+  it('syncs and merges Private changes with a chosen computer while encrypting the owner’s files and merge base', async () => {
+    const { laptop, home, laptopId, homeId } = await inProcessPair(true)
+    const scope = fixtureProject(home, laptop)
+    const knowledge = home.ctx.knowledge
+    const original = { title: 'Orchard plans', body: 'Intro.\n\nMiddle.\n\nEnd.' }
+    const note = knowledge.write(scope, original)
+    const notePath = join(knowledge.dir, note.path)
+    const approval = { surface: 'serve', confirm: () => true } as const
+    await setKnowledgeScopePrivacy(home.ctx, scope, 'private', approval)
+    await home.ctx.knowledgeSync.sync(laptopId)
+    expect(titles(laptop, scope)).toEqual([])
+    desktop(home)['knowledge.setPrivateSync']?.(scope, [laptopId])
+    await home.ctx.knowledgeSync.sync(laptopId)
+    expect(bodyOf(laptop, scope, note.title)).toBe(original.body + '\n')
+    const receivedPath = join(laptop.ctx.knowledge.dir, laptop.ctx.knowledge.read(scope, note.id).path)
+    const sealed = readFileSync(receivedPath, 'utf8')
+    expect(isEncryptedNote(sealed)).toBe(true)
+    expect(sealed).not.toContain(original.body)
+    expect(laptop.ctx.secrets.has(knowledgeScopeKeyRef(scope))).toBe(true)
+    expect(laptop.ctx.knowledge.privateSyncPolicy(scope, homeId, true, { mode: 'chosen', offer: 1 }).visible(note.id)).toBe(true)
+    const [revision] = knowledge.syncRead(scope, [note.id])
+    const hash = hashOf(revision!.content)
+    const base = join(knowledge.syncDir, 'private-history', hashOf(laptopId), encodeURIComponent(scope), hash.slice(0, 2), hash)
+    expect(isEncryptedNote(readFileSync(base, 'utf8'))).toBe(true)
+    expect(isEncryptedNote(readFileSync(notePath, 'utf8'))).toBe(true)
+
+    knowledge.write(scope, { ...original, id: note.id, body: original.body.replace('Intro.', 'New introduction.') })
+    laptop.ctx.knowledge.write(scope, { ...original, id: note.id, body: original.body.replace('End.', 'New ending.') })
+    await home.ctx.knowledgeSync.sync(laptopId)
+    const merged = 'New introduction.\n\nMiddle.\n\nNew ending.\n'
+    expect(knowledge.read(scope, note.id).body).toBe(merged)
+    expect(laptop.ctx.knowledge.read(scope, note.id).body).toBe(merged)
+    expect(isEncryptedNote(readFileSync(notePath, 'utf8'))).toBe(true)
+    expect(isEncryptedNote(readFileSync(receivedPath, 'utf8'))).toBe(true)
+    await setKnowledgeScopePrivacy(home.ctx, scope, 'open', approval)
+    expect(readFileSync(base, 'utf8')).toBe(revision!.content)
+    expect(readFileSync(notePath, 'utf8')).toContain(merged)
+  })
+
+  it.each([true, false])('rejects a first Private copy without a keychain and retries encrypted (owner initiates: %s)', async ownerInitiates => {
+    const { laptop, home, laptopId, homeId } = await inProcessPair(ownerInitiates)
+    const scope = fixtureProject(home, laptop)
+    const note = home.ctx.knowledge.write(scope, { title: 'First copy', body: 'Keep this revision encrypted.' })
+    await setKnowledgeScopePrivacy(home.ctx, scope, 'private', { surface: 'serve', confirm: () => true })
+    desktop(home)['knowledge.setPrivateSync']?.(scope, [laptopId])
+    const [revision] = home.ctx.knowledge.syncRead(scope, [note.id])
+    const hash = hashOf(revision!.content)
+    const [initiator, peer] = ownerInitiates ? [home, laptopId] : [laptop, homeId]
+    const history = join(initiator.ctx.knowledge.syncDir, 'private-history', hashOf(peer), encodeURIComponent(scope))
+    const keychain = vi.spyOn(laptop.ctx.secrets, 'available').mockResolvedValue(false)
+    await expect(initiator.ctx.knowledgeSync.sync(peer)).rejects.toThrow('no system keychain')
+    expect(laptop.ctx.secrets.has(knowledgeScopeKeyRef(scope))).toBe(false)
+    expect(laptop.ctx.knowledge.privacy().scopes[scope]).toBeUndefined()
+    expect(laptop.ctx.knowledge.privateScopeSync(scope).copies).toEqual({})
+    expect(existsSync(join(laptop.ctx.knowledge.dir, note.path))).toBe(false)
+    expect(existsSync(history)).toBe(false)
+
+    keychain.mockRestore()
+    await initiator.ctx.knowledgeSync.sync(peer)
+    const received = laptop.ctx.knowledge.read(scope, note.id)
+    expect(received.body).toBe('Keep this revision encrypted.\n')
+    expect(isEncryptedNote(readFileSync(join(laptop.ctx.knowledge.dir, received.path), 'utf8'))).toBe(true)
+    expect(isEncryptedNote(readFileSync(join(history, hash.slice(0, 2), hash), 'utf8'))).toBe(true)
+  })
+
   it('queues a selection after claim, retries a lost acknowledgement, and rejects old work after reauthorization', async () => {
     const { laptop, home, laptopId, homeId, laptopLink } = await inProcessPair()
     const scope = fixtureProject(home, laptop)
@@ -281,12 +348,12 @@ describe('bounded Private project repair (in-process links)', () => {
     await sync()
     const shared = object(join(syncDir, 'objects'), oldHash)
     expect(readFileSync(shared, 'utf8')).toContain('Older revision.')
-    expect(readFileSync(object(privateObjects, oldHash), 'utf8')).toContain('Older revision.')
+    expect(isEncryptedNote(readFileSync(object(privateObjects, oldHash), 'utf8'))).toBe(true)
 
     home.ctx.knowledge.write(scope, { ...draft, body: 'Current private revision.' }, 'person', timestamp + 1000)
     const newHash = latestHash()
     await sync()
-    expect(readFileSync(object(privateObjects, newHash), 'utf8')).toContain('Current private revision.')
+    expect(isEncryptedNote(readFileSync(object(privateObjects, newHash), 'utf8'))).toBe(true)
     expect(existsSync(object(join(syncDir, 'objects'), newHash))).toBe(false)
 
     select([])
@@ -834,6 +901,34 @@ describe('knowledge between two nodes', () => {
     expect(titles(laptop, 'global')).toEqual(['Home open', 'Laptop open', 'Laptop private', 'Previously shared'])
     expect(bodyOf(home, 'global', shared.title)).toBe('Old text.\n')
     expect(titles(laptop, scope)).toEqual([])
+  })
+
+  it('retires the newly Private scope’s Open history while keeping objects referenced by other scopes or notes', async () => {
+    const { laptop, home, homeId } = await inProcessPair()
+    const scope = fixtureProject(laptop, home)
+    const { knowledge, knowledgeSync } = laptop.ctx
+    const notes = ['Only here', 'Shared by scope', 'Shared by review'].map(title =>
+      knowledge.write(scope, { title, body: title + ' in Open history.' }))
+    await knowledgeSync.sync(homeId)
+    const [only, sharedScope, sharedReview] = knowledge.syncEntries(scope).entries
+    const dir = knowledge.syncDir
+    const baseDir = join(dir, 'peers', homeId)
+    const base = join(baseDir, scope.replace(':', '-') + '.json')
+    const objects = [only!, sharedScope!, sharedReview!].map(({ hash }) => join(dir, 'objects', hash.slice(0, 2), hash))
+    expect(objects.every(path => existsSync(path))).toBe(true)
+    expect(existsSync(base)).toBe(true)
+    writeFileSync(join(baseDir, 'global.json'), JSON.stringify({ other: sharedScope }))
+    const reviews = join(dir, 'reviews')
+    const reviewFixture = ({ id, path, hash }: SyncEntry) => JSON.stringify({ [id]: { received: { path, hash } } })
+    writeFileSync(join(reviews, hashOf('global') + '.json'), reviewFixture(sharedReview!))
+    writeFileSync(join(reviews, hashOf(scope) + '.json'), reviewFixture(only!))
+
+    await setKnowledgeScopePrivacy(laptop.ctx, scope, 'private', { surface: 'serve', confirm: () => true })
+
+    expect(existsSync(base)).toBe(false)
+    expect(existsSync(join(reviews, hashOf(scope) + '.json'))).toBe(false)
+    expect(objects.map(path => existsSync(path))).toEqual([false, true, true])
+    expect(notes.every(note => isEncryptedNote(readFileSync(join(knowledge.dir, note.path), 'utf8')))).toBe(true)
   })
 
   it('keeps the old object through an in-flight sync and an unconfirmed update', async () => {

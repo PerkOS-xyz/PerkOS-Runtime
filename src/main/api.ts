@@ -78,7 +78,7 @@ import { plainFolderReason, type RouterStatus } from '../shared/routing'
 import { AT_THE_COMPUTER } from './plugins/desks'
 import { isLinkedRequestId } from '../shared/linked-timeout'
 import { isPrivacyLabel } from '../shared/knowledge-privacy'
-import { setKnowledgeScopePrivacy } from './core/knowledge-keys'
+import { protectKnowledgeScope, setKnowledgeScopePrivacy } from './core/knowledge-keys'
 
 /** Only the linked transport can attach an authenticated delivery ID to a send-back. */
 export const LINKED_SEND_BACK = Symbol('linked send-back')
@@ -2341,7 +2341,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         && !(access?.mode === 'chosen' && chosen?.mode === 'copy')) return
       if (receiveOffer !== undefined && ctx.knowledge.syncPolicy(scopeId).scopeLabel !== 'private'
         && labels?.scopeLabel !== 'private') throw new Error('Private scope sharing requires a Private label.')
-      ctx.knowledge.syncApply(scopeId, (Array.isArray(changes) ? changes : []).flatMap(change => {
+      const apply = (current: typeof policy) => ctx.knowledge.syncApply(scopeId, (Array.isArray(changes) ? changes : []).flatMap(change => {
         const id = field(change, 'id')
         if (typeof id !== 'string') return []
         const path = field(change, 'path')
@@ -2349,8 +2349,13 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         const noteLabel = labels === undefined ? undefined : readSyncLabel(field(change, 'noteLabel'))
         return [{ id, ...(typeof path === 'string' ? { path } : {}), ...(typeof content === 'string' ? { content } : {}),
           ...(field(change, 'deleted') === true ? { deleted: true } : {}), ...(noteLabel === undefined ? {} : { noteLabel }) }]
-      }), { id: peer, ...(name === undefined ? {} : { name }) }, labels, policy === undefined ? undefined
-        : { visible: policy.visible, receiveOffer })
+      }), { id: peer, ...(name === undefined ? {} : { name }) }, labels, current === undefined ? undefined
+        : { visible: current.visible, receiveOffer })
+      if (access?.mode !== 'copy' && access?.mode !== 'chosen') return apply(policy)
+      return protectKnowledgeScope(ctx, scopeId).then(() => {
+        const current = knowledgeSyncPolicy(scopeId, mode)
+        if (current?.access.mode === access.mode && current.access.offer === access.offer) apply(current)
+      })
     },
     'knowledge.sync.now': async () => {
       linkedOnly()

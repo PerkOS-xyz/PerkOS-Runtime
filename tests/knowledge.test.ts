@@ -6,7 +6,10 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { fileBox } from '../src/main/core/file-box'
 import { hashOf, Knowledge } from '../src/main/core/knowledge'
+import { isEncryptedNote } from '../src/main/core/knowledge-crypto'
+import { knowledgeScopeKeyRef, setKnowledgeScopePrivacy } from '../src/main/core/knowledge-keys'
 import * as sanitization from '../src/main/core/knowledge-sanitize'
 import { excerptOf, fileTitle, formatNote, looksSecret, parseNote } from '../src/main/core/knowledge/note'
 import { Orgs } from '../src/main/core/orgs'
@@ -17,6 +20,7 @@ import { workContext } from '../src/main/core/work'
 import { Log } from '../src/main/core/log'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes, setTrustedRoute } from '../src/main/core/runtimes'
+import { Secrets } from '../src/main/core/secrets'
 import { forOthers, forwardEvents } from '../src/main/events'
 
 vi.mock('node:fs', async importOriginal => {
@@ -45,6 +49,7 @@ beforeEach(async () => {
 
 async function startKnowledge(): Promise<void> {
   ctx = new Context()
+  await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
   await ctx.plugin(Runtimes)
@@ -57,6 +62,93 @@ async function startKnowledge(): Promise<void> {
 afterEach(async () => {
   await ctx.fiber.dispose()
   rmSync(dataDir, { recursive: true, force: true })
+})
+
+const approveInConsole = { surface: 'serve', confirm: () => true } as const
+
+it('encrypts existing and newly written notes, including frontmatter, and keeps them searchable', async () => {
+  const legacyPath = join(ctx.knowledge.path('global'), 'Manual.md')
+  writeFileSync(legacyPath, '---\ntags: autumn\n---\nA harvest schedule.\n')
+  const [legacy] = ctx.knowledge.notes('global')
+  await setKnowledgeScopePrivacy(ctx, 'global', 'private', approveInConsole)
+  const sealedLegacy = readFileSync(legacyPath, 'utf8')
+  expect(isEncryptedNote(sealedLegacy)).toBe(true)
+  expect(sealedLegacy).not.toContain('tags: autumn')
+  expect(sealedLegacy).not.toContain('A harvest schedule.')
+  expect(ctx.knowledge.read('global', legacy!.id).body).toBe('A harvest schedule.\n')
+  expect(ctx.knowledge.search('global', 'harvest').map(note => note.id)).toContain(legacy!.id)
+
+  const first = ctx.knowledge.write('global', { title: 'Archive', body: 'Confidential first revision.' })
+  const second = ctx.knowledge.write('global', { title: 'Record', body: 'Confidential second revision.' })
+  const updated = ctx.knowledge.write('global', { id: first.id, title: 'Renamed archive', body: 'Confidential edited revision.' })
+  const source = join(vault, updated.path)
+  const destination = join(vault, second.path)
+  const sealed = readFileSync(source, 'utf8')
+  expect(isEncryptedNote(sealed)).toBe(true)
+  expect(sealed).not.toContain('Confidential edited revision.')
+  expect(ctx.knowledge.read('global', first.id).body).toBe('Confidential edited revision.\n')
+  expect(isEncryptedNote(readFileSync(destination, 'utf8'))).toBe(true)
+  renameSync(source, destination)
+  expect(() => ctx.knowledge.read('global', second.id)).toThrow('That note is gone')
+  writeFileSync(destination, sealed.replace(JSON.stringify(first.id), JSON.stringify(second.id)))
+  expect(() => ctx.knowledge.noteFile('global', destination, { id: second.id })).toThrow('could not be authenticated')
+})
+
+it('preserves legacy frontmatter and restores trashed notes even after the scope folder is renamed', async () => {
+  const standard = ctx.knowledge.path('global')
+  const legacyTrash = join(vault, '.trash', 'Global', 'Old editor note.md')
+  mkdirSync(dirname(legacyTrash), { recursive: true })
+  writeFileSync(legacyTrash, 'Plain text from an older trash folder.\n')
+  const folder = join(vault, 'Custom scope name')
+  renameSync(standard, folder)
+  const legacy = '---\r\ntags:\r\n  - harvest\r\n# Keep this comment\r\n---\r\nContent.\r\n'
+  writeFileSync(join(folder, 'Legacy.md'), legacy)
+  const note = ctx.knowledge.write('global', { title: 'Old note', body: 'Trashed content.' })
+  const trashFile = join(vault, '.trash', note.path)
+  ctx.knowledge.remove('global', note.id)
+  const original = readFileSync(trashFile, 'utf8')
+  const renamed = join(vault, 'Renamed scope')
+  renameSync(folder, renamed)
+  await setKnowledgeScopePrivacy(ctx, 'global', 'private', approveInConsole)
+  expect(isEncryptedNote(readFileSync(trashFile, 'utf8'))).toBe(true)
+  expect(isEncryptedNote(readFileSync(legacyTrash, 'utf8'))).toBe(true)
+  expect(readFileSync(trashFile, 'utf8')).not.toContain('Trashed content.')
+  expect(readFileSync(legacyTrash, 'utf8')).not.toContain('Plain text from an older trash folder.')
+  await setKnowledgeScopePrivacy(ctx, 'global', 'open', approveInConsole)
+  expect(readFileSync(trashFile, 'utf8')).toBe(original)
+  const restored = readFileSync(join(renamed, 'Legacy.md'), 'utf8')
+  expect(restored.replace(/^perkos-id: [\w-]+\r\n/m, '')).toBe(legacy)
+})
+
+it.each(['encrypting', 'decrypting'] as const)('resumes an interrupted %s migration on startup', async direction => {
+  const { renameSync: rename } = await vi.importActual<typeof import('node:fs')>('node:fs')
+  const first = ctx.knowledge.write('global', { title: 'First', body: 'First migration fixture.' })
+  const second = ctx.knowledge.write('global', { title: 'Second', body: 'Second migration fixture.' })
+  const paths = [first, second].map(note => join(vault, note.path))
+  const original = paths.map(path => readFileSync(path, 'utf8'))
+  const entering = direction === 'encrypting'
+  if (!entering) await setKnowledgeScopePrivacy(ctx, 'global', 'private', approveInConsole)
+  let rewritten = 0
+  vi.mocked(renameSync).mockImplementation((from, to) => {
+    if (paths.includes(String(to)) && rewritten++ === 1) throw new Error('Interrupted migration fixture.')
+    rename(from, to)
+  })
+  await expect(setKnowledgeScopePrivacy(ctx, 'global', entering ? 'private' : 'trusted', approveInConsole))
+    .rejects.toThrow('Interrupted migration fixture.')
+  expect(paths.map(path => isEncryptedNote(readFileSync(path, 'utf8'))).sort()).toEqual([false, true])
+  const ref = knowledgeScopeKeyRef('global')
+  expect(JSON.parse((await ctx.secrets.get(ref))!).files).toBe(direction)
+  expect(ctx.knowledge.privacy().scopes.global).toBe('private')
+  expect(ctx.knowledge.read('global', first.id).body).toBe('First migration fixture.\n')
+  vi.mocked(renameSync).mockImplementation(rename)
+  await ctx.fiber.dispose()
+  await startKnowledge()
+  expect(ctx.knowledge.privacy().scopes.global).toBe(entering ? 'private' : 'trusted')
+  expect(ctx.secrets.has(ref)).toBe(entering)
+  expect(ctx.knowledge.read('global', second.id).body).toBe('Second migration fixture.\n')
+  const restored = paths.map(path => readFileSync(path, 'utf8'))
+  if (entering) expect(restored.every(isEncryptedNote)).toBe(true)
+  else expect(restored).toEqual(original)
 })
 
 describe('notes as Markdown files', () => {
