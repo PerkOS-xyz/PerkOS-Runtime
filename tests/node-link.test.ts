@@ -1,3 +1,4 @@
+import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
@@ -5,11 +6,13 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { WebSocketServer } from 'ws'
+import { WebSocket, WebSocketServer } from 'ws'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
 import { LINK_ACTIONS, type CoreEvent, type LinkPermission } from '../src/shared/contract'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
-import { NodeLink } from '../src/main/core/node-link'
+import { LINK_RENEW_CALL, NodeLink } from '../src/main/core/node-link'
+import { NodeKey, readLinkSecret } from '../src/main/core/node-key'
+import { pinnedPost, PinnedLinkAgent } from '../src/main/core/link-tls'
 import { writeJson } from '../src/main/core/store'
 import { Log } from '../src/main/core/log'
 import { fileBox } from '../src/main/core/file-box'
@@ -293,6 +296,92 @@ describe('the link to another computer', () => {
   })
 })
 
+it('continues startup past unreadable link credentials and uses the active credentials when only a proposal is damaged', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-unreadable-link-'))
+  const active = randomBytes(32).toString('base64url')
+  const other = await otherComputer(true, active)
+  const ctx = new Context()
+  try {
+    const activeKey = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+    const proposal = { challenge: randomBytes(24).toString('base64url'), key: {}, proof: 'Unreadable fixture proposal' }
+    const secret = NodeKey.linkSecret({ token: active, key: activeKey })
+    const recovered = readLinkSecret(JSON.stringify({ ...JSON.parse(secret), proposal }))
+    expect(recovered.token).toBe(active)
+    expect(recovered.key?.thumbprint).toBe(activeKey.thumbprint)
+    expect(recovered.proposal).toBeUndefined()
+
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.secrets.set('node/unreadable', '{"token":"unreadable fixture credential"')
+    await ctx.secrets.set('node/active', JSON.stringify({ token: active, proposal }))
+    writeJson(join(dataDir, 'nodes.json'), [
+      { id: 'unreadable', name: 'Unreadable peer', url: other.url, linkedAt: Date.now() },
+      { id: 'active', name: 'Active peer', url: other.url, linkedAt: Date.now() },
+    ])
+    await ctx.plugin(Nodes, { dataDir })
+    await vi.waitFor(() => expect(ctx.nodes.list().find(node => node.id === 'active')?.state).toBe('online'))
+    const damaged = ctx.nodes.list().find(node => node.id === 'unreadable')
+    expect(damaged).toMatchObject({
+      state: 'offline', problem: 'The key for Unreadable peer could not be read on this computer. Link it again with a new code.',
+    })
+    expect(other.seen.tickets).toEqual([`Bearer ${active}`])
+  } finally {
+    await ctx.fiber.dispose()
+    await other.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
+it('retries a failed holder save with the prepared key after restarting the link', async () => {
+  const current = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  const challenge = randomBytes(24).toString('base64url')
+  const oldToken = randomBytes(32).toString('base64url')
+  const token = randomBytes(32).toString('base64url')
+  const on = { state: vi.fn(), event: vi.fn(), reset: vi.fn(), unpaired: vi.fn(), failed: vi.fn() }
+  let kept = oldToken
+  let deny = true
+  const renewal = {
+    peerId: 'fixture-issuer',
+    grant: 'fixture-grant',
+    key: () => current,
+    save: async (secret: string): Promise<void> => {
+      if (deny && readLinkSecret(secret).key !== undefined) {
+        deny = false
+        throw new Error('Synthetic keychain save failure')
+      }
+      kept = secret
+    },
+  }
+  const connect = () => {
+    const link = new NodeLink('http://127.0.0.1', kept, on, { renewal })
+    const socket = { readyState: WebSocket.OPEN, send: vi.fn() } as unknown as WebSocket
+    link['socket'] = socket
+    const restart = vi.fn()
+    link['closeLink'] = restart
+    const issue = vi.spyOn(link, 'call').mockResolvedValue({ token })
+    return { link, socket, restart, issue }
+  }
+
+  const first = connect()
+  first.link['renew'](first.socket, challenge)
+  await first.link['renewing']
+  const prepared = readLinkSecret(kept)
+  expect(prepared.token).toBe(oldToken)
+  expect(first.issue).toHaveBeenCalledExactlyOnceWith(LINK_RENEW_CALL,
+    [challenge, prepared.proposal?.key.jwk, prepared.proposal?.proof], undefined)
+  expect(first.socket.send).toHaveBeenCalledWith(JSON.stringify({ renewLinkFailed: challenge }))
+  expect(first.restart).not.toHaveBeenCalled()
+
+  const second = connect()
+  second.link['renew'](second.socket, challenge)
+  await second.link['renewing']
+  expect(second.issue.mock.calls).toEqual(first.issue.mock.calls)
+  expect(second.restart).toHaveBeenCalledExactlyOnceWith('session-restarted')
+  const active = readLinkSecret(kept)
+  expect(active.token).toBe(token)
+  expect(active.key?.thumbprint).toBe(prepared.proposal?.key.thumbprint)
+  expect(active.proposal).toBeUndefined()
+})
+
 describe('linking two owned computers through the one that already reaches both', () => {
   const running: Array<{ ctx: Context; remote?: RemoteAccess; dataDir: string }> = []
   afterEach(async () => {
@@ -318,6 +407,79 @@ describe('linking two owned computers through the one that already reaches both'
     running.push(made)
     return made
   }
+
+  it('renews the token and a key signed by its old key, then reconnects and refuses the old token', async () => {
+    const client = await computer()
+    const host = await computer(true)
+    const remote = host.remote!
+    const peerId = host.ctx.nodes.self().id
+    const ref = `node/${peerId}`
+    await linkComputers(client.ctx.nodes, remote)
+    await vi.waitFor(() => expect(remote.status().devices[0]).toMatchObject({ encrypted: true, online: true }))
+    const device = remote.status().devices[0]!
+    const oldToken = (await client.ctx.secrets.get(ref))!
+    const oldKey = client.ctx.nodes.key!
+    // Renew twice to check that the first replacement key can authorize the next one.
+    await remote.renewLink(device.id)
+    const first = readLinkSecret((await client.ctx.secrets.get(ref))!)
+    expect(first.token).not.toBe(oldToken)
+    expect(first.key?.thumbprint).not.toBe(oldKey.thumbprint)
+    await vi.waitFor(() => expect(client.ctx.nodes.list()[0]).toMatchObject({ state: 'online', encrypted: true }))
+    await remote.renewLink(device.id)
+    const second = readLinkSecret((await client.ctx.secrets.get(ref))!)
+    expect(second.token).not.toBe(first.token)
+    expect(second.key?.thumbprint).not.toBe(first.key?.thumbprint)
+
+    const saved = JSON.parse(readFileSync(join(client.dataDir, 'nodes.json'), 'utf8')) as Array<{ tlsPort: number }>
+    const ticket = new URL(`https://127.0.0.1:${saved[0]!.tlsPort}/ticket`)
+    const agent = new PinnedLinkAgent(host.ctx.nodes.key!.jwk)
+    try {
+      for (const [token, key] of [[oldToken, oldKey], [first.token, first.key!]] as const) {
+        const dpop = key.proof({ method: 'POST', url: ticket.href, for: peerId, accessToken: token })
+        expect((await pinnedPost(ticket, agent, { authorization: `Bearer ${token}`, dpop })).status).toBe(401)
+      }
+    } finally {
+      agent.destroy()
+    }
+    await vi.waitFor(() => expect(client.ctx.nodes.list()[0]).toMatchObject({ state: 'online', encrypted: true }))
+    expect(remote.status().devices[0]).toMatchObject({ fingerprint: device.fingerprint, permission: device.permission })
+    expect(await client.ctx.nodes.unlink(peerId)).toBe(true)
+    await vi.waitFor(() => expect(remote.status().devices).toEqual([]))
+  })
+
+  it.each(['unsigned', 'signed by another computer'])('refuses a new key that is %s and leaves the link usable', async signatureKind => {
+    const client = await computer()
+    const host = await computer(true)
+    const remote = host.remote!
+    const key = client.ctx.nodes.key!
+    const renew = key.renewLink.bind(key)
+    const signature = vi.spyOn(key, 'renewLink').mockImplementation((challenge, peerId) =>
+      signatureKind === 'unsigned' ? { ...renew(challenge, peerId), proof: '' } : host.ctx.nodes.key!.renewLink(challenge, peerId))
+    try {
+      const peerId = host.ctx.nodes.self().id
+      await linkComputers(client.ctx.nodes, remote)
+      await vi.waitFor(() => expect(remote.status().devices[0]).toMatchObject({ encrypted: true, online: true }))
+      const ref = `node/${peerId}`
+      const original = readLinkSecret((await client.ctx.secrets.get(ref))!)
+      const deviceId = remote.status().devices[0]!.id
+      await expect(remote.renewLink(deviceId)).rejects.toThrow('The new key must be signed by the current link key.')
+      const active = readLinkSecret((await client.ctx.secrets.get(ref))!)
+      expect(active.token === original.token).toBe(true)
+      expect(active.key?.thumbprint).toBe(original.key?.thumbprint)
+      expect(remote.status().devices[0]?.renewal).toBeUndefined()
+      expect(await client.ctx.nodes.call(peerId, 'nodes.load', [], AT_THE_WINDOW)).toEqual({ latest: null, series: [] })
+
+      // The issuer discarded the refused attempt. A new attempt replaces its cached proposal.
+      signature.mockRestore()
+      await remote.renewLink(deviceId)
+      const renewed = readLinkSecret((await client.ctx.secrets.get(ref))!)
+      expect(renewed.token === original.token).toBe(false)
+      expect(renewed.key?.thumbprint).toBeDefined()
+      expect(remote.status().devices[0]?.renewal).toBe('renewed')
+    } finally {
+      signature.mockRestore()
+    }
+  })
 
   it('stores the own-computer grant on both sides, notices and journals both, and unlinks from either', async () => {
     const laptop = await computer()

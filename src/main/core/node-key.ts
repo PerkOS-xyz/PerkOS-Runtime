@@ -17,7 +17,7 @@
  * Startup loads the same key for computer links and account requests, whether
  * or not anyone signs in.
  */
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto'
+import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto'
 import { join } from 'node:path'
 import { symbols } from '@deepseek-ai/cordis'
 import type { EncryptionPublicJwk } from '../../shared/contract'
@@ -36,6 +36,7 @@ export const KEY_CHANGED = "This computer's key changed"
 export const TICKET_PROOF = 'perkos-ticket+jwt'
 export const TICKET_NONCE = 'x-perkos-key-nonce'
 export const OPLOG_PROOF = 'perkos-oplog+jwt'
+export const LINK_RENEW_PROOF = 'perkos-link-renew+jwt'
 
 /** The key a DPoP proof claims. Verify the proof before trusting it. */
 export function proofKey(token: unknown): PublicJwk | undefined {
@@ -116,6 +117,22 @@ export function takeEncryptionKey(saved: { encryptionKey?: EncryptionPublicJwk; 
 /** A key's name (RFC 7638): its members in alphabetical order with no spaces, hashed. */
 export const thumbprintOf = (jwk: PublicJwk): string => publicKeyHash(jwk).toString('base64url')
 
+/** A replacement link key authorized by the current key for this renewal. */
+export function renewedLinkKey(offered: unknown, proof: unknown, current: PublicJwk, challenge: string, peerId: string): PublicJwk | undefined {
+  const key = publicJwk(offered)
+  if (key === undefined) return undefined
+  const next = thumbprintOf(key)
+  if (next === thumbprintOf(current)) return undefined
+  const claims = signedBy(proof, current, LINK_RENEW_PROOF)
+  if (claims?.challenge !== challenge || claims.aud !== peerId || claims.next !== next) return undefined
+  try {
+    createPublicKey({ key, format: 'jwk' })
+    return key
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Read something a computer signed with its key.
  * @param token - a compact JWT.
@@ -181,6 +198,12 @@ export interface ProofFor {
   for?: string
 }
 
+export interface LinkCredentials {
+  token: string
+  key?: NodeKey
+  proposal?: { challenge: string; key: NodeKey; proof: string }
+}
+
 /** This computer's key: what proves a request came from it. */
 export class NodeKey {
   /** The public half: what another computer checks this one's signatures with. */
@@ -197,6 +220,27 @@ export class NodeKey {
 
   certificate(): ReturnType<typeof linkCertificate> {
     return linkCertificate(this.privateKey)
+  }
+
+  /** Make a fresh key for this link and authorize it with the current key. */
+  renewLink(challenge: string, peerId: string): { key: NodeKey; proof: string } {
+    const key = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+    return { key, proof: this.sign(LINK_RENEW_PROOF, { challenge, aud: peerId, next: key.thumbprint }) }
+  }
+
+  /** Reissue the same token for the same durable challenge without storing its plaintext at the issuer. */
+  renewalToken(deviceId: string, challenge: string, key: PublicJwk): string {
+    const { d } = this.privateKey.export({ format: 'jwk' })
+    if (d === undefined) throw new Error('The issuer has no private key for link renewal.')
+    return createHmac('sha256', Buffer.from(d, 'base64url'))
+      .update(JSON.stringify([LINK_RENEW_PROOF, deviceId, challenge, thumbprintOf(key)])).digest('base64url')
+  }
+
+  /** Keep the current credentials and any prepared replacement key in one keychain entry. */
+  static linkSecret({ token, key, proposal }: LinkCredentials): string {
+    return JSON.stringify({ token, key: key?.privateKey.export({ format: 'jwk' }), proposal: proposal === undefined ? undefined : {
+      challenge: proposal.challenge, proof: proposal.proof, key: proposal.key.privateKey.export({ format: 'jwk' }),
+    } })
   }
 
   /** Include the key when a recipient can verify its hash against the author's id. */
@@ -232,6 +276,29 @@ export class NodeKey {
       ...(request.for === undefined ? {} : { aud: request.for }),
     })}`
     return `${body}.${sign('sha256', Buffer.from(body), { key: this.privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`
+  }
+}
+
+/** Existing links may still keep just the token. */
+export function readLinkSecret(secret: string): LinkCredentials {
+  if (!secret.startsWith('{')) return { token: secret }
+  const readKey = (key: JsonWebKey): NodeKey => {
+    if (key?.kty !== 'EC' || key.crv !== 'P-256') throw new Error('Invalid link credentials.')
+    return new NodeKey(createPrivateKey({ key, format: 'jwk' }))
+  }
+  try {
+    const { token, key, proposal } = JSON.parse(secret)
+    if (typeof token !== 'string' || token === '') throw new Error('Invalid link credentials.')
+    const current: LinkCredentials = { token, key: key === undefined ? undefined : readKey(key) }
+    if (typeof proposal?.challenge === 'string' && typeof proposal.proof === 'string') {
+      try {
+        current.proposal = { challenge: proposal.challenge, key: readKey(proposal.key), proof: proposal.proof }
+      } catch { /* The active credentials can still open the link. */ }
+    }
+    return current
+  } catch {
+    // A parser or key import error may include part of the saved secret.
+    throw new Error('Invalid link credentials.')
   }
 }
 

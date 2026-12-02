@@ -9,8 +9,8 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { randomBytes } from 'node:crypto'
 import type { IncomingMessage } from 'node:http'
 import { request } from 'node:https'
-import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, publicJwk, signedBy, thumbprintOf, type EncryptionKeyRefusal, type PublicJwk } from './node-key'
-import { LINK_ENDED, type EndDelivery } from './link-ended'
+import { KEY_CHANGED, NodeKey, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, publicJwk, readLinkSecret, signedBy, thumbprintOf, type EncryptionKeyRefusal, type LinkCredentials, type PublicJwk } from './node-key'
+import { LINK_ENDED, LINK_GRANT, type EndDelivery } from './link-ended'
 import { LENDING_GRANTS_HEADER } from './lending-grant'
 import { WebSocket } from 'ws'
 import type { CoreEvent, EncryptionPublicJwk, LendingGrantUpdate } from '../../shared/contract'
@@ -33,6 +33,9 @@ const CALL_MS = 60_000
 
 /** Relay confirmation progress to the outer call, or keep its fixed deadline if it cannot receive progress. */
 export const linkedReachProgress = new AsyncLocalStorage<(() => void) | false>()
+export const LINK_RENEW_HEADER = 'x-perkos-link-renew'
+export const LINK_RENEW_VERSION = '2'
+export const LINK_RENEW_CALL = 'link.renew'
 
 export interface LinkEvents {
   /** The link opened or closed. */
@@ -75,6 +78,7 @@ export interface LinkOptions {
   refuseEncryptionKey?: (key: EncryptionPublicJwk, reason: EncryptionKeyRefusal) => void
   pin?: () => { key?: PublicJwk; tlsRequired?: boolean; tlsPort?: number }
   requireTls?: (port: number) => void
+  renewal?: { peerId: string; grant: string; key: () => NodeKey | undefined; save: (secret: string) => Promise<void> }
   retryMinMs?: number
   retryMaxMs?: number
   silenceMs?: number
@@ -92,6 +96,7 @@ interface Message {
   permissionEnded?: number | null
   lendingGrant?: LendingGrantUpdate
   linkEnded?: unknown
+  renewLink?: unknown
   hello?: { seq: number; boot?: string }
   boardResume?: string[]
   reset?: boolean
@@ -122,6 +127,8 @@ export class NodeLink {
   private round = 0
   private closeLink?: (reason: LinkEnd) => void
   private callQueueSupported?: boolean
+  private credentials: LinkCredentials
+  private renewing?: Promise<void>
 
   get supportsQueuedCalls(): boolean | undefined {
     return this.open ? this.callQueueSupported : undefined
@@ -129,11 +136,12 @@ export class NodeLink {
 
   /**
    * @param url - the other computer's address, such as http://100.64.0.2:3170.
-   * @param token - this computer's token there.
+   * @param credentials - this computer's saved token and any link key, optionally already decoded.
    * @param on - where the link reports.
    * @param options - pauses, for tests.
    */
-  constructor(private readonly url: string, private readonly token: string, private readonly on: LinkEvents, private readonly options: LinkOptions = {}) {
+  constructor(private readonly url: string, credentials: string | LinkCredentials, private readonly on: LinkEvents, private readonly options: LinkOptions = {}) {
+    this.credentials = typeof credentials === 'string' ? readLinkSecret(credentials) : credentials
     if (options.positionFile === undefined) return
     const saved = readJson(options.positionFile, undefined) as { seq: number; boot: string } | undefined
     if (saved !== undefined) {
@@ -273,11 +281,16 @@ export class NodeLink {
    *   did not answer.
    */
   private async admission(base: string, agent?: PinnedLinkAgent): Promise<{ ticket: string; key?: PublicJwk } | { token: string } | { refused: string } | { ended: string } | 'unpaired' | undefined> {
+    const { token, key: linkKey } = this.credentials
+    if (linkKey !== undefined && agent === undefined) return undefined
     const page = new URL('/ticket', base)
     const nonce = randomBytes(24).toString('base64url')
+    const renewal = this.options.renewal
     // Silent: without a proof the ticket is asked for plainly, and a refusal comes back as `refused`.
-    const proof = await this.options.prove?.({ method: 'POST', url: page.toString() }).catch(() => undefined)
-    const headers = { authorization: `Bearer ${this.token}`, [TICKET_NONCE]: nonce, ...(proof === undefined ? {} : { dpop: proof }) }
+    const proof = linkKey === undefined ? await this.options.prove?.({ method: 'POST', url: page.toString() }).catch(() => undefined)
+      : linkKey.proof({ method: 'POST', url: page.toString(), for: renewal?.peerId, accessToken: token })
+    const headers = { authorization: `Bearer ${token}`, [TICKET_NONCE]: nonce, ...(proof === undefined ? {} : { dpop: proof }),
+      ...(linkKey !== undefined && renewal !== undefined ? { [LINK_GRANT]: renewal.grant } : {}) }
     const answer = agent === undefined
       ? await fetch(page, { method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(15_000) })
       : await this.pinnedTicket(page, agent, headers)
@@ -285,7 +298,7 @@ export class NodeLink {
       const ended = answer.headers.get(LINK_ENDED)
       return ended === null ? 'unpaired' : { ended }
     }
-    if (answer.status === 404 || answer.status === 405) return agent === undefined ? { token: this.token } : undefined
+    if (answer.status === 404 || answer.status === 405) return agent === undefined ? { token } : undefined
     // Silent: a body that is not JSON has no ticket, which is answered as no ticket below.
     const body = await answer.json().catch(() => ({})) as { ticket?: unknown; error?: unknown; proof?: unknown; key?: unknown; keyProof?: unknown }
     // Known there, and its proof not taken: said, so the person is not left with a link that only looks away.
@@ -326,6 +339,8 @@ export class NodeLink {
     const round = ++this.round
     const current = (): boolean => !this.stopped && round === this.round
     const attempt = async (): Promise<void> => {
+      if (this.renewing !== undefined) await this.renewing
+      if (!current()) return
       const pin = this.options.pin?.()
       let expected = pin?.key
       if (expected === undefined && pin?.tlsRequired === true) return this.schedule()
@@ -393,6 +408,37 @@ export class NodeLink {
     })
   }
 
+  private renew(socket: WebSocket, challenge: string): void {
+    const renewal = this.options.renewal
+    const current = this.credentials.key ?? renewal?.key()
+    if (renewal === undefined || current === undefined || this.renewing !== undefined) return
+    const renew = async (): Promise<void> => {
+      let proposal = this.credentials.proposal
+      if (proposal?.challenge !== challenge) {
+        proposal = { challenge, ...current.renewLink(challenge, renewal.peerId) }
+        const prepared = { ...this.credentials, proposal }
+        // A lost issue reply or a restart must leave this key available for the same challenge.
+        await renewal.save(NodeKey.linkSecret(prepared))
+        this.credentials = prepared
+      }
+      if (this.socket !== socket || socket.readyState !== WebSocket.OPEN) return
+      const { key, proof } = proposal
+      const reply = await this.call<{ token?: unknown }>(LINK_RENEW_CALL, [challenge, key.jwk, proof], undefined)
+      const token = reply?.token
+      if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token) || token === this.credentials.token) {
+        throw new Error('The other computer did not issue a fresh link token.')
+      }
+      const next = { token, key }
+      await renewal.save(NodeKey.linkSecret(next))
+      this.credentials = next
+      if (this.socket === socket) this.closeLink?.('session-restarted')
+    }
+    this.renewing = renew().catch((error: Error) => {
+      this.on.failed?.(error)
+      if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify({ renewLinkFailed: challenge }))
+    }).finally(() => { this.renewing = undefined })
+  }
+
   /**
    * @param target - the socket's address.
    * @param byToken - whether the token itself opens it. A refusal then means this computer is unpaired there; a
@@ -402,9 +448,11 @@ export class NodeLink {
   private dial(target: string, byToken: boolean, key?: PublicJwk, agent?: PinnedLinkAgent, learnedPort?: number): void {
     const startedAt = Date.now()
     const started = performance.now()
+    const renewable = agent !== undefined && this.options.renewal?.key() !== undefined
     const socket = new WebSocket(target, { agent, handshakeTimeout: 15_000,
       headers: { [PEER_LINK_HEADER]: '1', [LINK_EVENT_CHUNKS]: '1', [BOARD_RESUME_HEADER]: '1',
-        ...(agent === undefined || this.on.lendingGrant === undefined ? {} : { [LENDING_GRANTS_HEADER]: '1' }) }, allowSynchronousEvents: false })
+        ...(agent === undefined || this.on.lendingGrant === undefined ? {} : { [LENDING_GRANTS_HEADER]: '1' }),
+        ...(renewable ? { [LINK_RENEW_HEADER]: LINK_RENEW_VERSION } : {}) }, allowSynchronousEvents: false })
     this.socket = socket
     let reason: LinkEnd | undefined
     let reported = false
@@ -456,6 +504,9 @@ export class NodeLink {
       if (this.socket !== socket) return
       this.heard = performance.now()
       const handshake = (data: Message): void => {
+        if (renewable && typeof data.renewLink === 'string' && /^[A-Za-z0-9_-]{32}$/.test(data.renewLink)) {
+          this.renew(socket, data.renewLink)
+        }
         if (!sentBoardPositions && Array.isArray(data.boardResume) && (data.hello !== undefined || data.reset === true)) {
           sentBoardPositions = true
           // Share changes have already been applied. Board revisions are independent of the event cursor.

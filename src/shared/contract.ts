@@ -1772,6 +1772,7 @@ export interface LendingGrantUpdate {
 /** A device paired to reach this computer's agents, such as the person's phone. */
 export interface DeviceView {
   encrypted?: boolean
+  renewal?: 'pending' | 'renewed'
   fingerprint?: string
   problem?: string
   id: string
@@ -2589,6 +2590,7 @@ export interface PerkosApi {
     linkRequests(): Promise<LinkRequest[]>
     approveLink(id: string, check: string): Promise<boolean>
     denyLink(id: string): Promise<boolean>
+    renewLink(deviceId: string, retry?: boolean): Promise<RemoteStatus>
     revoke(deviceId: string): Promise<RemoteStatus>
     /** Change what a paired phone or browser may do. Only this computer's own window can. */
     setScope(deviceId: string, scope: DeviceScope): Promise<RemoteStatus>
