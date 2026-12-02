@@ -95,7 +95,7 @@ import { journalCommandRepair } from './repair'
 import type {} from './scheduler'
 import type {} from './knowledge'
 import { knowledgeRouteClass } from './knowledge-privacy'
-import { knowledgeSanitizer, type KnowledgeSanitizer } from './knowledge-sanitize'
+import { knowledgeSanitizer, maskedKnowledgeNotice, type KnowledgeSanitizer } from './knowledge-sanitize'
 import { looksSecret } from './knowledge/note'
 import { redact } from './log'
 import { readJson, writeJson } from './store'
@@ -279,7 +279,8 @@ function readBuildChecks(folder: string, projectRoot: string | undefined, base: 
     return file.code === 0 ? file.stdout : undefined
   })
 }
-type RunWorkspace = ReturnType<typeof buildWorkspace> & { knowledgeProject?: string; chatId?: string; sanitizer?: KnowledgeSanitizer }
+type RunWorkspace = ReturnType<typeof buildWorkspace> & { knowledgeProject?: string; chatId?: string }
+type ProtectedKnowledge = { projectId: string; sanitizer: KnowledgeSanitizer }
 type BuildTimeout = 'build-silent' | 'build-deadline'
 type BuilderRetry = ConnectionDrop | BuildTimeout | 'codex-temp-cleanup'
 
@@ -5555,24 +5556,37 @@ export class Work extends Service {
    * @param prompt - the question.
    * @param signal - aborts it; three minutes when absent.
    * @param withRoute - completes the prompt after selecting the runtime that will receive it.
+   * @param projectId - the project whose knowledge is being consulted, when there is no task.
    * @returns Sparky's answer.
    */
-  async consult(prompt: string, signal: AbortSignal = AbortSignal.timeout(180_000), taskId?: string, kind: 'coordinator' | 'repair' = 'coordinator', withRoute?: (routeClass: RouteClass | undefined, sanitizer?: KnowledgeSanitizer) => string): Promise<string> {
+  async consult(prompt: string, signal: AbortSignal = AbortSignal.timeout(180_000), taskId?: string, kind: 'coordinator' | 'repair' = 'coordinator', withRoute?: (routeClass: RouteClass | undefined, sanitizer?: KnowledgeSanitizer) => string, projectId?: string): Promise<string> {
     const sparky = sparkyOf(this.ctx.bots.list())
     if (sparky === undefined) throw new Error('Sparky is not here to plan. Add an agent named Sparky.')
     const picked = withRoute === undefined ? undefined : await this.ctx.chats.pick(sparky)
-    if (withRoute !== undefined && picked !== undefined && !('error' in picked)) {
-      const route = picked.runtime.chatOnly === true ? await picked.runtime.route?.(picked.model) : undefined
-      signal.throwIfAborted()
-      const routeClass = route === undefined ? modelRouteClass(picked.status, picked.model) : route.routeClass
-      const sanitizer = knowledgeSanitizer(routeClass)
-      try {
-        prompt = withRoute(routeClass, sanitizer)
-      } finally {
-        sanitizer?.clear()
+    let protectedKnowledge: ProtectedKnowledge | undefined
+    try {
+      if (withRoute !== undefined && picked !== undefined && !('error' in picked)) {
+        const route = picked.runtime.chatOnly === true ? await picked.runtime.route?.(picked.model) : undefined
+        signal.throwIfAborted()
+        const id = projectId ?? (taskId === undefined ? undefined : this.ctx.projects.task(taskId)?.projectId)
+        const enabled = id !== undefined && this.ctx.projects.project(id)?.sanitizeKnowledge === true
+        const routeClass = route !== undefined ? route.routeClass
+          : enabled ? knowledgeRouteClass(picked.status, picked.model) : modelRouteClass(picked.status, picked.model)
+        if (id !== undefined) {
+          const sanitizer = knowledgeSanitizer(routeClass, enabled)
+          if (sanitizer !== undefined) protectedKnowledge = { projectId: id, sanitizer }
+        }
+        prompt = withRoute(routeClass, protectedKnowledge?.sanitizer)
       }
+      return await this.ask(sparky, prompt, signal, undefined, undefined, undefined, undefined, undefined, taskId, picked, undefined, kind,
+        undefined, undefined, undefined, undefined, protectedKnowledge)
+    } finally {
+      protectedKnowledge?.sanitizer.clear()
     }
-    return this.ask(sparky, prompt, signal, undefined, undefined, undefined, undefined, undefined, taskId, picked, undefined, kind)
+  }
+
+  private reportMaskedKnowledge(projectId: string, count: number): void {
+    outsideTaskStep(() => this.ctx.get('projectChat')?.note(projectId, maskedKnowledgeNotice(count)))
   }
 
   private async checkBuilderScope(task: Task, folder: string, paths: string[], answer: string, stop: AbortSignal): Promise<{ reason: string; needed: boolean }> {
@@ -5751,12 +5765,15 @@ export class Work extends Service {
       const diff = fullDiff !== undefined && fullDiff.length >= (evidence?.diff?.length ?? 0) ? fullDiff : evidence?.diff
       const alreadyCut = fullDiff === undefined && reviewDiffWasCut(prompt)
       const rebuild = !alreadyCut && typeof diff === 'string' && typeof evidence?.name === 'string'
+      const routeClass = knowledgeRouteClass(picked.status, picked.model)
+      const sanitizer = evidence === undefined ? undefined : knowledgeSanitizer(routeClass, project?.sanitizeKnowledge)
       if (evidence !== undefined) {
         const hasOpenRules = evidence.rulesPrivacy === OWNER_OPEN_REVIEW_RULES
         delete evidence.rulesPrivacy
+        // A result from an earlier build may contain unmasked knowledge.
+        if (sanitizer !== undefined) delete evidence.result
         const current = task === undefined ? undefined : this.ctx.projects.task(task.id, task.projectId)
         const owner = current !== undefined && this.ctx.projects.owns(current)
-        const routeClass = knowledgeRouteClass(picked.status, picked.model)
         if (typeof subject?.taskId === 'string' || hasOpenRules) {
           const verified = hasOpenRules && !owner && current !== undefined && typeof subject?.reviewId === 'string'
             && this.ownerApprovedReviewRules(current, subject.reviewId, agentId, prompt)
@@ -5772,11 +5789,7 @@ export class Work extends Service {
           })
         }
         if (typeof evidence.rules === 'string') {
-          const sanitizer = knowledgeSanitizer(routeClass)
-          if (sanitizer !== undefined) {
-            evidence.rules = sanitizer.mask(evidence.rules)
-            sanitizer.clear()
-          }
+          if (sanitizer !== undefined) evidence.rules = sanitizer.mask(evidence.rules)
           sentRules = evidence.rules
         }
         if (!rebuild) {
@@ -5809,8 +5822,16 @@ export class Work extends Service {
       }
       const journal = trims.length ? await this.promptTrimJournal({ ...subject, agentId: agent.id }, trims) : undefined
       signal.throwIfAborted()
-      onStart?.(picked.runtime.id, identity, restrictedRules && sentRules !== '')
+      onStart?.(picked.runtime.id, identity, sanitizer !== undefined || (restrictedRules && sentRules !== ''))
       journal?.()
+      if (sanitizer !== undefined && project !== undefined) {
+        const fittedEvidence = prompt.split('\n\n').findLast(part => part.startsWith('{')) ?? ''
+        // The fitted JSON can end mid-field. Brackets in complete placeholders survive JSON encoding.
+        const fittedRules = /[,{]"rules":"((?:[^"\\]|\\.)*)/.exec(fittedEvidence)?.[1] ?? ''
+        const count = sanitizer.retain(fittedRules)
+        sanitizer.clear()
+        this.reportMaskedKnowledge(project.id, count)
+      }
       for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions }, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal: reviewSignal, seatTools, reviewOnly: true, ...(responseSchema === undefined ? {} : { responseSchema }), ...(readsFolder ? { workspace: { folder: folder!, access: 'ask' as const } } : {}) })) {
         if (this.gone() || reviewSignal.aborted) throw new Error('Review stopped or timed out.')
         journalRun.chunk(chunk)
@@ -8178,7 +8199,7 @@ export class Work extends Service {
     const checkFields = taskJournal(task)
     const business = this.ctx.orgs.list().find(org => org.id === project.orgId)?.name ?? 'the business'
     const routeClass = 'error' in picked ? undefined : knowledgeRouteClass(picked.status, picked.model)
-    const sanitizer = knowledgeSanitizer(routeClass)
+    const sanitizer = knowledgeSanitizer(routeClass, project.sanitizeKnowledge)
     let seatTools: SeatTools | undefined
     try {
       const projectOnlyKnowledge = task.projectOnlyKnowledge
@@ -8251,7 +8272,9 @@ export class Work extends Service {
       const canRead = privacyKey === undefined ? undefined : policy
       run.chatId = workspace.chatId = buildChatId(taskId, projectOnlyKnowledge, privacyKey === undefined ? undefined : `${project.orgId}-${privacyKey}`)
       const knowledge = vault?.relevant(`${task.name}\n${task.prompt}`, project.id, undefined, projectOnlyKnowledge, canRead, sanitizer)
-      const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: promptTask, agent, reviewBudget, knowledge, rules: vault?.rules(project.id, canRead, sanitizer), shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
+      // A last attempt can quote knowledge from a turn that ran before the opt-in.
+      const contextTask = sanitizer === undefined ? promptTask : { ...promptTask, result: undefined }
+      const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: contextTask, agent, reviewBudget, knowledge, rules: vault?.rules(project.id, canRead, sanitizer), shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
       const fileInstruction = sanitizer?.fileInstruction()
       if (fileInstruction) context.push({ name: 'Knowledge placeholder instructions', priority: 0, required: true, text: fileInstruction })
       const checkPlaceholderWrites = sanitizer === undefined ? undefined : await sanitizer.watchFiles(folder, run.controller.signal)
@@ -8278,7 +8301,7 @@ export class Work extends Service {
           if (!refusedEdit) run.state.text += delta
           this.movement(run, run.state.activity ?? THINKING)
           this.push(false)
-        }, { ...workspace, sanitizer }, activity => {
+        }, workspace, activity => {
           // A tool starting or ending is news, not streamed text: the board hears it at once.
           this.movement(run, activity)
           this.push(true)
@@ -8300,7 +8323,7 @@ export class Work extends Service {
           }
           else proofIssues.set(command, { command, reason })
           return false
-        }, seatTools, deadline)).then(answer => ({ answer }), error => ({ error }))
+        }, seatTools, deadline, sanitizer === undefined ? undefined : { projectId: project.id, sanitizer })).then(answer => ({ answer }), error => ({ error }))
         const notice = checkPlaceholderWrites === undefined ? undefined : await checkPlaceholderWrites()
         if (notice !== undefined && !this.gone() && run.restart === undefined) {
           const current = this.ctx.projects.task(taskId)
@@ -8926,14 +8949,14 @@ export class Work extends Service {
    * (confined to the folder, since nobody watches a task to approve), or with
    * its own coding agent (Claude Code, Codex).
    */
-  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: RunWorkspace, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], taskId?: string, pickedRuntime?: PickedRuntime, buildRun?: RunJournal, kind: 'coordinator' | 'repair' | 'planning' = 'coordinator', onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, seatTools?: SeatTools, deadline?: BuildDeadline): Promise<string> {
+  private async ask(agent: Bot, prompt: string, signal: AbortSignal, onText?: (delta: string) => void, workspace?: RunWorkspace, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], taskId?: string, pickedRuntime?: PickedRuntime, buildRun?: RunJournal, kind: 'coordinator' | 'repair' | 'planning' = 'coordinator', onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, seatTools?: SeatTools, deadline?: BuildDeadline, protectedKnowledge?: ProtectedKnowledge): Promise<string> {
     const subjectId = taskId ?? workspace?.taskId
     const journalRun = buildRun ?? new RunJournal(this.ctx, kind === 'planning' ? 'coordinator' : kind, { ...taskJournal(subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)), agentId: agent.id })
     journalRun.runtime = agent.runtime
     if (buildRun === undefined) journalRun.watch(signal)
     let failed = true
     try {
-      const answerIn = () => this.askRuntime(agent, prompt, signal, journalRun, onText, workspace, onActivity, onIdentity, context, subjectId, pickedRuntime, onCommand, onProofIssue, kind === 'planning', seatTools, undefined, deadline)
+      const answerIn = () => this.askRuntime(agent, prompt, signal, journalRun, onText, workspace, onActivity, onIdentity, context, subjectId, pickedRuntime, onCommand, onProofIssue, kind === 'planning', seatTools, undefined, deadline, protectedKnowledge)
       // An answer in a task's workspace is a step of that task; one without a workspace needs no temporary folder.
       const answer = workspace?.taskId === undefined ? await answerIn() : await this.inTaskStep(workspace.taskId, 'ask', answerIn)
       failed = false
@@ -8943,7 +8966,7 @@ export class Work extends Service {
     }
   }
 
-  private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: RunWorkspace, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, planning = false, seatTools?: SeatTools, accessTool?: (tool: ToolView) => void, deadline?: BuildDeadline): Promise<string> {
+  private async askRuntime(agent: Bot, prompt: string, signal: AbortSignal, journalRun: RunJournal, onText?: (delta: string) => void, workspace?: RunWorkspace, onActivity?: (text: string) => void, onIdentity?: (identity: RuntimeIdentity) => void, context?: ContextPart[], subjectId?: string, pickedRuntime?: PickedRuntime, onCommand?: (outcome: CommandOutcome) => void, onProofIssue?: (command: string, reason?: string, refused?: boolean) => boolean, planning = false, seatTools?: SeatTools, accessTool?: (tool: ToolView) => void, deadline?: BuildDeadline, protectedKnowledge?: ProtectedKnowledge): Promise<string> {
     if (this.gone()) throw new Error('Stopped.')
     const picked: PickedRuntime = pickedRuntime ?? await this.ctx.chats.pick(agent, !planning)
     if (this.gone()) throw new Error('Stopped.')
@@ -9038,8 +9061,11 @@ export class Work extends Service {
     const knowledge = this.ctx.get('knowledge')
     const fittedNotes = fitted.slice(1).filter((_text, index) => isKnowledge(index)).join(separator)
     knowledge?.journal(fittedNotes, journalFields, workspace?.knowledgeProject)
-    workspace?.sanitizer?.retain(fittedNotes)
     prompt = fitted.slice(1).join(separator)
+    if (protectedKnowledge !== undefined) {
+      const count = protectedKnowledge.sanitizer.retain(context === undefined ? prompt : fittedNotes)
+      this.reportMaskedKnowledge(protectedKnowledge.projectId, count)
+    }
     const engine = this.ctx.get('engine')
     if (workspace !== undefined && engine !== undefined && engine.serves(picked.runtime)) {
       const result = await engine.turn({
@@ -9047,7 +9073,7 @@ export class Work extends Service {
         folder: workspace.folder,
         runtime: picked.runtime,
         model: picked.model,
-        ...(workspace.sanitizer === undefined ? {} : { knowledgePolicy: `sanitized:${randomUUID()}` }),
+        ...(protectedKnowledge === undefined ? {} : { knowledgePolicy: `sanitized:${randomUUID()}` }),
         effort,
         persona: fitted[0]!,
         access: workspace.access === 'full' ? 'full' : 'confined',

@@ -1456,7 +1456,7 @@ export class SparkyDesk extends Service {
           mergeBlockBrief,
           ['Project IDs (project data):', ...projects.map(project =>
             JSON.stringify({ project: project.id, name: project.name, business: this.business(project) }))].join('\n'),
-          knowledge ? homeLessons(projects, id => knowledge.lessons(id, privacy?.canRead, privacy?.sanitizer)) : '',
+          knowledge ? homeLessons(projects, id => knowledge.lessons(id, privacy?.canRead, privacy?.sanitizerForProject?.(id))) : '',
           this.computerContext(peers),
           ...context.map(({ project }) => 'Project ' + project.name + ' [' + project.id + ']\n' + this.buildContext(project, peers)),
         ].filter(Boolean).join('\n\n')
@@ -1986,7 +1986,7 @@ export class SparkyDesk extends Service {
               const canRead = this.ctx.get('knowledge')?.privacyFilter(route)
               const knowledge = this.projectKnowledge(projectId, request + '\n' + delegate.brief, false, canRead, sanitizer)
               return question(knowledge)
-            }), questionSignal)
+            }, projectId), questionSignal)
             questionSignal.throwIfAborted()
             return readDelegateReply(reply, existing, request)
           } catch (error) {

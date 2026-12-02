@@ -28,7 +28,6 @@ import { LiveTurns } from '../src/main/core/live'
 import { Log } from '../src/main/core/log'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Knowledge } from '../src/main/core/knowledge'
-import * as sanitization from '../src/main/core/knowledge-sanitize'
 import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
@@ -460,13 +459,11 @@ function finishReview(ctx: Context, task: Task, verdict: Pick<ReviewRecord, 'sta
 describe("a project's own chat with Sparky", () => {
   it('restores an answer for the person while keeping later model turns and the coordinator reply masked', async () => {
     const ctx = await core()
-    const createSanitizer = sanitization.knowledgeSanitizer
-    const activate = vi.spyOn(sanitization, 'knowledgeSanitizer').mockImplementation(route => createSanitizer(route, true))
     try {
       await ctx.plugin(Knowledge, { dir: join(dataDir, 'Knowledge') })
       ctx.runtimes.add({
         ...echo, id: 'sanitized-sparky',
-        status: async () => ({ ...await echo.status(), id: 'sanitized-sparky', local: false, routeClass: 'free' }),
+        status: async () => ({ ...await echo.status(), id: 'sanitized-sparky', local: false, routeClass: 'own-vendor' }),
       })
       ctx.bots.update(sparkyOf(ctx.bots.list())!.id, { runtime: 'sanitized-sparky' })
       const { project } = stuck(ctx)
@@ -476,28 +473,133 @@ describe("a project's own chat with Sparky", () => {
       const visibleNote = ctx.knowledge.write(scope, draft)
       const privateNote = ctx.knowledge.write(scope, { title: 'Quasar confidential', body: 'Quasar private: private@example.test' })
       ctx.knowledge.setPrivacy({ kind: 'note', id: privateNote.id }, 'private')
+      answer = 'The previous contact was ' + email + '.'
+      ctx.sparkyDesk.send(project.id, 'Who was the Quasar contact?')
+      await until(() => ctx.sparkyDesk.history(project.id).length === 2)
+      expect(requests[0]?.bot.instructions).toContain(email)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe(answer)
+
+      ctx.projects.update(project.id, { sanitizeKnowledge: true })
       answer = 'The contact is [EMAIL_1].'
       ctx.sparkyDesk.send(project.id, 'Who is the Quasar contact?')
-      await until(() => ctx.sparkyDesk.history(project.id).length === 2)
-      expect(requests[0]?.bot.instructions).toContain('The Quasar contact is [EMAIL_1]')
-      expect(requests[0]?.bot.instructions).not.toMatch(/quasar-contact@example\.test|private@example\.test/)
-      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('The contact is ' + email + '.')
+      await until(() => ctx.sparkyDesk.history(project.id).length === 4)
+      expect(requests[1]?.bot.instructions).toContain('The Quasar contact is [EMAIL_1]')
+      expect(requests[1]?.bot.instructions).not.toMatch(/quasar-contact@example\.test|private@example\.test/)
+      expect(requests[1]?.messages.map(message => message.content).join('\n')).not.toContain(email)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe('The contact is ' + email + '.\n\nPersonal values masked: 1')
 
       ctx.knowledge.remove(scope, visibleNote.id)
       answer = 'There is no contact note.'
       ctx.sparkyDesk.send(project.id, 'What else can you tell me?')
-      await until(() => ctx.sparkyDesk.history(project.id).length === 4)
-      expect(requests[1]?.messages.map(message => message.content).join('\n')).not.toContain(email)
+      await until(() => ctx.sparkyDesk.history(project.id).length === 6)
+      expect(requests[2]?.messages.map(message => message.content).join('\n')).not.toMatch(/quasar-contact@example\.test|Personal values masked/)
+      expect(ctx.sparkyDesk.history(project.id).at(-1)?.content).toBe(answer + '\n\nPersonal values masked: 0')
 
       ctx.knowledge.write(scope, draft)
       answer = 'The contact is [EMAIL_1].'
+      const events = vi.fn()
+      ctx.on('turn/event', events)
       const reply = await ctx.sparkyDesk.coordinatorChat(project.id, 'Who is the Quasar contact?', 3000, {
         for: { kind: 'coordinator', name: 'Knowledge helper' }, scope: 'coordinate',
       })
-      expect(requests[2]?.bot.instructions).toContain('The Quasar contact is [EMAIL_1]')
+      expect(requests[3]?.bot.instructions).toContain('The Quasar contact is [EMAIL_1]')
       expect(reply).toMatchObject({ text: 'The contact is [EMAIL_1].' })
+      expect(events).toHaveBeenCalledWith(expect.objectContaining({ type: 'turn/status', text: 'Personal values masked: 1' }))
+
+      ctx.projects.update(project.id, { sanitizeKnowledge: false })
+      answer = 'Checked again.'
+      ctx.sparkyDesk.send(project.id, 'Check the current Quasar contact.')
+      await until(() => ctx.sparkyDesk.history(project.id).at(-1)?.content === answer)
+      expect(requests[4]?.messages.map(message => message.content).join('\n')).not.toMatch(/Personal values masked|\[EMAIL_1\]/)
     } finally {
-      activate.mockRestore()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('uses the owning project setting for Home lessons and delegated consults', async () => {
+    const ctx = await core(true)
+    try {
+      await ctx.plugin(Knowledge, { dir: join(dataDir, 'Knowledge') })
+      ctx.runtimes.add({
+        ...echo, id: 'trusted-echo',
+        status: async () => ({ ...await echo.status(), id: 'trusted-echo', local: false, routeClass: 'own-vendor' }),
+      })
+      const sparky = sparkyOf(ctx.bots.list())!
+      ctx.bots.update(sparky.id, { runtime: 'trusted-echo' })
+      const projects = ['Console', 'Catalogue'].map(name => {
+        const project = ctx.projects.create({ name, orgId: ctx.orgs.active() })
+        ctx.knowledge.addLesson(project.id, { text: `Write to ${name.toLowerCase()}@example.test.`, evidence: [] })
+        return project
+      })
+      const [enabled, off] = projects
+      ctx.projects.update(enabled!.id, { sanitizeKnowledge: true })
+      answer = ({ messages }) => messages.at(-1)?.content.includes('Your part:') ? 'Checked this part. Reference [EMAIL_1].' :
+        'PROPOSE: ' + JSON.stringify(projects.map(project => ({
+          project: project.id, kind: 'delegate', key: project.name.toLowerCase(), mode: 'existing', brief: 'Summarize ' + project.name,
+        })))
+      ctx.sparkyDesk.sendHome('Summarize Console and Catalogue.')
+      await until(() => ctx.chats.history(sparky.id).at(-1)?.role === 'assistant')
+      expect(requests[0]?.bot.instructions).toMatch(/Console: Write to \[EMAIL_\d{7}\]\./)
+      expect(requests[0]?.bot.instructions).toContain('Catalogue: Write to catalogue@example.test.')
+      expect(requests[0]?.bot.instructions).not.toContain('console@example.test')
+      for (const [project, expected] of [[enabled!, '[EMAIL_1]'], [off!, 'catalogue@example.test']] as const) {
+        const prompt = requests.map(request => request.messages.at(-1)?.content).find(text => text?.includes('Your part: Summarize ' + project.name))
+        expect(prompt).toContain(`Write to ${expected}.`)
+        expect(prompt).not.toContain('console@example.test')
+      }
+      expect(ctx.chats.history(sparky.id).at(-1)?.content).toContain('Reference [EMAIL_1].')
+      expect(ctx.chats.history(sparky.id).at(-1)?.content).not.toContain('console@example.test')
+      expect(ctx.projectChat.history(enabled!.id).map(message => message.content)).toContain('Personal values masked: 1')
+      expect(ctx.projectChat.history(off!.id)).toEqual([])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('uses the fail-closed route for an opted-in project consult', async () => {
+    const ctx = await core(true)
+    try {
+      await ctx.plugin(Knowledge, { dir: join(dataDir, 'Knowledge') })
+      const runtime: BotRuntime = {
+        ...echo, id: 'consult-fixture', chatOnly: true,
+        status: async () => ({
+          ...await echo.status(), id: 'consult-fixture', local: false, routeClass: 'own-vendor',
+          providerRouteClasses: { vendor: 'own-vendor' },
+        }),
+      }
+      ctx.runtimes.add(runtime)
+      ctx.bots.update(sparkyOf(ctx.bots.list())!.id, { runtime: runtime.id, model: 'retired/model' })
+      const project = ctx.projects.create({ name: 'Consult fixture', orgId: ctx.orgs.active() })
+      const scope = 'project:' + project.id
+      const contact = 'consult-contact@example.test'
+      const open = 'Quasar uses a rehearsal channel.'
+      const note = ctx.knowledge.write(scope, { title: 'Quasar Contact', body: 'The Quasar contact is ' + contact })
+      ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'trusted')
+      ctx.knowledge.write(scope, { title: 'Quasar procedure', body: open })
+      answer = 'Checked.'
+      const consult = () => ctx.work.consult('Quasar details?', undefined, undefined, 'coordinator', (route, sanitizer) =>
+        ctx.knowledge.relevant('Quasar details?', project.id, undefined, true, ctx.knowledge.privacyFilter(route), sanitizer), project.id)
+
+      await consult()
+      expect(requests[0]?.messages.at(-1)?.content).toContain(contact)
+      ctx.projects.update(project.id, { sanitizeKnowledge: true })
+      await consult()
+      const unknown = requests[1]?.messages.at(-1)?.content
+      expect(unknown).toContain(open)
+      expect(unknown).not.toContain(contact)
+      expect(unknown).not.toContain('[EMAIL_1]')
+      expect(ctx.projectChat.history(project.id).map(message => message.content)).toEqual(['Personal values masked: 0'])
+
+      runtime.route = async () => ({
+        id: runtime.id, routeClass: 'own-vendor', model: 'vendor/model', label: 'Fixture',
+        baseURL: 'http://127.0.0.1.invalid', apiKey: 'fixture', contextWindow: 32_000, maxTokens: 1000,
+      })
+      await consult()
+      const explicit = requests[2]?.messages.at(-1)?.content
+      expect(explicit).toContain('The Quasar contact is [EMAIL_1]')
+      expect(explicit).not.toContain(contact)
+      expect(ctx.projectChat.history(project.id).map(message => message.content)).toEqual(['Personal values masked: 0', 'Personal values masked: 1'])
+    } finally {
       await ctx.fiber.dispose()
     }
   })

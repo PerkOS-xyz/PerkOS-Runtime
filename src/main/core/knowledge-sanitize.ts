@@ -127,11 +127,16 @@ export class KnowledgeSanitizer {
   #values = new Map<string, string>()
   #tokens = new Map<string, string>()
   #counts = new Map<string, number>()
+  #firstIndex: number
+
+  constructor(firstIndex = 1) {
+    this.#firstIndex = firstIndex
+  }
 
   private token(label: string, value: string): string {
     const existing = this.#tokens.get(value)
     if (existing !== undefined) return existing
-    const count = (this.#counts.get(label) ?? 0) + 1
+    const count = (this.#counts.get(label) ?? this.#firstIndex - 1) + 1
     this.#counts.set(label, count)
     const token = '[' + label + '_' + count + ']'
     this.#tokens.set(value, token)
@@ -207,13 +212,16 @@ export class KnowledgeSanitizer {
   }
 
   /** Forget values for notes that were shortened or dropped before dispatch. */
-  retain(prompt: string): void {
+  retain(prompt: string): number {
     const sent = new Set(Array.from(prompt.matchAll(placeholder), match => match[0]))
+    let personalValues = 0
     for (const token of this.#values.keys()) {
       if (!sent.has(token)) this.#values.delete(token)
+      else if (!token.startsWith('[TEXT_')) personalValues++
     }
     this.#tokens.clear()
     this.#counts.clear()
+    return personalValues
   }
 
   clear(): void {
@@ -223,7 +231,11 @@ export class KnowledgeSanitizer {
   }
 }
 
-/** Activation is internal and defaults to off until the project setting is introduced. */
-export function knowledgeSanitizer(route: RouteClass | undefined, enabled = false): KnowledgeSanitizer | undefined {
-  return enabled && route !== 'local' ? new KnowledgeSanitizer() : undefined
+/** A project opt-in also masks the Open knowledge allowed on an unresolved route. */
+export function knowledgeSanitizer(route: RouteClass | undefined, enabled = false, firstIndex?: number): KnowledgeSanitizer | undefined {
+  return enabled && route !== 'local' ? new KnowledgeSanitizer(firstIndex) : undefined
+}
+
+export function maskedKnowledgeNotice(count: number): string {
+  return 'Personal values masked: ' + count
 }

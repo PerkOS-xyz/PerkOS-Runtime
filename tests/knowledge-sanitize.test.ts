@@ -5,13 +5,14 @@ import { describe, expect, it } from 'vitest'
 import { knowledgeSanitizer } from '../src/main/core/knowledge-sanitize'
 
 describe('turn-local knowledge sanitization', () => {
-  it('defaults to off and leaves local routes alone', () => {
-    expect(knowledgeSanitizer('own-vendor')).toBeUndefined()
-    expect(knowledgeSanitizer('free')).toBeUndefined()
+  it('defaults to off and opts in for each known online route', () => {
+    for (const route of ['own-vendor', 'paid-api', 'free'] as const) {
+      expect(knowledgeSanitizer(route)).toBeUndefined()
+      const turn = knowledgeSanitizer(route, true)
+      expect(turn?.mask('ana@example.test')).toBe('[EMAIL_1]')
+    }
     expect(knowledgeSanitizer('local', true)).toBeUndefined()
-    expect(knowledgeSanitizer('own-vendor', true)).toBeDefined()
-    expect(knowledgeSanitizer('paid-api', true)).toBeDefined()
-    expect(knowledgeSanitizer('free', true)).toBeDefined()
+    expect(knowledgeSanitizer(undefined, true)?.mask('Email contact@example.test.')).toBe('Email [EMAIL_1].')
   })
 
   it('masks and restores the scanner’s supported values without serializing the map', () => {
@@ -32,15 +33,15 @@ describe('turn-local knowledge sanitization', () => {
   })
 
   it('restores only dispatched values and clears them at the end of the turn', () => {
-    const turn = knowledgeSanitizer('free', true)!
+    const turn = knowledgeSanitizer('own-vendor', true)!
     const first = turn.mask('ada@example.test is the contact. [EMAIL_1] is a literal example.')
     expect(first).toBe('[EMAIL_1] is the contact. [TEXT_1] is a literal example.')
     expect(turn.mask('sam@example.test is in the trimmed section.')).toContain('[EMAIL_2]')
-    turn.retain(first)
+    expect(turn.retain(first + '\n' + first)).toBe(1)
     expect(turn.restore('[EMAIL_1], [EMAIL_2], [TEXT_1]')).toBe('ada@example.test, [EMAIL_2], [EMAIL_1]')
     turn.clear()
     expect(turn.restore('[EMAIL_1]')).toBe('[EMAIL_1]')
-    const next = knowledgeSanitizer('free', true)!
+    const next = knowledgeSanitizer('own-vendor', true)!
     expect(next.mask('sam@example.test')).toBe('[EMAIL_1]')
     expect(next.restore('[EMAIL_1]')).toBe('sam@example.test')
   })
@@ -48,7 +49,7 @@ describe('turn-local knowledge sanitization', () => {
   it('reports newly written occurrences of dispatched placeholders without changing files', async () => {
     const folder = await mkdtemp(join(tmpdir(), 'perkos-placeholder-'))
     try {
-      const turn = knowledgeSanitizer('free', true)!
+      const turn = knowledgeSanitizer('own-vendor', true)!
       expect(await turn.watchFiles(folder)).toBeUndefined()
       const email = 'ada@example.test'
       const token = turn.mask(email)
@@ -89,7 +90,7 @@ describe('turn-local knowledge sanitization', () => {
       const large = join(folder, 'large.bin')
       const dropped = await open(large, 'w')
       try { await dropped.truncate(4 * 1024 * 1024 + 1) } finally { await dropped.close() }
-      const turn = knowledgeSanitizer('free', true)!
+      const turn = knowledgeSanitizer('own-vendor', true)!
       const value = 'ada@example.test'
       const token = turn.mask(value)
       const check = (await turn.watchFiles(folder))!

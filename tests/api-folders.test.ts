@@ -47,14 +47,7 @@ async function call(handlers: Record<string, Handler>, name: string, ...args: un
   return await handler(...args)
 }
 
-beforeEach(async () => {
-  // Avoid restoring the host's macOS terminal session in the login shell.
-  vi.stubEnv('SHELL', '/bin/sh')
-  vi.stubEnv('TERM_SESSION_ID', undefined)
-  dataDir = mkdtempSync(join(tmpdir(), 'perkos-api-folders-'))
-  site = join(dataDir, 'cafe-site')
-  mkdirSync(site)
-  writeFileSync(join(dataDir, 'notes.txt'), 'not a folder')
+async function openProjectStore() {
   ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
@@ -63,12 +56,42 @@ beforeEach(async () => {
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Terminals)
+}
+
+beforeEach(async () => {
+  // Avoid restoring the host's macOS terminal session in the login shell.
+  vi.stubEnv('SHELL', '/bin/sh')
+  vi.stubEnv('TERM_SESSION_ID', undefined)
+  dataDir = mkdtempSync(join(tmpdir(), 'perkos-api-folders-'))
+  site = join(dataDir, 'cafe-site')
+  mkdirSync(site)
+  writeFileSync(join(dataDir, 'notes.txt'), 'not a folder')
+  await openProjectStore()
 })
 
 afterEach(async () => {
   await ctx.fiber.dispose()
   vi.unstubAllEnvs()
   rmSync(dataDir, { recursive: true, force: true })
+})
+
+it('round-trips knowledge masking for one project across a restart', async () => {
+  const orgId = ctx.orgs.active()
+  const project = ctx.projects.create({ orgId, name: 'Protected fixture' })
+  const other = ctx.projects.create({ orgId, name: 'Default fixture' })
+  expect(project.sanitizeKnowledge).toBe(false)
+  let desktop = createApi(ctx, windowHost(site))
+  await expect(call(desktop.handlers, 'projects.update', project.id, { sanitizeKnowledge: 'true' })).rejects.toThrow('mask personal values')
+  await expect(call(desktop.handlers, 'projects.update', project.id, { sanitizeKnowledge: true })).resolves.toMatchObject({ sanitizeKnowledge: true })
+  expect(ctx.projects.project(other.id)?.sanitizeKnowledge).toBe(false)
+
+  await ctx.fiber.dispose()
+  await openProjectStore()
+  expect(ctx.projects.project(project.id)?.sanitizeKnowledge).toBe(true)
+  expect(ctx.projects.project(other.id)?.sanitizeKnowledge).toBe(false)
+  desktop = createApi(ctx, windowHost(site))
+  await expect(call(desktop.handlers, 'projects.update', project.id, { sanitizeKnowledge: false })).resolves.toMatchObject({ sanitizeKnowledge: false })
+  expect(ctx.projects.project(project.id)?.sanitizeKnowledge).toBe(false)
 })
 
 it('lets only the local window choose or reset the work folder', async () => {

@@ -260,6 +260,8 @@ export interface Project {
   cleanupFinishedTasks?: boolean
   /** Hours to keep a merged task's checkout and local branch after it reaches Done. */
   cleanupGraceHours?: number
+  /** Mask personal values in knowledge sent on Trusted online routes. Off by default. */
+  sanitizeKnowledge?: boolean
   /** With cleanup of finished tasks off: the open offer to clean up the whole finished project. */
   cleanupOffer?: ProjectCleanupOffer
   merger?: { nodeId: string; agentId: string; name: string }
@@ -2354,7 +2356,7 @@ export interface PerkosApi {
     exportDesk(projectId: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
-    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks' | 'routingOrder' | 'mergingOrder' | 'cleanupFinishedTasks' | 'cleanupGraceHours' | 'mergeTrain'>> & { theme?: ProjectTheme | null }): Promise<Project>
+    update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks' | 'routingOrder' | 'mergingOrder' | 'cleanupFinishedTasks' | 'cleanupGraceHours' | 'sanitizeKnowledge' | 'mergeTrain'>> & { theme?: ProjectTheme | null }): Promise<Project>
     /** Clean up or Keep a finished project's open cleanup offer. Only from a window on this computer. */
     decideCleanup(id: string, offer: string, decision: 'clean' | 'keep'): Promise<void>
     /** Delete the project and its board. */
