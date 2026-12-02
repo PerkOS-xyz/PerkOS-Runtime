@@ -93,7 +93,7 @@ import { WorkFolder, WorkFolderUnavailable, WORK_FOLDER_WAIT } from './work-fold
 import { journalCommandRepair } from './repair'
 import type {} from './scheduler'
 import type {} from './knowledge'
-import { knowledgeRouteClass } from './knowledge-privacy'
+import { knowledgeRouteClass, privacyOmissions } from './knowledge-privacy'
 import { knowledgeSanitizer, maskedKnowledgeNotice, type KnowledgeSanitizer } from './knowledge-sanitize'
 import { looksSecret } from './knowledge/note'
 import { redact } from './log'
@@ -278,7 +278,7 @@ function readBuildChecks(folder: string, projectRoot: string | undefined, base: 
     return file.code === 0 ? file.stdout : undefined
   })
 }
-type RunWorkspace = ReturnType<typeof buildWorkspace> & { knowledgeProject?: string; chatId?: string }
+type RunWorkspace = ReturnType<typeof buildWorkspace> & { knowledgeProject?: string; chatId?: string; privacyNotice?: string }
 type ProtectedKnowledge = { projectId: string; sanitizer: KnowledgeSanitizer }
 type BuildTimeout = 'build-silent' | 'build-deadline'
 type BuilderRetry = ConnectionDrop | BuildTimeout | 'codex-temp-cleanup'
@@ -8279,12 +8279,14 @@ export class Work extends Service {
       const policy = vault?.privacyFilter(routeClass)
       // The live engine history can still contain note bodies from earlier turns.
       const privacyKey = policy?.sessionKey
-      const canRead = privacyKey === undefined ? undefined : policy
+      const omissions = privacyOmissions(routeClass)
+      const canRead = privacyKey === undefined ? undefined : omissions.track(policy)
       run.chatId = workspace.chatId = buildChatId(taskId, projectOnlyKnowledge, privacyKey === undefined ? undefined : `${project.orgId}-${privacyKey}`)
       const knowledge = vault?.relevant(`${task.name}\n${task.prompt}`, project.id, undefined, projectOnlyKnowledge, canRead, sanitizer)
       // A last attempt can quote knowledge from a turn that ran before the opt-in.
       const contextTask = sanitizer === undefined ? promptTask : { ...promptTask, result: undefined }
       const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: contextTask, agent, reviewBudget, knowledge, rules: vault?.rules(project.id, canRead, sanitizer), shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
+      workspace.privacyNotice = omissions.notice()
       const fileInstruction = sanitizer?.fileInstruction()
       if (fileInstruction) context.push({ name: 'Knowledge placeholder instructions', priority: 0, required: true, text: fileInstruction })
       const checkPlaceholderWrites = sanitizer === undefined ? undefined : await sanitizer.watchFiles(folder, run.controller.signal)
@@ -9075,6 +9077,10 @@ export class Work extends Service {
     if (protectedKnowledge !== undefined) {
       const count = protectedKnowledge.sanitizer.retain(context === undefined ? prompt : fittedNotes)
       this.reportMaskedKnowledge(protectedKnowledge.projectId, count)
+    }
+    if (workspace?.privacyNotice !== undefined && subjectId !== undefined) {
+      const task = this.ctx.projects.task(subjectId)
+      if (task !== undefined) this.say(task, workspace.privacyNotice)
     }
     const engine = this.ctx.get('engine')
     if (workspace !== undefined && engine !== undefined && engine.serves(picked.runtime)) {

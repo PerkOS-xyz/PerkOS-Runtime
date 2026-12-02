@@ -18,8 +18,18 @@ import { writeJson } from './store'
 export const KNOWLEDGE_PRIVACY_FILE = 'knowledge-privacy.json'
 export const PRIVATE_SCOPE_SYNC_VERSION = 2
 
+const ROUTE_DESCRIPTIONS: Record<RouteClass, string> = {
+  local: 'a local route',
+  'own-vendor': 'its own subscription',
+  'paid-api': 'a paid API',
+  free: 'a free provider',
+}
+
 type Labels = Record<string, KnowledgePrivacyLabel>
-type PrivacyFilter = ((note: PrivacyNote) => boolean) & {
+type PrivacyPredicate = ((note: PrivacyNote) => boolean) & {
+  readonly labelFor: (note: PrivacyNote) => KnowledgePrivacyLabel
+}
+type PrivacyFilter = PrivacyPredicate & {
   readonly sessionKey?: string
   readonly isRestricted?: (note: PrivacyNote) => boolean
 }
@@ -254,18 +264,44 @@ export function privacyFilter(dataDir: string, routeClass: RouteClass | undefine
   return Object.assign(canRead, { sessionKey, isRestricted: (note: PrivacyNote) => labelFor(note) !== 'open' })
 }
 
+/** Count distinct notes rejected by the turn's readers, using the same labels that enforced the policy. */
+export function privacyOmissions(route: RouteClass | undefined) {
+  const omitted = new Map<string, KnowledgePrivacyLabel>()
+  return {
+    track(canRead?: PrivacyPredicate): ((note: PrivacyNote) => boolean) | undefined {
+      if (canRead === undefined) return undefined
+      return note => {
+        if (canRead(note)) return true
+        omitted.set(JSON.stringify([note.scopeId, note.id]), canRead.labelFor(note))
+        return false
+      }
+    },
+    notice(): string | undefined {
+      if (omitted.size === 0) return undefined
+      const counts = { trusted: 0, private: 0, open: 0 }
+      for (const label of omitted.values()) counts[label]++
+      const notes = (['trusted', 'private'] as const).filter(label => counts[label] > 0).map(label => {
+        const name = label === 'trusted' ? 'Trusted' : 'Private'
+        return `${counts[label]} ${name} ${counts[label] === 1 ? 'note' : 'notes'}`
+      }).join(' and ')
+      const destination = route === undefined ? 'an unknown route' : ROUTE_DESCRIPTIONS[route]
+      return `${notes} ${omitted.size === 1 ? 'was' : 'were'} left out: this turn uses ${destination}.`
+    },
+  }
+}
+
 function privacyAccess(dataDir: string, routeClass: RouteClass | undefined, orgOf?: (scopeId: string) => string | undefined) {
   const privacy = readKnowledgePrivacy(dataDir)
   // Losing the labels must not send notes the person labelled off this computer: `noteLabel` makes them Private.
   const trusted = privacy.unreadable ? [] : trustedRoutes(dataDir)
   const labelFor = (note: PrivacyNote): KnowledgePrivacyLabel => noteLabel(privacy, note, orgOf?.(note.scopeId))
-  const canRead = (note: PrivacyNote): boolean => labelAllows(labelFor(note), routeClass, trusted)
+  const canRead = Object.assign((note: PrivacyNote) => labelAllows(labelFor(note), routeClass, trusted), { labelFor })
   return { privacy, trusted, canRead, labelFor }
 }
 
 /** A single policy snapshot for the automatic Global brief and any reply or session derived from it. */
 export function globalChatPrivacy(dataDir: string, routeClass: RouteClass | undefined): {
-  canRead: (note: PrivacyNote) => boolean
+  canRead: PrivacyPredicate
   revision: string
 } {
   const { privacy, trusted, canRead } = privacyAccess(dataDir, routeClass)
@@ -281,7 +317,7 @@ export function globalChatPrivacy(dataDir: string, routeClass: RouteClass | unde
 
 /** The policy for the notes and any model replies a project conversation can reuse. */
 export function projectChatPrivacy(dataDir: string, routeClass: RouteClass | undefined, scopes: readonly string[], orgOf: (scopeId: string) => string | undefined): {
-  canRead?: (note: PrivacyNote) => boolean
+  canRead?: PrivacyPredicate
   revision?: string
 } {
   const { privacy, canRead } = privacyAccess(dataDir, routeClass, orgOf)

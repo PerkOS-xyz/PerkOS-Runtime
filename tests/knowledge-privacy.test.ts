@@ -10,20 +10,26 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Connections } from '../src/main/core/connections'
 import { Knowledge } from '../src/main/core/knowledge'
+import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
+import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
+import { SparkyDesk } from '../src/main/core/sparky-desk'
+import { sparkyChatId } from '../src/shared/chats'
 import { businessScope, noteLabel, strictestLabel } from '../src/shared/knowledge-privacy'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Secrets } from '../src/main/core/secrets'
+import { Work } from '../src/main/core/work'
 import * as free from '../src/main/plugins/runtime-free'
 import { RemoteAccess } from '../src/main/remote'
 import { buildApi } from '../src/shared/client'
-import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
+import { LINK_ACTIONS, type ChatMessage, type CoreEvent, type RouteClass } from '../src/shared/contract'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { ROUTE_CLASSES } from '../src/shared/model-choice'
+import { sparkyOf } from '../src/shared/setup'
 import { freePort } from './free-port'
 import { linkComputers } from './link-fixture'
-import { sharedData } from './shared-data'
+import { projectWithCheckout, sharedData } from './shared-data'
 
 const windowHost: ApiHost = { local: true, pickFolder: async () => undefined, openExternal: async () => undefined, confirmPrivateKnowledge: async () => true }
 const globalScope = { kind: 'scope', id: 'global' } as const
@@ -259,6 +265,125 @@ it('filters many notes from one read of the labels and the trusted routes', asyn
   await api.runtimes.setTrustedRoute('own-vendor', false)
   expect([kept, labelled].filter(toOwnVendor)).toEqual([kept, labelled])
   expect([kept, labelled].filter(ctx.knowledge.privacyFilter('own-vendor'))).toEqual([])
+})
+
+async function chatRuntime() {
+  await ctx.plugin(Runtimes)
+  await ctx.plugin(Chats, { dataDir })
+  const requests: RuntimeChatRequest[] = []
+  const runtime: BotRuntime = {
+    id: 'privacy-test',
+    status: async () => ({ id: 'privacy-test', label: 'Test runtime', where: 'Test', state: 'ready', local: false,
+      routeClass: 'free', detail: '', models: ['synthetic'], defaultModel: 'synthetic', actions: [] }),
+    async *chat(request) {
+      requests.push(request)
+      yield { type: 'text', delta: 'Synthetic reply.' }
+    },
+  }
+  ctx.effect(() => ctx.runtimes.add(runtime))
+  const bot = ctx.bots.create({ name: 'Test agent', role: 'builder', runtime: runtime.id, model: 'synthetic', instructions: '' })
+  return { bot, runtime, requests }
+}
+
+it('shows one task-chat notice on both linked nodes with masking off, and none when all notes are allowed', async () => {
+  const { bot, runtime, requests } = await chatRuntime()
+  const status = await runtime.status()
+  let routeClass: RouteClass = 'free'
+  runtime.status = async () => ({ ...status, local: routeClass === 'local', routeClass })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Synthetic project' })
+  ctx.projects.update(project.id, { sanitizeKnowledge: false })
+  const scope = 'project:' + project.id
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Synthetic task', agentId: bot.id })
+  const chatId = 'task-' + task.id
+  const candidates = [
+    { title: 'Synthetic restricted title one', body: 'Synthetic restricted body one' },
+    { title: 'Synthetic restricted title two', body: 'Synthetic restricted body two' },
+  ]
+  for (const candidate of candidates) {
+    const note = ctx.knowledge.write(scope, candidate)
+    ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+  }
+  const allowed = 'Synthetic instructions say to contact open@example.test.'
+  ctx.knowledge.write(scope, { title: 'Synthetic open title', body: allowed })
+  const remote = new RemoteAccess(ctx, { dataDir, webRoot: join(root, 'web'), port: await freePort() })
+  const laptop = new Context()
+  const received: ChatMessage[] = []
+  try {
+    await remote.enable()
+    await sharedData(laptop, join(root, 'laptop'))
+    laptop.on('nodes/event', (_nodeId, event) => {
+      if (event.type === 'turn/done' && event.chatId === chatId) received.push(event.message)
+    })
+    const node = await linkComputers(laptop.nodes, remote)
+    await expect.poll(() => laptop.nodes.list()[0]?.state, { timeout: 8000 }).toBe('online')
+
+    ctx.chats.sendTask(task, 'What do the synthetic notes say?')
+    await expect.poll(() => received.length, { timeout: 8000 }).toBe(1)
+    const reply = ctx.chats.history(chatId).at(-1)
+    expect(reply).toMatchObject({ content: 'Synthetic reply.', privacyNotice: '2 Private notes were left out: this turn uses a free provider.' })
+    expect(received[0]).toEqual(reply)
+    expect((await laptop.nodes.call(node.id, 'chats.history', [chatId], AT_THE_WINDOW) as ChatMessage[]).at(-1)).toEqual(reply)
+    expect(requests[0]?.bot.instructions).toContain(allowed)
+    for (const { title, body } of candidates) {
+      expect(JSON.stringify([requests[0], reply, received])).not.toContain(title)
+      expect(JSON.stringify([requests[0], reply, received])).not.toContain(body)
+    }
+
+    routeClass = 'local'
+    await expect.poll(() => ctx.chats.answeringIn(id => id === chatId)).toBe(false)
+    ctx.chats.sendTask(task, 'What do the synthetic notes say now?')
+    await expect.poll(() => received.length, { timeout: 8000 }).toBe(2)
+    expect(ctx.chats.history(chatId).at(-1)).toEqual(received[1])
+    expect(received[1]).not.toHaveProperty('privacyNotice')
+    expect(requests[1]?.bot.instructions).toContain(candidates[0]!.body)
+  } finally {
+    await remote.dispose()
+    await laptop.fiber.dispose()
+  }
+}, 20_000)
+
+it.each(['agent', 'project', 'sparky'] as const)('shows a single notice with both labels in %s chat', async chat => {
+  const { bot, requests } = await chatRuntime()
+  await ctx.plugin(ProjectChat)
+  await ctx.plugin(SparkyDesk, { dataDir })
+  const sparky = sparkyOf(ctx.bots.list())!
+  ctx.bots.update(sparky.id, { runtime: bot.runtime, model: bot.model })
+  const scope = projectScope()
+  const projectId = scope.slice('project:'.length)
+  const where = chat === 'agent' ? 'global' : scope
+  ctx.knowledge.setPrivacy({ kind: 'scope', id: where }, 'trusted')
+  noteIn(where)
+  const note = ctx.knowledge.write(where, { title: 'Synthetic private title', body: 'Synthetic private body.' })
+  ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+
+  const question = 'What are the launch plans?'
+  const id = chat === 'agent' ? bot.id : chat === 'project' ? projectChatId(projectId) : sparkyChatId(projectId)
+  if (chat === 'agent') ctx.chats.send(bot.id, question)
+  if (chat === 'project') ctx.projectChat.send(projectId, question)
+  if (chat === 'sparky') ctx.sparkyDesk.send(projectId, question, false)
+  await expect.poll(() => ctx.chats.history(id).at(-1)?.privacyNotice).toBe('1 Trusted note and 1 Private note were left out: this turn uses a free provider.')
+  expect(ctx.chats.history(id, undefined, true).at(-1)).not.toHaveProperty('privacyNotice')
+  expect(JSON.stringify(requests[0])).not.toMatch(/Launch plans|Synthetic private (title|body)/)
+})
+
+it('reports the notes and rules withheld from a task build in one project activity line', async () => {
+  const { bot, requests } = await chatRuntime()
+  await ctx.plugin(ProjectChat)
+  await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
+  vi.spyOn(ctx.work, 'checkAgentAccess').mockImplementation(() => {})
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Synthetic build project' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Synthetic build', agentId: bot.id })
+  const scope = 'project:' + project.id
+  const note = ctx.knowledge.write(scope, { title: 'Synthetic omitted rule', category: 'Rules', body: 'Use the restricted test procedure.' })
+  ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+  ctx.knowledge.setPrivacy({ kind: 'note', id: noteIn(scope).id }, 'private')
+  ctx.work.start(task.id)
+
+  await expect.poll(() => requests.length, { timeout: 10_000 }).toBe(1)
+  expect(requests[0]?.messages.at(-1)?.content).not.toMatch(/Synthetic omitted rule|restricted test procedure|Launch plans|Private notes were left out/)
+  const activity = ctx.projectChat.history(project.id).filter(message => message.content.includes('Private notes were left out'))
+  expect(activity.map(message => message.content)).toEqual([`${task.code} Synthetic build: 2 Private notes were left out: this turn uses a free provider.`])
+  await expect.poll(() => ctx.work.states().length, { timeout: 10_000 }).toBe(0)
 })
 
 it('labels only notes and scopes that exist', async () => {
