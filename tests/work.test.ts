@@ -131,6 +131,14 @@ async function core(pullRequests?: PullRequests, github: (args: string[]) => Pro
   return ctx
 }
 
+function pinOwnedFixtures(left: Context, right: Context): void {
+  for (const [host, peer] of [[left, right], [right, left]] as const) {
+    const peerId = peer.nodes.self().id
+    writeFileSync(join(host.db.dataDir!, 'devices.json'), JSON.stringify([{ nodeId: peerId, key: peer.nodes.key!.jwk }]))
+    vi.spyOn(host.nodes, 'takesOplogCheckpointsFrom').mockImplementation(id => id === peerId)
+  }
+}
+
 const until = async (check: () => boolean): Promise<void> => {
   await expect.poll(check, { timeout: workTimeout }).toBe(true)
 }
@@ -380,6 +388,7 @@ it('refuses offline writes after transfer and stops the former owner when it rec
     yield 'Result from the former owner.'
   }
   try {
+    pinOwnedFixtures(ctx, remote)
     const { task } = setup(ctx)
     const item = task('Transfer my work')
     const scope = `project:${item.projectId}`
@@ -394,7 +403,13 @@ it('refuses offline writes after transfer and stops the former owner when it rec
     expect(initialLease).toMatchObject({ ownerNode: ctx.nodes.self().id, counter: 1 })
 
     const next = remote.nodes.self()
-    remote.projects.reassign(item.id, { ownerNode: next.id, ownerName: next.name })
+    const assignment = { ownerNode: next.id, ownerName: next.name }
+    const beforeGrant = remote.oplog.vector(scope)
+    expect(remote.projects.reassign(item.id, assignment)).toMatchObject({ ownerNode: ctx.nodes.self().id, ownerCounter: 1 })
+    expect(remote.oplog.vector(scope)).toEqual(beforeGrant)
+    ctx.oplog.write(scope, 'project', item.projectId, { routingOrder: [next.id] }, 'window')
+    remote.oplog.apply(scope, ctx.oplog.since(scope, remote.oplog.vector(scope)))
+    remote.projects.reassign(item.id, assignment)
     expect(remote.projects.task(item.id)?.ownerCounter).toBe(2)
     await vi.advanceTimersByTimeAsync(60_000)
     expect(ctx.oplog.get(scope, 'task', item.id, TASK_LEASE)?.[TASK_LEASE]).toMatchObject({ counter: 1, renewedAt: started + 60_000 })
@@ -462,6 +477,7 @@ it.each(['verified', 'different tree', 'owner returned'] as const)('prepares a b
   mkdirSync(backupDir)
   const backup = await core(undefined, undefined, undefined, false, backupDir)
   try {
+    pinOwnedFixtures(owner, backup)
     vi.spyOn(owner.work, 'reviewTasks').mockResolvedValue(undefined)
     vi.spyOn(backup.work, 'reviewTasks').mockResolvedValue(undefined)
     const origin = testCheckout(dataDir)
@@ -479,6 +495,7 @@ it.each(['verified', 'different tree', 'owner returned'] as const)('prepares a b
     owner.projects.setReview(project.id, 'reviewer')
     vi.useFakeTimers({ toFake: ['Date'] })
     const task = owner.projects.createTask({ projectId: project.id, name: 'Review this', status: 'In progress', ownerNode: owner.nodes.self().id })
+    expect(owner.projects.renewTaskLease(task)?.ownerCounter).toBe(task.ownerCounter)
     const notice = 'Review was interrupted.'
     owner.projects.record(task.id, { status: 'Review', worktree: '/other/computer', branch: 'task', diffStart: base, reviewTree: tree, reviewNotice: notice })
     vi.setSystemTime(Date.now() + TASK_LEASE_TAKEOVER_MS)
@@ -488,6 +505,7 @@ it.each(['verified', 'different tree', 'owner returned'] as const)('prepares a b
     const checkout = testCheckout(backupDir, join(backupDir, 'checkout'), origin)
     backup.projects.setFolder(project.id, checkout)
     const snapshot = backup.projects.task(task.id)!
+    expect(backup.projects.reviewRepairLeaseExpired(snapshot, Date.now())).toBe(true)
     const repair = { version: 'test', count: 1, done: ['notice'], times: [Date.now()], note: 'Retry the review.' }
     const eligible = vi.fn().mockReturnValueOnce(true).mockReturnValue(scenario !== 'owner returned')
     expect(await backup.work.takeOverReviewRepair(snapshot, repair, eligible)).toBe(scenario === 'verified')
