@@ -466,12 +466,12 @@ describe('a board that runs on its own', () => {
     ctx.projects.setAutoRun(project.id, true)
     ctx.nodes.updater = new AutoUpdate({
       port: 0, recoveryLog: join(dataDir, 'recovery.log'), root: dataDir, version: 'old', settleMs: mode === 'draining' ? 0 : undefined, enabled: mode !== 'off', busy: () => true,
-      changed: () => {}, relaunch: () => {},
+      changed: () => {}, relaunch: () => {}, verifiedTree: () => 'abcdef123',
       run: async (_cwd, _command, args) => {
         if (mode === 'off') throw new Error('Disabled updater must not run')
         if (mode === 'failed') throw new Error('Network unavailable')
         if (args[0] === 'branch') return 'main'
-        if (args[0] === 'ls-remote') return 'ref: refs/heads/main HEAD'
+        if (args[0] === 'ls-remote') return 'ref: refs/heads/main\tHEAD\nabcdef123\tHEAD'
         if (args[0] === 'rev-parse') return args[1] === 'HEAD' ? 'old' : 'abcdef123'
         return ''
       },
