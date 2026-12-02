@@ -26,7 +26,8 @@
  * named the command was read past.
  */
 import { VENDORS } from '../main/plugins/runtime-subscriptions/vendors'
-import type { AccountCode, AccountStatus, AccountView, RemoteStatus, RuntimeStatus, WalletChain } from '../shared/contract'
+import type { AccountCode, AccountStatus, AccountView, KnowledgePrivacyLabel, RemoteStatus, RuntimeStatus, WalletChain } from '../shared/contract'
+import { isPrivacyLabel } from '../shared/knowledge-privacy'
 import type { Row } from './menu'
 import { cannotDraw, qrLines, qrSquares, type NoPicture, type Screen } from './qr'
 
@@ -37,7 +38,11 @@ export type Command =
   | { name: 'status' }
   | { name: 'connect' | 'disconnect' | 'test'; id: string }
   | { name: 'account' | 'sign-in' | 'sign-out' | 'cancel' | 'yes' | 'no' }
+  | KnowledgePrivacyCommand
   | { name: 'error'; text: string }
+
+type KnowledgePrivacyCommand = { name: 'knowledge-privacy'; scope: string; label: KnowledgePrivacyLabel; confirmed: boolean }
+export type ConsoleKnowledgePrivacy = (command: KnowledgePrivacyCommand, say: (line: string) => void) => Promise<void>
 
 /** The runtimes, as much of them as the console uses. */
 export interface ConsoleRuntimes {
@@ -72,6 +77,7 @@ export const HELP: readonly string[] = [
   '  yes, no            answer when sign-in asks whether a wallet is yours',
   '  cancel             stop waiting for a sign-in',
   '  sign-out           sign this computer out of PerkOS Cloud',
+  '  knowledge-privacy <scope> <open|trusted|private>  set a knowledge scope’s label',
   '  help               this list',
 ]
 
@@ -90,6 +96,14 @@ export function parseCommand(line: string): Command {
   // The whole word, so one stray key does not answer whether a wallet is the person's.
   if (about === 'account' || about === 'sign-in' || about === 'sign-out' || about === 'cancel' || about === 'yes' || about === 'no') {
     return id === undefined ? { name: about } : { name: 'error', text: `Type ${about} by itself.` }
+  }
+  if (name === 'knowledge-privacy') {
+    const [label, confirmation] = rest
+    if (id !== undefined && /^(global|(?:project|business):[A-Za-z0-9_-]+)$/.test(id) && isPrivacyLabel(label)
+      && (rest.length === 1 || (rest.length === 2 && label === 'private' && confirmation === 'confirm'))) {
+      return { name, scope: id, label, confirmed: confirmation === 'confirm' }
+    }
+    return { name: 'error', text: 'Type knowledge-privacy <scope> <open|trusted|private>.' }
   }
   if (name === 'connect' || name === 'disconnect' || name === 'test') {
     if (id === undefined || rest.length > 0) return { name: 'error', text: `Type ${name} <id>, with an id from status.` }
@@ -581,6 +595,29 @@ function notReady(status: RuntimeStatus, id: string): string | undefined {
   return undefined
 }
 
+/** Handles the warning and confirmation in this terminal's own session. */
+export function knowledgePrivacyConsole(apply: (
+  scope: string, label: KnowledgePrivacyLabel, confirm: (warning: string) => boolean,
+) => unknown): ConsoleKnowledgePrivacy {
+  let awaiting: { scope: string; expires: number } | undefined
+  return async ({ scope, label, confirmed }, say) => {
+    const approved = confirmed && awaiting?.scope === scope && awaiting.expires > Date.now()
+    awaiting = undefined
+    if (confirmed && !approved) {
+      say(`Type knowledge-privacy ${scope} private first to read the warning.`)
+      return
+    }
+    await apply(scope, label, warning => {
+      if (approved) return true
+      wrapped(warning).forEach(say)
+      say(`Type knowledge-privacy ${scope} private confirm to continue.`)
+      awaiting = { scope, expires: Date.now() + 5 * 60_000 }
+      return false
+    })
+    if (label !== 'private' || approved) say(`Knowledge scope ${scope} is now ${label}.`)
+  }
+}
+
 /**
  * Run one command, printing as it goes.
  * @param command - what the person typed, read.
@@ -589,7 +626,11 @@ function notReady(status: RuntimeStatus, id: string): string | undefined {
  * @param account - the person's PerkOS account on this computer; without it the account commands say so.
  * @param screen - what the terminal can show, asked when a QR code is about to be drawn. Without it none is.
  */
-export async function runCommand(command: Command, runtimes: ConsoleRuntimes, say: (line: string) => void, account?: ConsoleAccount, screen?: () => Screen): Promise<void> {
+export async function runCommand(command: Command, runtimes: ConsoleRuntimes, say: (line: string) => void, account?: ConsoleAccount, screen?: () => Screen, knowledgePrivacy?: ConsoleKnowledgePrivacy): Promise<void> {
+  if (command.name === 'knowledge-privacy') {
+    if (!knowledgePrivacy) return say('Change knowledge privacy in an interactive console on this computer.')
+    return knowledgePrivacy(command, say)
+  }
   if (command.name === 'code') return
   if (command.name === 'error') return say(command.text)
   if (command.name === 'help') return HELP.forEach(line => say(line))

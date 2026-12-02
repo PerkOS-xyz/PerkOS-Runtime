@@ -77,6 +77,8 @@ import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/i
 import { plainFolderReason, type RouterStatus } from '../shared/routing'
 import { AT_THE_COMPUTER } from './plugins/desks'
 import { isLinkedRequestId } from '../shared/linked-timeout'
+import { isPrivacyLabel } from '../shared/knowledge-privacy'
+import { setKnowledgeScopePrivacy } from './core/knowledge-keys'
 
 /** Only the linked transport can attach an authenticated delivery ID to a send-back. */
 export const LINKED_SEND_BACK = Symbol('linked send-back')
@@ -98,6 +100,8 @@ export interface ApiHost {
   /** Ask where to save the filtered journal and stream it there. Returns false when canceled. */
   saveLogs?(jsonl: AsyncIterable<string>): Promise<boolean>
   local: boolean
+  /** Show and wait for the warning before preparing a Private knowledge scope. */
+  confirmPrivateKnowledge?(warning: string): Promise<boolean>
   /** Send a system notice on the desktop host. */
   testNotice?(): void
   openWindow?(projectId: string): void
@@ -2226,9 +2230,14 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'knowledge.privacy': () => ctx.knowledge.privacy(),
     // Window only (see `WINDOW_ONLY`): a label says where this computer's notes may go, so only the person at it sets one.
     'knowledge.setPrivacy': (target, label) => {
+      requireWindowSetting()
       const kind = field(target, 'kind')
       if (kind !== 'scope' && kind !== 'note') throw new Error('Choose a knowledge scope or note.')
-      return ctx.knowledge.setPrivacy({ kind, id: text(field(target, 'id'), kind) }, label)
+      const id = text(field(target, 'id'), kind)
+      if (!isPrivacyLabel(label)) throw new Error('Choose a valid knowledge privacy label.')
+      if (kind === 'note') return ctx.knowledge.setPrivacy({ kind, id }, label)
+      const confirm = host.confirmPrivateKnowledge
+      return setKnowledgeScopePrivacy(ctx, id, label, confirm === undefined ? undefined : { surface: 'window', confirm })
     },
     'knowledge.privateSync': value => {
       requireWindowSetting()

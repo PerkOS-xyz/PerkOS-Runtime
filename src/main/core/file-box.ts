@@ -29,6 +29,7 @@ function keyOf(dataDir: string): Buffer {
 export function fileBox(dataDir: string): SecretBox {
   const key = keyOf(dataDir)
   return {
+    protection: 'same-disk',
     available: async () => true,
     encrypt: async plain => {
       const iv = randomBytes(12)

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AccountCode, AccountStatus, AccountView, RuntimeStatus } from '../src/shared/contract'
-import { type ConsoleAccount, type ConsoleRuntimes, HELP, type Pairing, type Served, type StartAt, WIDEST_LINE, accountLines, codeLines, endSignIn, enterLines, parseCommand, printable, runCommand, startLines, statusLine, testLine, walletLines, wrapped } from '../src/server/console'
+import { type ConsoleAccount, type ConsoleRuntimes, HELP, type Pairing, type Served, type StartAt, WIDEST_LINE, accountLines, codeLines, endSignIn, enterLines, knowledgePrivacyConsole, parseCommand, printable, runCommand, startLines, statusLine, testLine, walletLines, wrapped } from '../src/server/console'
 import { readFileSync } from 'node:fs'
 import { readCodeAnswer } from '../src/main/core/account'
 import { VENDORS } from '../src/main/plugins/runtime-subscriptions/vendors'
@@ -57,6 +57,33 @@ describe('parseCommand', () => {
     expect(parseCommand('test a b')).toMatchObject({ name: 'error' })
     expect(parseCommand('login claude-code')).toEqual({ name: 'error', text: 'Unknown command "login claude-code". Type help for the list.' })
   })
+})
+
+it('shows the server warning before accepting a separate confirmation for the same scope', async () => {
+  const applied: string[] = []
+  const lines: string[] = []
+  const say = (line: string): void => { lines.push(line) }
+  const session = knowledgePrivacyConsole((scope, label, confirm) => {
+    if (label !== 'private' || confirm('The wrapping key is stored on the same disk as the knowledge files.')) applied.push(scope + ' ' + label)
+  })
+  const global = 'knowledge-privacy global private'
+  const run = (text: string) => runCommand(parseCommand(text), fakeRuntimes([]), say, undefined, undefined, session)
+  await run(global + ' confirm')
+  expect(applied).toEqual([])
+  await run(global)
+  expect(lines).toContain('The wrapping key is stored on the same disk as the knowledge files.')
+  expect(lines).toContain('Type knowledge-privacy global private confirm to continue.')
+  expect(applied).toEqual([])
+  await run('knowledge-privacy project:other private confirm')
+  expect(applied).toEqual([])
+  await run(global)
+  await run(global + ' confirm')
+  await run(global + ' confirm')
+  expect(applied).toEqual(['global private'])
+  await run('knowledge-privacy global open')
+  expect(applied).toEqual(['global private', 'global open'])
+  expect(await runCommand(parseCommand(global), fakeRuntimes([]), say)).toBeUndefined()
+  expect(lines.at(-1)).toMatch(/interactive console/)
 })
 
 describe('statusLine', () => {
@@ -953,7 +980,7 @@ describe('what the console prints when it starts', () => {
     // The one place this file runs a command is the line the person typed. Where the arrow keys choose,
     // keyboard.ts runs it, for a key: nothing signs in by itself.
     expect(entry().match(/runCommand\(/g)).toHaveLength(1)
-    expect(running(entry())).toContain('    runCommand(command, ctx.runtimes, text => console.log(text), ctx.account, screen).catch((error: unknown) => {')
+    expect(running(entry())).toContain('    runCommand(command, ctx.runtimes, text => console.log(text), ctx.account, screen, knowledgePrivacy).catch((error: unknown) => {')
     // A piece of each sentence: of the pairing block, the port's problem, who is signed in, and the menus. The
     // pointer to help ends as the menu's help row does, so that piece stands for both.
     const pieces = [

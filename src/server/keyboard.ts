@@ -20,7 +20,7 @@ import type { Board } from './board'
 import {
   ANSWER_HEADING, CONNECT_HEADING, MENU_HEADING, SIGN_OUT_HEADING, WAITING_FOR_PHONE,
   answerRows, connectRows, keyboardLines, menuRows, parseCommand, printable, runCommand, signOutRows, wrapped,
-  type Command, type ConsoleAccount, type ConsoleRuntimes, type Pairing, type Served,
+  type Command, type ConsoleAccount, type ConsoleKnowledgePrivacy, type ConsoleRuntimes, type Pairing, type Served,
 } from './console'
 import { folded, frame, menuOf, step, unmarked, withRows, type Key, type Menu } from './menu'
 import type { Screen } from './qr'
@@ -37,6 +37,7 @@ export interface KeyboardDeps {
   served: Served
   /** The subscriptions: the connect list, and the commands. */
   runtimes: ConsoleRuntimes
+  knowledgePrivacy?: ConsoleKnowledgePrivacy
   /** The account: the commands, and `get()` for who is signed in, read from this computer. */
   account: ConsoleAccount & { get(): AccountView | undefined }
   /** Stops the program. */
@@ -148,7 +149,7 @@ export function keyboard(deps: KeyboardDeps): Keyboard {
     deps.ran?.(command, 'began')
     try {
       if (command.name === 'code') facts()
-      else await runCommand(command, deps.runtimes, text => print([text]), account, picture)
+      else await runCommand(command, deps.runtimes, text => print([text]), account, picture, deps.knowledgePrivacy)
     } catch (error) {
       print(clean([reason(error)]))
     } finally {

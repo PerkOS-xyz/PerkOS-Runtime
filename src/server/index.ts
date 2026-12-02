@@ -35,10 +35,11 @@ import { noteStopping, startCore } from '../main/core/app'
 import { journalProcessErrors } from '../main/core/process-errors'
 import { accountName } from '../main/core/account-name'
 import { fileBox } from '../main/core/file-box'
+import { setKnowledgeScopePrivacy } from '../main/core/knowledge-keys'
 import { closedNotice } from '../main/core/nodes'
 import { REMOTE_PORT } from '../main/remote'
 import { board } from './board'
-import { type Printed, endSignIn, enterLines, parseCommand, runCommand, startLines } from './console'
+import { type Printed, endSignIn, enterLines, knowledgePrivacyConsole, parseCommand, runCommand, startLines } from './console'
 import { keyboard } from './keyboard'
 import { keyOf } from './menu'
 import { type Screen, screenOf } from './qr'
@@ -68,6 +69,9 @@ await remote.start()
  * terminal at all.
  */
 const screen = (): Screen => screenOf(process.stdout)
+const knowledgePrivacy = process.stdin.isTTY === true
+  ? knowledgePrivacyConsole((scope, label, confirm) => setKnowledgeScopePrivacy(ctx, scope, label, { surface: 'serve', confirm }))
+  : undefined
 
 /** Prints what the console returns: its lines to the output, a problem to the error output. */
 const print = (said: Printed): void => {
@@ -104,6 +108,7 @@ if (keys) {
     pair: () => remote.pair(),
     served: { port, dataDir },
     runtimes: ctx.runtimes,
+    ...(knowledgePrivacy === undefined ? {} : { knowledgePrivacy }),
     account: ctx.account,
     stop: () => void stop(),
     ran: (command, when) => { if (command.name === 'sign-out') signingOut = when === 'began' },
@@ -157,7 +162,7 @@ if (keys) {
     const command = parseCommand(line)
     if (command.name === 'code') return print(enterLines(remote.pair(), { port, dataDir }))
     signingOut = command.name === 'sign-out'
-    runCommand(command, ctx.runtimes, text => console.log(text), ctx.account, screen).catch((error: unknown) => {
+    runCommand(command, ctx.runtimes, text => console.log(text), ctx.account, screen, knowledgePrivacy).catch((error: unknown) => {
       console.error(error instanceof Error ? error.message : String(error))
     }).finally(() => { if (command.name === 'sign-out') signingOut = false })
   })

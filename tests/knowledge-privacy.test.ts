@@ -12,6 +12,7 @@ import { businessScope, noteLabel, strictestLabel } from '../src/shared/knowledg
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
+import { Secrets } from '../src/main/core/secrets'
 import { RemoteAccess } from '../src/main/remote'
 import { buildApi } from '../src/shared/client'
 import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
@@ -21,7 +22,7 @@ import { freePort } from './free-port'
 import { linkComputers } from './link-fixture'
 import { sharedData } from './shared-data'
 
-const windowHost: ApiHost = { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }
+const windowHost: ApiHost = { local: true, pickFolder: async () => undefined, openExternal: async () => undefined, confirmPrivateKnowledge: async () => true }
 const globalScope = { kind: 'scope', id: 'global' } as const
 
 let root: string
@@ -32,6 +33,9 @@ let ctx: Context
 
 async function startKnowledge(): Promise<void> {
   ctx = new Context()
+  await ctx.plugin(Secrets, { dataDir, box: {
+    available: async () => true, encrypt: async text => Buffer.from(text), decrypt: async data => data.toString(),
+  } })
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
   await sharedData(ctx, dataDir)
