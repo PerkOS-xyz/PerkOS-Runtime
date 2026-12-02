@@ -117,7 +117,7 @@ export function lentBy(ctx: Context, nodeId: string, scope: string): boolean {
 }
 
 /** Whether this computer takes raw log changes of `scope` from `nodeId`, as it would if that computer pushed them. */
-function allowsOplogPull(ctx: Context, nodeId: string, scope: string): boolean {
+export function allowsOplogPull(ctx: Context, nodeId: string, scope: string): boolean {
   const projects = ctx.get('projects')
   if (projects !== undefined && !isSharedScope(scope, projects)) return false
   const grant = linkGrants.get(ctx.root)?.(nodeId)

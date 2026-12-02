@@ -272,8 +272,9 @@ async function main(): Promise<void> {
       return window.isDestroyed() || reading.aborted ? undefined : response
     }, signal)
   }
-  // Commands another computer allowed while this one was closed wait for the person here.
+  // Shared access changes left undecided while this window was closed wait for the person here.
   remote.askSharedAllowed()
+  remote.askSharedReach()
   startLinks()
   void remote.start()
   // With the window open a person may be at this computer: an approval waits for them, as it always did.

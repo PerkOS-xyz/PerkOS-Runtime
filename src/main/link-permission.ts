@@ -51,6 +51,10 @@ export interface LinkReachChange {
   detail?: string
 }
 
+export interface SharedReachChange extends LinkReachChange {
+  commands?: string[]
+}
+
 function visibleBots(permission: LinkPermission, bots: Bot[]): Bot[] {
   return bots.filter(bot => includesId(permission.agents, bot.id)).map(bot => {
     if (permission.projects === 'all' || bot.commandDeniedUntil === undefined) return bot

@@ -27,6 +27,7 @@ import type {} from './nodes'
 import { timed } from './perf'
 import { systemTempRoot } from './run-temp'
 import type { BoardChange } from './board-queue'
+import type { SharedReachChange } from '../link-permission'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -35,6 +36,7 @@ declare module '@deepseek-ai/cordis' {
   interface Events {
     /** Shared data changed locally or on a linked node. An omitted field list means the scope was forgotten. */
     'oplog/changed'(scope: string, touched?: readonly ChangedField[]): void
+    'oplog/reachHeld'(): void
   }
 }
 
@@ -177,7 +179,7 @@ export interface ApplyReport {
   applied: number
   /** Already here. */
   known: number
-  /** A prerequisite change is missing; these come again in a later sync. */
+  /** A prerequisite change is missing, or the affected window has a change to decide. */
   waiting: number
   /** Unauthorized, malformed, unauthenticated, claiming to come from this node, or out of date. */
   refused: number
@@ -226,6 +228,47 @@ interface OpRow {
 }
 
 type OpMetadata = Omit<Op, 'value'>
+/** RemoteAccess owns the local switch and checks that the author's link is still eligible. */
+export const sharedReachDelegation = new WeakMap<Context, (nodeId: string) => boolean>()
+
+/** Only changes that would widen reach or replace instructions need the affected window. */
+function sharedReachChange(op: Op, readCurrent: () => unknown): SharedReachChange | undefined {
+  const { entity, entityId, field, scope, value } = op
+  const subject = `${entity} ${JSON.stringify(entityId)}`
+  if (entity === 'project' && scope === `project:${entityId}` && field === 'allow' && Array.isArray(value)) {
+    const current = readCurrent()
+    const before = new Set(Array.isArray(current) ? current : [])
+    const commands = [...new Set(value.filter((command): command is string => typeof command === 'string' && !before.has(command)))]
+    if (commands.length > 0) return { summary: 'Allow these commands for the project’s agents?', detail: commands.join('\n'), commands }
+  }
+  if (entity === 'project' || entity === 'chat' || entity === 'agent' || entity === 'bot') {
+    if (field === 'access' && value === 'full' && readCurrent() !== value) {
+      return { summary: `Give ${subject} Full access?` }
+    }
+    if (field === 'folder' && typeof value === 'string' && value.trim() !== '' && readCurrent() !== value) {
+      return { summary: `Change the working folder of ${subject}?`, detail: value }
+    }
+    if ((entity === 'agent' || entity === 'bot') && field === 'instructions' && typeof value === 'string'
+      && value !== (readCurrent() ?? '')) {
+      return { summary: `Change instructions for ${subject}?`, detail: value || 'Clear the instructions.' }
+    }
+  }
+}
+
+type ReachReceipt = Pick<Op, 'id' | 'scope' | 'node' | 'entity' | 'entityId' | 'field'> & {
+  peer: string
+  change: SharedReachChange
+}
+interface ReachCheck {
+  peer: string
+  delegated: (author: string) => boolean
+  held: ReachReceipt[]
+  accepted: ReachReceipt[]
+}
+interface ReachRow extends OpRow {
+  peer: string
+  change: string
+}
 type CompactedRow = Omit<OpRow, 'value'> & { value: string | null }
 type MarkerRow = Omit<OpRow, 'value' | 'signature'> & { current: number | null }
 type CompactedOp = OpMetadata & { compacted: true }
@@ -387,6 +430,12 @@ export class OpLog {
   private readonly insertOp: StatementSync
   private readonly insertSignature?: StatementSync
   private readonly insertRefusal?: StatementSync
+  private readonly saveReach?: StatementSync
+  private readonly nextHeldReach?: StatementSync
+  private readonly findHeldReach?: StatementSync
+  private readonly approvedReach?: StatementSync
+  private readonly removeReach?: StatementSync
+  private readonly approveReach?: StatementSync
   private readonly hasRefusals: boolean
   private readonly refusedRequest?: StatementSync
   private readonly clearRefusal?: StatementSync
@@ -447,7 +496,11 @@ export class OpLog {
     const signed = hasSignatures || !readOnly
     if (!readOnly) {
       // Keep the wire record for continuity without exposing its value to state or history readers.
-      database.exec('CREATE TABLE IF NOT EXISTS op_refusals (op TEXT PRIMARY KEY, scope TEXT NOT NULL) WITHOUT ROWID')
+      database.exec(`CREATE TABLE IF NOT EXISTS op_refusals (op TEXT PRIMARY KEY, scope TEXT NOT NULL) WITHOUT ROWID;
+        CREATE TABLE IF NOT EXISTS op_reach (
+          op TEXT PRIMARY KEY, scope TEXT NOT NULL, peer TEXT NOT NULL, change TEXT NOT NULL, approved INTEGER NOT NULL
+        ) WITHOUT ROWID;
+        CREATE INDEX IF NOT EXISTS op_reach_scope ON op_reach (scope, approved)`)
       this.insertRefusal = database.prepare('INSERT OR IGNORE INTO op_refusals VALUES (?, ?)')
     }
     this.hasRefusals = !readOnly || database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'op_refusals' AND type = 'table'").get() !== undefined
@@ -564,6 +617,16 @@ export class OpLog {
     }
     this.insertConflict = database.prepare(`INSERT OR IGNORE INTO conflicts (id, scope, entity, entity_id, field, kept_op, kept_value, other_op, other_value, at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+    if (!readOnly) {
+      const held = `SELECT o.*, r.peer, r.change FROM op_reach r JOIN ${this.historyTable} o ON o.id = r.op WHERE r.approved = 0`
+      this.nextHeldReach = database.prepare(`${held} AND r.op NOT IN (SELECT value FROM json_each(?))
+        ORDER BY o.lamport, o.node, o.seq LIMIT 1`)
+      this.findHeldReach = database.prepare(`${held} AND r.op = ?`)
+      this.saveReach = database.prepare('INSERT INTO op_reach VALUES (?, ?, ?, ?, ?)')
+      this.approvedReach = database.prepare('SELECT op, change FROM op_reach WHERE scope = ? AND approved = 1')
+      this.removeReach = database.prepare('DELETE FROM op_reach WHERE op = ?')
+      this.approveReach = database.prepare('UPDATE op_reach SET approved = 1 WHERE op = ?')
+    }
   }
 
   private accepted(alias: string): string {
@@ -1012,6 +1075,7 @@ export class OpLog {
       const tables = ['ops', 'state', 'versions', 'conflicts']
       if (this.hasCheckpoints) tables.push('op_compacted', 'op_acknowledgements')
       if (this.hasRefusals) tables.push('op_refusals')
+      if (this.saveReach !== undefined) tables.push('op_reach')
       for (const table of tables) this.database.prepare(`DELETE FROM ${table} WHERE scope = ?`).run(scope)
     })
   }
@@ -1389,6 +1453,81 @@ export class OpLog {
     return result
   }
 
+  /** Keep the authenticated record for sequence and ancestry while leaving its value out of state and history. */
+  private holdReach(op: OpMetadata, json: string, reach: ReachCheck | undefined, report: ApplyReport): boolean {
+    if (reach === undefined || op.node === this.node || this.saveReach === undefined) return false
+    if (op.field !== 'allow' && op.field !== 'access' && op.field !== 'folder' && op.field !== 'instructions') return false
+    const value: unknown = JSON.parse(json)
+    const change = sharedReachChange({ ...op, value }, () => {
+      const current = this.current(op.scope, op.entity, op.entityId, op.field)
+      return current === undefined ? undefined : JSON.parse(current.value) as unknown
+    })
+    if (change === undefined) return false
+    const receipt = { ...op, peer: reach.peer, change }
+    if (reach.delegated(op.node) && !this.inheritsCommands(op.base, change.commands)) {
+      if (change.commands !== undefined) this.saveReach.run(op.id, op.scope, reach.peer, JSON.stringify(change), 1)
+      reach.accepted.push(receipt)
+      return false
+    }
+    this.insertRefusal!.run(op.id, op.scope)
+    this.saveReach.run(op.id, op.scope, reach.peer, JSON.stringify(change), 0)
+    reach.held.push(receipt)
+    report.waiting += 1
+    return true
+  }
+
+  private inheritsCommands(base: string | null, commands?: string[]): boolean {
+    if (commands === undefined || base === null) return false
+    const previous = this.operation.get(base) as OpRow | undefined
+    if (previous === undefined) return true
+    const value: unknown = JSON.parse(previous.value)
+    return Array.isArray(value) && commands.some(command => value.includes(command))
+  }
+
+  private reachReceipt(row: ReachRow): ReachReceipt {
+    return { id: row.id, scope: row.scope, node: row.node, entity: row.entity, entityId: row.entity_id,
+      field: row.field, peer: row.peer, change: JSON.parse(row.change) as SharedReachChange }
+  }
+
+  heldReach(later: ReadonlySet<string>): ReachReceipt | undefined {
+    const row = this.nextHeldReach?.get(JSON.stringify([...later])) as ReachRow | undefined
+    return row === undefined ? undefined : this.reachReceipt(row)
+  }
+
+  answerReach(id: string, approve: boolean, touched: ChangedField[]): ReachReceipt | undefined {
+    return this.transaction(() => {
+      const row = this.findHeldReach?.get(id) as ReachRow | undefined
+      if (row === undefined) return
+      const receipt = this.reachReceipt(row)
+      if (approve) {
+        this.clearRefusal!.run(id)
+        const op = fromRow(row)
+        const now = this.current(op.scope, op.entity, op.entityId, op.field)
+        // A later write, including a local restriction made while the question was open, stays in effect.
+        if (now === undefined || now.lamport < op.lamport || (now.lamport === op.lamport && now.node < op.node)) {
+          this.projectField(op, row.value)
+          touched.push({ ...refusedChange(op), opId: id })
+          if (receipt.change.commands !== undefined) {
+            this.approveReach!.run(id)
+            return receipt
+          }
+        }
+      }
+      this.removeReach!.run(id)
+      return receipt
+    })
+  }
+
+  approveReachCommands(scope: string, decide: (commands: string[]) => void): void {
+    const receipts = this.approvedReach?.all(scope) as Array<{ op: string; change: string }> | undefined
+    if (receipts === undefined || receipts.length === 0) return
+    const commands = [...new Set(receipts.flatMap(row => (JSON.parse(row.change) as SharedReachChange).commands ?? []))]
+    this.transaction(() => {
+      for (const row of receipts) this.removeReach!.run(row.op)
+      decide(commands)
+    })
+  }
+
   private applyOwnership(op: OpMetadata, json: string, claim: TaskOwnership, touched?: ChangedField[]): boolean {
     const { scope, entity, entityId } = op
     const before = this.ownership(scope, entityId)
@@ -1453,7 +1592,7 @@ export class OpLog {
    * @returns what happened to them.
    */
   apply(scope: string, incoming: readonly unknown[], touched?: ChangedField[], recovering?: ReadonlyMap<string, number>, sender?: string,
-    markers?: MarkerSource, unauthorized?: RefusedChange[]): ApplyReport {
+    markers?: MarkerSource, unauthorized?: RefusedChange[], reach?: ReachCheck): ApplyReport {
     name(scope, 'A scope')
     const report: ApplyReport = { applied: 0, known: 0, waiting: 0, refused: 0, conflicts: 0 }
     const refuse = (reason: RefusalReason, count = 1) => {
@@ -1524,6 +1663,8 @@ export class OpLog {
           if (writer !== 'allowed') {
             this.fillCompacted!.run(json, op.signature ?? null, op.signature === undefined ? 1 : 0, op.id)
             refuseField(op, writer)
+          } else if (this.holdReach(op, json, reach, report)) {
+            this.fillCompacted!.run(json, op.signature ?? null, op.signature === undefined ? 1 : 0, op.id)
           } else this.fill(op, json, report, touched)
           continue
         }
@@ -1583,6 +1724,7 @@ export class OpLog {
             refuseField(op, writer)
             return
           }
+          if (this.holdReach(op, json, reach, report)) return
           if (write) {
             const owner = this.ownership(scope, op.entityId)
             if ((owner?.id !== write.claimId || owner.claim.counter !== write.counter)
@@ -1923,22 +2065,63 @@ export class Oplog extends Service {
   apply(scope: string, incoming: readonly unknown[], sender?: string, markers?: MarkerSource): ApplyReport {
     const touched: ChangedField[] = []
     const unauthorized: RefusedChange[] = []
-    const report = this.log.apply(scope, incoming, touched, undefined, sender, markers, unauthorized)
+    const reach = this.reachCheck(sender)
+    const report = this.log.apply(scope, incoming, touched, undefined, sender, markers, unauthorized, reach)
     this.refused(scope, unauthorized, sender)
+    this.journalReachCheck(reach)
     if (report.applied > 0 || touched.length > 0) this.changed(scope, touched)
     return report
   }
 
   /**
    * Called before services that write to the log are started.
-   * @param checkpoint - for a checkpoint batch: the computer that sent it, and who may vouch for its markers.
+   * @param source - the computer that sent it, and who may vouch for any checkpoint markers.
    */
   recover(scope: string, incoming: readonly unknown[], own: ReadonlyMap<string, number>,
-    checkpoint?: { sender: string; markers: MarkerSource }): ApplyReport {
+    source: { sender: string; markers?: MarkerSource }): ApplyReport {
     const unauthorized: RefusedChange[] = []
-    const report = this.log.apply(scope, incoming, undefined, own, checkpoint?.sender, checkpoint?.markers, unauthorized)
-    this.refused(scope, unauthorized, checkpoint?.sender)
+    const reach = this.reachCheck(source.sender)
+    const sender = source.markers === undefined ? undefined : source.sender
+    const report = this.log.apply(scope, incoming, undefined, own, sender, source.markers, unauthorized, reach)
+    this.refused(scope, unauthorized, source.sender)
+    this.journalReachCheck(reach)
     return report
+  }
+
+  private reachCheck(peer: string | undefined): ReachCheck | undefined {
+    if (peer === undefined) return
+    return { peer, delegated: author => author === peer && sharedReachDelegation.get(this.ctx.root)?.(peer) === true,
+      held: [], accepted: [] }
+  }
+
+  private journalReachCheck(reach?: ReachCheck): void {
+    if (reach === undefined) return
+    for (const op of reach.held) this.journalReach(op, 'held')
+    for (const op of reach.accepted) this.journalReach(op, 'accepted')
+    if (reach.held.length > 0) this.ctx.emit('oplog/reachHeld')
+  }
+
+  heldReach(later: ReadonlySet<string>): ReachReceipt | undefined {
+    return this.log.heldReach(later)
+  }
+
+  answerReach(id: string, approve: boolean): void {
+    const touched: ChangedField[] = []
+    const receipt = this.log.answerReach(id, approve, touched)
+    if (receipt === undefined) return
+    this.journalReach(receipt, approve ? 'accepted' : 'refused')
+    if (touched.length > 0) this.changed(receipt.scope, touched)
+  }
+
+  approveReachCommands(scope: string, decide: (commands: string[]) => void): void {
+    this.log.approveReachCommands(scope, decide)
+  }
+
+  private journalReach(op: ReachReceipt, outcome: 'held' | 'accepted' | 'refused'): void {
+    const projectId = op.scope.startsWith('project:') ? op.scope.slice('project:'.length) : undefined
+    this.ctx.get('log')?.write('info', `sync.reach_${outcome}`, {
+      projectId, data: { peerNodeId: op.peer, author: op.node, field: op.field, opId: op.id },
+    })
   }
 
   /**

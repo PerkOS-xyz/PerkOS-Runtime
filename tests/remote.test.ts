@@ -734,11 +734,11 @@ describe('remote access', () => {
     id: `task-${node}-${seq}`, scope, node, seq, lamport: 100 + seq, entity: 'task', entityId: id, field: 'name', value: id, base: null, at: new Date().toISOString(),
   })
 
-  it('keeps a pulled allowed-command change out of effect until this computer approves it', async () => {
+  it('asks before putting legacy shared commands into effect', async () => {
     const { confirm, decisions, project } = await reachFixture()
     const scope = `project:${project.id}`
-    // What the sync does with the changes it pulls from a linked computer.
-    expect(ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 1, ['npm test'])], 'studio')).toMatchObject({ applied: 1 })
+    // A command already in the raw log from before synced operations needed approval.
+    expect(ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 1, ['npm test'])])).toMatchObject({ applied: 1 })
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
     expect(confirm.mock.calls[0]?.[0]).toMatchObject({ computer: 'Studio', change: { summary: expect.stringContaining('"Cafe"'), detail: 'npm test' } })
     expect(ctx.projects.project(project.id)?.allow).toBeUndefined()
@@ -749,35 +749,36 @@ describe('remote access', () => {
     expect(ctx.projects.pendingAllowed(project.id)).toEqual([])
   })
 
-  it('applies every pushed change and remembers a Decline of allowed commands', async () => {
+  it('holds pushed allowed commands and remembers a Decline without blocking task changes', async () => {
     const { call, confirm, decisions, project } = await reachFixture()
     const scope = `project:${project.id}`
     const first = allowOp(scope, project.id, 'studio', 1, ['npm test'])
-    expect(await call('oplog.apply', [scope, [first, taskOp(scope, 'studio', 2, 'task-a')]])).toMatchObject({ result: { report: { applied: 2 } } })
+    expect(await call('oplog.apply', [scope, [first, taskOp(scope, 'studio', 2, 'task-a')]])).toMatchObject({ result: { report: { applied: 1, waiting: 1 } } })
     expect(ctx.oplog.get(scope, 'task', 'task-a')).toMatchObject({ name: 'task-a' })
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
     expect(ctx.projects.project(project.id)?.allow).toBeUndefined()
+    expect(ctx.oplog.get(scope, 'project', project.id)?.allow).toBeUndefined()
 
     // Task changes keep syncing while the person decides, and after a Decline.
     expect(await call('oplog.apply', [scope, [first, taskOp(scope, 'studio', 3, 'task-b')]])).toMatchObject({ result: { report: { applied: 1, known: 1 } } })
     decisions[0]!(false)
-    await vi.waitFor(() => expect(ctx.projects.pendingAllowed(project.id)).toEqual([]))
+    await vi.waitFor(() => expect(ctx.oplog.heldReach(new Set())).toBeUndefined())
     expect(await call('oplog.apply', [scope, [first, taskOp(scope, 'studio', 4, 'task-c')]])).toMatchObject({ result: { report: { applied: 1 } } })
     expect(ctx.oplog.get(scope, 'task', 'task-c')).toMatchObject({ name: 'task-c' })
     expect(ctx.projects.project(project.id)?.allow).toBeUndefined()
 
-    // The same command allowed again is not asked about again; a new one is.
-    const again = allowOp(scope, project.id, 'studio', 5, ['npm test', 'npm run lint'], first.id)
-    expect(await call('oplog.apply', [scope, [again]])).toMatchObject({ result: { report: { applied: 1 } } })
+    // A later operation can still build on the refused operation.
+    const again = allowOp(scope, project.id, 'studio', 5, ['npm run lint'], first.id)
+    expect(await call('oplog.apply', [scope, [again]])).toMatchObject({ result: { report: { applied: 0, waiting: 1 } } })
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
     expect(confirm.mock.calls[1]?.[0].change.detail).toBe('npm run lint')
     decisions[1]!(true)
     await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allow).toEqual(['npm run lint']))
 
-    // Saving the list here keeps the declined command on the shared list for the other computers.
+    // Saving the list here does not bring the declined value back.
     ctx.projects.setAllowed(project.id, ['npm run lint', 'npm run build'])
     expect(ctx.projects.project(project.id)?.allow).toEqual(['npm run lint', 'npm run build'])
-    expect(ctx.oplog.get(scope, 'project', project.id)?.['allow']).toEqual(['npm run lint', 'npm run build', 'npm test'])
+    expect(ctx.oplog.get(scope, 'project', project.id)?.['allow']).toEqual(['npm run lint', 'npm run build'])
     expect(confirm).toHaveBeenCalledTimes(2)
   })
 
@@ -793,6 +794,7 @@ describe('remote access', () => {
     expect(remote.agentReachLinks()).toContainEqual({ id: peer.deviceId, name: 'Studio', delegated: true })
     remote.setLinkPermission(peer.deviceId, { agents: 'all', projects: 'all', may: ['see state'] })
     expect(remote.agentReachLinks()).toContainEqual({ id: peer.deviceId, name: 'Studio', delegated: false })
+    remote.setLinkPermission(peer.deviceId, { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
     ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 2, ['npm test', 'npm run lint'], 'allow-studio-1')], 'studio')
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
     expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
@@ -868,10 +870,10 @@ describe('remote access', () => {
     expect(confirm).toHaveBeenCalledTimes(1)
   })
 
-  it('leaves allowed commands undecided when the question is put off, and lets the window approve or remove them', async () => {
+  it('lets the window decide legacy shared commands after the question is put off', async () => {
     const { call, confirm, decisions, project } = await reachFixture()
     const scope = `project:${project.id}`
-    ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 1, ['npm test', 'npm run e2e'])], 'studio')
+    ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 1, ['npm test', 'npm run e2e'])])
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
     // Return, Esc, Decide later or a window that went away: nothing is stored.
     decisions[0]!(undefined as unknown as boolean)
