@@ -39,6 +39,8 @@ import { grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LIN
 import { LinkUnavailable, NodeLink, type LinkOptions } from './node-link'
 import { linkedQueued } from '../../shared/linked-timeout'
 import { projectScope } from './board'
+import { CHECKPOINT_SYNC, cleanVector } from './oplog'
+import { isSharedScope } from './oplog-sync'
 import { PeerLinkJournal } from './peer-link-journal'
 import { timed } from './perf'
 import { readJson, writeJson } from './store'
@@ -63,6 +65,8 @@ declare module '@deepseek-ai/cordis' {
     'nodes/named'(nodeId: string, name: string): void
     /** Asked of whoever keeps computers that linked themselves to this one: what they are called. */
     'nodes/names-wanted'(add: (name: string) => void): void
+    /** An authenticated incoming link can answer rollback reads on this socket. */
+    'nodes/rollback-ready'(nodeId: string): void
   }
 }
 
@@ -255,7 +259,10 @@ export interface OwnedPeer {
 export const OWNED_REQUEST = 'link/owned-request'
 export const OWNED_METHODS = ['nodes.ownedPeers', 'nodes.grantOwned', 'nodes.acceptOwned', 'nodes.dropOwned', 'nodes.ownedAnswered'] as const
 type OwnedMethod = typeof OWNED_METHODS[number]
-export type OwnedCall = (method: OwnedMethod, args: unknown[]) => Promise<unknown>
+// Advertised at ownedReady, and served only in the reverse direction of that same socket.
+export const OWNED_ROLLBACK_READ = 'oplog.rollbackSince'
+type OwnedSocketMethod = OwnedMethod | typeof OWNED_ROLLBACK_READ
+export type OwnedCall = (method: OwnedSocketMethod, args: unknown[]) => Promise<unknown>
 /** `probe`: only ask whether the person here approved the computer, before the other one grants anything. */
 type OwnedOptions = { automatic?: true; certificate?: unknown; tlsPort?: number; probe?: true }
 /** How long the computers wait for a person before introducing a pair again, unless the person's answer comes first. */
@@ -274,15 +281,15 @@ interface OwnedReport {
   port?: number
   introductions?: number
 }
-type OwnedRequest = { type: typeof OWNED_REQUEST; id: string; method: OwnedMethod; args: unknown[] }
+type OwnedRequest = { type: typeof OWNED_REQUEST; id: string; method: OwnedSocketMethod; args: unknown[] }
 
-/** Pairing operations on the local listener, including calls to computers that dialed it. */
+/** Fixed pairing operations and rollback reads on computers that dialed the local listener. */
 export const ownedListeners = new WeakMap<Context, {
   peers(): OwnedPeer[]
   has(id: string): boolean
   urls(): string[]
   port(): number | undefined
-  call(id: string): OwnedCall | undefined
+  call(id: string, rollback?: true): OwnedCall | undefined
   grant(args: unknown[], automatic: OwnedOptions | undefined, accountRequired: boolean, from: ComputerName): Promise<unknown>
   drop(id: unknown, grant: unknown): boolean
   /** Ask the person at this window about a computer `from` introduces; throws until they approved it. */
@@ -758,6 +765,11 @@ export class Nodes extends Service {
     const link = this.linked().find(node => node.id === id)
     return link !== undefined && link.permissionEnded == null && ownComputerLink(link.permission)
       && this.sharingFrom(id)?.syncWrites !== false
+  }
+
+  readIncomingRollback(id: string): ((args: unknown[]) => Promise<unknown>) | undefined {
+    const call = ownedListeners.get(this.ctx.root)?.call(id, true)
+    if (call !== undefined) return args => call(OWNED_ROLLBACK_READ, args)
   }
 
   /** On startup and reconnect, check the pairs that can be introduced over this computer's own links. */
@@ -1834,7 +1846,7 @@ export class Nodes extends Service {
         if (open) {
           const current = this.linked().find(each => each.id === nodeId)
           if (encrypted === true && current?.key !== undefined && ownComputerLink(current.permission)) {
-            void link.call('nodes.ownedReady', [], undefined).catch((error: unknown) => {
+            void link.call('nodes.ownedReady', [OWNED_ROLLBACK_READ], undefined).catch((error: unknown) => {
               this.ctx.get('log')?.write('debug', 'node.check-failed', {
                 msg: 'Could not announce readiness for computer linking.', data: { reason: reasonOf(error) },
               })
@@ -2032,23 +2044,33 @@ export class Nodes extends Service {
     this.ctx.emit('nodes/event', nodeId, { type: 'activity', taskId, at, ...(text === undefined ? {} : { text }) })
   }
 
+  private async rollbackRead(nodeId: string, [scope, vector, limit, protocol]: unknown[]): Promise<unknown> {
+    const projects = this.ctx.get('projects')
+    const oplog = this.ctx.get('oplog')
+    if (oplog === undefined || !this.takesOplogCheckpointsFrom(nodeId) || typeof scope !== 'string' || projects === undefined
+      || !isSharedScope(scope, projects) || protocol !== CHECKPOINT_SYNC) throw new Error('This computer does not share that rollback log.')
+    return oplog.syncBatch(scope, cleanVector(vector), typeof limit === 'number' ? limit : undefined)
+  }
+
   private receive(nodeId: string, event: CoreEvent | OwnedRequest, snapshot?: BoardSnapshot): void {
     if (event.type === OWNED_REQUEST) {
       const link = this.links.get(nodeId)
       const node = this.linked().find(each => each.id === nodeId)
       if (link?.open !== true || node?.key === undefined || node.encrypted !== true || node.permissionEnded != null
         || !ownComputerLink(node.permission) || typeof event.id !== 'string'
-        || !Array.isArray(event.args) || !OWNED_METHODS.includes(event.method)) return
+        || !Array.isArray(event.args)) return
       const reply = (result: unknown, error?: string): void => {
         if (this.links.get(nodeId) !== link) return
         void link.call('nodes.ownedReply', [event.id, result, error], undefined).catch((failure: unknown) => {
           this.ctx.get('log')?.write('debug', 'node.check-failed', {
-            msg: 'Could not reply to a computer linking request.', data: { reason: reasonOf(failure) },
+            msg: 'Could not reply to an own-computer request.', data: { reason: reasonOf(failure) },
           })
         })
       }
-      void this.ownedRequest(event.method, event.args, node.account !== undefined, { id: nodeId, name: node.name })
-        .then(result => reply(result), (error: unknown) => reply(undefined, reasonOf(error)))
+      const { method, args } = event
+      const answer = method === OWNED_ROLLBACK_READ ? this.rollbackRead(nodeId, args)
+        : OWNED_METHODS.includes(method) ? this.ownedRequest(method, args, node.account !== undefined, { id: nodeId, name: node.name }) : undefined
+      void answer?.then(result => reply(result), (error: unknown) => reply(undefined, reasonOf(error)))
       return
     }
     if (event.type === 'link/joined') { this.receiveJoin(event.id, event.name); return }

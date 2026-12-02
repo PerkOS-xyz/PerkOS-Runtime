@@ -35,7 +35,7 @@ import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
 import { INTRODUCTION_DECLINED, INTRODUCTION_WAITS, IntroductionDeclined, IntroductionWaits, LinkRequests, linkNetwork, nearby } from './core/link-requests'
 import { nodeFingerprint } from '../shared/key'
-import { LINK_FROM_OWNED, LINK_GUEST, OWNED_METHODS, OWNED_REQUEST, UNCHECKED_MS, ownComputerLink, ownedListeners, type ByAccount, type LinkClosed, type OwnedCall, type OwnedPeer } from './core/nodes'
+import { LINK_FROM_OWNED, LINK_GUEST, OWNED_METHODS, OWNED_REQUEST, OWNED_ROLLBACK_READ, UNCHECKED_MS, ownComputerLink, ownedListeners, type ByAccount, type LinkClosed, type OwnedCall, type OwnedPeer } from './core/nodes'
 import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, PeerLinkJournal, type LinkEnd } from './core/peer-link-journal'
 import { timed } from './core/perf'
 import { LINK_QUEUE_CHARS, LinkQueue } from './core/link-queue'
@@ -310,7 +310,7 @@ export class RemoteAccess {
    * asked may still take it back, as when the newcomer's own window has not approved yet.
    */
   private readonly ownedJoins = new Map<string, () => void>()
-  private readonly ownedSockets = new Map<WebSocket, { deviceId: string; address?: string }>()
+  private readonly ownedSockets = new Map<WebSocket, { deviceId: string; address?: string; rollback: boolean }>()
   private readonly ownedReplies = new WeakMap<WebSocket, Map<string, (result: unknown, error?: string) => void>>()
   private problem: string | undefined
   private readonly settingsFile: string
@@ -378,7 +378,7 @@ export class RemoteAccess {
       has: id => this.devices().some(device => device.nodeId === id),
       urls: () => this.server === undefined || this.tlsPort === undefined ? [] : this.urls(this.reach()).urls,
       port: () => this.server === undefined ? undefined : this.tlsPort,
-      call: id => this.ownedIncomingCall(id),
+      call: (id, rollback) => this.ownedIncomingCall(id, rollback),
       grant: async (args, options, accountRequired, from) => {
         if (options?.automatic !== true) return this.admitOwned(args[0], args[1], args[2], undefined, from)
         const nodes = this.ctx.get('nodes')
@@ -679,10 +679,11 @@ export class RemoteAccess {
     }])
   }
 
-  private ownedIncomingCall(id: string): OwnedCall | undefined {
+  private ownedIncomingCall(id: string, rollback?: true): OwnedCall | undefined {
     const device = this.devices().find(each => each.nodeId === id && each.key !== undefined && this.ownedDevice(each))
     if (device === undefined) return undefined
-    const socket = [...this.ownedSockets].find(([client, peer]) => peer.deviceId === device.id && client.readyState === client.OPEN)?.[0]
+    const socket = [...this.ownedSockets].find(([client, peer]) => peer.deviceId === device.id && client.readyState === client.OPEN
+      && (rollback !== true || peer.rollback))?.[0]
     if (socket === undefined) return undefined
     return (method, args) => new Promise((resolve, reject) => {
       const replies = this.ownedReplies.get(socket) ?? new Map()
@@ -691,8 +692,9 @@ export class RemoteAccess {
       const finish = (result: unknown, error?: string): void => {
         clearTimeout(timeout)
         replies.delete(id)
-        if (error === undefined) resolve(result)
-        else reject(new Error(error))
+        const permissionChanged = rollback === true && !this.devices().some(each => each.id === device.id && this.ownedDevice(each))
+        if (error !== undefined || permissionChanged) reject(new Error(error ?? 'This computer no longer shares the rollback log.'))
+        else resolve(result)
       }
       const timeout = setTimeout(() => finish(undefined, 'The computer did not answer the link request.'), 30_000).unref()
       replies.set(id, finish)
@@ -2324,8 +2326,10 @@ export class RemoteAccess {
         const nodes = this.ctx.get('nodes')
         if (method === 'nodes.ownedReady') {
           if (!this.ownedSockets.has(client)) {
-            this.ownedSockets.set(client, { deviceId, address })
+            const rollback = values[0] === OWNED_ROLLBACK_READ
+            this.ownedSockets.set(client, { deviceId, address, rollback })
             nodes?.checkOwnedLinks(true)
+            if (rollback) this.ctx.emit('nodes/rollback-ready', peer)
           }
           send({ id, result: true })
           return

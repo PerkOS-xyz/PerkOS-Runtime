@@ -1668,7 +1668,7 @@ export class OpLog {
           } else this.fill(op, json, report, touched)
           continue
         }
-        // Only startup recovery can take back this node's own changes.
+        // Only an operation reserved by rollback recovery can be taken back from this node's own history.
         if (op.node === this.node && recovering?.get(op.id) !== op.seq) {
           refuse('ownChange')
           continue
@@ -2074,17 +2074,19 @@ export class Oplog extends Service {
   }
 
   /**
-   * Called before services that write to the log are started.
+   * Restore reserved operations; incoming links can answer after startup.
    * @param source - the computer that sent it, and who may vouch for any checkpoint markers.
    */
   recover(scope: string, incoming: readonly unknown[], own: ReadonlyMap<string, number>,
     source: { sender: string; markers?: MarkerSource }): ApplyReport {
+    const touched: ChangedField[] = []
     const unauthorized: RefusedChange[] = []
     const reach = this.reachCheck(source.sender)
     const sender = source.markers === undefined ? undefined : source.sender
-    const report = this.log.apply(scope, incoming, undefined, own, sender, source.markers, unauthorized, reach)
+    const report = this.log.apply(scope, incoming, touched, own, sender, source.markers, unauthorized, reach)
     this.refused(scope, unauthorized, source.sender)
     this.journalReachCheck(reach)
+    if (report.applied > 0 || touched.length > 0) this.changed(scope, touched)
     return report
   }
 
