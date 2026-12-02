@@ -32,6 +32,10 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const dialogWindow = (): BrowserWindow => callerWindow.getStore() ?? window
   const api = createApi(ctx, {
     local: true,
+    confirmPrivateKnowledge: async warning => (await dialog.showMessageBox(dialogWindow(), {
+      type: 'warning', message: 'Make this knowledge scope Private?', detail: warning,
+      buttons: ['Cancel', 'Make Private'], defaultId: 0, cancelId: 0,
+    })).response === 1,
     saveAudit: async (name, json) => {
       const picked = await dialog.showSaveDialog(dialogWindow(), { title: 'Export audit trail', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
       if (picked.canceled || !picked.filePath) return false

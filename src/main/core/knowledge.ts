@@ -337,7 +337,7 @@ export class Knowledge extends Service {
   setPrivacy(target: KnowledgePrivacyTarget, label: unknown): KnowledgePrivacy {
     if (!isPrivacyLabel(label)) throw new Error('Choose a valid knowledge privacy label.')
     if (target.kind === 'note' && !NOTE_ID.test(target.id)) throw new Error('Invalid note id.')
-    if (target.kind === 'scope' && !this.privacyScopeExists(target.id)) throw new Error('That knowledge scope no longer exists.')
+    if (target.kind === 'scope') this.assertPrivacyScope(target.id)
     const orgId = target.kind === 'scope' ? businessOfScope(target.id) : undefined
     const scopes = target.kind === 'note' ? this.scopesWithNote(target.id)
       : orgId === undefined ? [target.id]
@@ -353,11 +353,11 @@ export class Knowledge extends Service {
     return saved
   }
 
-  private privacyScopeExists(scopeId: string): boolean {
-    if (scopeId === GLOBAL_SCOPE) return true
+  assertPrivacyScope(scopeId: string): void {
+    if (scopeId === GLOBAL_SCOPE) return
     const orgId = businessOfScope(scopeId)
-    if (orgId !== undefined) return this.ctx.orgs.has(orgId)
-    return this.projectOf(scopeId) !== undefined
+    const exists = orgId === undefined ? this.projectOf(scopeId) !== undefined : this.ctx.orgs.has(orgId)
+    if (!exists) throw new Error('That knowledge scope no longer exists.')
   }
 
   private scopesWithNote(noteId: string): string[] {

@@ -15,6 +15,8 @@ declare module '@deepseek-ai/cordis' {
 
 /** Encrypts with the system keychain. Electron's `safeStorage` in the app; a fake in tests. */
 export interface SecretBox {
+  /** Identifies a backend whose wrapping key is stored with the data. */
+  readonly protection?: 'same-disk'
   /** False when this computer has no keychain to encrypt with. */
   available(): Promise<boolean>
   encrypt(plain: string): Promise<Buffer>
@@ -40,6 +42,10 @@ export class Secrets extends Service {
     this.sealed = new Map(entries.filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
   }
 
+  storesKeyOnSameDisk(): boolean { return this.box.protection === 'same-disk' }
+
+  available(): Promise<boolean> { return this.box.available() }
+
   /** Whether a secret is stored, even if the keychain cannot currently decrypt it. */
   has(ref: string): boolean { return this.sealed.has(ref) }
 
@@ -64,7 +70,7 @@ export class Secrets extends Service {
    * @param value - the secret.
    */
   async set(ref: string, value: string): Promise<void> {
-    if (!(await this.box.available())) {
+    if (!(await this.available())) {
       throw new Error('This computer has no system keychain, so the key cannot be kept safely here.')
     }
     const encrypted = await this.box.encrypt(value)
