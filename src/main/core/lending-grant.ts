@@ -162,9 +162,18 @@ export class LendingGrants {
     this.changed(next, notices)
   }
 
-  issue(key: NodeKey, holder: PublicJwk, peerName: string, draft: LendingGrantDraft): LendingGrant {
+  issue(key: NodeKey, holder: PublicJwk, peerName: string, draft: LendingGrantDraft,
+    session?: { prepare: (id: string) => void; discard: (id: string) => void }): LendingGrant {
     const grant = signLendingGrant(key, holder, draft)
-    this.keep(this.stored(), { grant, peerName, issuerKey: key.jwk, direction: 'lent', usage: EMPTY_USAGE })
+    const record: KeptGrant = { grant, peerName, issuerKey: key.jwk, direction: 'lent', usage: EMPTY_USAGE }
+    try {
+      session?.prepare(grant.id)
+      writeJson(this.file, [...this.stored(), record])
+    } catch (error) {
+      session?.discard(grant.id)
+      throw error
+    }
+    this.notify(record)
     return grant
   }
 

@@ -2,7 +2,7 @@ import { approvePending, legacyComputer } from './link-fixture'
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
-import { LENDING_ACTIONS, LINK_ACTIONS, type CoreEvent, type LendingDeskCalls, type LendingGrantDraft, type LendingOffer, type RuntimeStatus } from '../src/shared/contract'
+import { LENDING_ACTIONS, LENDING_ROUTE_NOTICE, LINK_ACTIONS, type CoreEvent, type LendingDeskCalls, type LendingGrantDraft, type RuntimeStatus } from '../src/shared/contract'
 import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
 import { LINK_QUEUE_CHARS } from '../src/main/core/link-queue'
 import { Coordinator } from '../src/coordinator/client'
@@ -604,8 +604,24 @@ describe('remote access', () => {
     expect(ctx.projects.project(project.id)?.access).toBeUndefined()
   })
 
+  async function guestSeat(subscription: boolean) {
+    const status: RuntimeStatus = {
+      id: 'guest-runtime', label: subscription ? 'Vendor CLI' : 'Local model', where: 'Fixture',
+      local: !subscription, subscription, routeClass: subscription ? 'own-vendor' : 'local',
+      state: 'ready', detail: 'Ready', models: ['test-model'], defaultModel: 'test-model', actions: [],
+    }
+    ctx.runtimes.add({ id: status.id, status: async () => status, async *chat() {} })
+    await ctx.runtimes.refresh()
+    const draft = { name: 'Guest coder', role: 'Builder', runtime: status.id, model: 'test-model', instructions: 'Guest-only instructions.', pack: [] }
+    const local = createApi(ctx, { local: true, remote, pickFolder: async () => undefined, openExternal: async () => {} })
+    local.handlers['remote.saveLendingSeat']!(undefined, draft)
+    const [profile] = remote.lendingSeats.list()
+    return { id: profile!.id, modelRoute: profile!.route!.modelRoute }
+  }
+
   it('issues lending grants from the affected window and delivers their budgets and end to the borrower', async () => {
     const { connect } = await reachFixture()
+    const seat = await guestSeat(false)
     const borrowerCtx = new Context()
     const borrowerDir = mkdtempSync(join(tmpdir(), 'perkos-borrower-'))
     await borrowerCtx.plugin(Secrets, { dataDir: borrowerDir, box: fileBox(borrowerDir) })
@@ -625,7 +641,7 @@ describe('remote access', () => {
       const device = remote.status().devices.find(each => each.fingerprint === nodeFingerprint(borrowerCtx.nodes.key!.jwk))!
       await vi.waitFor(() => expect(remote.status().devices.find(each => each.id === device.id)).toMatchObject({ online: true, encrypted: true }))
       const draft: LendingGrantDraft = {
-        seat: { id: 'guest', modelRoute: 'builtin/local' }, may: ['submit', 'result'],
+        seat, may: ['submit', 'result'],
         limits: { until: Date.now() + 60_000, taskLimit: 5, tokenBudget: 1000, minuteBudget: 10, concurrent: 1,
           maxBundleBytes: 1000, maxPatchBytes: 2000, maxTaskMinutes: 5 },
         network: { egress: [] }, terms: { outputOwner: 'borrower', deletionPromise: 'Delete the workspace at the end.' },
@@ -643,6 +659,9 @@ describe('remote access', () => {
       phone.socket.on('message', receivePhoneFrame)
       expect(await phone.call(method, args)).toHaveProperty('error', expect.stringContaining('on the computer itself'))
       expect(await phone.call('lend.grant', args)).toHaveProperty('error', expect.stringContaining('on the computer itself'))
+      for (const call of ['remote.lendingSeats', 'remote.saveLendingSeat']) {
+        expect(await phone.call(call, args)).toHaveProperty('error', expect.stringContaining('on the computer itself'))
+      }
       await coordinator.pair(remote.pairAgent('coordinate').code, 'Lending coordinator')
       await coordinator.connect()
       await expect(coordinator.call(method, args)).rejects.toThrow('on the computer itself')
@@ -665,11 +684,13 @@ describe('remote access', () => {
 
       const accepted = issue()
       await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
-      expect(confirm.mock.calls[1]?.[0].change.detail).toContain('builtin/local')
+      expect(confirm.mock.calls[1]?.[0].change.detail).toContain(`${seat.modelRoute} · Local`)
+      expect(confirm.mock.calls[1]?.[0].change.detail).not.toContain(LENDING_ROUTE_NOTICE)
       answers[1]!(true)
       await accepted
       const { grant } = remote.lending.list()[0]!
       expect(grant.holder).toBe(holder)
+      expect(remote.lendingSeats.context(grant.id)).toMatchObject({ prompt: 'Guest-only instructions.', routeClass: 'local' })
       // A TLS peer from before lending can still call over this link, without receiving the private grant frame.
       await expect(link.call('bots.list', [], AT_THE_WINDOW)).rejects.toThrow('not allowed')
       expect(borrower.lending.list()).toEqual([])
@@ -687,12 +708,12 @@ describe('remote access', () => {
       ctx.on('lending/notice', lenderNotice)
       borrowerCtx.on('lending/notice', borrowerNotice)
       remote.lending.recordUsage(grant.id, { tasks: 4, tokens: 0, minutes: 0 })
-      expect(lenderNotice).toHaveBeenCalledWith('guest', 'warning')
-      await vi.waitFor(() => expect(borrowerNotice).toHaveBeenCalledWith('guest', 'warning'))
+      expect(lenderNotice).toHaveBeenCalledWith(seat.id, 'warning')
+      await vi.waitFor(() => expect(borrowerNotice).toHaveBeenCalledWith(seat.id, 'warning'))
       remote.lending.recordUsage(grant.id, { tasks: 1, tokens: 0, minutes: 0 })
       expect(() => remote.lending.authorize(grant.id, holder, 'submit')).toThrow('used its budget')
-      expect(lenderNotice).toHaveBeenCalledWith('guest', 'exhausted')
-      await vi.waitFor(() => expect(borrowerNotice).toHaveBeenCalledWith('guest', 'exhausted'))
+      expect(lenderNotice).toHaveBeenCalledWith(seat.id, 'exhausted')
+      await vi.waitFor(() => expect(borrowerNotice).toHaveBeenCalledWith(seat.id, 'exhausted'))
       expect(JSON.stringify(phoneFrames)).not.toContain(grant.id)
 
       await remote.disable()
@@ -701,7 +722,7 @@ describe('remote access', () => {
       expect(() => remote.lending.authorize(grant.id, holder, 'result')).toThrow('does not allow')
       expect(borrower.lending.list()[0]?.endedAt).toBeUndefined()
       await remote.enable()
-      await vi.waitFor(() => expect(borrowerNotice).toHaveBeenCalledWith('guest', 'ended'), { timeout: 3000 })
+      await vi.waitFor(() => expect(borrowerNotice).toHaveBeenCalledWith(seat.id, 'ended'), { timeout: 3000 })
       expect(borrower.lending.list()[0]?.endedAt).toBe(remote.lending.list()[0]?.endedAt)
 
       const second = issue()
@@ -743,6 +764,8 @@ describe('remote access', () => {
   it('serves the fixed lending calls on their own TLS path through reconnects', async () => {
     await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
     await ctx.plugin(Nodes, { dataDir })
+    await ctx.plugin(Runtimes)
+    const seat = await guestSeat(true)
     await remote.enable()
     const borrowerDir = mkdtempSync(join(tmpdir(), 'perkos-desk-borrower-'))
     const borrower = new Context()
@@ -754,18 +777,19 @@ describe('remote access', () => {
     const terms = { outputOwner: 'borrower', deletionPromise: 'Delete the workspace at the end.' } as const
     const limits = { until: Date.now() + 60_000, taskLimit: 5, tokenBudget: 1000, minuteBudget: 10, concurrent: 1,
       maxBundleBytes: 1000, maxPatchBytes: 2000, maxTaskMinutes: 5 } as const
-    const offer: LendingOffer = { agent: { name: 'Guest coder', role: 'Builder' }, modelRoute: 'builtin/local', terms, limits }
-    const request = { purpose: 'One small change', projectName: 'Borrower project', expectedTasks: 2, limits }
+    const offer = { seatId: seat.id, agent: { name: 'Guest coder', role: 'Builder' }, modelRoute: seat.modelRoute,
+      routeClass: 'own-vendor', modelRouteNotice: LENDING_ROUTE_NOTICE, packLabels: [], terms, limits }
+    const request = { purpose: 'One small change', projectName: 'Borrower project', expectedTasks: 2, limits, keepMemory: true }
     const anonymous = () => ({ address: address(), lender })
     const agent = new PinnedLinkAgent(lender)
     let phoneSocket: WebSocket | undefined
     try {
-      local.handlers['remote.inviteForLending']!(base, { ...offer, privateProjectId: 'secret' })
+      local.handlers['remote.inviteForLending']!(base, { seatId: seat.id, limits, terms, instructions: 'Private injected data' })
       const invitation = remote.currentInvitation()!
       const invitationSecret = new URL(invitation.text).searchParams.get('lend')!
       await expect(callLendingDesk(anonymous(), 'lend.offer', { invitation: invitation.code })).rejects.toThrow('current lending invitation')
       const advertised = await callLendingDesk(anonymous(), 'lend.offer', { invitation: invitationSecret })
-      expect(advertised).toEqual({ ...offer, modelRouteNotice: expect.stringContaining('personal subscription') })
+      expect(advertised).toEqual(offer)
       const insecure = await fetch(base + LENDING_PATH, {
         method: 'POST', body: JSON.stringify({ method: 'lend.offer', args: { invitation: invitationSecret } }),
       })
@@ -810,13 +834,15 @@ describe('remote access', () => {
 
       const deviceId = remote.status().lendingRequests![0]!.deviceId
       const draft: LendingGrantDraft = {
-        seat: { id: 'guest', modelRoute: offer.modelRoute }, may: [...LENDING_ACTIONS], terms, limits, network: { egress: [] },
+        seat, may: [...LENDING_ACTIONS], terms, limits, network: { egress: [] },
       }
       const confirm = vi.fn(async (_request: LinkReachRequest) => true)
       remote.confirmReachAtWindow = confirm
       await expect(local.handlers['lend.grant']!(deviceId, { ...draft, limits: { ...limits, taskLimit: 6 } })).rejects.toThrow('requested limits')
       await local.handlers['lend.grant']!(deviceId, draft)
       expect(confirm.mock.calls[0]?.[0].change.detail).toContain(request.purpose)
+      expect(confirm.mock.calls[0]?.[0].change.detail).toContain(`${offer.modelRoute} · Own subscription\n${LENDING_ROUTE_NOTICE}`)
+      expect(confirm.mock.calls[0]?.[0].change.detail).toContain('asked to keep the grant’s memory')
       expect(remote.status().lendingRequests).toBeUndefined()
 
       for (const method of ['bots.list', 'remote.status', 'lend.grant', 'constructor', '__proto__']) {
@@ -828,6 +854,7 @@ describe('remote access', () => {
       expect(await refused(base.replace('http:', 'ws:') + LENDING_PATH + '?ticket=' + await ticketFor(phone.token))).toBe(405)
 
       const { grant } = remote.lending.list()[0]!
+      remote.lendingSeats.remember(grant.id, 'Borrower memory')
       const ref = { grantId: grant.id, taskId: 'task-1', counter: 4 }
       const task = { ...ref, text: 'Update the docs.', acceptance: 'Explain the change.', files: ['docs/start.md'] }
       await expect(desk('lend.submit', task)).resolves.toMatchObject({ ...ref, state: 'queued' })
@@ -853,6 +880,8 @@ describe('remote access', () => {
       remote.lending.recordUsage(another.id, { tasks: 0, tokens: limits.tokenBudget, minutes: 0 })
       await allRefused(method => desk(method, { ...args, grantId: another.id }), 'used its budget')
       await expect(desk('lend.end', ref)).resolves.toEqual({ ended: true })
+      expect(readJson(join(dataDir, 'lending-seat-sessions', `${grant.id}.json`), null))
+        .toEqual({ memory: 'Borrower memory', keepMemory: true })
       await allRefused(method => desk(method, args), 'does not allow')
       await vi.waitFor(() => expect(link.open).toBe(true))
 

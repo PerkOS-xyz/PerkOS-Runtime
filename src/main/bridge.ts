@@ -113,6 +113,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'mcp.list': () => remote?.connectedAgents() ?? [],
   }
   const linkDecisions = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
+    'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat',
     'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {

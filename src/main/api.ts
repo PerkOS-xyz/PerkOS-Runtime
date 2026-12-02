@@ -2677,6 +2677,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       ctx.nodes.cancel(text(nodeId, 'computer'), text(messageId, 'message'))
     },
     'remote.status': () => remoteOf(host).status(),
+    'remote.lendingSeats': () => remoteOf(host).lendingSeats.list(),
+    'remote.lendingNotes': () => {
+      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      return ctx.knowledge.lendingNotes()
+    },
+    'remote.saveLendingSeat': (id, draft) => remoteOf(host).lendingSeats.save(id, draft),
     'remote.inviteForLending': (address, offer) => remoteOf(host).inviteForLending(text(address, 'address'), offer),
     'remote.issueLendingGrant': (id, draft) => remoteOf(host).issueLendingGrant(text(id, 'device'), draft),
     'lend.grant': (id, draft) => remoteOf(host).issueLendingGrant(text(id, 'device'), draft),

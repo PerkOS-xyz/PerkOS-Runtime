@@ -73,6 +73,39 @@ const section = name => container.querySelector(`section[aria-label="${name}"]`)
 const button = (within, label) => [...within.querySelectorAll('button')].find(item => item.textContent.trim() === label)
 const notePolicy = name => section(name).querySelector('.agent-week').textContent
 
+it('edits the seat’s own settings and lets the lender pick from the filtered lending notes', async () => {
+  const saveLendingSeat = vi.fn(async () => {})
+  const lendingNotes = vi.fn(async () => [{ id: 'shared', scopeId: 'global', title: 'Shared checklist', scope: 'Global' }])
+  window.perkos.remote = {
+    lendingSeats: async () => [{ id: 'seat', name: 'Guest', role: 'Reviewer', instructions: 'Guest guidance.',
+      runtime: 'codex', model: '', pack: [], route: { modelRoute: 'Codex', routeClass: 'own-vendor' } }],
+    lendingNotes, saveLendingSeat,
+  }
+  const localTeam = { ...local, runtimes: [{ ...runtime, routeClass: 'own-vendor', models: [], defaultModel: '' }] }
+  const display = paired => act(async () => root.render(<Page page="agents" paired={paired} nodes={[]} localTeam={localTeam} />))
+  await display(true)
+  expect(button(container, 'Guest seats')).toBeUndefined()
+  expect(lendingNotes).not.toHaveBeenCalled()
+  await display(false)
+  await act(async () => button(container, 'Guest seats').click())
+  const editor = section('Guest seats')
+  expect(lendingNotes).toHaveBeenCalledOnce()
+  expect(editor.textContent).toContain('Shared checklist')
+  await act(async () => {
+    const picker = editor.querySelector('select')
+    picker.value = 'seat'
+    picker.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  const form = editor.querySelector('form')
+  expect(form.elements.instructions.value).toBe('Guest guidance.')
+  form.querySelector('input[type=checkbox]').checked = true
+  await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+  expect(saveLendingSeat).toHaveBeenCalledWith('seat', {
+    name: 'Guest', role: 'Reviewer', instructions: 'Guest guidance.', runtime: 'codex', model: '',
+    pack: [{ id: 'shared', scopeId: 'global' }],
+  })
+})
+
 it.each([
   ['local', ['local', 'own-vendor'], 'Open, Trusted, and Private notes', 'local model'],
   ['own-vendor', ['local', 'own-vendor'], 'Open and Trusted notes', 'own vendor CLI'],
