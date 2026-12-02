@@ -7,6 +7,7 @@ import { basename, delimiter, dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PullRequests } from '../src/main/core/ship'
+import { createApi } from '../src/main/api'
 import { DEFAULT_CLEANUP_GRACE_HOURS } from '../src/shared/contract'
 import type { ReviewRecord, Task, WorkState } from '../src/shared/contract'
 import type { BoardColumn } from '../src/shared/board-columns'
@@ -2867,6 +2868,81 @@ it('allows approval while an update waits for the computer', async () => {
   } finally { await ctx.fiber.dispose() }
 })
 
+it.each(['missing worktree', 'missing path'] as const)('refuses to approve repository work with a %s', async condition => {
+  const ctx = await core(undefined, undefined, undefined, true)
+  try {
+    const item = setup(ctx, false).task('Cannot find the change')
+    ctx.projects.record(item.id, { status: 'Review', branch: 'task-branch',
+      ...(condition === 'missing path' ? { worktree: join(dataDir, 'missing-worktree') } : {}) })
+    await expect(ctx.work.approve(item.id)).rejects.toThrow('work folder is unavailable')
+    await expect(ctx.work.approve(item.id, true)).rejects.toThrow('work folder is unavailable')
+    expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Review', branch: 'task-branch' })
+    for (const eventPrefix of ['task.done', 'task.approved', 'merge.merged']) {
+      expect((await ctx.log.query({ eventPrefix, taskId: item.id })).entries).toEqual([])
+    }
+  } finally { await ctx.fiber.dispose() }
+})
+
+it.each(['landed', 'not landed', 'different review'] as const)('checks Git proof for an already reviewed change (%s)', async scenario => {
+  const ctx = await core()
+  try {
+    const worktree = testCheckout(dataDir)
+    const run = (...args: string[]) => execFileSync('git', args, { cwd: worktree, encoding: 'utf8' }).trim()
+    const commit = (title: string) => {
+      run('add', '.')
+      run('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', title)
+    }
+    run('switch', '-qc', 'reviewed-task')
+    writeFileSync(join(worktree, 'feature.txt'), 'The reviewed change.\n')
+    commit('Task change')
+    const head = run('rev-parse', 'HEAD')
+    const reviewTree = run('rev-parse', 'HEAD^{tree}')
+    run('switch', '-q', 'main')
+    writeFileSync(join(worktree, 'other.txt'), 'A separate change.\n')
+    if (scenario !== 'not landed') writeFileSync(join(worktree, 'feature.txt'), 'The reviewed change.\n')
+    commit('Main change')
+    const base = run('rev-parse', 'HEAD')
+    const tree = run('rev-parse', 'HEAD^{tree}')
+    run('switch', '-q', 'reviewed-task')
+    const item = setup(ctx, false).task('Check approved changes in main')
+    const reviewed = ctx.projects.record(item.id, {
+      status: 'Review', worktree, branch: 'reviewed-task', reviewedBy: 'Reviewer', reviewedAt: Date.now(),
+      ...(scenario === 'landed' ? {} : { approvedHead: head }), reviewTree: scenario === 'different review' ? tree : reviewTree,
+    })
+
+    expect(await ctx.work.repairEmptyApproval(reviewed)).toBe(scenario === 'landed')
+    const saved = ctx.projects.task(item.id)!
+    expect(saved.status).toBe(scenario === 'landed' ? 'Done' : 'Review')
+    const checked = saved.proof?.find(each => each.label === 'Change checked in main')
+    if (scenario === 'landed') {
+      expect(checked).toMatchObject({ status: 'passed', tree, note: expect.stringContaining(`${head} into ${base}`) })
+      expect(saved.approvedHead).toBe(head)
+      const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
+      try {
+        const resave = api.handlers['tasks.update']!
+        await expect(resave(item.id, { status: 'Done', name: 'Updated card' })).resolves.toMatchObject({ status: 'Done', name: 'Updated card' })
+        ctx.projects.setFolder(item.projectId, worktree)
+        run('switch', '-q', 'main')
+        ctx.projects.record(item.id, { worktree: null })
+        await expect(resave(item.id, { status: 'Done' })).resolves.toMatchObject({ status: 'Done', approvedHead: head })
+      } finally { api.dispose() }
+    } else {
+      expect(checked).toBeUndefined()
+      if (scenario === 'not landed') {
+        // Older cards can have a Done status with an ordinary proof line. Verify Git again when their owner saves them.
+        ctx.projects.record(item.id, { status: 'Done', proof: [{ status: 'passed', label: 'Change checked in main', tree,
+          note: `Merging ${head} into ${base} leaves the base tree unchanged.`, at: Date.now() }] })
+        const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
+        try {
+          await expect(api.handlers['tasks.update']!(item.id, { status: 'Done' })).resolves.toMatchObject({
+            status: 'Review', completion: { kind: 'closed-without-merge' },
+          })
+        } finally { api.dispose() }
+      }
+    }
+  } finally { await ctx.fiber.dispose() }
+})
+
 it('keeps the agent and wait in Backlog until every parent is Done', async () => {
   const ctx = await core()
   try {
@@ -3867,7 +3943,9 @@ describe('agents working their tasks', () => {
       await settled()
       expect(recorded).toBe(clean.trim())
       expect(git(folder!, 'status', '--porcelain')).toBe('')
-      expect((await ctx.work.approve(item.id)).status).toBe('Done')
+      expect(await ctx.work.approve(item.id)).toMatchObject({
+        status: 'Review', completion: { kind: 'closed-without-merge' },
+      })
     } finally {
       await ctx.fiber.dispose()
     }
@@ -4014,7 +4092,7 @@ describe('agents working their tasks', () => {
         await until(() => reloaded.work.states().length === 0)
         review(2, 'approved')
         const approved = await reloaded.work.approve(a.id)
-        expect(approved).toMatchObject({ branch: a.branch, worktree: restarted, status: 'Done' })
+        expect(approved).toMatchObject({ branch: a.branch, worktree: restarted, status: 'Review', completion: { kind: 'closed-without-merge' } })
         expect(approved.proof).toContainEqual(expect.objectContaining({
           label: command, status: 'passed', tree: git(restarted, 'rev-parse', 'HEAD^{tree}'),
         }))
@@ -4025,7 +4103,7 @@ describe('agents working their tasks', () => {
           const expected = [
             'task.started', 'check.finished', 'task.finished', 'task.run_finished',
             'review.queued', 'review.started', 'review.verdict',
-            ...(attempt.runNumber === 1 ? ['task.sent_back'] : ['task.approved', 'merge.attempt_finished', 'merge.merged', 'task.done']),
+            ...(attempt.runNumber === 1 ? ['task.sent_back'] : ['task.approved', 'merge.attempt_finished']),
           ]
           // Log lines are written after the work they describe, so under load wait for them.
           await expect.poll(async () => {
@@ -4037,6 +4115,7 @@ describe('agents working their tasks', () => {
           const sequence = ['review.verdict', 'review.queued', 'task.started']
           expect(newestFirst.filter(event => sequence.includes(event))).toEqual(sequence)
           const events = entries.map(line => line.event).reverse()
+          expect(events).not.toContain('task.done')
           expect(events.filter(event => event === 'task.started')).toEqual(['task.started'])
           expect(events.indexOf('task.started')).toBeLessThan(events.indexOf('task.finished'))
           for (const line of entries) {
@@ -4056,7 +4135,6 @@ describe('agents working their tasks', () => {
           const mergeEvents = entries.filter(line => line.event.startsWith('merge.')).reverse()
           expect(mergeEvents).toEqual(attempt.runNumber === 1 ? [] : [
             expect.objectContaining({ event: 'merge.attempt_finished', data: { attempt: 1, head: git(restarted, 'rev-parse', 'HEAD'), outcome: 'committed', reason: null, permanent: false, retryAt: null, durationMs: expect.any(Number) } }),
-            expect.objectContaining({ event: 'merge.merged', data: { via: 'local', attempts: 1, sinceApprovedMs: expect.any(Number), durationMs: expect.any(Number) } }),
           ])
         }
         expect(existsSync(restarted)).toBe(true)

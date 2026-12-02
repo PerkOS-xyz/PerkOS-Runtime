@@ -4,6 +4,7 @@ import { MERGE_TURN_OVERRUN_LIMIT } from '../../shared/review-exits'
 import { isCheckMinutes } from '../../shared/review'
 import { readRuntimeIdentity } from '../../shared/model'
 import { readMergeGroup } from '../../shared/merge-group-line'
+import { CLOSED_WITHOUT_MERGE } from '../../shared/tasks'
 import { field } from './json'
 /**
  * The project board as shared data. Each task is an entity `task` in its
@@ -32,6 +33,7 @@ export function readMergeTurnOverruns(value: unknown): Task['mergeTurnOverruns']
 }
 
 export const TASK = 'task'
+export const DELETED_PARENT_WAIT = 'deleted-parent-wait:'
 export const ROUTINE = 'routine'
 export const BUILD_MOVE = 'buildMove'
 
@@ -150,7 +152,8 @@ function readOutsideWaits(value: unknown): NonNullable<Task['outsideWaits']> {
     const label = text(raw.label)
     const status = raw.status as TaskStatus | 'unknown'
     if (!projectId || !taskId || !label || (status !== 'unknown' && !TASK_STATUSES.includes(status))) continue
-    waits.push({ projectId, taskId, label, status })
+    const blockedBy = raw.blockedBy
+    waits.push({ projectId, taskId, label, status, ...(blockedBy === 'closed-without-merge' || blockedBy === 'deleted' ? { blockedBy } : {}) })
     if (waits.length === 20) break
   }
   return waits
@@ -222,6 +225,13 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const splitInto = Array.isArray(fields['splitInto']) ? fields['splitInto'].filter((item): item is string => typeof item === 'string') : []
   const proof = readProof(id, fields['proof'])
   const optional: Partial<Task> = {}
+  const deletedParents = parents.flatMap(id => {
+    const saved = fields[DELETED_PARENT_WAIT + id]
+    const name = text(field(saved, 'name'))
+    const code = text(field(saved, 'code'))
+    return name ? [{ id, name, ...(code ? { code } : {}) }] : []
+  })
+  if (deletedParents.length > 0) optional.deletedParents = deletedParents
   if (fields.projectOnlyKnowledge === true) optional.projectOnlyKnowledge = true
   const planning = readTaskPlanning(fields.planning)
   if (planning !== undefined) optional.planning = planning
@@ -234,6 +244,18 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     optional.mergeChecks = { pr: mergeChecks.pr, passed: mergeChecks.passed }
   }
   if (status === 'Done' && typeof fields.reviewClosedAt === 'number' && fields.reviewClosedAt === fields.statusAt) optional.reviewClosed = true
+  if (status === 'Review' && fields.reviewNotice === CLOSED_WITHOUT_MERGE) optional.completion = { kind: 'closed-without-merge' }
+  if (status === 'Done') {
+    const kind = field(fields.completion, 'kind')
+    const pr = text(field(fields.completion, 'pr'))
+    const branch = text(field(fields.completion, 'branch'))
+    const head = text(field(fields.completion, 'head'))
+    if (kind === 'closed-without-merge') optional.completion = { kind }
+    if (kind === 'pull-request' && pr) optional.completion = { kind, pr }
+    if (kind === 'branch-in-main' && branch && head && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(head)) {
+      optional.completion = { kind, branch, head }
+    }
+  }
   const attempt = readTaskAttempt(id, fields.attempt)
   if (attempt !== undefined) optional.attempt = attempt
   const approval = fields.mergeApproval as Task['mergeApproval'] | undefined

@@ -55,7 +55,7 @@ import { KnowledgeView } from '../knowledge/KnowledgeView'
 import { ProjectRoutines } from './ProjectRoutines'
 import { ProjectListeners } from './ProjectListeners'
 import { checksOf, missingCaptureSummary, pullNumber } from '../../../shared/proof'
-import { waitingFor, waitingLabel } from '../../../shared/tasks'
+import { CLOSED_WITHOUT_MERGE, waitingFor, waitingLabel, type TaskBlocker } from '../../../shared/tasks'
 import { forcedStartLine } from '../../../shared/build-version'
 import { agentOf, ComputerChip, type Crew, crewOf, ownerShort } from './crews'
 import { projectHeaderLayout, type ProjectHeaderControl } from './project-header'
@@ -1077,7 +1077,7 @@ function LiveTaskDialog({ liveWork, run, ...props }: ComponentProps<typeof TaskD
 }
 
 const CARD_TASK_FIELDS = [
-  'id', 'cycleId', 'code', 'name', 'prompt', 'status', 'priority', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'pin',
+  'id', 'cycleId', 'code', 'name', 'prompt', 'status', 'completion', 'priority', 'agentId', 'agentName', 'ownerNode', 'ownerName', 'pin',
   'proof', 'mergeChecks', 'reviewClosed', 'dispatchState', 'pr', 'mergeRequest', 'reviews', 'reviewRetry', 'repair', 'rebalanceNotice', 'connectionRetry', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'mergeTurnWait', 'mergeTrain',
   'reviewDiffSize', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'conflicts', 'result', 'error', 'observedRuntime',
   'planning', 'pushRepo', 'worktree', 'notes', 'approvalBy', 'lookAfterMerge', 'mergeCheckOutput', 'mergeCheckReuse', 'conflictCardRepair',
@@ -1116,7 +1116,7 @@ interface TaskCardProps {
   readOnly: boolean
   liveWork: boolean
   run?: WorkState
-  blockers?: Array<Pick<Task, 'id' | 'name' | 'status' | 'code'>>
+  blockers?: TaskBlocker[]
   asked: boolean
   attention: boolean
   marked: boolean
@@ -1170,8 +1170,11 @@ const TaskCard = memo(function TaskCard({
   const reviewLine = savedReviewLine === task.reviewNotice ? reviewNotice ?? savedReviewLine : savedReviewLine
   const reviewSentence = /[.!?…]$/.test(reviewLine.trimEnd()) || undefined
   const reviewText = reviewLine + (task.reviewDiffSize ? ` · ${task.reviewDiffSize}` : '')
-  // A finished card says one thing: that it was merged, where and by whom.
-  const finished = task.status === 'Done' ? doneLine(task) : undefined
+  const closedWithoutMerge = task.completion?.kind === 'closed-without-merge'
+  const finished = closedWithoutMerge ? CLOSED_WITHOUT_MERGE : task.status !== 'Done' ? undefined
+    : task.completion?.kind === 'branch-in-main' ? 'Merged into main'
+    : task.completion?.kind === 'pull-request' ? doneLine({ ...task, pr: task.completion.pr }) : doneLine(task)
+  const finishedStatus = finished !== undefined && <span className={closedWithoutMerge ? 'board-card-review' : 'board-card-done'} title={finished}>{finished}</span>
   const shownReview = pendingReview ?? (task.reviewedBy === undefined ? undefined : task.reviews?.findLast(review => review.state === 'approved'))
   const reviewer = crews.flatMap(crew => crew.agents).find(agent => agent.id === shownReview?.agentId)
   const agent = agentOf(crews, task)
@@ -1197,7 +1200,7 @@ const TaskCard = memo(function TaskCard({
   const failed = checks.filter(line => line.status === 'failed').length
   const stopped = checks.find(line => line.timedOut)
   const checkSummary = failed > 0 ? `${failed} of ${checks.length} ${checks.length === 1 ? 'check' : 'checks'} failed` : stopped?.note ?? `${checks.length === 1 ? 'Check' : `All ${checks.length} checks`} passed`
-  const merged = finished !== undefined && task.pr !== undefined && !task.reviewClosed
+  const merged = !closedWithoutMerge && (task.completion !== undefined || (finished !== undefined && task.pr !== undefined && !task.reviewClosed))
   const request = task.mergeRequest
   const mergePassed = merged
     ? (request?.state === 'merged' && request.pr === task.pr ? request.checksPassed : undefined)
@@ -1250,7 +1253,7 @@ const TaskCard = memo(function TaskCard({
   const trainStatus = train && train.expiresAt > mergeNow && <span className="board-card-live" role="status">
     Merge train {train.position} of {train.size} · {{ checking: 'Checking', passed: 'Passed', failed: 'Failed', unavailable: 'Check unavailable' }[train.state]} on {train.computer}
   </span>
-  const approveAction = !proofHandoff && approval === undefined && mayApprove && task.status === 'Review'
+  const approveAction = !closedWithoutMerge && !proofHandoff && approval === undefined && mayApprove && task.status === 'Review'
     && !['awaiting_merge', 'working', 'queued'].includes(task.dispatchState ?? '') && run === undefined && away === undefined && !wasMerged(task)
     && <button type="button" className="ghost board-card-approve"
       title={task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}
@@ -1269,7 +1272,7 @@ const TaskCard = memo(function TaskCard({
       : request.state === 'blocked' ? `Merge blocked${request.reason ? ':' : ''}`
       : request.state === 'dismissed' ? `Waiting to merge ${mergePr}` : undefined
     const mergeReason = request === undefined ? '' : request.reason.includes('Unsupported host GitHub operation') ? 'PerkOS could not read this pull request on GitHub' : request.reason
-    const status = finished !== undefined ? <span className="board-card-done" title={finished}>{finished}</span>
+    const status = finished !== undefined ? finishedStatus
       : !connectionWait && queuedNotice ? <span className="board-card-live" role="status">{queuedNotice}</span>
       : !connectionWait && boardActivityVisible(task.status, run, away) ? <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />
       : quiet && (turnNotice ?? ownerMerge) !== undefined ? <span className="board-card-live" role="status">{turnNotice ?? withoutOldHolder(ownerMerge)}</span>
@@ -1331,14 +1334,14 @@ const TaskCard = memo(function TaskCard({
         {trainStatus}
         {ownerMerge !== undefined && <span className="board-card-live" role="status">{withoutOldHolder(ownerMerge)}</span>}
         {ownerMerge === undefined && turnNotice !== undefined && mergeCardState(project, task) === undefined && <span className="board-card-live" role="status">{turnNotice}</span>}
-        {ownerMerge === undefined && turnNotice === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && (showPersonDecision || task.status === 'Review' && (project.review !== 'person' || task.result !== undefined || isReviewAfterMain(task.reviewNotice))) && task.status !== 'Done' && <span className="board-card-review" data-sentence={reviewSentence} data-long={reviewText.length > 40} title={mergeOutput ?? reviewNotice ?? reviewText}>{reviewText}</span>}
+        {!closedWithoutMerge && ownerMerge === undefined && turnNotice === undefined && !(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined) && !manualMergeLine(task) && run === undefined && away === undefined && (showPersonDecision || task.status === 'Review' && (project.review !== 'person' || task.result !== undefined || isReviewAfterMain(task.reviewNotice))) && task.status !== 'Done' && <span className="board-card-review" data-sentence={reviewSentence} data-long={reviewText.length > 40} title={mergeOutput ?? reviewNotice ?? reviewText}>{reviewText}</span>}
         {noteStatus}
         {task.proof?.filter(line => line.label === 'Work kept').map(line => {
           const files = line.note?.match(/\((\d+) files?\)/)?.[1]
           return <span key={line.label} className="board-card-done" title={line.note}>Work kept: {files ?? 'Unknown number of'} {files === '1' ? 'file' : 'files'} not in the merged work</span>
         })}
-        {finished !== undefined && <span className="board-card-done" title={finished}>{finished}</span>}
-        {linkedPr !== undefined && task.status !== 'Done' && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for its merge' : 'open'}</span>}
+        {finishedStatus}
+        {!closedWithoutMerge && linkedPr !== undefined && task.status !== 'Done' && <span className="board-card-pr"><GitPullRequest aria-hidden="true" />PR #{pullNumber(linkedPr)} · {task.dispatchState === 'awaiting_merge' ? 'waiting for its merge' : 'open'}</span>}
         {!readOnly && ownerMerge === undefined && <ManualMerge task={task} sparky={project.selfRepair !== false} today={today} />}
         {!readOnly && task.status !== 'Done' && (!custom || stage.kind === 'approve') && <MergeApproval project={project} task={task} turnNotice={turnNotice} />}
         {run === undefined && away === undefined && (checks.length > 0 || mergePassed !== undefined) && (task.status === 'Review' || task.status === 'Done') && (

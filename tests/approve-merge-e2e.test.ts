@@ -684,14 +684,24 @@ else process.exit(1);
     expect(open).toHaveBeenCalledTimes(1)
     expect(git(origin, 'rev-parse', 'refs/heads/task')).toBe(head)
     expect(closed).toEqual([])
+  } else if (local) {
+    expect(result).toMatchObject({ status: 'Review', completion: { kind: 'closed-without-merge' } })
+    expect(result.pr).toBeUndefined()
+    expect(open).not.toHaveBeenCalled()
+    expect(git(repo, 'rev-parse', 'refs/heads/task')).toBe(head)
+    expect(git(repo, 'rev-parse', 'refs/heads/main')).not.toBe(head)
+    expect(result.proof).toContainEqual(expect.objectContaining({
+      label: 'Committed', status: 'passed', note: expect.stringContaining('On the branch task.'),
+    }))
+    expect(closed).toEqual([expect.objectContaining({ data: { reason: 'The repository has no GitHub origin.' } })])
+    expect((await ctx.log.query({ eventPrefix: 'merge.turn_', taskId: task.id })).entries).toEqual([])
+    expect(ctx.projectChat.history(project.id).filter(message => message.content.startsWith(`${task.code} is done:`))).toHaveLength(0)
   } else {
     expect(result.status).toBe('Done')
     expect(result.pr).toBeUndefined()
     expect(open).not.toHaveBeenCalled()
-    const reason = local ? 'The repository has no GitHub origin.' : 'Nothing to merge: the branch has no change over main.'
-    expect(result.proof).toContainEqual(expect.objectContaining(local
-      ? { label: 'Committed', status: 'passed', note: expect.stringContaining('On the branch task.') }
-      : { label: 'Nothing to merge', status: 'passed', note: reason }))
+    const reason = 'Nothing to merge: the branch has no change over main.'
+    expect(result.proof).toContainEqual(expect.objectContaining({ label: 'Nothing to merge', status: 'passed', note: reason }))
     expect(closed).toEqual([expect.objectContaining({ data: { reason } })])
     expect((await ctx.log.query({ eventPrefix: 'merge.turn_', taskId: task.id })).entries).toEqual([])
     expect(ctx.projectChat.history(project.id).filter(message => message.content.startsWith(`${task.code} is done:`))).toHaveLength(1)

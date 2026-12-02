@@ -9,6 +9,13 @@ export function outsideWaitTarget(boards: BoardPass, wait: NonNullable<Task['out
   return board ? board.byId.get(wait.taskId) : 'unknown'
 }
 
+export function outsideWaitState(target: Task | 'unknown' | undefined): Pick<NonNullable<Task['outsideWaits']>[number], 'status' | 'blockedBy'> {
+  if (target === undefined) return { status: 'unknown', blockedBy: 'deleted' }
+  if (target === 'unknown') return { status: 'unknown' }
+  if (target.completion?.kind === 'closed-without-merge') return { status: 'unknown', blockedBy: 'closed-without-merge' }
+  return { status: target.status }
+}
+
 export function watchOutsideWaits(ctx: Context): void {
   ctx.effect(() => {
     const timer = setInterval(() => {
@@ -23,15 +30,15 @@ export function watchOutsideWaits(ctx: Context): void {
             if (task.ownerNode !== ownerNode || task.status === 'Done' || !task.outsideWaits?.length) continue
             const previous = task.outsideWaits
             let completedLabel: string | undefined
-            const outsideWaits = previous.flatMap(wait => {
+            const outsideWaits = previous.map(wait => {
               const target = outsideWaitTarget(boards, wait)
-              const status = target === 'unknown' ? target : target?.status
-              if (status === undefined) return []
-              if (status === wait.status) return [wait]
+              if (target === undefined && wait.status === 'Done') return wait
+              const { status, blockedBy } = outsideWaitState(target)
+              if (status === wait.status && blockedBy === wait.blockedBy) return wait
               if (status === 'Done') completedLabel = wait.label
-              return [{ ...wait, status }]
+              return { ...wait, status, blockedBy }
             })
-            if (outsideWaits.length === previous.length && outsideWaits.every((wait, index) => wait === previous[index])) continue
+            if (outsideWaits.every((wait, index) => wait === previous[index])) continue
             writes.push({ scope: projectScope(projectId), entity: TASK, id: task.id, fields: { outsideWaits } })
             if (completedLabel !== undefined && outsideWaits.every(wait => wait.status === 'Done')) {
               completions.push({ task, label: completedLabel })

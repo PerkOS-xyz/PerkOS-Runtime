@@ -1879,13 +1879,13 @@ it.each([undefined, 'a/b'])('handles a reviewed branch without a recorded destin
   if (github) {
     await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe('Waiting for you: no GitHub destination')
     await ctx.work.reviewTasks()
-    expect(ctx.projects.task(t.id)?.status).toBe('Review')
+    expect(ctx.projects.task(t.id)).toMatchObject({ status: 'Review', reviewedBy: 'Reviewer' })
     expect(ship).not.toHaveBeenCalled()
   } else {
-    await expect.poll(() => ctx.projects.task(t.id)?.status).toBe('Done')
+    await expect.poll(() => ctx.projects.task(t.id)).toMatchObject({ status: 'Review', completion: { kind: 'closed-without-merge' } })
     expect(ship).toHaveBeenCalledOnce()
+    expect(ctx.projects.task(t.id)?.reviewedBy).toBeUndefined()
   }
-  expect(ctx.projects.task(t.id)?.reviewedBy).toBe('Reviewer')
 })
 
 it('merge gates do not block reconciliation and reviewer approval preserves the person decision', async () => {

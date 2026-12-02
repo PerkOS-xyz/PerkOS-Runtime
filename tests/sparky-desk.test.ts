@@ -3197,7 +3197,8 @@ describe('Sparky proposals', () => {
     const view = vi.fn().mockResolvedValue(pr)
     const open = vi.fn()
     const ctx = await core()
-    const remote = await core(true, join(dataDir, 'owner'), { find: vi.fn(), open, view })
+    const ownerDataDir = join(dataDir, 'owner')
+    let remote = await core(true, ownerDataDir, { find: vi.fn(), open, view })
     try {
       await remote.plugin(Log, { dataDir: join(dataDir, 'owner') })
       const owner = remote.nodes.self()
@@ -3229,17 +3230,24 @@ describe('Sparky proposals', () => {
       expect(call).toHaveBeenCalledWith(owner.id, FINISH_REVIEW, [task.id, reason], AT_THE_WINDOW)
       expect(view).toHaveBeenCalledExactlyOnceWith(dataDir, pr.url)
       expect(open).not.toHaveBeenCalled()
-      const done = remote.projects.task(task.id)!
-      expect(done).toMatchObject({
-        status: 'Done', reviewClosed: true, notes: [{ text: 'The pull request was closed. ' + reason, state: 'recorded' }],
+      const closed = remote.projects.task(task.id)!
+      expect(closed).toMatchObject({
+        status: 'Review', completion: { kind: 'closed-without-merge' }, notes: [{ text: 'The pull request was closed. ' + reason, state: 'recorded' }],
         mergeRequest: { state: 'dismissed', reason: '' },
       })
-      expect(done.dispatchState).toBeUndefined()
-      expect(done.reviewNotice).toBeUndefined()
-      expect(done.mergeRequest?.blockedAt).toBeUndefined()
+      expect(closed.dispatchState).toBeUndefined()
+      expect(closed.reviewNotice).toBe('Closed without merge')
+      expect(closed.mergeRequest?.blockedAt).toBeUndefined()
       expect((await remote.log.query()).entries).toEqual(expect.arrayContaining([
-        expect.objectContaining({ event: 'task.note', taskId: task.id, data: expect.objectContaining({ text: done.notes![0]!.text }) }),
+        expect.objectContaining({ event: 'task.note', taskId: task.id, data: expect.objectContaining({ text: closed.notes![0]!.text }) }),
       ]))
+      await remote.fiber.dispose()
+      remote = await core(true, ownerDataDir, { find: vi.fn(), open, view })
+      expect(remote.oplog.get(scope, 'task', task.id)?.status).toBe('Review')
+      expect(remote.oplog.history(scope, 'task', 'status').filter(entry => entry.entityId === task.id).map(entry => entry.value)).not.toContain('Done')
+      expect(remote.projects.board(project.id).find(item => item.id === task.id)).toMatchObject({
+        status: 'Review', completion: { kind: 'closed-without-merge' }, reviewNotice: 'Closed without merge', notes: closed.notes,
+      })
     } finally {
       await remote.fiber.dispose()
       await ctx.fiber.dispose()

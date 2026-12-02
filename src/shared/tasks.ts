@@ -4,6 +4,16 @@
  */
 import type { Task } from './contract'
 
+export const CLOSED_WITHOUT_MERGE = 'Closed without merge'
+
+export function taskHasMergeTarget(task: Pick<Task, 'branch' | 'pr' | 'mergeRequest'>): boolean {
+  return Boolean(task.branch || task.pr || task.mergeRequest?.pr)
+}
+
+export function taskSatisfiesWait(task: Pick<Task, 'status' | 'completion'>): boolean {
+  return task.status === 'Done' && task.completion?.kind !== 'closed-without-merge'
+}
+
 /** Resolve the complete list atomically, never a prefix while typing. */
 export function resolveTaskParents(text: string, board: readonly Pick<Task, 'id' | 'code' | 'parents'>[], taskId?: string): string[] {
   const waiters = taskId === undefined ? new Set<string>() : waitersOf(board, taskId)
@@ -21,24 +31,33 @@ export function resolveTaskParents(text: string, board: readonly Pick<Task, 'id'
 }
 
 /**
- * @param board - a project's board.
- * @returns for each task, the tasks it waits for that are not Done yet. A task deleted since does not hold anything up.
+ * @param board - a project's full board, including finished prerequisites.
+ * @param tasks - the cards whose waits should be returned.
+ * @returns for each task, the waits that still block it.
  */
-export function waitingFor(board: readonly Pick<Task, 'id' | 'name' | 'status' | 'code' | 'parents' | 'outsideWaits'>[]): Map<string, Array<Pick<Task, 'id' | 'name' | 'status' | 'code'>>> {
+export function waitingFor(
+  board: readonly (TaskBlocker & Pick<Task, 'parents' | 'deletedParents' | 'outsideWaits'>)[],
+  tasks = board,
+): Map<string, TaskBlocker[]> {
   const byId = new Map(board.map(task => [task.id, task]))
-  return new Map(board.map(task => [task.id, waitingForTask(task, id => byId.get(id))]))
+  return new Map(tasks.map(task => [task.id, waitingForTask(task, id => byId.get(id))]))
 }
 
-type Parent = Pick<Task, 'id' | 'name' | 'status' | 'code'>
+export type TaskBlocker = Pick<Task, 'id' | 'name' | 'status' | 'code' | 'completion'> & { deleted?: true }
 
-export function waitingForTask(task: Pick<Task, 'parents' | 'outsideWaits'>, find: (id: string) => Parent | undefined): Parent[] {
+export function waitingForTask(task: Pick<Task, 'parents' | 'deletedParents' | 'outsideWaits'>, find: (id: string) => TaskBlocker | undefined): TaskBlocker[] {
   return [
-    ...(task.parents ?? []).flatMap(id => {
+    ...(task.parents ?? []).flatMap((id): TaskBlocker[] => {
       const parent = find(id)
-      return parent === undefined || parent.status === 'Done' ? [] : [parent]
+      if (parent !== undefined) return taskSatisfiesWait(parent) ? [] : [parent]
+      const deleted = task.deletedParents?.find(each => each.id === id)
+      return [{ ...(deleted ?? { id, name: 'Unavailable prerequisite' }), status: 'Backlog', deleted: true }]
     }),
-    ...(task.outsideWaits ?? []).flatMap(({ projectId, taskId, label, status }) => status === 'Done' ? [] : [{
-      id: `outside:${projectId}:${taskId}`, name: label, code: label, status: status === 'unknown' ? 'Backlog' : status,
+    ...(task.outsideWaits ?? []).flatMap(({ projectId, taskId, label, status, blockedBy }): TaskBlocker[] => status === 'Done' && !blockedBy ? [] : [{
+      id: `outside:${projectId}:${taskId}`, name: label, code: label,
+      status: blockedBy === 'closed-without-merge' ? 'Done' : status === 'unknown' ? 'Backlog' : status,
+      ...(blockedBy === 'closed-without-merge' ? { completion: { kind: blockedBy } } : {}),
+      ...(blockedBy === 'deleted' ? { deleted: true } : {}),
     }]),
   ]
 }
@@ -63,11 +82,11 @@ export function waitersOf(board: readonly Pick<Task, 'id' | 'parents'>[], taskId
   return found
 }
 
-export function waitingLabel(tasks: readonly Pick<Task, 'code' | 'name' | 'status'>[]): string {
-  return `Waiting: ${tasks.map(task => `${task.code ?? task.name} (${task.status})`).join(', ')}`
+export function waitingLabel(tasks: readonly Omit<TaskBlocker, 'id'>[]): string {
+  return `Waiting: ${tasks.map(task => `${task.code ?? task.name} (${task.deleted ? 'unavailable' : task.completion?.kind === 'closed-without-merge' ? CLOSED_WITHOUT_MERGE : task.status})`).join(', ')}`
 }
 
-type Split = Pick<Task, 'id' | 'name' | 'status' | 'code' | 'dispatchState' | 'splitInto' | 'error'>
+type Split = Pick<Task, 'id' | 'name' | 'status' | 'code' | 'dispatchState' | 'splitInto' | 'error' | 'completion'>
 
 /**
  * The parts of a task Sparky split that are still on the board. Splits made
@@ -90,7 +109,7 @@ export function finishedSplits<T extends Split>(board: readonly T[]): Array<{ ta
   return board.flatMap(task => {
     if (task.status !== 'Backlog' || task.dispatchState !== 'held') return []
     const parts = splitParts(task, board)
-    return parts.length > 0 && parts.every(part => part.status === 'Done') ? [{ task, parts }] : []
+    return parts.length > 0 && parts.every(taskSatisfiesWait) ? [{ task, parts }] : []
   })
 }
 

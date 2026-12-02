@@ -185,7 +185,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       create: draft => call('tasks.create', draft),
       confirmSplit: (id, attemptId, revision) => call('tasks.confirmSplit', id, attemptId, revision),
       update: (id, patch) => call('tasks.update', id, patch),
-      remove: id => call('tasks.remove', id),
+      remove: (id, freeWaiters) => freeWaiters === undefined ? call('tasks.remove', id) : call('tasks.remove', id, freeWaiters),
       work: () => call('tasks.work'),
       start: id => call('tasks.start', id),
       stop: id => call('tasks.stop', id),

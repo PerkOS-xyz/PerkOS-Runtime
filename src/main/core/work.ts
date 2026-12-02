@@ -28,7 +28,7 @@ import { checkLine, type CheckSlot } from './check-line'
 import { isMergeTurnDeferred, MERGE_CHECK_LINE_NOTICE, MERGE_COOLING_NOTICE, MERGE_DISK_NOTICE, MERGE_MEMORY_NOTICE, MERGE_TURN_POLL_MS, MERGE_TURN_WAIT_MS, mergeTurnWaiting, MergeTurnDeferred, MergeTurnOverrun, MergeTurnWaitExpired, withMergeTurn, type MergeTurn, type MergeTurnHolder, type MergeTurnNotice, type MergeTurnStore, type RunReservedMergeCheck } from './merge-turn'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeTurnCardNotice, ownerMergeLine } from '../../shared/merges'
 import { followersInLine } from '../../shared/merge-group-line'
-import { waitingForTask } from '../../shared/tasks'
+import { taskHasMergeTarget, waitingForTask } from '../../shared/tasks'
 import { runAssignments, sameAssignments, type RunAssignment } from '../../shared/work-assignments'
 import { resolveBoardColumn } from '../../shared/board-columns'
 /**
@@ -58,7 +58,7 @@ import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUN
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { DEFAULT_CLEANUP_GRACE_HOURS, MAX_BUILDER_LIMIT, type RouteClass } from '../../shared/contract'
 import { modelRouteClass } from '../../shared/model-choice'
-import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskCompletion, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, queuedWorkRecorded, TASK_LEASE_RENEW_MS } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
@@ -70,7 +70,8 @@ import { PromptContextSizeError } from '../plugins/runtime-ollama'
 import { wasMerged } from '../../shared/leftover'
 import { measureMergePhase } from './merge-telemetry'
 import { makeMergeTemp, outsideTaskStep, releaseWorkFolderTemp, removeMergeTemp, removeRunTemp, removeTaskTemp, type TaskStepKind, useWorkFolderTemp, withTaskStep } from './run-temp'
-import { gitAdvanceCheckedMain, baseBranch, CommitSecretError, folderRepository, gitBranchInMain, gitBuildBase, gitChangesNothing, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, gitTaskMergePending, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, WorktreeRecoveryError, worktreeAdd, removeMergedTaskBranch, removePublishedWorktree } from './git'
+import { gitAdvanceCheckedMain, baseBranch, CommitSecretError, folderRepository, gitBranchInMain, gitBuildBase, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, gitTaskMergePending, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, WorktreeRecoveryError, worktreeAdd, removeMergedTaskBranch, removePublishedWorktree } from './git'
+import { gitHubPullRequestState } from './git'
 import { prepareAgentWorkspace, projectWorktreeRoots, taskWorktreePaths } from './git'
 import { CheckCache } from './check-cache'
 import { checkJournal, readChecks, runChecks, runShots, hasShotScript, suiteOnComputer, type Check } from './proof'
@@ -1057,7 +1058,7 @@ export class Work extends Service {
     if (task.status !== 'Done') return
     const doneAt = task.statusAt ?? (changedAt('status') || task.updatedAt)
     const recordedMerge = changedAt('prMergeRecorded')
-    if (wasMerged(task) || Number.isFinite(recordedMerge)) {
+    if (task.completion?.kind !== 'closed-without-merge' && (task.completion !== undefined || wasMerged(task) || Number.isFinite(recordedMerge))) {
       const mergedAt = Math.max(doneAt, task.mergeRequest?.mergedAt ?? 0, recordedMerge || 0)
       if (noGrace || (whole && project.cleanupFinishedTasks === false) || now - mergedAt >= this.cleanupGrace(project)) return 'merged'
     } else if (noGrace || now - doneAt >= ABANDONED_WORKTREE_MS) return 'finished'
@@ -3413,6 +3414,9 @@ export class Work extends Service {
     const waits = waitingForTask(task, id => this.ctx.projects.task(id, task.projectId))
     if (waits.length === 0) return
     const names = waits.map(parent => parent.code ?? parent.name).join(', ')
+    if (waits.some(parent => parent.deleted || parent.completion?.kind === 'closed-without-merge')) {
+      return `Waits for ${names}. Remove any wait on closed or unavailable work to clear that dependency.`
+    }
     return `Waits for ${names}; it starts when ${waits.length === 1 ? 'that one is' : 'those are'} Done.`
   }
 
@@ -3747,6 +3751,10 @@ export class Work extends Service {
     const approval = { at: reviewer ? task.reviewedAt ?? Date.now() : Date.now(), attempt: task.attempt }
     const shippingStartedAt = performance.now()
     const worktree = task.worktree
+    if ((worktree !== undefined || taskHasMergeTarget(task))
+      && (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true)) {
+      throw new Error('The task’s work folder is unavailable on its computer.')
+    }
     if (reviewer && worktree === undefined && this.currentReviewerApproval(task)) {
       const checkout = this.ctx.projects.readyFolder(task.projectId)
       if (checkout !== undefined && checkout.common === undefined) {
@@ -3758,7 +3766,7 @@ export class Work extends Service {
         return done
       }
     }
-    if (worktree === undefined || !this.ctx.projects.owns(task) || statSync(worktree, { throwIfNoEntry: false })?.isDirectory() !== true) {
+    if (worktree === undefined) {
       if (reviewer) return task
       this.ctx.projects.recordApproval(task, by)
       return this.done(workflow
@@ -3828,7 +3836,18 @@ export class Work extends Service {
       if (!reviewer) this.say(approved, WAITING_FOR_APPROVED_MERGE)
       return approved
     }
-    if (reviewer && shipped.kind === 'nothing') return this.finishEmptyApproval(task, by)
+    const completion = await this.taskCompletion(task)
+    const checked = reviewer && shipped.kind === 'nothing' && completion?.kind === 'closed-without-merge'
+      ? await this.reviewerChangeInMain(task, worktree) : undefined
+    checkWorkflow?.()
+    if (this.gone()) throw new Error('Work stopped.')
+    if (current && !current()) return this.ctx.projects.task(taskId)!
+    const latest = this.ctx.projects.task(taskId)
+    if (!latest || !this.ctx.projects.owns(latest) || latest.status !== task.status || latest.statusAt !== task.statusAt
+      || latest.worktree !== worktree || latest.branch !== task.branch || latest.pr !== task.pr) {
+      throw new Error('The task changed while its merge was being checked. Try again.')
+    }
+    if (reviewer && shipped.kind === 'nothing') return this.finishEmptyApproval(task, by, completion, checked)
     if (reviewer) this.journalEmptyApproval(task, 'The repository has no GitHub origin.', by)
     const local = { ...task, mergeApproval: approval, pr: undefined }
     this.ctx.projects.recordApproval(task, by)
@@ -3837,15 +3856,15 @@ export class Work extends Service {
       const durationMs = Math.round(performance.now() - shippingStartedAt)
       const log = this.ctx.get('log')
       log?.write('info', 'merge.attempt_finished', { ...fields, data: { attempt: 1, head: shipped.head, durationMs, outcome: 'committed', reason: null, permanent: false, retryAt: null } satisfies MergeAttempt })
-      log?.write('info', 'merge.merged', { ...fields, data: mergeSummary(local, 'local', 1, durationMs) })
+      if (completion?.kind === 'branch-in-main') log?.write('info', 'merge.merged', { ...fields, data: mergeSummary(local, 'local', 1, durationMs) })
     }
     const recordDone = workflow ? this.ctx.projects.recordWorkflowDecision.bind(this.ctx.projects) : this.ctx.projects.record.bind(this.ctx.projects)
     const done = this.done(recordDone(taskId, {
-      status: 'Done', feedback: null, error: null, journalDecision: 'approved',
+      status: 'Done', completion, feedback: null, error: null, journalDecision: 'approved',
       ...(workflow ? { approvalBy: 'person', reviewNotice: null } : reviewer ? { reviewNotice: null } : {}),
       ...(shipped.kind === 'branch' ? { proof: [...checks, { status: 'passed', label: 'Committed', note: `On the branch ${shipped.branch}. The repository has no GitHub origin, so there is no pull request to open.`, at: Date.now() }] } : {}),
-    }, by, { via: shipped.kind === 'branch' ? 'local' : 'none' }))
-    if (reviewer) outsideTaskStep(() => this.ctx.get('projectChat')?.report(done))
+    }, by, { via: completion?.kind === 'branch-in-main' ? 'local' : completion?.kind === 'pull-request' ? 'by-hand' : 'none' }))
+    if (reviewer && done.status === 'Done') outsideTaskStep(() => this.ctx.get('projectChat')?.report(done))
     return done
   }
 
@@ -3864,14 +3883,22 @@ export class Work extends Service {
     this.ctx.get('log')?.write('info', 'task.closed_empty', { ...mergeJournal(task), by, data: { reason } })
   }
 
-  private finishEmptyApproval(task: Task, by: Initiator | undefined = REVIEWER): Task {
+  private finishEmptyApproval(task: Task, by: Initiator | undefined = REVIEWER, completion?: TaskCompletion,
+    checked?: { head: string; base: string; tree: string }): Task {
+    if (completion?.kind === 'closed-without-merge' && checked === undefined) {
+      return this.ctx.projects.record(task.id, { status: 'Done', completion }, by)
+    }
     const reason = NOTHING_TO_MERGE
     if (task.dispatchState !== 'awaiting_merge') this.ctx.projects.recordApproval(task, by)
     this.journalEmptyApproval(task, reason, by)
     const done = this.done(this.ctx.projects.record(task.id, {
-      status: 'Done', feedback: null, error: null, reviewNotice: null, dispatchState: null, pr: null, journalDecision: 'approved',
-      proof: [...(task.proof ?? []), { status: 'passed', label: 'Nothing to merge', note: reason, at: Date.now() }],
-    }, by, { via: 'none' }))
+      status: 'Done', completion: completion?.kind === 'closed-without-merge' ? undefined : completion,
+      ...(checked === undefined ? {} : { approvedHead: checked.head }),
+      feedback: null, error: null, reviewNotice: null, dispatchState: null, pr: null, journalDecision: 'approved',
+      proof: [...(task.proof ?? []), { status: 'passed', label: 'Nothing to merge', note: reason, at: Date.now() },
+        ...(checked === undefined ? [] : [{ status: 'passed' as const, label: 'Change checked in main', tree: checked.tree,
+          note: `Merging ${checked.head} into ${checked.base} leaves the base tree unchanged.`, at: Date.now() }])],
+    }, by, { via: completion !== undefined || checked !== undefined ? 'by-hand' : 'none' }))
     outsideTaskStep(() => this.ctx.get('projectChat')?.report(done))
     return done
   }
@@ -3888,22 +3915,18 @@ export class Work extends Service {
     let checkedTask = task
     const current = () => this.currentReviewerApproval(checkedTask) && !this.shipping.has(task.id)
     if (!folder || !current() || statSync(folder, { throwIfNoEntry: false })?.isDirectory() !== true) return false
-    const status = await gitStatus(folder)
-    const repo = task.pushRepo ?? status.github
-    if (!status.repo || !status.base || (task.branch && task.branch !== status.branch) || status.base === status.branch
-      || status.files.some(file => file.status !== 'untracked' || !/^(?:\.perkos|proof)\//.test(file.path))
-      || status.github?.toLowerCase() !== repo?.toLowerCase()) return false
-    const head = await gitFresh(folder, ['rev-parse', 'HEAD'])
-    if (head.code !== 0 || !await gitChangesNothing(folder, status.base, head.stdout.trim())) return false
-    if (!current()) return false
+    const checked = await this.reviewerChangeInMain(task, folder)
+    if (!checked || !current()) return false
     // Share the reason this approval can leave the line while the pull request closes.
     checkedTask = this.ctx.projects.record(task.id, { reviewNotice: NOTHING_TO_MERGE })
     try {
       const pr = approvedPR ? await this.pullRequests.view(folder, approvedPR)
-        : repo && status.branch ? await this.pullRequests.find(folder, { github: repo, branch: status.branch }) : undefined
+        : checked.repo ? await this.pullRequests.find(folder, { github: checked.repo, branch: checked.branch }) : undefined
       if (approvedPR && (!pr || pr.url !== approvedPR || pr.headRefOid !== task.approvedHead)) return false
-      if (!await closeEmptyPullRequest(folder, status.base, head.stdout.trim(), repo, pr, this.pullRequests, current)) return false
-      this.finishEmptyApproval(task)
+      if (!await closeEmptyPullRequest(folder, checked.ref, checked.head, checked.repo, pr, this.pullRequests, current)) return false
+      const completion = await this.taskCompletion(task)
+      if (!current()) return false
+      this.finishEmptyApproval(task, REVIEWER, completion, checked)
       return true
     } finally {
       if (task.reviewNotice !== NOTHING_TO_MERGE && current()) {
@@ -3912,9 +3935,44 @@ export class Work extends Service {
     }
   }
 
+  /** A clean merge of the reviewed branch must reproduce the exact fetched base tree. */
+  private async reviewerChangeInMain(task: Task, folder: string, onTaskBranch = true): Promise<{
+    branch: string; repo?: string; ref: string; head: string; base: string; tree: string
+  } | undefined> {
+    const status = await gitStatus(folder)
+    const branch = onTaskBranch ? status.branch : task.branch
+    const repo = task.pushRepo ?? status.github
+    const clean = (files: typeof status.files) => files.every(file => file.status === 'untracked' && /^(?:\.perkos|proof)\//.test(file.path))
+    if (!status.repo || !branch || !status.base || (task.branch && task.branch !== branch) || status.base === branch
+      || (onTaskBranch && !clean(status.files)) || status.github?.toLowerCase() !== repo?.toLowerCase()) return undefined
+    const root = await gitFresh(folder, ['rev-parse', '--show-toplevel'])
+    if (root.code !== 0 || realpathSync(root.stdout.trim()) !== realpathSync(folder)) return undefined
+    const headRef = `refs/heads/${branch}^{commit}`
+    const head = await gitFresh(folder, ['rev-parse', '--verify', headRef])
+    const headId = head.stdout.trim()
+    if (head.code !== 0 || (task.approvedHead !== undefined && task.approvedHead !== headId)) return undefined
+    if (task.reviewTree !== undefined) {
+      const reviewed = await gitFresh(folder, ['rev-parse', '--verify', `${headId}^{tree}`])
+      if (reviewed.code !== 0 || reviewed.stdout.trim() !== task.reviewTree) return undefined
+    }
+    const base = await gitBuildBase(folder, AbortSignal.timeout(120_000))
+    if (base === undefined || (base.ref !== status.base && base.ref !== `origin/${status.base}`)) return undefined
+    const tree = await gitFresh(folder, ['rev-parse', '--verify', `${base.commit}^{tree}`])
+    if (tree.code !== 0) return undefined
+    const merged = await gitFresh(folder, ['merge-tree', '--write-tree', '--', base.commit, headId])
+    if (merged.code !== 0 || merged.stdout.trim() !== tree.stdout.trim()) return undefined
+    const baseRef = base.ref === status.base ? `refs/heads/${base.ref}` : `refs/remotes/${base.ref}`
+    const [latest, latestHead, latestBase] = await Promise.all([
+      gitStatus(folder), gitFresh(folder, ['rev-parse', '--verify', headRef]), gitFresh(folder, ['rev-parse', '--verify', baseRef]),
+    ])
+    if ((onTaskBranch && (latest.branch !== branch || !clean(latest.files))) || latest.base !== status.base || latest.github !== status.github
+      || latestHead.code !== 0 || latestHead.stdout.trim() !== headId || latestBase.code !== 0 || latestBase.stdout.trim() !== base.commit) return undefined
+    return { branch, repo, ref: status.base, head: headId, base: base.commit, tree: tree.stdout.trim() }
+  }
+
   /** Approved work becomes what the project knows. */
   private done(task: Task): Task {
-    this.ctx.get('knowledge')?.tryLearn(task)
+    if (task.completion?.kind !== 'closed-without-merge') this.ctx.get('knowledge')?.tryLearn(task)
     return task
   }
 
@@ -4842,6 +4900,57 @@ export class Work extends Service {
     retry.unref()
   }
 
+  /** Verify the task's pull request or its exact branch tip before closing it. */
+  async taskCompletion(task: Task): Promise<TaskCompletion | undefined> {
+    if (!taskHasMergeTarget(task)) return undefined
+    if (task.completion && task.completion.kind !== 'closed-without-merge') return task.completion
+    const url = task.pr ?? task.mergeRequest?.pr
+    if (url && (task.mergeRequest?.pr === url && task.mergeRequest.state === 'merged'
+      || await gitHubPullRequestState(url).catch(this.caught('work.pull_request', 'work.ts check Done pull request', undefined, { taskId: task.id })) === 'MERGED')) {
+      return { kind: 'pull-request', pr: url }
+    }
+    if (task.branch) {
+      const folders = new Set([this.ctx.projects.project(task.projectId)?.folder, this.ctx.projects.owns(task) ? task.worktree : undefined])
+      for (const folder of folders) {
+        if (!folder) continue
+        const branch = await this.branchInMain(folder, task.branch)
+          .catch(this.caught('work.pull_request', 'work.ts check Done branch', undefined, { taskId: task.id }))
+        if (branch) return branch
+      }
+    }
+    if (!url && task.branch && task.pushRepo) {
+      const pr = await this.pullRequests.find(this.dataDir, { github: task.pushRepo, branch: task.branch }, 'merged')
+        .catch(this.caught('work.pull_request', 'work.ts find Done pull request', undefined, { taskId: task.id }))
+      if (pr?.state === 'MERGED') return { kind: 'pull-request', pr: pr.url }
+    }
+    if (task.status === 'Done') {
+      // A peer editing this card cannot change its completed status merely because it lacks the owner's checkout.
+      if (!this.ctx.projects.owns(task)) return undefined
+      if (task.branch && task.approvedHead && task.reviewedBy && task.pr === undefined
+        && (task.mergeRequest === undefined || task.mergeRequest.head === task.approvedHead)) {
+        const folder = this.ctx.projects.project(task.projectId)?.folder
+        const reopen = (path: string, onTaskBranch: boolean) => this.reviewerChangeInMain(task, path, onTaskBranch)
+          .catch(this.caught('work.pull_request', 'work.ts recheck reviewed change in main', undefined, { taskId: task.id }))
+        if ((task.worktree && await reopen(task.worktree, true)) || (folder && await reopen(folder, false))) {
+          // The card is already Done. A fresh comparison preserves it without recording branch ancestry.
+          return undefined
+        }
+      }
+    }
+    return { kind: 'closed-without-merge' }
+  }
+
+  private async branchInMain(folder: string, branch: string): Promise<Extract<TaskCompletion, { kind: 'branch-in-main' }> | undefined> {
+    const root = await gitFresh(folder, ['rev-parse', '--show-toplevel'])
+    if (root.code !== 0 || realpathSync(root.stdout.trim()) !== realpathSync(folder)) return undefined
+    const ref = ['rev-parse', '--verify', `refs/heads/${branch}^{commit}`]
+    const before = await gitFresh(folder, ref)
+    if (before.code !== 0 || !await gitBranchInMain(folder, branch)) return undefined
+    const after = await gitFresh(folder, ref)
+    if (after.code === 0 && after.stdout === before.stdout) return { kind: 'branch-in-main', branch, head: after.stdout.trim() }
+    return undefined
+  }
+
   /** A confirmed proposal can finish replaced work on the computer that owns it. */
   async finishReplacedReview(taskId: string, reason: string, by: Initiator): Promise<void> {
     const personReason = reason.trim()
@@ -4856,6 +4965,7 @@ export class Work extends Service {
     const prUrl = task.pr ?? task.mergeRequest?.pr
     const folder = this.pullRequestFolder(task)
     let evidence: string | undefined
+    let completion: TaskCompletion | undefined
     if (prUrl !== undefined || (task.pushRepo !== undefined && task.branch !== undefined)) {
       const unreadable = 'Could not read the pull request on the task’s computer.'
       if (folder === undefined) throw new Error(unreadable)
@@ -4867,12 +4977,18 @@ export class Work extends Service {
           throw new Error(unreadable)
         })
       if (pr?.state === 'OPEN') throw new Error('The pull request is still open.')
-      if (pr?.state === 'CLOSED') evidence = 'The pull request was closed.'
-      else if (pr?.state !== 'MERGED' && (prUrl !== undefined || pr !== undefined)) throw new Error(unreadable)
+      if (pr?.state === 'CLOSED') {
+        evidence = 'The pull request was closed.'
+        completion = { kind: 'closed-without-merge' }
+      } else if (pr?.state === 'MERGED') {
+        evidence = 'The pull request was merged.'
+        completion = { kind: 'pull-request', pr: pr.url }
+      } else if (prUrl !== undefined || pr !== undefined) throw new Error(unreadable)
     }
-    if (evidence === undefined) {
+    if (completion === undefined) {
       if (folder === undefined || task.branch === undefined) throw new Error('Could not verify the task branch against main.')
-      if (!await gitBranchInMain(folder, task.branch)) throw new Error('The task branch’s commits are not all in main.')
+      completion = await this.branchInMain(folder, task.branch)
+      if (completion === undefined) throw new Error('The task branch’s commits are not all in main.')
       evidence = 'The task branch’s commits are already in main.'
     }
     const latest = currentReview()
@@ -4880,7 +4996,7 @@ export class Work extends Service {
       || latest.branch !== task.branch || latest.pushRepo !== task.pushRepo || latest.worktree !== task.worktree
       || latest.editedAt !== task.editedAt || latest.attempt?.attemptId !== task.attempt?.attemptId
       || this.pullRequestFolder(latest) !== folder) throw new Error('The task changed while it was being checked.')
-    this.ctx.projects.finishReplacedReview(latest, evidence + ' ' + personReason, by)
+    this.ctx.projects.finishReplacedReview(latest, evidence + ' ' + personReason, by, completion)
   }
 
   private pullRequestFolder(task: Task): string | undefined {
@@ -4986,7 +5102,7 @@ export class Work extends Service {
       const mergedVia = latest.mergeRequest?.pr === url && latest.mergeRequest.state === 'merged' && latest.mergeRequest.mergedBy
         ? 'app-merger' : /^Merged by /.test(latest.reviewNotice ?? '') ? 'app-owner' : 'by-hand'
       const recordDone = workflow ? this.ctx.projects.recordWorkflowDecision.bind(this.ctx.projects) : this.ctx.projects.record.bind(this.ctx.projects)
-      this.done(recordDone(task.id, { ...(workflow ? comparison : undefined), status: 'Done', dispatchState: null, reviewNotice: null, checksWithout: null, catchUps: null, catchUp: null, error: null, proof: [...(latest.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }, ...(kept === undefined ? [] : [kept])] }, LOOKING, { via: mergedVia, at: Number.isFinite(mergedAt) ? mergedAt : undefined }))
+      this.done(recordDone(task.id, { ...(workflow ? comparison : undefined), status: 'Done', completion: { kind: 'pull-request', pr: pr.url }, dispatchState: null, reviewNotice: null, checksWithout: null, catchUps: null, catchUp: null, error: null, proof: [...(latest.proof ?? []), { status: 'passed', label: 'Merged', note: pr.url, at: Date.now() }, ...(kept === undefined ? [] : [kept])] }, LOOKING, { via: mergedVia, at: Number.isFinite(mergedAt) ? mergedAt : undefined }))
       if (project.merger?.nodeId === this.ctx.nodes.self().id) {
         const card = latest.mergeRequest?.pr === url ? latest.mergeRequest : undefined
         this.ctx.projects.recordMerge(latest, { id: randomUUID(), head: pr.headRefOid ?? latest.approvedHead ?? '', summary: '', ...card, pr: url, state: 'merged', reason: '' }, LOOKING, null)

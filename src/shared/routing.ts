@@ -447,7 +447,7 @@ export function placeNew(input: RouteInput): Array<{
   const owners = new Map(input.board.map(task => [task.id, task.ownerNode]))
   const pending = input.board.filter(task => task.ownerNode !== undefined && task.placement !== undefined && task.status === 'Backlog'
     && task.dispatchState === undefined && task.pin === undefined && task.agentId === undefined && neverStarted(task))
-  return byWaiters(pending, waitingFor(input.board.filter(task => task.status !== 'Done'))).map(({ task }) => {
+  return byWaiters(pending, waitingFor(input.board, input.board.filter(task => task.status !== 'Done'))).map(({ task }) => {
     const parentOwner = owners.get(task.parents?.[0] ?? '')
     const parent = parentOwner !== undefined && eligible.includes(parentOwner)
     const nodeId = parent ? parentOwner : choices.sort((a, b) => share(a) - share(b) || byId(a, b))[0]!
@@ -523,7 +523,7 @@ export function routeMoves(input: RouteInput): { moves: RouteMove[]; kept: KeptT
   const promised = { ...input.promised }
   const current = { ...input, promised }
   const used = new Set(input.usedDestinations)
-  const waiting = waitingFor(input.board.filter(task => task.status !== 'Done'))
+  const waiting = waitingFor(input.board, input.board.filter(task => task.status !== 'Done'))
   const ready = new Map(readyToRoute(input.board, waiting).map(task => [task.id, task]))
   if (input.expiredLeases?.size) for (const task of input.board) if (input.expiredLeases.has(task.id)) ready.set(task.id, task)
   // Start from a fixed order even when only some computers have fresh load samples.
