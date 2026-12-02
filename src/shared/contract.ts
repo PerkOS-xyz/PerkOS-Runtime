@@ -1728,6 +1728,12 @@ export const LENDING_ACTIONS = ['submit', 'status', 'events', 'ask', 'cancel', '
 export const LENDING_ROUTE_NOTICE = 'A vendor’s terms may not allow serving other people with a personal subscription.'
 export type LendingAction = typeof LENDING_ACTIONS[number]
 
+export interface LendingSandboxLimits {
+  cpus: number
+  memoryMiB: number
+  diskMiB: number
+}
+
 export interface LendingGrantDraft {
   seat: { id: string; modelRoute: string }
   may: LendingAction[]
@@ -1741,6 +1747,8 @@ export interface LendingGrantDraft {
     maxPatchBytes: number
     maxTaskMinutes: number
   }
+  /** Grants issued before sandbox execution was available omit these signed caps. */
+  sandbox?: LendingSandboxLimits
   network: { egress: string[] }
   terms: { outputOwner: 'borrower' | 'lender'; deletionPromise: string }
 }
@@ -2008,6 +2016,7 @@ export interface RemoteStatus {
   lendingGrants?: LendingGrantView[]
   /** Pending requests, visible only in this computer's own window. */
   lendingRequests?: LendingRequestView[]
+  lendingExecutionUnavailable?: string
   /** Why other devices cannot reach it, when they cannot. */
   problem?: string
 }

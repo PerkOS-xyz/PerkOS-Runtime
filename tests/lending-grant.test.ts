@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { LENDING_ACTIONS, type LendingGrant, type LendingGrantDraft } from '../src/shared/contract'
-import { LendingGrants, signLendingGrant, verifiesLendingGrant } from '../src/main/core/lending-grant'
+import { LendingGrants, lendingSandboxLimits, signLendingGrant, verifiesLendingGrant } from '../src/main/core/lending-grant'
 import { NodeKey } from '../src/main/core/node-key'
 
 const key = () => new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
@@ -15,6 +15,20 @@ const draft = (): LendingGrantDraft => ({
     maxBundleBytes: 10_000, maxPatchBytes: 5_000, maxTaskMinutes: 3 },
   network: { egress: ['example.org'] },
   terms: { outputOwner: 'borrower', deletionPromise: 'Delete the workspace after 24 hours.' },
+})
+
+it('keeps legacy signatures verifiable and signs the explicit sandbox limits for new grants', () => {
+  const lender = key()
+  const borrower = key()
+  const legacy = signLendingGrant(lender, borrower.jwk, draft())
+  expect(verifiesLendingGrant(legacy, lender.jwk)).toBe(true)
+  expect(() => lendingSandboxLimits(legacy.sandbox)).toThrow('explicit CPU, memory and disk limits')
+  const caps = { cpus: 2, memoryMiB: 512, diskMiB: 128 }
+  const current = signLendingGrant(lender, borrower.jwk, { ...draft(), sandbox: caps })
+  expect(verifiesLendingGrant(current, lender.jwk)).toBe(true)
+  expect(verifiesLendingGrant({ ...current, sandbox: { ...caps, diskMiB: 129 } }, lender.jwk)).toBe(false)
+  expect(verifiesLendingGrant({ ...current, sandbox: undefined }, lender.jwk)).toBe(false)
+  expect(() => signLendingGrant(lender, borrower.jwk, { ...draft(), sandbox: { ...caps, memoryMiB: 0 } })).toThrow('sandbox memory')
 })
 
 let dir: string

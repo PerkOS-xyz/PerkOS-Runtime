@@ -29,6 +29,8 @@ const LENDING_LIMITS = [
 
 const FINGERPRINT_WORDS = 'zero one two three four five six seven eight nine alpha bravo charlie delta echo foxtrot'.split(' ')
 
+const SANDBOX_LIMITS = [['cpus', 'CPUs', 1], ['memoryMiB', 'Memory (MiB)', 16], ['diskMiB', 'Disk (MiB)', 1]] as const
+
 function fingerprintWords(fingerprint: string): string {
   const bytes = atob(fingerprint.slice(0, 12).replace(/-/g, '+').replace(/_/g, '/')).slice(0, 8)
   return Array.from(bytes, byte => {
@@ -37,8 +39,8 @@ function fingerprintWords(fingerprint: string): string {
   }).join(' · ')
 }
 
-function LendingGrants({ devices, grants, requests, origin }: {
-  devices: DeviceView[]; grants: LendingGrantView[]; requests: LendingRequestView[]; origin?: string
+function LendingGrants({ devices, grants, requests, origin, executionUnavailable }: {
+  devices: DeviceView[]; grants: LendingGrantView[]; requests: LendingRequestView[]; origin?: string; executionUnavailable?: string
 }) {
   const [form, setForm] = useState<'invite' | 'grant' | LendingRequestView>()
   const [seats, setSeats] = useState<LendingSeatView[]>([])
@@ -74,6 +76,7 @@ function LendingGrants({ devices, grants, requests, origin }: {
   }) }
   return <div className="computer-invitation">
     <h3>Lending grants</h3>
+    {executionUnavailable !== undefined && <p>{executionUnavailable}</p>}
     {grants.length > 0 && <ul className="devices-list" aria-label="Lending grants">
       {grants.map(({ grant, direction, peerName, usage, endedAt }) => {
         const { limits, issuer, holder } = grant
@@ -128,6 +131,7 @@ function LendingGrants({ devices, grants, requests, origin }: {
           minuteBudget: limit('minuteBudget'), concurrent: 1, maxBundleBytes: limit('maxBundleBytes'),
           maxPatchBytes: limit('maxPatchBytes'), maxTaskMinutes: limit('maxTaskMinutes'),
         },
+        ...(!inviting && { sandbox: { cpus: limit('cpus'), memoryMiB: limit('memoryMiB'), diskMiB: limit('diskMiB') } }),
         network: { egress: field('egress').split(/[,\s]+/).filter(Boolean) },
         terms: { outputOwner: field('outputOwner') === 'lender' ? 'lender' : 'borrower', deletionPromise: field('deletionPromise') },
       }
@@ -159,7 +163,12 @@ function LendingGrants({ devices, grants, requests, origin }: {
           defaultValue={request?.limits[name]} max={request?.limits[name]} /></label>)}
         <span>One task at a time</span>
       </fieldset>
-      {!inviting && <label>Egress hostnames <input name="egress" placeholder="Empty means no egress" /></label>}
+      {!inviting && <>
+        <fieldset><legend>Sandbox limits per task</legend>{SANDBOX_LIMITS.map(([name, label, min]) =>
+          <label key={name}>{label} <input name={name} type="number" min={min} step="1" required /></label>)}</fieldset>
+        <label>Model and package registry hosts <input name="egress" placeholder="Empty means no egress"
+          title="For a local model, enter its IPv4 address and port." /></label>
+      </>}
       <label>Output owner {request === undefined
         ? <select name="outputOwner"><option value="borrower">Borrower</option><option value="lender">Lender</option></select>
         : <input name="outputOwner" value={request.offer.terms.outputOwner} readOnly />}</label>
@@ -246,7 +255,7 @@ export function DevicesSection() {
       </div>
 
       <InviteComputer />
-      <LendingGrants devices={devices} grants={status.lendingGrants ?? []} requests={status.lendingRequests ?? []}
+      <LendingGrants devices={devices} grants={status.lendingGrants ?? []} requests={status.lendingRequests ?? []} executionUnavailable={status.lendingExecutionUnavailable}
         origin={status.enabled && status.reach !== 'local' && status.problem === undefined ? endpoint?.origin : undefined} />
       <NodeFingerprint value={status.fingerprint} local />
       <div className="devices-switch">
