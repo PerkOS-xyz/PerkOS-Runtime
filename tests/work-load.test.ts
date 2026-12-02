@@ -88,7 +88,7 @@ it.each([true, false])('keeps merge checks off a hot computer (free linked compu
   const peer = { id: 'linked', name: 'Workshop', cpuBusy: 0 }
   const call = vi.fn(async () => linkedFree ? peer : undefined)
   const recordMerge = vi.fn()
-  const runPeerCheck = vi.fn(async () => 'passed')
+  const runPeerCheck = vi.fn(async () => ({ checks: [{ command: 'npm test', executedCommand: 'npm test', exitCode: 0, testTotals: null, tree: 'tree' }] }))
   const mergeCheckStops = new Map<string, Set<AbortController>>()
   const work = Object.assign(Object.create(Work.prototype), {
     ctx: {

@@ -1668,7 +1668,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         const reuseLocalProof = field(request, 'reuseLocalProof') === true
         const mergeAttemptId = field(request, 'mergeAttemptId')
         return ctx.work.peerMergeCheck(host.peer, taskId, token, expiresAt, { base, head, tree, full,
-          ...(train ? { train: true } : {}),
+          ...(train ? { train: true } : {}), ...(field(request, 'executionProof') === true && { executionProof: true }),
           ...(heads === undefined ? {} : { heads }), ...(reuseLocalProof ? { reuseLocalProof } : {}),
           ...(typeof mergeAttemptId === 'string' ? { mergeAttemptId } : {}), ...(buildSuite ? { buildSuite } : {}) })
       }

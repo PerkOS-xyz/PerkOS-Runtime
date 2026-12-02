@@ -3,7 +3,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { delimiter, join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { CheckCache } from '../src/main/core/check-cache'
+import { CheckCache, checkIdentity } from '../src/main/core/check-cache'
 import { reuseChecks, runChecks } from '../src/main/core/proof'
 import * as shell from '../src/main/core/shell'
 
@@ -121,20 +121,33 @@ it('does not cache a suite that failed and then passed an isolated retry', async
   expect(command).toHaveBeenCalledTimes(3)
 })
 
-it('requires complete exact local proof before setup and recognizes app-run reviewer checks', async () => {
+it.each(['build', 'manual', undefined, 'merge', 'group'] as const)('filters a cached %s pass at the merge gate', async producer => {
+  const identity = (await checkIdentity(folder))!
+  const cache = new CheckCache(dir, 'local')
+  const pass = { at: Date.now(), durationMs: 25, ...(producer && { producer }) }
+  await cache.record(identity, check.command, pass)
+  const reloaded = new CheckCache(dir, 'local')
+  expect(await reloaded.find(identity, check.command)).toEqual(pass)
+  expect(await reloaded.find(identity, check.command, true)).toEqual(producer === 'merge' || producer === 'group' ? pass : undefined)
+})
+
+it('requires a complete set of exact merge and group passes before setup', async () => {
   const command = vi.spyOn(shell, 'runShell').mockResolvedValue(pass)
   const cache = new CheckCache(dir, 'local')
   const tree = git('rev-parse', 'HEAD^{tree}').toString().trim()
   const checks = [check, { label: 'Tests', command: 'node check.cjs suite' }]
-  const options = { folder, full: true, checks, cache, expectedTree: tree, proofProducer: 'manual' as const }
+  const options = { folder, full: true, checks, cache, expectedTree: tree, proofProducer: 'merge' as const }
+  await runChecks({ ...options, proofProducer: 'build' })
+  expect(await reuseChecks(folder, tree, checks, true, cache)).toBeUndefined()
   await runChecks({ ...options, checks: [check] })
   expect(await reuseChecks(folder, tree, checks, true, cache)).toBeUndefined()
-  await runChecks(options)
+  await runChecks({ ...options, proofProducer: 'group' })
   const finished = vi.fn()
   const reused = await reuseChecks(folder, tree, checks, true, cache, undefined, finished)
   expect(reused).toHaveLength(2)
-  expect(finished).toHaveBeenCalledWith(expect.objectContaining({ tree, status: 'passed' }), 0, undefined, undefined, expect.any(Array), undefined, { proofProducer: 'manual' })
-  expect(command).toHaveBeenCalledTimes(2)
+  expect(finished).toHaveBeenNthCalledWith(1, expect.objectContaining({ tree, status: 'passed' }), 0, undefined, undefined, expect.any(Array), undefined, { proofProducer: 'merge' })
+  expect(finished).toHaveBeenNthCalledWith(2, expect.objectContaining({ tree, status: 'passed' }), 0, undefined, undefined, expect.any(Array), undefined, { proofProducer: 'group' })
+  expect(command).toHaveBeenCalledTimes(4)
   expect(await reuseChecks(folder, tree, checks, false, cache)).toBeUndefined()
   writeFileSync(join(folder, 'package-lock.json'), '{}')
   expect(await reuseChecks(folder, tree, checks, true, cache)).toBeUndefined()

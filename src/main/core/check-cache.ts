@@ -20,10 +20,28 @@ export interface CheckIdentity {
 
 export type CheckProofProducer = 'build' | 'manual' | 'merge' | 'group'
 
+export function isMergeCheckProducer(producer: CheckProofProducer | undefined): boolean {
+  return producer === 'merge' || producer === 'group'
+}
+
+export interface CheckExecution {
+  executedCommand: string
+  exitCode: number
+  testTotals: string | null
+}
+
+export function isCheckExecution(value: unknown): value is CheckExecution {
+  return typeof value === 'object' && value !== null && 'executedCommand' in value &&
+    typeof value.executedCommand === 'string' && value.executedCommand.trim().length > 0 &&
+    'exitCode' in value && Number.isInteger(value.exitCode) && 'testTotals' in value &&
+    (value.testTotals === null || (typeof value.testTotals === 'string' && value.testTotals.trim().length > 0 && value.testTotals.length <= 500))
+}
+
 interface PassingRun {
   at: number
   durationMs: number
   producer?: CheckProofProducer
+  execution?: CheckExecution
 }
 
 function validRun(raw: unknown, now: number): raw is PassingRun {
@@ -31,6 +49,7 @@ function validRun(raw: unknown, now: number): raw is PassingRun {
   return (!('producer' in raw) || raw.producer === 'build' || raw.producer === 'manual' || raw.producer === 'merge' || raw.producer === 'group')
     && typeof raw.at === 'number' && raw.at <= now && now - raw.at < MAX_AGE
     && typeof raw.durationMs === 'number' && Number.isFinite(raw.durationMs) && raw.durationMs >= 0
+    && (!('execution' in raw) || (isCheckExecution(raw.execution) && raw.execution.exitCode === 0))
 }
 
 export async function checkIdentity(folder: string, signal?: AbortSignal): Promise<CheckIdentity | undefined> {
@@ -77,10 +96,10 @@ export class CheckCache {
       /^[a-f0-9]{64}$/.test(entry[0]) && validRun(entry[1], now)))
   }
 
-  async find(identity: CheckIdentity, command: string): Promise<PassingRun | undefined> {
+  async find(identity: CheckIdentity, command: string, forMerge = false): Promise<PassingRun | undefined> {
     await this.pending
     const run = (await this.load()).get(this.key(identity, command))
-    return validRun(run, Date.now()) ? run : undefined
+    return validRun(run, Date.now()) && (!forMerge || isMergeCheckProducer(run.producer)) ? run : undefined
   }
 
   /** A fresh failure invalidates any older pass for the same inputs. */

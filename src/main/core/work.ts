@@ -85,7 +85,7 @@ import { BUILD_MOVE, PROJECT, projectScope, readBuildMove, readTaskFiles, readTa
 import { buildReferences, missingBuildReferences, prerequisiteProducer } from './sparky-references'
 import { peerAgents } from './sparky-proposals'
 import { PAUSED } from './brakes'
-import { blockedSensitivePath, CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, fetchMergeBase, GithubMergeLimited, githubMergeLimit, mergeGithubRequest, type MergeAttempt, type MergeOptions, recheckMergeBase, requireGithubChecks, mergeReviewedTask, NOTHING_TO_MERGE, restoreGithubMergeLimit, reviewedTree, warmChecks } from './reviewer-merge'
+import { blockedSensitivePath, CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, fetchMergeBase, GithubMergeLimited, githubMergeLimit, mergeGithubRequest, type MergeAttempt, type MergeOptions, type PeerMergeProof, peerMergeNotes, peerMergeProof, recheckMergeBase, requireGithubChecks, mergeReviewedTask, NOTHING_TO_MERGE, restoreGithubMergeLimit, reviewedTree, warmChecks } from './reviewer-merge'
 import { inspectSensitivePath, readSensitiveBlob, sensitiveMergePath } from './merge-sensitive'
 import { closeEmptyPullRequest, githubPullRequests, PullRequestPublishError, type PullRequests, shipTask } from './ship'
 import { githubFix, isPullRequestHandoff, PULL_REQUEST_OPENED, pullRequestFailure, pullRequestNotice, pullRequestRetryNotice, type PullRequestDiagnosis } from './pull-request-retry'
@@ -144,8 +144,8 @@ const MERGE_BASE_RETRY_STEP_MS = 250
 const MERGEABLE_RETRY_MS = 3_000
 type PullRequestState = 'OPEN' | 'CLOSED' | 'MERGED' | undefined
 /** A check this computer runs for a linked computer; `started` once its checks began. */
-type PeerMergeJob = { stop: AbortController; result: PeerCheckResult; merge: boolean; progress?: number; started?: boolean; pressure?: boolean; finished?: Promise<void> }
-type MergeTrainEntry = { task: Task; candidate: MergeTrainCandidate; check: Promise<MergeTrainCheck> }
+type PeerMergeJob = { stop: AbortController; result: PeerCheckResult | PeerMergeProof; merge: boolean; progress?: number; started?: boolean; pressure?: boolean; finished?: Promise<void> }
+type MergeTrainEntry = { task: Task; candidate: MergeTrainCandidate; check: Promise<MergeTrainCheck & { checkNotes?: string[] }> }
 type ActiveMergeTrain = {
   entries: MergeTrainEntry[]
   settings: string
@@ -1869,7 +1869,7 @@ export class Work extends Service {
   }
 
   /** Start a bounded job, or read its result without keeping the linked-computer RPC open. */
-  peerMergeCheck(peer: string, taskId: string, token: string, expiresAt: number, input?: MergeCheckInput): PeerCheckResult | { progress: number } | Promise<'running' | undefined> | undefined {
+  peerMergeCheck(peer: string, taskId: string, token: string, expiresAt: number, input?: MergeCheckInput): PeerCheckResult | PeerMergeProof | { progress: number } | Promise<'running' | undefined> | undefined {
     const key = JSON.stringify([peer, token])
     const existing = this.peerMergeJobs.get(key)
     if (existing) {
@@ -1931,7 +1931,7 @@ export class Work extends Service {
         }, buildSuiteMinutes(typicalMs, minutes))
       }
       const mergeAttemptId = typeof input.mergeAttemptId === 'string' && /^[a-f0-9-]{36}$/.test(input.mergeAttemptId) ? input.mergeAttemptId : token
-      return checkPeerMerge(project, task, input, {
+      const proof = await checkPeerMerge(project, task, input, {
         code: task.code ?? task.id, kind: 'merge', signal, log: this.ctx.get('log'), fields: { ...mergeJournal(task), mergeAttemptId },
         canStart: () => this.workFolderReady(),
         waiting: () => { throw new MergeTurnDeferred(this.mergeCheckWait()) },
@@ -1947,9 +1947,12 @@ export class Work extends Service {
         return heads.filter(head => board.some(member => member.approvedHead === head && member.pushRepo === task.pushRepo
           && peerMayCheck(member, peer, project.merger?.nodeId)))
       }))
+      // Older callers still expect a verdict. Updated callers require the execution records.
+      if (typeof proof !== 'object' || input.executionProof === true) return proof
+      return proof.checks.every(line => line.exitCode === 0) ? 'passed' : 'checks-failed'
     }
     const finished = this.inTaskStep(taskId, suite ? 'check' : 'merge', run).then(result => {
-      job.result = job.pressure ? 'pressure' : typeof result === 'object' || result === 'checks-failed' ? result : result ? 'passed' : 'failed'
+      job.result = job.pressure ? 'pressure' : result || 'failed'
     }, () => { job.result = job.pressure ? 'pressure' : 'failed' }).finally(() => {
       reserved?.release()
       this.workFinished()
@@ -1964,7 +1967,8 @@ export class Work extends Service {
     const call = (expiresAt: number, request?: MergeCheckInput) => this.ctx.nodes.call(
       computer.id, 'tasks.peerMergeCheck', [task.id, token, expiresAt, request], BY_ITSELF)
     try {
-      let result = await untilStopped(call(expiresAt, input), signal)
+      const request = input.buildSuite ? input : { ...input, executionProof: true as const }
+      let result = await untilStopped(call(expiresAt, request), signal)
       let observed = 0
       for (;;) {
         const count = field(result, 'progress')
@@ -2150,7 +2154,7 @@ export class Work extends Service {
   }
 
   private async startMergeTrain(task: Task, base: string, candidates: MergeTrainCandidate[], full: boolean,
-    signal: AbortSignal): Promise<MergeTrainCheck | undefined> {
+    signal: AbortSignal): Promise<(MergeTrainCheck & { checkNotes?: string[] }) | undefined> {
     const projectId = task.projectId
     const project = this.ctx.projects.project(projectId)
     if (!project?.folder || project.mergeTrain === false || this.mergeTrains.has(projectId)) return undefined
@@ -2199,7 +2203,7 @@ export class Work extends Service {
       const fields = mergeJournal(task)
       const log = this.ctx.get('log')
       const input: MergeCheckInput = { base, head: task.approvedHead!, heads: candidate.heads, tree: candidate.tree, full, train: true }
-      const run = async (): Promise<MergeTrainCheck> => {
+      const run = async () => {
         const localStop = new AbortController()
         const checked = await (computer.id === self.id ? checkPeerMerge(project, task, input, {
           code: task.code ?? task.id, kind: 'merge', signal: AbortSignal.any([trainSignal, localStop.signal]), log, fields,
@@ -2208,7 +2212,13 @@ export class Work extends Service {
           ready: () => { if (this.mergePressure()) localStop.abort() },
         }) : this.runPeerCheck({ ...computer, cpuBusy: 0 }, task, input, expiresAt, trainSignal))
           .catch(() => undefined) // Silent: an unavailable slot or runner falls back to the regular merge path.
-        const result = checked === 'checks-failed' ? checked : checked === true || checked === 'passed' ? 'passed' : undefined
+        const checks = field(checked, 'checks') === undefined ? [] : await readChecks(project.folder!, undefined, async name => {
+          const found = await git(project.folder!, ['show', candidate.parent + ':' + name], undefined, trainSignal)
+          return found.code === 0 ? found.stdout : undefined
+        })
+        const proof = peerMergeProof(checked, candidate.tree, checks)
+        const result = proof ? proof.checks.every(line => line.exitCode === 0) ? 'passed' as const : 'checks-failed' as const
+          : checked === 'checks-failed' ? checked : undefined
         if (!this.gone() && this.mergeTrains.get(projectId) === train) {
           const state = states[index]!.state
           this.ctx.projects.recordMergeTrain(projectId, [{ id: task.id, state: {
@@ -2219,7 +2229,8 @@ export class Work extends Service {
             passed: result === 'passed', result: result ?? 'unavailable', durationMs: Math.round(performance.now() - started),
           } })
         }
-        return { candidate, computer: computer.name, result }
+        return { candidate, computer: computer.name, result,
+          ...(proof && computer.id !== self.id && { checkNotes: peerMergeNotes(computer.name, proof) }) }
       }
       const check = run()
       void check.catch(() => undefined) // Silent: the front entry consumes its result, or the retired train drains it.
@@ -2326,7 +2337,9 @@ export class Work extends Service {
             unpark()
             const result = await this.runPeerCheck(selected, task, input, Date.now() + limit, signal)
             controller.signal.throwIfAborted()
-            if (result === 'passed' || result === 'failed' || result === 'checks-failed' || signal.aborted) return { name: selected.name, passed: result === 'passed' }
+            if (result === 'passed' || result === 'failed' || result === 'checks-failed' || field(result, 'checks') !== undefined || signal.aborted) {
+              return { name: selected.name, result: signal.aborted ? 'failed' : result }
+            }
             park()
           }
           await delay(MERGE_TURN_POLL_MS, undefined, { signal: wait })
@@ -2513,7 +2526,7 @@ export class Work extends Service {
                     polling = true
                     try {
                       const state = await untilStopped(call(expiry), AbortSignal.timeout(MERGE_TURN_POLL_MS))
-                      if (state !== 'running' && state !== 'passed' && typeof field(state, 'progress') !== 'number') hold = reason
+                      if (state !== 'running' && field(state, 'checks') === undefined && typeof field(state, 'progress') !== 'number') hold = reason
                     } catch {
                       hold = `Waiting for ${peer.name} to answer about its merge check line.`
                     } finally { polling = false }
@@ -2747,9 +2760,13 @@ export class Work extends Service {
                 const result = await this.runPeerCheck(selected, task, input, turn?.expiresAt ?? Date.now() + limit, signal, ...args)
                 controller.signal.throwIfAborted()
                 turn?.assertHeld()
-                if (result === 'passed') {
+                const lines = field(result, 'checks')
+                if (lines !== undefined) {
                   turn?.progress?.()
-                  return true
+                  if (!Array.isArray(lines) || lines.some(line => field(line, 'exitCode') !== 0)) {
+                    this.skipCheckComputer(task, selected.id)
+                  }
+                  return { name: selected.name, result }
                 }
                 if (result === 'checks-failed') {
                   // Run them on this computer next so it reports the failure, instead of picking the same computer again.
@@ -2808,7 +2825,7 @@ export class Work extends Service {
   }
 
   private readonly testedTrains = new Map<string, {
-    base: string; heads: string[]; tree: string; settings: string; checkComputer?: string
+    base: string; heads: string[]; tree: string; settings: string; checkComputer?: string; checkNotes?: string[]
   }>()
   private readonly mergeCheckStops = new Map<string, Set<AbortController>>()
   private readonly waitingForMergeTurn = new Set<AbortController>()
@@ -4388,7 +4405,8 @@ export class Work extends Service {
       }
       const resumeBaseMove = !workflow && sameHead && ((old.state === 'blocked' && isMergeBaseMoved(old.reason))
         || (old.state === 'retry' && old.reason === MERGE_BASE_MOVED))
-      const request: NonNullable<Task['mergeRequest']> = { tries, sensitiveApprovals: sameHead ? old.sensitiveApprovals ?? [] : [], id: sameHead ? old.id : randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: resumeBaseMove ? 'retry' : 'ready', reason: resumeBaseMove ? MERGE_BASE_MOVED : '', ...(old?.mergeCheckOutput ? { mergeCheckOutput: sameHead ? old.mergeCheckOutput : '' } : {}) }
+      const request: NonNullable<Task['mergeRequest']> = { tries, sensitiveApprovals: sameHead ? old.sensitiveApprovals ?? [] : [], id: sameHead ? old.id : randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: resumeBaseMove ? 'retry' : 'ready', reason: resumeBaseMove ? MERGE_BASE_MOVED : '',
+        ...(sameHead && old.mergeCheckReuse && { mergeCheckReuse: old.mergeCheckReuse }), ...(old?.mergeCheckOutput ? { mergeCheckOutput: sameHead ? old.mergeCheckOutput : '' } : {}) }
       try {
         if (!task.approvedHead || pr.head.sha !== task.approvedHead) throw new Error('The pull request changed after you approved it. Review it again.')
         if (pr.state !== 'open' || pr.head.ref !== task.branch || pr.head.repo.full_name.toLowerCase() !== task.pushRepo?.toLowerCase() || pr.base.repo.full_name.toLowerCase() !== task.pushRepo?.toLowerCase()) throw new Error('The pull request identity changed')

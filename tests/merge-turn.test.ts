@@ -221,7 +221,7 @@ it('runs merge checks on this computer after they failed on a linked computer un
   } finally { checkLine.choose(previous) }
 })
 
-it.each(['failed', undefined])('runs merge checks on this computer without counting a stall after a reserved linked computer answers %s', async answer => {
+it.each(['failed', 'passed', undefined])('runs merge checks on this computer without counting a stall after a reserved linked computer answers %s', async answer => {
   const previous = checkLine.setting
   checkLine.choose(1)
   try {
@@ -240,9 +240,9 @@ it('counts pressure on a reserved linked computer as a stall', async () => {
   await expect(check()).rejects.toMatchObject({ held: true, computer: 'Workshop', message: expect.stringContaining('Waiting for merge checks on Workshop.') })
 })
 
-it('uses the unreserved check with a linked computer on the previous version and records the holder', async () => {
+it('falls back from an unreserved computer that only sends a passing verdict and records the holder', async () => {
   const { task, call, take, oplog, check } = linkedComputers(false, 'passed')
-  await expect(check()).resolves.toBe(true)
+  await expect(check()).resolves.toBe(false)
   expect(take).toHaveBeenCalledOnce()
   expect(call.mock.calls.some(([, method, args]) => method === 'tasks.peerMergeCheck' && (args as number[])[2]! < 0)).toBe(false)
   expect(call).toHaveBeenCalledWith('workshop', 'tasks.peerMergeCheck', [task.id, expect.any(String), expect.any(Number), expect.anything()], expect.anything())

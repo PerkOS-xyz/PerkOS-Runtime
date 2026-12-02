@@ -6,6 +6,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { CheckCache } from '../src/main/core/check-cache'
 import type { MergeCheckInput } from '../src/main/core/merge-check-computer'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -29,6 +30,29 @@ afterEach(() => {
 const write = (path: string, value: unknown): void => writeFileSync(join(dir, path), typeof value === 'string' ? value : JSON.stringify(value))
 
 describe('the checks a task goes through', () => {
+  it.each(['merge', 'group'] as const)('runs a %s check despite matching build proof, then reuses its pass', async proofProducer => {
+    const folder = join(dir, 'repo')
+    mkdirSync(folder)
+    const git = (...args: string[]) => execFileSync('git', args, { cwd: folder, stdio: 'pipe' })
+    git('init', '-q')
+    git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '--allow-empty', '-qm', 'Fixture')
+    const command = 'npm test'
+    const options = { folder, full: true, checks: [{ label: 'Tests', command }], cache: new CheckCache(dir, 'local') }
+    const runner = vi.spyOn(shell, 'runShell').mockResolvedValue({ code: 0, signal: null, timedOut: false, output: 'Tests  3 passed (3)' })
+    try {
+      await runChecks({ ...options, proofProducer: 'build' })
+      const onExecution = vi.fn()
+      const [fresh] = await runChecks({ ...options, proofProducer, onExecution })
+      expect(fresh).toMatchObject({ status: 'passed' })
+      expect(fresh?.reusedFrom).toBeUndefined()
+      const [reused] = await runChecks({ ...options, proofProducer: 'merge', onExecution })
+      expect(reused?.reusedFrom).toBe(fresh?.at)
+      expect(runner).toHaveBeenCalledTimes(2)
+      expect(onExecution.mock.calls).toEqual(Array.from({ length: 2 }, () => [options.checks[0],
+        { executedCommand: command, exitCode: 0, testTotals: 'Tests  3 passed (3)' }]))
+    } finally { runner.mockRestore() }
+  })
+
   it.each([
     { mode: 'shadow', selectedCode: 0, fullCode: 1, expected: 'failed', commands: ['npm run typecheck', 'npm test', 'npm test -- tests/account-name.test.ts'] },
     { mode: 'enforce', selectedCode: 0, fullCode: 1, expected: 'passed', commands: ['npm run typecheck', 'npm test -- tests/account-name.test.ts'] },

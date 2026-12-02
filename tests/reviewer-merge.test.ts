@@ -36,6 +36,8 @@ let response: (route: string, value: any) => any
 let approved: () => boolean
 let project: Project, task: Task, review: ReviewRecord
 const sh = (cwd: string, ...args: string[]) => execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+const fixtureCheck = 'node -e "process.exit(0)"'
+const peerLines = (tree: string) => ({ checks: [{ command: fixtureCheck, executedCommand: fixtureCheck, exitCode: 0, testTotals: null, tree }] })
 function write(path: string, text: string) { mkdirSync(dirname(join(repo, path)), { recursive: true }); writeFileSync(join(repo, path), text) }
 function commit() { sh(repo, 'add', '-A'); sh(repo, 'commit', '-qm', 'Change'); head = sh(repo, 'rev-parse', 'HEAD') }
 function advance(path: string, text: string) {
@@ -555,7 +557,7 @@ it.each(['combined', 'wrong tree', 'conflict', 'too many heads', 'single head'])
     const pass = single || scenario === 'combined'
     expect(await checkPeerMerge({ ...project, folder: repo }, task, {
       base, head: single ? first : third, tree, full: true, ...(single ? {} : { heads }),
-    }, { code: 'peer-check', signal: AbortSignal.timeout(20_000) })).toBe(pass)
+    }, { code: 'peer-check', signal: AbortSignal.timeout(20_000) })).toEqual(pass ? peerLines(tree) : false)
     expect(check).toHaveBeenCalledTimes(pass ? 1 : 0)
   },
 )
@@ -585,22 +587,25 @@ it('runs build proof on the peer only after reconstructing the unpublished task 
   expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-peer-')
 })
 
-it('reuses reviewer proof on the trusted check computer only for the requested exact tree', async () => {
+it('reuses its own merge proof with execution lines on the check computer', async () => {
   vi.spyOn(gitModule, 'hostGithub').mockResolvedValue(JSON.stringify({ default_branch: 'main' }))
   sh(repo, 'push', '-q', 'origin', 'task')
   const cache = new CheckCache(dir, 'reviewer')
   const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
-  await runChecks({ folder: repo, full: true, cache, proofProducer: 'manual', expectedTree: tree })
+  await runChecks({ folder: repo, full: true, cache, proofProducer: 'build', expectedTree: tree })
   const check = vi.spyOn(shell, 'runShell')
   const prepare = vi.spyOn(setup, 'runWorktreeSetup')
   const turn = { code: 'peer-check', signal: AbortSignal.timeout(20_000) }
   const input = { base, head, tree, full: true, reuseLocalProof: true }
-  expect(await checkPeerMerge({ ...project, folder: repo }, task, input, turn, cache)).toBe(true)
-  expect(prepare).not.toHaveBeenCalled()
-  expect(check).not.toHaveBeenCalled()
-  expect(await checkPeerMerge({ ...project, folder: repo }, task, { ...input, reuseLocalProof: false }, turn, cache)).toBe(true)
+  expect(await checkPeerMerge({ ...project, folder: repo }, task, input, turn, cache)).toEqual(peerLines(tree))
   expect(prepare).toHaveBeenCalledOnce()
   expect(check).toHaveBeenCalledOnce()
+  expect(await checkPeerMerge({ ...project, folder: repo }, task, input, turn, cache)).toEqual(peerLines(tree))
+  expect(prepare).toHaveBeenCalledOnce()
+  expect(check).toHaveBeenCalledOnce()
+  expect(await checkPeerMerge({ ...project, folder: repo }, task, { ...input, reuseLocalProof: false }, turn, cache)).toEqual(peerLines(tree))
+  expect(prepare).toHaveBeenCalledTimes(2)
+  expect(check).toHaveBeenCalledTimes(2)
 })
 
 it('makes a merge check for another computer in its step\'s folder of the task and removes it after the check', async () => {
@@ -622,7 +627,7 @@ it('makes a merge check for another computer in its step\'s folder of the task a
     const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
     const passed = await withTaskStep(task.id, 'merge', () => storage.taskTmp(task.id), () => checkPeerMerge({ ...project, folder: repo }, task,
       { base, head, tree, full: true }, { code: 'peer-check', signal: AbortSignal.timeout(20_000) }, new CheckCache(dir, 'peer')))
-    expect(passed).toBe(true)
+    expect(passed).toEqual(peerLines(tree))
     expect(checkouts).toHaveLength(1)
     expect(dirname(dirname(checkouts[0]!))).toBe(taskFolder)
     await expect.poll(() => existsSync(dirname(checkouts[0]!))).toBe(false)
@@ -633,6 +638,8 @@ it('makes a merge check for another computer in its step\'s folder of the task a
 
 it.each([
   { scenario: 'merger linked', worker: 'studio' },
+  { scenario: 'the linked worker sends only a passing verdict', worker: 'studio', peerResult: 'verdict only' },
+  { scenario: 'the linked worker sends passing lines for the wrong tree', worker: 'studio', peerResult: 'wrong tree' },
   { scenario: 'no merger set', worker: 'peer', mergerSet: false },
   { scenario: 'linked worker fails a check this task broke', worker: 'studio', peerResult: 'fails', here: 'fails' },
   { scenario: 'linked worker fails because main is broken', worker: 'studio', peerResult: 'fails', here: 'main broken' },
@@ -655,6 +662,7 @@ it.each([
   const builderName = builderIsMerger ? studio.name : 'Builder'
   const waits = !!peerOffline && peerSeenMinutesAgo! < 10
   const ranHere = !selected || peerResult !== 'passes'
+  const verdictOnly = peerResult === 'verdict only' || peerResult === 'wrong tree'
   const merges = here === 'passes'
   if (builderIsMerger) task.ownerNode = studio.id
   // A short check limit keeps the peer's time limit apart from the ten-minute wait for a linked computer.
@@ -690,6 +698,7 @@ it.each([
     const worker = workers.get(id)!
     if (method === 'tasks.mergeCheckComputer') return worker.mergeCheckComputer(task.projectId, true)
     const [taskId, token, expiresAt, input] = args as [string, string, number, MergeCheckInput | undefined]
+    if (input && verdictOnly) return peerResult === 'verdict only' ? 'passed' : peerLines('0'.repeat(40))
     return worker.peerMergeCheck(task.ownerNode!, taskId, token, expiresAt, input)
   })
   const take = vi.fn(async () => ({ lease: { version: 'lease', expiresAt: Date.now() + 60_000 } }))
@@ -717,7 +726,8 @@ it.each([
       await new Promise(resolve => signal!.addEventListener('abort', resolve, { once: true }))
       return { code: null, signal: null, timedOut: false, output: '' }
     }
-    return { code: peerResult === 'passes' ? 0 : 1, signal: null, timedOut: false, output: '' }
+    const passed = peerResult === 'passes'
+    return { code: passed ? 0 : 1, signal: null, timedOut: false, output: passed ? 'Tests  2 passed (2)' : 'Tests  1 failed | 1 passed (2)' }
   })
   const record = vi.fn()
   const builder = Object.assign(Object.create(Work.prototype), {
@@ -764,14 +774,18 @@ it.each([
   const probed = call.mock.calls.filter(([, method]) => method === 'tasks.mergeCheckComputer').map(([id]) => id)
   expect(probed).toEqual(mergerUnresponsive ? [studio.id, peer.id] : selected ? [selected.id] : [])
   expect(call.mock.calls.filter(([, method, args]) => method === 'tasks.peerMergeCheck' && args[3]).map(([id]) => id)).toEqual(selected ? [selected.id] : [])
-  expect(runs).toEqual([...selected ? [selected.id] : [], ...ranHere ? ['here'] : [], ...ranHere && !merges ? ['base here'] : []])
+  expect(runs).toEqual([...selected && !verdictOnly ? [selected.id] : [], ...ranHere ? ['here'] : [], ...ranHere && !merges ? ['base here'] : []])
   expect(take).toHaveBeenCalledTimes(merges ? 1 : 0)
   expect(limitTaken).toBe(peerResult === 'times out')
   if (peerOffline) expect(record.mock.calls.some(([, fields]) => fields?.reviewNotice?.startsWith('Waiting for checks'))).toBe(waits)
-  const checkNote = selected ? peerResult === 'passes' ? `Merge checks ran on ${selected.name}.` : `Merge checks failed on ${selected.name}; ran here to find which.`
-    : peerOffline ? "No linked computer could run the merge checks; they ran on the builder's computer."
+  const checkNote = selected && !verdictOnly ? peerResult === 'passes' ? `Merge checks ran on ${selected.name}.` : `Merge checks failed on ${selected.name}; ran here to find which.`
+    : peerOffline || verdictOnly ? "No linked computer could run the merge checks; they ran on the builder's computer."
       : `Merge checks ran on the builder's computer (${builderName}).`
-  expect(reusedChecks).toHaveBeenLastCalledWith(checkNote)
+  const tree = sh(repo, 'merge-tree', '--write-tree', base, head)
+  const details = selected && (peerResult === 'passes' || peerResult === 'fails')
+    ? `\nRan on ${selected.name} · ${fixtureCheck} · ${peerResult === 'passes' ? 'Exit 0 · Tests  2 passed (2)' : 'Exit 1 · Tests  1 failed | 1 passed (2)'} · Tree ${tree}` : ''
+  const failure = merges ? '' : `\nMerge checks failed on tree ${tree}: ${fixtureCheck}`
+  expect(reusedChecks).toHaveBeenLastCalledWith(checkNote + failure + details)
 })
 
 it('merges on a legacy computer and then on an updated computer sharing the same project', async () => {
@@ -917,7 +931,7 @@ it('merges a second task while the first task is still running merge checks', as
     expect(await mergeReviewedTask(second, project, secondTask, { ...review, taskId: secondTask.id }, 'owner', secondApi, approved, undefined, {
       ...options, beforeTurn: vi.fn(),
       // The second task's checks pass on a peer with its own check slots.
-      peerChecks: async () => true,
+      peerChecks: async ({ tree }) => ({ name: 'Peer', result: peerLines(tree) }),
       runAttempt: (finish, validate) => withMergeTurn(secondStore, stop, validate, vi.fn(), vi.fn(), finish, { pollMs: 10 }),
     })).toContain('Merged by PerkOS Runtime')
     expect(secondMerged).toBe(true)
@@ -1029,7 +1043,7 @@ it.each([
   const reusedChecks = vi.fn()
   const waitingToRetry = vi.fn()
   const beforeTurn = vi.fn()
-  const peerChecks = vi.fn(async () => peerPasses === true)
+  const peerChecks = vi.fn(async ({ tree }: MergeCheckInput) => peerPasses ? { name: 'Peer', result: peerLines(tree) } : false as const)
   const writeJournal = vi.fn()
   const runAttempt = vi.fn()
   const check = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
@@ -1061,12 +1075,13 @@ it.each([
     expect(groupChecked).not.toHaveBeenCalled()
     expect(events).toEqual([])
   } else {
-    expect(groupChecked).toHaveBeenCalledExactlyOnceWith({ base, heads: [head, follower], tree: expect.any(String), passed })
+    expect(groupChecked).toHaveBeenCalledExactlyOnceWith({ base, heads: [head, follower], tree: expect.any(String), passed,
+      ...(peerPasses && { checkComputer: 'Peer', checkNotes: [expect.stringContaining('Ran on Peer')] }) })
     const [{ tree }] = groupChecked.mock.calls[0]!
     expect(peerChecks).toHaveBeenNthCalledWith(1, { base, head: follower, tree, full: project.access === 'full', heads: [head, follower], mergeAttemptId: expect.any(String) }, undefined, undefined)
     expect(events).toEqual([['info', 'merge.group_checked', expect.objectContaining({ data: { tree, heads: 2, passed } })]])
   }
-  if (passed) expect(reusedChecks).toHaveBeenLastCalledWith('Merge checks ran once for this task and 1 more approved tasks.')
+  if (passed) expect(reusedChecks).toHaveBeenLastCalledWith(expect.stringContaining('Merge checks ran once for this task and 1 more approved tasks.'))
   expect(retries).toEqual(passed === false
     ? ['Merge checks failed for the approved tasks checked together. Checking this task alone.']
     : [])
@@ -1103,7 +1118,7 @@ it.each([
   const reusedChecks = vi.fn()
   const groupProof = vi.fn(() => record)
   const groupFollowers = vi.fn(() => first ? [follower] : [])
-  const peerChecks = vi.fn(async () => false)
+  const peerChecks = vi.fn(async () => false as const)
   const writeJournal = vi.fn()
   const check = vi.spyOn(shell, 'runShell').mockResolvedValue({ code: 0, signal: null, timedOut: false, output: '' })
   scratchPush(dir, join(dir, 'origin'))
@@ -1436,7 +1451,7 @@ it.each(['unchanged', 'same content', 'different content'])('compares the actual
   const tree = sh(repo, 'rev-parse', 'HEAD^{tree}')
   const command = 'node -e "process.exit(0)"'
   const cache = new CheckCache(dir, 'owner')
-  const [built] = await runChecks({ folder: repo, full: true, cache, proofProducer: 'manual' })
+  const [checked] = await runChecks({ folder: repo, full: true, cache, proofProducer: 'merge' })
   task.proof = [{ status: 'passed', label: command, command, tree, at: 123 }]
   if (moved === 'same content') advance('feature', 'new\n')
   if (moved === 'different content') advance('base-change', 'new on main')
@@ -1465,7 +1480,7 @@ it.each(['unchanged', 'same content', 'different content'])('compares the actual
   } else {
     expect(setupEvents).toHaveLength(0)
     expect(shellRun).not.toHaveBeenCalled()
-    expect(data).toMatchObject({ tree, reused: true, proofProducer: 'manual', proofAt: built!.at, durationMs: 0, savedMs: expect.any(Number),
+    expect(data).toMatchObject({ tree, reused: true, proofProducer: 'merge', proofAt: checked!.at, durationMs: 0, savedMs: expect.any(Number),
       note: expect.stringMatching(/^Reused the passing run from \d{2}:\d{2} \(same code\)$/) })
     expect(reusedChecks).toHaveBeenLastCalledWith(`${command} · ${data.note}`)
   }
@@ -1491,7 +1506,7 @@ it('runs locally despite matching task proof and reuses that local pass after an
     .toEqual([undefined, true])
 })
 
-it('measures build to merge reuse across five tasks on this computer', async () => {
+it('runs both merge checks even when the same tree passed both build checks', async () => {
   const commands = ['Typecheck', 'Tests'].map(label => ({ label, command: 'node -e "setTimeout(() => {}, 100)" ' + label }))
   advance('perkos.json', JSON.stringify({ checks: commands }))
   // Start each task from the same base and give it its own tree.
@@ -1513,13 +1528,9 @@ it('measures build to merge reuse across five tasks on this computer', async () 
     })).toContain('Merged by PerkOS Runtime')
   }
   const finished = write.mock.calls.filter(([, event, entry]) => event === 'check.finished' && entry.data.phase !== 'setup').map(([, , fields]) => fields.data)
-  const reused = finished.filter(data => data.reused === true)
   expect(finished).toHaveLength(20)
-  expect(reused).toHaveLength(10)
-  expect(reused.every(data => data.phase === 'merge' && data.proofProducer === 'build' && data.status === 'passed' && data.durationMs === 0)).toBe(true)
-  const savedMs = reused.reduce((total, data) => total + Number(data.savedMs), 0)
-  expect(savedMs).toBeGreaterThan(0)
-  console.info(`Five fixture tasks: ${reused.length} of ${finished.length} checks reused, ${(savedMs / 60_000).toFixed(3)} minutes of check time saved`)
+  expect(finished.filter(data => data.phase === 'merge')).toEqual(Array.from({ length: 10 }, () =>
+    expect.objectContaining({ proofProducer: 'merge', proofSource: 'fresh', status: 'passed' })))
 })
 
 it('author is reviewer', async () => { review.agentId = 'author'; expect(await run()).toContain('Waiting for you: reviewer is the author'); expect(merged).toBe(false) })
@@ -1962,16 +1973,36 @@ it.each([true, false])('merges after GitHub declines once as out of date on an u
     ['info', 'merge.retry', expect.objectContaining({ data: { reason: expect.stringMatching(/^GitHub declined to merge the pull request: .*Base branch was modified/) } })],
   ])
 })
-it('runs a check that failed once more, and reports what it printed', async () => {
+it('marks a check that passes on the second try as an unstable test', async () => {
   // A check that fails the first time it runs and passes after, like a test that fails now and then.
   const script = join(dir, 'flaky.cjs')
   writeFileSync(script, `const fs = require('fs'); const seen = ${JSON.stringify(join(dir, 'seen'))}; if (!fs.existsSync(seen)) { fs.writeFileSync(seen, '1'); console.error('boom: 1 test failed'); process.exit(1) }`)
-  advance('perkos.json', JSON.stringify({ checks: [`node ${JSON.stringify(script)}`] }))
-  expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review")
+  advance('perkos.json', JSON.stringify({ checks: [{ label: 'Tests', command: `node ${JSON.stringify(script)}` }] }))
+  const reusedChecks = vi.fn()
+  const tree = sh(repo, 'merge-tree', '--write-tree', base, head)
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, { ...options, reusedChecks }))
+    .toBe("Merged by PerkOS Runtime after Reviewer's review")
   expect(retries).toHaveLength(1)
   expect(retries[0]).toMatch(/^checks: /)
   expect(failures).toHaveLength(1)
   expect(failures[0]![0]).toContain('boom: 1 test failed')
+  expect(reusedChecks).toHaveBeenLastCalledWith(`Unstable test: Tests failed before passing on retry (tree ${tree}).`)
+})
+it.each(['same tree', 'changed tree', 'legacy notice'])('attributes an idle retry to the recorded checked tree (%s)', async history => {
+  const failedTree = sh(repo, 'merge-tree', '--write-tree', base, head)
+  if (history === 'changed tree') advance('main-change', 'Changed while waiting for an idle slot.')
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  task.reviewNotice = 'Merge checks failed in tests this task did not change: existing.test.ts'
+  if (history !== 'legacy notice') task.mergeCheckReuse = `Merge checks failed on tree ${failedTree}: Tests`
+  const reusedChecks = vi.fn()
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, { ...options, idle: true, reusedChecks }))
+    .toBe("Merged by PerkOS Runtime after Reviewer's review")
+  if (history === 'same tree') {
+    expect(reusedChecks).toHaveBeenLastCalledWith(`Unstable test: Tests failed before passing on retry (tree ${failedTree}).`)
+  } else {
+    expect(reusedChecks).not.toHaveBeenCalledWith(expect.stringContaining('Unstable test'))
+  }
 })
 it.each([true, false])('takes its first check turn only when the line is idle if asked to (idle: %s)', async idle => {
   const turns: Array<boolean | undefined> = []
@@ -1983,11 +2014,15 @@ it.each([true, false])('takes its first check turn only when the line is idle if
 })
 it('sends a check failure back when it fails twice on the merged tree and passes on the base', async () => {
   advance('perkos.json', JSON.stringify({ checks: ['node -e "if (require(\'node:fs\').existsSync(\'feature\')) { console.error(\'still broken\'); process.exit(1) }"'] }))
-  expect(await run()).toMatch(/^Waiting for you: checks: /)
+  const reusedChecks = vi.fn()
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, { ...options, reusedChecks }))
+    .toMatch(/^Waiting for you: checks: /)
   expect(merged).toBe(false)
   expect(retries).toHaveLength(1)
   expect(failures).toHaveLength(2)
   expect(failures[1]![0]).toContain('still broken')
+  expect(reusedChecks).not.toHaveBeenCalledWith(expect.stringContaining('Unstable test'))
 })
 it('waits for GitHub to work out whether a pull request can merge', async () => {
   project.review = 'person'

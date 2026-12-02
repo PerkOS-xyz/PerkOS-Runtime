@@ -26,11 +26,12 @@ import { causeOf } from './health'
 import { redact } from './log'
 import { looksSecret } from './knowledge/note'
 import { planAffectedTests } from './affected-tests'
-import { checkJournal, isSafeCheck, readChecks, reuseChecks, runChecks, type CheckFinished, type CheckRetried, type OutsideTestError } from './proof'
+import { checkJournal, isSafeCheck, readChecks, reuseChecks, runChecks, type Check, type CheckFinished, type CheckRetried, type OutsideTestError } from './proof'
 import { WarmCheckWorktrees, warmSetupIdentity, type CheckWorktreeLease } from './warm-check-worktree'
 import { isSafeSetup, readSetup, readSetupCommand, runWorktreeSetup } from './worktree-setup'
 
-import type { CheckCache } from './check-cache'
+import { isCheckExecution, type CheckCache, type CheckExecution } from './check-cache'
+import { field } from './json'
 
 import { inspectSensitivePath, readSensitiveBlob, safeSensitiveChange, sensitiveMergePath } from './merge-sensitive'
 
@@ -265,12 +266,45 @@ function runMergeCheck<T>(turn: CheckTurn, checks: (slot: CheckSlot) => Promise<
   })
 }
 
+interface PeerCheckLine extends CheckExecution {
+  command: string
+  tree: string
+}
+
+export interface PeerMergeProof {
+  checks: PeerCheckLine[]
+}
+
+interface PeerMergeAnswer {
+  name: string
+  result: unknown
+}
+
+/** Match a linked computer's execution records against the checks on the pinned base. */
+export function peerMergeProof(result: unknown, tree: string, checks: Check[]): PeerMergeProof | undefined {
+  const lines = field(result, 'checks')
+  if (!checks.length || !Array.isArray(lines) || lines.length !== checks.length) return undefined
+  if (!checks.every(({ command }, i) => {
+    const line: unknown = lines[i]
+    return isCheckExecution(line) && field(line, 'tree') === tree && field(line, 'command') === command &&
+      (line.executedCommand === command || /^(?: --)? --maxWorkers=\d+(?: --minWorkers=1)?$/.test(
+        line.executedCommand.startsWith(command) ? line.executedCommand.slice(command.length) : ''))
+  })) return undefined
+  return { checks: lines }
+}
+
+export function peerMergeNotes(name: string, proof: PeerMergeProof): string[] {
+  return proof.checks.map(({ executedCommand, exitCode, testTotals, tree }) =>
+    `Ran on ${name} · ${String(redact(executedCommand))} · Exit ${exitCode} · ${testTotals ? String(redact(testTotals)) : 'Test totals unavailable'} · Tree ${tree}`
+    .replace(/[\r\n]+/g, ' '))
+}
+
 /**
  * Recreate the coordinator's checked tree from this project's own origin and configuration.
- * @returns `checks-failed` when the checks ran and did not pass, false when they could not run here.
+ * Return execution lines when every check exited, or a fallback status when the proof is incomplete.
  */
 export async function checkPeerMerge(project: Project, task: Task, input: MergeCheckInput, turn: CheckTurn, cache?: CheckCache, runReserved?: RunReservedMergeCheck, progress?: () => void,
-  approvedTrainHeads?: (heads: readonly string[]) => string[]): Promise<boolean | 'checks-failed'> {
+  approvedTrainHeads?: (heads: readonly string[]) => string[]): Promise<PeerMergeProof | false | 'checks-failed'> {
   const folder = project.folder!
   const signal = turn.signal!
   const { base, head, heads, tree, full, train } = input
@@ -278,7 +312,7 @@ export async function checkPeerMerge(project: Project, task: Task, input: MergeC
   if (train && !heads) return false
   if (heads !== undefined && (!Array.isArray(heads) || heads.length < (train ? 1 : 2) || heads.length > (train ? MERGE_TRAIN_MAX : 10)
     || heads.at(-1) !== head || !heads.every(sha => typeof sha === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)))) return false
-  const checks = async ({ workers }: CheckSlot): Promise<boolean | 'checks-failed'> => {
+  const checks = async ({ workers }: CheckSlot): Promise<PeerMergeProof | false | 'checks-failed'> => {
     progress?.()
     // Read approvals before main. A prefix can leave the approval line as soon as its push is verified.
     const approved = train ? approvedTrainHeads?.(heads!) : undefined
@@ -337,9 +371,13 @@ export async function checkPeerMerge(project: Project, task: Task, input: MergeC
       if (!await matches()) return false
       progress?.()
       const journal = (phase: 'setup' | 'merge') => checkJournal(turn.log, turn.fields ?? {}, { kind: 'merge', phase, tree })
+      const lines: PeerCheckLine[] = []
+      const onExecution = (check: Check, execution: CheckExecution) => { lines.push({ ...execution, command: check.command, tree }) }
       if (cache && input.reuseLocalProof === true && !heads &&
         await canReuseSetup(temporary, folder, full) &&
-        await reuseChecks(temporary, tree, checks, full, cache, signal, journal('merge'))) return await matches()
+        await reuseChecks(temporary, tree, checks, full, cache, signal, journal('merge'), onExecution)) {
+        return await matches() ? { checks: lines } : false
+      }
       const setup = await prepareMergeChecks({
         projectRoot: folder, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd), onFinished: journal('setup'),
       })
@@ -349,7 +387,7 @@ export async function checkPeerMerge(project: Project, task: Task, input: MergeC
       let unavailable = false
       const results = await runChecks({
         folder: temporary, base: checkBase, checks, full, workers, measureWorkers: true, signal, expectedTree: tree, retryUntouchedInPlace: false,
-        cache: heads === undefined ? cache : undefined, fresh: true, proofProducer: 'merge',
+        cache: heads === undefined ? cache : undefined, fresh: true, proofProducer: heads ? 'group' : 'merge', onExecution,
         checkMinutes: project.checkMinutes, onLine: progress, onFinished: (...args) => {
           progress?.()
           finished(...args)
@@ -360,8 +398,9 @@ export async function checkPeerMerge(project: Project, task: Task, input: MergeC
       signal.throwIfAborted()
       if (results.length !== checks.length) return false
       if (unavailable || (train && results.some(check => check.timedOut || check.status === 'skipped'))) return false
+      if (lines.length === checks.length && await matches()) return { checks: lines }
       if (!results.every(check => check.status === 'passed')) return 'checks-failed'
-      return await matches()
+      return false
     } finally {
       await removeCheckWorktree(folder, temporary, turn, candidate)
     }
@@ -392,9 +431,9 @@ export interface MergeAttempt {
 }
 
 export interface MergeOptions {
-  peerChecks?: (input: MergeCheckInput, turn: MergeTurn | undefined, ready?: () => void) => Promise<boolean>
+  peerChecks?: (input: MergeCheckInput, turn: MergeTurn | undefined, ready?: () => void) => Promise<PeerMergeAnswer | false>
   /** Check with a linked worker, or use the builder, before taking the project merge turn. */
-  reviewerChecks?: 'builder' | ((input: MergeCheckInput) => Promise<{ name: string; passed: boolean } | 'builder' | 'unavailable'>)
+  reviewerChecks?: 'builder' | ((input: MergeCheckInput) => Promise<PeerMergeAnswer | 'builder' | 'unavailable'>)
   builderComputer?: string
   /** Check the merged tree before requesting the project merge turn. */
   beforeTurn?: () => void
@@ -403,7 +442,7 @@ export interface MergeOptions {
   waitForEarlier?: () => boolean
   groupFollowers?: () => string[]
   groupStarted?: (heads: string[]) => void
-  groupChecked?: (group: { base: string; heads: string[]; tree: string; passed: boolean; checkComputer?: string }) => void
+  groupChecked?: (group: { base: string; heads: string[]; tree: string; passed: boolean; checkComputer?: string; checkNotes?: string[] }) => void
   sensitivePaths?: readonly string[]
   train?: {
     eligible: (heads: string[], baseName: string) => Promise<string[]>
@@ -413,12 +452,12 @@ export interface MergeOptions {
     reject: (head: string, cause: string, files?: string[]) => boolean
     parallel?: {
       has: (head: string, frontOnly?: boolean) => boolean
-      take: (base: string, head: string) => Promise<MergeTrainCheck> | undefined
-      start: (base: string, candidates: MergeTrainCandidate[], full: boolean) => Promise<MergeTrainCheck | undefined>
+      take: (base: string, head: string) => Promise<MergeTrainCheck & { checkNotes?: string[] }> | undefined
+      start: (base: string, candidates: MergeTrainCandidate[], full: boolean) => Promise<(MergeTrainCheck & { checkNotes?: string[] }) | undefined>
       landed: (head: string) => void
     }
   }
-  groupProof?: (head: string) => { base?: string; heads: string[]; tree: string; note: string; checkComputer?: string } | undefined
+  groupProof?: (head: string) => { base?: string; heads: string[]; tree: string; note: string; checkComputer?: string; checkNotes?: string[] } | undefined
   mergeTurn?: MergeTurn
   checkCache?: CheckCache
   reusedChecks?: (note: string) => void
@@ -570,6 +609,8 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
   let checksTried = false
   let groupChecksFailed = false
   let idleRetry = options.idle === true
+  const failedChecks = new Map<string, string[]>()
+  const checkNotes = new Set<string>()
   // A retry of the merged tree can reuse the comparison against the same base and checks.
   const compared = new Set<string>()
   let retryingBaseMove = isMergeBaseMoved(task.reviewNotice) || task.reviewNotice === MERGE_BASE_MOVED
@@ -652,6 +693,8 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
           },
           mergeTurn: turn,
           recheckedMain,
+          failedChecks,
+          checkNotes,
           observedBase: (sha: string) => { base = sha },
           checkTurn: options.checkTurn || turn ? {
             code: task.code ?? task.id, ...options.checkTurn, fields: attemptFields,
@@ -886,7 +929,9 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
 }
 
 /** One try of the merge, including any comparison against the base. */
-async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, validate: () => void, acceptedHead: string | undefined, options: MergeOptions & { recheckedMain: boolean }, whenIdle: boolean, compared: Set<string>, settingsRerun: boolean, precheck: boolean, recheck: boolean, observedHead: (head: string) => void, validateBranch: (head: string, diff: string) => void): Promise<MergeResult | { finish: FinishCheckedMerge; beforeTake: (signal: AbortSignal) => Promise<void>; train: boolean }> {
+async function mergeOnce(folder: string, project: Project, task: Task, review: TaskReview, nodeId: string, github: typeof hostGithub, validate: () => void, acceptedHead: string | undefined, options: MergeOptions & {
+  recheckedMain: boolean; failedChecks: Map<string, string[]>; checkNotes: Set<string>
+}, whenIdle: boolean, compared: Set<string>, settingsRerun: boolean, precheck: boolean, recheck: boolean, observedHead: (head: string) => void, validateBranch: (head: string, diff: string) => void): Promise<MergeResult | { finish: FinishCheckedMerge; beforeTake: (signal: AbortSignal) => Promise<void>; train: boolean }> {
   const wait = (gate: string): never => { throw new Error(gate) }
   const manual = (reason: string): never => wait(`Needs a manual merge on GitHub: ${reason}`)
   // A conflict the owner resolves by bringing the latest main in is a gate of its own; the person's Merge card keeps the old line.
@@ -1034,6 +1079,10 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     })
     if (checkout.files) return { outcome: 'blocked', notice: 'Merge train conflict in ' + checkout.files.join(', ') }
     const { tree } = checkout
+    const failurePrefix = `Merge checks failed on tree ${tree}: `
+    const priorNotes = acceptedHead ? task.mergeRequest?.mergeCheckReuse : task.mergeCheckReuse
+    const savedFailure = whenIdle ? priorNotes?.split('\n').find(note => note.startsWith(failurePrefix)) : undefined
+    const previouslyFailed = options.failedChecks.get(tree) ?? (savedFailure ? [savedFailure.slice(failurePrefix.length)] : undefined)
     const baseTree = await command(['rev-parse', base + '^{tree}'])
     if (tree === baseTree) throw new EmptyMerge()
     const progress = options.mergeTurn?.progress
@@ -1068,26 +1117,35 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     let computerNote = ''
     const reportChecks = (note: string, includeBaseMove = true) => {
       checkNote = [includeBaseMove && options.recheckedMain ? 'Merge checks ran again because main moved.' : '', note].filter(Boolean).join('\n')
-      options.reusedChecks?.([computerNote, checkNote].filter(Boolean).join('\n'))
+      options.reusedChecks?.([computerNote, checkNote, ...options.checkNotes].filter(Boolean).join('\n'))
     }
     const requiredPeerChecks = typeof options.reviewerChecks === 'function' ? options.reviewerChecks : undefined
-    const runRequiredChecks = async (checkedTree: string, heads?: string[]) => {
-      if (!requiredPeerChecks) return undefined
-      const result = await requiredPeerChecks({ base, head: heads?.at(-1) ?? head, tree: checkedTree, full,
-        ...(heads && { heads }), ...(fields.mergeAttemptId && { mergeAttemptId: fields.mergeAttemptId }) })
-      if (typeof result === 'string') {
-        await validateChecks()
-        if (result === 'unavailable') builderNote = "No linked computer could run the merge checks; they ran on the builder's computer."
+    const runLinkedChecks = async (checkedTree: string, heads?: string[], required = true) => {
+      if (required ? !requiredPeerChecks : !options.peerChecks) return undefined
+      const input: MergeCheckInput = { base, head: heads?.at(-1) ?? head, tree: checkedTree, full,
+        ...(heads && { heads }), ...(fields.mergeAttemptId && { mergeAttemptId: fields.mergeAttemptId }),
+        ...(!required && !heads && !settingsRerun && !previouslyFailed && { reuseLocalProof: true }) }
+      const answer = required ? await requiredPeerChecks?.(input)
+        : await options.peerChecks?.(input, options.mergeTurn, options.checkTurn?.ready)
+      await validateChecks()
+      const proof = answer && typeof answer === 'object' && peerMergeProof(answer.result, checkedTree, checksToRun)
+      if (!answer || typeof answer !== 'object' || (!proof && answer.result !== 'checks-failed' && answer.result !== 'failed')) {
+        if (answer === 'unavailable' || (required && answer && typeof answer === 'object')) {
+          builderNote = "No linked computer could run the merge checks; they ran on the builder's computer."
+        }
         return undefined
       }
-      computerNote = result.passed ? `Merge checks ran on ${result.name}.` : `Merge checks failed on ${result.name}.`
+      const checkNotes = proof ? peerMergeNotes(answer.name, proof) : []
+      checkNotes.forEach(note => options.checkNotes.add(note))
+      const passed = !!proof && proof.checks.every(line => line.exitCode === 0)
+      if (proof && !passed) options.failedChecks.set(checkedTree, checksToRun.filter((_, i) => proof.checks[i]!.exitCode !== 0).map(check => check.label))
+      computerNote = passed ? `Merge checks ran on ${answer.name}.` : `Merge checks failed on ${answer.name}.`
       reportChecks('')
-      await validateChecks()
-      if (!result.passed) {
+      if (required && !passed) {
         const current = await hostBase()
         if (current !== base) throw new MergeBaseMoved(current, baseComparison('base after failed checks', current))
       }
-      return result
+      return { name: answer.name, passed, checkNotes }
     }
     await validateChecks()
     let groupPassed = false
@@ -1096,8 +1154,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     let testedHeads: string[] | undefined
     let checkedGroupHeads: string[] | undefined
     const parallel = project.mergeTrain !== false ? options.train?.parallel : undefined
-    const pending = precheck ? parallel?.take(base, head) : undefined
-    const record = pending ? undefined : options.groupProof?.(head)
+    const pending = precheck && !previouslyFailed ? parallel?.take(base, head) : undefined
+    const record = pending || previouslyFailed ? undefined : options.groupProof?.(head)
     const validateTrain = async (heads: string[], activeSignal = signal) => {
       if (!options.train) return
       const remaining = heads.slice(1)
@@ -1125,7 +1183,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         return merged === heads[position] && rest.length === 0 && (position !== 0 || parent === original)
       })
     }
-    if (record && (!requiredPeerChecks || record.checkComputer)
+    if (record && (!requiredPeerChecks || record.checkNotes?.length)
       && (!record.base || await followsCheckedPrefix(record.base, record.heads.slice(0, record.heads.indexOf(head))))
       && await groupCovers(folder, record, base, head, signal)) {
       const remaining = record.heads.slice(record.heads.indexOf(head))
@@ -1139,14 +1197,15 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (groupPassed && record) {
       mergePhase(options.checkTurn, 'proof', { ...candidate, tree: record.tree, proofSource: 'group' })()
       computerNote = record.checkComputer ? `Merge checks ran on ${record.checkComputer}.` : builderNote
+      record.checkNotes?.forEach(note => options.checkNotes.add(note))
       reportChecks(record.note, false)
       log?.write('info', 'merge.group_reused', { ...fields, data: { tree: record.tree, heads: record.heads.length } })
     } else {
       reportChecks('')
     }
     if (pending) await checkTrain(pending)
-    const followers = !pending && !groupPassed && (precheck || options.mergeTurn) ? options.groupFollowers?.() : undefined
-    if (!precheck && options.mergeTurn && (followers?.length || parallel?.has(head))) throw new RecheckTogether(recheck)
+    const followers = !pending && !groupPassed && !previouslyFailed && (precheck || options.mergeTurn) ? options.groupFollowers?.() : undefined
+    if (!previouslyFailed && !precheck && options.mergeTurn && (followers?.length || parallel?.has(head))) throw new RecheckTogether(recheck)
     if (recheck && !groupPassed) options.waitingToRetry?.(MERGE_BASE_MOVED)
     const candidates: string[] = []
     if (followers?.length && options.train && (!parallel || precheck)) {
@@ -1204,7 +1263,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           const failures: string[] = []
           await validateTrain(heads)
           options.groupStarted?.(chain.heads.slice(1))
-          const remote = await runRequiredChecks(chain.tree, chain.heads.length > 1 ? chain.heads : undefined)
+          const remote = await runLinkedChecks(chain.tree, chain.heads.length > 1 ? chain.heads : undefined)
           if (!remote) computerNote = builderNote
           const passed = remote?.passed ?? await checkGroup({
             folder, projectRoot: project.folder ?? folder, base, chain, checks: checksToRun, full,
@@ -1220,7 +1279,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           })
           log?.write('info', 'merge.group_checked', { ...fields, data: { base, heads: chain.heads, tasks: train.taskCodes?.(chain.heads), tree: chain.tree, passed, durationMs: Math.round(performance.now() - started) } })
           await validateTrain(heads)
-          return { passed, failures, checkComputer: remote?.name }
+          return { passed, failures, checkComputer: remote?.name, checkNotes: remote?.checkNotes }
         }
         let chain = combined
         while (heads.length > 1 || (heads.length === 1 && (conflicts.size > 0 || chain !== combined))) {
@@ -1230,7 +1289,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
             testedHeads = heads
             checkedGroupHeads = heads
             if (heads.length > 1) options.groupChecked?.({ base, heads, tree: chain.tree, passed: true,
-              ...(result.checkComputer && { checkComputer: result.checkComputer }) })
+              ...(result.checkComputer && { checkComputer: result.checkComputer }), ...(result.checkNotes && { checkNotes: result.checkNotes }) })
             reportChecks(heads.length === 1 ? 'Merge checks ran again after an approved task left the train.'
               : 'Merge checks ran once for this task and ' + (heads.length - 1) + ' more approved tasks.')
             break
@@ -1276,12 +1335,10 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         const startGroup = options.groupStarted && (() => options.groupStarted?.(chain.heads.slice(1)))
         let waited = false
         startGroup?.()
-        const remote = await runRequiredChecks(tree, heads)
-        const peerGroupPassed = requiredPeerChecks ? remote?.passed === true : await options.peerChecks?.({
-          base, head: heads.at(-1)!, tree, full, heads, ...(fields.mergeAttemptId ? { mergeAttemptId: fields.mergeAttemptId } : {}),
-        }, options.mergeTurn, options.checkTurn?.ready)
-        if (!remote && !peerGroupPassed) computerNote = builderNote
-        groupPassed = peerGroupPassed || (!remote && await checkGroup({
+        const remote = await runLinkedChecks(tree, heads, !!requiredPeerChecks)
+        const peerGroupPassed = remote?.passed === true
+        if (!remote) computerNote = builderNote
+        groupPassed = peerGroupPassed || ((!requiredPeerChecks || !remote) && await checkGroup({
           folder, projectRoot: project.folder ?? folder, base, chain, checks: checksToRun, full,
           checkMinutes: project.checkMinutes, cache: options.checkCache,
           turn: {
@@ -1299,14 +1356,14 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         const others = heads.length - 1
         if (groupPassed) mergePhase(options.checkTurn, 'proof', { base, head, tree, scope: 'group', proofSource: peerGroupPassed ? 'peer' : 'local-group' })()
         log?.write('info', 'merge.group_checked', { ...fields, data: { tree, heads: heads.length, passed: groupPassed } })
-        options.groupChecked?.({ base, heads, tree, passed: groupPassed, ...(remote?.passed && { checkComputer: remote.name }) })
+        options.groupChecked?.({ base, heads, tree, passed: groupPassed, ...(remote?.passed && { checkComputer: remote.name, checkNotes: remote.checkNotes }) })
         if (!groupPassed) throw new GroupChecksFailed('Merge checks failed for the approved tasks checked together. Checking this task alone.')
         testedHeads = heads
         checkedGroupHeads = heads
         reportChecks(`Merge checks ran once for this task and ${others} more approved tasks.`)
       }
     }
-    async function checkTrain(pending: Promise<MergeTrainCheck | undefined>): Promise<void> {
+    async function checkTrain(pending: Promise<(MergeTrainCheck & { checkNotes?: string[] }) | undefined>): Promise<void> {
       const stop = new AbortController()
       const watch = signal ? AbortSignal.any([signal, stop.signal]) : stop.signal
       const moved = async () => {
@@ -1324,8 +1381,10 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           options.train?.invalidate?.()
           return
         }
+        result.checkNotes?.forEach(note => options.checkNotes.add(note))
         if (result.result === 'checks-failed' && result.candidate.heads.length > 1) {
           options.train?.invalidate?.()
+          if (result.checkNotes?.length) reportChecks('')
           trainFailure = `Merge train checks failed in the project suite on ${result.computer}.`
           return
         }
@@ -1344,19 +1403,19 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       }
     }
     if (trainFailure) return { outcome: 'blocked', notice: trainFailure }
-    const cached = !requiredPeerChecks && !groupPassed && !settingsRerun && options.checkCache &&
+    const cached = !requiredPeerChecks && !groupPassed && !settingsRerun && !previouslyFailed && options.checkCache &&
       await canReuseSetup(temporary!, project.folder ?? folder, full) &&
       await reuseChecks(temporary!, tree, checksToRun, full, options.checkCache, signal, onFinished)
     if (cached) {
       await validateChecks()
-      if (options.builderComputer) computerNote = `Reused passing checks from the builder's computer (${options.builderComputer}).`
+      if (options.builderComputer) computerNote = `Reused merge checks on ${options.builderComputer}.`
       reportChecks(cached.map(check => `${check.label} · ${check.note}`).join('\n'))
     }
     let peerPassed = false
     let peerFailed = false
     if (!groupPassed && !cached) {
       if (requiredPeerChecks) {
-        const remote = await runRequiredChecks(tree)
+        const remote = await runLinkedChecks(tree)
         // Main has not moved: run the checks here so the card names the failing checks and main's own failures.
         if (remote && !remote.passed) {
           peerFailed = true
@@ -1365,8 +1424,9 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         }
         peerPassed = remote?.passed === true
       } else if (precheck || options.mergeTurn) {
-        peerPassed = await options.peerChecks?.({ base, head, tree, full,
-          ...(!settingsRerun ? { reuseLocalProof: true } : {}), ...(fields.mergeAttemptId ? { mergeAttemptId: fields.mergeAttemptId } : {}) }, options.mergeTurn, options.checkTurn?.ready) === true
+        const remote = await runLinkedChecks(tree, undefined, false)
+        peerPassed = remote?.passed === true
+        peerFailed = remote?.passed === false
       }
     }
     if (peerPassed) mergePhase(options.checkTurn, 'proof', { ...candidate, proofSource: 'peer' })()
@@ -1407,9 +1467,9 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         ? previousNotice.replace(UNTOUCHED_FAILURES, '').trim().split(', ').sort().join(', ') : undefined
       let firstError: string | undefined
       const checks = await runChecks({
-        folder: temporary!, base, cache: options.checkCache, proofProducer: 'merge', fresh: settingsRerun, expectedTree: tree, checks: checksToRun, full, checkMinutes: project.checkMinutes, retryUntouchedInPlace: false, workers, measureWorkers: true, signal: options.checkTurn?.signal,
+        folder: temporary!, base, cache: options.checkCache, proofProducer: 'merge', fresh: settingsRerun || !!previouslyFailed || peerFailed, expectedTree: tree, checks: checksToRun, full, checkMinutes: project.checkMinutes, retryUntouchedInPlace: false, workers, measureWorkers: true, signal: options.checkTurn?.signal,
         diagnoseUntouched: whenIdle,
-        ...(!followers?.length && !settingsRerun && !whenIdle && log && affectedTestMode !== 'off' ? {
+        ...(!followers?.length && !settingsRerun && !previouslyFailed && !peerFailed && !whenIdle && log && affectedTestMode !== 'off' ? {
           affectedTests: {
             plan: () => planAffectedTests({
               mode: affectedTestMode,
@@ -1455,6 +1515,11 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         return `Merge check setup failed. Could not load ${loadFailure.check.label} in the temporary copy: ${diagnostic}`
       }
       const startupFailures = failed.map(failure => !failure.files && checkStartupError(failure.output))
+      const failedLabels = failed.filter(({ check }, i) => check.status === 'failed' && !startupFailures[i]).map(({ check }) => check.label)
+      if (failedLabels.length) {
+        options.failedChecks.set(tree, failedLabels)
+        reportChecks(failurePrefix + failedLabels.map(label => String(redact(label)).replace(/[\r\n]+/g, ' ')).join(', '), false)
+      }
       const outsideTest = failed[0]?.outsideTest
       if (outsideTest && failed.every((failure, index) => failure.outsideTest !== undefined && !startupFailures[index])) {
         throw new MergeChecksOutsideTest({
@@ -1543,6 +1608,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     signal?.throwIfAborted()
     if (blocked !== undefined) return { outcome: 'blocked', notice: blocked }
     if ((await runGit(temporary!, ['diff', '--quiet'])).code !== 0 || await command(['write-tree'], temporary) !== tree) wait('checks changed tracked files')
+    const unstable = options.failedChecks.get(tree) ?? previouslyFailed
+    if (unstable) {
+      options.checkNotes.add(`Unstable test: ${unstable.join(', ')} failed before passing on retry (tree ${tree}).`)
+      options.failedChecks.delete(tree)
+      reportChecks(checkNote, false)
+    }
     const finish: FinishCheckedMerge = turn => measureMergePhase(options.checkTurn, 'finalization', candidate, async () => {
       turn?.stopHolds?.()
       turn?.assertHeld()

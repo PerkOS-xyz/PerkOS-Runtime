@@ -134,12 +134,13 @@ it.each(['person', 'reviewer'] as const)('clears the %s cooling wait before a li
   work['mergePressure'] = () => MERGE_COOLING_NOTICE
   const notice = () => approvalBy === 'person' ? current().mergeRequest?.reason : current().reviewNotice
   const atStart: { notice?: string; wait?: unknown }[] = []
+  const result = { checks: [{ command: 'npm test', executedCommand: 'npm test', exitCode: 0, testTotals: 'Tests  1 passed', tree: 'tree' }] }
   work['runPeerCheck'] = vi.fn(async () => {
     atStart.push({ notice: notice(), wait: current().mergeTurnWait })
-    return 'passed'
+    return result
   })
   const checks = work['inMergeLine'](current(), async options => {
-    expect(await options.peerChecks!({ base: 'base', head: 'head', tree: 'tree', full: false }, undefined)).toBe(true)
+    expect(await options.peerChecks!({ base: 'base', head: 'head', tree: 'tree', full: false }, undefined)).toEqual({ name: 'Linked', result })
   })
   try {
     await vi.advanceTimersByTimeAsync(0)
