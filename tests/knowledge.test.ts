@@ -702,8 +702,8 @@ describe('knowledge in an agent’s own chat', () => {
   it.each([false, true])('delivers a Trusted note and restores the displayed reply (sanitizer enabled: %s)', async enabled => {
     const createSanitizer = sanitization.knowledgeSanitizer
     const turns: sanitization.KnowledgeSanitizer[] = []
-    const activate = vi.spyOn(sanitization, 'knowledgeSanitizer').mockImplementation(route => {
-      const turn = createSanitizer(route, enabled)
+    const activate = vi.spyOn(sanitization, 'knowledgeSanitizer').mockImplementation((...args) => {
+      const turn = createSanitizer(...args)
       if (turn !== undefined) turns.push(turn)
       return turn
     })
@@ -733,17 +733,29 @@ describe('knowledge in an agent’s own chat', () => {
       const events = vi.fn()
       ctx.on('turn/event', events)
       const bot = ctx.bots.create({ name: 'Scout', role: 'builder', runtime: 'test-trusted', model: '', instructions: '' })
-      const turnId = await sendOwnChat(bot.id, 'Quasar contact for user@example.test?')
+      const project = ctx.projects.create({ orgId: ctx.orgs.defaultOrg().id, name: 'Quasar' })
+      if (enabled) ctx.projects.update(project.id, { sanitizeKnowledge: true })
+      const send = async (text: string) => {
+        const { turnId } = ctx.chats.converse({ id: bot.id, botId: bot.id, projectId: project.id,
+          ownChat: text, knowledgeScopes: () => ['global'], readOnly: true }, text)
+        await vi.waitFor(() => {
+          expect(ctx.chats.answeringIn(chatId => chatId === bot.id)).toBe(false)
+          expect(ctx.chats.history(bot.id).at(-1)?.role).toBe('assistant')
+        })
+        return turnId
+      }
+      const turnId = await send('Quasar contact for user@example.test?')
       const request = calls[0]!
       expect(request.bot.instructions).toContain('Quasar contact: ' + (enabled ? '[EMAIL_1]' : email))
       expect(request.bot.instructions).not.toContain('private@example.test')
       expect(request.messages.at(-1)?.content).toContain('user@example.test')
       if (enabled) expect(request.bot.instructions).not.toContain(email)
+      const content = 'Contact ' + email + (enabled ? '\n\nPersonal values masked: 1' : '')
       expect(events).toHaveBeenCalledWith(expect.objectContaining({
-        type: 'turn/done', turnId, message: expect.objectContaining({ content: 'Contact ' + email, tools: [tool] }),
+        type: 'turn/done', turnId, message: expect.objectContaining({ content, tools: [tool] }),
       }))
       const history = ctx.chats.history(bot.id)
-      expect(history.at(-1)?.content).toBe('Contact ' + email)
+      expect(history.at(-1)?.content).toBe(content)
       if (enabled) {
         expect(turns[0]?.restore('[EMAIL_1]')).toBe('[EMAIL_1]')
         expect(JSON.parse(readFileSync(join(dataDir, 'chats', bot.id + '.json'), 'utf8'))).toEqual([
@@ -757,9 +769,9 @@ describe('knowledge in an agent’s own chat', () => {
         expect(JSON.stringify(journal)).not.toContain('[EMAIL_1]')
       }
       ctx.knowledge.remove('global', note.id)
-      await sendOwnChat(bot.id, 'What else?')
+      await send('What else?')
       expect(calls[1]?.messages.some(message => message.content.includes(email))).toBe(!enabled)
-      if (enabled) expect(ctx.chats.history(bot.id).at(-1)?.content).toBe('Contact [EMAIL_1]')
+      if (enabled) expect(ctx.chats.history(bot.id).at(-1)?.content).toBe('Contact [EMAIL_1]\n\nPersonal values masked: 0')
     } finally {
       activate.mockRestore()
     }

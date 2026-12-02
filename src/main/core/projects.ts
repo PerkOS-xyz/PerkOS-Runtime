@@ -863,6 +863,7 @@ export class Projects extends Service {
     const excludedReviewAgents = settings?.excludedReviewAgents
     project.cleanupFinishedTasks = settings?.cleanupFinishedTasks !== false
     project.cleanupGraceHours = isCleanupGraceHours(settings?.cleanupGraceHours) ? settings.cleanupGraceHours : DEFAULT_CLEANUP_GRACE_HOURS
+    project.sanitizeKnowledge = settings?.sanitizeKnowledge === true
     if (!project.cleanupFinishedTasks) {
       const offer = this.cleanupOffer(project.id)
       if (offer) project.cleanupOffer = offer
@@ -1711,7 +1712,7 @@ export class Projects extends Service {
    * @param patch - changes to the project and its shared settings.
    * @returns the updated project.
    */
-  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks' | 'mergeTrain'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown; excludedReviewAgents?: unknown; cleanupFinishedTasks?: unknown; cleanupGraceHours?: unknown } & Partial<Record<typeof takeoverOrders[number], unknown>>): Project {
+  update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'fixStoppedTasks' | 'mergeTrain'>> & { theme?: unknown; excludedBuildNodes?: unknown; excludedBuildAgents?: unknown; excludedReviewAgents?: unknown; cleanupFinishedTasks?: unknown; cleanupGraceHours?: unknown; sanitizeKnowledge?: unknown } & Partial<Record<typeof takeoverOrders[number], unknown>>): Project {
     const index = this.items.findIndex(project => project.id === id)
     const current = this.items[index]
     if (current === undefined) throw new Error('That project no longer exists.')
@@ -1726,6 +1727,10 @@ export class Projects extends Service {
     if (patch.cleanupGraceHours !== undefined) {
       if (!isCleanupGraceHours(patch.cleanupGraceHours)) throw new Error('Enter a whole number of hours, 0 or more.')
       shared.cleanupGraceHours = patch.cleanupGraceHours
+    }
+    if (patch.sanitizeKnowledge !== undefined) {
+      if (typeof patch.sanitizeKnowledge !== 'boolean') throw new Error('Choose whether to mask personal values in knowledge.')
+      shared.sanitizeKnowledge = patch.sanitizeKnowledge
     }
     for (const field of takeoverOrders) {
       if (patch[field] === undefined) continue

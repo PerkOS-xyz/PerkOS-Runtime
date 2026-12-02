@@ -310,6 +310,7 @@ function projectPatch(value: unknown): Parameters<Context['projects']['update']>
     ...(typeof mergeTrain === 'boolean' ? { mergeTrain } : {}),
     cleanupFinishedTasks: field(value, 'cleanupFinishedTasks'),
     cleanupGraceHours: field(value, 'cleanupGraceHours'),
+    sanitizeKnowledge: field(value, 'sanitizeKnowledge'),
     theme,
     excludedBuildAgents: field(value, 'excludedBuildAgents'),
     excludedReviewAgents: field(value, 'excludedReviewAgents'),
@@ -924,7 +925,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   const updateProject = (id: unknown, patch: unknown) => {
     const update = projectPatch(patch)
     if ((update.fixStoppedTasks !== undefined || update.mergeTrain !== undefined || update.routingOrder !== undefined || update.mergingOrder !== undefined
-      || update.cleanupFinishedTasks !== undefined || update.cleanupGraceHours !== undefined)
+      || update.cleanupFinishedTasks !== undefined || update.cleanupGraceHours !== undefined || update.sanitizeKnowledge !== undefined)
       && (!host.local || agent || coordinate || viewOnly || host.peer !== undefined)) {
       throw new Error(CHANGE_AT_THE_WINDOW)
     }

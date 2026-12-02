@@ -118,6 +118,52 @@ it('budgets chat history and knowledge and records one journal line without prom
   expect(JSON.stringify(lines)).not.toContain('oldoldold')
 })
 
+it('counts distinct personal values that survive the final chat fit', async () => {
+  const { ctx, bot, project, requests, runtime } = await machine()
+  const status = await runtime.status()
+  runtime.status = async () => ({ ...status, local: false, routeClass: 'own-vendor' })
+  runtime.contextWindow = () => 200
+  ctx.projects.update(project.id, { sanitizeKnowledge: true })
+  const chatId = projectChatId(project.id, bot.id)
+  const contact = 'kept@example.test'
+  ctx.chats.converse({
+    id: chatId, botId: bot.id, projectId: project.id,
+    brief: (_bot, _runs, _signal, _tasks, _route, knowledge) => {
+      const sanitizer = knowledge?.sanitizer
+      return { text: '', required: '', extra: [
+        { name: 'Knowledge', priority: 3, text: sanitizer?.mask(`Send to ${contact}, repeat ${contact}. Literal [EMAIL_1].`) ?? '' },
+        { name: 'Older knowledge', priority: 5, text: sanitizer?.mask('x'.repeat(1000) + ' dropped@example.test') ?? '' },
+      ] }
+    },
+  }, 'What do the notes say?')
+  await expect.poll(() => ctx.chats.history(chatId).at(-1)?.content).toBe('Finished.\n\nPersonal values masked: 1')
+  expect(requests[0]?.bot.instructions).toContain('Send to [EMAIL_1], repeat [EMAIL_1]. Literal [TEXT_1].')
+  expect(requests[0]?.bot.instructions).toContain('Older knowledge left out: 1.')
+  expect(requests[0]?.bot.instructions).not.toMatch(/\[EMAIL_2\]|@example\.test/)
+})
+
+it('filters the brief in a new task chat on an unknown opted-in route', async () => {
+  const { ctx, bot, project, requests, runtime, dataDir } = await machine()
+  const status = await runtime.status()
+  runtime.status = async () => ({ ...status, routeClass: 'own-vendor', providerRouteClasses: { vendor: 'own-vendor' } })
+  ctx.bots.update(bot.id, { model: 'retired/model' })
+  ctx.projects.update(project.id, { sanitizeKnowledge: true })
+  await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+  const scope = 'project:' + project.id
+  const contact = 'task-contact@example.test'
+  const publicContact = 'rehearsal-channel@example.test'
+  const open = 'Quasar uses a rehearsal channel at ' + publicContact + '.'
+  const note = ctx.knowledge.write(scope, { title: 'Quasar contact', body: 'Write to ' + contact })
+  ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'trusted')
+  ctx.knowledge.write(scope, { title: 'Quasar procedure', body: open })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Quasar', agentId: bot.id })
+  ctx.chats.sendTask(task, 'What is the Quasar procedure and contact?')
+  await expect.poll(() => requests.length).toBe(1)
+  expect(requests[0]?.bot.instructions).toContain('Quasar uses a rehearsal channel at [EMAIL_1].')
+  expect(requests[0]?.bot.instructions).not.toContain(publicContact)
+  expect(requests[0]?.bot.instructions).not.toContain(contact)
+})
+
 it('budgets a shared project chat while retaining the latest request', async () => {
   const { ctx, project, requests, runtime } = await machine()
   const sparky = sparkyOf(ctx.bots.list())!

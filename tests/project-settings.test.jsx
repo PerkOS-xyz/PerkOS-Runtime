@@ -64,6 +64,22 @@ it('defaults to cleaning up finished tasks after 24 hours and saves both setting
   expect(api.update).toHaveBeenCalledExactlyOnceWith('p', { cleanupFinishedTasks: false, cleanupGraceHours: 48 })
 })
 
+it('defaults knowledge masking to off and saves either choice for the current project', async () => {
+  await render()
+  await click('Workspace')
+  const masking = field('Mask personal values in knowledge')
+  expect(masking.value).toBe('off')
+  expectNoWrites()
+  await change(masking, 'on')
+  await click('Save')
+  expect(api.update).toHaveBeenLastCalledWith('p', { sanitizeKnowledge: true })
+  await render({ project: { ...project, sanitizeKnowledge: true } })
+  expect(masking.value).toBe('on')
+  await change(masking, 'off')
+  await click('Save')
+  expect(api.update).toHaveBeenLastCalledWith('p', { sanitizeKnowledge: false })
+})
+
 it('confirms the displayed shared repository revision when using the local checkout origin', async () => {
   api.shareRepository = vi.fn().mockRejectedValueOnce(new Error('The checkout origin is not a supported GitHub address.'))
     .mockResolvedValueOnce(project)

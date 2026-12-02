@@ -36,6 +36,7 @@ const labels = {
   lines: 'Maximum changed lines', diff: 'Maximum diff size', checkMinutes: 'Longest time for one check',
   rebalance: 'Move waiting tasks to free agents',
   cleanupFinishedTasks: 'Clean up finished tasks', cleanupGraceHours: 'Merged task grace period (hours)',
+  sanitizeKnowledge: 'Mask personal values in knowledge',
   theme: 'Project theme', limit: 'Review limit', rounds: 'Review round limit', key: 'Task code prefix',
 } as const
 
@@ -79,6 +80,7 @@ function readSettings(project: Project, localId: string, crews: readonly Crew[])
     rebalance: project.rebalanceWaiting !== false,
     cleanupFinishedTasks: project.cleanupFinishedTasks !== false,
     cleanupGraceHours: String(project.cleanupGraceHours ?? DEFAULT_CLEANUP_GRACE_HOURS),
+    sanitizeKnowledge: project.sanitizeKnowledge === true,
     limit: String(project.reviewLimit ?? REVIEW_LIMIT),
     rounds: String(project.reviewRoundLimit ?? REVIEW_ROUND_CAP),
     key: project.key ?? '',
@@ -121,6 +123,7 @@ type Section = typeof sections[number]
 const sectionForField: Record<Field, Section> = {
   theme: 'Appearance', folder: 'Workspace', access: 'Workspace', allow: 'Workspace',
   cleanupFinishedTasks: 'Workspace', cleanupGraceHours: 'Workspace',
+  sanitizeKnowledge: 'Workspace',
   review: 'Review and merge', merger: 'Review and merge', automatic: 'Review and merge', mergeTrain: 'Review and merge',
   selfRepair: 'Review and merge', learnAlone: 'Review and merge', fixStoppedTasks: 'Review and merge', paths: 'Review and merge', lines: 'Review and merge',
   diff: 'Review and merge', checkMinutes: 'Review and merge',
@@ -307,6 +310,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       ...(changed('cleanupGraceHours') ? { cleanupGraceHours: cleanupHours } : {}),
     }))
     if (changed('cleanupGraceHours')) applied.cleanupGraceHours = String(cleanupHours)
+    queue(['sanitizeKnowledge'], () => api.update(id, { sanitizeKnowledge: values.sanitizeKnowledge }))
     queue(['review'], () => api.setReview(id, values.review))
     queue(['merger'], () => api.setMerger(id, merger))
     queue(['excludedBuildNodes'], () => api.update(id, { excludedBuildNodes: values.excludedBuildNodes }))
@@ -497,6 +501,10 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
       <Setting {...feedback('cleanupGraceHours')} hint="How long to keep a merged task’s folder and branch after it reaches Done. Closed and deleted tasks get seven days.">{id =>
         <input id={id} aria-describedby={id + '-hint'} type="number" min={0} step={1} disabled={disabled || readOnly || !values.cleanupFinishedTasks}
           value={values.cleanupGraceHours} onChange={event => edit('cleanupGraceHours', event.target.value)} />
+      }</Setting>
+      <Setting {...feedback('sanitizeKnowledge')} hint="Replace personal values in knowledge with placeholders before sending it to an online model.">{id =>
+        <select id={id} aria-describedby={id + '-hint'} disabled={disabled || readOnly} value={values.sanitizeKnowledge ? 'on' : 'off'}
+          onChange={event => edit('sanitizeKnowledge', event.target.value === 'on')}><option value="on">On</option><option value="off">Off</option></select>
       }</Setting>
       {workspace}
     </section>

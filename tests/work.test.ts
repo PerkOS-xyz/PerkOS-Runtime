@@ -18,9 +18,8 @@ import { Orgs } from '../src/main/core/orgs'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Roster } from '../src/main/core/roster'
 import { Projects } from '../src/main/core/projects'
-import { ProjectChat } from '../src/main/core/project-chat'
+import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
 import { Engine } from '../src/main/core/engine'
-import * as sanitization from '../src/main/core/knowledge-sanitize'
 import { Log } from '../src/main/core/log'
 import { Knowledge } from '../src/main/core/knowledge'
 import { knowledgeRouteClass } from '../src/main/core/knowledge-privacy'
@@ -29,7 +28,7 @@ import { Health } from '../src/main/core/health'
 import { field } from '../src/main/core/json'
 import { waitingNotice } from '../src/main/notices'
 import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
-import type { BotRuntime, RuntimeChatRequest, RuntimeChunk } from '../src/main/core/runtime'
+import type { BotRuntime, EngineRoute, RuntimeChatRequest, RuntimeChunk } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work, builderCapacity, readPlan, reviewPrompt, reviewSource, workContext, type WorkConfig } from '../src/main/core/work'
 import { contextSize } from '../src/main/core/context-budget'
@@ -161,16 +160,12 @@ describe('knowledge placeholder writes', () => {
   beforeEach(async () => {
     ctx = await core()
     await ctx.plugin(Knowledge, { dir: join(temp, 'knowledge') })
+    await ctx.plugin(ProjectChat)
     const note = ctx.knowledge.write('global', { title: 'Quasar contact', body: 'The Quasar contact is ' + contact })
     ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'trusted')
     const status = await fake.status()
     const online = vi.spyOn(fake, 'status').mockResolvedValue({ ...status, local: false, routeClass: 'own-vendor' })
-    const create = sanitization.knowledgeSanitizer
-    const enable = vi.spyOn(sanitization, 'knowledgeSanitizer').mockImplementation(route => create(route, true))
-    restoreMocks = () => {
-      enable.mockRestore()
-      online.mockRestore()
-    }
+    restoreMocks = () => online.mockRestore()
   })
 
   afterEach(async () => {
@@ -180,6 +175,7 @@ describe('knowledge placeholder writes', () => {
 
   it.each([true, false])('holds the build before review after a placeholder write (checkout: %s)', async checkout => {
     const item = setup(ctx, checkout).task('Update Quasar contact')
+    ctx.projects.update(item.projectId, { sanitizeKnowledge: true })
     if (!checkout) {
       const folder = join(temp, 'plain')
       mkdirSync(folder)
@@ -204,10 +200,12 @@ describe('knowledge placeholder writes', () => {
     })
     expect(finished?.error).not.toContain(contact)
     expect(readFileSync(draft, 'utf8')).toBe(token)
+    expect(ctx.projectChat.history(item.projectId).filter(message => message.content === 'Personal values masked: 1')).toHaveLength(1)
   })
 
   it('warns about a changed oversized file without holding the build', async () => {
     const item = setup(ctx, false).task('Update Quasar contact')
+    ctx.projects.update(item.projectId, { sanitizeKnowledge: true })
     const folder = join(temp, 'plain')
     mkdirSync(folder)
     ctx.projects.setFolder(item.projectId, folder)
@@ -225,36 +223,119 @@ describe('knowledge placeholder writes', () => {
   })
 
   it.each([false, true])('reports the write in a folder chat (engine: %s)', async useEngine => {
-    const { scout } = setup(ctx, false)
+    const { scout, task } = setup(ctx, false)
+    const projectId = task('Project fixture').projectId
+    const chatId = projectChatId(projectId, scout)
     const folder = join(temp, 'chat-folder')
     mkdirSync(folder)
-    await ctx.chats.setFolder(scout, folder)
+    await ctx.chats.setFolder(chatId, folder)
     const draft = join(folder, 'contact.txt')
     const text = 'The contact is ' + token
+    const past = 'The contact used to be ' + contact
+    let first = true
+    let previousPolicy: string | undefined
     if (useEngine) {
       await ctx.plugin(Engine, { dataDir })
       vi.spyOn(ctx.engine, 'serves').mockReturnValue(true)
       vi.spyOn(ctx.engine, 'turn').mockImplementation(async turn => {
+        if (first) {
+          expect(turn.persona).toContain(contact)
+          previousPolicy = turn.knowledgePolicy
+          turn.onText(past)
+          return { outcome: { kind: 'completed' }, tools: [] }
+        }
         expect(turn.persona).toContain('The Quasar contact is ' + token)
+        expect(turn.persona).not.toContain(contact)
+        expect(turn.earlier).not.toContain(past)
+        expect(turn.knowledgePolicy).toMatch(/^sanitized:/)
+        expect(turn.knowledgePolicy).not.toBe(previousPolicy)
         writeFileSync(draft, token)
         turn.onText(text)
         throw new Error('The runtime stopped after editing.')
       })
     } else {
       reply = async function* (request) {
+        if (first) {
+          expect(request.bot.instructions).toContain(contact)
+          yield past
+          return
+        }
         expect(request.bot.instructions).toContain('The Quasar contact is ' + token)
+        expect(request.bot.instructions).not.toContain(contact)
+        expect(request.messages.filter(message => message.role === 'assistant')).toEqual([])
         writeFileSync(draft, token)
         yield text
       }
     }
     const events = vi.fn()
     ctx.on('turn/event', events)
-    const { turnId } = ctx.chats.send(scout, 'What is the Quasar contact?')
-    await until(() => ctx.chats.history(scout).at(-1)?.role === 'assistant')
-    const message = ctx.chats.history(scout).at(-1)
-    expect(message?.content).toContain('The contact is ' + contact + '\n\nThe agent wrote knowledge placeholders into "contact.txt"')
+    ctx.projectChat.send(projectId, 'What is the current Quasar contact?', scout)
+    await until(() => ctx.chats.history(chatId).at(-1)?.content === past && !ctx.chats.answeringIn(id => id === chatId))
+    first = false
+    ctx.projects.update(projectId, { sanitizeKnowledge: true })
+    const { turnId } = ctx.projectChat.send(projectId, 'Look up the Quasar contact.', scout)
+    await until(() => ctx.chats.history(chatId).length === 4)
+    const message = ctx.chats.history(chatId).at(-1)
+    expect(message?.content.split('\n\n')).toEqual([
+      'The contact is ' + contact, expect.stringContaining('wrote knowledge placeholders into "contact.txt"'), 'Personal values masked: 1',
+    ])
     expect(events).toHaveBeenCalledWith(expect.objectContaining({ type: 'turn/done', turnId, message }))
     expect(readFileSync(draft, 'utf8')).toBe(token)
+  })
+
+  it.each([false, true])('uses the fail-closed route for continued project chats (engine: %s)', async useEngine => {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Route fixture' })
+    const runtime: BotRuntime = {
+      ...fake, id: 'privacy-chat', chatOnly: !useEngine,
+      status: async () => ({ ...await fake.status(), id: 'privacy-chat', providerRouteClasses: { vendor: 'own-vendor' } }),
+    }
+    ctx.effect(() => ctx.runtimes.add(runtime))
+    const bot = ctx.bots.create({ name: 'Scout', role: 'researcher', runtime: runtime.id, model: 'retired/model', instructions: '' })
+    const chatId = projectChatId(project.id, bot.id)
+    const open = 'Quasar uses a rehearsal channel.'
+    const past = 'From the old brief: ' + contact
+    ctx.knowledge.write('project:' + project.id, { title: 'Quasar procedure', body: open })
+    const sent: Array<{ brief: string; history: string; route?: EngineRoute }> = []
+    if (useEngine) {
+      const folder = join(temp, 'chat-folder')
+      mkdirSync(folder)
+      await ctx.chats.setFolder(chatId, folder)
+      await ctx.plugin(Engine, { dataDir })
+      vi.spyOn(ctx.engine, 'serves').mockReturnValue(true)
+      vi.spyOn(ctx.engine, 'turn').mockImplementation(async turn => {
+        sent.push({ brief: turn.persona, history: turn.earlier ?? '', route: turn.route })
+        turn.onText(sent.length === 1 ? past : 'Checked.')
+        return { outcome: { kind: 'completed' }, tools: [] }
+      })
+    } else {
+      reply = async function* (request) {
+        sent.push({ brief: request.bot.instructions, history: request.messages.map(message => message.content).join('\n') })
+        yield sent.length === 1 ? past : 'Checked.'
+      }
+    }
+    const ask = async (count: number) => {
+      ctx.projectChat.send(project.id, 'What is the Quasar procedure and contact?', bot.id)
+      await until(() => ctx.chats.history(chatId).length === count * 2 && !ctx.chats.answeringIn(id => id === chatId))
+      return sent[count - 1]!
+    }
+    expect((await ask(1)).brief).toContain(contact)
+    ctx.projects.update(project.id, { sanitizeKnowledge: true })
+    const unknown = await ask(2)
+    expect(unknown.brief).toContain(open)
+    expect(unknown.brief + unknown.history).not.toContain(contact)
+    expect(unknown.brief).not.toContain(token)
+    expect(ctx.chats.history(chatId).at(-1)?.content).toBe('Checked.\n\nPersonal values masked: 0')
+
+    const explicit: EngineRoute = {
+      id: runtime.id, routeClass: 'own-vendor', model: 'vendor/model', label: 'Fixture',
+      baseURL: 'http://127.0.0.1.invalid', apiKey: 'fixture', contextWindow: 32_000, maxTokens: 1000,
+    }
+    runtime.route = async () => explicit
+    const pinned = await ask(3)
+    expect(pinned.brief).toContain('The Quasar contact is ' + token)
+    expect(pinned.brief + pinned.history).not.toContain(contact)
+    if (useEngine) expect(pinned.route).toBe(explicit)
+    expect(ctx.chats.history(chatId).at(-1)?.content).toBe('Checked.\n\nPersonal values masked: 1')
   })
 })
 
@@ -2696,9 +2777,11 @@ it.each([true, false])('returns at most four readable search matches with FTS en
 })
 
 it.each([
-  ['builtin', 'local'],
-  ['free', 'free'],
-] as const)('filters rules at review dispatch for %s and queues only Open rules for older reviewers', async (runtime, routeClass: RouteClass) => {
+  ['builtin', 'local', true],
+  ['free', 'free', true],
+  ['claude-code', 'own-vendor', false],
+  ['claude-code', 'own-vendor', true],
+] as const)('filters rules at review dispatch for %s (%s, masking enabled: %s) and queues only Open rules for older reviewers', async (runtime, routeClass: RouteClass, enabled) => {
   const ctx = await core(undefined, undefined, undefined, true)
   const diff = 'diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+new\n'
   const readDiff = vi.spyOn(gitOperations, 'gitWorkDiff').mockResolvedValue(diff)
@@ -2706,9 +2789,14 @@ it.each([
     await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
     const { task } = setup(ctx)
     const item = task('Change the greeting')
+    const protectedRoute = enabled && routeClass !== 'local'
+    const oldResult = 'Updated the greeting for old-greeting@example.test.'
+    ctx.projects.record(item.id, { result: oldResult })
+    if (enabled) ctx.projects.update(item.projectId, { sanitizeKnowledge: true })
+    await ctx.plugin(ProjectChat)
     const scope = `project:${item.projectId}`
     const privateBody = 'Use the preview greeting.'
-    const openBody = 'Use a friendly greeting.'
+    const openBody = 'Use a friendly greeting for ' + 'fixture-greeting@example.test.'
     const rule = ctx.knowledge.write(scope, { title: 'Internal greeting rule', category: 'Rules', body: privateBody })
     const open = ctx.knowledge.write(scope, { title: 'Open greeting rule', category: 'Rules', body: openBody })
     ctx.knowledge.setPrivacy({ kind: 'note', id: rule.id }, 'private')
@@ -2723,15 +2811,24 @@ it.each([
       yield 'Checked the changed line.\nVERDICT: approve'
     }
     ctx.projects.setReview(item.projectId, 'reviewer')
-    ctx.projects.record(item.id, { status: 'Review', result: 'Updated the greeting.', worktree: ctx.projects.project(item.projectId)!.folder! })
+    ctx.projects.record(item.id, { status: 'Review', worktree: ctx.projects.project(item.projectId)!.folder! })
     await until(() => ctx.projects.task(item.id)?.reviewedBy === reviewer.name)
     const queued = ctx.projects.reviews(item.projectId)[0]!.prompt
     expect(queued).toContain(openBody)
+    expect(queued).toContain(oldResult)
     expect(queued).toContain('"rulesPrivacy":"owner-open-v1"')
     expect(prompt).not.toContain('rulesPrivacy')
     expect(queued).not.toContain(rule.title)
     expect(queued).not.toContain(privateBody)
-    expect(prompt).toContain(openBody)
+    expect(prompt).toContain(protectedRoute ? 'Use a friendly greeting for [EMAIL_1].' : openBody)
+    if (protectedRoute) {
+      expect(prompt).not.toContain(openBody)
+      expect(prompt).not.toContain('"result":')
+      expect(prompt).not.toContain('old-greeting@example.test')
+    } else {
+      expect(prompt).toContain(oldResult)
+    }
+    expect(ctx.projectChat.history(item.projectId).filter(message => message.content === 'Personal values masked: 1')).toHaveLength(protectedRoute ? 1 : 0)
     if (routeClass === 'local') expect(prompt).toContain(privateBody)
     else {
       expect(prompt).not.toContain(rule.title)
@@ -2741,29 +2838,44 @@ it.each([
     const titles = routeClass === 'local' ? [open.title, rule.title] : [open.title]
     expect(entries.map(entry => entry.data)).toEqual([{ titles: expect.arrayContaining(titles) }])
     expect((entries[0]?.data as { titles?: string[] })?.titles).toHaveLength(titles.length)
+    if (protectedRoute) {
+      const cut = reviewPrompt({ ...item, result: oldResult }, diff.repeat(1000))
+      const readRules = vi.spyOn(ctx.knowledge, 'rules')
+      prompt = undefined
+      await expect(ctx.work.reviewAnswer(reviewer.id, cut, undefined, undefined, false, undefined, undefined, undefined, undefined,
+        { projectId: item.projectId, taskId: item.id })).rejects.toThrow('diff too large')
+      expect(readRules).not.toHaveBeenCalled()
+      expect(prompt).toBeUndefined()
+    }
   } finally {
     await ctx.fiber.dispose()
     readDiff.mockRestore()
   }
 })
 
-it.each(['private', 'trusted', 'open'] as const)('handles a malformed reviewer answer from a %s rule when the route changes', async label => {
+it.each([
+  ['private', false],
+  ['trusted', false],
+  ['open', false],
+  ['open', true],
+] as const)('handles a malformed reviewer answer from a %s rule when the route changes (masking enabled: %s)', async (label, enabled) => {
   const ctx = await core()
   const diff = 'diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+new\n'
   const readDiff = vi.spyOn(gitOperations, 'gitWorkDiff').mockResolvedValue(diff)
   try {
     await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
     const item = setup(ctx).task('Change the greeting')
+    if (enabled) ctx.projects.update(item.projectId, { sanitizeKnowledge: true })
     const scope = `project:${item.projectId}`
-    const rule = ctx.knowledge.write(scope, { title: 'Greeting rule', category: 'Rules', body: 'Use the preview greeting.' })
+    const rule = ctx.knowledge.write(scope, { title: 'Greeting rule', category: 'Rules', body: 'Use the preview greeting for malformed-greeting@example.test.' })
     if (label !== 'open') ctx.knowledge.setPrivacy({ kind: 'note', id: rule.id }, label)
-    const malformed = 'I checked the preview greeting and omitted the verdict line.'
+    const malformed = 'I checked the preview greeting for ' + (enabled ? '[EMAIL_1]' : 'malformed-greeting@example.test') + '.'
     let cloudReady = false
     let localPrompt: string | undefined
     let firstReviewId: string | undefined
     const cloudPrompts: string[] = []
     ctx.effect(() => ctx.runtimes.add({
-      ...fake, id: 'builtin', status: async () => ({ ...await fake.status(), id: 'builtin', routeClass: 'local' }),
+      ...fake, id: 'builtin', status: async () => ({ ...await fake.status(), id: 'builtin', routeClass: enabled ? 'own-vendor' : 'local' }),
       async *chat(request) {
         localPrompt = request.messages.at(-1)?.content
         firstReviewId = ctx.projects.reviews(item.projectId).find(review => review.state === 'reviewing')?.id
@@ -2783,9 +2895,9 @@ it.each(['private', 'trusted', 'open'] as const)('handles a malformed reviewer a
     ctx.projects.setReview(item.projectId, 'reviewer')
     ctx.projects.record(item.id, { status: 'Review', result: 'Updated the greeting.', worktree: ctx.projects.project(item.projectId)!.folder! })
     await until(() => firstReviewId !== undefined && ctx.projects.reviewRecord(item.projectId, firstReviewId)?.finishedAt !== undefined)
-    expect(localPrompt).toContain('Use the preview greeting.')
+    expect(localPrompt).toContain('Use the preview greeting for ' + (enabled ? '[EMAIL_1].' : 'malformed-greeting@example.test.'))
     const first = ctx.projects.reviewRecord(item.projectId, firstReviewId!)
-    if (label === 'open') {
+    if (label === 'open' && !enabled) {
       expect(first?.state).toBe('approved')
       expect(cloudPrompts).toEqual([expect.stringContaining(malformed)])
     } else {
@@ -2877,7 +2989,7 @@ it('starts a separate task session when knowledge permissions change', async () 
       serves: () => true,
       async turn(turn: EngineTurn) {
         turns.push(turn)
-        turn.onText('Finished.')
+        turn.onText(turns.length === 5 ? 'Finished using old-contact@example.test.' : 'Finished.')
         return { outcome: { kind: 'completed' }, tools: [] }
       },
     })
@@ -2886,7 +2998,7 @@ it('starts a separate task session when knowledge permissions change', async () 
     const builder = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'privacy-builder', model: 'free/model', instructions: '' })
     ctx.effect(() => ctx.runtimes.add({
       ...fake, id: builder.runtime,
-      status: async () => ({ ...await fake.status(), id: builder.runtime, providerRouteClasses: { free: 'free', local: 'local' } }),
+      status: async () => ({ ...await fake.status(), id: builder.runtime, providerRouteClasses: { free: 'free', local: 'local', trusted: 'own-vendor' } }),
     }))
     const body = 'Rollback restores the rehearsal snapshot.'
     const note = ctx.knowledge.write(`project:${project.id}`, { title: 'Rollback guide', body })
@@ -2906,8 +3018,12 @@ it('starts a separate task session when knowledge permissions change', async () 
     ctx.bots.update(builder.id, { model: 'free/model' })
     ctx.work.sendBack(item.id, 'Check the final rollout.')
     await finished(5)
+    ctx.projects.update(project.id, { sanitizeKnowledge: true })
+    ctx.bots.update(builder.id, { model: 'trusted/model' })
+    ctx.work.sendBack(item.id, 'Check after changing the privacy setting.')
+    await finished(6)
 
-    const [unlabelled, free, local, retry, freeAgain] = turns
+    const [unlabelled, free, local, retry, freeAgain, protectedTurn] = turns
     expect(unlabelled?.chatId).toBe(`task-${item.id}`)
     expect(unlabelled?.text).toContain(body)
     expect(free?.chatId).not.toBe(unlabelled?.chatId)
@@ -2917,6 +3033,9 @@ it('starts a separate task session when knowledge permissions change', async () 
     expect(retry?.chatId).toBe(local?.chatId)
     expect(freeAgain?.chatId).toBe(free?.chatId)
     expect(freeAgain?.text).not.toContain(body)
+    expect(protectedTurn?.knowledgePolicy).toMatch(/^sanitized:/)
+    expect(protectedTurn?.text).not.toContain('old-contact@example.test')
+    expect(protectedTurn?.text).toContain('Check after changing the privacy setting.')
   } finally { await ctx.fiber.dispose() }
 })
 

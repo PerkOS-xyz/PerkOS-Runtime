@@ -5,7 +5,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { PrivacyNote } from '../src/shared/knowledge-privacy'
 import { privacyFilter, saveKnowledgePrivacy } from '../src/main/core/knowledge-privacy'
+import { KnowledgeSanitizer } from '../src/main/core/knowledge-sanitize'
 import { watchLessons } from '../src/main/core/lessons'
+import type { Work } from '../src/main/core/work'
 
 const dirs: string[] = []
 afterEach(() => dirs.splice(0).forEach(dir => rmSync(dir, { recursive: true, force: true })))
@@ -18,17 +20,17 @@ function fixture(answer: string, roles: { router?: { nodeId: string }; merger?: 
     statusAt: i < 10 ? 100 + i : i, // The second batch arrives late from sync.
   }))
   let count = 0
-  const consult = vi.fn(async (_prompt: string) => answer)
+  const consult = vi.fn(async (..._args: Parameters<Work['consult']>) => answer)
   const addLesson = vi.fn()
   const write = vi.fn()
-  const known = (id: string, text: string) => (_project: string, canRead: (note: PrivacyNote) => boolean) =>
-    canRead({ id, scopeId: 'project:p' }) ? text : ''
+  const known = (id: string, text: string) => (_project: string, canRead: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer) =>
+    canRead({ id, scopeId: 'project:p' }) ? sanitizer?.mask(text) ?? text : ''
   const ctx = {
     nodes: { self: () => ({ id: nodeId }) },
     projects: { list: () => [{ id: 'p', ...roles }], board: () => board.slice(0, count) },
     work: { consult },
     knowledge: {
-      addLesson, lessons: known('lesson', 'Known lesson'), rules: known('rule', 'Known rule'),
+      addLesson, lessons: known('lesson', 'Known lesson'), rules: known('rule', 'Known rule for sample@example.test'),
       privacyFilter: (routeClass: Parameters<typeof privacyFilter>[1]) => privacyFilter(dataDir, routeClass, () => undefined),
     },
     log: { write, query: async ({ taskId }: { taskId: string }) => ({ cursor: null, entries: taskId === '0' ? [
@@ -77,7 +79,13 @@ it('consults once for ten Done tasks with their evidence and stores grounded les
   expect(f.consult).toHaveBeenCalledTimes(1)
   const prompt = JSON.parse(f.consult.mock.calls[0]![0].split('\n').at(-1)!)
   expect(prompt.tasks.map((task: { code: string }) => task.code)).toEqual(Array.from({ length: 10 }, (_, i) => 'P-' + i))
-  expect(prompt).toMatchObject({ lessons: 'Known lesson', rules: 'Known rule' })
+  expect(prompt).toMatchObject({ lessons: 'Known lesson', rules: 'Known rule for sample@example.test' })
+  const [, , taskId, kind, buildPrompt, projectId] = f.consult.mock.calls[0]!
+  const sanitizer = new KnowledgeSanitizer()
+  expect({ taskId, kind, projectId }).toEqual({ taskId: undefined, kind: 'repair', projectId: 'p' })
+  expect(JSON.parse(buildPrompt!('own-vendor', sanitizer).split('\n').at(-1)!)).toMatchObject({
+    lessons: 'Known lesson', rules: 'Known rule for [EMAIL_1]',
+  })
   expect(prompt.tasks[0]).toMatchObject({ name: 'Task 0', sentBack: 1, sendBackNotes: ['x'.repeat(300)], split: true, mergeChecksFailed: true, stoppedForPerson: true })
   expect(prompt.tasks[1].stoppedForPerson).toBe(false)
   expect(f.addLesson).toHaveBeenCalledExactlyOnceWith('p', { text: 'Name the test.', evidence: ['P-0'] })
