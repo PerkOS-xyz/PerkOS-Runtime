@@ -3,8 +3,10 @@
  * The window is sandboxed with context isolation; it only reaches the core
  * through the preload bridge.
  */
-import { AutoUpdate, runUpdateCommand, updateEnabled } from './core/auto-update'
+import { AutoUpdate, runUpdateCommand, updateEnabled, verifiedMergeTree } from './core/auto-update'
 import { checkLine } from './core/check-line'
+import { savedNodeLinks } from './core/node-key'
+import { ownedListeners } from './core/nodes'
 import { backupDatabase } from './core/update-backup'
 import { readJson, writeJson } from './core/store'
 import { mkdirSync } from 'node:fs'
@@ -328,6 +330,17 @@ async function main(): Promise<void> {
           version: __PERKOS_VERSION__,
           log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.starts_allowed' || event === 'update.waiting') ctx.log.flush() },
           enabled: updateEnabled(saved.enabled, nodeId, ctx.projects.list()),
+          verifiedTree: commit => verifiedMergeTree(ctx, ctx.nodes.updateOrigin, commit, id =>
+            ctx.nodes.sharingFrom(id)?.syncWrites !== false && (ownedListeners.get(ctx.root)?.peers().some(peer => peer.id === id && peer.key !== undefined)
+              || (ctx.nodes.takesOplogCheckpointsFrom(id) && savedNodeLinks(dataDir).get(id)?.key != null))),
+          confirmCommit: async commit => !window.isDestroyed() && (await dialog.showMessageBox(window, {
+            type: 'warning',
+            message: 'Install this commit from main?',
+            detail: `PerkOS has no verified merge record for this commit. Installing it runs its build and may run dependency install scripts.\n\nCommit ${commit}`,
+            buttons: ['Cancel', 'Install this commit'],
+            defaultId: 0,
+            cancelId: 0,
+          })).response === 1 && ctx.brakes.stopped !== true,
           batchMinutes: saved.batchMinutes,
           updateEvenWhenBusy: saved.updateEvenWhenBusy,
           lastTurnAt: saved.lastTurnAt,

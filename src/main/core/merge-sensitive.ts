@@ -7,6 +7,9 @@ export const DEFAULT_SENSITIVE_PATHS = [
   '.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum',
   '**/vitest.config.*', '**/vitest.workspace.*', '**/vite.config.*', '**/jest.config.*',
   '**/tsconfig.json', '**/tsconfig.*.json',
+  'src/main/remote.ts', 'src/main/api.ts', 'src/main/link-permission.ts', 'src/main/bridge.ts',
+  'src/main/core/oplog.ts', 'src/main/core/oplog-sync.ts', 'src/main/core/nodes.ts',
+  'src/main/core/node-key.ts', 'src/main/core/node-link.ts', 'src/main/core/auto-update.ts',
 ] as const
 
 function workflowPath(path: string): boolean {

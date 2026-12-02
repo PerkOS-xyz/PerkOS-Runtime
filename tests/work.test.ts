@@ -32,7 +32,7 @@ import type { BotRuntime, EngineRoute, RuntimeChatRequest, RuntimeChunk } from '
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work, builderCapacity, readPlan, reviewPrompt, reviewSource, workContext, type WorkConfig } from '../src/main/core/work'
 import { contextSize } from '../src/main/core/context-budget'
-import { AutoUpdate } from '../src/main/core/auto-update'
+import { AutoUpdate, VERIFIED_MAIN_MERGE, verifiedMergeTree } from '../src/main/core/auto-update'
 import { cannotRunCommands, COMMAND_REFUSAL_MS } from '../src/shared/command-status'
 import { cardActivity } from '../src/shared/activity'
 import { sparkyStatus, statusText } from '../src/shared/sparky-status'
@@ -3307,6 +3307,7 @@ it('uses free builder slots until the scheduled update and resumes held starts i
     await until(() => ctx.projects.task(long.id)?.dispatchState === 'working')
     await until(() => ctx.projects.task(long.id)?.worktree !== undefined)
     let target = 'first-target'
+    let built = ''
     const log = vi.fn()
     const relaunch = vi.fn((report: Parameters<typeof ctx.work.saveUpdateRelaunch>[0]) => ctx.work.saveUpdateRelaunch(report))
     const updater = new AutoUpdate({
@@ -3314,12 +3315,13 @@ it('uses free builder slots until the scheduled update and resumes held starts i
       batchMinutes: 12,
       busy: () => ctx.work.computerBusy(true),
       changed: () => ctx.nodes.publishVersion(),
-      relaunch, log,
+      relaunch, log, verifiedTree: commit => commit,
       run: async (cwd, command, args) => {
         if (command === 'npm') mkdirSync(join(cwd, 'out'))
         if (args[0] === 'branch') return 'main'
-        if (args[0] === 'ls-remote') return 'ref: refs/heads/main HEAD'
-        if (args[0] === 'rev-parse') return args[1] === 'HEAD' ? 'old' : target
+        if (args[0] === 'ls-remote') return `ref: refs/heads/main\tHEAD\n${target}\tHEAD`
+        if (args[0] === 'rev-parse') return args[1] === 'HEAD' ? (cwd === updaterRoot ? 'old' : built) : args[1]?.endsWith('^{tree}') ? args[1].slice(0, -7) : target
+        if (args[0] === 'pull') built = args[3]!
         if (args[0] === 'worktree' && args[1] === 'add') {
           mkdirSync(args[3]!)
           cleanup = join(args[3]!, '..')
@@ -3431,6 +3433,76 @@ it.each(['answer', 'error'])('handles a pending agent %s after the runtime is di
     release()
     await ctx.fiber.dispose()
   }
+})
+
+it.each([true, false])('records only the commit returned by the completed merge (GitHub returned its SHA: %s)', async returnsSha => {
+  const repo = testCheckout(dataDir)
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+  const origin = join(temp, 'origin.git')
+  git('config', 'user.name', 'Test')
+  git('config', 'user.email', 'test@example.com')
+  writeFileSync(join(repo, 'perkos.json'), JSON.stringify({ checks: ['node -e "process.exit(0)"'] }))
+  git('add', 'perkos.json')
+  git('commit', '-qm', 'Configure merge checks')
+  const base = git('rev-parse', 'HEAD')
+  git('clone', '-q', '--bare', '.', origin)
+  git('remote', 'set-url', 'origin', origin)
+  git('switch', '-qc', 'feature')
+  writeFileSync(join(repo, 'feature.txt'), 'Checked change\n')
+  git('add', 'feature.txt')
+  git('commit', '-qm', 'Feature')
+  const head = git('rev-parse', 'HEAD')
+  git('push', 'origin', 'feature')
+  git('switch', '-q', 'main')
+
+  let landed: string | undefined
+  let latest = base
+  let tree: string | undefined
+  const repository = { full_name: 'test/runtime' }
+  const pr = 'https://github.com/test/runtime/pull/1'
+  const github = async (args: string[]) => {
+    const route = args.find(arg => arg.startsWith('repos/'))!
+    if (args.includes('PUT')) {
+      tree = git('merge-tree', '--write-tree', base, head)
+      landed = git('commit-tree', tree, '-p', base, '-p', head, '-m', 'Merge pull request')
+      git('push', 'origin', `${landed}:refs/heads/main`)
+      latest = git('commit-tree', tree, '-p', landed, '-m', 'Later commit with the same tree')
+      git('push', 'origin', `${latest}:refs/heads/main`)
+      return JSON.stringify({ merged: true, ...(returnsSha && { sha: landed }) })
+    }
+    if (route.endsWith('/git/ref/heads/main')) return JSON.stringify({ object: { sha: latest } })
+    if (route.endsWith('/pulls/1')) return JSON.stringify({ number: 1, state: landed ? 'closed' : 'open', merged: landed !== undefined, mergeable: true,
+      base: { ref: 'main', sha: base, repo: repository }, head: { ref: 'feature', sha: head, repo: repository } })
+    if (route.includes('/commits/')) return '{}'
+    return JSON.stringify({ default_branch: 'main' })
+  }
+  const ctx = await core({
+    open: async () => { throw new Error('Unexpected pull request creation') },
+    find: async () => undefined,
+    view: async () => ({ state: landed ? 'MERGED' : 'OPEN', headRefOid: head, number: 1, url: pr, title: 'Checked update' }),
+  }, github, undefined, true)
+  try {
+    const task = setup(ctx, false).task('Checked update')
+    const scope = 'project:' + task.projectId
+    ctx.projects.setFolder(task.projectId, repo)
+    ctx.projects.setAccess(task.projectId, 'full')
+    const merger = ctx.nodes.self().id
+    ctx.projects.setMerger(task.projectId, { nodeId: merger, agentId: 'merger', name: 'Merger' })
+    const approved = ctx.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', approvedHead: head,
+      pr, branch: 'feature', pushRepo: 'test/runtime' })
+    ctx.projects.recordMerge(approved, { id: 'merge', state: 'ready', head, pr, reason: '', summary: '' })
+    await ctx.work.mergeDecision(task.id, 'merge', true, { kind: 'person' })
+
+    expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ state: 'merged', head, checksPassed: 1, reason: '' })
+    expect(landed).toBeDefined()
+    expect(latest).not.toBe(landed)
+    const rows = ctx.oplog.list(scope, VERIFIED_MAIN_MERGE)
+    expect(rows).toEqual(returnsSha ? [{ id: landed, fields: { evidence: { repository: 'test/runtime', commit: landed, tree, taskId: task.id, pr } } }] : [])
+    ctx.oplog.write(scope, 'project', task.projectId, { repository: { owner: 'test', name: 'runtime', revision: 1 } })
+    const verified = (commit: string) => verifiedMergeTree(ctx, 'https://github.com/test/runtime.git', commit, () => false)
+    expect(verified(landed!)).toBe(returnsSha ? tree : undefined)
+    expect(verified(latest)).toBeUndefined()
+  } finally { await ctx.fiber.dispose() }
 })
 
 it('allows approval while an update waits for the computer', async () => {

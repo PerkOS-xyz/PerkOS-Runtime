@@ -1,11 +1,11 @@
 import { existsSync, realpathSync } from 'node:fs'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
-import { AutoUpdate, runUpdateCommand, settleMs, updateEnabled, updateEnvironment, recoveryScript } from '../src/main/core/auto-update'
+import { AutoUpdate, runUpdateCommand, settleMs, updateEnabled, updateEnvironment, recoveryScript, VERIFIED_MAIN_MERGE, verifiedMergeTree } from '../src/main/core/auto-update'
 import { disks as diskProbe, releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
 import { WorkFolder } from '../src/main/core/work-folder'
 import { CheckLine, checkLine } from '../src/main/core/check-line'
@@ -79,9 +79,10 @@ afterAll(async () => {
   await Promise.all([...repositories.values()].map(({ root }) => rm(root, { recursive: true, force: true })))
 })
 
-type UpdateTiming = Pick<ConstructorParameters<typeof AutoUpdate>[0], 'batchMinutes' | 'settleMs' | 'maxDelayMs' | 'drainMs' | 'retryMs' | 'drainForUpdate' | 'canTakeGap' | 'checkingMerges' | 'turnTaken' | 'lastTurnAt' | 'freeBuilders'>
+type UpdateOptions = ConstructorParameters<typeof AutoUpdate>[0]
+type UpdateTiming = Pick<UpdateOptions, 'batchMinutes' | 'settleMs' | 'maxDelayMs' | 'drainMs' | 'retryMs' | 'drainForUpdate' | 'canTakeGap' | 'checkingMerges' | 'turnTaken' | 'lastTurnAt' | 'freeBuilders'>
 
-async function setup(lockChanged = false, computerBusy?: () => boolean, timingOrBackup: UpdateTiming | ((commit: string) => DatabaseBackup) = { settleMs: 0 }, sparky: Pick<ConstructorParameters<typeof AutoUpdate>[0], 'sparkyInUse' | 'confirmSparkyRestart'> = {}) {
+async function setup(lockChanged = false, computerBusy?: () => boolean, timingOrBackup: UpdateTiming | ((commit: string) => DatabaseBackup) = { settleMs: 0 }, options: Pick<UpdateOptions, 'sparkyInUse' | 'confirmSparkyRestart' | 'verifiedTree' | 'confirmCommit'> = {}) {
   const timing = typeof timingOrBackup === "function" ? { settleMs: 0 } : timingOrBackup
   const backupDatabase = typeof timingOrBackup === "function" ? timingOrBackup : undefined
   const source = repositories.get(lockChanged)!
@@ -105,11 +106,93 @@ async function setup(lockChanged = false, computerBusy?: () => boolean, timingOr
     return ''
   })
   const log = vi.fn()
-  const restart = () => new AutoUpdate({ batchMinutes: 0, ...timing, ...sparky, port: 4317, recoveryLog: join(root, '.git', 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log, backupDatabase })
+  const tree = await git('rev-parse', target + '^{tree}')
+  const restart = (override: Partial<UpdateOptions> = {}) => new AutoUpdate({ batchMinutes: 0, ...timing, verifiedTree: () => tree, ...options, port: 4317, recoveryLog: join(root, '.git', 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log, backupDatabase, ...override })
   const updater = restart()
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
   return { root, old, target, git, updater, restart, run, relaunch, log, busy: () => { busy = true }, idle: () => { busy = false }, fail: () => { failBuild = true } }
 }
+
+async function advanceMain(f: Awaited<ReturnType<typeof setup>>) {
+  // The template origin is shared by the other updater tests.
+  await f.git('remote', 'set-url', 'origin', join(f.root, 'origin.git'))
+  await f.git('checkout', '--detach', f.target)
+  await f.git('commit', '--allow-empty', '-m', 'A later commit with the same tree')
+  const newer = await f.git('rev-parse', 'HEAD')
+  await f.git('push', 'origin', 'HEAD:main')
+  await f.git('checkout', 'main')
+  return newer
+}
+
+it.each(['verified', 'wrong tree', 'later commit', 'wrong author'] as const)('requires exact merge evidence before running update scripts (%s)', async scenario => {
+  const f = await setup(true)
+  const tree = await f.git('rev-parse', f.target + '^{tree}')
+  const recordedTree = scenario === 'wrong tree' ? await f.git('rev-parse', f.old + '^{tree}') : tree
+  const author = scenario === 'wrong author' ? 'builder' : 'merger'
+  const evidence = { repository: 'test/runtime', commit: f.target, tree: recordedTree }
+  const authored = vi.fn((_scope: string, _entity: string, id: string, writer: string) => id === f.target && writer === author ? { evidence } : {})
+  const ctx = {
+    nodes: { self: () => ({ id: 'local' }) },
+    projects: { list: () => [{ id: 'runtime', merger: { nodeId: 'merger' } }],
+      folderOrigin: () => createHash('sha256').update('github.com/test/runtime').digest('hex') },
+    oplog: { authored },
+  } as unknown as Parameters<typeof verifiedMergeTree>[0]
+  const newer = scenario === 'later commit' ? await advanceMain(f) : f.target
+  const confirmCommit = vi.fn().mockResolvedValue(false)
+  const updater = f.restart({ verifiedTree: commit => verifiedMergeTree(ctx, 'git@github.com:Test/Runtime.git', commit, id => id === 'merger'), confirmCommit })
+
+  await updater.check(true)
+  expect(authored).toHaveBeenCalledWith('project:runtime', VERIFIED_MAIN_MERGE, newer, 'merger')
+  expect(confirmCommit).not.toHaveBeenCalled()
+  if (scenario === 'verified') {
+    expect(await f.git('rev-parse', 'HEAD')).toBe(f.target)
+    expect(f.run).toHaveBeenCalledWith(expect.any(String), 'npm', ['install'])
+    expect(f.relaunch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target: f.target }))
+  } else {
+    expect(await updater.requestUpdate()).toBe('unavailable')
+    expect(await updater.requestIdleUpdate()).toEqual({ answer: 'unavailable' })
+    expect(confirmCommit).not.toHaveBeenCalled()
+    expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
+    expect(f.run.mock.calls.some(([, command]) => command === 'npm')).toBe(false)
+    expect(f.relaunch).not.toHaveBeenCalled()
+  }
+})
+
+it.each([false, true])('uses a window approval for the exact commit of a legacy merge (main advances: %s)', async advances => {
+  const f = await setup(true)
+  const confirmCommit = vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false)
+  const updater = f.restart({ verifiedTree: undefined, confirmCommit })
+  f.busy()
+  await updater.check(true)
+  expect(updater.updating).toBe(false)
+  expect(confirmCommit).not.toHaveBeenCalled()
+  await updater.updateNow()
+  expect(confirmCommit).toHaveBeenCalledExactlyOnceWith(f.target)
+  expect(f.relaunch).not.toHaveBeenCalled()
+
+  const latest = advances ? await advanceMain(f) : f.target
+  f.idle()
+  await updater.check(true, true)
+  expect(await f.git('rev-parse', 'HEAD')).toBe(advances ? f.old : f.target)
+  if (advances) {
+    await updater.updateNow()
+    expect(confirmCommit.mock.calls).toEqual([[f.target], [latest]])
+    expect(f.run.mock.calls.some(([, command]) => command === 'npm')).toBe(false)
+    expect(f.relaunch).not.toHaveBeenCalled()
+  } else expect(f.relaunch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target: f.target }))
+})
+
+it('checks the build checkout still holds the selected commit before running scripts', async () => {
+  const f = await setup(true)
+  const run = f.run.getMockImplementation()!
+  f.run.mockImplementation((cwd, command, args) => command === 'git' && cwd !== f.root && args.join(' ') === 'rev-parse HEAD'
+    ? Promise.resolve(f.old) : run(cwd, command, args))
+
+  await f.updater.check(true)
+  expect(f.updater.status.updateError).toContain('The update checkout does not contain the selected commit.')
+  expect(f.run.mock.calls.some(([, command]) => command === 'npm')).toBe(false)
+  expect(f.relaunch).not.toHaveBeenCalled()
+})
 
 it('waits for saved Sparky drafts and an active answer to both clear', async () => {
   let answering = true
@@ -214,20 +297,24 @@ async function policySetup(current = 'old', relaunched = false, timing = { settl
   const root = await mkdtemp(join(tmpdir(), 'perkos-update-policy-'))
   folders.push(root)
   let target = 'target-commit'
-  const run = vi.fn(async (_cwd: string, command: string, args: string[]) => {
+  let built = ''
+  const run = vi.fn(async (cwd: string, command: string, args: string[]) => {
     if (command === 'npm' && args.join(' ') === 'run build') throw new Error('compiler failed')
     if (command === 'git') {
       switch (args[0]) {
         case 'branch': return 'main'
         case 'status': return ''
         case 'fetch': return ''
-        case 'ls-remote': return 'ref: refs/heads/main\tHEAD'
-        case 'rev-parse': return args[1] === 'HEAD' ? current : args[1] === '--is-shallow-repository' ? 'false' : target
+        case 'ls-remote': return `ref: refs/heads/main\tHEAD\n${target}\tHEAD`
+        case 'rev-parse': return args[1] === 'HEAD' ? (cwd === root ? current : built) : args[1] === '--is-shallow-repository' ? 'false'
+          : args[1]?.endsWith('^{tree}') ? args[1].slice(0, -7) : target
         case 'rev-list': return '1234'
         case 'log': return ''
         case 'merge-base': return ''
         case 'diff': return ''
-        case 'pull': return ''
+        case 'pull':
+          built = args[3]!
+          return ''
         case 'worktree':
           if (args[1] === 'add' && args[3]) await mkdir(args[3])
           else if (args[1] !== 'remove') throw new Error(`Unexpected worktree command: ${args}`)
@@ -239,7 +326,7 @@ async function policySetup(current = 'old', relaunched = false, timing = { settl
   const log = vi.fn()
   const relaunch = vi.fn()
   const published = vi.fn()
-  const updater: AutoUpdate = new AutoUpdate({ root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, batchMinutes: 0, ...timing, relaunched, busy, changed: () => published({ ...updater.status }), relaunch, run, log, ...options })
+  const updater: AutoUpdate = new AutoUpdate({ root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, batchMinutes: 0, ...timing, relaunched, busy, changed: () => published({ ...updater.status }), relaunch, run, log, verifiedTree: commit => commit, ...options })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
   return { root, updater, run, log, relaunch, published, newer: (tip = 'newer-commit') => { target = tip; return target } }
 }

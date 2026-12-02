@@ -8,7 +8,7 @@ import { BY_ITSELF } from '../../shared/initiator'
 import { sensitiveMergeApproval, DEFAULT_CHECK_MINUTES, MAX_CHECK_MINUTES, legacyPersonSendBack, taskReviewNotes } from '../../shared/review'
 import { buildSuiteMinutes, checkBudget, checkLoad, findCheckComputer, MAX_PROOF_PATCH_BYTES, peerMayCheck, recentSuiteTimes, typicalCheckTime, untilStopped, type MergeCheckComputer, type MergeCheckInput, type PeerCheckResult } from './merge-check-computer'
 import { MERGE_TRAIN_MAX, type MergeTrainCandidate, type MergeTrainCheck } from './merge-group'
-import type { UpdateRelaunch } from './auto-update'
+import { VERIFIED_MAIN_MERGE, type UpdateRelaunch } from './auto-update'
 import { connectionDrop, connectionRetryNotice, CONNECTION_RETRY_MS, CONNECTION_TRIES, type ConnectionDrop } from '../../shared/runtime-exits'
 import { CLEANUP_DECISION, isFolderWait, readBoardPass, type BoardPass, type PassWrite, type ProjectBoard, type WorkRecord } from './projects'
 import { listenBoard } from './board-queue'
@@ -2879,6 +2879,14 @@ export class Work extends Service {
     return {
       checkCache: this.checkCache,
       mainTestCountDir: this.dataDir && join(this.dataDir, 'main-test-counts'),
+      verifiedMain: evidence => {
+        if (this.gone() || this.ctx.projects.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) return
+        try {
+          this.ctx.oplog.write(projectScope(task.projectId), VERIFIED_MAIN_MERGE, evidence.commit, {
+            evidence: { ...evidence, taskId: task.id, pr: task.pr },
+          })
+        } catch (error) { this.caught('work.merge_check', 'work.ts record verified main merge', undefined, { taskId: task.id })(error) }
+      },
       checkTurn: {
         code: task.code ?? task.id, kind: 'merge', signal: controller.signal, log: this.ctx.get('log'), fields: about,
         canStart: () => this.workFolderReady(checkout),

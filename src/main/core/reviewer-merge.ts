@@ -635,6 +635,7 @@ export interface MergeOptions {
   attemptFinished?: (result: MergeAttempt) => void
   /** Passing project checks for a successful merge, including verified reuse. */
   checksMerged?: (passed: number) => void
+  verifiedMain?: (evidence: { repository: string; commit: string; tree: string }) => void
   checkTurn?: CheckTurn
   checkPressure?: () => string | undefined
   /** Wait for an idle check line when resuming a delayed retry. */
@@ -2006,6 +2007,19 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         mergedTree = await command(['rev-parse', actual + '^{tree}'], folder, true, activeSignal)
       } catch (error) {
         readError = String(error)
+      }
+      const landed = checkedCommit ?? mergeCommit
+      if (options.verifiedMain && project.merger?.nodeId === nodeId && baseName === 'main' && landed && (!reuseGroup || groupTree === tree)) {
+        let landedTree = actual === landed ? mergedTree : undefined
+        if (actual !== landed) {
+          try {
+            await command(['fetch', 'origin', landed], folder, true, activeSignal)
+            landedTree = await command(['rev-parse', landed + '^{tree}'], folder, true, activeSignal)
+          } catch (error) {
+            log?.error('work.merge_check', 'reviewer-merge.ts read landed commit for update evidence', error, { ...fields, expected: true })
+          }
+        }
+        if (landedTree === tree) options.verifiedMain({ repository: repo.toLowerCase(), commit: landed, tree })
       }
       // Each train update lands one prefix of the checked chain, whose tree is the single merge tree.
       if (testedHeads) {
