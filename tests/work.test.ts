@@ -19,6 +19,8 @@ import { Coordinator } from '../src/main/core/coordinator'
 import { Roster } from '../src/main/core/roster'
 import { Projects } from '../src/main/core/projects'
 import { ProjectChat } from '../src/main/core/project-chat'
+import { Engine } from '../src/main/core/engine'
+import * as sanitization from '../src/main/core/knowledge-sanitize'
 import { Log } from '../src/main/core/log'
 import { Knowledge } from '../src/main/core/knowledge'
 import { knowledgeRouteClass } from '../src/main/core/knowledge-privacy'
@@ -149,6 +151,112 @@ function setup(ctx: Context, checkout = true): { scout: string; task: (name: str
   if (checkout) ctx.projects.setFolder(project.id, testCheckout(dataDir))
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
+
+describe('knowledge placeholder writes', () => {
+  const contact = 'quasar-contact@example.test'
+  const token = '[EMAIL_1]'
+  let ctx: Context
+  let restoreMocks: () => void
+
+  beforeEach(async () => {
+    ctx = await core()
+    await ctx.plugin(Knowledge, { dir: join(temp, 'knowledge') })
+    const note = ctx.knowledge.write('global', { title: 'Quasar contact', body: 'The Quasar contact is ' + contact })
+    ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'trusted')
+    const status = await fake.status()
+    const online = vi.spyOn(fake, 'status').mockResolvedValue({ ...status, local: false, routeClass: 'own-vendor' })
+    const create = sanitization.knowledgeSanitizer
+    const enable = vi.spyOn(sanitization, 'knowledgeSanitizer').mockImplementation(route => create(route, true))
+    restoreMocks = () => {
+      enable.mockRestore()
+      online.mockRestore()
+    }
+  })
+
+  afterEach(async () => {
+    restoreMocks?.()
+    await ctx.fiber.dispose()
+  })
+
+  it.each([true, false])('holds the build before review after a placeholder write (checkout: %s)', async checkout => {
+    const item = setup(ctx, checkout).task('Update Quasar contact')
+    if (!checkout) {
+      const folder = join(temp, 'plain')
+      mkdirSync(folder)
+      ctx.projects.setFolder(item.projectId, folder)
+    }
+    let draft = ''
+    reply = async function* (request) {
+      expect(request.messages.at(-1)?.content).toContain('The Quasar contact is ' + token)
+      expect(request.messages.at(-1)?.content).toContain('Keep them out of files.')
+      draft = join(request.workspace!.folder, 'contact.txt')
+      writeFileSync(draft, token)
+      if (!checkout) throw new Error('The runtime stopped after editing.')
+      yield 'Updated the contact file.'
+    }
+    ctx.work.start(item.id)
+    await until(() => draft !== '' && ctx.work.states().length === 0)
+
+    const finished = ctx.projects.task(item.id)
+    expect(finished).toMatchObject({
+      status: 'Backlog', dispatchState: 'held',
+      error: expect.stringContaining('wrote knowledge placeholders into "contact.txt"'),
+    })
+    expect(finished?.error).not.toContain(contact)
+    expect(readFileSync(draft, 'utf8')).toBe(token)
+  })
+
+  it('warns about a changed oversized file without holding the build', async () => {
+    const item = setup(ctx, false).task('Update Quasar contact')
+    const folder = join(temp, 'plain')
+    mkdirSync(folder)
+    ctx.projects.setFolder(item.projectId, folder)
+    const say = vi.spyOn(ctx.work as unknown as { say(task: Task, notice: string): void }, 'say')
+    reply = async function* (request) {
+      const file = await fsPromises.open(join(request.workspace!.folder, 'large.bin'), 'w')
+      try { await file.truncate(4 * 1024 * 1024 + 1) } finally { await file.close() }
+      yield 'Updated a file.'
+    }
+
+    ctx.work.start(item.id)
+    await until(() => ctx.projects.task(item.id)?.status === 'Review')
+    expect(say).toHaveBeenCalledWith(expect.objectContaining({ id: item.id }),
+      expect.stringContaining('could not check every changed workspace file'))
+  })
+
+  it.each([false, true])('reports the write in a folder chat (engine: %s)', async useEngine => {
+    const { scout } = setup(ctx, false)
+    const folder = join(temp, 'chat-folder')
+    mkdirSync(folder)
+    await ctx.chats.setFolder(scout, folder)
+    const draft = join(folder, 'contact.txt')
+    const text = 'The contact is ' + token
+    if (useEngine) {
+      await ctx.plugin(Engine, { dataDir })
+      vi.spyOn(ctx.engine, 'serves').mockReturnValue(true)
+      vi.spyOn(ctx.engine, 'turn').mockImplementation(async turn => {
+        expect(turn.persona).toContain('The Quasar contact is ' + token)
+        writeFileSync(draft, token)
+        turn.onText(text)
+        throw new Error('The runtime stopped after editing.')
+      })
+    } else {
+      reply = async function* (request) {
+        expect(request.bot.instructions).toContain('The Quasar contact is ' + token)
+        writeFileSync(draft, token)
+        yield text
+      }
+    }
+    const events = vi.fn()
+    ctx.on('turn/event', events)
+    const { turnId } = ctx.chats.send(scout, 'What is the Quasar contact?')
+    await until(() => ctx.chats.history(scout).at(-1)?.role === 'assistant')
+    const message = ctx.chats.history(scout).at(-1)
+    expect(message?.content).toContain('The contact is ' + contact + '\n\nThe agent wrote knowledge placeholders into "contact.txt"')
+    expect(events).toHaveBeenCalledWith(expect.objectContaining({ type: 'turn/done', turnId, message }))
+    expect(readFileSync(draft, 'utf8')).toBe(token)
+  })
+})
 
 it('changes the work folder while idle and resumes a held build when its disk returns', async () => {
   const ctx = await core()

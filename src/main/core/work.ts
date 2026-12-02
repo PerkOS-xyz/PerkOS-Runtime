@@ -8234,6 +8234,16 @@ export class Work extends Service {
       run.chatId = workspace.chatId = buildChatId(taskId, projectOnlyKnowledge, privacyKey === undefined ? undefined : `${project.orgId}-${privacyKey}`)
       const knowledge = vault?.relevant(`${task.name}\n${task.prompt}`, project.id, undefined, projectOnlyKnowledge, canRead, sanitizer)
       const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: promptTask, agent, reviewBudget, knowledge, rules: vault?.rules(project.id, canRead, sanitizer), shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
+      const fileInstruction = sanitizer?.fileInstruction()
+      if (fileInstruction) context.push({ name: 'Knowledge placeholder instructions', priority: 0, required: true, text: fileInstruction })
+      const checkPlaceholderWrites = sanitizer === undefined ? undefined : await sanitizer.watchFiles(folder, run.controller.signal)
+      if (checkPlaceholderWrites !== undefined) {
+        if (this.gone() || run.restart !== undefined) return
+        run.controller.signal.throwIfAborted()
+        const active = this.ctx.projects.task(taskId)
+        if (active?.status !== 'In progress' || active.agentId !== agent.id || active.attempt?.runId !== attempt.runId
+          || !this.ctx.projects.owns(active)) return
+      }
       const included = new Set((promptTask.notes ?? []).filter(note => note.state === 'queued').map(note => note.id))
       const taskNamesCommand = (command: string) => [promptTask.prompt, promptTask.acceptance].some(text => text?.includes(command))
       let ran = false
@@ -8246,7 +8256,7 @@ export class Work extends Service {
       const signal = AbortSignal.any([stop, deadline.signal])
       try {
         // Release the builder slot even if the runtime leaves its stream open after a timeout.
-        answer = await deadline.wait(this.ask(agent, context.map(part => part.text).join('\n\n'), signal, delta => {
+        const outcome = await deadline.wait(this.ask(agent, context.map(part => part.text).join('\n\n'), signal, delta => {
           if (!refusedEdit) run.state.text += delta
           this.movement(run, run.state.activity ?? THINKING)
           this.push(false)
@@ -8272,7 +8282,24 @@ export class Work extends Service {
           }
           else proofIssues.set(command, { command, reason })
           return false
-        }, seatTools, deadline))
+        }, seatTools, deadline)).then(answer => ({ answer }), error => ({ error }))
+        const notice = checkPlaceholderWrites === undefined ? undefined : await checkPlaceholderWrites()
+        if (notice !== undefined && !this.gone() && run.restart === undefined) {
+          const current = this.ctx.projects.task(taskId)
+          if (current?.status === 'In progress' && current.attempt?.runId === attempt.runId
+            && current.agentId === agent.id && this.ctx.projects.owns(current)) {
+            if (notice.found) {
+              this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'held', error: notice.text,
+                ...('answer' in outcome && outcome.answer.trim() ? { result: outcome.answer.trim() } : {}) })
+              this.say(current, notice.text)
+              onFailure()
+              return
+            }
+            this.say(current, notice.text)
+          }
+        }
+        if ('error' in outcome) throw outcome.error
+        answer = outcome.answer
       } catch (error) {
         if (deadline.kind !== undefined && !stop.aborted) {
           const timeout: Error = deadline.signal.reason
