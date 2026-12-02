@@ -228,7 +228,8 @@ export class RouterHand extends Service {
       if (task.agentId !== undefined || to.agentId !== undefined) return refuse('placement must have no agent')
       if (task.status !== 'Backlog' || task.dispatchState !== undefined) return refuse('not waiting in Backlog')
       if (!work.canRebalance(task)) return refuse('task cannot be placed')
-      projects.reassign(taskId, { ownerNode: to.ownerNode, ownerName: to.ownerName, placement: null })
+      const assigned = projects.reassign(taskId, { ownerNode: to.ownerNode, ownerName: to.ownerName, placement: null })
+      if (assigned.ownerNode !== to.ownerNode || assigned.placement !== undefined) return refuse('ownership authority is unavailable')
       return { moved: true }
     }
     if (project?.autoRun !== true) return refuse('board does not run on its own')
@@ -278,12 +279,15 @@ export class RouterHand extends Service {
       at, from: task.ownerNode ?? '', fromName, to: to.ownerNode, toName: to.ownerName,
       ...(agentName === undefined ? {} : { agentName }), rule: why.rule, text: why.text,
     }
-    projects.reassign(taskId, {
+    const assigned = projects.reassign(taskId, {
       ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName,
       rebalanceNotice: ownerless ? `Assigned to ${where}: ${why.text}` : `Moved from ${fromName} to ${where}: ${why.text}`,
       route: { moves: (route?.moves ?? 0) + 1, at, runtime, last: [...(route?.last ?? []), move].slice(-3) },
       ...(expired || queued ? { recoverStarted: true } : {}),
     })
+    if (assigned.ownerNode !== to.ownerNode || assigned.agentId !== to.agentId || assigned.route?.moves !== (route?.moves ?? 0) + 1) {
+      return refuse('ownership authority is unavailable')
+    }
     journalHandover(this.ctx, taskId, task, to.ownerNode, why.rule, why.text, true)
     return { moved: true }
   }

@@ -1120,6 +1120,7 @@ describe('shared data between two nodes', () => {
     home.ctx.projects.adopt({ id: board.id, name: board.name })
     const waiting = laptop.ctx.projects.createTask({ projectId: board.id, name: 'Waiting task', ownerNode: laptop.ctx.nodes.self().id })
     const scope = 'project:' + board.id
+    laptop.ctx.oplog.write(scope, 'project', board.id, { routingOrder: [homeId] }, 'window')
     await laptop.ctx.oplogSync.sync(homeId, [scope])
     expect(home.ctx.projects.task(waiting.id)?.ownerNode).toBe(laptop.ctx.nodes.self().id)
     home.ctx.projects.reassign(waiting.id, { ownerNode: homeId, ownerName: 'Home' })
