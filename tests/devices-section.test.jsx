@@ -145,6 +145,50 @@ it('edits and ends a linked computer’s written permission', async () => {
   }
 })
 
+it('lists the plain port and shows pending, retry, and late completion on the encrypted port', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const devices = [
+    { id: 'studio', name: 'Studio', computer: true, encrypted: false, pairedAt: 1, online: true },
+    { id: 'mini', name: 'Mini', computer: true, encrypted: true, pairedAt: 1, online: true },
+  ]
+  const status = { enabled: false, urls: [], devices }
+  const withRenewal = renewal => ({ ...status, devices: [devices[0], { ...devices[1], renewal }] })
+  const renewal = vi.fn(async () => withRenewal('pending'))
+  const listeners = new Set()
+  window.perkos = {
+    remote: { status: async () => status, renewLink: renewal },
+    onEvent: listener => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+  }
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(<DevicesSection />))
+    const [plain, secure] = container.querySelectorAll('.devices-list > li')
+    expect(plain.textContent).toContain('Still using the plain port. Update Studio to connect securely.')
+    const renewButton = row => [...row.querySelectorAll('button')].find(button => button.textContent === 'Renew this link')
+    expect(renewButton(plain).disabled).toBe(true)
+    expect(secure.textContent).toContain('Encrypted connection')
+    await act(async () => renewButton(secure).click())
+    expect(renewal).toHaveBeenCalledExactlyOnceWith('mini', false)
+    expect(secure.querySelector('[role="status"]').textContent).toContain('Renewal pending.')
+    const retry = [...secure.querySelectorAll('button')].find(button => button.textContent === 'Retry renewal')
+    await act(async () => retry.click())
+    expect(renewal).toHaveBeenLastCalledWith('mini', true)
+    await act(async () => {
+      for (const listener of listeners) listener({ type: 'remote', remote: withRenewal('renewed') })
+    })
+    expect(secure.querySelector('[role="status"]').textContent).toBe('Link renewed.')
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    delete window.perkos
+    vi.unstubAllGlobals()
+  }
+})
+
 it('saves Coordinate (no approvals) for a paired device', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const status = { enabled: false, urls: [], devices: [{ id: 'helper', name: 'Helper', scope: 'act', pairedAt: 1, online: false }] }

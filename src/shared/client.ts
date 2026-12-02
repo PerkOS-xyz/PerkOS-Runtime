@@ -291,6 +291,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       linkRequests: () => call('remote.linkRequests'),
       approveLink: (id, check) => call('remote.approveLink', id, check),
       denyLink: id => call('remote.denyLink', id),
+      renewLink: (id, retry) => call('remote.renewLink', id, retry),
       revoke: deviceId => call('remote.revoke', deviceId),
       setScope: (deviceId, scope) => call('remote.setScope', deviceId, scope),
       setManageAgents: (deviceId, on) => call('remote.setManageAgents', deviceId, on),

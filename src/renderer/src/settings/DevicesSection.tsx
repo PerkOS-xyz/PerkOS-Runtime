@@ -140,6 +140,7 @@ function LendingGrants({ devices, grants, origin }: { devices: DeviceView[]; gra
 export function DevicesSection() {
   const [status, setStatus] = useState<RemoteStatus | undefined>()
   const [error, setError] = useState<string | undefined>()
+  const [renewing, setRenewing] = useState<string | undefined>()
   const [now, setNow] = useState(Date.now)
 
   useEffect(() => {
@@ -169,6 +170,11 @@ export function DevicesSection() {
   const run = (action: () => Promise<RemoteStatus>): void => {
     setError(undefined)
     action().then(setStatus, (failure: unknown) => setError(failure instanceof Error ? failure.message : String(failure)))
+  }
+
+  const renewLink = (id: string, retry: boolean): void => {
+    setRenewing(id)
+    run(() => window.perkos.remote.renewLink(id, retry).finally(() => setRenewing(undefined)))
   }
 
   if (status === undefined) {
@@ -262,7 +268,13 @@ export function DevicesSection() {
                   <span>Linked {new Date(device.pairedAt).toLocaleString()} · {device.invitationId !== undefined
                     ? <>Invitation <code>{device.invitationId}</code></> : device.linkedByAccount ? 'Same account' : 'Invitation unavailable'}</span>
                   <span>Last seen {device.lastSeenAt === undefined ? (device.online ? 'just now' : 'unavailable') : ago(device.lastSeenAt)}</span>
-                  <span>{encryptionLine(device)}</span>
+                  <span>{device.encrypted === false ? `Still using the plain port. Update ${device.name} to connect securely.` : encryptionLine(device)}</span>
+                  <div className="link-permission-actions">
+                    <button type="button" className="ghost" disabled={renewing !== undefined || !device.online || device.encrypted !== true}
+                      onClick={() => renewLink(device.id, device.renewal === 'pending')}>{renewing === device.id ? 'Renewing…' : device.renewal === 'pending' ? 'Retry renewal' : 'Renew this link'}</button>
+                  </div>
+                  {device.renewal === 'pending' && <span role="status">Renewal pending. It will resume when this computer reconnects.</span>}
+                  {device.renewal === 'renewed' && <span role="status">Link renewed.</span>}
                 </> : <span>{device.online ? 'Connected now' : `Last seen ${ago(device.lastSeenAt)}`} · paired {new Date(device.pairedAt).toLocaleDateString()}</span>}
                 {!device.computer && device.fingerprint !== undefined && <span>Linked fingerprint <code>{device.fingerprint}</code></span>}
                 {device.problem !== undefined && <span role="alert">{device.problem}</span>}

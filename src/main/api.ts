@@ -2545,6 +2545,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'remote.linkRequests': () => remoteOf(host).linkRequests(),
     'remote.approveLink': (id, check) => remoteOf(host).approveLink(text(id, 'request'), text(check, 'check number'), true),
     'remote.denyLink': id => remoteOf(host).denyLink(text(id, 'request')),
+    'remote.renewLink': (id, retry) => remoteOf(host).renewLink(text(id, 'device'), retry === true),
     'remote.revoke': deviceId => remoteOf(host).revoke(text(deviceId, 'device')),
     'remote.setScope': (deviceId, scope) => {
       if (scope !== 'view' && scope !== 'act' && scope !== 'coordinate') throw new Error('A device can look, look and act, or coordinate without approvals.')

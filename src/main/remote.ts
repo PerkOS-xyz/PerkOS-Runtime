@@ -29,7 +29,7 @@ import { agentPermissions, type AgentPairing, type AgentPermission, type Connect
 import { type Asking, askingOf, sayable } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler, LINKED_SEND_BACK, WORK_CALLS, WORK_PERMISSION } from './api'
 import type { NotPeer, Peer } from './core/account'
-import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey, takeEncryptionKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey, renewedLinkKey, takeEncryptionKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
 import { encryptedPort, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
@@ -48,7 +48,7 @@ import { forOthers, forwardEvents, NOT_TO_LINKED_COMPUTERS } from './events'
 import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, REACH_NEEDS_WINDOW, taskInPermission, versionForLink, type LinkReachChange } from './link-permission'
 import type {} from './plugins/node-load'
 import { QuestionQueue, type LinkReachRequest } from './reach-confirm'
-import { linkedReachProgress } from './core/node-link'
+import { LINK_RENEW_CALL, LINK_RENEW_HEADER, LINK_RENEW_VERSION, linkedReachProgress } from './core/node-link'
 import type { AllowWriter } from './core/projects'
 import { projectScope, scopeProject } from './core/board'
 import { allowsOplogPull } from './core/oplog-sync'
@@ -129,8 +129,9 @@ export function snapshotKey(event: CoreEvent): string | undefined {
 }
 /** A tick to every device this often; a device that hears nothing for longer knows its socket died. */
 const TICK_MS = 10_000
+const RENEW_WAIT_MS = 25_000
 type WatchedSocket = WebSocket & {
-  deviceId?: string; pingAt?: number; tls?: boolean
+  deviceId?: string; pingAt?: number; tls?: boolean; renewable?: boolean
   lendingPeer?: { holder: string; network?: ReturnType<typeof linkNetwork> }
 }
 type BoardPosition = { epoch: string; revision: number }
@@ -156,6 +157,11 @@ interface Device {
   id: string
   name: string
   tokenHash: string
+  /** The grant survives changes to its credentials. */
+  grant?: string
+  linkKey?: PublicJwk
+  /** A window-approved attempt, kept until the holder proves the issued credentials. */
+  pendingRenewal?: { challenge: string; issued?: { tokenHash: string; key: PublicJwk } }
   pairedAt: number
   invitationId?: string
   mcp?: boolean
@@ -184,11 +190,7 @@ interface Device {
   /** Set for a computer let in with no code, by the account: its id there, and when the account's list last had it. */
   account?: ByAccount
   proofRequired?: true
-  /**
-   * The public key of a linked computer. The link's token alone no longer opens a
-   * connection for it: each time it asks for one it signs the asking with this key, which stays in its keychain.
-   * A token copied from it is of no use on another machine.
-   */
+  /** The linked computer's identity key. It also proves admission until the link gets its own key. */
   key?: PublicJwk
   encryptionKey?: EncryptionPublicJwk
   /** The encryption key came from an older computer, with no signature: only the pinned link vouches for it. */
@@ -198,6 +200,9 @@ interface Device {
   tlsRequired?: true
   encrypted?: true
 }
+
+const deviceGrant = (device: Device): string => device.grant ?? grantId(device.tokenHash)
+type RenewalWait = { challenge: string; finish: (error?: Error) => void }
 
 /** How far the clock of a computer that proves its key may be from this one's. */
 const PROOF_SKEW_MS = 120_000
@@ -309,6 +314,7 @@ export class RemoteAccess {
   private linkAsks: number[] = []
   /** Tickets not used yet, by their hash: each opens one connection for its device, once. */
   private readonly tickets = new Map<string, { deviceId: string; expiresAt: number; tls: boolean; key?: PublicJwk }>()
+  private readonly renewalWaits = new Map<string, RenewalWait>()
   /** Computers just admitted for another owned computer, not connected yet: only these can be taken back. */
   private readonly freshOwned = new Set<string>()
   /**
@@ -1168,6 +1174,7 @@ export class RemoteAccess {
           computer: true, permission: device.permission,
           invitationId: device.invitationId, linkedByAccount: device.account !== undefined,
           encrypted: device.encrypted ?? (device.tlsRequired === true || device.lastSeenAt === undefined ? undefined : false),
+          renewal: device.pendingRenewal !== undefined ? 'pending' : device.linkKey !== undefined ? 'renewed' : undefined,
         }),
         ...(device.nodeId === undefined && device.scope === 'coordinate' && device.manageAgents === true ? { manageAgents: true } : {}),
         ...(device.nodeId === undefined && device.scope === 'coordinate' && device.removeProjects === true ? { removeProjects: true } : {}),
@@ -1406,10 +1413,98 @@ export class RemoteAccess {
     const device = this.devices().find(each => each.id === deviceId)
     const nodes = this.ctx.get('nodes')
     if (device?.nodeId !== undefined && nodes?.key !== undefined) {
-      const note = this.linkEnds.keep(nodes.key, { from: nodes.self().id, to: device.nodeId, grant: grantId(device.tokenHash) })
+      const note = this.linkEnds.keep(nodes.key, { from: nodes.self().id, to: device.nodeId, grant: deviceGrant(device) })
       return this.removeDevice(deviceId, note.proof, keepIntroduction)
     }
     return this.removeDevice(deviceId, undefined, keepIntroduction)
+  }
+
+  /** Start a renewal from this computer's window, over the existing pinned link. */
+  async renewLink(deviceId: string, retry = false): Promise<RemoteStatus> {
+    const devices = this.devices()
+    const device = devices.find(each => each.id === deviceId)
+    if (device?.nodeId === undefined || this.unconfirmed(device)) throw new Error('That computer has no active link.')
+    // A retry from a window that has not seen the cutoff yet must not start another attempt.
+    if (retry && device.pendingRenewal === undefined) return this.status()
+    if (this.renewalWaits.has(deviceId)) return this.status()
+    const socket = [...this.sockets.clients].find(client => {
+      const watched = client as WatchedSocket
+      return watched.deviceId === deviceId && watched.renewable === true && client.readyState === client.OPEN
+    })
+    if (socket === undefined) {
+      if (device.pendingRenewal !== undefined) return this.status()
+      throw new Error('Connect the other computer over the encrypted port and update it to renew this link.')
+    }
+    const pending = device.pendingRenewal ?? { challenge: randomBytes(24).toString('base64url') }
+    const { challenge } = pending
+    if (device.pendingRenewal === undefined) {
+      writeJson(this.devicesFile, devices.map(each => each.id === deviceId ? { ...each, pendingRenewal: pending } : each))
+    }
+    await new Promise<void>((resolve, reject) => {
+      const finish = (error?: Error): void => {
+        clearTimeout(timeout)
+        this.renewalWaits.delete(deviceId)
+        if (error === undefined) resolve()
+        else reject(error)
+      }
+      // The window can stop waiting while the holder is still saving the credentials.
+      const timeout = setTimeout(finish, RENEW_WAIT_MS).unref()
+      this.renewalWaits.set(deviceId, { challenge, finish })
+      socket.send(JSON.stringify({ renewLink: challenge }), error => {
+        if (error && this.renewalWaits.get(deviceId)?.finish === finish) finish()
+      })
+      this.changed()
+    })
+    return this.status()
+  }
+
+  private issueRenewal(deviceId: string, socket: WebSocket, values: unknown[]): { token: string } {
+    const [challenge, offered, proof] = values
+    const devices = this.devices()
+    const device = devices.find(each => each.id === deviceId)
+    const pending = device?.pendingRenewal
+    if (device?.nodeId === undefined || pending === undefined || pending.challenge !== challenge || this.unconfirmed(device)
+      || (socket as WatchedSocket).renewable !== true || socket.readyState !== socket.OPEN) {
+      throw new Error('There is no matching link renewal.')
+    }
+    const current = device.linkKey ?? device.key
+    const nodes = this.ctx.get('nodes')
+    const issuer = nodes?.key
+    if (nodes === undefined || issuer === undefined) throw new Error('This computer could not read its link key.')
+    const key = current === undefined ? undefined : renewedLinkKey(offered, proof, current, pending.challenge, nodes.self().id)
+    if (key === undefined) {
+      const error = new Error('The new key must be signed by the current link key.')
+      if (pending.issued === undefined) {
+        writeJson(this.devicesFile, devices.map(each => each.id === deviceId ? { ...each, pendingRenewal: undefined } : each))
+        this.renewalWaits.get(deviceId)?.finish(error)
+        this.changed()
+      }
+      throw error
+    }
+    const token = issuer.renewalToken(deviceId, pending.challenge, key)
+    const tokenHash = hash(token)
+    if (pending.issued !== undefined) {
+      if (pending.issued.tokenHash !== tokenHash || thumbprintOf(pending.issued.key) !== thumbprintOf(key)) {
+        throw new Error('This link renewal already has a replacement key.')
+      }
+      return { token }
+    }
+    writeJson(this.devicesFile, devices.map(each => each.id === deviceId ? {
+      ...each, pendingRenewal: { ...pending, issued: { tokenHash, key } },
+    } : each))
+    return { token }
+  }
+
+  private activateRenewal(device: Device, next: { tokenHash: string; key: PublicJwk }): void {
+    writeJson(this.devicesFile, this.devices().map(each => each.id === device.id ? {
+      ...each, pendingRenewal: undefined, grant: deviceGrant(device), tokenHash: next.tokenHash, linkKey: next.key, tlsRequired: true,
+    } : each))
+    for (const [key, ticket] of this.tickets) if (ticket.deviceId === device.id) this.tickets.delete(key)
+    for (const client of this.sockets.clients) {
+      if ((client as WatchedSocket).deviceId === device.id) this.terminate(client, 'session-restarted')
+    }
+    this.renewalWaits.get(device.id)?.finish()
+    this.changed()
   }
 
   /**
@@ -1488,6 +1583,7 @@ export class RemoteAccess {
     const grant = removed?.permission
     if (removed?.nodeId !== undefined && removed.key !== undefined) this.lending.endLink(removed.key, 'lent')
     writeJson(this.devicesFile, devices.filter(device => device.id !== deviceId))
+    this.renewalWaits.get(deviceId)?.finish(new Error('The link ended before it could be renewed.'))
     if (removed?.nodeId !== undefined) {
       this.ctx.get('nodes')?.forgetJoin(removed.nodeId)
       if (!keepIntroduction) this.forgetIntroduction(removed.key)
@@ -1650,10 +1746,10 @@ export class RemoteAccess {
     const ended = new Set(this.linkEnds.active().map(note => note.grant))
     if (ended.size > 0) {
       const devices = this.devices()
-      const remaining = devices.filter(device => !ended.has(grantId(device.tokenHash)))
+      const remaining = devices.filter(device => !ended.has(deviceGrant(device)))
       if (remaining.length !== devices.length) {
         for (const device of devices) {
-          if (device.nodeId !== undefined && device.key !== undefined && ended.has(grantId(device.tokenHash))) this.lending.endLink(device.key, 'lent')
+          if (device.nodeId !== undefined && device.key !== undefined && ended.has(deviceGrant(device))) this.lending.endLink(device.key, 'lent')
         }
         writeJson(this.devicesFile, remaining)
       }
@@ -1697,6 +1793,7 @@ export class RemoteAccess {
           const boardResume = request.headers[BOARD_RESUME_HEADER] === '1'
           const lendingGrants = request.headers[LENDING_GRANTS_HEADER] === '1'
           this.sockets.handleUpgrade(request, socket, head, client => {
+            if (tls && key !== undefined && request.headers[LINK_RENEW_HEADER] === LINK_RENEW_VERSION) (client as WatchedSocket).renewable = true
             this.connect(client, deviceId, key, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake, eventChunks, boardResume, lendingGrants, tls, request.socket.remoteAddress)
           })
         })
@@ -1810,6 +1907,7 @@ export class RemoteAccess {
     if (this.ticker !== undefined) clearInterval(this.ticker)
     this.ticker = undefined
     this.tickets.clear()
+    for (const wait of this.renewalWaits.values()) wait.finish()
     for (const client of this.sockets.clients) this.terminate(client, 'stopped')
     for (const [deviceId, session] of this.sessions) {
       if (session.idle !== undefined) clearTimeout(session.idle)
@@ -1827,12 +1925,17 @@ export class RemoteAccess {
     this.servers.clear()
   }
 
-  private deviceOf(token: string | null | undefined): Device | undefined {
+  private deviceOf(token: string | null | undefined, acceptNext = false): Device | undefined {
     if (token === null || token === undefined || token === '') return undefined
     const wanted = Buffer.from(hash(token))
     return this.devices().find(device => {
-      const stored = Buffer.from(device.tokenHash)
-      return stored.length === wanted.length && timingSafeEqual(stored, wanted) && !this.deviceExpired(device)
+      const matches = (hash: string): boolean => {
+        const stored = Buffer.from(hash)
+        return stored.length === wanted.length && timingSafeEqual(stored, wanted)
+      }
+      const issued = device.pendingRenewal?.issued
+      return (matches(device.tokenHash) || (acceptNext && issued !== undefined && matches(issued.tokenHash)))
+        && !this.deviceExpired(device)
     })
   }
 
@@ -1872,7 +1975,7 @@ export class RemoteAccess {
    * @param device - the computer, with the key it showed when it was let in.
    * @param page - the page asked, such as `/ticket`.
    */
-  private proves(request: IncomingMessage, device: Device & { key: PublicJwk }, page: string): boolean {
+  private proves(request: IncomingMessage, device: Device & { key: PublicJwk }, page: string, tokenHash?: string): boolean {
     const header = request.headers['dpop']
     const said = signedBy(typeof header === 'string' ? header : undefined, device.key, 'dpop+jwt')
     if (said === undefined) return false
@@ -1882,6 +1985,7 @@ export class RemoteAccess {
     // them, or someone listening on the network, must not be able to use it here.
     const self = this.ctx.get('nodes')?.self().id
     if (self === undefined || aud !== self) return false
+    if (tokenHash !== undefined && said.ath !== Buffer.from(tokenHash, 'hex').toString('base64url')) return false
     try {
       const target = new URL(htu)
       if (target.pathname !== page || (request.socket instanceof TLSSocket && target.protocol !== 'https:')) return false
@@ -1923,12 +2027,17 @@ export class RemoteAccess {
       return this.ticket(device.id, tls)
     }
     const shown = proofKey(request.headers['dpop'])
-    const expected = device.key
+    const token = this.bearer(request)
+    const issued = device.pendingRenewal?.issued
+    const next = tls && token !== undefined && issued?.tokenHash === hash(token) ? issued : undefined
+    const expected = next?.key ?? device.linkKey ?? device.key
     if (device.proofRequired === true && expected === undefined) return { error: NEEDS_KEY, proof: true }
     const candidate = shown ?? expected
-    const proved = candidate !== undefined && this.proves(request, { ...device, key: candidate }, '/ticket') ? candidate : undefined
-    if (proved !== undefined && this.refusesKey(device, proved)) return { error: KEY_CHANGED, proof: true }
+    const bound = next?.tokenHash ?? (device.linkKey === undefined ? undefined : device.tokenHash)
+    const proved = candidate !== undefined && this.proves(request, { ...device, key: candidate }, '/ticket', bound) ? candidate : undefined
+    if (proved !== undefined && this.refusesKey({ ...device, key: expected }, proved)) return { error: KEY_CHANGED, proof: true }
     if ((tls || this.needsProof(device)) && proved === undefined) return { error: NEEDS_KEY, proof: true }
+    if (next !== undefined) this.activateRenewal(device, next)
     const ticket = this.ticket(device.id, tls, proved)
     const key = this.ctx.get('nodes')?.key
     const nonce = request.headers[TICKET_NONCE]
@@ -1977,8 +2086,8 @@ export class RemoteAccess {
       // The device may have been unpaired or pinned to a key since this ticket was issued.
       const device = this.devices().find(each => each.id === found.deviceId)
       if (device === undefined || this.deviceExpired(device) || this.unconfirmed(device) || (!tls && device.tlsRequired === true)) return undefined
-      if (found.key === undefined ? this.needsProof(device) : this.refusesKey(device, found.key)) return undefined
-      return { deviceId: device.id, reload: false, ...(found.key === undefined ? {} : { key: found.key }) }
+      if (found.key === undefined ? this.needsProof(device) : this.refusesKey({ ...device, key: device.linkKey ?? device.key }, found.key)) return undefined
+      return { deviceId: device.id, reload: false, ...(found.key === undefined ? {} : { key: device.key ?? found.key }) }
     }
     // Links that require a proof come in with a ticket only.
     const sent = this.named(request)
@@ -2372,12 +2481,13 @@ export class RemoteAccess {
     else startBoards(undefined, peer !== undefined)
 
     client.on('message', raw => {
+      if (client.readyState !== client.OPEN) return
       const use = this.deviceUse.get(deviceId)
       if (use !== undefined && Date.now() - use.at >= DEVICE_IDLE_MS) {
         client.close(4401, 'Pairing expired')
         return
       }
-      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; reachProgress?: unknown; boardPositions?: unknown; peerLinkAck?: { at?: unknown; version?: unknown; encryptionKey?: unknown; encryptionKeySignature?: unknown } }
+      let message: { id?: unknown; method?: unknown; args?: unknown; activity?: unknown; as?: unknown; requestId?: unknown; reachProgress?: unknown; boardPositions?: unknown; renewLinkFailed?: unknown; peerLinkAck?: { at?: unknown; version?: unknown; encryptionKey?: unknown; encryptionKeySignature?: unknown } }
       try {
         message = JSON.parse(String(raw)) as typeof message
       } catch {
@@ -2387,6 +2497,11 @@ export class RemoteAccess {
       // Text that is JSON and no message (null, a number, a list) is no call either. Reading a field of it would
       // throw here, where nothing catches it.
       if (typeof message !== 'object' || message === null || Array.isArray(message)) return
+      if (message.renewLinkFailed !== undefined) {
+        const wait = this.renewalWaits.get(deviceId)
+        if (watched.renewable === true && wait !== undefined && wait.challenge === message.renewLinkFailed) wait.finish()
+        return
+      }
       if (resumeTimer !== undefined && Array.isArray(message.boardPositions)) {
         startBoards(boot === this.boot ? readBoardPositions(message.boardPositions) : undefined)
         return
@@ -2406,6 +2521,14 @@ export class RemoteAccess {
       }
       if (typeof id !== 'number' || typeof method !== 'string') return
       const values = fromJson(args)
+      if (method === LINK_RENEW_CALL) {
+        try {
+          send({ id, result: this.issueRenewal(deviceId, client, values) })
+        } catch (error) {
+          send({ id, error: error instanceof Error ? error.message : String(error) })
+        }
+        return
+      }
       if (method === 'link.joined') {
         const accepted = peer !== undefined && this.ctx.nodes.receiveJoin(values[0], values[1])
         send({ id, result: accepted })
@@ -2558,6 +2681,9 @@ export class RemoteAccess {
       this.online.set(deviceId, remaining)
       this.changed()
     })
+    if (watched.renewable === true && linked?.pendingRenewal !== undefined) {
+      send({ renewLink: linked.pendingRenewal.challenge })
+    }
   }
 
   private async receiveSendBack(deviceId: string, requestId: string, args: unknown[], asking: unknown, handler: Handler): Promise<{ error?: string }> {
@@ -2630,16 +2756,23 @@ export class RemoteAccess {
       return
     }
     if (request.method === 'POST' && url.pathname === '/ticket') {
-      const device = this.named(request)
+      const token = this.bearer(request)
+      const device = this.deviceOf(token, tls)
       const headers = { 'content-type': 'application/json', 'cache-control': 'no-store' }
       if (device === undefined) {
-        const token = this.bearer(request)
-        const ended = token === undefined ? undefined : this.linkEnds.active().find(note => note.grant === grantId(hash(token)))
+        const grant = tls ? request.headers[LINK_GRANT] : undefined
+        const tokenGrant = token === undefined ? undefined : grantId(hash(token))
+        const ended = token === undefined ? undefined : this.linkEnds.active().find(note => note.grant === tokenGrant || note.grant === grant)
         response.writeHead(401, { ...headers, ...(ended === undefined ? {} : { [LINK_ENDED]: ended.proof }) }).end(JSON.stringify({ error: 'This device is not paired.' }))
       } else if (this.unconfirmed(device)) response.writeHead(403, headers).end(JSON.stringify({ error: 'This link is paused until the PerkOS Cloud account can be checked.' }))
       else {
-        const admitted = this.admitTicket(request, device)
-        response.writeHead('error' in admitted ? 403 : 200, headers).end(JSON.stringify(admitted))
+        try {
+          const admitted = this.admitTicket(request, device)
+          response.writeHead('error' in admitted ? 403 : 200, headers).end(JSON.stringify(admitted))
+        } catch (error) {
+          this.ctx.get('log')?.error('remote.call', 'remote.ts ticket', error)
+          response.writeHead(500, headers).end(JSON.stringify({ error: 'Could not open the link. Try again.' }))
+        }
       }
       return
     }
@@ -2669,7 +2802,7 @@ export class RemoteAccess {
       response.writeHead(400).end()
       return
     }
-    const device = this.devices().find(each => each.nodeId !== undefined && grantId(each.tokenHash) === grant)
+    const device = this.devices().find(each => each.nodeId !== undefined && deviceGrant(each) === grant)
     const from = device?.nodeId
     const nodes = this.ctx.get('nodes')
     const to = nodes?.self().id

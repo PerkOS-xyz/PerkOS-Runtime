@@ -1,5 +1,6 @@
 import { approvePending, legacyComputer } from './link-fixture'
-import { createHash, generateKeyPairSync } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
+import { EventEmitter } from 'node:events'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
 import { LINK_ACTIONS, type CoreEvent, type LendingGrantDraft, type RuntimeStatus } from '../src/shared/contract'
 import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
@@ -14,8 +15,9 @@ import { execFile } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { networkInterfaces, platform, tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { IncomingMessage, Server } from 'node:http'
+import type { IncomingMessage, Server, ServerResponse } from 'node:http'
 import { get as httpsGet, Server as HttpsServer } from 'node:https'
+import { TLSSocket } from 'node:tls'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
@@ -26,19 +28,19 @@ import { AT_THE_WINDOW, type Asking } from '../src/shared/initiator'
 import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
 import { Log } from '../src/main/core/log'
-import { linkedReachProgress, NodeLink } from '../src/main/core/node-link'
+import { LINK_RENEW_CALL, linkedReachProgress, NodeLink } from '../src/main/core/node-link'
 import { readJson, writeJson } from '../src/main/core/store'
 import { Secrets } from '../src/main/core/secrets'
 import { LINK_FROM_OWNED, LINK_GUEST, Nodes } from '../src/main/core/nodes'
 import { pinnedPost, PinnedLinkAgent } from '../src/main/core/link-tls'
 import { INTRODUCTION_WAITS, IntroductionWaits } from '../src/main/core/link-requests'
 import { NodeKey, thumbprintOf } from '../src/main/core/node-key'
-import { LINK_ENDED } from '../src/main/core/link-ended'
+import { grantId, LINK_ENDED, tokenHash } from '../src/main/core/link-ended'
 import { LENDING_GRANTS_HEADER } from '../src/main/core/lending-grant'
 import { nodeFingerprint } from '../src/shared/key'
 import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS, type LinkReachRequest } from '../src/main/remote'
 import { freePort } from './free-port'
-import { forwardEvents } from '../src/main/events'
+import { forOthers, forwardEvents } from '../src/main/events'
 import { COORDINATOR_CANNOT_APPROVE, createApi, VIEW_ONLY } from '../src/main/api'
 import { confirmReach, type ReachMessage } from '../src/main/reach-confirm'
 import type {} from '../src/main/core/terminals'
@@ -87,6 +89,115 @@ describe('fileBox', () => {
       rmSync(dir, { recursive: true, force: true })
     }
   })
+})
+
+it('keeps one renewal through timeout and restart, then cuts off old credentials', async () => {
+  class LinkWire extends EventEmitter {
+    readonly OPEN = WebSocket.OPEN
+    readonly bufferedAmount = 0
+    readyState: number = this.OPEN
+    readonly frames: Array<{ renewLink?: string; result?: { token: string }; error?: string }> = []
+    constructor(readonly renewable: boolean) { super() }
+    send(raw: string, done?: () => void): void {
+      this.frames.push(JSON.parse(raw))
+      done?.()
+    }
+    terminate(): void {
+      if (this.readyState !== this.OPEN) return
+      this.readyState = WebSocket.CLOSED
+      this.emit('close', 1006)
+    }
+  }
+
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-renewal-'))
+  const ctx = new Context()
+  const options = { dataDir, webRoot: join(dataDir, 'web') }
+  let remote = new RemoteAccess(ctx, options)
+  const old = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  const oldToken = randomBytes(32).toString('base64url')
+  const deviceId = 'synthetic-device'
+  const devicesFile = join(dataDir, 'devices.json')
+  const page = 'https://127.0.0.1/ticket'
+  const connect = (renewable: boolean) => {
+    const wire = new LinkWire(renewable)
+    const socket = wire as unknown as WebSocket
+    const clients = remote['sockets'].clients
+    clients.add(socket)
+    wire.once('close', () => clients.delete(socket))
+    remote['connect'](socket, deviceId, old.jwk, undefined, undefined, false, false, false, false, false, true)
+    return wire
+  }
+  const issue = (wire: LinkWire, challenge: string, proposal: ReturnType<NodeKey['renewLink']>) => {
+    wire.emit('message', JSON.stringify({ id: 1, method: LINK_RENEW_CALL, args: [challenge, proposal.key.jwk, proposal.proof] }))
+    return wire.frames.at(-1)
+  }
+  const ask = async (token: string, key: NodeKey, tls = true) => {
+    const socket = Object.setPrototypeOf({ remoteAddress: '127.0.0.1' }, tls ? TLSSocket.prototype : null)
+    const dpop = key.proof({ method: 'POST', url: page, for: ctx.nodes.self().id, accessToken: token })
+    const request = { socket, method: 'POST', url: '/ticket', headers: { authorization: `Bearer ${token}`, dpop } } as unknown as IncomingMessage
+    let status: number | undefined
+    let ticket: string | undefined
+    const response = {
+      writeHead(code: number) {
+        status = code
+        return this
+      },
+      end(body: string) { ticket = JSON.parse(body).ticket },
+    } as unknown as ServerResponse
+    await remote['handle'](request, response)
+    return { status, ticket, request }
+  }
+  try {
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
+    writeJson(devicesFile, [{ id: deviceId, nodeId: 'fixture-peer', name: 'Fixture', pairedAt: Date.now(), tokenHash: tokenHash(oldToken), key: old.jwk }])
+    const legacy = connect(false)
+    await expect(remote.renewLink(deviceId)).rejects.toThrow('update it to renew this link')
+    expect(remote.status().devices[0]?.renewal).toBeUndefined()
+    legacy.terminate()
+
+    const first = connect(true)
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const waiting = remote.renewLink(deviceId)
+    const challenge = first.frames.at(-1)!.renewLink!
+    const issuerId = ctx.nodes.self().id
+    const replacement = old.renewLink(challenge, issuerId)
+    const token = issue(first, challenge, replacement)?.result?.token
+    expect(token).toMatch(/^[\w-]{43}$/)
+    expect(token).not.toBe(oldToken)
+    vi.advanceTimersByTime(25_000)
+    await expect(waiting).resolves.toMatchObject({ devices: [{ renewal: 'pending' }] })
+    vi.useRealTimers()
+    const forwarded = forOthers({ type: 'remote', remote: remote.status() })
+    expect(forwarded?.type === 'remote' && forwarded.remote.devices[0]).not.toHaveProperty('renewal')
+    expect(readFileSync(devicesFile, 'utf8')).not.toContain(token!)
+
+    await remote.dispose()
+    remote = new RemoteAccess(ctx, options)
+    expect((await remote.renewLink(deviceId, true)).devices[0]?.renewal).toBe('pending')
+    const reconnected = connect(true)
+    expect(reconnected.frames.at(-1)?.renewLink).toBe(challenge)
+    const retry = remote.renewLink(deviceId, true)
+    expect(issue(reconnected, challenge, old.renewLink(challenge, issuerId))).toMatchObject({ error: 'This link renewal already has a replacement key.' })
+    expect(issue(reconnected, challenge, replacement)).toMatchObject({ result: { token } })
+    expect((await ask(token!, old)).status).toBe(403)
+    expect((await ask(token!, replacement.key, false)).status).toBe(401)
+    const oldAdmission = await ask(oldToken, old)
+    expect(oldAdmission.status).toBe(200)
+    expect((await ask(token!, replacement.key)).status).toBe(200)
+    expect((await retry).devices[0]?.renewal).toBe('renewed')
+    expect(reconnected.readyState).toBe(WebSocket.CLOSED)
+    expect(remote['admit'](oldAdmission.request, new URLSearchParams({ ticket: oldAdmission.ticket! }))).toBeUndefined()
+    expect((await ask(oldToken, old)).status).toBe(401)
+    expect((await ask(token!, old)).status).toBe(403)
+    expect((await remote.renewLink(deviceId, true)).devices[0]?.renewal).toBe('renewed')
+    expect(readJson(devicesFile, [])).toMatchObject([{ grant: grantId(tokenHash(oldToken)), tokenHash: tokenHash(token!), linkKey: replacement.key.jwk }])
+  } finally {
+    vi.useRealTimers()
+    await remote.dispose()
+    await ctx.fiber.dispose()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
 })
 
 describe('remote access', () => {

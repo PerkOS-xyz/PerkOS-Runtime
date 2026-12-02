@@ -30,7 +30,7 @@ import type {} from './roster'
 import { linkEvent, linkGrants, versionForLink } from '../link-permission'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
-import { ENCRYPTION_KEY_PROOF, KEY_CHANGED, encryptionKeyFingerprint, nodeEncryptionKey, nodeKey, publicJwk, signedBy, takeEncryptionKey, thumbprintOf, type EncryptionKeyRefusal, type NodeKey, type PublicJwk } from './node-key'
+import { ENCRYPTION_KEY_PROOF, KEY_CHANGED, encryptionKeyFingerprint, nodeEncryptionKey, nodeKey, publicJwk, readLinkSecret, signedBy, takeEncryptionKey, thumbprintOf, type EncryptionKeyRefusal, type LinkCredentials, type NodeKey, type PublicJwk } from './node-key'
 import { discoverTls, encryptedAddress, pinnedPost, PinnedLinkAgent, tlsAddress, validTlsPort, WRONG_COMPUTER, WrongComputer } from './link-tls'
 import { objectOf, startExchange, type LinkChannel } from './link-exchange'
 import { IntroductionDeclined, IntroductionWaits, introductionError, nearby } from './link-requests'
@@ -1765,12 +1765,12 @@ export class Nodes extends Service {
       }
       const account = node.account
       this.save(this.linked().map(each => (each.id === node.id ? { ...each, account: { ...account, checkedAt: now } } : each)))
-      if (!this.paused.has(node.id)) continue
+      if (!this.paused.has(node.id) || this.adopting.has(node.id)) continue
       this.paused.delete(node.id)
       this.problems.delete(node.id)
       const token = await this.ctx.secrets.get(`node/${node.id}`)
       // Unlinked or paused again while the keychain was read.
-      if (token !== undefined && !this.links.has(node.id) && !this.paused.has(node.id) && this.linked().some(each => each.id === node.id)) this.connect(node.id, node.url, token)
+      if (!this.links.has(node.id) && !this.paused.has(node.id) && this.linked().some(each => each.id === node.id)) this.connect(node.id, node.url, token)
     }
     this.changed()
   }
@@ -1800,14 +1800,9 @@ export class Nodes extends Service {
         continue
       }
       const token = await this.ctx.secrets.get(`node/${node.id}`)
-      if (token === undefined) {
-        this.problems.set(node.id, `The key for ${node.name} could not be read on this computer. Link it again with a new code.`)
-        continue
-      }
       const current = this.linked().find(each => each.id === node.id)
       if (current === undefined || current.grant !== node.grant || this.links.has(node.id)) continue
-      if (ended.has(grantId(tokenHash(token)))) this.removeLink(node.id)
-      else this.connect(node.id, node.url, token)
+      this.connect(node.id, node.url, token, ended)
     }
     this.changed()
   }
@@ -1840,10 +1835,22 @@ export class Nodes extends Service {
     this.ctx.get('log')?.write('info', 'node.key_learned', { data: { fingerprint: nodeFingerprint(key) } })
   }
 
-  private connect(nodeId: string, url: string, token: string): void {
+  private connect(nodeId: string, url: string, secret: string | undefined, ended?: ReadonlySet<string>): void {
+    const node = this.linked().find(each => each.id === nodeId)
+    if (node === undefined) return
+    let credentials: LinkCredentials | undefined
+    try { credentials = secret === undefined ? undefined : readLinkSecret(secret) } catch { /* Mark only this link unreadable. */ }
+    if (credentials === undefined) {
+      this.problems.set(nodeId, `The key for ${node.name} could not be read on this computer. Link it again with a new code.`)
+      return
+    }
+    const grant = node.grant ?? grantId(tokenHash(credentials.token))
+    if (ended?.has(grant)) {
+      this.removeLink(nodeId)
+      return
+    }
     let journal: PeerLinkJournal | undefined
-    const grant = grantId(tokenHash(token))
-    const link: NodeLink = new NodeLink(url, token, {
+    const link: NodeLink = new NodeLink(url, credentials, {
       connected: handshake => {
         journal?.connect(handshake)
         this.deliverTaskCalls(nodeId)
@@ -1971,6 +1978,25 @@ export class Nodes extends Service {
         }
       },
       prove: async request => this.key?.proof({ ...request, for: nodeId }),
+      renewal: {
+        peerId: nodeId, grant, key: () => this.key,
+        save: async secret => {
+          const nodes = this.linked()
+          const node = nodes.find(each => each.id === nodeId)
+          if (node === undefined || this.links.get(nodeId) !== link || this.adopting.has(nodeId)) {
+            throw new Error('The link changed before it finished renewing.')
+          }
+          this.adopting.add(nodeId)
+          const ref = `node/${nodeId}`
+          try {
+            if (node.grant === undefined) this.save(nodes.map(each => each.id === nodeId ? { ...each, grant } : each))
+            await this.ctx.secrets.set(ref, secret)
+            if (!this.linked().some(each => each.id === nodeId)) this.ctx.secrets.delete(ref)
+          } finally {
+            this.adopting.delete(nodeId)
+          }
+        },
+      },
     })
     this.links.set(nodeId, link)
     link.start()

@@ -37,7 +37,7 @@ export function forOthers(event: CoreEvent): CoreEvent | undefined {
   if (event.type === 'link/joined' && event.recipients === undefined) return undefined
   if (event.type !== 'remote') return event
   const { pairing: _code, ...remote } = event.remote
-  return { ...event, remote: { ...remote, devices: remote.devices.map(({ permission: _permission, ...device }) => device) } }
+  return { ...event, remote: { ...remote, devices: remote.devices.map(({ permission: _permission, renewal: _renewal, ...device }) => device) } }
 }
 
 const WINDOW_EVENT_INTERVAL_MS = 1_000
