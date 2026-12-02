@@ -20,20 +20,25 @@ const notes = new Map(projects.map((project, index) => [
 notes.set(scope.id, [makeNote(scope.id, 0, 1), makeNote(scope.id, 1, 20)])
 notes.get(projects[5].id)[0] = makeNote(projects[5].id, 0, 2)
 
-let container, root, frames, onBrowse
+let container, root, frames, onBrowse, listeners
 
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
   vi.spyOn(Date, 'now').mockReturnValue(now)
+  listeners = new Set()
   vi.stubGlobal('perkos', {
     knowledge: {
       scopes: async () => [scope, ...projects],
       notes: async id => notes.get(id),
       overview: async () => '',
       read: vi.fn(async (scopeId, id) => notes.get(scopeId).find(note => note.id === id)),
+      privacy: vi.fn(async () => ({ scopes: {}, notes: {} })),
     },
-    onEvent: () => () => {},
+    onEvent: listener => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
   })
   frames = new Map()
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(function () {
@@ -104,4 +109,25 @@ it('draws only Sparky, projects and categories on Home and keeps Browse and the 
   expect(graph.style.cursor).toBe('grab')
   expect(frames.get(graph).arc).toHaveBeenCalledTimes(24)
   expect(container.querySelector('dialog .kn-card')).not.toBeNull()
+})
+
+it('shows the local-only message for Private Global notes and updates it when labels change', async () => {
+  window.perkos.knowledge.privacy.mockResolvedValue({ scopes: {}, notes: { '0': 'private' } })
+  await act(async () => root.render(<KnowledgeView scope={scope} onBrowse={onBrowse} />))
+  const recentNotes = () => container.querySelectorAll('[aria-label="Recently updated notes"] button')
+  const message = 'Private · Stays on this computer.'
+  await act(async () => recentNotes()[0].click())
+  expect(container.querySelector('.kn-note').textContent).toContain(message)
+
+  const update = privacy => act(() => {
+    for (const listener of listeners) listener({ type: 'knowledge/privacy', privacy })
+  })
+  update({ scopes: {}, notes: { '0': 'open' } })
+  expect(container.querySelector('.kn-note').textContent).not.toContain(message)
+  update({ scopes: { global: 'private' }, notes: { '0': 'open' } })
+  expect(container.querySelector('.kn-note').textContent).toContain(message)
+
+  act(() => container.querySelector('.kn-back').click())
+  await act(async () => recentNotes()[1].click())
+  expect(container.querySelector('.kn-note').textContent).not.toContain(message)
 })

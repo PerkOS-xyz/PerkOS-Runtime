@@ -1,8 +1,9 @@
 import { type CSSProperties, type ReactNode, useCallback, useEffect, useMemo, useState } from 'react'
 import { ArrowLeft, Check, Copy, FolderOpen, Info, List, Network, PencilLine, Plus, Trash2 } from 'lucide-react'
-import type { CoreEvent, KnowledgeNote, KnowledgeNoteView, KnowledgeScope } from '../../../shared/contract'
+import type { CoreEvent, KnowledgeNote, KnowledgeNoteView, KnowledgePrivacy, KnowledgeScope } from '../../../shared/contract'
 import { handbookForReading } from '../../../shared/handbook'
 import { HANDBOOK_VERSION } from '../../../shared/handbook-text'
+import { noteLabel } from '../../../shared/knowledge-privacy'
 import { AnswerText } from '../chat/Conversation'
 import { BrainGraph, type BrainScope } from './BrainGraph'
 import { HomeCardFrame } from '../home/HomeCard'
@@ -80,6 +81,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
   const [notes, setNotes] = useState<KnowledgeNoteView[] | undefined>()
   const [filter, setFilter] = useState<string | undefined>()
   const [open, setOpen] = useState<KnowledgeNote | undefined>()
+  const [privacy, setPrivacy] = useState<KnowledgePrivacy>()
   const [linkedScopes, setLinkedScopes] = useState<{ note: KnowledgeNote; scopes: BrainScope[] }>()
   const [draft, setDraft] = useState<{ id?: string; title: string; category: string; body: string } | undefined>()
   const [error, setError] = useState<string | undefined>()
@@ -104,6 +106,25 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
       if (event.type === 'knowledge' && (event.scopeId === scope.id || event.scopeId === '*')) load()
     })
   }, [scope.id, load])
+
+  const openScopeId = open?.scopeId
+  useEffect(() => {
+    if (openScopeId !== 'global') return
+    let awaiting = true
+    void window.perkos.knowledge.privacy?.().then(labels => {
+      if (awaiting) setPrivacy(labels)
+    }, () => undefined)
+    const unsubscribe = window.perkos.onEvent(event => {
+      if (event.type !== 'knowledge/privacy') return
+      awaiting = false
+      setPrivacy(event.privacy)
+    })
+    return () => {
+      awaiting = false
+      unsubscribe()
+      setPrivacy(undefined)
+    }
+  }, [openScopeId])
 
   // On Home the brain shows every project around the global center.
   useEffect(() => {
@@ -291,6 +312,8 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
             <span className="kn-note-category"><i aria-hidden="true" />{open.category}</span>
             <h3>{open.title}</h3>
             <p className="kn-note-meta">{noteSource} · {ago(open.updatedAt)} · <code>{open.path}</code></p>
+            {open.scopeId === 'global' && privacy !== undefined && noteLabel(privacy, open) === 'private' &&
+              <p className="kn-note-meta">Private · Stays on this computer.</p>}
             {pendingRevision !== undefined && <p className="kn-note-meta">Agents on this computer see this note as quoted information until you accept this version.</p>}
             <div className="kn-note-body"><AnswerText text={readable(open.body.trim())} /></div>
             {RELATIONSHIPS.map(([key, heading]) => {
