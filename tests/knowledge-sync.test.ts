@@ -447,7 +447,7 @@ describe('knowledge between two nodes', () => {
     home.ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'trusted')
     const homeNote = home.ctx.knowledge.write(scope, { title: 'Private checklist', body: 'Another shared note.' })
     const local = laptop.ctx.knowledge.write(scope, { title: 'Local note', body: 'This note was created on the laptop.' })
-    owner['knowledge.setPrivacy']?.({ kind: 'scope', id: scope }, 'private')
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
     const global = home.ctx.knowledge.write('global', { title: 'Private Global fixture', body: 'This stays on the owner.' })
     owner['knowledge.setPrivacy']?.({ kind: 'note', id: global.id }, 'private')
     const peerRead = (machine: Machine, method: string, ...args: unknown[]) => machine.ctx.nodes.call(homeId, method, args, AT_THE_WINDOW)
@@ -515,7 +515,7 @@ describe('knowledge between two nodes', () => {
     const scope = `project:${project.id}`
     const owner = desktop(laptop)
     const note = laptop.ctx.knowledge.write(scope, { title: 'Laptop runbook', body: 'Private scope on the laptop.' })
-    owner['knowledge.setPrivacy']?.({ kind: 'scope', id: businessScope(orgId) }, 'private')
+    laptop.ctx.knowledge.setPrivacy({ kind: 'scope', id: businessScope(orgId) }, 'private')
     await laptop.ctx.knowledgeSync.sync(homeId)
     expect(titles(home, scope)).toEqual([])
     owner['knowledge.setPrivateSync']?.(scope, [homeId])
