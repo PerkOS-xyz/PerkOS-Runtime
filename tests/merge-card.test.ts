@@ -11,6 +11,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Runtimes } from '../src/main/core/runtimes'
+import { TEST_REDUCTION_NOTICE } from '../src/main/core/reviewer-merge'
 import { Work } from '../src/main/core/work'
 import type { Project, Task } from '../src/shared/contract'
 import { MERGE_CARD_CONFLICT } from '../src/shared/review-exits'
@@ -30,7 +31,7 @@ it('places merge approval below the PR inside the card and suppresses the review
   expect(card).toContain("!(task.dispatchState === 'awaiting_merge' && task.mergeRequest !== undefined)")
 })
 
-it.each(['line limit', 'sensitive path', 'untouched failures', 'unapproved head', 'mergeable after retry', 'conflict after retry', 'still unknown', 'unknown without a card', 'old ownership refusal', 'owner merging'] as const)('prepares a merge card: %s', async scenario => {
+it.each(['line limit', 'sensitive path', 'test reduction', 'untouched failures', 'unapproved head', 'mergeable after retry', 'conflict after retry', 'still unknown', 'unknown without a card', 'old ownership refusal', 'owner merging'] as const)('prepares a merge card: %s', async scenario => {
   const sensitive = scenario === 'sensitive path'
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-merge-card-'))
   const ctx = new Context()
@@ -63,6 +64,16 @@ it.each(['line limit', 'sensitive path', 'untouched failures', 'unapproved head'
     ctx.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', approvedHead: 'head', pr: 'https://github.com/test/repo/pull/1', pushRepo: 'test/repo', branch: 'task' })
     const work = ctx.work as unknown as { prepareMerge(project: Project, task: Task): Promise<void> }
     const prepare = () => work.prepareMerge(ctx.projects.project(project.id)!, ctx.projects.task(task.id)!)
+    if (scenario === 'test reduction') {
+      const approved = ctx.projects.task(task.id)!
+      const card = { id: 'card', pr: approved.pr!, head, state: 'blocked' as const,
+        reason: TEST_REDUCTION_NOTICE + 'the change adds a test skip in tests/example.test.ts', summary: '' }
+      ctx.projects.recordMerge(approved, card)
+      await prepare()
+      expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject(card)
+      expect(github.mock.calls.map(([args]) => args[1])).toEqual(['repos/test/repo/pulls/1'])
+      return
+    }
     if (scenario === 'old ownership refusal' || scenario === 'owner merging') {
       await ctx.plugin(ProjectChat)
       ctx.projects.setMergePolicy(project.id, [], 2000)

@@ -3,7 +3,11 @@ import { isDeepStrictEqual } from 'node:util'
 import type { Project } from '../../shared/contract'
 import { git } from './git'
 
-export const DEFAULT_SENSITIVE_PATHS = ['.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum'] as const
+export const DEFAULT_SENSITIVE_PATHS = [
+  '.github/**', 'perkos.json', 'package.json', '**/*lock*', '**/go.sum',
+  '**/vitest.config.*', '**/vitest.workspace.*', '**/vite.config.*', '**/jest.config.*',
+  '**/tsconfig.json', '**/tsconfig.*.json',
+] as const
 
 function workflowPath(path: string): boolean {
   return path.toLowerCase().startsWith('.github/workflows/')

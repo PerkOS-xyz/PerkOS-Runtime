@@ -139,15 +139,19 @@ it.each([
     checked.push({ folder: cwd, tree: gitAt('rev-parse', 'HEAD^{tree}') })
     if (change) writeFileSync(join(cwd, 'shared'), 'changed by check\n')
     if (change === 'staged') gitAt('add', 'shared')
-    return { code, signal: null, timedOut: false, output: '' }
+    return { code, signal: null, timedOut: false, output: 'Tests  3 passed (3)' }
   })
 
   const write = vi.fn<Log['write']>()
+  const onExecution = vi.fn()
   expect(await checkGroup({
     folder: repo, projectRoot: repo, base, chain, checks: [{ label: 'Check', command: 'npm run check' }],
-    full: true, turn: { code: 'GROUP-1', log: { write } as unknown as Log },
+    full: true, turn: { code: 'GROUP-1', log: { write } as unknown as Log }, onExecution,
   })).toBe(passed)
   expect(run).toHaveBeenCalledTimes(1)
+  expect(onExecution).toHaveBeenCalledOnce()
+  expect(onExecution).toHaveBeenCalledWith(expect.objectContaining({ command: 'npm run check' }),
+    expect.objectContaining({ exitCode: code, testTotals: 'Tests  3 passed (3)' }))
   expect(checked).toEqual([{ folder: expect.stringContaining('/perkos-merge-group-'), tree: chain.tree }])
   expect(sh('worktree', 'list', '--porcelain')).toBe(worktrees)
   expect(existsSync(checked[0]!.folder)).toBe(false)

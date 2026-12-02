@@ -1,7 +1,7 @@
 import { mergePhase, measureMergePhase, type Candidate } from './merge-telemetry'
 import { mergeJournal } from './attempt-journal'
 import { checkLine, type CheckSlot, type CheckTurn } from './check-line'
-import { checkGroup, groupCovers, mergeChain, MERGE_TRAIN_MAX, type MergeTrainCandidate, type MergeTrainCheck } from './merge-group'
+import { checkGroup, groupCovers, mergeChain, MERGE_TRAIN_MAX, type MergeTestCount, type MergeTrainCandidate, type MergeTrainCheck } from './merge-group'
 import { MERGE_TURN_POLL_MS, MergeTurnDeferred, MergeTurnOverrun, MergeTurnWaitExpired, type MergeTurn, type RunReservedMergeCheck } from './merge-turn'
 import { untilStopped, type MergeCheckInput } from './merge-check-computer'
 import { DEFAULT_CHECK_MINUTES, diffCharacters, DEFAULT_MERGE_MAX_LINES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, REVIEW_DIFF_LIMIT } from '../../shared/review'
@@ -12,11 +12,12 @@ import type { MergeAttemptOutcome } from '../../shared/journal-events'
 /** One-shot host policy. A verdict is input, never permission to bypass a gate. */
 import { createHash, randomUUID } from 'node:crypto'
 import { execFile } from 'node:child_process'
-import { promisify } from 'node:util'
+import { isDeepStrictEqual, promisify } from 'node:util'
 import { writeFile } from 'node:fs/promises'
 import { loadavg } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { join } from 'node:path'
+import ts from 'typescript'
 import type { MergeTurnOverruns, Project, TaskReview, Task, TaskProof } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { makeMergeTemp, makeTemp, removeMergeTemp, removeRunTemp } from './run-temp'
@@ -32,6 +33,7 @@ import { isSafeSetup, readSetup, readSetupCommand, runWorktreeSetup } from './wo
 
 import { isCheckExecution, type CheckCache, type CheckExecution } from './check-cache'
 import { field } from './json'
+import { readJson, writeJson } from './store'
 
 import { inspectSensitivePath, readSensitiveBlob, safeSensitiveChange, sensitiveMergePath } from './merge-sensitive'
 
@@ -41,6 +43,138 @@ export const warmChecks = new WarmCheckWorktrees()
 const soloAfterGroupFailure = new Map<string, number>()
 
 export { DEFAULT_SENSITIVE_PATHS } from './merge-sensitive'
+
+export const TEST_REDUCTION_NOTICE = 'Needs a manual merge on GitHub: test review required because '
+
+const SCRIPT_TEST = /(?:\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|\/)__tests__\/.*\.[cm]?[jt]sx?$)/i
+const OTHER_TEST = /(?:^|\/)(?:test_[^/]+\.py|[^/]+_test\.(?:py|go))$/
+const testFile = (path: string) => SCRIPT_TEST.test(path) || OTHER_TEST.test(path)
+const TEST_API = /^(?:test|it|describe|suite)$/
+const SKIP_API = /^(?:skip|skipIf|runIf|todo|only)$/
+
+function skippedTests(path: string, content: string): Map<string, number> {
+  const source = ts.createSourceFile(path, content, ts.ScriptTarget.Latest, true)
+  const printer = ts.createPrinter({ removeComments: true })
+  const print = (node: ts.Node | undefined) => node ? printer.printNode(ts.EmitHint.Unspecified, node, source) : ''
+  const skips = new Map<string, number>()
+  const visit = (node: ts.Node) => {
+    if (ts.isCallExpression(node)) {
+      const parent = node.parent
+      let name = node.expression
+      const modifiers: string[] = []
+      // The outer call identifies the test in expressions such as test.skipIf(flag)('name', fn).
+      if (!((ts.isCallExpression(parent) || ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent))
+        && parent.expression === node)) {
+        while (ts.isCallExpression(name) || ts.isPropertyAccessExpression(name) || ts.isElementAccessExpression(name)) {
+          if (ts.isPropertyAccessExpression(name)) {
+            if (SKIP_API.test(name.name.text)) modifiers.push(name.name.text)
+          } else if (ts.isElementAccessExpression(name) && ts.isStringLiteral(name.argumentExpression)) {
+            if (SKIP_API.test(name.argumentExpression.text)) modifiers.push(name.argumentExpression.text)
+          } else if (ts.isCallExpression(name) && ts.isPropertyAccessExpression(name.expression)
+            && /^(?:skipIf|runIf)$/.test(name.expression.name.text)) {
+            modifiers.push(print(name.arguments[0]))
+          }
+          name = name.expression
+        }
+        if (ts.isIdentifier(name) && (/^(?:xit|xtest|xdescribe)$/.test(name.text) ||
+          (modifiers.length > 0 && TEST_API.test(name.text)) ||
+          (modifiers.includes('skip') && /^(?:t|ctx|context)$/.test(name.text)))) {
+          const key = JSON.stringify([name.text, modifiers.reverse(), print(node.arguments[0])])
+          skips.set(key, (skips.get(key) ?? 0) + 1)
+        }
+      }
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(source)
+  return skips
+}
+
+async function testReduction(before: string, after: string, read: (args: string[], trim?: boolean) => Promise<string>): Promise<string | undefined> {
+  const changes = (await read(['diff', '--find-renames', '--name-status', '-z', before, after], false)).split('\0')
+  for (let i = 0; i < changes.length - 1;) {
+    const status = changes[i++]!
+    const oldPath = changes[i++]!
+    const path = status.startsWith('R') ? changes[i++]! : oldPath
+    if (testFile(oldPath) && (status === 'D' || !testFile(path))) return `the change deletes test file ${oldPath}`
+    if (!SCRIPT_TEST.test(path)) continue
+    const previous = status === 'A' || !SCRIPT_TEST.test(oldPath) ? new Map<string, number>()
+      : skippedTests(oldPath, await read(['show', before + ':' + oldPath], false))
+    const current = skippedTests(path, await read(['show', after + ':' + path], false))
+    if ([...current].some(([key, count]) => count > (previous.get(key) ?? 0))) return `the change adds a test skip in ${path}`
+  }
+  return undefined
+}
+
+/** Read one complete runner summary, excluding skipped and todo tests. */
+function testsRun(summary: string): number | undefined {
+  const rows = summary.split(/\r?\n|,\s*(?=(?:Tests|Test Files|Test Suites)\b|# )/).map(row => row.trim())
+  const tests = rows.filter(row => /^Tests[:\s]/.test(row))
+  const tap = rows.filter(row => /^# tests /.test(row))
+  if (tests.length + tap.length > 1) return undefined
+  if (tap.length) {
+    const counts = ['tests', 'pass', 'fail', 'skipped', 'todo'].map(label => {
+      const values = rows.flatMap(row => new RegExp(`^# ${label} (\\d+)$`).exec(row)?.[1] ?? [])
+      return values.length === 1 ? Number(values[0]) : NaN
+    })
+    const [total, passed, failed, skipped, todo] = counts as [number, number, number, number, number]
+    return counts.every(Number.isSafeInteger) && failed === 0 && total === passed + skipped + todo ? passed : undefined
+  }
+  const vitest = /^Tests\s+(.+)\s+\((\d+)\)$/.exec(tests[0] ?? '')
+  const jest = /^Tests:\s+(.+),\s+(\d+) total$/.exec(tests[0] ?? '')
+  const pytest = /^=*\s*(\d+ .+?)\s+in \d+(?:\.\d+)?s\s*=*$/.exec(summary)
+  const match = vitest ?? jest ?? pytest
+  if (!match) return undefined
+  const parts = match[1]!.split(vitest ? /\s+\|\s+/ : /,\s*/)
+  const counts = new Map<string, number>()
+  for (const part of parts) {
+    const count = /^(\d+) (passed|failed|skipped|todo|deselected|xfailed|xpassed)$/.exec(part)
+    if (!count || counts.has(count[2]!) || !Number.isSafeInteger(Number(count[1]))) return undefined
+    counts.set(count[2]!, Number(count[1]))
+  }
+  if (counts.get('failed') || (match[2] !== undefined && [...counts.values()].reduce((a, b) => a + b, 0) !== Number(match[2]))) return undefined
+  return (counts.get('passed') ?? 0) + (counts.get('xfailed') ?? 0) + (counts.get('xpassed') ?? 0)
+}
+
+export function mergeTestCount(checks: Check[], executions: readonly (CheckExecution | undefined)[]): MergeTestCount | undefined {
+  const suite: Check[] = []
+  let total = 0
+  if (executions.length !== checks.length) return undefined
+  for (const [index, check] of checks.entries()) {
+    const execution = executions[index]
+    if (!execution || execution.exitCode !== 0) return undefined
+    if (execution.testTotals === null) {
+      if (/\btests?\b/i.test(check.label) || /\b(?:test|vitest|jest|pytest)\b/.test(check.command) ||
+        !/\b(?:build|typecheck|tsc|lint|eslint|format|prettier)\b/i.test(check.label + ' ' + check.command)) return undefined
+      continue
+    }
+    const count = testsRun(execution.testTotals)
+    if (count === undefined) return undefined
+    suite.push(check)
+    total += count
+  }
+  return suite.length && Number.isSafeInteger(total) ? { suite: JSON.stringify(suite), total } : undefined
+}
+
+type MainTestCount = MergeTestCount & { commit: string }
+
+function readMainTestCount(file: string | undefined): MainTestCount | undefined {
+  if (!file) return undefined
+  try {
+    const value = readJson(file, undefined) as Partial<MainTestCount> | undefined
+    if (value && typeof value.commit === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value.commit)
+      && typeof value.suite === 'string' && typeof value.total === 'number' && Number.isSafeInteger(value.total) && value.total >= 0) {
+      return { commit: value.commit, suite: value.suite, total: value.total }
+    }
+  } catch { /* The current main can supply a baseline when the saved count is unreadable. */ }
+  return undefined
+}
+
+function saveMainTestCount(file: string | undefined, commit: string, count: MergeTestCount, replaced?: MainTestCount): void {
+  if (!file || !isDeepStrictEqual(readMainTestCount(file), replaced)) return
+  try { writeJson(file, { ...count, commit }) }
+  catch { /* The current comparison still has its baseline when storage is unavailable. */ }
+}
 
 export class GithubMergeLimited extends Error {
   constructor(readonly retryAt: number) {
@@ -167,9 +301,13 @@ export async function recheckMergeBase(folder: string, base: string, labels: str
   return passed !== undefined
 }
 
-async function runMainChecks(folder: string, base: string, turn: CheckTurn, currentProject: () => Project | undefined, { labels, tree }: { labels?: string[]; tree?: string }): Promise<number | undefined> {
+async function runMainChecks(folder: string, base: string, turn: CheckTurn, currentProject: () => Project | undefined,
+  { labels, tree, progress, reserved, scope }: {
+    labels?: string[]; tree?: string; progress?: () => void; reserved?: RunReservedMergeCheck; scope?: 'comparison'
+  }
+): Promise<{ passed: number; testCount?: MergeTestCount } | undefined> {
   const { signal, log, fields } = turn
-  return checkLine.run({ ...turn, kind: 'merge' }, async ({ workers }) => {
+  return runMergeCheck({ ...turn, kind: 'merge' }, async ({ workers }) => {
     const project = currentProject()
     if (!project) return undefined
     const full = project.access === 'full'
@@ -183,17 +321,30 @@ async function runMainChecks(folder: string, base: string, turn: CheckTurn, curr
       const configured = await readChecks(temporary)
       const checks = labels ? configured.filter(check => labels.includes(check.label)) : configured
       if (!checks.length || labels?.some(label => !checks.some(check => check.label === label))) return undefined
-      const onFinished = checkJournal(log, fields ?? {}, { kind: 'merge', tree })
+      const journal = { kind: 'merge' as const, tree, ...(scope && { scope }) }
+      const onFinished = checkJournal(log, fields ?? {}, journal)
       const setup = await prepareMergeChecks({ projectRoot: project.folder ?? folder, worktreePath: temporary, signal, allow: cmd => full || isSafeSetup(cmd),
-        onFinished: checkJournal(log, fields ?? {}, { kind: 'merge', phase: 'setup', tree }) })
+        onFinished: checkJournal(log, fields ?? {}, { ...journal, phase: 'setup' }) })
       if (setup === 'skipped') return undefined
-      const results = await runChecks({ folder: temporary, base, checks, full, retryUntouchedInPlace: false, checkMinutes: project.checkMinutes, workers, measureWorkers: true, signal, onFinished })
+      const executions: CheckExecution[] = []
+      const results = await runChecks({ folder: temporary, base, checks, full, retryUntouchedInPlace: false,
+        checkMinutes: project.checkMinutes, workers, measureWorkers: true, signal, onFinished, onLine: progress,
+        onExecution: (_check, execution) => executions.push(execution),
+      })
       signal?.throwIfAborted()
-      return results.length === checks.length && results.every(check => check.status === 'passed') ? results.length : undefined
+      if (results.length !== checks.length || !results.every(check => check.status === 'passed')) return undefined
+      const testCount = labels === undefined && tree ? mergeTestCount(checks, executions) : undefined
+      if (testCount) {
+        const indexed = await git(temporary, ['write-tree'], undefined, signal)
+        if (indexed.code === 0 && indexed.stdout.trim() === tree && (await git(temporary, ['diff', '--quiet'], undefined, signal)).code === 0) {
+          return { passed: results.length, testCount }
+        }
+      }
+      return { passed: results.length }
     } finally {
       await removeCheckWorktree(folder, temporary, { log, fields }, candidate)
     }
-  })
+  }, reserved)
 }
 
 async function removeCheckWorktree(folder: string, path: string, turn?: Pick<CheckTurn, 'log' | 'fields'>, candidate: Candidate = {}): Promise<void> {
@@ -442,7 +593,7 @@ export interface MergeOptions {
   waitForEarlier?: () => boolean
   groupFollowers?: () => string[]
   groupStarted?: (heads: string[]) => void
-  groupChecked?: (group: { base: string; heads: string[]; tree: string; passed: boolean; checkComputer?: string; checkNotes?: string[] }) => void
+  groupChecked?: (group: { base: string; heads: string[]; tree: string; passed: boolean; checkComputer?: string; checkNotes?: string[]; testCount?: MergeTestCount }) => void
   sensitivePaths?: readonly string[]
   train?: {
     eligible: (heads: string[], baseName: string) => Promise<string[]>
@@ -457,9 +608,10 @@ export interface MergeOptions {
       landed: (head: string) => void
     }
   }
-  groupProof?: (head: string) => { base?: string; heads: string[]; tree: string; note: string; checkComputer?: string; checkNotes?: string[] } | undefined
+  groupProof?: (head: string) => { base?: string; heads: string[]; tree: string; note: string; checkComputer?: string; checkNotes?: string[]; testCount?: MergeTestCount } | undefined
   mergeTurn?: MergeTurn
   checkCache?: CheckCache
+  mainTestCountDir?: string
   reusedChecks?: (note: string) => void
   currentProject?: () => Project | undefined
   attemptFinished?: (result: MergeAttempt) => void
@@ -1042,6 +1194,9 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const readBlob = (ref: string, path: string) => readSensitiveBlob(folder, ref, path, signal)
     const sensitive = await blockedSensitivePath(project, paths, readBlob, base, head, options.sensitivePaths)
     if (sensitive !== undefined) manual('changes ' + sensitive + ' (a sensitive path)')
+    const readTestDiff = (args: string[], trim?: boolean) => command(args, folder, trim)
+    const reduction = await testReduction(ancestor, head, readTestDiff)
+    if (reduction) wait(TEST_REDUCTION_NOTICE + reduction)
     const stats = await command(['diff', '--numstat', ancestor, head])
     const { lines, binary } = countNumstat(stats)
     if (binary) manual('the size of a binary change cannot be counted')
@@ -1085,6 +1240,10 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     const previouslyFailed = options.failedChecks.get(tree) ?? (savedFailure ? [savedFailure.slice(failurePrefix.length)] : undefined)
     const baseTree = await command(['rev-parse', base + '^{tree}'])
     if (tree === baseTree) throw new EmptyMerge()
+    if (base !== ancestor && tree !== headTree) {
+      const reduction = await testReduction(base, tree, readTestDiff)
+      if (reduction) wait(TEST_REDUCTION_NOTICE + reduction)
+    }
     const progress = options.mergeTurn?.progress
     progress?.('Waiting for merge check preparation.')
     const onFinished = checkJournal(log, fields, { kind: 'merge', tree })
@@ -1145,10 +1304,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         const current = await hostBase()
         if (current !== base) throw new MergeBaseMoved(current, baseComparison('base after failed checks', current))
       }
-      return { name: answer.name, passed, checkNotes }
+      return { name: answer.name, passed, checkNotes, testCount: passed ? mergeTestCount(checksToRun, proof.checks) : undefined }
     }
     await validateChecks()
     let groupPassed = false
+    let groupCount: MergeTestCount | undefined
+    let groupTree: string | undefined
     let checkedTrain: MergeTrainCandidate | undefined
     let trainFailure: string | undefined
     let testedHeads: string[] | undefined
@@ -1191,6 +1352,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         testedHeads = remaining
         await validateTrain(remaining)
         groupPassed = true
+        groupCount = record.testCount
+        groupTree = record.tree
         checkedGroupHeads = remaining
       }
     }
@@ -1208,14 +1371,19 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (!previouslyFailed && !precheck && options.mergeTurn && (followers?.length || parallel?.has(head))) throw new RecheckTogether(recheck)
     if (recheck && !groupPassed) options.waitingToRetry?.(MERGE_BASE_MOVED)
     const candidates: string[] = []
-    if (followers?.length && options.train && (!parallel || precheck)) {
-      const eligible = await options.train.eligible(followers, baseName)
+    if (followers?.length && (!parallel || precheck)) {
+      const eligible = options.train ? await options.train.eligible(followers, baseName) : followers
       for (const follower of eligible) {
         if ((await runGit(folder, ['cat-file', '-e', follower + '^{commit}'])).code !== 0) {
           const fetched = await runGit(folder, ['fetch', 'origin', follower])
           if (fetched.code !== 0) break
         }
         const start = await command(['merge-base', base, follower])
+        if (await testReduction(start, follower, readTestDiff)) break
+        if (!options.train) {
+          candidates.push(follower)
+          continue
+        }
         const files = (await command(['diff', '--no-renames', '--name-only', '-z', start, follower])).split('\0').filter(Boolean)
         const change = await runGit(folder, ['diff', '--unified=0', start, follower])
         const size = countNumstat(await command(['diff', '--numstat', start, follower]))
@@ -1261,6 +1429,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         const runTrain = async (chain: typeof combined) => {
           const started = performance.now()
           const failures: string[] = []
+          const executions: CheckExecution[] = []
           await validateTrain(heads)
           options.groupStarted?.(chain.heads.slice(1))
           const remote = await runLinkedChecks(chain.tree, chain.heads.length > 1 ? chain.heads : undefined)
@@ -1268,6 +1437,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           const passed = remote?.passed ?? await checkGroup({
             folder, projectRoot: project.folder ?? folder, base, chain, checks: checksToRun, full,
             checkMinutes: project.checkMinutes, turn: { code: task.code ?? task.id, ...options.checkTurn, fields, whenIdle },
+            onExecution: (_check, execution) => executions.push(execution),
             onFinished: (check, _duration, output, files, _startLoad, _outside, metrics) => {
               if (check.status !== 'failed') return
               if (check.timedOut || metrics?.setupError || checkStartupError(output)) return
@@ -1279,17 +1449,21 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           })
           log?.write('info', 'merge.group_checked', { ...fields, data: { base, heads: chain.heads, tasks: train.taskCodes?.(chain.heads), tree: chain.tree, passed, durationMs: Math.round(performance.now() - started) } })
           await validateTrain(heads)
-          return { passed, failures, checkComputer: remote?.name, checkNotes: remote?.checkNotes }
+          return { passed, failures, checkComputer: remote?.name, checkNotes: remote?.checkNotes,
+            testCount: remote?.testCount ?? (passed ? mergeTestCount(checksToRun, executions) : undefined) }
         }
         let chain = combined
         while (heads.length > 1 || (heads.length === 1 && (conflicts.size > 0 || chain !== combined))) {
           const result = await runTrain(chain)
           if (result.passed) {
             groupPassed = true
+            groupCount = result.testCount
+            groupTree = chain.tree
             testedHeads = heads
             checkedGroupHeads = heads
             if (heads.length > 1) options.groupChecked?.({ base, heads, tree: chain.tree, passed: true,
-              ...(result.checkComputer && { checkComputer: result.checkComputer }), ...(result.checkNotes && { checkNotes: result.checkNotes }) })
+              ...(result.checkComputer && { checkComputer: result.checkComputer }), ...(result.checkNotes && { checkNotes: result.checkNotes }),
+              ...(groupCount && { testCount: groupCount }) })
             reportChecks(heads.length === 1 ? 'Merge checks ran again after an approved task left the train.'
               : 'Merge checks ran once for this task and ' + (heads.length - 1) + ' more approved tasks.')
             break
@@ -1328,8 +1502,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           chain = rebuilt
         }
       }
-    } else if (followers?.length && !options.train?.parallel) {
-      const chain = await mergeChain(folder, base, [head, ...followers], { skipConflicts: true, signal })
+    } else if (candidates.length && !options.train?.parallel) {
+      const chain = await mergeChain(folder, base, [head, ...candidates], { skipConflicts: true, signal })
       if (chain?.heads[0] === head && chain.heads.length > 1) {
         const { heads, tree } = chain
         const startGroup = options.groupStarted && (() => options.groupStarted?.(chain.heads.slice(1)))
@@ -1337,10 +1511,12 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         startGroup?.()
         const remote = await runLinkedChecks(tree, heads, !!requiredPeerChecks)
         const peerGroupPassed = remote?.passed === true
+        const executions: CheckExecution[] = []
         if (!remote) computerNote = builderNote
         groupPassed = peerGroupPassed || ((!requiredPeerChecks || !remote) && await checkGroup({
           folder, projectRoot: project.folder ?? folder, base, chain, checks: checksToRun, full,
           checkMinutes: project.checkMinutes, cache: options.checkCache,
+          onExecution: (_check, execution) => executions.push(execution),
           turn: {
             code: task.code ?? task.id, ...options.checkTurn, fields, whenIdle,
             ...(startGroup && {
@@ -1353,10 +1529,13 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           },
         }))
         await validateChecks()
+        groupCount = remote?.testCount ?? (groupPassed ? mergeTestCount(checksToRun, executions) : undefined)
+        groupTree = tree
         const others = heads.length - 1
         if (groupPassed) mergePhase(options.checkTurn, 'proof', { base, head, tree, scope: 'group', proofSource: peerGroupPassed ? 'peer' : 'local-group' })()
         log?.write('info', 'merge.group_checked', { ...fields, data: { tree, heads: heads.length, passed: groupPassed } })
-        options.groupChecked?.({ base, heads, tree, passed: groupPassed, ...(remote?.passed && { checkComputer: remote.name, checkNotes: remote.checkNotes }) })
+        options.groupChecked?.({ base, heads, tree, passed: groupPassed, ...(remote?.passed && { checkComputer: remote.name, checkNotes: remote.checkNotes }),
+          ...(groupCount && { testCount: groupCount }) })
         if (!groupPassed) throw new GroupChecksFailed('Merge checks failed for the approved tasks checked together. Checking this task alone.')
         testedHeads = heads
         checkedGroupHeads = heads
@@ -1394,6 +1573,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         }
         checkedTrain = result.candidate
         groupPassed = true
+        groupCount = result.testCount
+        groupTree = result.candidate.tree
         testedHeads = [head]
         checkedGroupHeads = result.candidate.heads
         computerNote = `Merge train checks passed on ${result.computer}.`
@@ -1403,9 +1584,14 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       }
     }
     if (trainFailure) return { outcome: 'blocked', notice: trainFailure }
-    const cached = !requiredPeerChecks && !groupPassed && !settingsRerun && !previouslyFailed && options.checkCache &&
+    // A combined proof can include tests added by later tasks. Check the tree this task will actually land.
+    const reuseGroup = groupPassed && (groupCount === undefined || groupTree === tree)
+    let testCount = reuseGroup ? groupCount : undefined
+    const executions: CheckExecution[] = []
+    const onExecution = (_check: Check, execution: CheckExecution) => { executions.push(execution) }
+    const cached = !requiredPeerChecks && !reuseGroup && !settingsRerun && !previouslyFailed && options.checkCache &&
       await canReuseSetup(temporary!, project.folder ?? folder, full) &&
-      await reuseChecks(temporary!, tree, checksToRun, full, options.checkCache, signal, onFinished)
+      await reuseChecks(temporary!, tree, checksToRun, full, options.checkCache, signal, onFinished, onExecution)
     if (cached) {
       await validateChecks()
       if (options.builderComputer) computerNote = `Reused merge checks on ${options.builderComputer}.`
@@ -1413,7 +1599,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     }
     let peerPassed = false
     let peerFailed = false
-    if (!groupPassed && !cached) {
+    if (!reuseGroup && !cached) {
       if (requiredPeerChecks) {
         const remote = await runLinkedChecks(tree)
         // Main has not moved: run the checks here so the card names the failing checks and main's own failures.
@@ -1423,9 +1609,11 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           reportChecks('')
         }
         peerPassed = remote?.passed === true
+        if (peerPassed) testCount = remote?.testCount
       } else if (precheck || options.mergeTurn) {
         const remote = await runLinkedChecks(tree, undefined, false)
         peerPassed = remote?.passed === true
+        if (peerPassed) testCount = remote?.testCount
         peerFailed = remote?.passed === false
       }
     }
@@ -1460,7 +1648,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       })
       await validateChecks()
       progress?.('Waiting for merge checks to finish.')
-      const affectedTestMode = process.env.PERKOS_AFFECTED_TESTS ?? 'shadow'
+      // A selected run cannot supply the suite count required by the merge gate.
+      const affectedTestMode = process.env.PERKOS_AFFECTED_TESTS === 'enforce' ? 'shadow' : process.env.PERKOS_AFFECTED_TESTS ?? 'shadow'
       // The owner restarts an untouched failure from its saved notice, before this run writes progress.
       const previousNotice = !acceptedHead && whenIdle ? task.reviewNotice ?? '' : ''
       const previousFiles = UNTOUCHED_FAILURES.test(previousNotice)
@@ -1469,6 +1658,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       const checks = await runChecks({
         folder: temporary!, base, cache: options.checkCache, proofProducer: 'merge', fresh: settingsRerun || !!previouslyFailed || peerFailed, expectedTree: tree, checks: checksToRun, full, checkMinutes: project.checkMinutes, retryUntouchedInPlace: false, workers, measureWorkers: true, signal: options.checkTurn?.signal,
         diagnoseUntouched: whenIdle,
+        onExecution,
         ...(!followers?.length && !settingsRerun && !previouslyFailed && !peerFailed && !whenIdle && log && affectedTestMode !== 'off' ? {
           affectedTests: {
             plan: () => planAffectedTests({
@@ -1602,12 +1792,45 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       if (untouchedNotice) throw new MergeChecksNeedIdleRetry(untouchedNotice)
       return wait(`checks: ${labels.join(', ')}`)
     }
-    const blocked = groupPassed || cached || peerPassed ? undefined : await runMergeCheck({
+    const blocked = reuseGroup || cached || peerPassed ? undefined : await runMergeCheck({
       code: task.code ?? task.id, ...options.checkTurn, fields, kind: 'merge', whenIdle,
     }, runLocalChecks, options.mergeTurn?.runCheck)
     signal?.throwIfAborted()
     if (blocked !== undefined) return { outcome: 'blocked', notice: blocked }
     if ((await runGit(temporary!, ['diff', '--quiet'])).code !== 0 || await command(['write-tree'], temporary) !== tree) wait('checks changed tracked files')
+    testCount ??= mergeTestCount(checksToRun, executions)
+    const mainCountFile = options.mainTestCountDir && join(options.mainTestCountDir,
+      createHash('sha256').update(JSON.stringify([project.id, repo.toLowerCase(), baseName])).digest('hex') + '.json')
+    if (testCount) {
+      const previous = readMainTestCount(mainCountFile)
+      let baseline: MergeTestCount | undefined
+      if (previous?.suite === testCount.suite && (previous.commit === base ||
+        (await runGit(folder, ['merge-base', '--is-ancestor', previous.commit, base])).code === 0)) baseline = previous
+      if (baseline !== previous || previous?.commit !== base) {
+        progress?.('Checking the test count on main.')
+        let main: Awaited<ReturnType<typeof runMainChecks>>
+        try {
+          main = await runMainChecks(folder, base, { code: task.code ?? task.id, ...options.checkTurn,
+            fields: { projectId: project.id, mergeAttemptId: fields.mergeAttemptId },
+          }, () => project, { tree: baseTree, progress: () => progress?.(), reserved: options.mergeTurn?.runCheck, scope: 'comparison' })
+        } catch (error) {
+          signal?.throwIfAborted()
+          if (error instanceof MergeTurnDeferred || error instanceof MergeTurnOverrun) throw error
+        }
+        if (main?.testCount?.suite === testCount.suite) {
+          baseline = main.testCount
+          saveMainTestCount(mainCountFile, base, baseline, previous)
+        }
+        await validateChecks()
+      }
+      if (baseline && testCount.total < baseline.total) {
+        const current = await hostBase()
+        if (current !== base) throw new MergeBaseMoved(current, baseComparison('base after comparing test counts', current))
+        await validateChecks()
+        options.train?.invalidate?.()
+        wait(TEST_REDUCTION_NOTICE + `the merged tree ran ${testCount.total} tests and the last passing run on main ran ${baseline.total}`)
+      }
+    }
     const unstable = options.failedChecks.get(tree) ?? previouslyFailed
     if (unstable) {
       options.checkNotes.add(`Unstable test: ${unstable.join(', ')} failed before passing on retry (tree ${tree}).`)
@@ -1752,11 +1975,13 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
         }
       }
       if (mergedTree === tree) {
+        if (testCount && actual) saveMainTestCount(mainCountFile, actual, testCount, readMainTestCount(mainCountFile))
         options.checksMerged?.(checksToRun.length)
         if (checkedCommit && actual !== checkedCommit) reportAfterMerge('The remaining tasks must be checked again.')
         else if (githubNote) reportAfterMerge()
       } else if (actual && mergedTree !== undefined) {
         const main = actual
+        const previous = readMainTestCount(mainCountFile)
         const warning = 'Merged, not the checked code.'
         return { outcome: 'merged', notice: `${mergeNotice}\n\n${warning}`, recheckMain: async turn => {
           reportAfterMerge(warning)
@@ -1766,7 +1991,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           }
           // Silent: a failed recheck is reported on the card and leaves the merge recorded.
           const passed = await runMainChecks(folder, main, turn, currentProject, { tree: mergedTree }).catch(() => undefined)
-          if (passed !== undefined) options.checksMerged?.(passed)
+          if (passed !== undefined) options.checksMerged?.(passed.passed)
+          if (passed?.testCount) saveMainTestCount(mainCountFile, main, passed.testCount, previous)
           reportAfterMerge(warning, passed === undefined ? 'Checks on main did not pass.' : 'Checks on main passed.')
         } }
       } else {

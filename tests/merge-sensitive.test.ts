@@ -24,7 +24,11 @@ it('keeps the built-in sensitive paths when project settings add their own', asy
     mergeSensitivePaths: ['docs/release/**'],
   }
   const blocked = (path: string) => blockedSensitivePath(project, [path], async () => undefined, 'base', 'head')
-  for (const path of ['.github/dependabot.yml', 'perkos.json', 'package.json', 'web/yarn.lock', 'service/go.sum', 'docs/release/notes.md']) {
+  for (const path of [
+    '.github/dependabot.yml', 'perkos.json', 'package.json', 'web/yarn.lock', 'service/go.sum', 'docs/release/notes.md',
+    'vitest.config.ts', 'packages/ui/vitest.workspace.mts', 'vite.config.ts', 'jest.config.cjs',
+    'tsconfig.json', 'tsconfig.node.json', 'packages/ui/tsconfig.web.json',
+  ]) {
     await expect(blocked(path)).resolves.toBe(path)
   }
   await expect(blocked('docs/readme.md')).resolves.toBeUndefined()

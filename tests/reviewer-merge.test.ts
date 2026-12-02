@@ -20,7 +20,7 @@ import { releaseWorkFolderTemp, useWorkFolderTemp, withTaskStep } from '../src/m
 import { WORK_TMP, WorkFolder } from '../src/main/core/work-folder'
 import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
-import { CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, githubMergeLimit, mergeGithubRequest, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree, type MergeOptions } from '../src/main/core/reviewer-merge'
+import { CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, githubMergeLimit, mergeGithubRequest, mergeReviewedTask, mergeTestCount, NOTHING_TO_MERGE, reviewedTree, TEST_REDUCTION_NOTICE, type MergeOptions } from '../src/main/core/reviewer-merge'
 import { Work } from '../src/main/core/work'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 import { MERGE_BASE_MOVED, MERGE_TURN_STOP_ACTION, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
@@ -89,6 +89,211 @@ beforeEach(() => {
 })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) })
 it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
+
+it.each([
+  { name: 'deletes a test file', next: undefined, reason: 'the change deletes test file tests/example.test.ts' },
+  { name: 'skips a test', next: "it.skip('example', () => {})", reason: 'the change adds a test skip in tests/example.test.ts' },
+  { name: 'conditionally skips a suite', next: "describe.skipIf(flag)('example', () => {})", reason: 'the change adds a test skip in tests/example.test.ts' },
+  { name: 'only mentions a skip', next: "it('example', () => {}); // it.skip('example')", reason: undefined },
+])('routes the change appropriately when it $name', async ({ next, reason }) => {
+  const path = 'tests/example.test.ts'
+  advance(path, "it('example', () => {})\n")
+  sh(repo, 'reset', '--hard', base)
+  if (next === undefined) rmSync(join(repo, path))
+  else write(path, next)
+  commit()
+  const shellRun = vi.spyOn(shell, 'runShell')
+  const notice = await run()
+  if (reason) {
+    expect(notice).toBe(TEST_REDUCTION_NOTICE + reason)
+    expect(reviewExit(notice).kind).toBe('person')
+    expect(shellRun).not.toHaveBeenCalled()
+  } else {
+    expect(notice).toContain('Merged by PerkOS Runtime')
+  }
+  expect(merged).toBe(!reason)
+})
+
+it('lets an existing skipped test be edited and renamed', async () => {
+  advance('tests/old.test.ts', "it.skip('existing', () => {})\n")
+  sh(repo, 'reset', '--hard', base)
+  sh(repo, 'mv', 'tests/old.test.ts', 'tests/new.test.ts')
+  commit()
+  expect(await run()).toContain('Merged by PerkOS Runtime')
+  write('tests/new.test.ts', "it.skip('existing', () => { expect(true).toBe(true) })\n")
+  commit()
+  base = sh(join(dir, 'origin'), 'rev-parse', 'main')
+  merged = false
+  task.reviewTree = undefined
+  expect(await run()).toContain('Merged by PerkOS Runtime')
+})
+
+const suiteCheck = { label: 'Tests', command: 'node suite.js' }
+const summary = (total: number, skipped = 0) =>
+  `Test Files  1 passed (1)\n     Tests  ${total} passed${skipped ? ` | ${skipped} skipped` : ''} (${total + skipped})`
+const exit = (output: string, code = 0) => ({ code, signal: null, timedOut: false, output })
+
+it.each([
+  ['Test Suites: 1 passed, 1 total, Tests: 2 skipped, 8 passed, 10 total', 8],
+  ['# tests 10, # pass 8, # fail 0, # skipped 2, # todo 0', 8],
+  ['======= 8 passed, 2 skipped in 0.50s =======', 8],
+  ['Tests  4 passed (4), Tests  3 passed (3)', undefined],
+  ['# tests 10, # pass 8, # fail 0', undefined],
+] as const)('counts only completed runner summaries from %s', (testTotals, total) => {
+  const evidence = mergeTestCount([suiteCheck], [{ executedCommand: suiteCheck.command, exitCode: 0, testTotals }])
+  expect(evidence?.total).toBe(total)
+})
+
+function testCountFixture(checks = [suiteCheck]) {
+  advance('perkos.json', JSON.stringify({ checks }))
+  sh(repo, 'reset', '--hard', base)
+  write('discovery', 'modified\n')
+  commit()
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  return { ...options, mainTestCountDir: join(dir, 'main-test-counts') }
+}
+
+it.each([
+  { name: 'fewer tests', candidate: summary(7, 3), main: summary(10), stop: true },
+  { name: 'the same number of tests', candidate: summary(10), main: summary(10), stop: false },
+  { name: 'more tests', candidate: summary(12), main: summary(10), stop: false },
+  { name: 'no candidate total', candidate: '', main: summary(10), stop: false },
+  { name: 'an incomplete candidate total', candidate: 'Tests  7 passed (10)', main: summary(10), stop: false },
+  { name: 'no baseline total', candidate: summary(7), main: '', stop: false },
+])('handles a passing candidate that reports $name', async ({ candidate, main, stop }) => {
+  const mergeOptions = testCountFixture()
+  vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) =>
+    exit(existsSync(join(cwd, 'discovery')) ? candidate : main))
+  const notice = await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, mergeOptions)
+  if (stop) {
+    expect(notice).toBe(TEST_REDUCTION_NOTICE + 'the merged tree ran 7 tests and the last passing run on main ran 10')
+    expect(reviewExit(notice).kind).toBe('person')
+  } else expect(notice).toContain('Merged by PerkOS Runtime')
+  expect(merged).toBe(!stop)
+})
+
+it('does not compare a subset of the configured test checks', async () => {
+  const other = { label: 'Integration', command: 'node integrations.js' }
+  const mergeOptions = testCountFixture([suiteCheck, other])
+  vi.spyOn(shell, 'runShell').mockImplementation(async ({ command, cwd }) => exit(command === other.command
+    ? '' : summary(existsSync(join(cwd, 'discovery')) ? 7 : 10)))
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, mergeOptions)).toContain('Merged by PerkOS Runtime')
+})
+
+it('keeps the last verified count when a newer main fails checks', async () => {
+  const mergeOptions = testCountFixture()
+  const candidate = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) =>
+    exit(existsSync(join(cwd, 'discovery')) ? summary(12) : summary(10)))
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, mergeOptions)).toContain('Merged by PerkOS Runtime')
+  sh(repo, 'branch', '-f', 'main', sh(join(dir, 'origin'), 'rev-parse', 'main'))
+  advance('external-change', 'new on main\n')
+  sh(repo, 'reset', '--hard', base)
+  write('another-task', 'change\n')
+  commit()
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  merged = false
+  candidate.mockImplementation(async ({ cwd }) => existsSync(join(cwd, 'another-task')) ? exit(summary(11)) : exit(summary(25), 1))
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, mergeOptions))
+    .toBe(TEST_REDUCTION_NOTICE + 'the merged tree ran 11 tests and the last passing run on main ran 12')
+  expect(merged).toBe(false)
+})
+
+it('compares again when main moves before a test-count block', async () => {
+  const mergeOptions = testCountFixture()
+  const runs: number[] = []
+  vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    const candidate = existsSync(join(cwd, 'discovery'))
+    const current = existsSync(join(cwd, 'main-moved'))
+    const count = candidate || current ? 7 : 10
+    runs.push(count)
+    if (!candidate && !current) advance('main-moved', 'main changed during the comparison\n')
+    return exit(summary(count))
+  })
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, mergeOptions))
+    .toContain('Merged by PerkOS Runtime')
+  expect(runs).toEqual([7, 10, 7, 7])
+  expect(merged).toBe(true)
+})
+
+it.each(['delegated', 'cached', 'parallel train'] as const)('uses complete %s test totals in the merge gate', async route => {
+  const mergeOptions: MergeOptions = testCountFixture()
+  const tree = task.reviewTree!
+  const check = { ...suiteCheck, executedCommand: suiteCheck.command, exitCode: 0, testTotals: summary(8), tree }
+  const runCheck = vi.spyOn(shell, 'runShell').mockResolvedValue(exit(summary(10)))
+  if (route === 'delegated') {
+    mergeOptions.reviewerChecks = async () => ({ name: 'Linked computer', result: { checks: [check] } })
+  } else if (route === 'cached') {
+    mergeOptions.checkCache = new CheckCache(dir, 'owner')
+    runCheck.mockResolvedValueOnce(exit(summary(8)))
+    await runChecks({ folder: repo, full: true, cache: mergeOptions.checkCache, proofProducer: 'merge' })
+    runCheck.mockClear()
+  } else {
+    mergeOptions.beforeTurn = () => {}
+    mergeOptions.runAttempt = job => job()
+    mergeOptions.train = {
+      eligible: async heads => heads, advance: vi.fn(), reject: vi.fn(),
+      parallel: {
+        has: () => false, start: async () => undefined, landed: vi.fn(),
+        take: async () => ({ candidate: { parent: base, commit: head, tree, heads: [head] }, computer: 'Linked computer',
+          result: 'passed', testCount: { suite: JSON.stringify([suiteCheck]), total: 8 } }),
+      },
+    }
+  }
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, mergeOptions))
+    .toBe(TEST_REDUCTION_NOTICE + 'the merged tree ran 8 tests and the last passing run on main ran 10')
+  expect(runCheck).toHaveBeenCalledOnce()
+  expect(merged).toBe(false)
+})
+
+it('checks the individual merge tree when tests from a group follower hide a drop', async () => {
+  const mergeOptions = testCountFixture()
+  const leader = head
+  sh(repo, 'switch', '-qc', 'follower', base)
+  write('additional-tests', 'discovered by the runner\n')
+  commit()
+  const follower = head
+  sh(repo, 'switch', '-q', 'task')
+  head = leader
+  const counts: number[] = []
+  vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd }) => {
+    const count = existsSync(join(cwd, 'additional-tests')) ? 12 : existsSync(join(cwd, 'discovery')) ? 7 : 10
+    counts.push(count)
+    return exit(summary(count))
+  })
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...mergeOptions, beforeTurn: () => {}, runAttempt: job => job(), groupFollowers: () => [follower],
+  })).toBe(TEST_REDUCTION_NOTICE + 'the merged tree ran 7 tests and the last passing run on main ran 10')
+  expect(counts).toEqual([12, 7, 10])
+  expect(merged).toBe(false)
+})
+
+it('keeps a follower that adds a skip out of the group and routes its own merge to the person', async () => {
+  const path = 'tests/example.test.ts'
+  advance(path, "it('example', () => {})\n")
+  const leader = head
+  sh(repo, 'switch', '-qc', 'follower', base)
+  write(path, "it.skip('example', () => {})\n")
+  commit()
+  const follower = head
+  sh(repo, 'switch', '-q', 'task')
+  head = leader
+  task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+  const groupStarted = vi.fn()
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
+    ...options, beforeTurn: () => {}, runAttempt: job => job(), groupFollowers: () => [follower], groupStarted,
+  })).toContain('Merged by PerkOS Runtime')
+  expect(groupStarted).not.toHaveBeenCalled()
+
+  sh(repo, 'switch', '-q', 'follower')
+  head = follower
+  base = sh(join(dir, 'origin'), 'rev-parse', 'main')
+  task.reviewTree = undefined
+  merged = false
+  const notice = await run()
+  expect(notice).toBe(TEST_REDUCTION_NOTICE + 'the change adds a test skip in ' + path)
+  expect(reviewExit(notice).kind).toBe('person')
+  expect(merged).toBe(false)
+})
 
 it.each([
   ['403 with a reset', 'gh: API rate limit exceeded (HTTP 403)', 1_200_000, (at: number) => `X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: ${at / 1000}`],
@@ -372,7 +577,7 @@ it('reports when GitHub confirms the merge before main shows it', async () => {
   expect(check).toHaveBeenCalledOnce()
 })
 
-it('runs a selected check only with a passing scheduled result for the actual main base', async () => {
+it('runs the complete suite before sampling affected tests for an automatic merge', async () => {
   vi.stubEnv('PERKOS_AFFECTED_TESTS', 'enforce')
   advance('perkos.json', '{}')
   advance('package.json', JSON.stringify({ name: 'perkos-runtime', scripts: { typecheck: 'tsc', test: 'vitest run' } }))
@@ -382,19 +587,18 @@ it('runs a selected check only with a passing scheduled result for the actual ma
   write(file, '// Updated test')
   commit()
   task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
-  const host = vi.fn(async (args: string[]) => args.some(arg => arg.includes('/actions/workflows/')) ? JSON.stringify({
-    workflow_runs: [{ head_sha: base, head_branch: 'main', event: 'schedule', status: 'completed', conclusion: 'success', created_at: new Date().toISOString() }],
-  }) : github(args))
   const command = vi.spyOn(shell, 'runShell').mockResolvedValue({ code: 0, signal: null, timedOut: false, output: '' })
   const journal = vi.fn()
-  expect(await mergeReviewedTask(repo, project, task, review, 'owner', host, approved, undefined, {
+  expect(await mergeReviewedTask(repo, project, task, review, 'owner', github, approved, undefined, {
     ...options, checkTurn: { code: 'T', log: { write: journal } as never },
   })).toContain('Merged by PerkOS Runtime')
   expect(command.mock.calls.map(([input]) => input.command)).toEqual([
-    'npm run typecheck', expect.stringMatching(/^npm test -- .*tests\/account-name\.test\.ts$/),
+    'npm run typecheck', expect.stringMatching(/^npm test(?: -- --maxWorkers=\d+(?: --minWorkers=1)?)?$/),
+    expect.stringMatching(/^npm test -- .*'\.\/tests\/account-name\.test\.ts'$/),
+    expect.stringMatching(/^npm test -- .*tests\/account-name\.test\.ts$/),
   ])
   expect(journal).toHaveBeenCalledWith('info', 'merge.affected_tests', expect.objectContaining({
-    data: expect.objectContaining({ base, mode: 'enforce', files: [file], selectedStatus: 'passed' }),
+    data: expect.objectContaining({ base, mode: 'shadow', files: [file], selectedStatus: 'passed', fullStatus: 'passed' }),
   }))
 })
 
@@ -708,7 +912,7 @@ it.each([
   const check = vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd, signal }) => {
     expect(take).not.toHaveBeenCalled()
     const gitDir = sh(cwd, 'rev-parse', '--path-format=absolute', '--git-common-dir')
-    const where = gitDir === builderGit ? cwd.includes('perkos-merge-base-') ? 'base here' : 'here'
+    const where = gitDir === builderGit ? /perkos-(?:merge-base|base-recheck)-/.test(cwd) ? 'base here' : 'here'
       : computers.find(computer => realpathSync(join(computer.folder, '.git')) === gitDir)!.id
     runs.push(where)
     expect(existsSync(join(cwd, 'feature'))).toBe(where !== 'base here')
@@ -716,7 +920,8 @@ it.each([
     earlier.status = 'Done'
     if (where === 'here' || where === 'base here') {
       const failed = where === 'here' ? here !== 'passes' : here === 'main broken'
-      return { code: failed ? 1 : 0, signal: null, timedOut: false, output: failed ? 'Error: check failed' : '' }
+      return { code: failed ? 1 : 0, signal: null, timedOut: false,
+        output: failed ? 'Error: check failed' : where === 'base here' && selected && !ranHere ? 'Tests  2 passed (2)' : '' }
     }
     // The builder is not parked while a linked computer runs its checks, so it stays awake and out of updates.
     expect((builder as unknown as { waitingForMergeTurn: Set<AbortController> }).waitingForMergeTurn.size).toBe(0)
@@ -774,7 +979,8 @@ it.each([
   const probed = call.mock.calls.filter(([, method]) => method === 'tasks.mergeCheckComputer').map(([id]) => id)
   expect(probed).toEqual(mergerUnresponsive ? [studio.id, peer.id] : selected ? [selected.id] : [])
   expect(call.mock.calls.filter(([, method, args]) => method === 'tasks.peerMergeCheck' && args[3]).map(([id]) => id)).toEqual(selected ? [selected.id] : [])
-  expect(runs).toEqual([...selected && !verdictOnly ? [selected.id] : [], ...ranHere ? ['here'] : [], ...ranHere && !merges ? ['base here'] : []])
+  expect(runs).toEqual([...selected && !verdictOnly ? [selected.id] : [], ...ranHere ? ['here'] : [],
+    ...(!ranHere || !merges) ? ['base here'] : []])
   expect(take).toHaveBeenCalledTimes(merges ? 1 : 0)
   expect(limitTaken).toBe(peerResult === 'times out')
   if (peerOffline) expect(record.mock.calls.some(([, fields]) => fields?.reviewNotice?.startsWith('Waiting for checks'))).toBe(waits)

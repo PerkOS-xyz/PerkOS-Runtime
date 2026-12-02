@@ -84,7 +84,7 @@ import { BUILD_MOVE, PROJECT, projectScope, readBuildMove, readTaskFiles, readTa
 import { buildReferences, missingBuildReferences, prerequisiteProducer } from './sparky-references'
 import { peerAgents } from './sparky-proposals'
 import { PAUSED } from './brakes'
-import { blockedSensitivePath, CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, fetchMergeBase, GithubMergeLimited, githubMergeLimit, mergeGithubRequest, type MergeAttempt, type MergeOptions, type PeerMergeProof, peerMergeNotes, peerMergeProof, recheckMergeBase, requireGithubChecks, mergeReviewedTask, NOTHING_TO_MERGE, restoreGithubMergeLimit, reviewedTree, warmChecks } from './reviewer-merge'
+import { blockedSensitivePath, CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, fetchMergeBase, GithubMergeLimited, githubMergeLimit, mergeGithubRequest, mergeTestCount, type MergeAttempt, type MergeOptions, type PeerMergeProof, peerMergeNotes, peerMergeProof, recheckMergeBase, requireGithubChecks, mergeReviewedTask, NOTHING_TO_MERGE, restoreGithubMergeLimit, reviewedTree, TEST_REDUCTION_NOTICE, warmChecks } from './reviewer-merge'
 import { inspectSensitivePath, readSensitiveBlob, sensitiveMergePath } from './merge-sensitive'
 import { closeEmptyPullRequest, githubPullRequests, PullRequestPublishError, type PullRequests, shipTask } from './ship'
 import { githubFix, isPullRequestHandoff, PULL_REQUEST_OPENED, pullRequestFailure, pullRequestNotice, pullRequestRetryNotice, type PullRequestDiagnosis } from './pull-request-retry'
@@ -2230,6 +2230,7 @@ export class Work extends Service {
           } })
         }
         return { candidate, computer: computer.name, result,
+          ...(result === 'passed' && proof && { testCount: mergeTestCount(checks, proof.checks) }),
           ...(proof && computer.id !== self.id && { checkNotes: peerMergeNotes(computer.name, proof) }) }
       }
       const check = run()
@@ -2824,9 +2825,7 @@ export class Work extends Service {
     })
   }
 
-  private readonly testedTrains = new Map<string, {
-    base: string; heads: string[]; tree: string; settings: string; checkComputer?: string; checkNotes?: string[]
-  }>()
+  private readonly testedTrains = new Map<string, Parameters<NonNullable<MergeOptions['groupChecked']>>[0] & { settings: string }>()
   private readonly mergeCheckStops = new Map<string, Set<AbortController>>()
   private readonly waitingForMergeTurn = new Set<AbortController>()
   private readonly mergeWaitNotifications = new Map<string, () => void>()
@@ -2877,6 +2876,7 @@ export class Work extends Service {
     }
     return {
       checkCache: this.checkCache,
+      mainTestCountDir: this.dataDir && join(this.dataDir, 'main-test-counts'),
       checkTurn: {
         code: task.code ?? task.id, kind: 'merge', signal: controller.signal, log: this.ctx.get('log'), fields: about,
         canStart: () => this.workFolderReady(checkout),
@@ -4394,6 +4394,7 @@ export class Work extends Service {
       const permanentBlock = old?.state === 'blocked' && (
         (blockedLines !== undefined && Number(blockedLines) > (project.mergeMaxLines ?? DEFAULT_MERGE_MAX_LINES))
         || TRAIN_SEND_BACK.test(old.reason) || old.reason.startsWith(CHECKS_WITHOUT_CHANGE) || old.reason.startsWith(CHECKS_OUTSIDE_TEST) || old.reason === MERGE_BASE_MOVED_STOP
+        || old.reason.startsWith(TEST_REDUCTION_NOTICE)
         || /^(Merge stopped by the person\.|Needs a manual merge on GitHub: changes |Added lines may contain a secret|The pull request has too many files|The pull request does not target the default branch|Merge checks failed in tests this task did not change:)/.test(old.reason)
       )
       // With no local job, a merging card was left behind by a stopped computer.
