@@ -100,7 +100,7 @@ export function parseCommand(line: string): Command {
   if (name === 'knowledge-privacy') {
     const [label, confirmation] = rest
     if (id !== undefined && /^(global|(?:project|business):[A-Za-z0-9_-]+)$/.test(id) && isPrivacyLabel(label)
-      && (rest.length === 1 || (rest.length === 2 && label === 'private' && confirmation === 'confirm'))) {
+      && (rest.length === 1 || (rest.length === 2 && confirmation === 'confirm'))) {
       return { name, scope: id, label, confirmed: confirmation === 'confirm' }
     }
     return { name: 'error', text: 'Type knowledge-privacy <scope> <open|trusted|private>.' }
@@ -599,22 +599,24 @@ function notReady(status: RuntimeStatus, id: string): string | undefined {
 export function knowledgePrivacyConsole(apply: (
   scope: string, label: KnowledgePrivacyLabel, confirm: (warning: string) => boolean,
 ) => unknown): ConsoleKnowledgePrivacy {
-  let awaiting: { scope: string; expires: number } | undefined
+  let awaiting: { scope: string; label: KnowledgePrivacyLabel; expires: number } | undefined
   return async ({ scope, label, confirmed }, say) => {
-    const approved = confirmed && awaiting?.scope === scope && awaiting.expires > Date.now()
+    const approved = confirmed && awaiting?.scope === scope && awaiting.label === label && awaiting.expires > Date.now()
     awaiting = undefined
     if (confirmed && !approved) {
-      say(`Type knowledge-privacy ${scope} private first to read the warning.`)
+      say(`Type knowledge-privacy ${scope} ${label} first to read the warning.`)
       return
     }
+    let prompted = false
     await apply(scope, label, warning => {
       if (approved) return true
+      prompted = true
       wrapped(warning).forEach(say)
-      say(`Type knowledge-privacy ${scope} private confirm to continue.`)
-      awaiting = { scope, expires: Date.now() + 5 * 60_000 }
+      say(`Type knowledge-privacy ${scope} ${label} confirm to continue.`)
+      awaiting = { scope, label, expires: Date.now() + 5 * 60_000 }
       return false
     })
-    if (label !== 'private' || approved) say(`Knowledge scope ${scope} is now ${label}.`)
+    if (!prompted) say(`Knowledge scope ${scope} is now ${label}.`)
   }
 }
 

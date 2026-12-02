@@ -24,14 +24,17 @@ import { existsSync, type FSWatcher, lstatSync, mkdirSync, readdirSync, readFile
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { CoreEvent, KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgePrivacy, KnowledgePrivacyLabel, KnowledgePrivacyTarget, KnowledgeScope, LendingNoteOption, Project, RouteClass, Task } from '../../shared/contract'
-import { businessOfScope, isPrivacyLabel, noteLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
+import { businessOfScope, businessScope, isPrivacyLabel, noteLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
 import { looksPersonal, looksSecret, type PersonalData } from '../../shared/knowledge-scan'
 import type {} from './chats'
 import type {} from './db'
 import type { LogFields } from './log'
+import { decryptNote, encryptedNoteScope, encryptNote, isEncryptedNote, NOTE_ID } from './knowledge-crypto'
+import { knowledgeScopeKeyRef, protectKnowledgeScope, restoreKnowledgeScopeKeys, type ScopeKey } from './knowledge-keys'
 import { explicitLabel, holdsBackSync, isPrivateProject, mergeKnowledgePrivacy, privacyFilter, projectChatPrivacy, readKnowledgePrivacy, readPrivateScopeSync, samePrivateRemoval, saveKnowledgePrivacy, savePrivateScopeSync, syncScopeLabel, type PrivateRemoval, type PrivateScopeSync, type PrivateSyncAccess } from './knowledge-privacy'
+import { discardOpenKnowledgeHistory } from './knowledge-sync'
 import type { KnowledgeSanitizer } from './knowledge-sanitize'
-import { excerptOf, fileTitle, formatNote, parseNote } from './knowledge/note'
+import { excerptOf, fileTitle, formatNote, parseNote, withNoteId } from './knowledge/note'
 import type { SyncChange, SyncContent, SyncEntry } from './knowledge/sync'
 import { readJson, writeJson } from './store'
 
@@ -54,10 +57,10 @@ export interface KnowledgeConfig {
 }
 
 export const GLOBAL_SCOPE = 'global'
-const NOTE_ID = /^[\w-]{1,80}$/
 
 const INDEX = '_index.md'
 const TRASH = '.trash'
+const TRASH_SCOPE = '.perkos-scope'
 /** Folders that are never knowledge: editors' settings (Obsidian plugins keep tokens there), trash, repositories. */
 const SKIPPED = new Set(['.obsidian', TRASH, '.git', 'node_modules'])
 /** Notes with no category, at the top of their scope's folder. */
@@ -87,6 +90,17 @@ interface RemovableNote {
   file: string
   entry: SyncEntry
   changedAt: number
+}
+
+type NoteFileTimes = { atime: Date; mtime: Date }
+type NoteFileAccess = { id?: string; migrate?: {
+  encrypted: boolean; detachedTrash?: boolean; beforeInstall?: (id: string, temporary: string) => void
+} } | {
+  id: string; content: string; encrypted?: boolean; beforeInstall?: (temporary: string) => void; times?: NoteFileTimes
+}
+
+function pathNoteId(path: string): string {
+  return 'p-' + createHash('sha1').update(path).digest('hex').slice(0, 16)
 }
 
 function matchesReceived(received: NoteReview['received'], path: string, content: string, absolute: string): boolean {
@@ -172,7 +186,7 @@ export function syncPath(path: string): string | undefined {
 }
 
 /** Write a file through a temporary file and a rename, so an editor never reads half a note. */
-function writeText(path: string, text: string, beforeInstall?: (temporary: string) => void): void {
+function writeText(path: string, text: string, beforeInstall?: (temporary: string) => void, times?: NoteFileTimes): void {
   mkdirSync(dirname(path), { recursive: true })
   const temporary = join(dirname(path), beforeInstall === undefined ? `.${basename(path)}.perkos-tmp` : `.perkos-${randomUUID()}.tmp`)
   if (beforeInstall === undefined) writeFileSync(temporary, text, { mode: 0o600 })
@@ -180,9 +194,12 @@ function writeText(path: string, text: string, beforeInstall?: (temporary: strin
   try {
     if (beforeInstall !== undefined) {
       // Record the file before a crash can leave transferred text in this temporary file.
+      // On macOS, an earlier mtime can also change the birth time used for provenance.
+      if (times !== undefined) utimesSync(temporary, times.atime, times.mtime)
       beforeInstall(temporary)
       writeFileSync(temporary, text, { mode: 0o600 })
     }
+    if (times !== undefined) utimesSync(temporary, times.atime, times.mtime)
     renameSync(temporary, path)
   } catch (error) {
     rmSync(temporary, { force: true })
@@ -251,6 +268,7 @@ export class Knowledge extends Service {
   private watcher: FSWatcher | undefined
   private fts = false
   private readonly changedPaths = new Set<string>()
+  private readonly scopeKeys = new Map<string, ScopeKey>()
   private timer: NodeJS.Timeout | undefined
 
   constructor(ctx: Context, config: KnowledgeConfig) {
@@ -260,18 +278,155 @@ export class Knowledge extends Service {
       ctx.get('db')?.database.exec('CREATE VIRTUAL TABLE IF NOT EXISTS temp.knowledge_search USING fts5(scope UNINDEXED, path UNINDEXED, title, body)')
       this.fts = ctx.get('db') !== undefined
     } catch { /* SQLite builds without FTS5 use word ranking. */ }
-    this.rebuild()
     ctx.on('knowledge/changed', (scope, metadataOnly) => {
       if (metadataOnly) return
       if (scope === '*') this.rebuild()
       else this.refresh(scope)
     })
+    ctx.on('projects/changed', () => { void this.protectInheritedProjects() })
     if (existsSync(this.dir)) this.watchFolder()
     ctx.effect(() => () => {
       this.watcher?.close()
       this.watcher = undefined
       if (this.timer !== undefined) clearTimeout(this.timer)
     })
+  }
+
+  async [Service.init](): Promise<void> {
+    const scopes = new Set([GLOBAL_SCOPE, ...this.located().keys(), ...Object.keys(this.privacy().scopes),
+      ...this.ctx.projects.list().map(project => 'project:' + project.id),
+      ...this.ctx.orgs.list().map(org => 'business:' + org.id)])
+    await restoreKnowledgeScopeKeys(this.ctx, scopes)
+    await this.protectInheritedProjects()
+    this.rebuild()
+  }
+
+  private async protectInheritedProjects(): Promise<void> {
+    for (const project of this.ctx.projects.list()) {
+      const scopeId = `project:${project.id}`
+      const parent = businessScope(project.orgId)
+      const files = this.scopeKeys.get(scopeId)?.files
+      if (!this.scopeKeys.has(parent) || !this.inheritsFileProtection(scopeId) || (files !== undefined && files !== 'plaintext')) continue
+      try { await protectKnowledgeScope(this.ctx, scopeId, true) }
+      catch (error) { this.ctx.get('log')?.error('io.step', 'Protecting inherited Private knowledge', error, { expected: true }) }
+    }
+  }
+
+  setScopeKey(scopeId: string, record: ScopeKey | undefined): void {
+    if (record === undefined) this.scopeKeys.delete(scopeId)
+    else this.scopeKeys.set(scopeId, record)
+  }
+
+  private scopeKey(scopeId: string): ScopeKey | undefined {
+    const record = this.scopeKeys.get(scopeId)
+    if (record === undefined && this.ctx.get('secrets')?.has(knowledgeScopeKeyRef(scopeId))) {
+      throw new Error('The data key for this knowledge scope could not be opened.')
+    }
+    return record
+  }
+
+  /** The disk boundary for Markdown notes and their sync revisions. */
+  noteFile(scopeId: string, absolute: string, access: NoteFileAccess = {}): string {
+    const record = this.scopeKey(scopeId)
+    const awaitingInheritedKey = () => (record === undefined || record.files === 'plaintext') && this.inheritsFileProtection(scopeId)
+    if ('content' in access) {
+      if (awaitingInheritedKey()) throw new Error('This project needs a Private key before its notes can be written.')
+      const { id, content, beforeInstall, times } = access
+      const encrypted = access.encrypted ?? (record !== undefined && record.files !== 'plaintext')
+      if (encrypted) {
+        if (record === undefined) throw new Error('The data key for this knowledge scope could not be opened.')
+        writeText(absolute, encryptNote(record.key, scopeId, id, content), beforeInstall, times)
+      } else writeText(absolute, content, beforeInstall, times)
+      return content
+    }
+    const stored = readFileSync(absolute, 'utf8')
+    const migrate = access.migrate
+    if (migrate?.detachedTrash && encryptedNoteScope(stored) !== scopeId) return ''
+    const encrypted = isEncryptedNote(stored)
+    let content = stored
+    if (encrypted) {
+      if (record === undefined) throw new Error('The data key for this knowledge scope could not be opened.')
+      const note = decryptNote(record.key, scopeId, stored, access.id)
+      if (parseNote(note.content).fields.get('perkos-id') !== note.id) throw new Error('The encrypted file does not match its note id.')
+      content = note.content
+    } else if (access.migrate === undefined && (record?.files === 'protected' || awaitingInheritedKey())) {
+      throw new Error('Expected an encrypted knowledge note.')
+    }
+    if (migrate !== undefined && encrypted !== migrate.encrypted) {
+      const originalId = parseNote(content).fields.get('perkos-id')
+      const id = originalId !== undefined && NOTE_ID.test(originalId) ? originalId : pathNoteId(relative(this.dir, absolute))
+      if (id !== originalId) content = withNoteId(content, id)
+      const { atime, mtime } = statSync(absolute)
+      const beforeInstall = migrate.beforeInstall
+      this.noteFile(scopeId, absolute, { id, content, encrypted: migrate.encrypted, times: { atime, mtime },
+        ...(beforeInstall === undefined ? {} : { beforeInstall: temporary => beforeInstall(id, temporary) }) })
+    }
+    return content
+  }
+
+  /** Each replacement is atomic. A persisted key record lets a retry read either representation. */
+  migrateScopeNotes(scopeId: string, encrypted: boolean): void {
+    const folder = this.locate(scopeId)
+    const sharing = this.privateScopeSync(scopeId)
+    const tracked = new Map(Object.entries(sharing.copies).flatMap(([peer, copy]) =>
+      copy.files.map(file => [file.identity, { peer, copy }] as const)))
+    const rewrite = (absolute: string, detachedTrash = false): void => {
+      const provenance = tracked.get(fileIdentity(absolute) ?? '')
+      this.noteFile(scopeId, absolute, { migrate: { encrypted, detachedTrash,
+        ...(provenance === undefined ? {} : { beforeInstall: (id: string, temporary: string) => {
+          const { peer, copy } = provenance
+          this.recordPrivateCopy(scopeId, sharing, { id: peer, name: copy.name }, copy.offer, id, temporary)
+        } }) } })
+    }
+    const visit = (dir: string, skipOverview = false, detachedTrash = false, legacyTrash?: Set<string>): void => {
+      if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return
+      if (legacyTrash !== undefined) {
+        const owner = readJson(join(dir, TRASH_SCOPE), undefined) ?? scopeIn(dir)
+        if (owner !== undefined && owner !== scopeId) return
+        if (owner === scopeId || legacyTrash.has(dir)) detachedTrash = false
+      }
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const file = join(dir, entry.name)
+        if (entry.isDirectory() && (entry.name === TRASH || !entry.name.startsWith('.') && !SKIPPED.has(entry.name))) {
+          if (legacyTrash !== undefined || entry.name === TRASH || scopeIn(file) === undefined) visit(file, false, detachedTrash, legacyTrash)
+        } else if (entry.isFile() && !((skipOverview || legacyTrash !== undefined) && entry.name === INDEX) && !entry.name.startsWith('.') && /\.md$/i.test(entry.name)) {
+          rewrite(file, detachedTrash)
+        } else if (encrypted && !detachedTrash && entry.isFile() && (/\.md\.perkos-tmp$/i.test(entry.name) || /^\.perkos-[a-f0-9-]{36}\.tmp$/.test(entry.name))) {
+          rmSync(file, { force: true })
+        }
+      }
+    }
+    if (folder !== undefined) visit(join(this.dir, folder), true)
+    if (scopeId === GLOBAL_SCOPE || this.projectOf(scopeId) !== undefined) {
+      const trash = join(this.dir, TRASH)
+      const planned = this.plan(scopeId).folder
+      const legacy = new Set([...this.located()].some(([id, path]) => id !== scopeId && path === planned) ? [] : [join(trash, planned)])
+      if (folder !== undefined) legacy.add(join(trash, folder))
+      visit(trash, false, true, legacy)
+    }
+    const from = this.reviewFileFor(scopeId, !encrypted)
+    const to = this.reviewFileFor(scopeId, encrypted)
+    if (existsSync(from)) {
+      mkdirSync(dirname(to), { recursive: true })
+      renameSync(from, to)
+    }
+    rmSync(from + '.tmp', { force: true })
+    if (encrypted) discardOpenKnowledgeHistory(this.syncDir, scopeId)
+    const history = join(this.syncDir, 'private-history')
+    if (!existsSync(history)) return
+    for (const peer of readdirSync(history, { withFileTypes: true })) {
+      if (!peer.isDirectory()) continue
+      const dir = join(history, peer.name, encodeURIComponent(scopeId))
+      if (!existsSync(dir)) continue
+      for (const shard of readdirSync(dir, { withFileTypes: true })) {
+        if (!shard.isDirectory() || !/^[a-f0-9]{2}$/.test(shard.name)) continue
+        for (const object of readdirSync(join(dir, shard.name), { withFileTypes: true })) {
+          const file = join(dir, shard.name, object.name)
+          if (object.isFile() && /^[a-f0-9]{64}$/.test(object.name)) rewrite(file)
+          if (encrypted && object.isFile() && /^\.[a-f0-9]{64}\.perkos-tmp$/.test(object.name)) rmSync(file, { force: true })
+        }
+      }
+    }
   }
 
   /** Changes made in the folder by another editor reach the window too, a moment after they settle. */
@@ -343,8 +498,11 @@ export class Knowledge extends Service {
       : orgId === undefined ? [target.id]
         : this.ctx.projects.list().filter(project => project.orgId === orgId).map(project => `project:${project.id}`)
     if (target.kind === 'note' && scopes.length === 0) throw new Error('That note is gone. It may have been moved or deleted in the folder.')
-    if (target.kind === 'scope' && label !== 'private' && Object.keys(this.privateScopeSync(target.id).copies).length > 0) {
-      throw new Error('This scope contains Private copies from another computer.')
+    if (target.kind === 'scope' && label !== 'private') {
+      this.assertScopeCanLeavePrivate(target.id)
+      if (this.scopeKey(target.id)?.files === 'protected' && !this.inheritsFileProtection(target.id)) {
+        throw new Error('Confirm turning off Private before changing this scope’s label.')
+      }
     }
     const saved = saveKnowledgePrivacy(this.dataDir, target, label)
     this.ctx.emit('knowledge/privacy', saved)
@@ -358,6 +516,12 @@ export class Knowledge extends Service {
     const orgId = businessOfScope(scopeId)
     const exists = orgId === undefined ? this.projectOf(scopeId) !== undefined : this.ctx.orgs.has(orgId)
     if (!exists) throw new Error('That knowledge scope no longer exists.')
+  }
+
+  assertScopeCanLeavePrivate(scopeId: string): void {
+    if (Object.keys(this.privateScopeSync(scopeId).copies).length > 0) {
+      throw new Error('This scope contains Private copies from another computer.')
+    }
   }
 
   private scopesWithNote(noteId: string): string[] {
@@ -441,6 +605,14 @@ export class Knowledge extends Service {
 
   private projectOf(scopeId: string): Project | undefined {
     return scopeId.startsWith('project:') ? this.ctx.projects.project(scopeId.slice('project:'.length)) : undefined
+  }
+
+  inheritsFileProtection(scopeId: string): boolean {
+    const project = this.projectOf(scopeId)
+    if (project === undefined) return false
+    const parent = businessScope(project.orgId)
+    return (this.scopeKeys.has(parent) || this.ctx.get('secrets')?.has(knowledgeScopeKeyRef(parent)) === true)
+      && this.privacy().scopes[parent] === 'private'
   }
 
   /** Where a scope's folder goes when it does not exist yet, and the overview it starts with. */
@@ -550,12 +722,12 @@ export class Knowledge extends Service {
 
   private noteAt(scopeId: string, file: { path: string; category: string }, reviews: ReadonlyMap<string, NoteReview>): KnowledgeNote {
     const absolute = join(this.dir, file.path)
-    const { fields, body } = parseNote(readFileSync(absolute, 'utf8'))
+    const { fields, body } = parseNote(this.noteFile(scopeId, absolute))
     const updated = Date.parse(fields.get('updated') ?? '')
     const source = fields.get('source')
     const writtenCategory = fields.get('category')
     const category = writtenCategory ? categoryOf(writtenCategory) : file.category
-    const id = fields.get('perkos-id') ?? `p-${createHash('sha1').update(file.path).digest('hex').slice(0, 16)}`
+    const id = fields.get('perkos-id') ?? pathNoteId(file.path)
     const title = (category === LESSONS && source === 'sparky' && body.split('\n', 1)[0]?.trim()) || basename(file.path).replace(/\.md$/i, '')
     const known = reviews.get(id)
     const revision = known === undefined ? undefined : hashOf(JSON.stringify([title, category, body]))
@@ -757,7 +929,7 @@ export class Knowledge extends Service {
     source = 'person', updatedAt = Date.now(), requireExisting = false): KnowledgeNoteView {
     const title = fileTitle(draft.title)
     if (draft.title.trim() === '') throw new Error('Give the note a title.')
-    if (draft.id !== undefined && !/^[\w-]{1,80}$/.test(draft.id)) throw new Error('Invalid note id.')
+    if (draft.id !== undefined && !NOTE_ID.test(draft.id)) throw new Error('Invalid note id.')
     const checkingExisting = draft.expected !== undefined || (requireExisting && draft.id !== undefined)
     // A new scope seeds Learned notes. An upsert must see those notes, while a stale edit must leave the scope alone.
     const prepared = checkingExisting ? undefined : this.ensure(scopeId)
@@ -768,7 +940,8 @@ export class Knowledge extends Service {
     }
     const folder = prepared ?? this.ensure(scopeId)
     const category = categoryOf(draft.category ?? existing?.category)
-    const fields = existing === undefined ? new Map<string, string>() : parseNote(readFileSync(join(this.dir, existing.path), 'utf8')).fields
+    const fields = existing === undefined ? new Map<string, string>()
+      : parseNote(this.noteFile(scopeId, join(this.dir, existing.path), { id: existing.id })).fields
     fields.set('perkos-id', existing?.id ?? draft.id ?? randomUUID())
     fields.set('category', category)
     fields.set('source', existing?.source ?? source)
@@ -795,10 +968,11 @@ export class Knowledge extends Service {
       delete review.received
       writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
     }
-    writeText(join(this.dir, path), content, provenance === undefined ? undefined : temporary => {
+    const beforeInstall = provenance === undefined ? undefined : (temporary: string) => {
       const [peer, copy] = provenance
       this.recordPrivateCopy(scopeId, sharing, { id: peer, name: copy.name }, copy.offer, id, temporary)
-    })
+    }
+    this.noteFile(scopeId, join(this.dir, path), { id, content, beforeInstall })
     if (existing !== undefined && existing.path !== path) rmSync(join(this.dir, existing.path), { force: true })
     this.ctx.emit('knowledge/changed', scopeId)
     const { body: _body, ...view } = this.noteAt(scopeId, { path, category }, reviews)
@@ -828,17 +1002,23 @@ export class Knowledge extends Service {
    * @param noteId - the note.
    */
   remove(scopeId: string, noteId: string): void {
-    this.trash(this.read(scopeId, noteId).path)
+    this.trash(scopeId, this.read(scopeId, noteId).path)
     this.ctx.emit('knowledge/changed', scopeId)
   }
 
-  private trash(path: string): void {
+  private trash(scopeId: string, path: string): void {
     const source = join(this.dir, path)
     const deletedAt = new Date()
-    let target = join(this.dir, TRASH, path)
+    const folder = this.locate(scopeId)!
+    let root = join(this.dir, TRASH, folder)
+    const owner = readJson(join(root, TRASH_SCOPE), undefined)
+    if (owner !== undefined && owner !== scopeId) root += ' ' + hashOf(scopeId)
+    let target = join(root, relative(folder, path))
     if (existsSync(target)) target = target.replace(/\.md$/i, ` ${deletedAt.getTime()}.md`)
     const move = (): void => {
       mkdirSync(dirname(target), { recursive: true })
+      const marker = join(root, TRASH_SCOPE)
+      if (!existsSync(marker)) writeFileSync(marker, JSON.stringify(scopeId), { mode: 0o600, flag: 'wx' })
       // Rename preserves mtime. Start the undo window when the note goes into the trash.
       utimesSync(source, deletedAt, deletedAt)
       renameSync(source, target)
@@ -862,7 +1042,7 @@ export class Knowledge extends Service {
       for (const file of this.files(folder)) {
         try {
           const absolute = join(this.dir, file.path)
-          const content = readFileSync(absolute, 'utf8')
+          const content = this.noteFile(scopeId, absolute)
           const id = parseNote(content).fields.get('perkos-id')
           const review = id === undefined ? undefined : reviews.get(id)
           if (id === undefined || review?.computer?.id !== computerId || review.acceptedRevision !== undefined) continue
@@ -896,7 +1076,7 @@ export class Knowledge extends Service {
         for (const note of copies) {
           const { entry, file, changedAt } = note
           const path = join(this.dir, file)
-          if (lstatSync(path, { throwIfNoEntry: false })?.ctimeMs !== changedAt || hashOf(readFileSync(path, 'utf8')) !== entry.hash) {
+          if (lstatSync(path, { throwIfNoEntry: false })?.ctimeMs !== changedAt || hashOf(this.noteFile(scopeId, path, { id: entry.id })) !== entry.hash) {
             delete reviews.get(entry.id)!.received
             continue
           }
@@ -959,7 +1139,7 @@ export class Knowledge extends Service {
       if (label === 'private' && capable && chosen !== undefined) access = { mode: 'chosen', offer: chosen.offer }
       else if (capable && isPrivateProject(scopeId) && remote?.mode === 'chosen'
         && remote.offer === (copy?.offer ?? (removed?.offer ?? 0) + 1)) access = { mode: 'copy', offer: remote.offer }
-      else if (label !== 'private' && copy === undefined) access = { mode: 'open' }
+      else if (label !== 'private' && copy === undefined && this.scopeKeys.get(scopeId)?.files !== 'protected') access = { mode: 'open' }
     }
     const copies = Object.entries(state.copies)
     let visibility: ((id: string) => boolean) | undefined
@@ -978,7 +1158,7 @@ export class Knowledge extends Service {
     const folder = this.locate(scopeId)
     for (const { path } of folder === undefined ? [] : this.files(folder, Infinity)) {
       const absolute = join(this.dir, path)
-      const id = parseNote(readFileSync(absolute, 'utf8')).fields.get('perkos-id')
+      const id = parseNote(this.noteFile(scopeId, absolute)).fields.get('perkos-id')
       if (id === undefined) continue
       const owner = tracked.get(fileIdentity(absolute) ?? '')
       if (owner === undefined && !ids.has(id)) continue
@@ -1056,7 +1236,7 @@ export class Knowledge extends Service {
       }
       const preserved = new Set<string>()
       for (const { path } of folder === undefined ? [] : this.files(folder, Infinity)) {
-        const id = parseNote(readFileSync(join(this.dir, path), 'utf8')).fields.get('perkos-id')
+        const id = parseNote(this.noteFile(scopeId, join(this.dir, path))).fields.get('perkos-id')
         if (id !== undefined && trackedIds.has(id)) preserved.add(id)
       }
       const reviews = this.reviews(scopeId, false)
@@ -1091,6 +1271,8 @@ export class Knowledge extends Service {
 
   /** The labels used for one sync operation, with business restrictions included in a project's scope. */
   syncPolicy(scopeId: string) {
+    const files = this.scopeKey(scopeId)?.files
+    if (files === 'encrypting' || files === 'decrypting') throw new Error('The knowledge scope is still migrating its note files.')
     const { project } = this.plan(scopeId)
     const orgId = project?.orgId
     const privacy = this.privacy()
@@ -1102,8 +1284,14 @@ export class Knowledge extends Service {
     return { orgId, scopeLabel, noteLabelFor, holdsBack }
   }
 
+  private reviewFileFor(scopeId: string, encrypted: boolean): string {
+    return join(this.syncDir, encrypted ? 'private-reviews' : 'reviews', `${hashOf(scopeId)}.json`)
+  }
+
   private reviewFile(scopeId: string): string {
-    return join(this.syncDir, 'reviews', `${hashOf(scopeId)}.json`)
+    const protectedFile = this.reviewFileFor(scopeId, true)
+    const open = this.reviewFileFor(scopeId, false)
+    return existsSync(protectedFile) || (!existsSync(open) && this.scopeKeys.get(scopeId)?.files === 'protected') ? protectedFile : open
   }
 
   private reviews(scopeId: string, migrate = true): Map<string, NoteReview> {
@@ -1139,8 +1327,10 @@ export class Knowledge extends Service {
       const absolute = join(this.dir, file.path)
       let content: string
       try {
-        content = readFileSync(absolute, 'utf8')
-      } catch {
+        content = this.noteFile(scopeId, absolute)
+      } catch (error) {
+        // A failed authentication must not become a deletion on a chosen computer.
+        if (this.scopeKey(scopeId)?.files === 'protected') throw error
         continue
       }
       const path = relative(folder ?? '', file.path).split(sep).join('/')
@@ -1161,7 +1351,7 @@ export class Knowledge extends Service {
         continue
       }
       // A note another editor wrote, or a copy of one: it gets an id of its own.
-      if (id === undefined || !/^[\w-]{1,80}$/.test(id) || now[id] !== undefined) {
+      if (id === undefined || !NOTE_ID.test(id) || now[id] !== undefined) {
         const copies = Object.values(this.privateScopeSync(scopeId).copies)
         if (copies.length > 0) {
           const identity = fileIdentity(absolute)
@@ -1171,7 +1361,7 @@ export class Knowledge extends Service {
         id = randomUUID()
         content = formatNote({ fields: new Map([['perkos-id', id], ...[...note.fields].filter(([key]) => key !== 'perkos-id')]), body: note.body })
         const personal = checkNote(path, content)
-        writeText(absolute, content)
+        this.noteFile(scopeId, absolute, { id, content })
         this.warnPersonal(scopeId, id, personal)
       }
       now[id] = { id, path, hash: hashOf(content) }
@@ -1212,7 +1402,7 @@ export class Knowledge extends Service {
     const folder = this.locate(scopeId)
     const found: SyncContent[] = []
     for (const file of folder === undefined ? [] : this.files(folder)) {
-      const content = readFileSync(join(this.dir, file.path), 'utf8')
+      const content = this.noteFile(scopeId, join(this.dir, file.path))
       const id = parseNote(content).fields.get('perkos-id')
       const path = relative(folder ?? '', file.path).split(sep).join('/')
       if (id === undefined || !wanted.has(id) || secretInNote(path, content)) continue
@@ -1242,6 +1432,9 @@ export class Knowledge extends Service {
     const receiveOffer = isPrivateProject(scopeId) ? transfer?.receiveOffer : undefined
     // A received copy keeps its explicit restriction even if this computer later relabels the business.
     const receivedScopeLabel = receiveOffer === undefined ? labels?.scopeLabel : 'private'
+    if (isPrivateProject(scopeId) && receivedScopeLabel === 'private' && this.scopeKey(scopeId)?.files !== 'protected') {
+      throw new Error('Private knowledge needs a protected scope key before sync can write it.')
+    }
     const privateIds = scopeId === GLOBAL_SCOPE && labels !== undefined
       ? new Set(changes.filter(change => change.noteLabel === 'private').map(change => change.id))
       : undefined
@@ -1272,7 +1465,7 @@ export class Knowledge extends Service {
     const folder = this.ensure(scopeId)
     const where = new Map<string, string>()
     for (const file of this.files(folder, receiveOffer === undefined ? MOST_NOTES : Infinity)) {
-      const id = parseNote(readFileSync(join(this.dir, file.path), 'utf8')).fields.get('perkos-id')
+      const id = parseNote(this.noteFile(scopeId, join(this.dir, file.path))).fields.get('perkos-id')
       if (id !== undefined) where.set(id, file.path)
     }
     const reviews = this.reviews(scopeId)
@@ -1293,9 +1486,9 @@ export class Knowledge extends Service {
         const info = lstatSync(join(this.dir, parent), { throwIfNoEntry: false })
         if (info !== undefined && (!info.isDirectory() || scopeIn(join(this.dir, parent)) !== undefined)) throw new Error('A synced note must stay in its own knowledge scope.')
       }
-      if (!/^[\w-]{1,80}$/.test(change.id) || parseNote(change.content).fields.get('perkos-id') !== change.id) throw new Error('A synced note must match its note id.')
+      if (!NOTE_ID.test(change.id) || parseNote(change.content).fields.get('perkos-id') !== change.id) throw new Error('A synced note must match its note id.')
       const review = reviews.get(change.id)
-      const before = current === undefined ? undefined : readFileSync(join(this.dir, current), 'utf8')
+      const before = current === undefined ? undefined : this.noteFile(scopeId, join(this.dir, current), { id: change.id })
       const received = current === undefined ? review === undefined && !state.has(change.id)
         : review?.computer?.id === computer.id && review.acceptedRevision === undefined
           && matchesReceived(review.received, inScope(current), before ?? '', join(this.dir, current))
@@ -1320,7 +1513,7 @@ export class Knowledge extends Service {
         const known = state.get(id)
         if (known !== undefined || current !== undefined) state.set(id, { id, path: known?.path ?? inScope(current ?? ''), hash: '', deleted: true })
         if (current === undefined) continue
-        this.trash(current)
+        this.trash(scopeId, current)
         where.delete(id)
         continue
       }
@@ -1328,9 +1521,10 @@ export class Knowledge extends Service {
       // Another note already sits there: this one goes beside it.
       for (let n = 2; target !== current && existsSync(join(this.dir, target)); n++) target = join(folder, path.replace(/\.md$/i, ` ${n}.md`))
       const absolute = join(this.dir, target)
-      writeText(absolute, content, sharing === undefined || receiveOffer === undefined ? undefined : temporary => {
+      const beforeInstall = sharing === undefined || receiveOffer === undefined ? undefined : (temporary: string) => {
         this.recordPrivateCopy(scopeId, sharing, computer, receiveOffer, id, temporary)
-      })
+      }
+      this.noteFile(scopeId, absolute, { id, content, beforeInstall })
       if (current !== undefined && current !== target) rmSync(join(this.dir, current), { force: true })
       where.set(id, target)
       const entry = { id, path: inScope(target), hash: hashOf(content) }
@@ -1426,7 +1620,7 @@ export class Knowledge extends Service {
   private safe(note: KnowledgeNote): boolean {
     try {
       return !looksSecret(note.title) && !looksSecret(note.category)
-        && !looksSecret(readFileSync(join(this.dir, note.path), 'utf8'))
+        && !looksSecret(this.noteFile(note.scopeId, join(this.dir, note.path), { id: note.id }))
     } catch { return false }
   }
 
