@@ -1205,8 +1205,9 @@ it('keeps the whole shared allowed list in effect after the update, and asks onl
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
   ctx.projects.setAllowed(project.id, ['npm test'])
   // Another computer's list, in effect everywhere before this computer kept decisions.
+  // Replay it without a link so the fixture represents a list already written by the old build.
   const first = allowOp(project.id, 1, ['npm test', 'npm run lint'])
-  expect(ctx.oplog.apply(`project:${project.id}`, [first], 'studio')).toMatchObject({ applied: 1 })
+  expect(ctx.oplog.apply(`project:${project.id}`, [first])).toMatchObject({ applied: 1 })
   await ctx.fiber.dispose()
   rmSync(join(dataDir, 'allowed-commands.json'))
 
@@ -1215,7 +1216,8 @@ it('keeps the whole shared allowed list in effect after the update, and asks onl
     expect(updated.projects.project(project.id)?.allow).toEqual(['npm test', 'npm run lint'])
     expect(updated.projects.pendingAllowed(project.id)).toEqual([])
     expect(existsSync(join(dataDir, 'allowed-commands.json'))).toBe(true)
-    updated.oplog.apply(`project:${project.id}`, [allowOp(project.id, 2, ['npm test', 'npm run lint', 'npm run e2e'], first.id)], 'studio')
+    // Older builds also applied new lists before deciding locally whether to use the commands.
+    updated.oplog.apply(`project:${project.id}`, [allowOp(project.id, 2, ['npm test', 'npm run lint', 'npm run e2e'], first.id)])
     expect(updated.projects.project(project.id)).toMatchObject({ allow: ['npm test', 'npm run lint'], allowWaiting: ['npm run e2e'] })
   } finally { await updated.fiber.dispose() }
 

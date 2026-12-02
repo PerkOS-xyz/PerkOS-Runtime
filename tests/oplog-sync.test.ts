@@ -30,7 +30,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
 import { Secrets } from '../src/main/core/secrets'
-import { RemoteAccess } from '../src/main/remote'
+import { RemoteAccess, type LinkReachRequest } from '../src/main/remote'
 import { freePort } from './free-port'
 import { recoveryScript } from '../src/main/core/auto-update'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
@@ -78,9 +78,11 @@ async function until(check: () => boolean): Promise<void> {
 }
 
 /** A laptop linked to a home node, with the first sync done. */
-async function pair(): Promise<{ laptop: Machine; home: Machine; homeId: string }> {
+async function pair({ manual = false } = {}): Promise<{ laptop: Machine; home: Machine; homeId: string }> {
   const home = await machine(true)
   const laptop = await machine(false)
+  // Install before linking so there is no pending automatic pass to race the manual one.
+  if (manual) vi.spyOn(laptop.ctx.oplogSync as unknown as { schedule: () => void }, 'schedule').mockImplementation(() => {})
   const node = await linkComputers(laptop.ctx.nodes, home.remote!)
   await until(() => laptop.ctx.nodes.list()[0]?.state === 'online')
   await laptop.ctx.oplogSync.sync(node.id)
@@ -100,9 +102,7 @@ it.each([
   { link: 'an own-computer link with a see-only incoming grant', may: ['see state'], allowed: false },
   { link: 'a full incoming grant', may: LINK_ACTIONS, allowed: true },
 ] as const)('applies pulled changes from $link when allowed is $allowed', async ({ may, allowed }) => {
-  const { home, laptop, homeId } = await pair()
-  // Only the explicit syncs below read from the link.
-  vi.spyOn(laptop.ctx.oplogSync as unknown as { schedule: () => void }, 'schedule').mockImplementation(() => {})
+  const { home, laptop, homeId } = await pair({ manual: true })
   if (may !== undefined) {
     linkGrants.set(laptop.ctx.root, nodeId => nodeId === homeId
       ? { agents: 'all', projects: 'all', may: [...may], givenAt: Date.now(), givenBy: 'person', completed: 0 } : undefined)
@@ -129,10 +129,113 @@ it.each([
   expect((await laptop.ctx.log.query({ eventPrefix: 'sync.refused_change' })).entries).toEqual([])
 })
 
-it('pulls a lent project over a one-way read-only link only while its lender keeps a full grant here', async () => {
+function receiverWindow(machine: Machine) {
+  const { ctx, dataDir, port } = machine
+  const remote = machine.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
+  const answers: Array<(answer: boolean | undefined) => void> = []
+  const confirm = vi.fn((_request: LinkReachRequest, _signal: AbortSignal) =>
+    new Promise<boolean | undefined>(resolve => answers.push(resolve)))
+  remote.confirmReachAtWindow = confirm
+  return { remote, confirm, answers }
+}
+
+it.each(['own', 'delegated', 'guest'] as const)('checks shared reach when pulling from a %s link', async link => {
+  const { home, laptop, homeId } = await pair({ manual: true })
+  const { deviceId } = legacyComputer(laptop.dataDir, 'Studio', homeId)
+  const { remote, confirm, answers } = receiverWindow(laptop)
+  if (link === 'guest') {
+    // A guest with every action but a task limit can already sync the raw log.
+    remote.setLinkPermission(deviceId, { agents: 'all', projects: 'all', may: LINK_ACTIONS, taskLimit: 10 })
+  }
+  if (link !== 'own') remote.setLinkReach(deviceId, true)
+  const project = home.ctx.projects.create({ orgId: home.ctx.orgs.active(), name: 'Cafe' })
+  laptop.ctx.projects.adopt(project)
+  const scope = `project:${project.id}`
+  await laptop.ctx.oplogSync.sync(homeId, [scope])
+
+  const fields = { access: 'full', allow: ['npm test'], folder: '/the/project' }
+  const instructions = { instructions: 'Run the project checks.' }
+  const ops = [
+    ...home.ctx.oplog.write(scope, 'project', project.id, fields),
+    ...home.ctx.oplog.write(scope, 'bot', 'builder', instructions),
+  ]
+  const local = { folder: '/local/project' }
+  laptop.ctx.oplog.write(scope, 'chat', 'local', local)
+  home.ctx.oplog.write(scope, 'note', 'pulled', { text: 'Arrives with every setting.' })
+
+  const projectState = () => laptop.ctx.oplog.get(scope, 'project', project.id)
+  const botState = () => laptop.ctx.oplog.get(scope, 'bot', 'builder')
+  await expect(laptop.ctx.oplogSync.sync(homeId, [scope])).resolves.toMatchObject([{
+    scope, pulled: link === 'delegated' ? { applied: 5, waiting: 0 } : { applied: 1, waiting: 4 },
+  }])
+  expect(laptop.ctx.oplog.get(scope, 'note', 'pulled')).toEqual({ text: 'Arrives with every setting.' })
+  expect(laptop.ctx.oplog.get(scope, 'chat', 'local')).toEqual(local)
+  if (link === 'delegated') {
+    expect(projectState()).toMatchObject(fields)
+    expect(botState()).toEqual(instructions)
+    expect(laptop.ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+    expect(confirm).not.toHaveBeenCalled()
+    return
+  }
+
+  for (const [index, op] of ops.entries()) {
+    await until(() => confirm.mock.calls.length === index + 1)
+    const read = op.entity === 'project' ? projectState : botState
+    expect(read()?.[op.field]).toBeUndefined()
+    expect(confirm.mock.calls[index]?.[0]).toMatchObject({
+      computer: 'Studio', kept: true, change: { summary: expect.stringContaining('"Cafe"') },
+    })
+    answers[index]!(true)
+    await until(() => JSON.stringify(read()?.[op.field]) === JSON.stringify(op.value))
+  }
+  expect(laptop.ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+  expect(confirm).toHaveBeenCalledTimes(4)
+  const entries = (await laptop.ctx.log.query({ eventPrefix: 'sync.reach_' })).entries
+  for (const op of ops) {
+    for (const result of ['held', 'accepted']) {
+      expect(entries).toContainEqual(expect.objectContaining({
+        event: `sync.reach_${result}`, projectId: project.id,
+        data: { peerNodeId: homeId, author: homeId, field: op.field, opId: op.id },
+      }))
+    }
+  }
+})
+
+it('reopens held reach after restart and keeps a refusal through the next pull', async () => {
   const { home, laptop, homeId } = await pair()
-  // Only the explicit syncs below read from the link.
-  vi.spyOn(laptop.ctx.oplogSync as unknown as { schedule: () => void }, 'schedule').mockImplementation(() => {})
+  const project = home.ctx.projects.create({ orgId: home.ctx.orgs.active(), name: 'Cafe' })
+  laptop.ctx.projects.adopt(project)
+  const scope = `project:${project.id}`
+  const [access] = home.ctx.oplog.write(scope, 'project', project.id, { access: 'full' })
+  home.ctx.oplog.write(scope, 'project', project.id, { folder: '/from/studio' })
+  await laptop.ctx.oplogSync.sync(homeId, [scope])
+  expect(laptop.ctx.oplog.get(scope, 'project', project.id)).not.toHaveProperty('access')
+  expect(laptop.ctx.oplog.get(scope, 'project', project.id)).not.toHaveProperty('folder')
+
+  await laptop.ctx.fiber.dispose()
+  machines.splice(machines.indexOf(laptop), 1)
+  const restarted = await machine(false, laptop.dataDir)
+  const { remote, confirm, answers } = receiverWindow(restarted)
+  remote.askSharedReach()
+  await until(() => confirm.mock.calls.length === 1)
+  expect(confirm.mock.calls[0]?.[0].change.summary).toContain('Full access')
+  answers[0]!(false)
+  await until(() => confirm.mock.calls.length === 2)
+  expect(confirm.mock.calls[1]?.[0].change.detail).toBe('/from/studio')
+  answers[1]!(true)
+  await until(() => restarted.ctx.oplog.get(scope, 'project', project.id)?.folder === '/from/studio')
+
+  await until(() => restarted.ctx.nodes.list()[0]?.state === 'online')
+  await restarted.ctx.oplogSync.sync(homeId, [scope])
+  expect(restarted.ctx.oplog.get(scope, 'project', project.id)).not.toHaveProperty('access')
+  expect(confirm).toHaveBeenCalledTimes(2)
+  expect((await restarted.ctx.log.query({ eventPrefix: 'sync.reach_refused' })).entries).toContainEqual(expect.objectContaining({
+    projectId: project.id, data: { peerNodeId: homeId, author: homeId, field: 'access', opId: access!.id },
+  }))
+})
+
+it('pulls a lent project over a one-way read-only link only while its lender keeps a full grant here', async () => {
+  const { home, laptop, homeId } = await pair({ manual: true })
   const project = home.ctx.projects.create({ orgId: home.ctx.orgs.active(), name: 'Lent project' })
   laptop.ctx.projects.adopt(project)
   const scope = `project:${project.id}`
@@ -575,6 +678,33 @@ describe('shared data between two nodes', () => {
     await receiver.ctx.oplogSync.sync(relayId)
     expect(receiver.ctx.oplog.get('global', 'note', 'forwarded')).toEqual({ text: 'Written on the original computer' })
     expect(receiver.ctx.oplog.since('global', {}).find(each => each.id === op!.id)).toEqual(op)
+  })
+
+  it('distinguishes the writer and relay in a held reach question', async () => {
+    const relay = await machine(true)
+    const author = await machine(false)
+    const receiver = await machine(false)
+    for (const { ctx } of [relay, author, receiver]) {
+      vi.spyOn(ctx.oplogSync as unknown as { schedule: () => void }, 'schedule').mockImplementation(() => {})
+    }
+    const relayId = relay.ctx.nodes.self().id
+    for (const { ctx } of [author, receiver]) {
+      await linkComputers(ctx.nodes, relay.remote!)
+      await until(() => ctx.nodes.onlineIds().includes(relayId))
+    }
+    const { confirm } = receiverWindow(receiver)
+    const instructions = { instructions: 'Run the project checks.' }
+    author.ctx.oplog.write('global', 'bot', 'builder', instructions)
+    await author.ctx.oplogSync.sync(relayId)
+    await receiver.ctx.oplogSync.sync(relayId)
+
+    await until(() => confirm.mock.calls.length === 1)
+    const relayName = receiver.ctx.nodes.list().find(node => node.id === relayId)!.name
+    expect(confirm.mock.calls[0]?.[0]).toMatchObject({
+      computer: 'An unlisted computer', kept: true,
+      change: { summary: expect.stringContaining(`Received through ${JSON.stringify(relayName)}.`) },
+    })
+    expect(receiver.ctx.oplog.get('global', 'bot', 'builder')).toBeUndefined()
   })
 
   it('reports a linked computer in nodes.self after a legacy change and clears it after a signed change', async () => {
