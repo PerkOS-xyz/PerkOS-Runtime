@@ -18,10 +18,16 @@ export interface MergeTrainCandidate extends MergeChain {
   parent: string
 }
 
+export interface MergeTestCount {
+  suite: string
+  total: number
+}
+
 export interface MergeTrainCheck {
   candidate: MergeTrainCandidate
   computer: string
   result: 'passed' | 'checks-failed' | undefined
+  testCount?: MergeTestCount
 }
 
 /** Build an ordered chain of merge commits in the object store. */
@@ -110,6 +116,7 @@ export async function checkGroup(input: {
   cache?: CheckCache
   turn: CheckTurn
   onFinished?: CheckFinished
+  onExecution?: Parameters<typeof runChecks>[0]['onExecution']
 }): Promise<boolean> {
   const { folder, projectRoot, base, chain, checks, full, checkMinutes, cache, turn } = input
   const { signal, log, fields } = turn
@@ -133,7 +140,7 @@ export async function checkGroup(input: {
 
       const results = await runChecks({
         folder: temporary, base, checks, full, workers, measureWorkers: true, signal, cache, proofProducer: 'group', fresh: input.onFinished !== undefined, expectedTree: chain.tree,
-        retryUntouchedInPlace: false, checkMinutes, onFinished: (...args) => {
+        retryUntouchedInPlace: false, checkMinutes, onExecution: input.onExecution, onFinished: (...args) => {
           journal('merge')(...args)
           input.onFinished?.(...args)
         },
