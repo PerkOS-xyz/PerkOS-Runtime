@@ -5,9 +5,9 @@ import type {
   LendingAction, LendingDeskCalls, LendingLimits, LendingOffer, LendingQuestion, LendingRequest, LinkRequest,
   LendingTaskEvent, LendingTaskRef, LendingTaskStatus,
 } from '../../../shared/contract'
-import { lendingLimits, lendingTerms, type LendingGrants } from '../../core/lending-grant'
-import { objectOf } from '../../core/link-exchange'
+import { lendingLimits, type LendingGrants } from '../../core/lending-grant'
 import { readJson, writeJson } from '../../core/store'
+import type { LendingSeats } from './seat'
 
 export class DeskRefusal extends Error {}
 
@@ -33,17 +33,6 @@ function text(value: unknown, field: string, max: number, multiline = false): st
     throw new DeskRefusal('Enter valid ' + field + '.')
   }
   return value
-}
-
-export function lendingOffer(value: unknown): LendingOffer {
-  const { agent, modelRoute, limits, terms } = objectOf(value)
-  const { name, role } = objectOf(agent)
-  const offer = {
-    agent: { name: text(name, 'agent name', 200), role: text(role, 'agent role', 200) },
-    modelRoute: text(modelRoute, 'model route', 200).trim(), limits: lendingLimits(limits), terms: lendingTerms(terms),
-  }
-  if (offer.limits.until <= Date.now()) throw new DeskRefusal('Choose an expiry in the future.')
-  return offer
 }
 
 export function fitsLimits(limits: LendingLimits, ceiling: LendingLimits): boolean {
@@ -73,14 +62,15 @@ function submission(args: Record<string, unknown>, maxBytes: number): Work {
 export type TaskMethod = Exclude<keyof LendingDeskCalls, 'lend.offer' | 'lend.request'>
 
 export class LendingDesk {
-  constructor(private readonly dir: string, private readonly grants: LendingGrants, private readonly changed: () => void) {}
+  constructor(private readonly dir: string, private readonly grants: LendingGrants, private readonly changed: () => void,
+    private readonly seats?: LendingSeats) {}
 
   requestFor(deviceId: string): SavedRequest | undefined {
     return readJson(join(this.dir, 'request-' + deviceId + '.json'), undefined) as SavedRequest | undefined
   }
 
   request(deviceId: string, offer: LendingOffer, args: Record<string, unknown>, network: LinkRequest['network']): { received: true } {
-    const { purpose, projectName, expectedTasks, limits } = args
+    const { purpose, projectName, expectedTasks, limits, keepMemory } = args
     let wanted: LendingLimits
     try { wanted = lendingLimits(limits) } catch (error) {
       throw new DeskRefusal((error as Error).message)
@@ -88,7 +78,9 @@ export class LendingDesk {
     if (!whole(expectedTasks, 1) || expectedTasks > wanted.taskLimit || !fitsLimits(wanted, offer.limits) || wanted.until <= Date.now()) {
       throw new DeskRefusal('The request must fit the offered limits.')
     }
-    const request = { purpose: text(purpose, 'purpose', 2000, true), projectName: text(projectName, 'project name', 200), expectedTasks, limits: wanted }
+    if (keepMemory !== undefined && typeof keepMemory !== 'boolean') throw new DeskRefusal('Choose whether to keep grant memory.')
+    const request = { purpose: text(purpose, 'purpose', 2000, true), projectName: text(projectName, 'project name', 200),
+      expectedTasks, limits: wanted, ...(keepMemory === true ? { keepMemory } : {}) }
     const previous = this.requestFor(deviceId)
     if (previous === undefined) {
       writeJson(join(this.dir, 'request-' + deviceId + '.json'), { ...request, at: Date.now(), network })
@@ -166,6 +158,10 @@ export class LendingDesk {
     const action = method === 'lend.answer' ? 'ask' : method.slice(5) as LendingAction | 'end'
     const grant = this.authorize(grantId, holder, action, issuer)
     if (method === 'lend.end') {
+      if (args.keepMemory !== undefined) {
+        if (typeof args.keepMemory !== 'boolean') throw new DeskRefusal('Choose whether to keep grant memory.')
+        this.seats?.keepMemory(grantId, args.keepMemory)
+      }
       this.grants.end(grantId)
       return { ended: true }
     }

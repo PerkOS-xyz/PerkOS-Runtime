@@ -2,7 +2,8 @@ import { NodeFingerprint } from '../nodes/NodeFingerprint'
 import { encryptionLine } from '../nodes/nodeLine'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { useEffect, useState } from 'react'
-import { LENDING_ACTIONS, LENDING_ROUTE_NOTICE, type CoreEvent, type DeviceScope, type DeviceView, type LendingGrantDraft, type LendingGrantView, type LendingRequestView, type RemoteStatus } from '../../../shared/contract'
+import { LENDING_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LendingGrantDraft, type LendingGrantView, type LendingRequestView, type LendingSeatView, type RemoteStatus } from '../../../shared/contract'
+import { ROUTE_CLASS_LABELS } from '../../../shared/model-choice'
 import { ConnectAgent } from './ConnectAgent'
 import { InviteComputer } from './InviteComputer'
 import { usePairingQr } from './usePairingQr'
@@ -40,6 +41,8 @@ function LendingGrants({ devices, grants, requests, origin }: {
   devices: DeviceView[]; grants: LendingGrantView[]; requests: LendingRequestView[]; origin?: string
 }) {
   const [form, setForm] = useState<'invite' | 'grant' | LendingRequestView>()
+  const [seats, setSeats] = useState<LendingSeatView[]>([])
+  const [seatId, setSeatId] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
   const remote = window.perkos.remote
@@ -49,6 +52,8 @@ function LendingGrants({ devices, grants, requests, origin }: {
     && (device.permission?.completed ?? 0) < (device.permission?.taskLimit ?? Infinity))
   if (grants.length === 0 && borrowers.length === 0 && requests.length === 0 && origin === undefined) return null
   const request = typeof form === 'object' ? form : undefined
+  const selected = seats.find(seat => seat.id === seatId)
+  const route = request?.offer ?? selected?.route
   const inviting = form === 'invite'
   const expires = request === undefined ? undefined
     : new Date(request.limits.until - new Date(request.limits.until).getTimezoneOffset() * 60_000).toISOString().slice(0, 16)
@@ -62,6 +67,11 @@ function LendingGrants({ devices, grants, requests, origin }: {
       setBusy(false)
     }
   }
+  const chooseSeat = (mode: 'invite' | 'grant') => { void run(async () => {
+    setSeats((await remote.lendingSeats()).filter(seat => seat.route !== undefined))
+    setSeatId('')
+    setForm(mode)
+  }) }
   return <div className="computer-invitation">
     <h3>Lending grants</h3>
     {grants.length > 0 && <ul className="devices-list" aria-label="Lending grants">
@@ -97,7 +107,8 @@ function LendingGrants({ devices, grants, requests, origin }: {
         <div>
           <b>{each.borrower} requests {each.offer.agent.name} for {each.projectName}</b>
           <span>{each.purpose}</span>
-          <span>{each.expectedTasks} expected tasks · {each.offer.modelRoute} · {each.network}</span>
+          <span>{each.expectedTasks} expected tasks · {each.offer.modelRoute}
+            {each.offer.routeClass !== undefined && ` · ${ROUTE_CLASS_LABELS[each.offer.routeClass]}`} · {each.network}</span>
         </div>
         <button type="button" className="ghost" disabled={busy} onClick={() => setForm(each)}>Review lending request</button>
       </li>)}</ul>}
@@ -105,12 +116,12 @@ function LendingGrants({ devices, grants, requests, origin }: {
     {form !== undefined && <form key={request?.deviceId ?? form.toString()} className="link-permission-form"
       aria-label={inviting ? 'Create a lending offer' : 'Issue a lending grant'} onSubmit={event => {
       event.preventDefault()
-      if (busy) return
+      if (busy || route === undefined) return
       const data = new FormData(event.currentTarget)
       const field = (name: string) => String(data.get(name) ?? '')
       const limit = (name: string) => Number(field(name))
       const draft: LendingGrantDraft = {
-        seat: { id: field('seat'), modelRoute: field('modelRoute') },
+        seat: { id: request?.offer.seatId ?? seatId, modelRoute: route.modelRoute },
         may: LENDING_ACTIONS.filter(action => data.has(action)),
         limits: {
           until: new Date(field('until')).getTime(), taskLimit: limit('taskLimit'), tokenBudget: limit('tokenBudget'),
@@ -122,7 +133,7 @@ function LendingGrants({ devices, grants, requests, origin }: {
       }
       void run(async () => {
         if (inviting && origin !== undefined) await remote.inviteForLending(origin, {
-          agent: { name: field('seat'), role: field('role') }, modelRoute: draft.seat.modelRoute, limits: draft.limits, terms: draft.terms,
+          seatId, limits: draft.limits, terms: draft.terms,
         })
         else await remote.issueLendingGrant(request?.deviceId ?? field('borrower'), draft)
         setForm(undefined)
@@ -131,11 +142,16 @@ function LendingGrants({ devices, grants, requests, origin }: {
       {!inviting && request === undefined && <label>Borrower <select name="borrower" required>{borrowers.map(device =>
         <option key={device.id} value={device.id}>{device.name} · {device.fingerprint}</option>)}</select></label>}
       {request !== undefined && <p>Review limits for {request.borrower}. You can reduce the amounts requested.</p>}
-      <label>{inviting ? 'Agent name' : 'Guest seat ID'} <input name="seat" required maxLength={200} defaultValue={request?.offer.agent.name} /></label>
-      {inviting && <label>Agent role <input name="role" required maxLength={200} /></label>}
-      <label>Model route <input name="modelRoute" required maxLength={200} defaultValue={request?.offer.modelRoute} readOnly={request !== undefined} /></label>
-      {inviting ? <p>{LENDING_ROUTE_NOTICE}</p>
-        : <fieldset><legend>Allowed actions</legend>{LENDING_ACTIONS.map(action =>
+      {request === undefined ? <label>Guest seat <select value={seatId} required onChange={event => setSeatId(event.target.value)}>
+        <option value="">Choose a guest seat</option>
+        {seats.map(seat => <option key={seat.id} value={seat.id}>{seat.name}</option>)}
+      </select></label> : <p>{request.offer.agent.name} · {request.offer.agent.role}</p>}
+      {request === undefined && seats.length === 0 && <p>Create a guest seat with an available route in Agents.</p>}
+      {route !== undefined && <label>Model route <input name="modelRoute" readOnly
+        value={route.modelRoute + (route.routeClass === undefined ? '' : ` · ${ROUTE_CLASS_LABELS[route.routeClass]}`)} /></label>}
+      {route?.modelRouteNotice !== undefined && <p>{route.modelRouteNotice}</p>}
+      {request !== undefined && <p>Lending pack {request.offer.packLabels?.join(', ') || 'None'}</p>}
+      {!inviting && <fieldset><legend>Allowed actions</legend>{LENDING_ACTIONS.map(action =>
           <label key={action}><input name={action} type="checkbox" defaultChecked /> {action}</label>)}</fieldset>}
       <label>Expires <input name="until" type="datetime-local" required defaultValue={expires} max={expires} /></label>
       <fieldset><legend>Budgets and limits</legend>{LENDING_LIMITS.map(([name, label]) =>
@@ -150,13 +166,13 @@ function LendingGrants({ devices, grants, requests, origin }: {
       <label>Deletion promise <input name="deletionPromise" required maxLength={1200}
         defaultValue={request?.offer.terms.deletionPromise} readOnly={request !== undefined} /></label>
       <div className="link-permission-actions">
-        <button type="submit" className="primary" disabled={busy}>{inviting ? 'Create lending invitation' : 'Review grant'}</button>
+        <button type="submit" className="primary" disabled={busy || route === undefined}>{inviting ? 'Create lending invitation' : 'Review grant'}</button>
         <button type="button" className="ghost" disabled={busy} onClick={() => setForm(undefined)}>Cancel</button>
       </div>
     </form>}
-    {form === undefined && borrowers.length > 0 && <button type="button" className="ghost" disabled={busy} onClick={() => setForm('grant')}>Lend a guest seat</button>}
+    {form === undefined && borrowers.length > 0 && <button type="button" className="ghost" disabled={busy} onClick={() => chooseSeat('grant')}>Lend a guest seat</button>}
     {form === undefined && origin !== undefined && <button type="button" className="ghost" disabled={busy}
-      onClick={() => setForm('invite')}>Invite a borrower</button>}
+      onClick={() => chooseSeat('invite')}>Invite a borrower</button>}
   </div>
 }
 

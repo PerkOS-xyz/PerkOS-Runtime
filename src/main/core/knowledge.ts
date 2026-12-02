@@ -23,8 +23,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, type FSWatcher, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, watch, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { CoreEvent, KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgePrivacy, KnowledgePrivacyLabel, KnowledgePrivacyTarget, KnowledgeScope, Project, RouteClass, Task } from '../../shared/contract'
-import { businessOfScope, isPrivacyLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
+import type { CoreEvent, KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgePrivacy, KnowledgePrivacyLabel, KnowledgePrivacyTarget, KnowledgeScope, LendingNoteOption, Project, RouteClass, Task } from '../../shared/contract'
+import { businessOfScope, isPrivacyLabel, noteLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
 import { looksPersonal, looksSecret, type PersonalData } from '../../shared/knowledge-scan'
 import type {} from './chats'
 import type {} from './db'
@@ -394,6 +394,42 @@ export class Knowledge extends Service {
   /** @returns whether one note may go to a model on this route class. To test many notes, use `privacyFilter`. */
   readableBy(note: PrivacyNote, routeClass: RouteClass | undefined): boolean {
     return this.privacyFilter(routeClass)(note)
+  }
+
+  lendingLabels(): (note: PrivacyNote) => KnowledgePrivacyLabel {
+    const privacy = this.privacy()
+    const orgOf = this.privacyBusinesses()
+    return note => noteLabel(privacy, note, orgOf(note.scopeId))
+  }
+
+  private lendingNoteProblem(note: KnowledgeNote, privacy: KnowledgePrivacyLabel): string | undefined {
+    if (privacy === 'private') return 'Private notes cannot be added to a lending pack.'
+    if (!this.safe(note)) return 'A selected note cannot be added to a lending pack.'
+  }
+
+  lendingNotes(): LendingNoteOption[] {
+    const labelOf = this.lendingLabels()
+    return this.scopes().flatMap(scope => scope.notes === 0 ? [] : this.all(scope.id)
+      .filter(note => this.lendingNoteProblem(note, labelOf(note)) === undefined)
+      .map(({ id, scopeId, title }) => ({ id, scopeId, title, scope: scope.label })))
+  }
+
+  copyForLending(refs: readonly PrivacyNote[]) {
+    const labelOf = this.lendingLabels()
+    const scopes = new Map<string, KnowledgeNote[]>()
+    return refs.map(ref => {
+      const privacy = labelOf(ref)
+      let notes = scopes.get(ref.scopeId)
+      if (notes === undefined) {
+        notes = this.all(ref.scopeId)
+        scopes.set(ref.scopeId, notes)
+      }
+      const note = notes.find(each => each.id === ref.id)
+      if (note === undefined) throw new Error('A selected lending note is no longer available.')
+      const problem = this.lendingNoteProblem(note, privacy)
+      if (problem !== undefined) throw new Error(problem)
+      return { ...ref, title: note.title, text: forAgent(note, `### ${note.title}\n\n${note.body.trim()}`), privacy }
+    })
   }
 
   /** Each scope's folder, by the `perkos-scope` its `_index.md` names, up to two levels down. */

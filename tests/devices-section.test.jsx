@@ -15,7 +15,8 @@ it('shows the lending request and pre-fills the window’s grant review with its
     maxBundleBytes: 1000, maxPatchBytes: 2000, maxTaskMinutes: 5 }
   const terms = { outputOwner: 'borrower', deletionPromise: 'Delete the workspace.' }
   const request = { deviceId: 'borrower', borrower: 'Ana', network: 'Same network', purpose: 'Update two pages', projectName: 'Docs',
-    expectedTasks: 2, limits, offer: { agent: { name: 'Guest coder', role: 'Builder' }, modelRoute: 'builtin/local', terms, limits } }
+    expectedTasks: 2, limits, offer: { seatId: 'guest-seat', agent: { name: 'Guest coder', role: 'Builder' },
+      modelRoute: 'builtin/local', routeClass: 'local', packLabels: ['Shared checklist'], terms, limits } }
   const status = { enabled: false, port: 3170, urls: [], devices: [], lendingRequests: [request] }
   const call = vi.fn(async method => method === 'remote.status' ? status : method === 'remote.linkRequests' ? [] : undefined)
   window.perkos = buildApi(call, () => () => {})
@@ -29,11 +30,13 @@ it('shows the lending request and pre-fills the window’s grant review with its
     await act(async () => requests.querySelector('button').click())
     const form = container.querySelector('[aria-label="Issue a lending grant"]')
     expect(form.elements.modelRoute.readOnly).toBe(true)
+    expect(form.elements.modelRoute.value).toBe('builtin/local · Local')
+    expect(form.textContent).toContain('Shared checklist')
     expect(form.elements.taskLimit.value).toBe('2')
     form.elements.taskLimit.value = '1'
     await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
     expect(call).toHaveBeenCalledWith('lend.grant', 'borrower', expect.objectContaining({
-      seat: { id: 'Guest coder', modelRoute: 'builtin/local' }, terms, limits: expect.objectContaining({ taskLimit: 1 }),
+      seat: { id: 'guest-seat', modelRoute: 'builtin/local' }, terms, limits: expect.objectContaining({ taskLimit: 1 }),
     }))
   } finally {
     act(() => root.unmount())

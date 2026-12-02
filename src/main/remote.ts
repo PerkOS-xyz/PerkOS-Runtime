@@ -24,7 +24,8 @@ import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_REACH_PART_MS } from '../shared/linked-timeout'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/board-events'
-import { LENDING_ROUTE_NOTICE, LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LendingOffer, type LendingRequestView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
+import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LendingOffer, type LendingRequestView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
+import { ROUTE_CLASS_LABELS } from '../shared/model-choice'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
 import { type Asking, askingOf, sayable } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler, LINKED_SEND_BACK, WORK_CALLS, WORK_PERMISSION } from './api'
@@ -48,7 +49,8 @@ import { forOthers, forwardEvents, NOT_TO_LINKED_COMPUTERS } from './events'
 import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, REACH_NEEDS_WINDOW, taskInPermission, versionForLink, type LinkReachChange } from './link-permission'
 import type {} from './plugins/node-load'
 import * as lending from './plugins/lending'
-import { fitsLimits, LendingDesk, lendingOffer } from './plugins/lending/desk'
+import { fitsLimits, LendingDesk } from './plugins/lending/desk'
+import { LendingSeats } from './plugins/lending/seat'
 import { QuestionQueue, type LinkReachRequest } from './reach-confirm'
 import { LINK_RENEW_CALL, LINK_RENEW_HEADER, LINK_RENEW_VERSION, linkedReachProgress } from './core/node-link'
 import type { AllowWriter } from './core/projects'
@@ -286,6 +288,7 @@ interface Session {
 
 export class RemoteAccess {
   readonly lending: LendingGrants
+  readonly lendingSeats: LendingSeats
   readonly lendingDesk: LendingDesk
   private readonly lendingPlugin: Fiber
   private lendingListener?: lending.DeskListener
@@ -418,12 +421,14 @@ export class RemoteAccess {
     this.linkEnds = new LinkEndNotes(join(options.dataDir, 'incoming-link-ends.json'))
     this.lending = new LendingGrants(join(options.dataDir, 'lending-grants.json'), (record, notices) => {
       if (record.direction === 'lent') {
+        this.lendingSeats.reap()
         for (const socket of this.sockets.clients) this.sendLendingGrants(socket as WatchedSocket, record.grant.id)
       }
       this.changed()
       for (const notice of notices) this.ctx.emit('lending/notice', record.grant.seat.id, notice)
     })
-    this.lendingDesk = new LendingDesk(join(options.dataDir, 'lending-desk'), this.lending, () => this.changed())
+    this.lendingSeats = new LendingSeats(ctx, options.dataDir, this.lending)
+    this.lendingDesk = new LendingDesk(join(options.dataDir, 'lending-desk'), this.lending, () => this.changed(), this.lendingSeats)
     this.lendingPlugin = ctx.plugin(lending, {
       desk: this.lendingDesk,
       register: listen => {
@@ -708,10 +713,12 @@ export class RemoteAccess {
     if (device.lendingOffer === undefined) return
     const request = this.lendingDesk.requestFor(device.id)
     if (request === undefined || request.limits.until <= Date.now()) return
+    const offer = this.lendingSeats.currentOffer(device.lendingOffer)
+    if (offer === undefined) return
     const holder = thumbprintOf(device.key)
     if (grants.some(({ direction, grant }) => direction === 'lent' && grant.holder === holder && grant.issuedAt >= request.at)) return
     const { at: _at, ...details } = request
-    return { ...details, deviceId: device.id, borrower: device.name, offer: device.lendingOffer } satisfies LendingRequestView
+    return { ...details, deviceId: device.id, borrower: device.name, offer } satisfies LendingRequestView
   }
 
   async issueLendingGrant(deviceId: string, value: unknown): Promise<void> {
@@ -728,11 +735,15 @@ export class RemoteAccess {
     if (key === undefined) throw new Error('Unlock this computer’s signing key before lending.')
     if (draft.limits.until <= Date.now()) throw new Error('Choose an expiry in the future.')
     const { seat, limits, terms } = draft
+    const profile = this.lendingSeats.resolve(seat.id)
+    if (seat.modelRoute !== profile.route.modelRoute) throw new Error('The guest seat’s model route changed. Review it again.')
+    const review = this.lendingSeats.offer(profile, { limits, terms })
     const request = this.pendingLendingRequest(borrower)
     const network = request?.network ?? [...this.sockets.clients].map(socket => socket as WatchedSocket)
       .find(socket => socket.deviceId === deviceId && socket.readyState === socket.OPEN)?.lendingPeer?.network
     const offer = borrower.lendingOffer
-    if (offer !== undefined && (seat.modelRoute !== offer.modelRoute || terms.outputOwner !== offer.terms.outputOwner
+    if (offer !== undefined && (this.lendingSeats.currentOffer(offer) === undefined || seat.id !== offer.seatId
+      || terms.outputOwner !== offer.terms.outputOwner
       || terms.deletionPromise !== offer.terms.deletionPromise || !fitsLimits(limits, request?.limits ?? offer.limits))) {
       throw new Error('Use the offered route and terms and stay within the requested limits.')
     }
@@ -741,14 +752,16 @@ export class RemoteAccess {
       computer: sayable(borrower.name) || 'Linked computer',
       lendingGrant: true,
       change: {
-        summary: `Lend guest seat ${JSON.stringify(seat.id)} until ${new Date(limits.until).toLocaleString()}?`,
+        summary: `Lend guest seat ${JSON.stringify(profile.name)} until ${new Date(limits.until).toLocaleString()}?`,
         detail: [
           `Borrower fingerprint ${nodeFingerprint(borrower.key)} · ${network ?? 'Network unavailable'}`,
-          `Model route ${seat.modelRoute}`,
-          LENDING_ROUTE_NOTICE,
+          `Model route ${seat.modelRoute} · ${ROUTE_CLASS_LABELS[profile.route.routeClass]}`,
+          ...(profile.route.modelRouteNotice === undefined ? [] : [profile.route.modelRouteNotice]),
+          `Lending pack ${review.packLabels?.join(', ') || 'None'}`,
           ...(request === undefined ? [] : [
             `Project ${request.projectName} · ${request.expectedTasks} expected tasks`,
             `Borrower’s purpose ${JSON.stringify(request.purpose)}`,
+            ...(request.keepMemory === true ? ['The borrower asked to keep the grant’s memory.'] : []),
           ]),
           `Allowed actions ${draft.may.join(', ')}`,
           `Budget ${limits.taskLimit} accepted results, ${limits.tokenBudget} tokens, ${limits.minuteBudget} minutes`,
@@ -766,7 +779,14 @@ export class RemoteAccess {
       throw new Error('A signing key changed while the grant was being confirmed.')
     }
     if (!isDeepStrictEqual(this.pendingLendingRequest(current), request)) throw new Error('The lending request changed. Review it again.')
-    this.lending.issue(key, current.key, current.name, draft)
+    const latest = this.lendingSeats.resolve(seat.id)
+    if (!isDeepStrictEqual(latest, profile) || !isDeepStrictEqual(this.lendingSeats.offer(latest, { limits, terms }), review)) {
+      throw new Error('The guest seat changed. Review it again.')
+    }
+    this.lending.issue(key, current.key, current.name, draft, {
+      prepare: id => this.lendingSeats.prepare(id, profile, request?.keepMemory === true),
+      discard: id => this.lendingSeats.discard(id),
+    })
   }
 
   private sendLendingGrants(socket: WatchedSocket, grantId?: string): void {
@@ -1313,7 +1333,9 @@ export class RemoteAccess {
       request.invitationId !== undefined && request.invitationId === this.lendingInvitation?.id)) {
       throw new Error('Finish or cancel the open computer invitation first.')
     }
-    const offer = value === undefined ? undefined : lendingOffer(value)
+    const fields = value === undefined ? undefined : objectOf(value)
+    const offer = fields === undefined ? undefined
+      : this.lendingSeats.offer(this.lendingSeats.resolve(fields.seatId), { limits: fields.limits, terms: fields.terms })
     const { id } = this.invite(address, { agents: [], projects: [], may: [] })
     this.lendingInvitation = offer === undefined ? undefined : { id, offer, secret: randomBytes(24).toString('base64url') }
     this.changed()
@@ -1924,6 +1946,7 @@ export class RemoteAccess {
     ownedListeners.delete(this.ctx.root)
     sharedReachDelegation.delete(this.ctx.root)
     this.confirmReachAtWindow = undefined
+    this.lendingSeats.dispose()
     clearTimeout(this.permissionTimer)
     this.stopEvents()
     this.stopAgentProjects()
@@ -2806,12 +2829,14 @@ export class RemoteAccess {
           offer: secret => {
             const invitation = this.lendingInvitation
             if (invitation !== undefined && invitation.id === this.invitations.current()?.id && sameSecret(invitation.secret, secret)) {
-              return invitation.offer
+              return this.lendingSeats.currentOffer(invitation.offer)
             }
           },
           borrower: () => {
             const device = this.named(request)
-            if (this.lendingBorrower(device)) return { id: device.id, key: device.key, offer: device.lendingOffer }
+            if (this.lendingBorrower(device)) return {
+              id: device.id, key: device.key, offer: () => this.lendingSeats.currentOffer(device.lendingOffer),
+            }
           },
         }
       })

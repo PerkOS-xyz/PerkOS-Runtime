@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
-import { LENDING_ROUTE_NOTICE, type LendingDeskCalls, type LendingOffer } from '../../../shared/contract'
+import type { LendingDeskCalls, LendingOffer } from '../../../shared/contract'
 import { objectOf } from '../../core/link-exchange'
 import { linkNetwork } from '../../core/link-requests'
 import { pinnedPost, PinnedLinkAgent } from '../../core/link-tls'
@@ -21,7 +21,7 @@ const taskMethods: ReadonlySet<string> = new Set<TaskMethod>([
 
 const digest = (body: Buffer | string) => createHash('sha256').update(body).digest('base64url')
 
-type DeskPeer = { id: string; key: PublicJwk; offer?: LendingOffer }
+type DeskPeer = { id: string; key: PublicJwk; offer(): LendingOffer | undefined }
 type DeskAccess = { issuer: string; offer(invitation: unknown): LendingOffer | undefined; borrower(): DeskPeer | undefined }
 export type DeskListener = (request: IncomingMessage, response: ServerResponse, access: () => DeskAccess | undefined) => Promise<void>
 
@@ -64,7 +64,7 @@ async function listenAtDesk(desk: LendingDesk, request: IncomingMessage, respons
     if (method === 'lend.offer') {
       const offer = allowed.offer(args.invitation)
       if (offer === undefined || offer.limits.until <= Date.now()) return reply(403, { error: 'A current lending invitation is required.' })
-      return reply(200, { result: { ...offer, modelRouteNotice: LENDING_ROUTE_NOTICE } })
+      return reply(200, { result: offer })
     }
     const peer = allowed.borrower()
     const proof = peer === undefined ? undefined : signedBy(request.headers[PROOF_HEADER], peer.key, PROOF)
@@ -73,8 +73,9 @@ async function listenAtDesk(desk: LendingDesk, request: IncomingMessage, respons
       return reply(403, { error: 'A current signature from the linked borrower is required.' })
     }
     if (method === 'lend.request') {
-      if (peer.offer === undefined) return reply(403, { error: 'Join with a lending invitation before requesting a grant.' })
-      return reply(200, { result: desk.request(peer.id, peer.offer, args, linkNetwork(request.socket.remoteAddress ?? '')) })
+      const offer = peer.offer()
+      if (offer === undefined) return reply(403, { error: 'Join with a current lending invitation before requesting a grant.' })
+      return reply(200, { result: desk.request(peer.id, offer, args, linkNetwork(request.socket.remoteAddress ?? '')) })
     }
     return reply(200, { result: desk.call(method as TaskMethod, args, thumbprintOf(peer.key), allowed.issuer) })
   } catch (error) {

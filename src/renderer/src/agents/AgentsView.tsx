@@ -1,10 +1,10 @@
 import { agentAccessBlock } from '../../../shared/agent-access'
 import { CheckAccess } from './CheckAccess'
 import { agentModel, modelEffort } from '../../../shared/model'
-import { modelRouteClass, ROUTE_CLASSES, ROUTE_CLASS_LABELS } from '../../../shared/model-choice'
+import { modelGroups, modelRouteClass, modelValue, readModelValue, ROUTE_CLASSES, ROUTE_CLASS_LABELS } from '../../../shared/model-choice'
 import { useEffect, useState, type ReactNode } from 'react'
 import { MessageSquare, Plus, Users } from 'lucide-react'
-import { KNOWLEDGE_PRIVACY_LABELS, labelAllows, type Bot, type NodeView, type Org, type RouteClass, type RuntimeStatus } from '../../../shared/contract'
+import { KNOWLEDGE_PRIVACY_LABELS, labelAllows, type Bot, type LendingNoteOption, type LendingNoteRef, type LendingSeatView, type NodeView, type Org, type RouteClass, type RuntimeStatus } from '../../../shared/contract'
 import { SPARKY_AVATAR } from '../../../shared/avatars'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { useOnDevice } from '../remote/device'
@@ -93,6 +93,76 @@ function AgentPrivacyLine({ agent, runtime, trusted }: { agent: Bot; runtime: Ru
   return <p className="agent-week">Note policy: {policy} · Reported route: {routeLabel}</p>
 }
 
+const noteKey = ({ scopeId, id }: LendingNoteRef) => JSON.stringify([scopeId, id])
+
+function GuestSeatEditor({ runtimes, onClose }: { runtimes: RuntimeStatus[]; onClose: () => void }) {
+  const [seats, setSeats] = useState<LendingSeatView[]>()
+  const [notes, setNotes] = useState<LendingNoteOption[]>([])
+  const [editing, setEditing] = useState('')
+  const [error, setError] = useState<string>()
+  const [saving, setSaving] = useState(false)
+  const api = window.perkos
+  useEffect(() => {
+    let active = true
+    void Promise.all([api.remote.lendingSeats(), api.remote.lendingNotes()]).then(([list, options]) => {
+      if (active) {
+        setNotes(options)
+        setSeats(list)
+      }
+    }).catch(failure => { if (active) setError(String(failure)) })
+    return () => { active = false }
+  }, [api])
+  const seat = seats?.find(each => each.id === editing)
+  const groups = modelGroups(runtimes, seat ?? { runtime: '', model: '' })
+  const options = groups.flatMap(group => group.options).flatMap(option => {
+    const status = runtimes.find(runtime => runtime.id === option.runtime)
+    const route = status === undefined || (option.model === '' && status.providerRouteClasses !== undefined)
+      ? undefined : runtimeReportedRoute(status, option.model)
+    return option.ready && route !== undefined ? [{ ...option, route }] : []
+  })
+  const picked = new Set(seat?.pack.map(noteKey))
+  return <section className="agents-section" aria-label="Guest seats">
+    <h2>Guest seats</h2>
+    {error && <p className="error-line" role="alert">{error}</p>}
+    {seats === undefined ? <p className="hint">{error ? 'Guest seats are unavailable.' : 'Loading guest seats…'}</p> : <>
+      <label>Seat <select value={editing} onChange={event => { setEditing(event.target.value); setError(undefined) }}>
+        <option value="">New guest seat</option>
+        {seats.map(each => <option key={each.id} value={each.id}>{each.name}</option>)}
+      </select></label>
+      <form key={editing} className="link-permission-form" onSubmit={event => {
+        event.preventDefault()
+        if (saving) return
+        const data = new FormData(event.currentTarget)
+        const field = (name: string) => String(data.get(name) ?? '')
+        setSaving(true)
+        setError(undefined)
+        void api.remote.saveLendingSeat(seat?.id, {
+          name: field('name'), role: field('role'), instructions: field('instructions'), ...readModelValue(field('route')),
+          pack: notes.filter(note => data.has(noteKey(note))).map(({ id, scopeId }) => ({ id, scopeId })),
+        }).then(onClose, failure => { setError(String(failure)); setSaving(false) })
+      }}>
+        <label>Name <input name="name" required maxLength={200} defaultValue={seat?.name} /></label>
+        <label>Role <input name="role" required maxLength={200} defaultValue={seat?.role} /></label>
+        <label>Guest instructions <textarea name="instructions" rows={5} required maxLength={32000} defaultValue={seat?.instructions} /></label>
+        <label>Model route <select name="route" required defaultValue={seat?.route ? modelValue(seat.runtime, seat.model) : ''}>
+          <option value="">Choose a route</option>
+          {options.map(option => <option key={option.value} value={option.value}>{option.label} · {ROUTE_CLASS_LABELS[option.route]}</option>)}
+        </select></label>
+        <fieldset><legend>Lending pack</legend>
+          <p>Selected notes are copied read only. The pack is empty until you choose notes.</p>
+          <div style={{ display: 'grid', gap: 6, width: '100%', maxHeight: '16rem', overflowY: 'auto' }}>
+            {notes.map(note => <label key={noteKey(note)}>
+              <input type="checkbox" name={noteKey(note)} defaultChecked={picked.has(noteKey(note))} /> {note.title} · {note.scope}
+            </label>)}
+          </div>
+        </fieldset>
+        <button type="submit" className="primary" disabled={saving}>Save guest seat</button>
+      </form>
+    </>}
+    <button type="button" className="ghost" disabled={saving} onClick={onClose}>Close guest seats</button>
+  </section>
+}
+
 export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit, onNew }: {
   local: AgentSection
   nodes: NodeView[]
@@ -106,6 +176,7 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
   const onDevice = useOnDevice()
   const statsFor = useActivityStats(nodes)
   const [filter, setFilter] = useState<string>()
+  const [guestSeatsOpen, setGuestSeatsOpen] = useState(false)
   const sections: AgentSection[] = [local, ...nodes.map(node => ({
     node,
     agents: teams[node.id]?.bots ?? [],
@@ -132,10 +203,12 @@ export function AgentsView({ local, nodes, teams, activity, org, onChat, onEdit,
           <div className="source">{total} {total === 1 ? 'agent' : 'agents'} on {groups.length} {groups.length === 1 ? 'computer' : 'computers'} · {working} working now</div>
         </div>
         <div className="head-actions">
+          {!onDevice && <button type="button" className="ghost" aria-expanded={guestSeatsOpen} onClick={() => setGuestSeatsOpen(open => !open)}>Guest seats</button>}
           {!onDevice && <button type="button" className="primary" onClick={onNew}>+ New agent</button>}
         </div>
       </header>
       <div className="overview-scroll">
+        {!onDevice && guestSeatsOpen && <GuestSeatEditor runtimes={local.runtimes} onClose={() => setGuestSeatsOpen(false)} />}
         <div className="agents-filters" role="group" aria-label="Filter by computer">
           <button type="button" className="ghost" aria-pressed={selected === undefined} onClick={() => setFilter(undefined)}>All <span>{working} working</span></button>
           {groups.map(group => (

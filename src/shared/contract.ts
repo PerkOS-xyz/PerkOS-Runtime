@@ -1725,7 +1725,7 @@ export interface LinkPermission extends LinkPermissionDraft {
 }
 
 export const LENDING_ACTIONS = ['submit', 'status', 'events', 'ask', 'cancel', 'result'] as const
-export const LENDING_ROUTE_NOTICE = 'A vendor’s terms may restrict using a personal subscription to serve other people.'
+export const LENDING_ROUTE_NOTICE = 'A vendor’s terms may not allow serving other people with a personal subscription.'
 export type LendingAction = typeof LENDING_ACTIONS[number]
 
 export interface LendingGrantDraft {
@@ -1747,9 +1747,38 @@ export interface LendingGrantDraft {
 
 export type LendingLimits = LendingGrantDraft['limits']
 
+export type LendingNoteRef = Pick<KnowledgeNoteView, 'scopeId' | 'id'>
+export type LendingNoteOption = LendingNoteRef & { title: string; scope: string }
+export interface LendingSeatDraft {
+  name: string
+  role: string
+  instructions: string
+  runtime: string
+  model: string
+  pack: LendingNoteRef[]
+}
+
+export interface LendingRoute {
+  modelRoute: string
+  routeClass: RouteClass
+  modelRouteNotice?: string
+}
+
+export interface LendingSeatView extends LendingSeatDraft {
+  id: string
+  route?: LendingRoute
+}
+
+export type LendingOfferDraft = Pick<LendingOffer, 'limits' | 'terms'> & { seatId: string }
+
 export interface LendingOffer {
   agent: { name: string; role: string }
   modelRoute: string
+  /** Older saved offers predate configured seats. */
+  seatId?: string
+  routeClass?: RouteClass
+  modelRouteNotice?: string
+  packLabels?: string[]
   limits: LendingLimits
   terms: LendingGrantDraft['terms']
 }
@@ -1759,6 +1788,7 @@ export interface LendingRequest {
   projectName: string
   expectedTasks: number
   limits: LendingLimits
+  keepMemory?: boolean
 }
 
 export interface LendingRequestView extends LendingRequest {
@@ -1783,7 +1813,7 @@ export type LendingQuestion = { id: string; text: string }
 export type LendingTaskEvent = { state: LendingTaskState; at: number }
 
 export interface LendingDeskCalls {
-  'lend.offer': { args: { invitation: string }; result: LendingOffer & { modelRouteNotice: string } }
+  'lend.offer': { args: { invitation: string }; result: LendingOffer }
   'lend.request': { args: LendingRequest; result: { received: true } }
   'lend.submit': { args: LendingSubmission; result: LendingTaskStatus }
   'lend.status': { args: LendingTaskRef; result: LendingTaskStatus }
@@ -1792,7 +1822,7 @@ export interface LendingDeskCalls {
   'lend.answer': { args: LendingTaskRef & { questionId: string; text: string }; result: LendingTaskStatus }
   'lend.cancel': { args: LendingTaskRef; result: LendingTaskStatus }
   'lend.result': { args: LendingTaskRef; result: 'not built yet' }
-  'lend.end': { args: { grantId: string }; result: { ended: true } }
+  'lend.end': { args: { grantId: string; keepMemory?: boolean }; result: { ended: true } }
 }
 
 export interface LendingGrant extends LendingGrantDraft {
@@ -2631,7 +2661,10 @@ export interface PerkosApi {
   /** Other devices (the person's phone, another computer) reaching this computer's agents. Only this computer can change it. */
   remote: {
     status(): Promise<RemoteStatus>
-    inviteForLending(address: string, offer?: LendingOffer): Promise<void>
+    lendingSeats(): Promise<LendingSeatView[]>
+    lendingNotes(): Promise<LendingNoteOption[]>
+    saveLendingSeat(id: string | undefined, draft: LendingSeatDraft): Promise<void>
+    inviteForLending(address: string, offer?: LendingOfferDraft): Promise<void>
     issueLendingGrant(deviceId: string, draft: LendingGrantDraft): Promise<void>
     endLendingGrant(grantId: string): Promise<void>
     setReach(reach: RemoteReach): Promise<RemoteStatus>
