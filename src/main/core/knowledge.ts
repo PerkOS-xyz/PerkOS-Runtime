@@ -175,9 +175,14 @@ export function syncPath(path: string): string | undefined {
 function writeText(path: string, text: string, beforeInstall?: (temporary: string) => void): void {
   mkdirSync(dirname(path), { recursive: true })
   const temporary = join(dirname(path), beforeInstall === undefined ? `.${basename(path)}.perkos-tmp` : `.perkos-${randomUUID()}.tmp`)
-  writeFileSync(temporary, text, { mode: 0o600 })
+  if (beforeInstall === undefined) writeFileSync(temporary, text, { mode: 0o600 })
+  else writeFileSync(temporary, '', { mode: 0o600, flag: 'wx' })
   try {
-    beforeInstall?.(temporary)
+    if (beforeInstall !== undefined) {
+      // Record the file before a crash can leave transferred text in this temporary file.
+      beforeInstall(temporary)
+      writeFileSync(temporary, text, { mode: 0o600 })
+    }
     renameSync(temporary, path)
   } catch (error) {
     rmSync(temporary, { force: true })
@@ -198,7 +203,8 @@ function* privateCopyFiles(dir: string): Generator<string> {
     const path = join(dir, entry.name)
     if (entry.isDirectory() && (entry.name === TRASH || !entry.name.startsWith('.') && !SKIPPED.has(entry.name))) {
       yield* privateCopyFiles(path)
-    } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md') && entry.name !== INDEX) yield path
+    } else if (entry.isFile() && entry.name !== INDEX
+      && (entry.name.toLowerCase().endsWith('.md') || /^\.perkos-[a-f0-9-]{36}\.tmp$/.test(entry.name))) yield path
   }
 }
 
@@ -1023,9 +1029,9 @@ export class Knowledge extends Service {
       }
       writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
       writeJson(this.syncStateFile(scopeId), look)
-      clearBase()
       delete state.copies[peer.id]
     }
+    clearBase()
     delete state.incoming[peer.id]
     state.removed = { ...state.removed, [peer.id]: { name: pending!.name, offer, generation } }
     savePrivateScopeSync(this.syncDir, scopeId, state)

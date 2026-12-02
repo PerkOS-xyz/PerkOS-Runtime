@@ -5,8 +5,9 @@
  * every project both nodes have (one project id, adopted on each). It runs when
  * a link opens, when a note changes here or there, and every few minutes.
  *
- * The node that holds the link keeps the bases (`knowledge-sync/peers/<node>/`)
- * and the bases' contents (`knowledge-sync/objects/`): see `knowledge/sync.ts`
+ * The node that holds the link keeps each base and its contents. Private scope
+ * history is stored separately by link and scope so a revocation can remove
+ * every revision without touching other bases. See `knowledge/sync.ts`
  * for how each note is decided. When two nodes link each other, only the one
  * with the smaller id syncs, so a conflict is never copied twice.
  */
@@ -266,7 +267,8 @@ export class KnowledgeSync extends Service {
   /** Route matching claims and receipts for the authenticated source or recipient. */
   privateRemovalAction(nodeId: string, action: unknown, work: PrivateRemoval): boolean {
     if (action === 'claim') return this.ctx.knowledge.claimPrivateRemoval(nodeId, work)
-    const clearBase = () => rmSync(this.baseFile(nodeId, work.scopeId), { force: true })
+    // Keep the removal pending until the base and every cached revision are gone.
+    const clearBase = () => rmSync(this.privateScopeHistory(nodeId, work.scopeId), { recursive: true, force: true })
     if (action === 'acknowledge') return this.ctx.knowledge.acknowledgePrivateRemoval(nodeId, work, clearBase)
     const computer = { id: nodeId, name: this.peerName(nodeId) }
     if (action === 'prepare') return this.ctx.knowledge.preparePrivateRemoval(computer, work)
@@ -284,6 +286,14 @@ export class KnowledgeSync extends Service {
 
   private peerDir(nodeId: string): string {
     return join(this.ctx.knowledge.syncDir, 'peers', nodeId.replace(/[^\w-]/g, '-'))
+  }
+
+  private privatePeerHistory(nodeId: string): string {
+    return join(this.ctx.knowledge.syncDir, 'private-history', hashOf(nodeId))
+  }
+
+  private privateScopeHistory(nodeId: string, scopeId: string): string {
+    return join(this.privatePeerHistory(nodeId), encodeURIComponent(scopeId))
   }
 
   private baseHashes(dir: string): Set<string> {
@@ -313,11 +323,14 @@ export class KnowledgeSync extends Service {
       throw new Error('Invalid knowledge sync cleanup records.')
     }
     const hasBase = existsSync(dir)
-    const syncHistory = hasBase || pending.length > 0
+    const privateHistory = this.privatePeerHistory(nodeId)
+    const hasPrivateHistory = syncDirectory(privateHistory).length > 0
+    const syncHistory = hasBase || hasPrivateHistory || pending.length > 0
     if (!syncHistory && notes.length === 0) return undefined
     const hashes = hasBase ? this.baseHashes(dir) : new Set<string>()
     for (const hash of pending) hashes.add(hash)
-    const revision = hashOf(JSON.stringify([nodeId, notes.map(({ scopeId, file, entry, changedAt }) => [scopeId, file, entry, changedAt]), syncHistory, [...hashes].sort()]))
+    const revision = hashOf(JSON.stringify([nodeId, notes.map(({ scopeId, file, entry, changedAt }) => [scopeId, file, entry, changedAt]),
+      syncHistory, [...hashes].sort(), hasPrivateHistory]))
     if (confirmed !== revision) {
       return { notes: notes.map(({ scopeId, scope, title, entry }) => ({ scopeId, scope, title, id: entry.id })), syncHistory, revision }
     }
@@ -332,6 +345,7 @@ export class KnowledgeSync extends Service {
     if (syncHistory) {
       // Retain the hashes for cleanup retries without leaving bases that refer to deleted objects.
       if (hashes.size > 0) writeJson(cleanupFile, [...hashes])
+      if (hasPrivateHistory) rmSync(privateHistory, { recursive: true, force: true })
       if (hasBase) rmSync(dir, { recursive: true, force: true })
       for (const hash of hashes) rmSync(this.objectFile(hash), { force: true })
       rmSync(cleanupFile, { force: true })
@@ -339,22 +353,22 @@ export class KnowledgeSync extends Service {
     return undefined
   }
 
-  private objectFile(hash: string): string {
-    return join(this.ctx.knowledge.syncDir, 'objects', hash.slice(0, 2), hash)
+  private objectFile(hash: string, dir = join(this.ctx.knowledge.syncDir, 'objects')): string {
+    return join(dir, hash.slice(0, 2), hash)
   }
 
-  private keep(hash: string, content: string): void {
-    const file = this.objectFile(hash)
+  private keep(hash: string, content: string, dir?: string): void {
+    const file = this.objectFile(hash, dir)
     if (!existsSync(file)) {
       mkdirSync(join(file, '..'), { recursive: true })
       writeFileSync(file, content, { mode: 0o600 })
     }
   }
 
-  private object(hash: string | undefined): string | undefined {
+  private object(hash: string | undefined, dir?: string): string | undefined {
     if (hash === undefined || hash === '') return undefined
     try {
-      return readFileSync(this.objectFile(hash), 'utf8')
+      return readFileSync(this.objectFile(hash, dir), 'utf8')
     } catch {
       return undefined
     }
@@ -378,6 +392,8 @@ export class KnowledgeSync extends Service {
     const report: SyncReport = { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
     const initial = policy()
     if (!canSyncScope(initial.access, remoteAccess ?? { mode: 'open' })) return report
+    const privateHistory = initial.access.mode === 'open' ? undefined : this.privateScopeHistory(nodeId, scopeId)
+    const baseFile = privateHistory === undefined ? this.baseFile(nodeId, scopeId) : join(privateHistory, 'base.json')
     const remoteSnapshot = await peerEntries(initial.access)
     if (remoteAccess === undefined && remoteSnapshot.scopeLabel === 'private') return report
     const localPolicy = policy()
@@ -385,7 +401,7 @@ export class KnowledgeSync extends Service {
     const localSnapshot = this.ctx.knowledge.syncEntries(scopeId, true, localPolicy.visible)
     const local = new Map(localSnapshot.entries.map(entry => [entry.id, entry]))
     const remote = new Map(remoteSnapshot.entries.map(entry => [entry.id, entry]))
-    const stored = readJson(this.baseFile(nodeId, scopeId), {}) as Record<string, SyncEntry>
+    const stored = readJson(baseFile, {}) as Record<string, SyncEntry>
     const remoteCopiesOnly = remoteAccess?.mode === 'copy'
     const base = new Map(Object.values(stored).filter(isEntry).filter(entry => localPolicy.visible(entry.id)
       && (!remoteCopiesOnly || remote.has(entry.id))).map(entry => [entry.id, entry]))
@@ -484,7 +500,7 @@ export class KnowledgeSync extends Service {
         continue
       }
       if (step.kind === 'merge' && mine !== undefined && theirs !== undefined) {
-        const original = this.object(originalEntry?.hash)
+        const original = this.object(originalEntry?.hash, privateHistory)
         const merged = original === undefined ? { clean: false as const } : mergeNote(mine.content, original, theirs.content)
         if (merged.clean) {
           // A move on one side keeps its place; a move on both sides keeps this node's.
@@ -532,10 +548,11 @@ export class KnowledgeSync extends Service {
       // An apply can succeed without installing every change. Check both copies before releasing an old base.
       const confirmed = new Map((await peerEntries(policy().access)).entries.map(entry => [entry.id, entry]))
       if (!this.ctx.nodes.hasOutgoingLink(nodeId) || !samePrivateAccess(policy().access, initial.access)) return report
-      const installed = new Map(this.ctx.knowledge.syncEntries(scopeId).entries.map(entry => [entry.id, entry]))
+      const installed = new Map(this.ctx.knowledge.syncEntries(scopeId, true, policy().visible).entries.map(entry => [entry.id, entry]))
       for (const id of changed) {
         const proposed = next.get(id)
-        const canKeep = proposed === undefined || proposed.deleted === true || objects.has(proposed.hash) || existsSync(this.objectFile(proposed.hash))
+        const canKeep = proposed === undefined || proposed.deleted === true || objects.has(proposed.hash)
+          || existsSync(this.objectFile(proposed.hash, privateHistory))
         if (canKeep && holdsVersion(confirmed.get(id), proposed) && holdsVersion(installed.get(id), proposed)) continue
         const previous = base.get(id)
         if (previous === undefined) next.delete(id)
@@ -544,9 +561,9 @@ export class KnowledgeSync extends Service {
     }
     for (const { hash } of next.values()) {
       const content = objects.get(hash)
-      if (content !== undefined) this.keep(hash, content)
+      if (content !== undefined) this.keep(hash, content, privateHistory)
     }
-    writeJson(this.baseFile(nodeId, scopeId), Object.fromEntries(next))
+    writeJson(baseFile, Object.fromEntries(next))
     return report
   }
 }

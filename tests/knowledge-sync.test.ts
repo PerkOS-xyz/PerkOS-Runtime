@@ -260,12 +260,69 @@ describe('bounded Private project repair (in-process links)', () => {
     expect(titles(laptop, scope)).toEqual([note.title])
   })
 
-  it('revokes the received file and overflow trash while preserving a locally regenerated Learned note', async () => {
+  it('removes every cached Private revision before acknowledgement and preserves shared objects', async () => {
+    const { laptop, home, laptopId, homeId } = await inProcessPair()
+    const scope = fixtureProject(home, laptop)
+    const openScope = fixtureProject(home, laptop)
+    const draft = { id: 'note-cache', title: 'Controlled cache fixture', body: 'Older revision.' }
+    const timestamp = Date.UTC(2026, 11, 2)
+    const note = home.ctx.knowledge.write(scope, draft, 'person', timestamp)
+    home.ctx.knowledge.write(openScope, draft, 'person', timestamp)
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
+    const owner = desktop(home)
+    const select = (ids: string[]) => owner['nodes.call']?.('', 'knowledge.setPrivateSync', [scope, ids])
+    const sync = () => laptop.ctx.knowledgeSync.sync(homeId)
+    const syncDir = laptop.ctx.knowledge.syncDir
+    const privateObjects = join(syncDir, 'private-history', hashOf(homeId), encodeURIComponent(scope))
+    const object = (dir: string, hash: string) => join(dir, hash.slice(0, 2), hash)
+    const latestHash = () => home.ctx.knowledge.syncEntries(scope).entries.find(entry => entry.id === note.id)!.hash
+    const oldHash = latestHash()
+    select([laptopId])
+    await sync()
+    const shared = object(join(syncDir, 'objects'), oldHash)
+    expect(readFileSync(shared, 'utf8')).toContain('Older revision.')
+    expect(readFileSync(object(privateObjects, oldHash), 'utf8')).toContain('Older revision.')
+
+    home.ctx.knowledge.write(scope, { ...draft, body: 'Current private revision.' }, 'person', timestamp + 1000)
+    const newHash = latestHash()
+    await sync()
+    expect(readFileSync(object(privateObjects, newHash), 'utf8')).toContain('Current private revision.')
+    expect(existsSync(object(join(syncDir, 'objects'), newHash))).toBe(false)
+
+    select([])
+    const [work] = pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)
+    const remove = vi.mocked(rmSync)
+    const removeFile = remove.getMockImplementation()!
+    remove.mockImplementation((path, options) => {
+      if (path === privateObjects) throw new Error('Cannot clear the Private merge history.')
+      removeFile(path, options)
+    })
+    try {
+      await expect(sync()).rejects.toThrow('Cannot clear the Private merge history.')
+      expect(pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)).toEqual([work])
+      expect(laptop.ctx.knowledge.privateScopeSync(scope).removed[homeId]).toBeUndefined()
+      expect(existsSync(object(privateObjects, oldHash))).toBe(true)
+      expect(existsSync(object(privateObjects, newHash))).toBe(true)
+    } finally {
+      remove.mockImplementation(removeFile)
+    }
+
+    await sync()
+    expect(pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)).toEqual([])
+    expect(laptop.ctx.knowledge.privateScopeSync(scope).removed[homeId]).toMatchObject({ offer: work?.offer })
+    expect(existsSync(privateObjects)).toBe(false)
+    expect(readFileSync(shared, 'utf8')).toContain('Older revision.')
+    expect(titles(laptop, scope)).toEqual([])
+    expect(bodyOf(laptop, openScope, note.title)).toBe('Older revision.\n')
+  })
+
+  it('revokes the received file, interrupted install and overflow trash while preserving a locally regenerated Learned note', async () => {
     const { laptop, home, laptopId, homeId, restrictHome } = await inProcessPair()
     const scope = fixtureProject(home, laptop)
     const draft = { id: 'task-fixture', category: 'Learned', title: 'Fixture approval', body: 'Transferred result.' }
     const learned = home.ctx.knowledge.write(scope, draft, 'task:fixture')
     const editable = home.ctx.knowledge.write(scope, { title: 'Transfer to edit', body: 'Original.' })
+    const installing = home.ctx.knowledge.write(scope, { title: 'Interrupted install', body: 'Transferred bytes.' })
     home.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
     const owner = desktop(home)
     owner['nodes.call']?.('', 'knowledge.setPrivateSync', [scope, [laptopId]])
@@ -276,6 +333,11 @@ describe('bounded Private project repair (in-process links)', () => {
     const trash = join(oldTrash, '..')
     const overflow = join(trash, 'zz-transfer.md')
     renameSync(oldTrash, overflow)
+    const installed = join(laptop.ctx.knowledge.dir, installing.path)
+    const temporary = join(installed, '..', '.perkos-00000000-0000-0000-0000-000000000004.tmp')
+    const unrelated = join(installed, '..', '.perkos-00000000-0000-0000-0000-000000000005.tmp')
+    renameSync(installed, temporary)
+    writeFileSync(unrelated, 'Untracked local bytes.\n')
     for (let i = 0; i < 2000; i++) writeFileSync(join(trash, `a-${i}.md`), 'Unrelated fixture.\n')
     const local = laptop.ctx.knowledge.write(scope, { ...draft, body: 'Locally generated result.' }, 'task:fixture', copied.updatedAt + 1000)
     const edited = laptop.ctx.knowledge.write(scope, { id: editable.id, title: 'Renamed edit', body: 'Edited transfer.' })
@@ -283,13 +345,15 @@ describe('bounded Private project repair (in-process links)', () => {
     restrictHome()
     await laptop.ctx.knowledgeSync.sync(homeId)
     expect(existsSync(overflow)).toBe(false)
+    expect(existsSync(temporary)).toBe(false)
+    expect(readFileSync(unrelated, 'utf8')).toBe('Untracked local bytes.\n')
     expect(existsSync(join(trash, 'a-1999.md'))).toBe(true)
     expect(bodyOf(laptop, scope, local.title)).toBe('Locally generated result.\n')
     expect(() => desktop(laptop)['knowledge.write']?.(scope, { ...draft, expected: { path: copied.path, updatedAt: copied.updatedAt } }))
       .toThrow('changed')
     expect(titles(laptop, scope)).toEqual([local.title])
     expect(() => desktop(laptop)['knowledge.write']?.(scope, { id: edited.id, title: edited.title, body: 'Stale draft.' })).toThrow('gone')
-    expect(titles(home, scope)).toEqual([learned.title, editable.title])
+    expect(titles(home, scope)).toEqual([learned.title, installing.title, editable.title])
     expect(pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)).toEqual([])
   })
 
