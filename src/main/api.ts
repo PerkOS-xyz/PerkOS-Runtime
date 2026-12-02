@@ -180,6 +180,10 @@ export const COORDINATOR_NOT_THE_PERSON = "The person's Sparky chat says only wh
 
 /** What a phone, a browser or a linked computer is told when it asks the Sparky chat to say an approval. */
 export const NOT_AT_THE_WINDOW = 'Approve in PerkOS Runtime on the computer itself, not from a browser or a phone.'
+const CHANGE_AT_THE_WINDOW = 'Change this setting in the PerkOS Runtime window.'
+const WINDOW_PROJECT_ACTIONS = new Set([
+  'projects.setMergeAfterApproval', 'projects.setMergePolicy', 'projects.setMerger', 'projects.setReview', 'projects.setRouter',
+])
 
 /**
  * The two calls of `COMPUTER_ONLY` a coordinator makes when the person let that device manage agents, in Settings,
@@ -190,11 +194,9 @@ export const COORDINATOR_AGENT_CALLS: ReadonlySet<string> = new Set(['bots.creat
 /** The fields of an agent a coordinator may set, by the name the call uses. */
 export const COORDINATOR_AGENT_FIELDS = ['name', 'role', 'runtime', 'model', 'dailyTokens', 'instructions'] as const
 
-/** What a coordinator not let manage agents is told when it asks to create or edit one. */
-export const COORDINATOR_NO_ROUTER = 'This coordinator may not choose another computer as router. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May link computers and choose the router.'
 export const COORDINATOR_NO_LINK = 'This coordinator may not link computers. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May link computers and choose the router.'
 const COORDINATOR_NO_UPDATE = 'To let this coordinator update linked computers, turn on May update computers under Devices in Settings.'
-export const ROUTER_FROM_OWN_COMPUTER = 'Only a linked computer of the same person, allowed to change folders and settings, can ask this computer to route a project.'
+export const ROUTER_FROM_OWN_COMPUTER = 'Choose the router from a linked desktop window of the same person that may change folders and settings.'
 export const COORDINATOR_NO_AGENTS = 'This coordinator may not create or edit agents. The person can allow it in PerkOS Runtime on the computer, in Settings, under Devices: May create and edit agents.'
 
 const COORDINATOR_NO_PROJECT_REMOVAL = 'To let this coordinator delete projects, turn on May delete projects under Devices in Settings.'
@@ -568,9 +570,15 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   }
   const visibleToCaller = (id: string): boolean => host.peer === undefined || !ctx.projects.isLocalOnly?.(id)
   const desktopPeer = host.peer !== undefined && behind?.for.kind === 'person' && behind.for.device === undefined && !device
+  const windowCaller = host.local && host.peer === undefined
+  const requireWindowSetting = (): void => {
+    if (!windowCaller) throw new Error(CHANGE_AT_THE_WINDOW)
+  }
+  const requireWindowApproval = (): void => {
+    if (!windowCaller && !desktopPeer) throw new Error(NOT_AT_THE_WINDOW)
+  }
   // The caller's statement restricts a linked call. Only a grant stored here gives it approval authority.
   const approvalBy = (method: 'tasks.approve' | 'tasks.windowMergeDecision', args: unknown[]): ApprovalInitiator => {
-    if (paired && host.scope === 'act') return { ...by, approvalGranted: true }
     if (!desktopPeer || host.peer === undefined) return by
     const grant = linkGrants.get(ctx.root)?.(host.peer)
     return grant !== undefined && linkCall(ctx, grant, method, args).allowed ? { ...by, approvalGranted: true } : by
@@ -832,7 +840,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     if ((update.fixStoppedTasks !== undefined || update.mergeTrain !== undefined || update.routingOrder !== undefined || update.mergingOrder !== undefined
       || update.cleanupFinishedTasks !== undefined || update.cleanupGraceHours !== undefined)
       && (!host.local || agent || coordinate || viewOnly || host.peer !== undefined)) {
-      throw new Error('Change this setting in the PerkOS Runtime window.')
+      throw new Error(CHANGE_AT_THE_WINDOW)
     }
     return ctx.projects.update(text(id, 'project'), update)
   }
@@ -946,6 +954,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   }
   const invokeProposal = (...call: CheckedAction['call']): unknown => {
     const [method, ...args] = call
+    if (WINDOW_PROJECT_ACTIONS.has(method)) requireWindowSetting()
     if (call[0] === FINISH_REVIEW) return finishReview(call[1], call[2])
     if (call[0] === 'tasks.create') return createTask(call[1], call[1].waitNote)
     if (coordinate && call[0] === 'tasks.start') return startTask(call[1]).then(result => {
@@ -956,7 +965,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     const [, taskId, owner, token] = call
     const task = ctx.projects.task(taskId)
     if (!task || (task.ownerNode ?? ctx.nodes.self().id) !== owner) throw new Error('The task changed computers. Ask Sparky to check it again.')
-    return onOwner(taskId, PR_RETRY, [token], id => ctx.work.retryPullRequest(id, token, approvalBy('tasks.approve', [id])))
+    requireWindowApproval()
+    return onOwner(taskId, PR_RETRY, [token], id => ctx.oplog.approveAtWindow(id, () =>
+      ctx.work.retryPullRequest(id, token, approvalBy('tasks.approve', [id]))))
   }
   const sendBack = (id: unknown, note: unknown, from: Initiator, requestId?: string, delivery?: SendBackDelivery) => {
     const taskId = text(id, 'task')
@@ -1119,12 +1130,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         if (desk.columns) throw new Error('Create custom boards in PerkOS Runtime on this computer.')
         const answers = checkAnswers(desk, input.answers)
         const merger = answers.power['project.merger']
-        if (merger != null || answers.power['project.mergeAfterApproval'] === true || answers.power['project.selfRepair'] === false) throw new Error(AT_THE_COMPUTER)
+        if (merger != null || answers.power['project.mergeAfterApproval'] === true || answers.power['project.selfRepair'] === false
+          || answers.power['project.review'] === 'person' || answers.power['project.allow']?.length) throw new Error(AT_THE_COMPUTER)
         const folder = answerFor(desk, answers, 'project.folder')
         const details = [
           ...(folder === undefined ? [] : [`Folder ${JSON.stringify(folder)}`]),
           ...(answers.power['project.access'] === 'full' ? ['Full access'] : []),
-          ...(answers.power['project.allow']?.length ? [`Allowed commands ${JSON.stringify(answers.power['project.allow'])}`] : []),
           ...Object.values(answers.seats).flatMap(answer => {
             if (!('create' in answer)) return []
             const instructions = answer.create.instructions?.trim().slice(0, 8000)
@@ -1212,7 +1223,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         name: text(field(value, 'name'), 'name'),
         ...(typeof field(value, 'goal') === 'string' ? { goal: field(value, 'goal') as string } : {}),
       })
-      return ctx.projects.initializeTaskRouting(project.id)
+      return ctx.projects.initializeTaskRouting(project.id, undefined, windowCaller)
     },
     'projects.update': updateProject,
     // Window only (see `WINDOW_ONLY`): a paired phone or browser, or a linked computer, never frees this computer's disk.
@@ -1333,14 +1344,24 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'projects.git.openPullRequest': (id, title, body) => gitOpenPullRequest(folderOf(id), text(title, 'title'), optionalText(body, 'description') ?? ''),
     ...projectActions,
     'projects.setMergePolicy': (...args) => {
-      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
       return projectActions['projects.setMergePolicy'](...args)
     },
     'projects.setReviewRoundLimit': localSetting(projectActions['projects.setReviewRoundLimit']),
     'projects.setLearnAlone': localSetting(projectActions['projects.setLearnAlone']),
     'projects.setSelfRepair': localSetting(projectActions['projects.setSelfRepair']),
-    'projects.setMergeAfterApproval': localSetting(projectActions['projects.setMergeAfterApproval']),
-    'projects.setMerger': localSetting(projectActions['projects.setMerger']),
+    'projects.setMergeAfterApproval': (...args) => {
+      requireWindowSetting()
+      return projectActions['projects.setMergeAfterApproval'](...args)
+    },
+    'projects.setMerger': (...args) => {
+      requireWindowSetting()
+      return projectActions['projects.setMerger'](...args)
+    },
+    'projects.setReview': (...args) => {
+      requireWindowSetting()
+      return projectActions['projects.setReview'](...args)
+    },
     'projects.getSettings': id => projectSettings(projectForAction(id)),
     'projects.changeSetting': (id, change) => {
       requireCoordinator()
@@ -1355,16 +1376,16 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         return { proposalId, status: 'pending', message: 'This change is waiting for the person to confirm it in the PerkOS Runtime window.' }
       }
       const [method, ...args] = checked.call
+      if (WINDOW_PROJECT_ACTIONS.has(method)) requireWindowSetting()
       const updated = method === 'projects.update' ? updateProject(args[0], args[1]) : projectActions[method](...args)
       ctx.get('log')?.write('info', 'project.setting_changed', {
         projectId: project.id, by, data: { field: action.field, value: action.value },
       })
       return projectSettings(updated)
     },
-    // A coordinator the person let link computers chooses another linked computer as router: that computer takes it.
+    // The destination computer applies the routing choice forwarded from this window.
     'projects.routeTo': async (id, node) => {
-      requireCoordinator()
-      if (!paired || host.linkRouter !== true) throw new Error(COORDINATOR_NO_ROUTER)
+      requireWindowSetting()
       const project = projectForAction(id)
       const nodeId = text(node, 'computer')
       const self = ctx.nodes.self()
@@ -1377,10 +1398,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       ctx.get('log')?.write('info', 'project.setting_changed', { projectId: project.id, by, data: { field: 'router', value: nodeId } })
       return result
     },
-    // The computer asked to route: only another computer of the same person, allowed to change folders and settings.
+    // A linked window of the same person may forward the choice if its link allows settings changes.
     'projects.takeRouter': id => {
       const grant = host.peer === undefined ? undefined : linkGrants.get(ctx.root)?.(host.peer)
-      if (host.peer === undefined || host.sameAccount !== true || grant === undefined || agent || viewOnly
+      if (!desktopPeer || host.sameAccount !== true || grant === undefined
         || !linkCall(ctx, grant, 'projects.takeRouter', [id]).allowed || !grant.may.includes('change folders and settings')) {
         throw new Error(ROUTER_FROM_OWN_COMPUTER)
       }
@@ -1395,17 +1416,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return { closedCycle: number, currentCycle: currentOpenCycle(updated)?.number ?? null }
     },
     'projects.setAllowed': (id, commands) => {
-      const project = projectForAction(id)
+      requireWindowSetting()
       const list = Array.isArray(commands) ? commands.filter((each): each is string => typeof each === 'string') : []
-      const normalized = [...new Set(list.map(command => command.trim().replace(/\s+/g, ' ')).filter(Boolean))]
-      // Only what widens reach is asked about, and the person sees exactly that: the commands not in effect here yet.
-      const inEffect = project.allow ?? []
-      const added = normalized.filter(command => !inEffect.includes(command))
-      const reach = added.length === 0 ? undefined : {
-        summary: `Add ${added.length === 1 ? 'this command' : `these ${added.length} commands`} to the allowed commands for ${JSON.stringify(project.name)}?`,
-        detail: added.join('\n'),
-      }
-      return withLinkReach('projects.setAllowed', [id, commands], reach, () => ctx.projects.setAllowed(project.id, list))
+      return ctx.projects.setAllowed(projectForAction(id).id, list)
     },
     'projects.decideAllowed': (id, commands, approved) => {
       if (typeof approved !== 'boolean') throw new Error('Choose Approve or Decline.')
@@ -1533,7 +1546,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       } : undefined)
     },
     'plans.update': (projectId, planId, tasks) => ctx.plans.update(text(projectId, 'project'), text(planId, 'plan'), Array.isArray(tasks) ? tasks : []),
-    'plans.approve': (projectId, planId, autoRun) => ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true),
+    'plans.approve': (projectId, planId, autoRun) => {
+      requireWindowApproval()
+      return ctx.plans.approve(text(projectId, 'project'), text(planId, 'plan'), autoRun === true)
+    },
     'plans.discard': (projectId, planId) => ctx.plans.discard(text(projectId, 'project'), text(planId, 'plan')),
     'tasks.list': projectId => ctx.projects.board(text(projectId, 'project')),
     'tasks.snapshot': projectId => ctx.projects.publishedBoard(text(projectId, 'project')),
@@ -1725,7 +1741,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
           return ctx.nodes.call(mergeNode, 'tasks.windowMergeDecision', [taskId, request, accept === true], through())
         })()
       }
-      return ctx.work.mergeDecision(taskId, request, accept === true, by)
+      return ctx.oplog.approveAtWindow(taskId, () => ctx.work.mergeDecision(taskId, request, accept === true, by))
     },
     // Internal forwarding for linked desktops with an approval grant on this computer.
     'tasks.windowMergeDecision': (id, requestId, accept) => {
@@ -1735,12 +1751,19 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const request = text(requestId, 'request')
       const from = approvalBy('tasks.windowMergeDecision', [taskId, request, accept === true])
       if (from.approvalGranted !== true) throw new Error('This linked computer is not allowed to approve merges for this task.')
-      return ctx.work.mergeDecision(taskId, request, accept === true, from)
+      return ctx.oplog.approveAtWindow(taskId, () => ctx.work.mergeDecision(taskId, request, accept === true, from))
     },
     'tasks.approve': id => {
       const taskId = text(id, 'task')
       const task = ctx.projects.task(taskId)
-      const approve = (id: string) => ctx.work.approve(id, false, approvalBy('tasks.approve', [id]))
+      // Custom workflows stay on this computer and allow publication from a paired device with Act permission.
+      if (paired && host.scope === 'act' && task !== undefined && ctx.projects.boardColumns(task.projectId) !== undefined) {
+        return ctx.work.approve(taskId, false, { ...by, approvalGranted: true })
+      }
+      requireWindowApproval()
+      const from = approvalBy('tasks.approve', [taskId])
+      if (desktopPeer && from.approvalGranted !== true) throw new Error('This linked computer is not allowed to approve this task.')
+      const approve = (id: string) => ctx.oplog.approveAtWindow(id, () => ctx.work.approve(id, false, from))
       if (task !== undefined && (task.worktree !== undefined || ctx.projects.project(task.projectId)?.plainFolderHost !== undefined)) {
         return onOwner(taskId, 'tasks.approve', [], approve)
       }
@@ -1795,7 +1818,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     [PR_RETRY]: (taskId, token) => {
       if (host.peer === undefined || behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(NOT_AT_THE_WINDOW)
       const id = text(taskId, 'task')
-      return ctx.work.retryPullRequest(id, text(token, 'pull request failure'), approvalBy('tasks.approve', [id]))
+      return ctx.oplog.approveAtWindow(id, () =>
+        ctx.work.retryPullRequest(id, text(token, 'pull request failure'), approvalBy('tasks.approve', [id])))
     },
     [FINISH_REVIEW]: (taskId, reason) => {
       if (host.peer === undefined || behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(NOT_AT_THE_WINDOW)
@@ -1844,7 +1868,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         return { ...context, reason: 'failed', message: 'Reading the changes failed. ' + (error instanceof Error ? error.message : String(error)) } satisfies TaskDiff
       }
     },
-    'tasks.resolve': (id, conflictId, choice) => ctx.projects.resolve(text(id, 'task'), text(conflictId, 'change'), choice === 'other' ? 'other' : 'kept'),
+    'tasks.resolve': (id, conflictId, choice) => ctx.projects.resolve(text(id, 'task'), text(conflictId, 'change'), choice === 'other' ? 'other' : 'kept', windowCaller || desktopPeer),
     'checks.list': () => ctx.checks.list(),
     'checks.slots': () => checkLine.status(),
     'checks.setSlots': setting => {
@@ -1964,7 +1988,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       })
     },
     'chats.clearFolder': botId => ctx.chats.setFolder(text(botId, 'agent'), undefined),
-    'chats.answer': (approvalId, allow) => ctx.chats.answer(text(approvalId, 'approval'), allow === true),
+    'chats.answer': (approvalId, allow) => {
+      requireWindowApproval()
+      return ctx.chats.answer(text(approvalId, 'approval'), allow === true)
+    },
     'chats.live': () => ctx.live.list(),
     'chats.access': botId => ctx.chats.access(text(botId, 'agent')),
     'chats.setAccess': (botId, access) => {

@@ -15,7 +15,7 @@ export const LINK_REACH_PART_MS = 50_000
 // The linked API calls that may ask the affected window to confirm a change in agent access.
 export const REACH_CALLS: ReadonlySet<unknown> = new Set([
   'bots.create', 'bots.update', 'desks.create', 'projects.folderStart', 'projects.folderDecide',
-  'projects.setFolderPath', 'projects.setAllowed', 'projects.setAccess', 'chats.setFolderPath', 'chats.setAccess',
+  'projects.setFolderPath', 'projects.setAccess', 'chats.setFolderPath', 'chats.setAccess',
 ])
 
 export function waitsForLinkReach(method: unknown): boolean {

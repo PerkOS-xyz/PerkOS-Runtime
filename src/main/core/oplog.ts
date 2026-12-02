@@ -14,13 +14,16 @@
  * one (the later clock, then the larger node id), so nodes agree while the
  * person decides. A later write that saw the current value settles it.
  */
+import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, constants, statfsSync, statSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
+import { isDeepStrictEqual } from 'node:util'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { TaskConflict } from '../../shared/contract'
 import { nextOwnerCounter, staleTaskWrite, TASK_LEASE } from '../../shared/routing'
+import { PERSON_APPROVED } from '../../shared/review-exits'
 import { dbSubject, type Transaction } from './db'
 import { savedNodeLinks, verifiesOplogProof, type NodeKey } from './node-key'
 import type {} from './nodes'
@@ -330,6 +333,7 @@ function fromRow(row: OpRow): Op {
  */
 const retainedValue = (accepted: (alias: string) => string) => `(
   (o.entity = 'task' AND o.field <> '${TASK_LEASE}')
+  OR (o.entity = 'project' AND o.field IN ('router', 'merger'))
   OR (o.entity = 'review' AND o.field IN ('taskId', 'nodeId'))
   OR NOT (${accepted('o')})
   OR ((o.entity = 'review' OR (o.entity = 'node' AND o.node = o.entity_id))
@@ -360,6 +364,23 @@ export function cleanVector(value: unknown): Vector {
 }
 
 export const TASK_OWNERSHIP = 'ownership'
+
+type ProjectWriteOrigin = 'window' | 'project-default' | 'takeover'
+const WINDOW_SETTINGS = new Set([
+  'allow', 'checkMinutes', 'mergeAfterApproval', 'mergeMaxDiff', 'mergeMaxLines', 'mergeSensitivePaths',
+  'merger', 'mergingOrder', 'review', 'router', 'routingOrder',
+])
+const INITIAL_SETTINGS = new Set([
+  'checkMinutes', 'mergeAfterApproval', 'mergeMaxDiff', 'mergeMaxLines', 'mergeSensitivePaths',
+  'mergingOrder', 'review', 'routingOrder',
+])
+
+function personApprovalField(entity: string, field: string, json: string): boolean {
+  return (entity === 'task' && ((field === 'approvalBy' && json === '"person"')
+    || (field === 'reviewNotice' && json === JSON.stringify(PERSON_APPROVED))))
+    || (entity === 'merge-request' && ((field === 'sensitiveApprovals' && json !== '[]' && json !== 'null')
+      || (field === 'resumeManualMerge' && json === 'true')))
+}
 
 /**
  * Writers of protected fields in a project's shared log. The task's copies of the verdict (`reviewApproval`,
@@ -833,7 +854,26 @@ export class OpLog {
   private fieldWriter(op: OpMetadata, json: string): FieldWriter {
     const { scope, entity, entityId, field, node } = op
     if (!scope.startsWith('project:')) return 'allowed'
-    if (entity === 'task' && FIELD_WRITERS.taskOwner.has(field)) {
+    // The author signs the id, so relays (including older peers) cannot add or remove the origin.
+    const verifiedOrigin = op.signature !== undefined
+    const atWindow = verifiedOrigin && op.id.endsWith(':window')
+    if (entity === 'project' && WINDOW_SETTINGS.has(field)) {
+      if (atWindow) return 'allowed'
+      if (verifiedOrigin && op.id.endsWith(':project-default') && op.base === null && INITIAL_SETTINGS.has(field)
+        && this.current(scope, entity, entityId, field) === undefined
+        && (field !== 'mergeAfterApproval' || json === 'false')
+        && (field !== 'review' || json === '"reviewer"')
+        && (field !== 'routingOrder' && field !== 'mergingOrder' || json === JSON.stringify([node]))) return 'allowed'
+      if (verifiedOrigin && op.id.endsWith(':takeover') && (field === 'router' || field === 'merger') && this.roleTakeover(op, json)) return 'allowed'
+      return 'refused'
+    }
+    if (!atWindow && personApprovalField(entity, field, json)) return 'refused'
+    const approvesMerge = entity === 'task' && field === 'mergeApproval' && json !== 'null'
+    if (approvesMerge && !atWindow) {
+      const approval = this.current(scope, entity, entityId, 'approvalBy')
+      if (approval?.value !== '"reviewer"' || approval.node !== node) return 'refused'
+    }
+    if (entity === 'task' && (FIELD_WRITERS.taskOwner.has(field) || approvesMerge)) {
       const write = taskWrite(op.id)
       if (!write) {
         if (this.writesWithoutClaim(scope, entityId, node)) return 'allowed'
@@ -879,6 +919,21 @@ export class OpLog {
     return reviewer === node ? 'allowed' : 'refused'
   }
 
+  /** The health watcher can execute a takeover without changing the routing policy. */
+  private roleTakeover(op: OpMetadata, json: string): boolean {
+    if (op.base === null) return false
+    const base = this.operation.get(op.base) as OpRow | undefined
+    if (!base || base.scope !== op.scope || base.entity !== op.entity || base.entity_id !== op.entityId || base.field !== op.field) return false
+    const before = JSON.parse(base.value)
+    const after = JSON.parse(json)
+    if (!isName(before?.nodeId) || !isName(after?.nodeId) || before.nodeId === after.nodeId) return false
+    if (op.field === 'router' && ((before.moves === true) !== (after.moves === true)
+      || !isDeepStrictEqual(before.settings, after.settings))) return false
+    if (after.takeover?.formerNodeId === before.nodeId && after.nodeId === op.node) return true
+    return op.field === 'router' && before.nodeId === op.node && isName(before.takeover?.id)
+      && after.handback?.id === before.takeover.id && after.nodeId === before.takeover.formerNodeId
+  }
+
   private sign(op: OpMetadata, json: string): void {
     if (this.identity === undefined) return
     const key = this.identity.localKey()
@@ -893,11 +948,12 @@ export class OpLog {
    * @param entity - the kind, such as `task`.
    * @param entityId - which one.
    * @param fields - JSON values; `undefined` is skipped and `null` clears.
+   * @param origin - the trusted entry point for a protected change.
    * @param always - write a change even for a value that is already there.
    * @param touched - collects the fields written or rebuilt.
    * @returns the changes written.
    */
-  write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>, always = false, touched?: ChangedField[]): Op[] {
+  write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>, origin?: ProjectWriteOrigin, always = false, touched?: ChangedField[]): Op[] {
     name(scope, 'A scope'); name(entity, 'An entity'); name(entityId, 'An id')
     return this.transaction(() => {
       const ops: Op[] = []
@@ -935,10 +991,12 @@ export class OpLog {
         if (value === undefined) throw new Error(`${field} must be a JSON value.`)
         if (value.length > valueLimit(entity, field)) throw new Error(`${field} is larger than ${valueLimit(entity, field) / 1024} KB.`)
         const now = this.current(scope, entity, entityId, field)
-        if (!always && now?.value === value) continue
+        const windowField = (entity === 'project' && WINDOW_SETTINGS.has(field)) || personApprovalField(entity, field, value)
+          || (entity === 'task' && field === 'mergeApproval' && value !== 'null')
+        if (!always && now?.value === value && !(origin === 'window' && windowField && !now.op.endsWith(':window'))) continue
         seq += 1
         lamport += 1
-        const uuid = randomUUID()
+        const uuid = randomUUID() + (origin === undefined || !windowField ? '' : ':' + origin)
         const request = review && (field === 'taskId' || field === 'nodeId')
         const claim = request ? reviewOwnership : field === TASK_OWNERSHIP ? undefined : ownership
         // A current owner can also have been assigned by a router from before ownership claims.
@@ -1803,16 +1861,28 @@ export class OpLog {
    * @param scope - the conflict's scope.
    * @param conflictId - which conflict.
    * @param choice - `kept` for the value shown now, `other` for the one it was chosen over.
+   * @param origin - the trusted entry point for a protected change.
+   * @param touched - collects the fields written or rebuilt.
    * @returns the change written.
    */
-  resolve(scope: string, conflictId: string, choice: 'kept' | 'other', touched?: ChangedField[]): Op[] {
+  resolve(scope: string, conflictId: string, choice: 'kept' | 'other', origin?: ProjectWriteOrigin, touched?: ChangedField[]): Op[] {
     const conflict = this.conflicts(scope).find(each => each.id === conflictId)
     if (conflict === undefined) throw new Error('That conflict is already settled.')
-    return this.write(scope, conflict.entity, conflict.entityId, { [conflict.field]: conflict[choice].value }, true, touched)
+    if (scope.startsWith('project:') && origin !== 'window'
+      && personApprovalField(conflict.entity, conflict.field, JSON.stringify(conflict[choice].value))) {
+      throw new Error('Approve in the PerkOS Runtime window.')
+    }
+    return this.write(scope, conflict.entity, conflict.entityId, { [conflict.field]: conflict[choice].value }, origin, true, touched)
   }
 }
 
 export class Oplog extends Service {
+  private readonly windowApproval = new AsyncLocalStorage<string>()
+
+  /** Carry a window's approval through the asynchronous work for this task. */
+  approveAtWindow<T>(taskId: string, approve: () => T): T {
+    return this.windowApproval.run(taskId, approve)
+  }
   static readonly inject = ['db', 'nodes']
 
   private readonly log: OpLog
@@ -1917,26 +1987,33 @@ export class Oplog extends Service {
   }
 
   /** See `OpLog.write`. */
-  write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>): Op[] {
+  write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>, origin?: ProjectWriteOrigin): Op[] {
+    const writer = origin ?? this.approvalOrigin(entity, entityId)
     const touched: ChangedField[] = []
-    const write = () => this.log.write(scope, entity, entityId, fields, false, touched)
+    const write = () => this.log.write(scope, entity, entityId, fields, writer, false, touched)
     const projectId = scope.startsWith('project:') ? scope.slice('project:'.length) : undefined
     const boardEntity = entity === 'task' || entity === 'project' || entity === 'cycle' || entity === 'review' || entity === 'merge-request'
     const taskCode = typeof fields['code'] === 'string' && entity === 'task' ? fields['code'] : undefined
     const ops = projectId && boardEntity
       ? timed(entity === 'task' ? 'task.write' : 'board.write', write, { projectId, taskCode, thresholdMs: 100 })
       : write()
-    if (touched.length > 0) this.notifyWrites(scope, touched)
+    if (touched.length > 0) this.windowApproval.exit(() => this.notifyWrites(scope, touched))
     return ops
   }
 
   /** Write related records in one transaction and notify readers after commit. */
-  writeBatch(scope: string, records: readonly { entity: string; id: string; fields: Record<string, unknown> }[]): void {
+  writeBatch(scope: string, records: readonly { entity: string; id: string; fields: Record<string, unknown> }[], origin?: ProjectWriteOrigin): void {
     const touched: ChangedField[] = []
     this.ctx.db.transaction(() => {
-      for (const { entity, id, fields } of records) this.log.write(scope, entity, id, fields, false, touched)
+      for (const { entity, id, fields } of records) {
+        this.log.write(scope, entity, id, fields, origin ?? this.approvalOrigin(entity, id), false, touched)
+      }
     })
-    if (touched.length > 0) this.notifyWrites(scope, touched)
+    if (touched.length > 0) this.windowApproval.exit(() => this.notifyWrites(scope, touched))
+  }
+
+  private approvalOrigin(entity: string, id: string): 'window' | undefined {
+    if ((entity === 'task' || entity === 'merge-request') && this.windowApproval.getStore() === id) return 'window'
   }
 
   has(scope: string, entity: string, entityId: string): boolean {
@@ -2244,9 +2321,9 @@ export class Oplog extends Service {
   }
 
   /** See `OpLog.resolve`. */
-  resolve(scope: string, conflictId: string, choice: 'kept' | 'other'): Op[] {
+  resolve(scope: string, conflictId: string, choice: 'kept' | 'other', origin?: ProjectWriteOrigin): Op[] {
     const touched: ChangedField[] = []
-    const ops = this.log.resolve(scope, conflictId, choice, touched)
+    const ops = this.log.resolve(scope, conflictId, choice, origin, touched)
     if (touched.length > 0) this.notifyWrites(scope, touched)
     return ops
   }

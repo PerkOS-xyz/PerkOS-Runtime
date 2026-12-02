@@ -1147,13 +1147,13 @@ describe('the log of one node', () => {
     const ctx = new Context()
     try {
       await sharedData(ctx, tempDir())
-      const a = log('node-a')
-      const b = log('node-b')
+      const authors = [key(), key()].sort((a, b) => thumbprintOf(a.jwk) < thumbprintOf(b.jwk) ? -1 : 1)
+      const [a, b] = authors.map(signer => log(thumbprintOf(signer.jwk), { localKey: () => signer, links: () => new Map() })) as [OpLog, OpLog]
       const scope = 'project:p1'
-      const laptop = { nodeId: 'node-a', name: 'Laptop', moves: true }
-      const studio = { nodeId: 'node-b', name: 'Studio', moves: true }
-      a.write(scope, 'project', 'p1', { router: laptop })
-      b.write(scope, 'project', 'p1', { router: studio })
+      const laptop = { nodeId: a.node, name: 'Laptop', moves: true }
+      const studio = { nodeId: b.node, name: 'Studio', moves: true }
+      a.write(scope, 'project', 'p1', { router: laptop }, 'window')
+      b.write(scope, 'project', 'p1', { router: studio }, 'window')
       a.write(scope, 'task', 't1', { name: 'First draft' })
       b.write(scope, 'task', 't1', { name: 'Second draft' })
       ctx.oplog.apply(scope, a.since(scope, {}))
@@ -1163,7 +1163,7 @@ describe('the log of one node', () => {
         { id: expect.any(String), field: 'router', kept: studio, other: laptop },
       ])
       const [conflict] = ctx.oplog.projectConflicts('p1')
-      ctx.oplog.resolve(scope, conflict!.id, 'other')
+      ctx.oplog.resolve(scope, conflict!.id, 'other', 'window')
       expect(ctx.oplog.projectConflicts('p1')).toEqual([])
     } finally { await ctx.fiber.dispose() }
   })

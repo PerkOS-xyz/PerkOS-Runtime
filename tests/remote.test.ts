@@ -1,5 +1,5 @@
 import { legacyComputer } from './link-fixture'
-import { generateKeyPairSync } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
 import { LINK_ACTIONS, type CoreEvent, type RuntimeStatus } from '../src/shared/contract'
 import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
@@ -32,7 +32,7 @@ import { Secrets } from '../src/main/core/secrets'
 import { LINK_FROM_OWNED, LINK_GUEST, Nodes } from '../src/main/core/nodes'
 import { pinnedPost, PinnedLinkAgent } from '../src/main/core/link-tls'
 import { INTRODUCTION_WAITS, IntroductionWaits } from '../src/main/core/link-requests'
-import { thumbprintOf } from '../src/main/core/node-key'
+import { NodeKey, thumbprintOf } from '../src/main/core/node-key'
 import { LINK_ENDED } from '../src/main/core/link-ended'
 import { nodeFingerprint } from '../src/shared/key'
 import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS, type LinkReachRequest } from '../src/main/remote'
@@ -390,6 +390,8 @@ describe('remote access', () => {
       ] } },
     })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Publish the menu' })
+    const shared = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Shared project' })
+    const sharedTask = ctx.projects.createTask({ projectId: shared.id, name: 'Approve shared work' })
     const ship = vi.fn(() => ({ ...task, status: 'Done' }))
     const work: Work = Object.assign(Object.create(Work.prototype), {
       ctx, runs: new Map(), retryingPullRequests: new Set(), shipping: new Map(),
@@ -410,6 +412,7 @@ describe('remote access', () => {
     remote.setScope(deviceId, 'act')
     const { call, socket } = await connect(token, true)
     try {
+      expect(await call('tasks.approve', [sharedTask.id])).toHaveProperty('error', 'Approve in PerkOS Runtime on the computer itself, not from a browser or a phone.')
       expect(await call('tasks.approve', [task.id])).toMatchObject({ result: { id: task.id, status: 'Done' } })
       expect(ship).toHaveBeenCalledOnce()
     } finally { socket.terminate() }
@@ -425,7 +428,6 @@ describe('remote access', () => {
     const changes = [
       { method: 'projects.setAccess', args: [project.id, 'full'], summary: 'Full access', read: () => ctx.projects.project(project.id)?.access, value: 'full', reset: () => ctx.projects.setAccess(project.id, 'ask') },
       { method: 'chats.setAccess', args: [bot.id, 'full'], summary: 'Full access', read: () => ctx.chats.access(bot.id), value: 'full', reset: () => ctx.chats.setAccess(bot.id, 'ask') },
-      { method: 'projects.setAllowed', args: [project.id, ['npm test']], summary: 'allowed commands', read: () => ctx.projects.project(project.id)?.allow, value: ['npm test'], reset: () => ctx.projects.setAllowed(project.id, []) },
       { method: 'projects.setFolderPath', args: [project.id, dataDir], summary: 'project folder', read: () => ctx.projects.project(project.id)?.folder, value: dataDir, reset: () => ctx.projects.setFolder(project.id, undefined) },
       { method: 'chats.setFolderPath', args: [bot.id, dataDir], summary: 'chat folder', read: () => ctx.chats.folder(bot.id), value: dataDir, reset: () => ctx.chats.setFolder(bot.id, undefined) },
       { method: 'bots.update', args: [bot.id, { instructions: 'Check the menu.' }], summary: 'instructions', read: () => ctx.bots.get(bot.id)?.instructions, value: 'Check the menu.', reset: () => ctx.bots.update(bot.id, { instructions: bot.instructions }) },
@@ -449,6 +451,8 @@ describe('remote access', () => {
     expect(await call('bots.list', [])).toHaveProperty('result')
     expect(await call('remote.setLinkReach', [peer.deviceId, true])).toHaveProperty('error')
     expect(await call('bots.update', changes.at(-1)!.args, { for: { kind: 'agent', agentId: 'builder' } })).toHaveProperty('error')
+    const allowed = [project.id, ['npm test']]
+    expect(await call('projects.setAllowed', allowed)).toHaveProperty('error', 'Change this setting in the PerkOS Runtime window.')
     expect(confirm).toHaveBeenCalledTimes(changes.length)
 
     remote.setLinkReach(peer.deviceId, true)
@@ -460,6 +464,8 @@ describe('remote access', () => {
       expect(await call(change.method, change.args)).toHaveProperty('result')
       expect(change.read(), change.method).toEqual(change.value)
     }
+    expect(await call('projects.setAllowed', allowed)).toHaveProperty('error', 'Change this setting in the PerkOS Runtime window.')
+    expect(ctx.projects.project(project.id)?.allow).toBeUndefined()
     expect(confirm).toHaveBeenCalledTimes(changes.length)
     const restarted = new RemoteAccess(new Context(), { dataDir, webRoot: join(dataDir, 'web') })
     try {
@@ -476,12 +482,13 @@ describe('remote access', () => {
     expect(await raiseAgain).toHaveProperty('error', 'The affected computer did not approve the change.')
     expect(ctx.chats.access(bot.id)).toBe('ask')
 
-    const pending = call('projects.setAllowed', [project.id, ['npm run lint']])
+    ctx.projects.setAccess(project.id, 'ask')
+    const pending = call('projects.setAccess', [project.id, 'full'])
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(changes.length + 2))
     remote.setLinkPermission(peer.deviceId, { agents: 'all', projects: 'all', may: ['see state'] })
     decisions.at(-1)!(true)
     expect(await pending).toHaveProperty('error', expect.stringContaining('not allowed'))
-    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+    expect(ctx.projects.project(project.id)?.access).toBeUndefined()
   })
 
   it('delegates reach changes only to the link whose switch was turned on', async () => {
@@ -490,16 +497,18 @@ describe('remote access', () => {
     const { call: callFromLaptop } = await connect(laptop.token)
     remote.setLinkReach(peer.deviceId, true)
 
-    expect(await call('projects.setAllowed', [project.id, ['npm test']])).toHaveProperty('result')
+    expect(await call('projects.setAccess', [project.id, 'full'])).toHaveProperty('result')
+    expect(ctx.projects.project(project.id)?.access).toBe('full')
     expect(confirm).not.toHaveBeenCalled()
 
-    const pending = callFromLaptop('projects.setAllowed', [project.id, ['npm run lint']])
+    ctx.projects.setAccess(project.id, 'ask')
+    const pending = callFromLaptop('projects.setAccess', [project.id, 'full'])
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
     expect(confirm.mock.calls[0]?.[0].computer).toBe('Laptop')
-    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+    expect(ctx.projects.project(project.id)?.access).toBeUndefined()
     decisions[0]!(false)
     expect(await pending).toHaveProperty('error', 'The affected computer did not approve the change.')
-    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
+    expect(ctx.projects.project(project.id)?.access).toBeUndefined()
   })
 
   it('requires an affected window unless an active link has delegation', async () => {
@@ -549,7 +558,7 @@ describe('remote access', () => {
   })
 
   it('keeps a linked coordinator waiting while all seven parts get their own reading time', async () => {
-    const { peer, project, bot } = await reachFixture()
+    const { peer, bot } = await reachFixture()
     const link = new NodeLink(base, peer.token, { state: vi.fn(), event: vi.fn(), reset: vi.fn(), unpaired: vi.fn() })
     const coordinator = new Coordinator(port, join(dataDir, 'coordinator.json'))
     const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation((_node, method, args, asking) => link.call(method, args, asking))
@@ -574,8 +583,8 @@ describe('remote access', () => {
           await coordinator.call('nodes.list')
         }
       }
-      const commands = Array.from({ length: 13 }, (_, index) => `npm run step${index + 1}`)
-      const first = link.call('projects.setAllowed', [project.id, commands], AT_THE_WINDOW).catch((error: unknown) => error)
+      const writer = { name: 'Writer', runtime: 'echo', instructions: 'x'.repeat(1201) }
+      const first = link.call('bots.create', [writer], AT_THE_WINDOW).catch((error: unknown) => error)
       await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(1))
       const instructions = 'x'.repeat(8000)
       const pending = coordinator.call('nodes.call', ['studio', 'bots.update', [bot.id, { instructions }]]).catch((error: unknown) => error)
@@ -585,8 +594,7 @@ describe('remote access', () => {
         expect(show).toHaveBeenCalledTimes(index + 1)
         answers[index]!(1)
       }
-      await first
-      expect(ctx.projects.project(project.id)?.allow).toEqual(commands)
+      expect(await first).toMatchObject(writer)
 
       for (let index = 0; index < 7; index++) {
         await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(index + 3))
@@ -727,9 +735,23 @@ describe('remote access', () => {
     expect(ctx.projects.project(project.id)?.access).toBe('full')
   })
 
-  const allowOp = (scope: string, projectId: string, node: string, seq: number, value: string[], base: string | null = null) => ({
-    id: `allow-${node}-${seq}`, scope, node, seq, lamport: 100 + seq, entity: 'project', entityId: projectId, field: 'allow', value, base, at: new Date().toISOString(),
-  })
+  const allowKeys = new Map<string, NodeKey>()
+  const allowOp = (scope: string, projectId: string, node: string, seq: number, value: string[], base: string | null = null, lamport = 100 + seq) => {
+    let key = allowKeys.get(node)
+    if (key === undefined) {
+      key = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+      allowKeys.set(node, key)
+    }
+    // Pin a signing key for the fixture's legacy node ID without changing its transport credentials.
+    const file = join(dataDir, 'nodes.json')
+    const nodes = readJson(file, []) as Array<{ id: string; key?: NodeKey['jwk'] }>
+    if (!nodes.some(each => each.id === node)) writeJson(file, [...nodes, { id: node, key: key.jwk }])
+    const id = `allow-${node}-${seq}:window`
+    const at = new Date().toISOString()
+    const digest = createHash('sha256').update(JSON.stringify([id, scope, node, seq, lamport, 'project', projectId, 'allow', base, at]))
+      .update(JSON.stringify(value)).digest('base64url')
+    return { id, scope, node, seq, lamport, entity: 'project', entityId: projectId, field: 'allow', value, base, at, signature: key.signOplogProof(node, digest) }
+  }
   const taskOp = (scope: string, node: string, seq: number, id: string) => ({
     id: `task-${node}-${seq}`, scope, node, seq, lamport: 100 + seq, entity: 'task', entityId: id, field: 'name', value: id, base: null, at: new Date().toISOString(),
   })
@@ -786,7 +808,8 @@ describe('remote access', () => {
     const { peer, confirm, project } = await reachFixture()
     const scope = `project:${project.id}`
     remote.setLinkReach(peer.deviceId, true)
-    ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 1, ['npm test'])], 'studio')
+    const first = allowOp(scope, project.id, 'studio', 1, ['npm test'])
+    ctx.oplog.apply(scope, [first], 'studio')
     expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
     expect(confirm).not.toHaveBeenCalled()
 
@@ -795,7 +818,7 @@ describe('remote access', () => {
     remote.setLinkPermission(peer.deviceId, { agents: 'all', projects: 'all', may: ['see state'] })
     expect(remote.agentReachLinks()).toContainEqual({ id: peer.deviceId, name: 'Studio', delegated: false })
     remote.setLinkPermission(peer.deviceId, { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
-    ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 2, ['npm test', 'npm run lint'], 'allow-studio-1')], 'studio')
+    ctx.oplog.apply(scope, [allowOp(scope, project.id, 'studio', 2, ['npm test', 'npm run lint'], first.id)], 'studio')
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
     expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
   })
@@ -834,7 +857,7 @@ describe('remote access', () => {
     const scope = `project:${project.id}`
     // One batch: the switched-on link writes [npm test], then a link without the switch writes [npm test, npm run deploy].
     const studio = allowOp(scope, project.id, 'studio', 1, ['npm test'])
-    const laptop = { ...allowOp(scope, project.id, 'laptop', 1, ['npm test', 'npm run deploy'], studio.id), lamport: 110 }
+    const laptop = allowOp(scope, project.id, 'laptop', 1, ['npm test', 'npm run deploy'], studio.id, 110)
     expect(ctx.oplog.apply(scope, [studio, laptop])).toMatchObject({ applied: 2 })
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
     expect(confirm.mock.calls[0]?.[0]).toMatchObject({ computer: 'Laptop', kept: true, change: { detail: 'npm run deploy' } })
@@ -845,8 +868,8 @@ describe('remote access', () => {
     expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
 
     // The switched-on link carrying another computer's command along does not approve it: it did not add it.
-    const carried = allowOp(scope, project.id, 'laptop', 2, ['npm test', 'npm run deploy', 'npm run e2e'], laptop.id)
-    const again = { ...allowOp(scope, project.id, 'studio', 2, ['npm test', 'npm run deploy', 'npm run e2e', 'npm run lint'], carried.id), lamport: 120 }
+    const carried = allowOp(scope, project.id, 'laptop', 2, ['npm test', 'npm run deploy', 'npm run e2e'], laptop.id, 111)
+    const again = allowOp(scope, project.id, 'studio', 2, ['npm test', 'npm run deploy', 'npm run e2e', 'npm run lint'], carried.id, 120)
     ctx.oplog.apply(scope, [carried, again])
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
     expect(confirm.mock.calls[1]?.[0]).toMatchObject({ computer: 'Laptop', change: { detail: 'npm run e2e' } })
@@ -855,18 +878,23 @@ describe('remote access', () => {
     await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test', 'npm run e2e', 'npm run lint']))
   })
 
-  it('shows a linked computer only the commands it adds, all of them', async () => {
+  it('shows this computer every command a linked window adds', async () => {
     const { call, confirm, decisions, project } = await reachFixture()
     ctx.projects.setAllowed(project.id, ['npm test'])
+    const scope = `project:${project.id}`
+    const base = ctx.oplog.since(scope, {}).find(op => op.field === 'allow')!.id
     const added = Array.from({ length: 13 }, (_, index) => `npm run step${index + 1}`)
-    const pending = call('projects.setAllowed', [project.id, ['npm test', ...added]])
+    const change = allowOp(scope, project.id, 'studio', 1, ['npm test', ...added], base)
+    expect(await call('oplog.apply', [scope, [change]])).toMatchObject({ result: { report: { applied: 0, waiting: 1 } } })
     await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(1))
     expect(confirm.mock.calls[0]?.[0].change.detail).toBe(added.join('\n'))
     expect(confirm.mock.calls[0]?.[0].change.detail).toContain('npm run step13')
     decisions[0]!(true)
-    expect(await pending).toHaveProperty('result')
-    // Taking commands away does not widen reach: it is not asked about.
-    expect(await call('projects.setAllowed', [project.id, ['npm test']])).toHaveProperty('result')
+    await vi.waitFor(() => expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test', ...added]))
+    // A linked window can also remove commands without opening a confirmation on this computer.
+    expect(await call('oplog.apply', [scope, [allowOp(scope, project.id, 'studio', 2, ['npm test'], change.id)]]))
+      .toMatchObject({ result: { report: { applied: 1 } } })
+    expect(ctx.projects.project(project.id)?.allow).toEqual(['npm test'])
     expect(confirm).toHaveBeenCalledTimes(1)
   })
 
