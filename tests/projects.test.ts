@@ -9,6 +9,7 @@ import { createApi } from '../src/main/api'
 import { reviewSource } from '../src/main/core/work'
 import type { BuilderLimit, ReviewRecord, Task, TaskPlanning } from '../src/shared/contract'
 import { projectBrief } from '../src/main/core/project-chat'
+import { Log } from '../src/main/core/log'
 import { planPrompt } from '../src/main/core/plan'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
@@ -16,6 +17,8 @@ import { Projects } from '../src/main/core/projects'
 import { currentTaskStep, withTaskStep } from '../src/main/core/run-temp'
 import { PLAIN_FOLDER_ELSEWHERE, ROUTING_VERSION, TASK_LEASE, TASK_LEASE_TAKEOVER_MS, taskLease, type RouterStatus } from '../src/shared/routing'
 import { waitingFor, waitingLabel } from '../src/shared/tasks'
+import { PERSON_APPROVED } from '../src/shared/review-exits'
+import { BeforeApply } from './fixtures/oplog-before-apply'
 import { sharedData, testCheckout } from './shared-data'
 
 let dataDir: string
@@ -38,6 +41,91 @@ async function core(folder = dataDir): Promise<Context> {
 }
 
 const desktop = { local: true, pickFolder: async () => undefined, openExternal: async () => {} }
+
+it('refuses unmarked settings from a linked computer and applies the same settings from its window', async () => {
+  const host = await core(mkdirSync(join(dataDir, 'host'), { recursive: true })!)
+  const peer = await core(mkdirSync(join(dataDir, 'peer'), { recursive: true })!)
+  await peer.plugin(Log, { dataDir: peer.db.dataDir })
+  try {
+    const { id, name } = host.projects.create({ orgId: host.orgs.active(), name: 'Shared board' })
+    const author = host.nodes.self()
+    const scope = 'project:' + id
+    const pull = () => peer.oplog.apply(scope, host.oplog.since(scope, peer.oplog.vector(scope)), author.id)
+    peer.projects.adopt({ id, name })
+    expect(pull()).toMatchObject({ refused: 0 })
+    const before = peer.oplog.get(scope, 'project', id)
+    const window = createApi(host, desktop).handlers
+    const other = peer.nodes.self().id
+    const settings = {
+      merger: { nodeId: other, agentId: 'merger', name: 'Merger' },
+      router: { nodeId: author.id, name: author.name, moves: false },
+      review: 'person', allow: ['npm test'],
+      mergeSensitivePaths: ['private/**'], mergeMaxLines: 700, mergeMaxDiff: 80_000, checkMinutes: 15,
+      mergeAfterApproval: true, routingOrder: [other, author.id], mergingOrder: [other, author.id],
+    }
+    const unmarked = host.oplog.write(scope, 'project', id, settings)
+    const first = unmarked[0]!
+    expect(peer.oplog.apply(scope, [{ ...first, id: first.id + ':window' }], author.id))
+      .toMatchObject({ refusedBy: { badSignature: 1 } })
+    expect(pull()).toMatchObject({ applied: 0, refusedBy: { unauthorizedField: Object.keys(settings).length } })
+    expect(peer.oplog.get(scope, 'project', id)).toEqual(before)
+    const entries = (await peer.log.query({ eventPrefix: 'sync.refused_change' })).entries
+    expect(entries.map(entry => entry.data)).toEqual(expect.arrayContaining(Object.keys(settings).map(field =>
+      expect.objectContaining({ field, author: author.id, count: 1, entityIds: [id] }))))
+
+    await window['projects.setMerger']!(id, settings.merger)
+    await window['projects.setRouter']!(id, { here: true, moves: false })
+    await window['projects.setReview']!(id, settings.review)
+    await window['projects.setAllowed']!(id, settings.allow)
+    await window['projects.setMergePolicy']!(id, settings.mergeSensitivePaths, settings.mergeMaxLines, settings.mergeMaxDiff, settings.checkMinutes)
+    await window['projects.setMergeAfterApproval']!(id, settings.mergeAfterApproval)
+    await window['projects.update']!(id, { routingOrder: settings.routingOrder, mergingOrder: settings.mergingOrder })
+    expect(pull()).toMatchObject({ applied: Object.keys(settings).length - 1, waiting: 1, refused: 0, conflicts: 0 })
+    const { allow, ...otherSettings } = settings
+    expect(peer.oplog.get(scope, 'project', id)).toMatchObject(otherSettings)
+    expect(peer.oplog.get(scope, 'project', id)).not.toHaveProperty('allow')
+    const held = peer.oplog.heldReach(new Set())
+    expect(held).toMatchObject({ field: 'allow', change: { commands: allow } })
+    peer.oplog.answerReach(held!.id, true)
+    peer.oplog.approveReachCommands(scope, commands => peer.projects.decideAllowed(id, commands, true))
+    expect(peer.oplog.get(scope, 'project', id)).toMatchObject(settings)
+    expect(peer.projects.project(id)?.allow).toEqual(allow)
+  } finally {
+    await peer.fiber.dispose()
+    await host.fiber.dispose()
+  }
+})
+
+it('applies approval fields only with signed window provenance, even through a relay', async () => {
+  const computers = await Promise.all(['host', 'relay', 'peer'].map(dir => core(mkdirSync(join(dataDir, dir), { recursive: true })!)))
+  const [host, relay, peer] = computers as [Context, Context, Context]
+  try {
+    const { id } = host.projects.create({ orgId: host.orgs.active(), name: 'Shared board' })
+    const author = host.nodes.self().id
+    const task = host.projects.createTask({ projectId: id, name: 'Review this', ownerNode: author })
+    const scope = 'project:' + id
+    const pull = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)), from.nodes.self().id)
+    expect(pull(host, relay)).toMatchObject({ refused: 0 })
+    expect(pull(relay, peer)).toMatchObject({ refused: 0 })
+    const approval = { approvalBy: 'person', reviewNotice: PERSON_APPROVED, mergeApproval: { at: Date.now() } }
+    host.oplog.write(scope, 'task', task.id, approval)
+    expect(pull(host, relay)).toMatchObject({ refusedBy: { unauthorizedField: 3 } })
+    expect(pull(relay, peer)).toMatchObject({ refusedBy: { unauthorizedField: 3 } })
+    for (const key of Object.keys(approval)) expect(peer.oplog.get(scope, 'task', task.id)).not.toHaveProperty(key)
+
+    await host.oplog.approveAtWindow(task.id, async () => {
+      await Promise.resolve()
+      host.oplog.write(scope, 'task', task.id, approval)
+    })
+    expect(pull(host, relay)).toMatchObject({ applied: 3, refused: 0 })
+    expect(pull(relay, peer)).toMatchObject({ applied: 3, refused: 0 })
+    expect(peer.oplog.get(scope, 'task', task.id)).toMatchObject(approval)
+    host.oplog.write(scope, 'task', task.id, { approvalBy: null, mergeApproval: null })
+    expect(pull(host, relay)).toMatchObject({ applied: 2, refused: 0 })
+  } finally {
+    await Promise.all(computers.map(computer => computer.fiber.dispose()))
+  }
+})
 
 it.each([
   { setting: 'local name', change: (ctx: Context, id: string) => ctx.projects.update(id, { name: 'Updated' }) },
@@ -1197,33 +1285,43 @@ it.each([
 })
 
 it('keeps the whole shared allowed list in effect after the update, and asks only about later changes', async () => {
-  const allowOp = (projectId: string, seq: number, value: string[], base: string | null = null) => ({
-    id: `allow-studio-${seq}`, scope: `project:${projectId}`, node: 'studio', seq, lamport: 100 + seq,
-    entity: 'project', entityId: projectId, field: 'allow', value, base, at: new Date().toISOString(),
-  })
   const ctx = await core()
+  const studio = await core(mkdirSync(join(dataDir, 'studio'), { recursive: true })!)
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Runtime' })
-  ctx.projects.setAllowed(project.id, ['npm test'])
-  // Another computer's list, in effect everywhere before this computer kept decisions.
-  // Replay it without a link so the fixture represents a list already written by the old build.
-  const first = allowOp(project.id, 1, ['npm test', 'npm run lint'])
-  expect(ctx.oplog.apply(`project:${project.id}`, [first])).toMatchObject({ applied: 1 })
+  const scope = 'project:' + project.id
+  const author = studio.nodes.self().id
+  // Store the first list using the old apply path, as it was before this computer kept decisions.
+  const first = {
+    id: 'allow-studio-1', scope, node: author, seq: 1, lamport: 101, entity: 'project',
+    entityId: project.id, field: 'allow', value: ['npm test', 'npm run lint'], base: null, at: new Date().toISOString(),
+  }
+  for (const computer of [ctx, studio]) {
+    const oldLog = new BeforeApply(computer.db.database, 'old-receiver', computer.db.transaction)
+    expect(oldLog.apply(scope, [first])).toMatchObject({ applied: 1 })
+  }
+  const later = studio.oplog.write(scope, 'project', project.id, { allow: ['npm test', 'npm run lint', 'npm run e2e'] }, 'window')
+  await studio.fiber.dispose()
   await ctx.fiber.dispose()
-  rmSync(join(dataDir, 'allowed-commands.json'))
+  rmSync(join(dataDir, 'allowed-commands.json'), { force: true })
 
   const updated = await core()
   try {
     expect(updated.projects.project(project.id)?.allow).toEqual(['npm test', 'npm run lint'])
     expect(updated.projects.pendingAllowed(project.id)).toEqual([])
     expect(existsSync(join(dataDir, 'allowed-commands.json'))).toBe(true)
-    // Older builds also applied new lists before deciding locally whether to use the commands.
-    updated.oplog.apply(`project:${project.id}`, [allowOp(project.id, 2, ['npm test', 'npm run lint', 'npm run e2e'], first.id)])
-    expect(updated.projects.project(project.id)).toMatchObject({ allow: ['npm test', 'npm run lint'], allowWaiting: ['npm run e2e'] })
+    expect(updated.oplog.apply(scope, later, author)).toMatchObject({ applied: 0, waiting: 1 })
+    expect(updated.projects.project(project.id)?.allow).toEqual(['npm test', 'npm run lint'])
+    expect(updated.oplog.heldReach(new Set())).toMatchObject({ field: 'allow', change: { commands: ['npm run e2e'] } })
   } finally { await updated.fiber.dispose() }
 
   // Decisions kept from then on: a restart does not approve what waits.
   const restarted = await core()
   try {
-    expect(restarted.projects.project(project.id)).toMatchObject({ allow: ['npm test', 'npm run lint'], allowWaiting: ['npm run e2e'] })
+    expect(restarted.projects.project(project.id)?.allow).toEqual(['npm test', 'npm run lint'])
+    const held = restarted.oplog.heldReach(new Set())
+    expect(held).toMatchObject({ field: 'allow', change: { commands: ['npm run e2e'] } })
+    restarted.oplog.answerReach(held!.id, true)
+    restarted.oplog.approveReachCommands(scope, commands => restarted.projects.decideAllowed(project.id, commands, true))
+    expect(restarted.projects.project(project.id)?.allow).toEqual(['npm test', 'npm run lint', 'npm run e2e'])
   } finally { await restarted.fiber.dispose() }
 })

@@ -41,7 +41,7 @@ declare module '@deepseek-ai/cordis' {
 }
 
 /** What a person is told when an answer is theirs to give at the computer itself. */
-export const AT_THE_COMPUTER = 'Who merges, merging after approval and what happens to stuck work are chosen in PerkOS Runtime on the computer itself.'
+export const AT_THE_COMPUTER = 'Choose review mode, allowed commands, who merges, merging after approval and what happens to stuck work in PerkOS Runtime on the computer itself.'
 
 export class Desks extends Service {
   static readonly inject = ['projects', 'bots', 'orgs', 'runtimes', 'nodes']
@@ -301,7 +301,10 @@ export class Desks extends Service {
         throw new Error('Custom boards require an assigned reviewer and a person to accept each merge.')
       }
     }
-    if (!input.atTheWindow && (power['project.merger'] !== undefined && power['project.merger'] !== null || power['project.mergeAfterApproval'] === true || power['project.selfRepair'] === false)) throw new Error(AT_THE_COMPUTER)
+    if (!input.atTheWindow && (power['project.merger'] != null || power['project.mergeAfterApproval'] === true
+      || power['project.selfRepair'] === false || power['project.review'] === 'person' || power['project.allow']?.length)) {
+      throw new Error(AT_THE_COMPUTER)
+    }
 
     // Everything that can refuse, before anything is made.
     const typed = answerFor(desk, answers, 'project.folder')
@@ -342,7 +345,7 @@ export class Desks extends Service {
       }
       if (power['project.access'] === 'full') this.ctx.projects.setAccess(project.id, 'full')
       if (power['project.allow'] !== undefined && power['project.allow'].length > 0) this.ctx.projects.setAllowed(project.id, power['project.allow'])
-      if (power['project.review'] !== undefined) this.ctx.projects.setReview(project.id, power['project.review'])
+      if (input.atTheWindow && power['project.review'] !== undefined) this.ctx.projects.setReview(project.id, power['project.review'])
       const merger = power['project.merger']
       if (merger !== undefined && merger !== null) {
         const seat = team.find(each => each.seat === merger.seat)
@@ -352,7 +355,7 @@ export class Desks extends Service {
       if (power['project.selfRepair'] === false) this.ctx.projects.setSelfRepair(project.id, false)
       this.ctx.projects.setDesk(project.id, { id: desk.id, version: desk.version, name: desk.name, descriptor: desk }, team)
       // Last: a board that runs on its own starts as soon as it has work.
-      return { project: this.ctx.projects.initializeTaskRouting(project.id, power['project.autoRun']), agents: made }
+      return { project: this.ctx.projects.initializeTaskRouting(project.id, power['project.autoRun'], input.atTheWindow), agents: made }
     } catch (error) {
       // Nothing is left half made: the project and the agents made for it go.
       for (const bot of made) this.ctx.bots.remove(bot.id)

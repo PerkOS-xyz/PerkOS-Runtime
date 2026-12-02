@@ -156,7 +156,7 @@ it.each(['own', 'delegated', 'guest'] as const)('checks shared reach when pullin
   const fields = { access: 'full', allow: ['npm test'], folder: '/the/project' }
   const instructions = { instructions: 'Run the project checks.' }
   const ops = [
-    ...home.ctx.oplog.write(scope, 'project', project.id, fields),
+    ...home.ctx.oplog.write(scope, 'project', project.id, fields, 'window'),
     ...home.ctx.oplog.write(scope, 'bot', 'builder', instructions),
   ]
   const local = { folder: '/local/project' }

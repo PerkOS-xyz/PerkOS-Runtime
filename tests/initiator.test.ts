@@ -492,15 +492,14 @@ it('allows merge policy edits in the window and refuses a paired device sending 
   })
 })
 
-it.each(approvalCalls.filter(({ method }) => method !== 'projects.setMergePolicy'))('keeps act devices and the window able to call $method', async ({ method, rest, spy }) => {
+it.each(approvalCalls)('requires the window for $method', async ({ method, rest, spy }) => {
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Approvals', goal: '' })
   const target = spy()
   try {
-    for (const host of [tablet, windowHost]) {
-      await call(host, method, project.id, ...rest)
-      expect(target).toHaveBeenLastCalledWith(project.id, ...rest)
-    }
-    expect(target).toHaveBeenCalledTimes(2)
+    await expect(call(tablet, method, project.id, ...rest)).rejects.toThrow('PerkOS Runtime')
+    expect(target).not.toHaveBeenCalled()
+    await call(windowHost, method, project.id, ...rest)
+    expect(target).toHaveBeenCalledExactlyOnceWith(project.id, ...rest)
   } finally {
     target.mockRestore()
   }

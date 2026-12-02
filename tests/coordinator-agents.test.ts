@@ -253,7 +253,7 @@ describe('coordinator project settings and cycles', () => {
 
   it('reads project settings and journals the settings the device changes directly', async () => {
     const before = here.projects.setMergePolicy(project, ['private/**'], 700, 80_000, 12)
-    const { id: nodeId, name } = here.nodes.self()
+    const { id: nodeId } = here.nodes.self()
     const agent = here.bots.create({ name: 'Merger', role: 'merger', runtime: 'codex', model: '', instructions: '' })
     expect(await callTool(client, 'project_settings', { project })).toEqual({
       project, currentCycle: 1, review: 'reviewer', reviewLimit: 5, reviewRoundLimit: 3,
@@ -262,8 +262,10 @@ describe('coordinator project settings and cycles', () => {
       mergeMaxLines: 700, mergeMaxDiff: 80_000, checkMinutes: 12, selfRepair: true, rebalanceWaiting: true, learnAlone: true,
     })
 
+    await expect(callTool(client, 'project_set_setting', { project, field: 'router', value: 'here' }))
+      .rejects.toThrow('PerkOS Runtime window')
     const changes = {
-      reviewLimit: 0, reviewRoundLimit: 4, router: 'here', routerMoves: true,
+      reviewLimit: 0, reviewRoundLimit: 4,
       selfRepair: false, rebalanceWaiting: false, learnAlone: false, autoRun: true,
       excludedBuildAgents: [nodeId + ':' + agent.id], excludedReviewAgents: [nodeId + ':reviewer'],
     }
@@ -271,14 +273,15 @@ describe('coordinator project settings and cycles', () => {
       await callTool(client, 'project_set_setting', { project, field, value })
     }
     expect(await callTool(client, 'project_settings', { project })).toMatchObject({
-      ...changes, router: { nodeId, name },
+      ...changes, review: 'reviewer', router: null, merger: null, mergeAfterApproval: false,
+      mergeMaxLines: 700, mergeMaxDiff: 80_000, checkMinutes: 12,
     })
     expect(here.projects.project(project)).toMatchObject({ mergeSensitivePaths: ['private/**'], excludedBuildAgents: changes.excludedBuildAgents })
     expect(here.projects.project(project)?.access).toBe(before.access)
-    await expect(callTool(client, 'project_set_setting', { project, field: 'router', value: 'nobody' })).resolves.toMatchObject({ router: null, routerMoves: false })
+    await expect(callTool(client, 'project_set_setting', { project, field: 'router', value: 'nobody' })).rejects.toThrow('PerkOS Runtime window')
     await expect(callTool(client, 'project_set_setting', { project, field: 'excludedBuildAgents', value: [] })).resolves.toMatchObject({ excludedBuildAgents: [] })
     const entries = (await here.log.query({ projectId: project, eventPrefix: 'project.setting_changed' })).entries
-    expect(entries).toHaveLength(Object.keys(changes).length + 2)
+    expect(entries).toHaveLength(Object.keys(changes).length + 1)
     for (const [field, value] of Object.entries(changes)) {
       expect(entries).toContainEqual(expect.objectContaining({ by: 'coordinator:Helper', data: { field, value } }))
     }

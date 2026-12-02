@@ -1416,25 +1416,28 @@ describe('choosing a linked computer as project router', () => {
   const studio = { id: 'studio', name: 'Mac Studio', url: 'https://studio.test', state: 'online' as const, linkedAt: 0, queued: [] }
   const route = (project: string, value: unknown) => ({ project, field: 'router', value })
 
-  it('forwards the choice to the linked computer when the device switch is on', async () => {
+  it('forwards the choice to a linked computer from the window', async () => {
     const { ctx } = await machine()
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Routing' })
     vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio])
     const call = vi.spyOn(ctx.nodes, 'call').mockResolvedValue({ project: project.id, router: { nodeId: 'studio', name: 'Mac Studio' } })
-    await expect(callTool(coordinatorTools(ctx, true), 'project_set_setting', route(project.id, { nodeId: 'studio' })))
+    const { handlers } = createApi(ctx, { ...apiHost, local: true })
+    await expect(handlers['projects.routeTo']!(project.id, 'studio'))
       .resolves.toMatchObject({ router: { nodeId: 'studio' } })
-    expect(call).toHaveBeenCalledExactlyOnceWith('studio', 'projects.takeRouter', [project.id], expect.objectContaining({ scope: 'coordinate' }))
+    expect(call).toHaveBeenCalledExactlyOnceWith('studio', 'projects.takeRouter', [project.id], AT_THE_WINDOW)
   })
 
-  it('refuses with the switch off, for a computer that is not linked, and for anything but a node ID', async () => {
+  it('refuses routing choices from a coordinator even with the device switch on', async () => {
     const { ctx } = await machine()
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Routing' })
     vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio])
     const call = vi.spyOn(ctx.nodes, 'call').mockResolvedValue(undefined)
-    await expect(callTool(coordinatorTools(ctx), 'project_set_setting', route(project.id, { nodeId: 'studio' })))
-      .rejects.toThrow('May link computers and choose the router')
-    await expect(callTool(coordinatorTools(ctx, true), 'project_set_setting', route(project.id, { nodeId: 'stranger' })))
-      .rejects.toThrow('Choose a computer linked to this one.')
+    for (const client of [coordinatorTools(ctx), coordinatorTools(ctx, true)]) {
+      await expect(callTool(client, 'project_set_setting', route(project.id, { nodeId: 'studio' })))
+        .rejects.toThrow('PerkOS Runtime window')
+    }
+    const { handlers } = createApi(ctx, { ...apiHost, local: true })
+    await expect(handlers['projects.routeTo']!(project.id, 'stranger')).rejects.toThrow('Choose a computer linked to this one.')
     for (const value of [{}, { nodeId: '' }, { nodeId: 'studio', moves: true }]) {
       await expect(callTool(coordinatorTools(ctx, true), 'project_set_setting', route(project.id, value))).rejects.toThrow('Choose the router')
     }
@@ -1442,18 +1445,21 @@ describe('choosing a linked computer as project router', () => {
     expect(ctx.projects.router(project.id)).toBeUndefined()
   })
 
-  it('keeps here and nobody working without the switch', async () => {
+  it('sets and clears the local router only from the window', async () => {
     const { ctx } = await machine()
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Routing' })
     const client = coordinatorTools(ctx)
-    await callTool(client, 'project_set_setting', route(project.id, 'here'))
+    const { handlers } = createApi(ctx, { ...apiHost, local: true })
+    await expect(callTool(client, 'project_set_setting', route(project.id, 'here'))).rejects.toThrow('PerkOS Runtime window')
+    handlers['projects.setRouter']!(project.id, { here: true })
     expect(ctx.projects.router(project.id)).toMatchObject({ nodeId: ctx.nodes.self().id })
-    await callTool(client, 'project_set_setting', route(project.id, 'nobody'))
+    await expect(callTool(client, 'project_set_setting', route(project.id, 'nobody'))).rejects.toThrow('PerkOS Runtime window')
+    handlers['projects.setRouter']!(project.id, null)
     expect(ctx.projects.router(project.id)).toBeUndefined()
     await expect(callTool(client, 'project_set_setting', route(project.id, 'elsewhere'))).rejects.toThrow('Invalid value')
   })
 
-  it('takes the router only from a linked computer of the same person that may change settings', async () => {
+  it('takes the router only from a linked window of the same person that may change settings', async () => {
     const { ctx } = await machine()
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Routing' })
     const may = (...allowed: string[]) => ({ agents: 'all' as const, projects: 'all' as const, may: allowed as never, completed: 0, givenAt: 0, givenBy: 'Test' })
@@ -1462,7 +1468,7 @@ describe('choosing a linked computer as project router', () => {
       ['partial', { ...may(...LINK_ACTIONS), projects: [project.id] as never }],
     ])
     linkGrants.set(ctx.root, nodeId => grants.get(nodeId))
-    const asking = { for: { kind: 'coordinator' as const, name: 'Planner' }, scope: 'coordinate' as const }
+    const asking = AT_THE_WINDOW
     const take = (host: Record<string, unknown>) => createApi(ctx, { ...apiHost, local: false, ...host } as never).handlers['projects.takeRouter']!(project.id)
     const refusals: Array<Record<string, unknown>> = [
       { scope: 'coordinate', linkRouter: true },
@@ -1471,8 +1477,9 @@ describe('choosing a linked computer as project router', () => {
       { peer: 'ended', sameAccount: true, asking },
       { peer: 'partial', sameAccount: true, asking },
       { peer: 'unknown', sameAccount: true, asking },
+      { peer: 'full', sameAccount: true, asking: { for: { kind: 'coordinator', name: 'Planner' }, scope: 'coordinate' } },
       { peer: 'full', sameAccount: true, asking: { for: { kind: 'agent', agentId: 'a' }, scope: 'coordinate' } },
-      { peer: 'full', sameAccount: true, asking: { ...asking, scope: 'view' } },
+      { peer: 'full', sameAccount: true, asking: { for: { kind: 'person', device: 'Phone' }, scope: 'act' } },
     ]
     for (const host of refusals) expect(() => take(host), JSON.stringify(host)).toThrow()
     expect(() => take(refusals[1]!)).toThrow(ROUTER_FROM_OWN_COMPUTER)

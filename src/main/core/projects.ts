@@ -911,7 +911,7 @@ export class Projects extends Service {
     }
   }
 
-  private storeTheme(id: string, template: ThemeTemplate, fields: (theme: StoredThemeTemplate) => Record<string, unknown>): void {
+  private storeTheme(id: string, template: ThemeTemplate, fields: (theme: StoredThemeTemplate) => Record<string, unknown>, atWindow = false): void {
     const records = new Map<string, Record<string, unknown>>()
     const reference = mapThemeImages(template, image => {
       const hash = themeImageHash(image)
@@ -927,7 +927,7 @@ export class Projects extends Service {
     this.ctx.oplog.writeBatch(projectScope(id), [
       ...Array.from(records, ([hash, fields]) => ({ entity: 'theme-image', id: hash, fields })),
       { entity: PROJECT, id, fields: fields(reference) },
-    ])
+    ], atWindow ? 'window' : undefined)
   }
 
   private restoreTheme(id: string, stored: StoredThemeTemplate): ThemeTemplate {
@@ -1113,7 +1113,7 @@ export class Projects extends Service {
     if (this.sharedSettings(id)?.['mergeSensitivePaths'] === undefined) {
       const policy = this.mergePolicy(id)
       if (this.items.find(item => item.id === id)?.name === 'PerkOS Runtime') policy.mergeSensitivePaths!.push('src/main/core/git.ts', 'src/main/core/ship.ts', 'src/main/core/agent-env.ts', 'src/main/core/secrets.ts', 'src/main/plugins/runtime-subscriptions/vendors.ts', 'src/main/plugins/runtime-subscriptions/github.ts')
-      this.ctx.oplog.write(projectScope(id), PROJECT, id, policy)
+      this.ctx.oplog.write(projectScope(id), PROJECT, id, policy, 'project-default')
     }
   }
 
@@ -1127,7 +1127,7 @@ export class Projects extends Service {
       mergeSensitivePaths: paths.map(p => p.trim()).filter(Boolean),
       mergeMaxLines: maxLines,
       ...(maxDiff === undefined ? {} : { mergeMaxDiff: maxDiff }),
-    })
+    }, 'window')
     return this.project(id)!
   }
 
@@ -1153,25 +1153,24 @@ export class Projects extends Service {
   /** Make `winner` the merging computer, only while `former` still holds the role. */
   takeOverMerger(id: string, former: { nodeId: string; name: string }, winner: NonNullable<Project['merger']>): void {
     const merger = this.merger(id)
-    if (merger?.nodeId !== former.nodeId || winner.nodeId === former.nodeId) return
-    if (this.isLocalOnly(id) && winner.nodeId !== this.ctx.nodes.self().id) return
+    if (merger?.nodeId !== former.nodeId || winner.nodeId === former.nodeId || winner.nodeId !== this.ctx.nodes.self().id) return
     const changedAt = this.ctx.oplog.changedAt(projectScope(id), PROJECT, 'merger').get(id)
     const takeoverId = createHash('sha256').update(JSON.stringify(['merger', former.nodeId, changedAt, winner.nodeId])).digest('hex').slice(0, 32)
     // Keep the announcement attached to the same shared write as the merger choice.
     const takeover: RouterTakeover = { id: takeoverId, formerNodeId: former.nodeId, formerName: former.name }
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { merger: { nodeId: winner.nodeId, agentId: winner.agentId, name: winner.name, takeover } })
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { merger: { nodeId: winner.nodeId, agentId: winner.agentId, name: winner.name, takeover } }, 'takeover')
   }
 
   setMergeAfterApproval(id: string, on: boolean): Project {
     if (!this.project(id)) throw new Error('That project no longer exists.')
     if (on && this.boardColumns(id)) throw new Error('This board requires a person to accept each merge.')
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { mergeAfterApproval: on })
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { mergeAfterApproval: on }, 'window')
     return this.project(id)!
   }
 
   setMerger(id: string, merger: Project['merger']): Project {
     if (merger && this.isLocalOnly(id) && merger.nodeId !== this.ctx.nodes.self().id) throw new Error('This board requires a local merger.')
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { merger: merger ?? null })
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { merger: merger ?? null }, 'window')
     return this.project(id)!
   }
 
@@ -1203,7 +1202,7 @@ export class Projects extends Service {
 
   takeOverRouter(id: string, formerNodeId: string, winner: Pick<RouterChoice, 'nodeId' | 'name'>): void {
     const router = this.router(id)
-    if (router?.nodeId !== formerNodeId || winner.nodeId === formerNodeId) return
+    if (router?.nodeId !== formerNodeId || winner.nodeId === formerNodeId || winner.nodeId !== this.ctx.nodes.self().id) return
     // Computers electing the same successor to this choice share one announcement.
     const changedAt = this.ctx.oplog.changedAt(projectScope(id), PROJECT, 'router').get(id)
     const takeoverId = createHash('sha256').update(JSON.stringify([formerNodeId, changedAt, winner.nodeId])).digest('hex').slice(0, 32)
@@ -1253,7 +1252,7 @@ export class Projects extends Service {
           ...(mergerBuilds === undefined ? {} : { mergerBuilds }),
         } }),
       },
-    })
+    }, change.takeover || change.handback ? 'takeover' : 'window')
     return this.project(id)!
   }
 
@@ -1326,7 +1325,7 @@ export class Projects extends Service {
   setReview(id: string, review: 'person' | 'reviewer'): Project {
     if (!this.items.some(item => item.id === id)) throw new Error('That project no longer exists.')
     if (review !== 'reviewer' && this.boardColumns(id)) throw new Error('This board requires its assigned reviewer.')
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { review })
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { review }, 'window')
     if (review === 'person') {
       for (const task of this.board(id)) {
         if (task.status === 'Review' && waitingForReviewer(task.reviewNotice)) {
@@ -1405,7 +1404,7 @@ export class Projects extends Service {
     const next = [...clean, ...shared.filter(command => !inEffect.includes(command) && !clean.includes(command))]
     if (next.length > 20) throw new Error('Allow up to 20 commands, counting those another computer allowed that are not in effect here.')
     if (this.allowDecisions.decide(id, clean, 'approved')) this.projectReads.delete(id)
-    this.ctx.oplog.write(projectScope(id), PROJECT, id, { allow: next })
+    this.ctx.oplog.write(projectScope(id), PROJECT, id, { allow: next }, 'window')
     this.announceSettings(id)
     return this.withBoard(project)
   }
@@ -1422,7 +1421,7 @@ export class Projects extends Service {
     if (project === undefined) throw new Error('That project no longer exists.')
     const shared = this.sharedAllowed(id)
     const next = shared.filter(command => !commands.includes(command))
-    if (next.length !== shared.length) this.ctx.oplog.write(projectScope(id), PROJECT, id, { allow: next })
+    if (next.length !== shared.length) this.ctx.oplog.write(projectScope(id), PROJECT, id, { allow: next }, 'window')
     this.allowDecisions.forget(id, commands)
     this.projectReads.delete(id)
     this.announceSettings(id)
@@ -1490,10 +1489,10 @@ export class Projects extends Service {
   }
 
   /** Set routing defaults once the new project's builders and access are known. */
-  initializeTaskRouting(id: string, autoRun?: boolean): Project {
+  initializeTaskRouting(id: string, autoRun?: boolean, atWindow = true): Project {
     const project = this.project(id)
     if (project === undefined) throw new Error('That project no longer exists.')
-    const moves = !this.isLocalOnly(id) && this.ctx.get('router') !== undefined
+    const moves = atWindow && !this.isLocalOnly(id) && this.ctx.get('router') !== undefined
       && projectBuilders(this.ctx, project).candidates.length > 0
     const starts = autoRun ?? moves
     let ready = project
@@ -1502,7 +1501,7 @@ export class Projects extends Service {
       this.ctx.oplog.write(projectScope(id), PROJECT, id, {
         ...(moves ? { router: { nodeId, name, moves } } : {}),
         ...(starts ? { autoRun: true } : {}),
-      })
+      }, moves ? 'window' : undefined)
       ready = this.project(id)!
     }
     this.ctx.emit('projects/initialized', id)
@@ -1522,11 +1521,11 @@ export class Projects extends Service {
     this.seedMergePolicy(project.id)
     const { id: nodeId, name } = this.ctx.nodes.self()
     this.ctx.oplog.writeBatch(projectScope(project.id), [
-      { entity: PROJECT, id: project.id, fields: { business: this.ctx.orgs.list().find(org => org.id === project.orgId)!.name, routingOrder: [nodeId], mergingOrder: [nodeId] } },
+      { entity: PROJECT, id: project.id, fields: { business: this.ctx.orgs.list().find(org => org.id === project.orgId)!.name, routingOrder: [nodeId], mergingOrder: [nodeId], review: 'reviewer' } },
       { entity: TAKEOVER_COMPUTER, id: nodeId, fields: { name } },
-    ])
+    ], 'project-default')
     this.publishTakeoverCapacity({ projectId: project.id })
-    return this.setReview(project.id, 'reviewer')
+    return this.project(project.id)!
   }
 
   private sharedRepository(id: string): ProjectRepository | undefined {
@@ -1750,11 +1749,13 @@ export class Projects extends Service {
       ...(patch.goal === undefined ? {} : { goal: patch.goal.trim().slice(0, 1000) }),
       updatedAt: Date.now(),
     }
+    const changesTakeoverOrder = takeoverOrders.some(field => patch[field] !== undefined)
     if (typeof theme === 'object' && theme?.version === 2) {
-      this.storeTheme(id, theme, reference => ({ ...shared, theme: reference }))
+      this.storeTheme(id, theme, reference => ({ ...shared, theme: reference }), changesTakeoverOrder)
     } else {
       if (theme !== undefined) shared.theme = theme
-      if (Object.keys(shared).length) this.ctx.oplog.write(projectScope(id), PROJECT, id, shared)
+      if (Object.keys(shared).length) this.ctx.oplog.write(projectScope(id), PROJECT, id, shared,
+        changesTakeoverOrder ? 'window' : undefined)
     }
     this.items[index] = next
     this.saveProjects()
@@ -3018,7 +3019,7 @@ export class Projects extends Service {
    * @param choice - `kept` for the value shown, `other` for the one it was chosen over.
    * @returns the task.
    */
-  resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Task {
+  resolve(id: string, conflictId: string, choice: 'kept' | 'other', atWindow = false): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     const conflict = current.conflicts?.find(each => each.id === conflictId)
@@ -3026,7 +3027,7 @@ export class Projects extends Service {
     if (this.boardColumns(current.projectId)) throw new Error('Active board workflows require a local project.')
     const scope = projectScope(current.projectId)
     this.ctx.oplog.transaction(() => {
-      timed('task.write', () => this.ctx.oplog.resolve(scope, conflictId, choice), { projectId: current.projectId, taskCode: current.code, thresholdMs: 100 })
+      timed('task.write', () => this.ctx.oplog.resolve(scope, conflictId, choice, atWindow ? 'window' : undefined), { projectId: current.projectId, taskCode: current.code, thresholdMs: 100 })
       if (conflict.field === 'status' && conflict[choice] !== current.status) {
         this.ctx.oplog.write(scope, TASK, id, { statusAt: Date.now() })
       }
