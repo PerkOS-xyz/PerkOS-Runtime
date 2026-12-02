@@ -9,7 +9,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import type { PullRequests } from '../src/main/core/ship'
 import { createApi } from '../src/main/api'
 import { DEFAULT_CLEANUP_GRACE_HOURS } from '../src/shared/contract'
-import type { ReviewRecord, Task, WorkState } from '../src/shared/contract'
+import type { ReviewRecord, RouteClass, Task, WorkState } from '../src/shared/contract'
 import type { BoardColumn } from '../src/shared/board-columns'
 import { TASK_LEASE, TASK_LEASE_TAKEOVER_MS } from '../src/shared/routing'
 import { Bots } from '../src/main/core/bots'
@@ -20,6 +20,9 @@ import { Roster } from '../src/main/core/roster'
 import { Projects } from '../src/main/core/projects'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Log } from '../src/main/core/log'
+import { Knowledge } from '../src/main/core/knowledge'
+import { knowledgeRouteClass } from '../src/main/core/knowledge-privacy'
+import type { EngineTurn } from '../src/main/core/engine'
 import { Health } from '../src/main/core/health'
 import { field } from '../src/main/core/json'
 import { waitingNotice } from '../src/main/notices'
@@ -2470,6 +2473,321 @@ describe('builder slots', () => {
       vi.useRealTimers()
     }
   })
+})
+
+it('keeps task knowledge Open when the selected provider is unresolved', async () => {
+  expect(knowledgeRouteClass(undefined, 'm')).toBeUndefined()
+  const status = { ...await fake.status(), id: 'free', routeClass: 'paid-api', providerRouteClasses: { paid: 'paid-api', public: 'free' } } as const
+  expect(knowledgeRouteClass(status, 'retired/model')).toBeUndefined()
+  expect(knowledgeRouteClass(status, 'paid')).toBeUndefined()
+  expect(knowledgeRouteClass(status, '')).toBeUndefined()
+  expect(knowledgeRouteClass(status, 'paid/model')).toBe('paid-api')
+  expect(knowledgeRouteClass(status, 'public/model')).toBe('free')
+})
+
+it.each([
+  ['local', true],
+  ['free', true],
+  ['free', false],
+] as const)('filters builder knowledge on a %s route with privacy labels set: %s', async (routeClass, labelled) => {
+  const ctx = await core(undefined, undefined, undefined, true)
+  try {
+    await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+    const orgId = ctx.orgs.active()
+    const project = projectWithCheckout(ctx, dataDir, { orgId, name: 'Launch day' })
+    const scope = `project:${project.id}`
+    const builder = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'privacy-builder', model: 'provider/model', instructions: '' })
+    ctx.effect(() => ctx.runtimes.add({
+      ...fake, id: builder.runtime,
+      status: async () => ({ ...await fake.status(), id: builder.runtime, routeClass: 'free', providerRouteClasses: { provider: routeClass } }),
+    }))
+    const rule = ctx.knowledge.write(scope, { title: 'Internal release rule', category: 'Rules', body: 'Ask the release owner before deploying.' })
+    const matched = ctx.knowledge.write(scope, { title: 'Rollback cluster', body: 'Rollback restores the cluster snapshot.' })
+    const fallback = ctx.knowledge.write('global', { title: 'Internal dashboard', body: 'The dashboard tracks the rehearsal.' })
+    ctx.knowledge.write(scope, { title: 'Open checklist', body: 'Rollback checklists are published.' })
+    if (labelled) {
+      for (const { id } of [rule, matched, fallback]) ctx.knowledge.setPrivacy({ kind: 'note', id }, 'private')
+    }
+    const item = ctx.projects.createTask({ projectId: project.id, name: 'Rollback', agentId: builder.id })
+    let prompt: string | undefined
+    let original: string | undefined
+    reply = async function* (request) {
+      prompt = request.messages.at(-1)?.content
+      original = workContext({
+        project, task: ctx.projects.task(item.id)!, agent: builder, business: ctx.orgs.list().find(org => org.id === orgId)!.name,
+        folder: request.workspace?.folder, knowledge: ctx.knowledge.relevant(item.name, project.id), rules: ctx.knowledge.rules(project.id),
+      }).map(part => part.text).join('\n\n')
+      yield 'Finished.'
+    }
+    ctx.work.start(item.id)
+    await until(() => prompt !== undefined && ctx.work.states().length === 0)
+    expect(prompt).toContain('Open checklist')
+    const seesPrivate = routeClass === 'local' || !labelled
+    for (const note of [rule, matched, fallback]) {
+      const body = ctx.knowledge.read(note.scopeId, note.id).body.trim()
+      if (seesPrivate) expect(prompt).toContain(body)
+      else {
+        expect(prompt).not.toContain(note.title)
+        expect(prompt).not.toContain(body)
+      }
+    }
+    if (!labelled) expect(prompt).toBe(original)
+    const entries = (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId: builder.id })).entries
+    const titles = ['Open checklist', ...(seesPrivate ? [rule.title, matched.title, fallback.title] : [])]
+    expect(entries.map(entry => entry.data)).toEqual([{ titles: expect.arrayContaining(titles) }])
+    expect((entries[0]?.data as { titles?: string[] })?.titles).toHaveLength(titles.length)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it.each([true, false])('returns at most four readable search matches with FTS enabled: %s', async fts => {
+  const ctx = await core()
+  try {
+    await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+    const { knowledge } = ctx
+    if (!fts) Reflect.set(knowledge, 'fts', false)
+    const scope = 'global'
+    for (let i = 0; i < 5; i++) {
+      const note = knowledge.write(scope, { title: `Internal procedure ${i}`, body: 'Quasar rollback snapshot.' })
+      knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+    }
+    for (let i = 0; i < 6; i++) knowledge.write(scope, { title: `Open procedure ${i}`, body: 'Quasar instructions are published.' })
+
+    const query = 'quasar rollback snapshot'
+    const unfiltered = knowledge.search(scope, query)
+    expect(unfiltered).toHaveLength(4)
+    expect(unfiltered.every(note => note.title.startsWith('Internal'))).toBe(true)
+    expect(knowledge.search(scope, query, knowledge.privacyFilter('local'))).toEqual(unfiltered)
+    const canRead = knowledge.privacyFilter('free')
+    const filtered = knowledge.search(scope, query, canRead)
+    expect(filtered).toHaveLength(4)
+    expect(filtered.every(note => note.title.startsWith('Open'))).toBe(true)
+    expect(knowledge.search(scope, query, note => canRead(note) && note.id === filtered[0]!.id)).toEqual(filtered.slice(0, 1))
+  } finally { await ctx.fiber.dispose() }
+})
+
+it.each([
+  ['builtin', 'local'],
+  ['free', 'free'],
+] as const)('filters rules at review dispatch for %s and queues only Open rules for older reviewers', async (runtime, routeClass: RouteClass) => {
+  const ctx = await core(undefined, undefined, undefined, true)
+  const diff = 'diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+new\n'
+  const readDiff = vi.spyOn(gitOperations, 'gitWorkDiff').mockResolvedValue(diff)
+  try {
+    await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+    const { task } = setup(ctx)
+    const item = task('Change the greeting')
+    const scope = `project:${item.projectId}`
+    const privateBody = 'Use the preview greeting.'
+    const openBody = 'Use a friendly greeting.'
+    const rule = ctx.knowledge.write(scope, { title: 'Internal greeting rule', category: 'Rules', body: privateBody })
+    const open = ctx.knowledge.write(scope, { title: 'Open greeting rule', category: 'Rules', body: openBody })
+    ctx.knowledge.setPrivacy({ kind: 'note', id: rule.id }, 'private')
+    ctx.effect(() => ctx.runtimes.add({
+      ...fake, id: runtime, status: async () => ({ ...await fake.status(), id: runtime, routeClass }),
+    }))
+    const reviewer = ctx.bots.create({ name: 'Reviewer', role: 'reviewer', runtime, model: 'm', instructions: '' })
+    vi.spyOn(ctx.work, 'approve').mockImplementation(async () => ctx.projects.task(item.id)!)
+    let prompt: string | undefined
+    reply = async function* (request) {
+      if (request.reviewOnly) prompt = request.messages.at(-1)?.content
+      yield 'Checked the changed line.\nVERDICT: approve'
+    }
+    ctx.projects.setReview(item.projectId, 'reviewer')
+    ctx.projects.record(item.id, { status: 'Review', result: 'Updated the greeting.', worktree: ctx.projects.project(item.projectId)!.folder! })
+    await until(() => ctx.projects.task(item.id)?.reviewedBy === reviewer.name)
+    const queued = ctx.projects.reviews(item.projectId)[0]!.prompt
+    expect(queued).toContain(openBody)
+    expect(queued).toContain('"rulesPrivacy":"owner-open-v1"')
+    expect(prompt).not.toContain('rulesPrivacy')
+    expect(queued).not.toContain(rule.title)
+    expect(queued).not.toContain(privateBody)
+    expect(prompt).toContain(openBody)
+    if (routeClass === 'local') expect(prompt).toContain(privateBody)
+    else {
+      expect(prompt).not.toContain(rule.title)
+      expect(prompt).not.toContain(privateBody)
+    }
+    const entries = (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId: reviewer.id })).entries
+    const titles = routeClass === 'local' ? [open.title, rule.title] : [open.title]
+    expect(entries.map(entry => entry.data)).toEqual([{ titles: expect.arrayContaining(titles) }])
+    expect((entries[0]?.data as { titles?: string[] })?.titles).toHaveLength(titles.length)
+  } finally {
+    await ctx.fiber.dispose()
+    readDiff.mockRestore()
+  }
+})
+
+it.each(['private', 'trusted', 'open'] as const)('handles a malformed reviewer answer from a %s rule when the route changes', async label => {
+  const ctx = await core()
+  const diff = 'diff --git a/file.txt b/file.txt\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+new\n'
+  const readDiff = vi.spyOn(gitOperations, 'gitWorkDiff').mockResolvedValue(diff)
+  try {
+    await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+    const item = setup(ctx).task('Change the greeting')
+    const scope = `project:${item.projectId}`
+    const rule = ctx.knowledge.write(scope, { title: 'Greeting rule', category: 'Rules', body: 'Use the preview greeting.' })
+    if (label !== 'open') ctx.knowledge.setPrivacy({ kind: 'note', id: rule.id }, label)
+    const malformed = 'I checked the preview greeting and omitted the verdict line.'
+    let cloudReady = false
+    let localPrompt: string | undefined
+    let firstReviewId: string | undefined
+    const cloudPrompts: string[] = []
+    ctx.effect(() => ctx.runtimes.add({
+      ...fake, id: 'builtin', status: async () => ({ ...await fake.status(), id: 'builtin', routeClass: 'local' }),
+      async *chat(request) {
+        localPrompt = request.messages.at(-1)?.content
+        firstReviewId = ctx.projects.reviews(item.projectId).find(review => review.state === 'reviewing')?.id
+        cloudReady = true
+        yield { type: 'text', delta: malformed }
+      },
+    }))
+    ctx.effect(() => ctx.runtimes.add({
+      ...fake, id: 'ollama', status: async () => ({ ...await fake.status(), id: 'ollama', state: cloudReady ? 'ready' : 'needs-setup' }),
+      async *chat(request) {
+        cloudPrompts.push(request.messages.at(-1)?.content ?? '')
+        yield { type: 'text', delta: 'Checked the changed line.\nVERDICT: approve' }
+      },
+    }))
+    ctx.bots.create({ name: 'Reviewer', role: 'reviewer', runtime: 'ollama', model: 'example:cloud', instructions: '' })
+    vi.spyOn(ctx.work, 'approve').mockImplementation(async () => ctx.projects.task(item.id)!)
+    ctx.projects.setReview(item.projectId, 'reviewer')
+    ctx.projects.record(item.id, { status: 'Review', result: 'Updated the greeting.', worktree: ctx.projects.project(item.projectId)!.folder! })
+    await until(() => firstReviewId !== undefined && ctx.projects.reviewRecord(item.projectId, firstReviewId)?.finishedAt !== undefined)
+    expect(localPrompt).toContain('Use the preview greeting.')
+    const first = ctx.projects.reviewRecord(item.projectId, firstReviewId!)
+    if (label === 'open') {
+      expect(first?.state).toBe('approved')
+      expect(cloudPrompts).toEqual([expect.stringContaining(malformed)])
+    } else {
+      expect(first).toMatchObject({ state: 'failed', note: 'Reviewer returned an invalid verdict.' })
+      expect(cloudPrompts.some(prompt => prompt.includes(malformed))).toBe(false)
+    }
+  } finally {
+    await ctx.fiber.dispose()
+    readDiff.mockRestore()
+  }
+})
+
+it.each([
+  ['builtin', 'local', 'legacy'],
+  ['free', 'free', 'legacy'],
+  ['builtin', 'local', 'owner-approved'],
+  ['free', 'free', 'owner-approved'],
+  ['builtin', 'local', 'modified'],
+] as const)('filters remote rules on a %s %s reviewer with %s evidence', async (runtime, routeClass, evidence) => {
+  const owner = await core()
+  const reviewerDir = join(temp, 'reviewer')
+  mkdirSync(reviewerDir)
+  const reviewer = await core(undefined, undefined, undefined, true, reviewerDir)
+  try {
+    await reviewer.plugin(Knowledge, { dir: join(reviewerDir, 'knowledge') })
+    const item = setup(owner).task('Review the greeting')
+    const { projectId } = item
+    const scope = `project:${projectId}`
+    const rule = { title: 'Owner-only rule', category: 'Rules', body: 'Use the preview greeting.' }
+    owner.projects.setReview(projectId, 'reviewer')
+    reviewer.projects.adopt(owner.projects.project(projectId)!)
+    // A copy of the rule on the reviewer computer cannot establish the owner's label.
+    reviewer.knowledge.write(scope, rule)
+    reviewer.effect(() => reviewer.runtimes.add({
+      ...fake, id: runtime, status: async () => ({ ...await fake.status(), id: runtime, routeClass }),
+    }))
+    const agent = reviewer.bots.create({ name: 'Reviewer', role: 'reviewer', runtime, model: 'm', instructions: '' })
+    const node = reviewer.nodes.self()
+    const id = 'remote-review'
+    const task = owner.projects.record(item.id, { status: 'Review', result: 'Updated the greeting.', reviewAttempt: id })
+    const diff = 'diff --git a/greeting.txt b/greeting.txt\n--- a/greeting.txt\n+++ b/greeting.txt\n@@ -1 +1 @@\n-old\n+new\n'
+    const queued = reviewPrompt({
+      ...task, rules: `Project rules\n### Rules · ${rule.title}\n${rule.body}`,
+      ...(evidence === 'legacy' ? {} : { rulesPrivacy: 'owner-open-v1' }),
+    }, diff)
+    expect(queued).toContain(rule.body)
+    owner.projects.createReview({
+      id, taskId: item.id, projectId, round: 1, agentId: agent.id, agentName: agent.name, nodeId: node.id, nodeName: node.name,
+      source: reviewSource(task), prompt: queued, state: 'queued', note: '', createdAt: Date.now(),
+    })
+    let prompt: string | undefined
+    reply = async function* (request) {
+      if (request.reviewOnly) prompt = request.messages.at(-1)?.content
+      yield 'Checked the changed line.\nVERDICT: approve'
+    }
+    if (evidence === 'modified') {
+      const reviewAnswer = reviewer.work.reviewAnswer.bind(reviewer.work)
+      vi.spyOn(reviewer.work, 'reviewAnswer').mockImplementation((agentId, text, ...args) =>
+        reviewAnswer(agentId, text.replace(rule.body, 'Use a different greeting.'), ...args))
+    }
+    reviewer.oplog.apply(scope, owner.oplog.since(scope, {}))
+    await until(() => reviewer.projects.reviewRecord(projectId, id)?.finishedAt !== undefined)
+    expect(reviewer.projects.reviewRecord(projectId, id)).toMatchObject({ state: 'approved' })
+    expect(prompt).toContain('Updated the greeting.')
+    expect(prompt).toContain(JSON.stringify(diff))
+    expect(prompt).not.toContain('rulesPrivacy')
+    expect(prompt).not.toContain('Use a different greeting.')
+    if (evidence === 'owner-approved') {
+      expect(prompt).toContain(rule.title)
+      expect(prompt).toContain(rule.body)
+    } else {
+      expect(prompt).not.toContain(rule.title)
+      expect(prompt).not.toContain(rule.body)
+    }
+    const entries = (await reviewer.log.query({ eventPrefix: 'knowledge.sent', agentId: agent.id })).entries
+    expect(entries.map(entry => entry.data)).toEqual([{ titles: evidence === 'owner-approved' ? [rule.title] : [] }])
+  } finally {
+    await reviewer.fiber.dispose()
+    await owner.fiber.dispose()
+  }
+})
+
+it('starts a separate task session when knowledge permissions change', async () => {
+  const ctx = await core()
+  try {
+    const turns: EngineTurn[] = []
+    ctx.provide('engine')
+    ctx.set('engine', {
+      serves: () => true,
+      async turn(turn: EngineTurn) {
+        turns.push(turn)
+        turn.onText('Finished.')
+        return { outcome: { kind: 'completed' }, tools: [] }
+      },
+    })
+    await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+    const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Launch day' })
+    const builder = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'privacy-builder', model: 'free/model', instructions: '' })
+    ctx.effect(() => ctx.runtimes.add({
+      ...fake, id: builder.runtime,
+      status: async () => ({ ...await fake.status(), id: builder.runtime, providerRouteClasses: { free: 'free', local: 'local' } }),
+    }))
+    const body = 'Rollback restores the rehearsal snapshot.'
+    const note = ctx.knowledge.write(`project:${project.id}`, { title: 'Rollback guide', body })
+    const item = ctx.projects.createTask({ projectId: project.id, name: 'Rollback', agentId: builder.id })
+    const finished = (count: number) => until(() => turns.length === count && ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().length === 0)
+
+    ctx.work.start(item.id)
+    await finished(1)
+    ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+    ctx.work.sendBack(item.id, 'Check the rollout again.')
+    await finished(2)
+    ctx.bots.update(builder.id, { model: 'local/model' })
+    ctx.work.sendBack(item.id, 'Verify the changed rollout.')
+    await finished(3)
+    ctx.work.sendBack(item.id, 'Recheck the changed rollout.')
+    await finished(4)
+    ctx.bots.update(builder.id, { model: 'free/model' })
+    ctx.work.sendBack(item.id, 'Check the final rollout.')
+    await finished(5)
+
+    const [unlabelled, free, local, retry, freeAgain] = turns
+    expect(unlabelled?.chatId).toBe(`task-${item.id}`)
+    expect(unlabelled?.text).toContain(body)
+    expect(free?.chatId).not.toBe(unlabelled?.chatId)
+    expect(free?.text).not.toContain(body)
+    expect(local?.chatId).not.toBe(free?.chatId)
+    expect(local?.text).toContain(body)
+    expect(retry?.chatId).toBe(local?.chatId)
+    expect(freeAgain?.chatId).toBe(free?.chatId)
+    expect(freeAgain?.text).not.toContain(body)
+  } finally { await ctx.fiber.dispose() }
 })
 
 it('gives a builder the largest reachable reviewer budget', async () => {
