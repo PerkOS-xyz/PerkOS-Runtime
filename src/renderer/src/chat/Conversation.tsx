@@ -287,6 +287,7 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
               <span className="msg-author">{authorLabel?.(message) ?? author.name}{when !== undefined && <> · {timestamp}</>}</span>
               {message.tools !== undefined && <ToolTrail tools={message.tools} />}
               {card?.(message) ?? (message.content !== '' && <ReplyText text={message.content} bubble={messageBubbles} />)}
+              {'privacyNotice' in message && typeof message.privacyNotice === 'string' && <span className="stamp">{message.privacyNotice}</span>}
               {message.sparkyFailure !== undefined && message.replyTo !== undefined && waiting.get(message.replyTo) === message
                 && <SavedRecoveryAction failure={message.sparkyFailure} requestId={message.replyTo} />}
               {message.source !== undefined && <span className="stamp">{message.source}{message.partial === true ? ' · stopped' : ''}</span>}
