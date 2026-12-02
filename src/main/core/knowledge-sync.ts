@@ -18,7 +18,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { KnowledgePrivacyLabel, NodeUnlinkCleanup, NodeView, Project } from '../../shared/contract'
 import { strictestLabel } from '../../shared/knowledge-privacy'
 import { GLOBAL_SCOPE, hashOf, secretInNote, type KnowledgeSyncEntries, type KnowledgeSyncEntry } from './knowledge'
-import { holdsBackSync } from './knowledge-privacy'
+import { canSyncScope, holdsBackSync, pendingPrivateRemovals, PRIVATE_SCOPE_SYNC_VERSION, privateRemoval, privateSyncAccess, samePrivateAccess, type PrivateRemoval, type PrivateSyncAccess } from './knowledge-privacy'
 import { conflictPath, KNOWLEDGE_LABELS_VERSION, mergeNote, planSync, readSyncLabel, type SyncChange, type SyncContent, type SyncEntry, withId } from './knowledge/sync'
 import type {} from './nodes'
 import { readJson, writeJson } from './store'
@@ -198,11 +198,14 @@ export class KnowledgeSync extends Service {
 
   private async syncNode(nodeId: string, reports: SyncReport[]): Promise<SyncReport[]> {
     const self = this.ctx.nodes.self()
-    const hello = await this.ctx.nodes.call(nodeId, 'knowledge.sync.hello', [], BY_ITSELF) as { id?: unknown; links?: unknown; privacyLabels?: unknown }
+    const hello = await this.privateHello(nodeId)
     const links = Array.isArray(hello.links) ? hello.links : []
-    const withLabels = hello.privacyLabels === KNOWLEDGE_LABELS_VERSION
+    const capabilities = isRecord(hello.privacyLabels) ? hello.privacyLabels : undefined
+    const withLabels = (capabilities?.version ?? hello.privacyLabels) === KNOWLEDGE_LABELS_VERSION
+    const withPrivateScopes = withLabels && capabilities?.privateScopes === PRIVATE_SCOPE_SYNC_VERSION
     // Both link each other: the smaller id syncs, so a conflict is never copied twice.
     if (typeof hello.id === 'string' && links.includes(self.id) && hello.id < self.id) return []
+    if (withPrivateScopes) await this.syncPrivateRemovals(nodeId, capabilities.removals)
     const theirs = await this.ctx.nodes.call(nodeId, 'projects.list', [], BY_ITSELF) as Project[]
     const shared = new Set((Array.isArray(theirs) ? theirs : []).map(project => project.id))
     const share = this.ctx.nodes.sharingFrom?.(nodeId)
@@ -210,9 +213,65 @@ export class KnowledgeSync extends Service {
     for (const scopeId of scopes) {
       if (!readsScope(share, scopeId)) continue
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
-      if (grant === undefined || sharesScope(grant, scopeId)) reports.push(await this.syncScope(nodeId, scopeId, withLabels))
+      if (grant !== undefined && !sharesScope(grant, scopeId)) continue
+      if (!withPrivateScopes || scopeId === GLOBAL_SCOPE) {
+        const { access } = this.ctx.knowledge.privateSyncPolicy(scopeId, nodeId, false)
+        if (access.mode !== 'blocked') reports.push(await this.syncScope(nodeId, scopeId, withLabels))
+        continue
+      }
+      const { access } = this.ctx.knowledge.privateSyncPolicy(scopeId, nodeId, true)
+      const remote = privateSyncAccess(await this.ctx.nodes.call(nodeId, 'knowledge.sync.entries',
+        [scopeId, KNOWLEDGE_LABELS_VERSION, access, PRIVATE_SCOPE_SYNC_VERSION], BY_ITSELF))
+      if (remote === undefined) throw new Error('The linked computer returned invalid Private scope access.')
+      if (canSyncScope(this.ctx.knowledge.privateSyncPolicy(scopeId, nodeId, true, remote).access, remote)) {
+        reports.push(await this.syncScope(nodeId, scopeId, withLabels, remote))
+      }
     }
     return reports
+  }
+
+  private async privateHello(nodeId: string, action?: string, work?: PrivateRemoval): Promise<Record<string, unknown>> {
+    const args = action === undefined ? [PRIVATE_SCOPE_SYNC_VERSION] : [PRIVATE_SCOPE_SYNC_VERSION, action, work]
+    const reply = await this.ctx.nodes.call(nodeId, 'knowledge.sync.hello', args, BY_ITSELF)
+    if (!isRecord(reply)) throw new Error('The linked computer returned invalid knowledge sync status.')
+    return reply
+  }
+
+  private async requestPrivateRemoval(nodeId: string, action: string, work: PrivateRemoval): Promise<boolean> {
+    const { privacyLabels } = await this.privateHello(nodeId, action, work)
+    if (!isRecord(privacyLabels) || privacyLabels.privateScopes !== PRIVATE_SCOPE_SYNC_VERSION
+      || typeof privacyLabels.accepted !== 'boolean') throw new Error('The linked computer did not confirm the Private removal request.')
+    return privacyLabels.accepted
+  }
+
+  private async syncPrivateRemovals(nodeId: string, remote: unknown): Promise<void> {
+    // The same authenticated hello route remains available when the project grant narrows.
+    for (const work of pendingPrivateRemovals(this.ctx.knowledge.syncDir, nodeId)) {
+      if (!this.privateRemovalAction(nodeId, 'claim', work)) continue
+      if (!await this.requestPrivateRemoval(nodeId, 'prepare', work)
+        || !await this.requestPrivateRemoval(nodeId, 'remove', work)) throw new Error('The linked computer refused the Private copy removal.')
+      this.privateRemovalAction(nodeId, 'acknowledge', work)
+    }
+    if (Array.isArray(remote)) for (const advertised of remote) {
+      const work = privateRemoval(advertised)
+      if (work === undefined || !await this.requestPrivateRemoval(nodeId, 'claim', work)) continue
+      if (!this.ctx.nodes.hasOutgoingLink(nodeId)) return
+      if (!this.privateRemovalAction(nodeId, 'prepare', work) || !this.privateRemovalAction(nodeId, 'remove', work)) {
+        throw new Error('This computer refused the Private copy removal.')
+      }
+      if (!await this.requestPrivateRemoval(nodeId, 'acknowledge', work)) throw new Error('The linked computer refused the Private removal acknowledgement.')
+    }
+  }
+
+  /** Route matching claims and receipts for the authenticated source or recipient. */
+  privateRemovalAction(nodeId: string, action: unknown, work: PrivateRemoval): boolean {
+    if (action === 'claim') return this.ctx.knowledge.claimPrivateRemoval(nodeId, work)
+    const clearBase = () => rmSync(this.baseFile(nodeId, work.scopeId), { force: true })
+    if (action === 'acknowledge') return this.ctx.knowledge.acknowledgePrivateRemoval(nodeId, work, clearBase)
+    const computer = { id: nodeId, name: this.peerName(nodeId) }
+    if (action === 'prepare') return this.ctx.knowledge.preparePrivateRemoval(computer, work)
+    if (action === 'remove') return this.ctx.knowledge.removePrivateCopy(computer, work, clearBase)
+    throw new Error('Choose a Private copy removal action.')
   }
 
   private peerName(nodeId: string): string {
@@ -302,11 +361,13 @@ export class KnowledgeSync extends Service {
   }
 
   /** Sync one scope with one node, and keep the new base once both sides hold it. */
-  private async syncScope(nodeId: string, scopeId: string, withLabels: boolean): Promise<SyncReport> {
+  private async syncScope(nodeId: string, scopeId: string, withLabels: boolean, remoteAccess?: PrivateSyncAccess): Promise<SyncReport> {
     const call = async (method: string, args: unknown[]): Promise<unknown> => this.ctx.nodes.call(nodeId, method, args, BY_ITSELF)
     const version = withLabels ? [KNOWLEDGE_LABELS_VERSION] : []
-    const peerEntries = async (): Promise<KnowledgeSyncEntries> => {
-      const reply = await call('knowledge.sync.entries', [scopeId, ...version])
+    const policy = () => this.ctx.knowledge.privateSyncPolicy(scopeId, nodeId, remoteAccess !== undefined, remoteAccess)
+    const modes = (access: PrivateSyncAccess): PrivateSyncAccess[] => remoteAccess === undefined ? [] : [access]
+    const peerEntries = async (access: PrivateSyncAccess): Promise<KnowledgeSyncEntries> => {
+      const reply = await call('knowledge.sync.entries', [scopeId, ...version, ...modes(access)])
       const entries = withLabels && isRecord(reply) ? reply.entries : reply
       if (!Array.isArray(entries) || !entries.every(isEntry)) throw new Error('The linked computer returned invalid knowledge sync entries.')
       if (!withLabels) return { entries }
@@ -315,24 +376,31 @@ export class KnowledgeSync extends Service {
       return { entries, scopeLabel: readSyncLabel(reply.scopeLabel) }
     }
     const report: SyncReport = { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
-    const remoteSnapshot = await peerEntries()
-    const localSnapshot = this.ctx.knowledge.syncEntries(scopeId)
+    const initial = policy()
+    if (!canSyncScope(initial.access, remoteAccess ?? { mode: 'open' })) return report
+    const remoteSnapshot = await peerEntries(initial.access)
+    if (remoteAccess === undefined && remoteSnapshot.scopeLabel === 'private') return report
+    const localPolicy = policy()
+    if (!samePrivateAccess(localPolicy.access, initial.access)) return report
+    const localSnapshot = this.ctx.knowledge.syncEntries(scopeId, true, localPolicy.visible)
     const local = new Map(localSnapshot.entries.map(entry => [entry.id, entry]))
     const remote = new Map(remoteSnapshot.entries.map(entry => [entry.id, entry]))
     const stored = readJson(this.baseFile(nodeId, scopeId), {}) as Record<string, SyncEntry>
-    const base = new Map(Object.values(stored).filter(isEntry).map(entry => [entry.id, entry]))
+    const remoteCopiesOnly = remoteAccess?.mode === 'copy'
+    const base = new Map(Object.values(stored).filter(isEntry).filter(entry => localPolicy.visible(entry.id)
+      && (!remoteCopiesOnly || remote.has(entry.id))).map(entry => [entry.id, entry]))
     const canPush = () => {
       const grant = linkGrants.get(this.ctx.root)?.(nodeId)
       return this.ctx.nodes.sharingFrom?.(nodeId)?.syncWrites !== false && (grant === undefined || sharesScope(grant, scopeId))
     }
     const writable = canPush()
     const discarded = (id: string) => local.get(id)?.discarded === true || remote.get(id)?.discarded === true
-    const localPolicy = this.ctx.knowledge.syncPolicy(scopeId)
+    const localPrivacy = this.ctx.knowledge.syncPolicy(scopeId)
     const peerHoldsBack = (id: string, scopeLabel = remoteSnapshot.scopeLabel, noteLabel?: KnowledgePrivacyLabel) =>
       withLabels && holdsBackSync(scopeId, true, scopeLabel, remote.get(id)?.noteLabel, noteLabel)
     // Keep hidden notes out of the plan without treating them as deletions of previously shared copies.
     const steps = planSync(local, remote, base).filter(({ id }) =>
-      !discarded(id) && !localPolicy.holdsBack(id, withLabels) && !peerHoldsBack(id))
+      !discarded(id) && !localPrivacy.holdsBack(id, withLabels) && !peerHoldsBack(id))
     const contentSteps = steps.filter(({ kind }) => writable || kind === 'pull')
 
     // Read what each side must send, in one call each.
@@ -340,12 +408,14 @@ export class KnowledgeSync extends Service {
     const needLocal = contentSteps.filter(step => step.kind !== 'drop' && local.get(step.id) !== undefined && local.get(step.id)?.deleted !== true).map(step => step.id)
     const grant = linkGrants.get(this.ctx.root)?.(nodeId)
     if (grant !== undefined && !sharesScope(grant, scopeId)) return report
-    const remoteNotes = await call('knowledge.sync.read', [scopeId, needRemote, ...version]) as SyncContent[]
+    const remoteNotes = await call('knowledge.sync.read', [scopeId, needRemote, ...version, ...modes(initial.access)]) as SyncContent[]
     if (withLabels) for (const note of remoteNotes) {
       readSyncLabel(note.noteLabel)
       readSyncLabel(note.scopeLabel)
     }
-    const localNotes = this.ctx.knowledge.syncRead(scopeId, needLocal, withLabels)
+    const beforeApply = policy()
+    if (!samePrivateAccess(beforeApply.access, initial.access)) return report
+    const localNotes = this.ctx.knowledge.syncRead(scopeId, needLocal.filter(beforeApply.visible), withLabels)
     const fromRemote = new Map(remoteNotes.map(note => [note.id, note]))
     const fromLocal = new Map(localNotes.map(note => [note.id, note]))
     const currentPolicy = this.ctx.knowledge.syncPolicy(scopeId)
@@ -444,19 +514,24 @@ export class KnowledgeSync extends Service {
     }
     // The peer first: if the link drops now, nothing changed here and the next sync starts over from the same base.
     if (there.length > 0 || (writable && scopeLabelThere !== undefined)) {
-      if (!canPush()) return { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
+      if (!canPush() || !samePrivateAccess(policy().access, initial.access)) return { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
       const args: unknown[] = [scopeId, there, ...version]
-      if (scopeLabelThere !== undefined) args.push(scopeLabelThere)
+      if (remoteAccess !== undefined) args.push(scopeLabelThere ?? null, initial.access)
+      else if (scopeLabelThere !== undefined) args.push(scopeLabelThere)
       await call('knowledge.sync.apply', args)
     }
     // Unlinking may have completed while we waited for the other computer.
     if (!this.ctx.nodes.hasOutgoingLink(nodeId)) return { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
-    this.ctx.knowledge.syncApply(scopeId, here, { id: nodeId, name: this.peerName(nodeId) }, labelsHere)
+    const current = policy()
+    if (!samePrivateAccess(current.access, initial.access)) return { scopeId, pulled: 0, pushed: 0, merged: 0, conflicts: 0 }
+    this.ctx.knowledge.syncApply(scopeId, here, { id: nodeId, name: this.peerName(nodeId) }, labelsHere,
+      remoteAccess === undefined ? undefined : { visible: current.visible, receiveOffer: current.access.mode === 'copy' ? current.access.offer : undefined })
+    if (!samePrivateAccess(policy().access, initial.access)) return report
     const changed = [...new Set([...base.keys(), ...next.keys()])].filter(id => !holdsVersion(base.get(id), next.get(id)))
     if (changed.length > 0) {
       // An apply can succeed without installing every change. Check both copies before releasing an old base.
-      const confirmed = new Map((await peerEntries()).entries.map(entry => [entry.id, entry]))
-      if (!this.ctx.nodes.hasOutgoingLink(nodeId)) return report
+      const confirmed = new Map((await peerEntries(policy().access)).entries.map(entry => [entry.id, entry]))
+      if (!this.ctx.nodes.hasOutgoingLink(nodeId) || !samePrivateAccess(policy().access, initial.access)) return report
       const installed = new Map(this.ctx.knowledge.syncEntries(scopeId).entries.map(entry => [entry.id, entry]))
       for (const id of changed) {
         const proposed = next.get(id)

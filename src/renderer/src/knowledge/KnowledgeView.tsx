@@ -25,6 +25,77 @@ const PRIVACY = {
 type ScopeTitle = Pick<KnowledgeScope, 'id' | 'kind' | 'label' | 'orgId' | 'privacyLabel'>
 type PrivacyChoice = { target: KnowledgePrivacyTarget; name: string; assigned: KnowledgePrivacyLabel; effective: KnowledgePrivacyLabel }
 
+type KnowledgePrivateSyncView = {
+  label: KnowledgePrivacyLabel
+  computers: Array<{ id: string; name: string; chosen: boolean }>
+  revoked: Array<{ id: string; name: string; pending: boolean; queued: boolean }>
+  removed: Array<{ id: string; name: string }>
+}
+
+function ScopePrivacy({ scopeId }: { scopeId: string }) {
+  const [sync, setSync] = useState<KnowledgePrivateSyncView>()
+  const [saving, setSaving] = useState(false)
+  const [error, setError] = useState<string>()
+  const nodes = window.perkos.nodes
+  const privateSync = useCallback(() => nodes.call('', 'knowledge.privateSync', [scopeId]) as Promise<KnowledgePrivateSyncView>, [nodes, scopeId])
+
+  useEffect(() => {
+    if (nodes?.call === undefined) return
+    let active = true
+    const load = () => void privateSync().then(view => {
+      if (active) setSync(view)
+    }, (failure: unknown) => {
+      if (active) setError(reason(failure))
+    })
+    load()
+    const off = window.perkos.onEvent(event => {
+      if (event.type === 'knowledge/privacy' || event.type === 'nodes' || event.type === 'remote'
+        || (event.type === 'knowledge' && (event.scopeId === scopeId || event.scopeId === '*'))) load()
+    })
+    return () => { active = false; off() }
+  }, [nodes, privateSync, scopeId])
+
+  const save = async (change: () => Promise<KnowledgePrivateSyncView>) => {
+    setSaving(true)
+    setError(undefined)
+    try {
+      setSync(await change())
+    } catch (failure) {
+      setError(reason(failure))
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  if (sync?.label !== 'private' && !sync?.revoked.length && !sync?.removed.length && error === undefined) return null
+  return <>
+    {sync?.label === 'private' && <details className="kn-note-meta">
+      <summary>Private sync</summary>
+      {scopeId === 'global' && <p>Private Global notes stay on this computer.</p>}
+      {scopeId !== 'global' && <fieldset disabled={saving}>
+        <legend>Sync this Private scope to</legend>
+        <div>This computer</div>
+        {sync.computers.map(computer => <div key={computer.id}>
+          <label>
+            <input type="checkbox" checked={computer.chosen} onChange={event => {
+              const checked = event.currentTarget.checked
+              const chosen = sync.computers.filter(each => each.id === computer.id ? checked : each.chosen).map(each => each.id)
+              void save(() => nodes.call('', 'knowledge.setPrivateSync', [scopeId, chosen]) as Promise<KnowledgePrivateSyncView>)
+            }} />{' '}{computer.name}
+          </label>
+        </div>)}
+      </fieldset>}
+    </details>}
+    {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+    {sync !== undefined && (sync.revoked.length > 0 || sync.removed.length > 0) && <div role="status">
+      {sync.revoked.map(computer => <p className="kn-note-meta" key={computer.id}>{computer.pending
+        ? `The Private copy will be removed from ${computer.name} at its next sync.${computer.queued ? ' Sharing will resume after removal is confirmed.' : ''}`
+        : `The Private copy was removed from ${computer.name}.`}</p>)}
+      {sync.removed.map(computer => <p className="kn-note-meta" key={computer.id}>The Private copy shared by {computer.name} was removed from this computer.</p>)}
+    </div>}
+  </>
+}
+
 /** Categories offered when writing a note; any other name works too. */
 const SUGGESTED: Record<KnowledgeScope['kind'], string[]> = {
   global: ['People', 'Businesses', 'Tools', 'Preferences', 'Learned'],
@@ -110,7 +181,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
   const [filter, setFilter] = useState<string | undefined>()
   const [open, setOpen] = useState<KnowledgeNote | undefined>()
   const [linkedScopes, setLinkedScopes] = useState<{ note: KnowledgeNote; scopes: BrainScope[] }>()
-  const [draft, setDraft] = useState<{ id?: string; title: string; category: string; body: string } | undefined>()
+  const [draft, setDraft] = useState<{ id?: string; scopeId?: string; title: string; category: string; body: string; expected?: Pick<KnowledgeNote, 'path' | 'updatedAt'> } | undefined>()
   const [error, setError] = useState<string | undefined>()
   const [confirmDelete, setConfirmDelete] = useState(false)
   const [accepting, setAccepting] = useState(false)
@@ -121,7 +192,10 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
     const request = ++listRequest.current
     if (!online) return
     void knowledge.notes(scope.id).then(value => {
-      if (request === listRequest.current) setNotes(value)
+      if (request !== listRequest.current) return
+      setNotes(value)
+      setOpen(note => note?.scopeId === scope.id && !value.some(item => item.id === note.id) ? undefined : note)
+      setDraft(note => note?.id !== undefined && note.scopeId === scope.id && !value.some(item => item.id === note.id) ? undefined : note)
     }, (failure: unknown) => {
       if (request === listRequest.current) setError(reason(failure))
     })
@@ -272,8 +346,9 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
   const save = (): void => {
     if (draft === undefined) return
     setError(undefined)
-    const targetScope = open?.scopeId ?? scope.id
-    window.perkos.knowledge.write(targetScope, { ...(draft.id === undefined ? {} : { id: draft.id }), title: draft.title, category: draft.category, body: draft.body })
+    const targetScope = draft.scopeId ?? scope.id
+    const edit = { id: draft.id, title: draft.title, category: draft.category, body: draft.body, expected: draft.expected }
+    window.perkos.knowledge.write(targetScope, edit)
       .then(async saved => {
         setDraft(undefined)
         setOpen(await window.perkos.knowledge.read(targetScope, saved.id))
@@ -407,6 +482,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
       )}
       {choice === undefined && privacyError !== undefined && <p className="error-line kn-error" role="alert">{privacyError}</p>}
       {privacy?.unreadable && <p className="error-line kn-error" role="alert">Privacy settings could not be read. Knowledge is treated as Private.</p>}
+      {!readOnly && onBrowse === undefined && <ScopePrivacy key={scope.id} scopeId={scope.id} />}
       {error !== undefined && <p className="error-line kn-error" role="alert">{error}</p>}
 
       {/* About PerkOS shows over whatever is open and gives it back: a note being written is not thrown away. */}
@@ -486,7 +562,7 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
             })}
             {linkedId === undefined && <footer className="kn-note-actions">
               {pendingRevision !== undefined && !onDevice && <button type="button" className="primary" disabled={accepting} onClick={() => void accept(open, pendingRevision)}>Accept note</button>}
-              <button type="button" className="ghost icon-label" onClick={() => setDraft({ id: open.id, title: open.title, category: open.category, body: open.body })}><PencilLine aria-hidden="true" />Edit</button>
+              <button type="button" className="ghost icon-label" onClick={() => setDraft({ id: open.id, scopeId: open.scopeId, title: open.title, category: open.category, body: open.body, expected: { path: open.path, updatedAt: open.updatedAt } })}><PencilLine aria-hidden="true" />Edit</button>
               {confirmDelete
                 ? (
                   <span className="kn-confirm">

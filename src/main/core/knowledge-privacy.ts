@@ -6,7 +6,7 @@
  * the trusted routes are read from disk once, not per note.
  */
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DEFAULT_KNOWLEDGE_PRIVACY, labelAllows, type KnowledgePrivacy, type KnowledgePrivacyLabel, type KnowledgePrivacyTarget, type RouteClass, type RuntimeStatus } from '../../shared/contract'
 import { businessScope, isPrivacyLabel, noteLabel, strictestLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
@@ -16,11 +16,129 @@ import { trustedRoutes } from './runtimes'
 import { writeJson } from './store'
 
 export const KNOWLEDGE_PRIVACY_FILE = 'knowledge-privacy.json'
+export const PRIVATE_SCOPE_SYNC_VERSION = 2
 
 type Labels = Record<string, KnowledgePrivacyLabel>
 type PrivacyFilter = ((note: PrivacyNote) => boolean) & {
   readonly sessionKey?: string
   readonly isRestricted?: (note: PrivacyNote) => boolean
+}
+
+export type PrivateSyncAccess =
+  | { mode: 'open' | 'blocked' }
+  | { mode: 'chosen' | 'copy'; offer: number }
+
+function privateOffer(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
+export function privateSyncAccess(value: unknown): PrivateSyncAccess | undefined {
+  const mode = field(value, 'mode')
+  const offer = field(value, 'offer')
+  if (mode === 'open' || mode === 'blocked') return { mode }
+  if ((mode === 'chosen' || mode === 'copy') && privateOffer(offer)) return { mode, offer }
+  return undefined
+}
+
+export function canSyncScope(here: PrivateSyncAccess, there: PrivateSyncAccess): boolean {
+  if (here.mode === 'copy') return there.mode === 'chosen' && here.offer === there.offer
+  if (there.mode === 'copy') return here.mode === 'chosen' && there.offer === here.offer
+  return here.mode === 'open' && there.mode === 'open'
+}
+
+export function samePrivateAccess(a: PrivateSyncAccess, b: PrivateSyncAccess): boolean {
+  return a.mode === b.mode && field(a, 'offer') === field(b, 'offer')
+}
+
+export interface KnowledgePrivateSyncView {
+  label: KnowledgePrivacyLabel
+  computers: Array<{ id: string; name: string; chosen: boolean }>
+  revoked: Array<{ id: string; name: string; pending: boolean; queued: boolean }>
+  removed: Array<{ id: string; name: string }>
+}
+
+type Computer = { name: string }
+export type PrivateRemoval = { scopeId: string; offer: number; generation: string }
+type Removal = Omit<PrivateRemoval, 'scopeId'>
+type Selection = Computer & { offer: number }
+type Revocation = Computer & Removal & { pending: boolean; claimed: boolean }
+type Copy = Selection & { files: Array<{ id: string; identity: string }> }
+export type PrivateScopeSync = {
+  chosen: Record<string, Selection>
+  revoked: Record<string, Revocation>
+  copies: Record<string, Copy>
+  removed: Record<string, Computer & Removal>
+  incoming: Record<string, Computer & Removal>
+}
+
+export function isPrivateProject(scopeId: string): boolean {
+  return /^project:[\w-]+$/.test(scopeId)
+}
+
+export function privateRemoval(value: unknown): PrivateRemoval | undefined {
+  const scopeId = field(value, 'scopeId')
+  const offer = field(value, 'offer')
+  const generation = field(value, 'generation')
+  if (typeof scopeId !== 'string' || !isPrivateProject(scopeId) || !privateOffer(offer)
+    || typeof generation !== 'string' || !/^[a-f0-9-]{36}$/.test(generation)) return undefined
+  return { scopeId, offer, generation }
+}
+
+export function samePrivateRemoval(saved: Removal | undefined, request: Removal): boolean {
+  return saved?.offer === request.offer && saved.generation === request.generation
+}
+
+function namedRecords(value: unknown, valid: (item: unknown) => boolean): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) && Object.values(value).every(item =>
+    typeof field(item, 'name') === 'string' && valid(item))
+}
+
+function privateScopeFile(dir: string, scopeId: string): string {
+  return join(dir, 'private-scopes', `${encodeURIComponent(scopeId)}.json`)
+}
+
+export function readPrivateScopeSync(dir: string, scopeId: string): PrivateScopeSync {
+  const empty: PrivateScopeSync = { chosen: {}, revoked: {}, copies: {}, removed: {}, incoming: {} }
+  if (!isPrivateProject(scopeId)) return empty
+  let saved: unknown
+  try {
+    saved = JSON.parse(readFileSync(privateScopeFile(dir, scopeId), 'utf8'))
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return empty
+    throw new Error('The Private scope sync settings are invalid.')
+  }
+  const selection = (item: unknown) => privateOffer(field(item, 'offer'))
+  const removal = (item: unknown) => privateRemoval({ scopeId, offer: field(item, 'offer'), generation: field(item, 'generation') }) !== undefined
+  if (!namedRecords(field(saved, 'chosen'), selection) || !namedRecords(field(saved, 'removed'), removal) || !namedRecords(field(saved, 'incoming'), removal)
+    || !namedRecords(field(saved, 'revoked'), item => removal(item) && typeof field(item, 'pending') === 'boolean' && typeof field(item, 'claimed') === 'boolean')
+    || !namedRecords(field(saved, 'copies'), item => {
+      const files = field(item, 'files')
+      return selection(item) && Array.isArray(files) && files.every(file =>
+        typeof field(file, 'id') === 'string' && typeof field(file, 'identity') === 'string')
+    })) throw new Error('The Private scope sync settings are invalid.')
+  return saved as PrivateScopeSync
+}
+
+export function savePrivateScopeSync(dir: string, scopeId: string, state: PrivateScopeSync): void {
+  if (!isPrivateProject(scopeId)) throw new Error('Only projects can share Private copies.')
+  writeJson(privateScopeFile(dir, scopeId), state)
+}
+
+export function pendingPrivateRemovals(dir: string, peer: string): PrivateRemoval[] {
+  let files
+  try {
+    files = readdirSync(join(dir, 'private-scopes'), { withFileTypes: true })
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return []
+    throw error
+  }
+  return files.flatMap(file => {
+    if (!file.isFile() || !file.name.endsWith('.json')) return []
+    const scopeId = decodeURIComponent(file.name.slice(0, -5))
+    const { revoked } = readPrivateScopeSync(dir, scopeId)
+    const work = Object.hasOwn(revoked, peer) ? revoked[peer] : undefined
+    return work?.pending ? [{ scopeId, offer: work.offer, generation: work.generation }] : []
+  })
 }
 
 function isLabels(value: unknown): value is Labels {

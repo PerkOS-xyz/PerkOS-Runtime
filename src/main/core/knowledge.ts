@@ -29,7 +29,7 @@ import { looksPersonal, looksSecret, type PersonalData } from '../../shared/know
 import type {} from './chats'
 import type {} from './db'
 import type { LogFields } from './log'
-import { explicitLabel, holdsBackSync, mergeKnowledgePrivacy, privacyFilter, projectChatPrivacy, readKnowledgePrivacy, saveKnowledgePrivacy, syncScopeLabel } from './knowledge-privacy'
+import { explicitLabel, holdsBackSync, isPrivateProject, mergeKnowledgePrivacy, privacyFilter, projectChatPrivacy, readKnowledgePrivacy, readPrivateScopeSync, samePrivateRemoval, saveKnowledgePrivacy, savePrivateScopeSync, syncScopeLabel, type PrivateRemoval, type PrivateScopeSync, type PrivateSyncAccess } from './knowledge-privacy'
 import type { KnowledgeSanitizer } from './knowledge-sanitize'
 import { excerptOf, fileTitle, formatNote, parseNote } from './knowledge/note'
 import type { SyncChange, SyncContent, SyncEntry } from './knowledge/sync'
@@ -172,11 +172,34 @@ export function syncPath(path: string): string | undefined {
 }
 
 /** Write a file through a temporary file and a rename, so an editor never reads half a note. */
-function writeText(path: string, text: string): void {
+function writeText(path: string, text: string, beforeInstall?: (temporary: string) => void): void {
   mkdirSync(dirname(path), { recursive: true })
-  const temporary = join(dirname(path), `.${basename(path)}.perkos-tmp`)
+  const temporary = join(dirname(path), beforeInstall === undefined ? `.${basename(path)}.perkos-tmp` : `.perkos-${randomUUID()}.tmp`)
   writeFileSync(temporary, text, { mode: 0o600 })
-  renameSync(temporary, path)
+  try {
+    beforeInstall?.(temporary)
+    renameSync(temporary, path)
+  } catch (error) {
+    rmSync(temporary, { force: true })
+    throw error
+  }
+}
+
+/** A local identity survives a rename or trash move, and changes when a file is recreated. */
+function fileIdentity(path: string): string | undefined {
+  const info = lstatSync(path, { bigint: true, throwIfNoEntry: false })
+  if (info?.isFile() && info.birthtimeNs > 0n) return `${info.dev}:${info.ino}:${info.birthtimeNs}`
+}
+
+/** Revocation enumerates every candidate and propagates errors before acknowledging. */
+function* privateCopyFiles(dir: string): Generator<string> {
+  if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory()) return
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const path = join(dir, entry.name)
+    if (entry.isDirectory() && (entry.name === TRASH || !entry.name.startsWith('.') && !SKIPPED.has(entry.name))) {
+      yield* privateCopyFiles(path)
+    } else if (entry.isFile() && entry.name.toLowerCase().endsWith('.md') && entry.name !== INDEX) yield path
+  }
 }
 
 /** The scope a folder's `_index.md` names, if it has one. */
@@ -314,6 +337,9 @@ export class Knowledge extends Service {
       : orgId === undefined ? [target.id]
         : this.ctx.projects.list().filter(project => project.orgId === orgId).map(project => `project:${project.id}`)
     if (target.kind === 'note' && scopes.length === 0) throw new Error('That note is gone. It may have been moved or deleted in the folder.')
+    if (target.kind === 'scope' && label !== 'private' && Object.keys(this.privateScopeSync(target.id).copies).length > 0) {
+      throw new Error('This scope contains Private copies from another computer.')
+    }
     const saved = saveKnowledgePrivacy(this.dataDir, target, label)
     this.ctx.emit('knowledge/privacy', saved)
     // Linked computers get the existing scoped refresh event, with no privacy map in its payload.
@@ -455,7 +481,7 @@ export class Knowledge extends Service {
   }
 
   /** The Markdown files of a scope's folder, without its overview or the folders of other scopes inside it. */
-  private files(folder: string): Array<{ path: string; category: string }> {
+  private files(folder: string, limit = MOST_NOTES): Array<{ path: string; category: string }> {
     const found: Array<{ path: string; category: string }> = []
     const visit = (current: string): void => {
       let entries
@@ -465,7 +491,7 @@ export class Knowledge extends Service {
         return
       }
       for (const entry of entries) {
-        if (found.length >= MOST_NOTES) return
+        if (found.length >= limit) return
         if (entry.name.startsWith('.') || SKIPPED.has(entry.name)) continue
         const path = join(current, entry.name)
         if (entry.isDirectory()) {
@@ -685,12 +711,17 @@ export class Knowledge extends Service {
    * @param updatedAt - the note's update time.
    * @returns the note as a list shows it.
    */
-  write(scopeId: string, draft: KnowledgeDraft, source = 'person', updatedAt = Date.now()): KnowledgeNoteView {
+  write(scopeId: string, draft: KnowledgeDraft & { expected?: Pick<KnowledgeNoteView, 'path' | 'updatedAt'> },
+    source = 'person', updatedAt = Date.now(), requireExisting = false): KnowledgeNoteView {
     const title = fileTitle(draft.title)
     if (draft.title.trim() === '') throw new Error('Give the note a title.')
     if (draft.id !== undefined && !/^[\w-]{1,80}$/.test(draft.id)) throw new Error('Invalid note id.')
-    const folder = this.ensure(scopeId)
     const existing = draft.id === undefined ? undefined : this.all(scopeId).find(each => each.id === draft.id)
+    if (requireExisting && draft.id !== undefined && existing === undefined) throw new Error('That note is gone. Open it again before saving.')
+    if (draft.expected !== undefined && (existing?.path !== draft.expected.path || existing.updatedAt !== draft.expected.updatedAt)) {
+      throw new Error('That note has changed. Open it again before saving.')
+    }
+    const folder = this.ensure(scopeId)
     const category = categoryOf(draft.category ?? existing?.category)
     const fields = existing === undefined ? new Map<string, string>() : parseNote(readFileSync(join(this.dir, existing.path), 'utf8')).fields
     fields.set('perkos-id', existing?.id ?? draft.id ?? randomUUID())
@@ -706,12 +737,23 @@ export class Knowledge extends Service {
     const content = formatNote({ fields, body })
     const personal = checkNote(relative(folder, path).split(sep).join('/'), content, draft.title, draft.category ?? '')
     const reviews = this.reviews(scopeId)
-    const review = reviews.get(fields.get('perkos-id') ?? '')
+    const id = fields.get('perkos-id')!
+    const sharing = this.privateScopeSync(scopeId)
+    const existingIdentity = existing === undefined ? undefined : fileIdentity(join(this.dir, existing.path))
+    const provenance = Object.entries(sharing.copies).find(([, copy]) => copy.files.some(file => file.identity === existingIdentity))
+    const review = reviews.get(id)
+    if (existing === undefined && Object.values(sharing.copies).some(copy => copy.files.some(file => file.id === id))) {
+      reviews.delete(id)
+      writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
+    }
     if (review?.received !== undefined) {
       delete review.received
       writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
     }
-    writeText(join(this.dir, path), content)
+    writeText(join(this.dir, path), content, provenance === undefined ? undefined : temporary => {
+      const [peer, copy] = provenance
+      this.recordPrivateCopy(scopeId, sharing, { id: peer, name: copy.name }, copy.offer, id, temporary)
+    })
     if (existing !== undefined && existing.path !== path) rmSync(join(this.dir, existing.path), { force: true })
     this.ctx.emit('knowledge/changed', scopeId)
     const { body: _body, ...view } = this.noteAt(scopeId, { path, category }, reviews)
@@ -834,6 +876,174 @@ export class Knowledge extends Service {
     return join(this.syncDir, 'state', `${scopeId.replace(/[^\w-]/g, '-')}.json`)
   }
 
+  privateScopeSync(scopeId: string) {
+    return readPrivateScopeSync(this.syncDir, scopeId)
+  }
+
+  choosePrivateComputers(scopeId: string, computers: ReadonlyArray<{ id: string; name: string }>): void {
+    if (!isPrivateProject(scopeId)) throw new Error('Only projects can share Private copies.')
+    if (this.syncPolicy(scopeId).scopeLabel !== 'private') throw new Error('Choose computers for a Private scope.')
+    const state = this.privateScopeSync(scopeId)
+    const wanted = new Map(computers.map(({ id, name }) => [id, name]))
+    for (const [id, computer] of Object.entries(state.chosen)) {
+      if (wanted.has(id)) continue
+      delete state.chosen[id]
+      if (state.revoked[id]?.pending) continue
+      state.revoked = { ...state.revoked, [id]: { ...computer, generation: randomUUID(), pending: true, claimed: false } }
+    }
+    for (const [id, name] of wanted) {
+      const revocation = Object.hasOwn(state.revoked, id) ? state.revoked[id] : undefined
+      const prior = Object.hasOwn(state.chosen, id) ? state.chosen[id] : undefined
+      const offer = prior?.offer ?? (revocation === undefined ? 1 : revocation.offer + (revocation.pending && !revocation.claimed ? 0 : 1))
+      state.chosen = { ...state.chosen, [id]: { name, offer } }
+      if (revocation?.pending && !revocation.claimed) delete state.revoked[id]
+    }
+    savePrivateScopeSync(this.syncDir, scopeId, state)
+    this.ctx.emit('knowledge/changed', scopeId)
+  }
+
+  privateSyncPolicy(scopeId: string, peer: string, capable: boolean, remote?: PrivateSyncAccess) {
+    const label = this.syncPolicy(scopeId).scopeLabel
+    const state = this.privateScopeSync(scopeId)
+    const copy = Object.hasOwn(state.copies, peer) ? state.copies[peer] : undefined
+    const removed = Object.hasOwn(state.removed, peer) ? state.removed[peer] : undefined
+    const chosen = Object.hasOwn(state.chosen, peer) ? state.chosen[peer] : undefined
+    const pending = Object.hasOwn(state.revoked, peer) && state.revoked[peer]!.pending
+    let access: PrivateSyncAccess = { mode: 'blocked' }
+    if (!pending && !Object.hasOwn(state.incoming, peer)) {
+      if (label === 'private' && capable && chosen !== undefined) access = { mode: 'chosen', offer: chosen.offer }
+      else if (capable && isPrivateProject(scopeId) && remote?.mode === 'chosen'
+        && remote.offer === (copy?.offer ?? (removed?.offer ?? 0) + 1)) access = { mode: 'copy', offer: remote.offer }
+      else if (label !== 'private' && copy === undefined) access = { mode: 'open' }
+    }
+    const copies = Object.entries(state.copies)
+    let visibility: ((id: string) => boolean) | undefined
+    const visible = (id: string) => {
+      if (copies.length === 0) return access.mode !== 'copy'
+      visibility ??= this.privateCopyVisibility(scopeId, copies, peer, access.mode === 'copy')
+      return visibility(id)
+    }
+    return { access, visible }
+  }
+
+  private privateCopyVisibility(scopeId: string, copies: Array<[string, PrivateScopeSync['copies'][string]]>, peer: string, copiesOnly: boolean) {
+    const tracked = new Map(copies.flatMap(([owner, record]) => record.files.map(file => [file.identity, owner] as const)))
+    const ids = new Map(copies.flatMap(([owner, record]) => record.files.map(file => [file.id, owner] as const)))
+    const live = new Map<string, Set<string | undefined>>()
+    const folder = this.locate(scopeId)
+    for (const { path } of folder === undefined ? [] : this.files(folder, Infinity)) {
+      const absolute = join(this.dir, path)
+      const id = parseNote(readFileSync(absolute, 'utf8')).fields.get('perkos-id')
+      if (id === undefined) continue
+      const owner = tracked.get(fileIdentity(absolute) ?? '')
+      if (owner === undefined && !ids.has(id)) continue
+      const owners = live.get(id) ?? new Set<string | undefined>()
+      owners.add(owner)
+      live.set(id, owners)
+    }
+    return (id: string) => {
+      const owners = live.get(id)
+      if (owners !== undefined && owners.size !== 1) return false
+      const owner = owners === undefined ? ids.get(id) : [...owners][0]
+      return copiesOnly ? owner === peer : owner === undefined || owner === peer
+    }
+  }
+
+  /** Persist the claim synchronously before either computer can remove files. */
+  claimPrivateRemoval(peer: string, work: PrivateRemoval): boolean {
+    const state = this.privateScopeSync(work.scopeId)
+    const current = Object.hasOwn(state.revoked, peer) ? state.revoked[peer] : undefined
+    if (current?.pending !== true || !samePrivateRemoval(current, work)) return false
+    if (!current.claimed) {
+      current.claimed = true
+      savePrivateScopeSync(this.syncDir, work.scopeId, state)
+    }
+    return true
+  }
+
+  acknowledgePrivateRemoval(peer: string, work: PrivateRemoval, clearBase: () => void): boolean {
+    const state = this.privateScopeSync(work.scopeId)
+    const current = Object.hasOwn(state.revoked, peer) ? state.revoked[peer] : undefined
+    if (current?.claimed !== true || !samePrivateRemoval(current, work)) return false
+    if (!current.pending) return !Object.hasOwn(state.chosen, peer)
+    clearBase()
+    current.pending = false
+    savePrivateScopeSync(this.syncDir, work.scopeId, state)
+    this.ctx.emit('knowledge/changed', work.scopeId)
+    return true
+  }
+
+  preparePrivateRemoval(peer: SyncComputer, work: PrivateRemoval): boolean {
+    const { scopeId, offer, generation } = work
+    if (!isPrivateProject(scopeId)) return false
+    const state = this.privateScopeSync(scopeId)
+    const previous = Object.hasOwn(state.removed, peer.id) ? state.removed[peer.id] : undefined
+    const copy = Object.hasOwn(state.copies, peer.id) ? state.copies[peer.id] : undefined
+    if (samePrivateRemoval(previous, work)) return copy === undefined
+    const pending = Object.hasOwn(state.incoming, peer.id) ? state.incoming[peer.id] : undefined
+    if (pending !== undefined) return samePrivateRemoval(pending, work)
+    if (offer !== (copy?.offer ?? (previous?.offer ?? 0) + 1) || offer <= (previous?.offer ?? 0)) return false
+    state.incoming = { ...state.incoming, [peer.id]: { name: copy?.name ?? peer.name ?? 'another computer', offer, generation } }
+    savePrivateScopeSync(this.syncDir, scopeId, state)
+    return true
+  }
+
+  /** The receipt survives retries and prevents the retired offer from reinstalling files. */
+  removePrivateCopy(peer: SyncComputer, work: PrivateRemoval, clearBase: () => void): boolean {
+    const { scopeId, offer, generation } = work
+    if (!isPrivateProject(scopeId)) return false
+    const state = this.privateScopeSync(scopeId)
+    const previous = Object.hasOwn(state.removed, peer.id) ? state.removed[peer.id] : undefined
+    const copy = Object.hasOwn(state.copies, peer.id) ? state.copies[peer.id] : undefined
+    if (samePrivateRemoval(previous, work)) return copy === undefined
+    const pending = Object.hasOwn(state.incoming, peer.id) ? state.incoming[peer.id] : undefined
+    if (!samePrivateRemoval(pending, work)) return false
+    if (copy !== undefined && copy.offer !== offer) return false
+    if (copy !== undefined) {
+      const tracked = new Map(copy.files.map(file => [file.identity, file.id]))
+      const trackedIds = new Set(tracked.values())
+      const folder = this.locate(scopeId)
+      // The vault-wide trash can retain an earlier scope path after a folder rename.
+      const roots = [join(this.dir, TRASH), ...(folder === undefined ? [] : [join(this.dir, folder)])]
+      for (const root of roots) for (const file of privateCopyFiles(root)) {
+        const identity = fileIdentity(file)
+        if (identity !== undefined && tracked.has(identity)) rmSync(file, { force: true })
+      }
+      const preserved = new Set<string>()
+      for (const { path } of folder === undefined ? [] : this.files(folder, Infinity)) {
+        const id = parseNote(readFileSync(join(this.dir, path), 'utf8')).fields.get('perkos-id')
+        if (id !== undefined && trackedIds.has(id)) preserved.add(id)
+      }
+      const reviews = this.reviews(scopeId, false)
+      const look = readJson(this.syncStateFile(scopeId), {}) as Record<string, SyncEntry>
+      for (const id of trackedIds) {
+        if (preserved.has(id)) continue
+        reviews.delete(id)
+        delete look[id]
+      }
+      writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
+      writeJson(this.syncStateFile(scopeId), look)
+      clearBase()
+      delete state.copies[peer.id]
+    }
+    delete state.incoming[peer.id]
+    state.removed = { ...state.removed, [peer.id]: { name: pending!.name, offer, generation } }
+    savePrivateScopeSync(this.syncDir, scopeId, state)
+    this.ctx.emit('knowledge/changed', scopeId)
+    return true
+  }
+
+  private recordPrivateCopy(scopeId: string, state: PrivateScopeSync, computer: SyncComputer, offer: number,
+    id: string, temporary: string): void {
+    const identity = fileIdentity(temporary)
+    if (identity === undefined) throw new Error('Could not identify the transferred note.')
+    const copy = Object.hasOwn(state.copies, computer.id) ? state.copies[computer.id] : undefined
+    state.copies = { ...state.copies, [computer.id]: {
+      name: computer.name ?? 'another computer', offer, files: [...(copy?.files ?? []), { id, identity }],
+    } }
+    savePrivateScopeSync(this.syncDir, scopeId, state)
+  }
+
   /** The labels used for one sync operation, with business restrictions included in a project's scope. */
   syncPolicy(scopeId: string) {
     const { project } = this.plan(scopeId)
@@ -872,7 +1082,7 @@ export class Knowledge extends Service {
    * @param withLabels - whether the peer understands privacy labels.
    * @returns the notes, and the paths kept back.
    */
-  syncEntries(scopeId: string, withLabels = true): KnowledgeSyncEntries & { held: string[] } {
+  syncEntries(scopeId: string, withLabels = true, visible: (id: string) => boolean = () => true): KnowledgeSyncEntries & { held: string[] } {
     const { scopeLabel, noteLabelFor, holdsBack } = this.syncPolicy(scopeId)
     const folder = this.locate(scopeId)
     const reviews = this.reviews(scopeId)
@@ -907,6 +1117,12 @@ export class Knowledge extends Service {
       }
       // A note another editor wrote, or a copy of one: it gets an id of its own.
       if (id === undefined || !/^[\w-]{1,80}$/.test(id) || now[id] !== undefined) {
+        const copies = Object.values(this.privateScopeSync(scopeId).copies)
+        if (copies.length > 0) {
+          const identity = fileIdentity(absolute)
+          // A transferred instance stays bound to the offer even if another file duplicates its note id.
+          if (copies.some(copy => copy.files.some(file => file.identity === identity))) continue
+        }
         id = randomUUID()
         content = formatNote({ fields: new Map([['perkos-id', id], ...[...note.fields].filter(([key]) => key !== 'perkos-id')]), body: note.body })
         const personal = checkNote(path, content)
@@ -929,6 +1145,7 @@ export class Knowledge extends Service {
     }
     writeJson(this.syncStateFile(scopeId), now)
     const entries = Object.values(now).flatMap(entry => {
+      if (!visible(entry.id)) return []
       // A peer may know this id already. Signal a hold without sending its path or revision.
       if (holdsBack(entry.id, true)) return [{ id: entry.id, path: '', hash: '', discarded: true as const }]
       if (!withLabels) return holdsBack(entry.id, false) ? [] : [entry]
@@ -973,25 +1190,30 @@ export class Knowledge extends Service {
    * @param computer - the authenticated computer this sync received the changes from.
    * @param labels - the labelled protocol, with the scope label if the peer sent one.
    */
-  syncApply(scopeId: string, changes: readonly SyncChange[], computer: SyncComputer, labels?: { scopeLabel?: KnowledgePrivacyLabel }): void {
+  syncApply(scopeId: string, changes: readonly SyncChange[], computer: SyncComputer, labels?: { scopeLabel?: KnowledgePrivacyLabel },
+    transfer?: { visible: (id: string) => boolean; receiveOffer?: number }): void {
     if (changes.length === 0 && labels?.scopeLabel === undefined) return
     const { orgId, holdsBack } = this.syncPolicy(scopeId)
+    const receiveOffer = isPrivateProject(scopeId) ? transfer?.receiveOffer : undefined
+    // A received copy keeps its explicit restriction even if this computer later relabels the business.
+    const receivedScopeLabel = receiveOffer === undefined ? labels?.scopeLabel : 'private'
     const privateIds = scopeId === GLOBAL_SCOPE && labels !== undefined
       ? new Set(changes.filter(change => change.noteLabel === 'private').map(change => change.id))
       : undefined
     const files = changes.filter(change => (change.deleted === true || (change.path !== undefined && change.content !== undefined))
       && !holdsBack(change.id, labels !== undefined)
-      && !holdsBackSync(scopeId, true, labels?.scopeLabel)
+      && !holdsBackSync(scopeId, true, receivedScopeLabel)
       && !privateIds?.has(change.id))
-    const receiveLabels = () => {
+    const receiveLabels = (installed?: ReadonlySet<string>) => {
       if (labels === undefined) return
       const notes: Array<[string, KnowledgePrivacyLabel]> = []
       for (const { id, noteLabel } of changes) {
         if (noteLabel === undefined) continue
+        if (transfer !== undefined && !transfer.visible(id) && installed?.has(id) !== true) continue
         if (!NOTE_ID.test(id)) throw new Error('Invalid synced note id.')
         notes.push([id, noteLabel])
       }
-      const { updated, refused } = mergeKnowledgePrivacy(this.dataDir, scopeId, labels.scopeLabel, notes, orgId)
+      const { updated, refused } = mergeKnowledgePrivacy(this.dataDir, scopeId, receivedScopeLabel, notes, orgId)
       if (refused > 0) this.ctx.get('log')?.write('warn', 'sync.refused_change', {
         msg: 'Refused to lower knowledge privacy labels.',
         data: { entity: 'knowledge', field: 'privacy', peerNodeId: computer.id, count: refused },
@@ -1004,16 +1226,18 @@ export class Knowledge extends Service {
     }
     const folder = this.ensure(scopeId)
     const where = new Map<string, string>()
-    for (const file of this.files(folder)) {
+    for (const file of this.files(folder, receiveOffer === undefined ? MOST_NOTES : Infinity)) {
       const id = parseNote(readFileSync(join(this.dir, file.path), 'utf8')).fields.get('perkos-id')
       if (id !== undefined) where.set(id, file.path)
     }
     const reviews = this.reviews(scopeId)
     const state = new Map(Object.entries(readJson(this.syncStateFile(scopeId), {}) as Record<string, SyncEntry>))
     const inScope = (file: string): string => relative(folder, file).split(sep).join('/')
+    const sharing = receiveOffer === undefined ? undefined : this.privateScopeSync(scopeId)
     let newReviews = false
     const ready = files.flatMap<{ id: string; path?: string; content?: string; received?: true; personal?: PersonalData[] }>(change => {
       const current = where.get(change.id)
+      if ((current !== undefined || change.deleted === true || state.has(change.id)) && transfer !== undefined && !transfer.visible(change.id)) return []
       if (current === undefined && reviews.get(change.id)?.discarded !== undefined) return []
       if (change.deleted === true) return [{ id: change.id }]
       if (change.path === undefined || change.content === undefined) return []
@@ -1040,7 +1264,7 @@ export class Knowledge extends Service {
       }
       return [{ id: change.id, path, content: change.content, ...(received ? { received: true } : {}), ...(changed ? { personal } : {}) }]
     })
-    receiveLabels()
+    receiveLabels(transfer === undefined ? undefined : new Set(ready.map(change => change.id)))
     // Record provenance before a Markdown file can become visible to prompt readers.
     if (newReviews) writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
     // What arrives is part of the last look too, so a later delete or edit here is seen as one.
@@ -1059,7 +1283,9 @@ export class Knowledge extends Service {
       // Another note already sits there: this one goes beside it.
       for (let n = 2; target !== current && existsSync(join(this.dir, target)); n++) target = join(folder, path.replace(/\.md$/i, ` ${n}.md`))
       const absolute = join(this.dir, target)
-      writeText(absolute, content)
+      writeText(absolute, content, sharing === undefined || receiveOffer === undefined ? undefined : temporary => {
+        this.recordPrivateCopy(scopeId, sharing, computer, receiveOffer, id, temporary)
+      })
       if (current !== undefined && current !== target) rmSync(join(this.dir, current), { force: true })
       where.set(id, target)
       const entry = { id, path: inScope(target), hash: hashOf(content) }
