@@ -167,7 +167,7 @@ const pause = (): Promise<void> => new Promise(resolve => setImmediate(resolve))
 
 export const OPLOG_REFUSAL_REASONS = [
   'malformed', 'unsigned', 'badSignature', 'ownChange', 'sequenceUsed', 'baseScope', 'staleTaskWrite', 'staleClaim', 'batchLimit',
-  'untrustedMarker', 'notShared', 'unauthorizedField',
+  'untrustedMarker', 'notShared', 'unauthorizedField', 'pendingReviewRequest',
 ] as const
 type RefusalReason = typeof OPLOG_REFUSAL_REASONS[number]
 type RefusalCounts = Partial<Record<RefusalReason | 'unreported', number>>
@@ -337,6 +337,11 @@ const FIELD_WRITERS = {
   ]),
 }
 
+const isReviewRequestField = (op: OpMetadata): boolean => op.scope.startsWith('project:') && op.entity === 'review'
+  && (op.field === 'taskId' || op.field === 'nodeId')
+const REVIEW_PROTECTED_FIELDS = [...FIELD_WRITERS.reviewOwner, ...FIELD_WRITERS.reviewer].map(field => `'${field}'`).join(', ')
+type FieldWriter = 'allowed' | 'refused' | 'pending'
+
 /** Assignment also clears these values when moving a build to a different computer or agent. */
 const ASSIGNMENT_RESETS = new Set(['attempt', 'diffBase', 'diffStart', 'error', 'pr', 'worktree', TASK_LEASE])
 /** Most fields one task write looks back over for its assignment. */
@@ -346,6 +351,8 @@ interface TaskEpoch {
   counter: number
   cutoff?: Vector
   ownerNode: string | null
+  seen: Vector
+  op?: Pick<OpRow, 'base' | 'lamport' | 'node' | 'seq'>
 }
 
 interface TaskOwnership {
@@ -367,6 +374,11 @@ function taskWrite(id: string): { counter: number; claimId: string } | undefined
   if (match) return { counter: Number(match[1]), claimId: match[2]! }
 }
 
+const reviewAssignment = (id: string): string | undefined => /^review:([\da-f-]{36}):/.exec(id)?.[1]
+
+// Older computers can create tasks without a claim or assign them with a plain ownerNode write.
+const legacyReviewDependency = (op: OpMetadata): boolean => !taskWrite(op.id) && (op.base === null || op.field === 'ownerNode')
+
 /** The log of one node, over its database. */
 export class OpLog {
   private readonly recordedAt: boolean
@@ -377,7 +389,15 @@ export class OpLog {
   private readonly insertRefusal?: StatementSync
   private readonly hasRefusals: boolean
   private readonly refusedRequest?: StatementSync
+  private readonly clearRefusal?: StatementSync
+  private readonly taskReviews: StatementSync
+  private readonly reviewOps: StatementSync
+  private readonly reviewState: StatementSync
+  private readonly clearReviewState: StatementSync
+  private readonly clearReviewConflicts: StatementSync
   private readonly firstCreated: StatementSync
+  private readonly legacyTaskOwners: StatementSync
+  private readonly earlierClaimWrite: StatementSync
   private readonly authorChange: StatementSync
   private readonly lastSignature?: StatementSync
   private readonly lastCompactedSignature?: StatementSync
@@ -432,9 +452,20 @@ export class OpLog {
     }
     this.hasRefusals = !readOnly || database.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'op_refusals' AND type = 'table'").get() !== undefined
     if (this.hasRefusals) {
+      this.clearRefusal = database.prepare('DELETE FROM op_refusals WHERE op = ?')
       this.refusedRequest = database.prepare(`SELECT 1 FROM op_refusals r JOIN ${this.historyTable} o ON o.id = r.op
         WHERE r.scope = ? AND o.entity = 'review' AND o.entity_id = ? AND o.field IN ('taskId', 'nodeId') LIMIT 1`)
     }
+    this.taskReviews = database.prepare(`SELECT DISTINCT entity_id FROM ${this.historyTable}
+      WHERE scope = ? AND entity = 'review' AND field = 'taskId' AND value = ?`)
+    // Read request fields first so verdicts are checked against the rebuilt assignment.
+    this.reviewOps = database.prepare(`SELECT o.*, NOT (${this.accepted('o')}) AS refused FROM ${this.historyTable} o
+      WHERE scope = ? AND entity = 'review' AND entity_id = ? AND field IN (${REVIEW_PROTECTED_FIELDS}) AND value IS NOT NULL
+      ORDER BY CASE field WHEN 'taskId' THEN 0 WHEN 'nodeId' THEN 1 ELSE 2 END, lamport, node, seq`)
+    const reviewFields = `scope = ? AND entity = 'review' AND entity_id = ? AND field IN (${REVIEW_PROTECTED_FIELDS})`
+    this.reviewState = database.prepare(`SELECT field, op, node FROM state WHERE ${reviewFields}`)
+    this.clearReviewState = database.prepare(`DELETE FROM state WHERE ${reviewFields}`)
+    this.clearReviewConflicts = database.prepare(`DELETE FROM conflicts WHERE ${reviewFields}`)
     const signature = signed ? ', proof.signature' : ''
     const proofs = signed ? 'LEFT JOIN op_signatures proof ON proof.op = o.id' : ''
     // Filter before LIMIT so relayed legacy history cannot fill a push page.
@@ -480,6 +511,15 @@ export class OpLog {
     // creation times were shared have no `createdAt`.
     this.firstCreated = database.prepare(`SELECT node FROM ${this.historyTable} o WHERE scope = ? AND entity = 'task' AND entity_id = ?
       AND base IS NULL AND value IS NOT NULL AND ${this.accepted('o')} ORDER BY lamport, node, seq LIMIT 1`)
+    this.legacyTaskOwners = database.prepare(`SELECT id, node, seq, lamport, base, field,
+        CASE WHEN field = 'ownerNode' THEN value END AS owner
+      FROM ${this.historyTable} o WHERE scope = ? AND entity = 'task' AND entity_id = ?
+        AND (base IS NULL OR field = 'ownerNode') AND value IS NOT NULL AND ${this.accepted('o')}
+      ORDER BY lamport, node, seq`)
+    // Lease payloads can become checkpoint markers. Only durable task fields establish earlier work.
+    this.earlierClaimWrite = database.prepare(`SELECT 1 FROM ${this.historyTable} o
+      WHERE scope = ? AND entity = 'task' AND entity_id = ? AND node = ? AND seq < ?
+        AND field <> '${TASK_LEASE}' AND id GLOB ? AND value IS NOT NULL AND ${this.accepted('o')} LIMIT 1`)
     this.authorChange = database.prepare(`SELECT entity, entity_id, field, lamport FROM ${this.historyTable} WHERE scope = ? AND node = ? AND seq = ?`)
     if (this.hasCheckpoints || this.hasRefusals) {
       this.skippedBase = database.prepare(`SELECT base FROM ${this.historyTable} o WHERE id = ? AND (value IS NULL OR NOT (${this.accepted('o')}))`)
@@ -601,9 +641,10 @@ export class OpLog {
     let claim = this.ownership(scope, id)
     let cutoff: Vector | undefined
     while (claim && !epochs.has(claim.id)) {
-      epochs.set(claim.id, { counter: claim.claim.counter, cutoff, ownerNode: claim.claim.ownerNode })
-      cutoff = claim.claim.seen
       const op = this.operation.get(claim.id) as OpRow | undefined
+      const { counter, ownerNode, seen } = claim.claim
+      epochs.set(claim.id, { counter, cutoff, ownerNode, seen, op })
+      cutoff = seen
       const before = op?.base ? this.operation.get(op.base) as OpRow | undefined : undefined
       const value = before?.scope === scope && before.entity === 'task' && before.entity_id === id && before.field === TASK_OWNERSHIP
         ? readTaskOwnership(JSON.parse(before.value)) : undefined
@@ -632,16 +673,84 @@ export class OpLog {
    * `ownerNode` change, which stays shown over an earlier claim. Such a write is taken from the computer the
    * claim names (or the creator), and from the one a plain move gave the task to.
    */
-  private writesWithoutClaim(scope: string, id: string, node: string): boolean {
-    if (this.taskOwner(scope, id) === node) return true
+  private writesWithoutClaim(scope: string, id: string, node: string, before = Infinity): boolean {
+    return this.taskOwner(scope, id) === node || this.plainTaskAssignment(scope, id, node, before) !== undefined
+  }
+
+  private plainTaskAssignment(scope: string, id: string, node: string, before = Infinity): string | undefined {
     const shown = this.current(scope, 'task', id, 'ownerNode')
-    if (shown === undefined || taskWrite(shown.op) || JSON.parse(shown.value) !== node) return false
+    if (shown === undefined || shown.lamport >= before || taskWrite(shown.op) || JSON.parse(shown.value) !== node) return
     // A claim shows its owner under its own id; only a plain `ownerNode` change is a move by an earlier build.
-    return (this.operation.get(shown.op) as OpRow | undefined)?.field === 'ownerNode'
+    if ((this.operation.get(shown.op) as OpRow | undefined)?.field === 'ownerNode') return shown.op
   }
 
   private taskCreator(scope: string, id: string): string | undefined {
     return (this.firstCreated.get(scope, id) as { node: string } | undefined)?.node
+  }
+
+  /** The creator and plain assignments that the handoff had seen and that preceded the request. */
+  private legacyReviewOwner(op: OpMetadata, taskId: string, cutoff: Vector | undefined, since: number, {
+    useCreator = false, previousTenure = false, assignment,
+  }: { useCreator?: boolean; previousTenure?: boolean; assignment?: string } = {}): boolean {
+    const history = this.legacyTaskOwners.all(op.scope, taskId) as Array<
+      Pick<OpRow, 'id' | 'node' | 'seq' | 'lamport' | 'base' | 'field'> & { owner: string | null }
+    >
+    const prior = history.filter(row => row.lamport < op.lamport && (cutoff === undefined || row.seq <= sequence(cutoff, row.node)))
+    if (useCreator && prior.find(row => row.base === null)?.node === op.node) return true
+    const moves = prior.filter(row => row.field === 'ownerNode' && row.lamport > since && !taskWrite(row.id))
+    if (previousTenure) return moves.some(row => row.owner != null && JSON.parse(row.owner) === op.node)
+    const move = moves.at(-1)
+    return move?.owner != null && (assignment === undefined || move.id === assignment) && JSON.parse(move.owner) === op.node
+  }
+
+  private reviewRequestWriter(op: OpMetadata, taskId: string): boolean {
+    const { scope, node, seq, lamport } = op
+    const epochs = this.taskEpochs(scope, taskId)
+    const creator = this.taskCreator(scope, taskId)
+    const reference = taskWrite(op.id)
+    if (reference) {
+      const epoch = epochs.get(reference.claimId)
+      return epoch?.op !== undefined && (epoch.ownerNode ?? creator) === node
+        && epoch.op.lamport < lamport && seq > sequence(epoch.seen, node) && this.acceptsTaskWrite(epochs, op, reference)
+    }
+    const assignment = reviewAssignment(op.id)
+    if (epochs.size === 0) return assignment === undefined ? this.writesWithoutClaim(scope, taskId, node, lamport)
+      : this.plainTaskAssignment(scope, taskId, node, lamport) === assignment
+
+    let heldEarlier = false
+    const ordered = [...epochs].reverse()
+    for (const [index, [id, { ownerNode, cutoff, seen, counter, op: claim }]] of ordered.entries()) {
+      if (!claim) continue
+      if (claim.base === null) {
+        // Older first claims have an empty vector, but the author's own preceding changes are known.
+        const preceding = { ...seen, [claim.node]: Math.max(sequence(seen, claim.node), claim.seq - 1) }
+        if (seq <= sequence(preceding, node)
+          && this.legacyReviewOwner(op, taskId, preceding, 0, { useCreator: assignment === undefined, assignment })) return true
+        heldEarlier = this.legacyReviewOwner({ ...op, lamport: claim.lamport }, taskId, undefined, 0, { useCreator: true, previousTenure: true })
+      }
+      const namedOwner = (ownerNode ?? creator) === node
+      if (claim.lamport < lamport && seq > sequence(seen, node) && (cutoff === undefined || seq <= sequence(cutoff, node))) {
+        if (namedOwner && assignment === undefined) {
+          // An older request carries no claim reference. For a returning owner, a prior change by that
+          // author must establish it saw this claim: clock order alone cannot distinguish the two tenures.
+          if (!heldEarlier || (claim.node === node && claim.seq < seq)
+            || this.earlierClaimWrite.get(scope, taskId, node, seq, `task:${counter}:${id}:*`) !== undefined) return true
+        } else if (assignment !== undefined || !heldEarlier) {
+          if (cutoff !== undefined) {
+            if (this.legacyReviewOwner(op, taskId, cutoff, claim.lamport, { assignment })) return true
+          } else {
+            const move = this.plainTaskAssignment(scope, taskId, node, lamport)
+            if (move !== undefined && (assignment === undefined || move === assignment)) return true
+          }
+        }
+      }
+      heldEarlier ||= namedOwner
+      const successor = ordered[index + 1]?.[1].op
+      if (!heldEarlier && successor) {
+        heldEarlier = this.legacyReviewOwner({ ...op, lamport: successor.lamport }, taskId, undefined, claim.lamport, { previousTenure: true })
+      }
+    }
+    return false
   }
 
   /**
@@ -658,7 +767,7 @@ export class OpLog {
     return false
   }
 
-  private fieldWriter(op: OpMetadata, json: string): 'allowed' | 'refused' | 'waiting' {
+  private fieldWriter(op: OpMetadata, json: string): FieldWriter {
     const { scope, entity, entityId, field, node } = op
     if (!scope.startsWith('project:')) return 'allowed'
     if (entity === 'task' && FIELD_WRITERS.taskOwner.has(field)) {
@@ -690,20 +799,18 @@ export class OpLog {
     const request = this.current(scope, entity, entityId, 'taskId')
     if (controlsRequest) {
       if (field !== 'taskId') {
-        return request?.node === node && (field !== 'nodeId' || isName(JSON.parse(json))) ? 'allowed' : 'refused'
+        if (request?.node !== node) return 'refused'
+        if (field !== 'nodeId') return 'allowed'
+        const taskId: unknown = JSON.parse(request.value)
+        return isName(taskId) && isName(JSON.parse(json)) && this.reviewRequestWriter(op, taskId) ? 'allowed' : 'refused'
       }
       const taskId: unknown = JSON.parse(json)
       if (!isName(taskId) || (request && (request.value !== json || request.node !== node))) return 'refused'
-      if (this.writesWithoutClaim(scope, taskId, node)) return 'allowed'
-      // A request accepted before a handoff still belongs to the task's former owner.
-      for (const { ownerNode, cutoff } of this.taskEpochs(scope, taskId).values()) {
-        if (ownerNode === node && cutoff !== undefined && op.seq <= sequence(cutoff, node)) return 'allowed'
-      }
-      return 'refused'
+      return this.reviewRequestWriter(op, taskId) ? 'allowed' : 'refused'
     }
     const assigned = this.current(scope, entity, entityId, 'nodeId')
-    // A request refused here never arrives again: its verdict is refused rather than kept waiting.
-    if (!request || !assigned) return this.refusedRequest?.get(scope, entityId) === undefined ? 'waiting' : 'refused'
+    // Advance the reviewer's sequence even when the request is missing. Its verdict stays hidden until replay.
+    if (!request || !assigned) return 'pending'
     const reviewer: unknown = assigned.node === request.node
       ? JSON.parse(assigned.value) : this.authored(scope, entity, entityId, request.node, 'summary').nodeId
     return reviewer === node ? 'allowed' : 'refused'
@@ -724,28 +831,38 @@ export class OpLog {
    * @param entityId - which one.
    * @param fields - JSON values; `undefined` is skipped and `null` clears.
    * @param always - write a change even for a value that is already there.
+   * @param touched - collects the fields written or rebuilt.
    * @returns the changes written.
    */
-  write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>, always = false): Op[] {
+  write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>, always = false, touched?: ChangedField[]): Op[] {
     name(scope, 'A scope'); name(entity, 'An entity'); name(entityId, 'An id')
     return this.transaction(() => {
       const ops: Op[] = []
       let seq = this.lastOwnSequence(scope)
       let lamport = this.clock()
       const task = entity === 'task' && scope.startsWith('project:')
+      const review = entity === 'review' && scope.startsWith('project:')
       let ownership = task ? this.ownership(scope, entityId) : undefined
       let previousOwner: unknown
       const owner = fields.ownerNode
-      if (entity === 'review' && scope.startsWith('project:') && fields.taskId !== undefined) {
+      if (review && fields.taskId !== undefined) {
         // A page may end mid-request. Publish the assignment before the fields that depend on it.
         fields = { taskId: fields.taskId, nodeId: fields.nodeId, ...fields }
       }
+      const reviewTask = review && (fields.taskId !== undefined || fields.nodeId !== undefined)
+        ? fields.taskId ?? this.get(scope, entity, entityId, 'taskId')?.taskId : undefined
+      const reviewOwnership = isName(reviewTask) && this.taskOwner(scope, reviewTask) === this.node
+        ? this.ownership(scope, reviewTask) : undefined
+      const reviewMove = isName(reviewTask) && reviewOwnership === undefined
+        ? this.plainTaskAssignment(scope, reviewTask, this.node) : undefined
       if (task && (isName(owner) || (owner === null && ownership !== undefined))) {
         const claim = ownership?.claim
         const previous = this.current(scope, entity, entityId, 'ownerNode')
         if (claim?.ownerNode !== owner || previous?.value !== JSON.stringify(owner)) {
           previousOwner = previous && JSON.parse(previous.value)
-          fields = { [TASK_OWNERSHIP]: { ownerNode: owner, counter: nextOwnerCounter(claim?.counter), seen: ownership ? this.vector(scope) : {} }, ...fields }
+          // A first claim on an existing task still hands off its pre-claim reviews.
+          const seen = ownership || this.taskCreator(scope, entityId) !== undefined ? this.vector(scope) : {}
+          fields = { [TASK_OWNERSHIP]: { ownerNode: owner, counter: nextOwnerCounter(claim?.counter), seen }, ...fields }
         }
       }
       for (const [field, raw] of Object.entries(fields)) {
@@ -759,20 +876,32 @@ export class OpLog {
         seq += 1
         lamport += 1
         const uuid = randomUUID()
-        const id = field !== TASK_OWNERSHIP && ownership ? `task:${ownership.claim.counter}:${ownership.id}:${uuid}` : uuid
+        const request = review && (field === 'taskId' || field === 'nodeId')
+        const claim = request ? reviewOwnership : field === TASK_OWNERSHIP ? undefined : ownership
+        // A current owner can also have been assigned by a router from before ownership claims.
+        const id = claim ? `task:${claim.claim.counter}:${claim.id}:${uuid}`
+          : request && reviewMove ? `review:${reviewMove}:${uuid}` : uuid
         const op: Op = { id, scope, node: this.node, seq, lamport, entity, entityId, field, value: JSON.parse(value) as unknown, base: now?.op ?? null, at: new Date().toISOString() }
         this.sign(op, value)
+        const writer = entity === 'review' ? this.fieldWriter(op, value) : 'allowed'
         timed(`db.write.${dbSubject(op.entity, op.field)}`, () => {
           this.record(op, value)
-          this.show(op, value)
-          this.settle(op)
+          if (writer === 'allowed') {
+            this.show(op, value)
+            this.settle(op)
+          } else this.insertRefusal!.run(op.id, scope)
         }, { thresholdMs: 100 })
         if (entity === 'task' && field === TASK_OWNERSHIP) {
           ownership = this.ownership(scope, entityId)
           if (typeof previousOwner === 'string' && previousOwner !== owner) op.previousOwner = previousOwner
         }
         ops.push(op)
+        touched?.push({ entity, entityId, field, node: op.node, previousOwner: op.previousOwner })
       }
+      if (task && ops.some(op => op.field === TASK_OWNERSHIP || legacyReviewDependency(op))) {
+        this.recheckTaskReviews(scope, entityId, touched)
+      }
+      if (ops.some(isReviewRequestField)) this.recheckReview(scope, entityId, touched)
       return ops
     })
   }
@@ -1217,6 +1346,49 @@ export class OpLog {
     return false
   }
 
+  private recheckTaskReviews(scope: string, taskId: string, touched?: ChangedField[]): void {
+    for (const { entity_id } of this.taskReviews.all(scope, JSON.stringify(taskId)) as Array<{ entity_id: string }>) {
+      this.recheckReview(scope, entity_id, touched)
+    }
+  }
+
+  /** Replay protected fields from authenticated history, including changes previously refused here. */
+  private recheckReview(scope: string, entityId: string, touched?: ChangedField[], incomingId?: string): { refused: boolean; conflict: boolean } {
+    const rows = this.reviewOps.all(scope, entityId) as unknown as Array<OpRow & { refused: number }>
+    const before = touched ? this.reviewState.all(scope, entityId) as Array<{ field: string; op: string; node: string }> : []
+    // The first authorized taskId in the shared replay order binds the request on every peer.
+    this.clearReviewState.run(scope, entityId)
+    this.clearReviewConflicts.run(scope, entityId)
+    const changed = new Map<string, ChangedField>()
+    let result = { refused: false, conflict: false }
+    for (const row of rows) {
+      const op = { ...row, entityId, signature: row.signature ?? undefined }
+      const { field, node } = op
+      const refused = this.fieldWriter(op, row.value) !== 'allowed'
+      if (refused !== Boolean(row.refused)) {
+        if (refused) this.insertRefusal!.run(row.id, scope)
+        else this.clearRefusal!.run(row.id)
+        if (row.id !== incomingId) changed.set(field, { entity: 'review', entityId, field, node })
+      }
+      const conflict = !refused && this.projectField(op, row.value)
+      if (row.id === incomingId) {
+        result = { refused, conflict }
+        if (!refused) changed.set(field, { entity: 'review', entityId, field, node, opId: row.id })
+      }
+    }
+    if (touched) {
+      const after = this.reviewState.all(scope, entityId) as typeof before
+      const previous = new Map(before.map(row => [row.field, row]))
+      for (const { field, op, node } of after) {
+        if (previous.get(field)?.op !== op && !changed.has(field)) changed.set(field, { entity: 'review', entityId, field, node })
+        previous.delete(field)
+      }
+      for (const { field, node } of previous.values()) changed.set(field, { entity: 'review', entityId, field, node })
+      touched.push(...changed.values())
+    }
+    return result
+  }
+
   private applyOwnership(op: OpMetadata, json: string, claim: TaskOwnership, touched?: ChangedField[]): boolean {
     const { scope, entity, entityId } = op
     const before = this.ownership(scope, entityId)
@@ -1260,6 +1432,7 @@ export class OpLog {
       this.settle({ ...op, field: 'ownerNode' })
       touched?.push({ entity, entityId, field: 'ownerNode', node: op.node })
     }
+    this.recheckTaskReviews(scope, entityId, touched)
     touched?.push({ entity, entityId, field: TASK_OWNERSHIP, node: op.node,
       ...(typeof previousOwner === 'string' && !laterLegacyMove && (before || previousOwner !== claim.ownerNode)
         ? { previousOwner } : {}),
@@ -1287,6 +1460,22 @@ export class OpLog {
       report.refused += count
       const counts = report.refusedBy ??= {}
       counts[reason] = (counts[reason] ?? 0) + count
+    }
+    const refuseField = (op: OpMetadata, writer: Exclude<FieldWriter, 'allowed'>) => {
+      this.insertRefusal!.run(op.id, scope)
+      const pending = writer === 'pending' && this.refusedRequest?.get(scope, op.entityId) === undefined
+      refuse(pending ? 'pendingReviewRequest' : 'unauthorizedField')
+      if (!pending) unauthorized?.push(refusedChange(op))
+    }
+    const projectRequest = (op: OpMetadata) => {
+      const { refused, conflict } = this.recheckReview(scope, op.entityId, touched, op.id)
+      if (refused) {
+        refuse('unauthorizedField')
+        unauthorized?.push(refusedChange(op))
+      } else {
+        report.applied += 1
+        if (conflict) report.conflicts += 1
+      }
     }
     const parsed: Array<{ op: OpMetadata; json: string; superseded: boolean }> = []
     for (const value of incoming.slice(0, MAX_BATCH)) {
@@ -1326,13 +1515,15 @@ export class OpLog {
           }
         }
         if (filling) {
-          const writer = this.fieldWriter(op, json)
-          if (writer === 'waiting') report.waiting += 1
-          else if (writer === 'refused') {
-            this.insertRefusal!.run(op.id, scope)
+          if (isReviewRequestField(op)) {
             this.fillCompacted!.run(json, op.signature ?? null, op.signature === undefined ? 1 : 0, op.id)
-            refuse('unauthorizedField')
-            unauthorized?.push(refusedChange(op))
+            projectRequest(op)
+            continue
+          }
+          const writer = this.fieldWriter(op, json)
+          if (writer !== 'allowed') {
+            this.fillCompacted!.run(json, op.signature ?? null, op.signature === undefined ? 1 : 0, op.id)
+            refuseField(op, writer)
           } else this.fill(op, json, report, touched)
           continue
         }
@@ -1381,16 +1572,15 @@ export class OpLog {
             }
             return
           }
-          const writer = this.fieldWriter(op, json)
-          if (writer === 'waiting') {
-            report.waiting += 1
+          if (isReviewRequestField(op)) {
+            this.record(op, json)
+            projectRequest(op)
             return
           }
+          const writer = this.fieldWriter(op, json)
           this.record(op, json)
-          if (writer === 'refused') {
-            this.insertRefusal!.run(op.id, scope)
-            refuse('unauthorizedField')
-            unauthorized?.push(refusedChange(op))
+          if (writer !== 'allowed') {
+            refuseField(op, writer)
             return
           }
           if (write) {
@@ -1413,6 +1603,7 @@ export class OpLog {
           if (op.entity === ROLLBACK_GAP) return
           touched?.push({ entity: op.entity, entityId: op.entityId, field: op.field, node: op.node, opId: op.id })
           if (this.projectField(op, json)) report.conflicts += 1
+          if (task && legacyReviewDependency(op)) this.recheckTaskReviews(scope, op.entityId, touched)
         }, { thresholdMs: 100 })
       }
     })
@@ -1472,10 +1663,10 @@ export class OpLog {
    * @param choice - `kept` for the value shown now, `other` for the one it was chosen over.
    * @returns the change written.
    */
-  resolve(scope: string, conflictId: string, choice: 'kept' | 'other'): Op[] {
+  resolve(scope: string, conflictId: string, choice: 'kept' | 'other', touched?: ChangedField[]): Op[] {
     const conflict = this.conflicts(scope).find(each => each.id === conflictId)
     if (conflict === undefined) throw new Error('That conflict is already settled.')
-    return this.write(scope, conflict.entity, conflict.entityId, { [conflict.field]: conflict[choice].value }, true)
+    return this.write(scope, conflict.entity, conflict.entityId, { [conflict.field]: conflict[choice].value }, true, touched)
   }
 }
 
@@ -1585,22 +1776,25 @@ export class Oplog extends Service {
 
   /** See `OpLog.write`. */
   write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>): Op[] {
-    const write = () => this.log.write(scope, entity, entityId, fields)
+    const touched: ChangedField[] = []
+    const write = () => this.log.write(scope, entity, entityId, fields, false, touched)
     const projectId = scope.startsWith('project:') ? scope.slice('project:'.length) : undefined
     const boardEntity = entity === 'task' || entity === 'project' || entity === 'cycle' || entity === 'review' || entity === 'merge-request'
     const taskCode = typeof fields['code'] === 'string' && entity === 'task' ? fields['code'] : undefined
     const ops = projectId && boardEntity
       ? timed(entity === 'task' ? 'task.write' : 'board.write', write, { projectId, taskCode, thresholdMs: 100 })
       : write()
-    if (ops.length > 0) this.notifyWrites(scope, ops.map(({ entity, entityId, field, node, previousOwner }) => ({ entity, entityId, field, node, previousOwner })))
+    if (touched.length > 0) this.notifyWrites(scope, touched)
     return ops
   }
 
   /** Write related records in one transaction and notify readers after commit. */
   writeBatch(scope: string, records: readonly { entity: string; id: string; fields: Record<string, unknown> }[]): void {
-    const ops = this.ctx.db.transaction(() =>
-      records.flatMap(({ entity, id, fields }) => this.log.write(scope, entity, id, fields)))
-    if (ops.length > 0) this.notifyWrites(scope, ops.map(({ entity, entityId, field, node, previousOwner }) => ({ entity, entityId, field, node, previousOwner })))
+    const touched: ChangedField[] = []
+    this.ctx.db.transaction(() => {
+      for (const { entity, id, fields } of records) this.log.write(scope, entity, id, fields, false, touched)
+    })
+    if (touched.length > 0) this.notifyWrites(scope, touched)
   }
 
   has(scope: string, entity: string, entityId: string): boolean {
@@ -1731,7 +1925,7 @@ export class Oplog extends Service {
     const unauthorized: RefusedChange[] = []
     const report = this.log.apply(scope, incoming, touched, undefined, sender, markers, unauthorized)
     this.refused(scope, unauthorized, sender)
-    if (report.applied > 0) this.changed(scope, touched)
+    if (report.applied > 0 || touched.length > 0) this.changed(scope, touched)
     return report
   }
 
@@ -1866,8 +2060,9 @@ export class Oplog extends Service {
 
   /** See `OpLog.resolve`. */
   resolve(scope: string, conflictId: string, choice: 'kept' | 'other'): Op[] {
-    const ops = this.log.resolve(scope, conflictId, choice)
-    if (ops.length > 0) this.notifyWrites(scope, ops.map(({ entity, entityId, field, node, previousOwner }) => ({ entity, entityId, field, node, previousOwner })))
+    const touched: ChangedField[] = []
+    const ops = this.log.resolve(scope, conflictId, choice, touched)
+    if (touched.length > 0) this.notifyWrites(scope, touched)
     return ops
   }
 }

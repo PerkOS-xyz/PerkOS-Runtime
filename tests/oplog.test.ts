@@ -7,7 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { MIGRATIONS, openDatabase, transactor } from '../src/main/core/db'
 import { Log } from '../src/main/core/log'
-import { type ApplyReport, type MarkerSource, MAX_BATCH, type Op, OpLog, Oplog, sqliteTempFolder } from '../src/main/core/oplog'
+import { type ApplyReport, type ChangedField, type MarkerSource, MAX_BATCH, type Op, OpLog, Oplog, sqliteTempFolder } from '../src/main/core/oplog'
 import { NodeKey, thumbprintOf } from '../src/main/core/node-key'
 import { sharedData } from './shared-data'
 
@@ -42,8 +42,7 @@ function signedLogs<const Name extends string>(names: readonly Name[]): Record<N
 }
 
 /** Changes as a build from before ownership claims writes them: plain ids, after every clock in `lamport`. */
-function oldComputer(node: string, scope: string, lamport: number) {
-  let seq = 0
+function oldComputer(node: string, scope: string, lamport: number, seq = 0) {
   return (entity: string, entityId: string, field: string, value: unknown, base: string | null = null) => {
     seq += 1
     return { id: randomUUID(), scope, node, seq, lamport: lamport + seq, entity, entityId, field, value, base, at: new Date().toISOString() }
@@ -523,12 +522,13 @@ describe('the log of one node', () => {
     const verdict = writer.since(scope, owner.vector(scope))
     if (writer === reviewer) {
       expect(receiver.apply(scope, verdict, undefined, undefined, owner.node))
-        .toMatchObject({ waiting: 2, applied: 0, refused: 0 })
+        .toMatchObject({ waiting: 0, applied: 0, refused: 2, refusedBy: { pendingReviewRequest: 2 } })
+      expect(receiver.authored(scope, 'review', 'request', reviewer.node)).toEqual({})
     }
     receiver.apply(scope, owner.since(scope, {}), undefined, undefined, owner.node)
     const report = receiver.apply(scope, verdict, undefined, undefined, owner.node)
     if (writer === reviewer) {
-      expect(report).toMatchObject({ applied: 2, refused: 0 })
+      expect(report).toMatchObject({ known: 2, applied: 0, refused: 0 })
       expect(receiver.get(scope, 'review', 'request')).toMatchObject({ nodeId: reviewer.node, state: 'approved', note: 'Checks passed' })
     } else {
       expect(report).toMatchObject({ applied: 0, refused: 3, refusedBy: { unauthorizedField: 3 } })
@@ -537,26 +537,350 @@ describe('the log of one node', () => {
     }
   })
 
-  it('refuses a verdict on a review request refused here, and takes the reviewer’s later changes', () => {
-    const [owner, router, reviewer, receiver] = [log('owner'), log('router'), log('reviewer'), log('receiver')] as const
+  it('refuses a concurrent review request and its verdict in either arrival order', () => {
+    const { owner, router, reviewer, claimFirst, requestFirst } = signedLogs(['owner', 'router', 'reviewer', 'claimFirst', 'requestFirst'])
     const scope = 'project:shared'
-    owner.write(scope, 'task', 'task', { createdAt: 1, ownerNode: owner.node })
-    for (const each of [router, reviewer, receiver]) each.apply(scope, owner.since(scope, {}))
+    const task = owner.write(scope, 'task', 'task', { createdAt: 1, ownerNode: owner.node })
+    const earlier = owner.write(scope, 'review', 'earlier', { taskId: 'task', nodeId: reviewer.node })
+    for (const each of [router, reviewer, claimFirst, requestFirst]) each.apply(scope, [...task, ...earlier])
     // The router moves the task while its owner asks for a review.
-    router.write(scope, 'task', 'task', { ownerNode: 'builder' })
-    owner.write(scope, 'review', 'request', { taskId: 'task', nodeId: reviewer.node })
-    reviewer.apply(scope, owner.since(scope, reviewer.vector(scope)))
-    reviewer.write(scope, 'review', 'request', { state: 'approved' })
-    reviewer.write(scope, 'task', 'other', { name: 'An unrelated edit' })
+    const claim = router.write(scope, 'task', 'task', { ownerNode: 'builder' })
+    const request = owner.write(scope, 'review', 'request', { taskId: 'task', nodeId: reviewer.node })
+    reviewer.apply(scope, request)
+    const verdicts = [
+      ...reviewer.write(scope, 'review', 'request', { state: 'approved' }),
+      ...reviewer.write(scope, 'review', 'earlier', { state: 'approved' }),
+    ]
+    const unrelated = reviewer.write(scope, 'task', 'other', { name: 'An unrelated edit' })
 
-    receiver.apply(scope, router.since(scope, receiver.vector(scope)))
-    expect(receiver.apply(scope, owner.since(scope, receiver.vector(scope))))
+    claimFirst.apply(scope, claim)
+    expect(claimFirst.apply(scope, request))
       .toMatchObject({ applied: 0, refused: 2, refusedBy: { unauthorizedField: 2 } })
-    expect(receiver.apply(scope, reviewer.since(scope, receiver.vector(scope))))
-      .toMatchObject({ applied: 1, waiting: 0, refused: 1, refusedBy: { unauthorizedField: 1 } })
+    expect(claimFirst.apply(scope, [...verdicts, ...unrelated]))
+      .toMatchObject({ applied: 2, waiting: 0, refused: 1, refusedBy: { unauthorizedField: 1 } })
+    requestFirst.apply(scope, [...request, ...verdicts, ...unrelated])
+    expect(requestFirst.get(scope, 'review', 'request')).toMatchObject({ state: 'approved' })
+    const touched: ChangedField[] = []
+    requestFirst.apply(scope, claim, touched)
+    expect(touched).toEqual(expect.arrayContaining([
+      expect.objectContaining({ entityId: 'request', field: 'taskId' }),
+      expect.objectContaining({ entityId: 'request', field: 'state' }),
+    ]))
+
+    for (const receiver of [claimFirst, requestFirst]) {
+      expect(receiver.list(scope, 'review')).toEqual([
+        { id: 'earlier', fields: { taskId: 'task', nodeId: reviewer.node, state: 'approved' } },
+      ])
+      expect(receiver.authored(scope, 'review', 'request', owner.node)).toEqual({})
+      expect(receiver.authored(scope, 'review', 'request', reviewer.node)).toEqual({})
+      expect(receiver.get(scope, 'task', 'other')).toEqual({ name: 'An unrelated edit' })
+    }
+    expect(requestFirst.vector(scope)).toEqual(claimFirst.vector(scope))
+
+    // The review was already running on the reviewer when the move arrived.
+    reviewer.apply(scope, claim)
+    const finished = reviewer.write(scope, 'review', 'request', { state: 'approved', note: 'Finished after the move' })
+    expect(reviewer.get(scope, 'review', 'request')).toBeUndefined()
+    expect(reviewer.authored(scope, 'review', 'request', reviewer.node)).toEqual({})
+    for (const peer of [claimFirst, requestFirst]) {
+      expect(peer.apply(scope, finished)).toMatchObject({ applied: 0, refused: 2, waiting: 0 })
+      expect(peer.get(scope, 'review', 'request')).toBeUndefined()
+      expect(peer.vector(scope)).toEqual(reviewer.vector(scope))
+    }
+  })
+
+  it.each(['creator', 'legacyOwner'] as const)('preserves a signed pre-claim review from the %s on the owner and peers', author => {
+    const { creator, legacyOwner, reviewer, early, late, other } = signedLogs(['creator', 'legacyOwner', 'reviewer', 'early', 'late', 'other'])
+    const scope = 'project:shared'
+    const task = creator.write(scope, 'task', 'task', { createdAt: 1, name: 'Pre-claim task' })
+    const owner = { creator, legacyOwner }[author]
+    const legacy = oldComputer('legacy-router', scope, 10)
+    const assignment = author === 'legacyOwner' ? [legacy('task', 'task', 'ownerNode', owner.node)] : []
+    for (const each of [legacyOwner, reviewer, early]) each.apply(scope, task)
+    for (const each of [owner, reviewer, early]) each.apply(scope, assignment, undefined, undefined, 'legacy-router')
+    const request = owner.write(scope, 'review', 'request', { taskId: 'task', nodeId: reviewer.node })
+    reviewer.apply(scope, request)
+    const verdict = reviewer.write(scope, 'review', 'request', { state: 'approved', note: 'Checks passed' })
+    // The first claim sees the non-owner's changes too. Its vector alone grants no authority.
+    const forged = other.write(scope, 'review', 'forged', { taskId: 'task', nodeId: other.node, state: 'approved' })
+    for (const each of [owner, early]) each.apply(scope, [...verdict, ...forged, ...request])
+    const expected = { taskId: 'task', nodeId: reviewer.node, state: 'approved', note: 'Checks passed' }
+    expect(owner.get(scope, 'review', 'request')).toEqual(expected)
+    expect(early.get(scope, 'review', 'request')).toEqual(expected)
+
+    const transfer = owner.write(scope, 'task', 'task', { ownerNode: 'next-owner' })
+    early.apply(scope, transfer)
+    late.apply(scope, [...task, ...request, ...verdict, ...forged, ...transfer])
+    // On this peer the legacy assignment, if any, arrives after the request and claim.
+    late.apply(scope, assignment, undefined, undefined, 'legacy-router')
+    late.apply(scope, transfer)
+    for (const each of [owner, early, late]) {
+      expect(each.get(scope, 'review', 'request')).toEqual(expected)
+      expect(each.authored(scope, 'review', 'request', reviewer.node)).toEqual({ state: 'approved', note: 'Checks passed' })
+      expect(each.get(scope, 'review', 'forged')).toBeUndefined()
+      expect(each.vector(scope)).toEqual(owner.vector(scope))
+    }
+  })
+
+  it('keeps the reviewer the handoff saw when a reassignment is concurrent', () => {
+    const { owner, mover, reviewer, claimFirst, requestFirst } = signedLogs(['owner', 'mover', 'reviewer', 'claimFirst', 'requestFirst'])
+    const scope = 'project:shared'
+    const task = owner.write(scope, 'task', 'task', { ownerNode: owner.node })
+    const request = owner.write(scope, 'review', 'request', { taskId: 'task', nodeId: reviewer.node })
+    for (const each of [mover, reviewer, claimFirst, requestFirst]) each.apply(scope, [...task, ...request])
+    const transfer = mover.write(scope, 'task', 'task', { ownerNode: 'next-owner' })
+    const reassignment = owner.write(scope, 'review', 'request', { nodeId: 'another-reviewer' })
+    const verdict = reviewer.write(scope, 'review', 'request', { state: 'approved' })
+
+    claimFirst.apply(scope, transfer)
+    expect(claimFirst.apply(scope, reassignment)).toMatchObject({ refusedBy: { unauthorizedField: 1 } })
+    requestFirst.apply(scope, reassignment)
+    expect(requestFirst.get(scope, 'review', 'request')?.nodeId).toBe('another-reviewer')
+    requestFirst.apply(scope, verdict)
+    requestFirst.apply(scope, transfer)
+    claimFirst.apply(scope, verdict)
+    for (const each of [claimFirst, requestFirst]) {
+      expect(each.get(scope, 'review', 'request')).toEqual({ taskId: 'task', nodeId: reviewer.node, state: 'approved' })
+      expect(each.authored(scope, 'review', 'request', owner.node)).toEqual({ taskId: 'task', nodeId: reviewer.node })
+    }
+  })
+
+  it('binds a shared retry id to the same authorized request in either arrival order', () => {
+    const { owner, next, mover, reviewer, alternate, oldFirst, newFirst } = signedLogs([
+      'owner', 'next', 'mover', 'reviewer', 'alternate', 'oldFirst', 'newFirst',
+    ])
+    const scope = 'project:shared'
+    const id = 'existing-part:retry'
+    const task = owner.write(scope, 'task', 'task', { ownerNode: owner.node })
+    const request = owner.write(scope, 'review', id, { taskId: 'task', nodeId: reviewer.node })
+    mover.apply(scope, [...task, ...request])
+    const transfer = mover.write(scope, 'task', 'task', { ownerNode: next.node })
+    next.apply(scope, [...task, ...transfer])
+    const retry = next.write(scope, 'review', id, { taskId: 'task', nodeId: alternate.node })
+    reviewer.apply(scope, [...task, ...request])
+    alternate.apply(scope, [...task, ...transfer, ...retry])
+    const approval = reviewer.write(scope, 'review', id, { state: 'approved' })
+    const sendBack = alternate.write(scope, 'review', id, { state: 'sent back' })
+
+    oldFirst.apply(scope, [...task, ...request, ...approval])
+    oldFirst.apply(scope, [...transfer, ...retry, ...sendBack])
+    newFirst.apply(scope, [...task, ...transfer, ...retry, ...sendBack])
+    expect(newFirst.get(scope, 'review', id)).toMatchObject({ nodeId: alternate.node, state: 'sent back' })
+    newFirst.apply(scope, [...request, ...approval])
+
+    for (const peer of [oldFirst, newFirst]) {
+      expect(peer.get(scope, 'review', id)).toEqual({ taskId: 'task', nodeId: reviewer.node, state: 'approved' })
+      expect(peer.authored(scope, 'review', id, next.node)).toEqual({})
+      expect(peer.authored(scope, 'review', id, alternate.node)).toEqual({})
+    }
+    expect(oldFirst.vector(scope)).toEqual(newFirst.vector(scope))
+  })
+
+  it('keeps an excluded review withdrawn when its author regains ownership', () => {
+    const { owner, mover, reviewer, receiver } = signedLogs(['owner', 'mover', 'reviewer', 'receiver'])
+    const scope = 'project:shared'
+    const task = owner.write(scope, 'task', 'task', { ownerNode: owner.node })
+    mover.apply(scope, task)
+    const transfer = mover.write(scope, 'task', 'task', { ownerNode: 'next-owner' })
+    const stale = owner.write(scope, 'review', 'stale', { taskId: 'task', nodeId: reviewer.node })
+    reviewer.apply(scope, [...task, ...stale])
+    const verdict = reviewer.write(scope, 'review', 'stale', { state: 'approved' })
+    mover.apply(scope, [...stale, ...verdict])
+    expect(mover.get(scope, 'review', 'stale')).toBeUndefined()
+    const returned = mover.write(scope, 'task', 'task', { ownerNode: owner.node })
+    owner.apply(scope, [...transfer, ...returned])
+    const fresh = owner.write(scope, 'review', 'fresh', { taskId: 'task', nodeId: reviewer.node })
+    reviewer.apply(scope, [...transfer, ...returned, ...fresh])
+    const freshVerdict = reviewer.write(scope, 'review', 'fresh', { state: 'approved' })
+
+    receiver.apply(scope, [...task, ...transfer, ...returned])
+    for (const peer of [mover, receiver]) {
+      peer.apply(scope, [...stale, ...verdict, ...fresh, ...freshVerdict])
+      expect(peer.get(scope, 'review', 'stale')).toBeUndefined()
+      expect(peer.get(scope, 'review', 'fresh')).toEqual({ taskId: 'task', nodeId: reviewer.node, state: 'approved' })
+    }
+    expect(mover.vector(scope)).toEqual(receiver.vector(scope))
+  })
+
+  it('keeps an older returning owner’s request hidden when only its clock follows the new claim', () => {
+    const { mover, receiver } = signedLogs(['mover', 'receiver'])
+    const scope = 'project:shared'
+    const task = mover.write(scope, 'task', 'task', { ownerNode: 'older-owner' })
+    const transfer = mover.write(scope, 'task', 'task', { ownerNode: 'next-owner' })
+    const returned = mover.write(scope, 'task', 'task', { ownerNode: 'older-owner' })
+    const older = oldComputer('older-owner', scope, 100)
+    const request = [
+      older('review', 'stale', 'taskId', 'task'),
+      older('review', 'stale', 'nodeId', 'reviewer'),
+    ]
+    receiver.apply(scope, [...task, ...transfer, ...returned])
+    expect(receiver.apply(scope, request, undefined, undefined, 'older-owner'))
+      .toMatchObject({ applied: 0, refused: 2, waiting: 0 })
+    expect(receiver.vector(scope)['older-owner']).toBe(2)
+    expect(receiver.get(scope, 'review', 'stale')).toBeUndefined()
+  })
+
+  it('retains evidence for a returning owner across review replay and a checkpoint', async () => {
+    const { owner, mover, receiver, checkpoint } = signedLogs(['owner', 'mover', 'receiver', 'checkpoint'])
+    const scope = 'project:shared'
+    const task = mover.write(scope, 'task', 'task', { ownerNode: owner.node })
+    const transfer = mover.write(scope, 'task', 'task', { ownerNode: 'next-owner' })
+    const returned = mover.write(scope, 'task', 'task', { ownerNode: owner.node })
+    owner.apply(scope, [...task, ...transfer, ...returned])
+    const [result] = owner.write(scope, 'task', 'task', { result: 'Built after returning' })
+    const older = oldComputer(owner.node, scope, result!.lamport, result!.seq)
+    const request = [
+      older('review', 'fresh', 'taskId', 'task'),
+      older('review', 'fresh', 'nodeId', 'reviewer'),
+    ]
+
+    receiver.apply(scope, [...task, ...transfer, ...returned, result!])
+    expect(receiver.apply(scope, request, undefined, undefined, owner.node))
+      .toMatchObject({ applied: 2, refused: 0 })
+    expect(receiver.get(scope, 'review', 'fresh')).toEqual({ taskId: 'task', nodeId: 'reviewer' })
+
+    // Take back this computer's earlier untagged records as startup recovery would.
+    owner.apply(scope, request, undefined, new Map(request.map(op => [op.id, op.seq])), owner.node)
+    const modern = owner.write(scope, 'review', 'modern', { taskId: 'task', nodeId: 'reviewer' })
+    expect(await owner.compact(Date.now() + 31 * DAY, () => [])).toBeGreaterThan(0)
+    mover.apply(scope, [result!, ...request, ...modern], undefined, undefined, owner.node)
+    const handoff = mover.write(scope, 'task', 'task', { ownerNode: 'final-owner' })
+    owner.apply(scope, handoff)
+
+    const batch = owner.syncBatch(scope, {})
+    if (Array.isArray(batch)) throw new Error('Expected a checkpoint.')
+    expect(batch.checkpoint).toEqual(expect.arrayContaining(modern))
+    checkpoint.apply(scope, batch.checkpoint, undefined, undefined, owner.node, 'own')
+    for (const peer of [owner, checkpoint]) {
+      expect(peer.get(scope, 'review', 'fresh')).toEqual({ taskId: 'task', nodeId: 'reviewer' })
+      expect(peer.get(scope, 'review', 'modern')).toEqual({ taskId: 'task', nodeId: 'reviewer' })
+    }
+    expect(checkpoint.vector(scope)).toEqual(owner.vector(scope))
+  })
+
+  it('restores a returning owner’s fresh request after its plain assignment arrives', () => {
+    const { owner, mover, reviewer, receiver } = signedLogs(['owner', 'mover', 'reviewer', 'receiver'])
+    const scope = 'project:shared'
+    const task = mover.write(scope, 'task', 'task', { ownerNode: owner.node })
+    const transfer = mover.write(scope, 'task', 'task', { ownerNode: 'next-owner' })
+    const older = oldComputer('older-router', scope, 10)
+    const move = older('task', 'task', 'ownerNode', owner.node, transfer.find(op => op.field === 'ownerNode')!.id)
+    for (const each of [owner, reviewer]) {
+      each.apply(scope, [...task, ...transfer])
+      each.apply(scope, [move], undefined, undefined, 'older-router')
+    }
+    const request = owner.write(scope, 'review', 'fresh', { taskId: 'task', nodeId: reviewer.node })
+    reviewer.apply(scope, request)
+    const verdict = reviewer.write(scope, 'review', 'fresh', { state: 'approved' })
+
+    receiver.apply(scope, [...task, ...transfer, ...request, ...verdict])
+    expect(receiver.get(scope, 'review', 'fresh')).toBeUndefined()
+    receiver.apply(scope, [move], undefined, undefined, 'older-router')
+    expect(receiver.get(scope, 'review', 'fresh')).toEqual({ taskId: 'task', nodeId: reviewer.node, state: 'approved' })
+  })
+
+  it('keeps a creator’s earlier review through an older first claim with no vector', () => {
+    const { reviewer, receiver } = signedLogs(['reviewer', 'receiver'])
+    const scope = 'project:shared'
+    const older = oldComputer('creator', scope, 1)
+    const task = older('task', 'task', 'name', 'Pre-claim task')
+    const request = [older('review', 'request', 'taskId', 'task'), older('review', 'request', 'nodeId', reviewer.node)]
+    const transfer = older('task', 'task', 'ownership', { ownerNode: 'next-owner', counter: 1, seen: {} })
+    reviewer.apply(scope, [task, ...request], undefined, undefined, 'creator')
+    const verdict = reviewer.write(scope, 'review', 'request', { state: 'approved' })
+
+    receiver.apply(scope, [task, ...request, transfer], undefined, undefined, 'creator')
+    receiver.apply(scope, verdict)
+    expect(receiver.get(scope, 'review', 'request')).toEqual({ taskId: 'task', nodeId: reviewer.node, state: 'approved' })
+  })
+
+  it('restores a review when a legacy assignment arrives after the review and the next modern handoff', () => {
+    const { creator, owner, reviewer, mover, receiver } = signedLogs(['creator', 'owner', 'reviewer', 'mover', 'receiver'])
+    const scope = 'project:shared'
+    const task = creator.write(scope, 'task', 'task', { createdAt: 1, ownerNode: creator.node })
+    const legacy = oldComputer('legacy-router', scope, 10)
+    const assignment = legacy('task', 'task', 'ownerNode', owner.node, task.find(op => op.field === 'ownerNode')!.id)
+    for (const each of [owner, mover]) each.apply(scope, task)
+    // A signed request from the later owner is authored before the assignment exists.
+    const premature = owner.write(scope, 'review', 'premature', { taskId: 'task', nodeId: reviewer.node })
+    for (const each of [owner, mover]) each.apply(scope, [assignment], undefined, undefined, 'legacy-router')
+    expect(owner.get(scope, 'review', 'premature')).toBeUndefined()
+    const request = owner.write(scope, 'review', 'request', { taskId: 'task', nodeId: reviewer.node })
+    reviewer.apply(scope, [...task, assignment, ...premature, ...request])
+    const verdict = reviewer.write(scope, 'review', 'request', { state: 'approved' })
+    mover.apply(scope, [...premature, ...request, ...verdict])
+    const transfer = mover.write(scope, 'task', 'task', { ownerNode: 'next-owner' })
+    receiver.apply(scope, [...task, ...transfer, ...premature, ...request, ...verdict])
     expect(receiver.get(scope, 'review', 'request')).toBeUndefined()
+    receiver.apply(scope, [assignment], undefined, undefined, 'legacy-router')
+    receiver.apply(scope, transfer)
+    const expected = { taskId: 'task', nodeId: reviewer.node, state: 'approved' }
+    expect(mover.get(scope, 'review', 'request')).toEqual(expected)
+    expect(receiver.get(scope, 'review', 'request')).toEqual(expected)
+    expect(receiver.get(scope, 'review', 'premature')).toBeUndefined()
+    expect(receiver.vector(scope)).toEqual(mover.vector(scope))
+  })
+
+  it('rechecks the creator of a pre-claim task when its original creation arrives late', () => {
+    const { creator, editor, receiver } = signedLogs(['creator', 'editor', 'receiver'])
+    const scope = 'project:shared'
+    const task = creator.write(scope, 'task', 'task', { name: 'Original' })
+    editor.write(scope, 'task', 'other', { name: 'Unrelated task' })
+    editor.write(scope, 'task', 'task', { name: 'Edited' })
+    editor.write(scope, 'review', 'request', { taskId: 'task', nodeId: editor.node, state: 'approved' })
+    receiver.apply(scope, editor.since(scope, {}))
+    expect(receiver.get(scope, 'review', 'request')).toMatchObject({ state: 'approved' })
+    receiver.apply(scope, task)
+    expect(receiver.get(scope, 'review', 'request')).toBeUndefined()
+    const request = creator.write(scope, 'review', 'valid', { taskId: 'task', nodeId: creator.node, state: 'approved' })
+    receiver.apply(scope, request)
+    expect(receiver.get(scope, 'review', 'valid')).toEqual({ taskId: 'task', nodeId: creator.node, state: 'approved' })
+  })
+
+  it('restores a request and verdict when the claim that authorized them arrives later', () => {
+    const { owner, builder, reviewer, receiver } = signedLogs(['owner', 'builder', 'reviewer', 'receiver'])
+    const scope = 'project:shared'
+    const task = owner.write(scope, 'task', 'task', { ownerNode: owner.node })
+    const claim = owner.write(scope, 'task', 'task', { ownerNode: builder.node })
+    builder.apply(scope, [...task, ...claim])
+    const request = builder.write(scope, 'review', 'request', { taskId: 'task', nodeId: reviewer.node })
+    const verdict = reviewer.write(scope, 'review', 'request', { state: 'approved' })
+    receiver.apply(scope, task)
+    expect(receiver.apply(scope, [...request, ...verdict]))
+      .toMatchObject({ applied: 0, waiting: 0, refused: 3 })
+    expect(receiver.get(scope, 'review', 'request')).toBeUndefined()
+    receiver.apply(scope, claim)
+    expect(receiver.get(scope, 'review', 'request')).toEqual({ taskId: 'task', nodeId: reviewer.node, state: 'approved' })
+    expect(receiver.authored(scope, 'review', 'request', reviewer.node)).toEqual({ state: 'approved' })
+  })
+
+  it.each(['unsigned', 'badSignature'] as const)('advances a reviewer past a request dropped as %s', async reason => {
+    const { owner, reviewer, relay, receiver } = signedLogs(['owner', 'reviewer', 'relay', 'receiver'])
+    const scope = 'project:shared'
+    const task = owner.write(scope, 'task', 'task', { ownerNode: owner.node })
+    const request = owner.write(scope, 'review', 'request', { taskId: 'task', nodeId: reviewer.node })
+    reviewer.apply(scope, [...task, ...request])
+    const verdict = [
+      ...reviewer.write(scope, 'review', 'request', { state: 'reviewing' }),
+      ...reviewer.write(scope, 'review', 'request', { state: 'approved' }),
+    ]
+    const unrelated = reviewer.write(scope, 'task', 'other', { name: 'An unrelated edit' })
+    receiver.apply(scope, task, undefined, undefined, owner.node)
+    const dropped = request.map(op => ({ ...op, signature: reason === 'unsigned' ? undefined : 'invalid-proof' }))
+    expect(receiver.apply(scope, [...dropped, ...verdict, ...unrelated], undefined, undefined, relay.node))
+      .toMatchObject({ applied: 1, waiting: 0, refused: 4, refusedBy: { [reason]: 2, pendingReviewRequest: 2 } })
+    expect(receiver.vector(scope)).toEqual({ [owner.node]: task.length, [reviewer.node]: 3 })
     expect(receiver.get(scope, 'task', 'other')).toEqual({ name: 'An unrelated edit' })
-    expect(receiver.vector(scope)[reviewer.node]).toBe(2)
+    expect(receiver.get(scope, 'review', 'request')).toBeUndefined()
+    expect(receiver.authored(scope, 'review', 'request', reviewer.node)).toEqual({})
+
+    // A later authenticated copy can unlock the verdict even after compaction.
+    expect(await receiver.compact(Date.now() + 31 * DAY, () => [])).toBe(task.length + verdict.length + unrelated.length)
+    receiver.apply(scope, request.slice(0, 1), undefined, undefined, owner.node)
+    expect(receiver.get(scope, 'review', 'request')).toEqual({ taskId: 'task' })
+    receiver.apply(scope, request.slice(1), undefined, undefined, owner.node)
+    expect(receiver.get(scope, 'review', 'request')).toEqual({ taskId: 'task', nodeId: reviewer.node, state: 'approved' })
+    expect(receiver.authored(scope, 'review', 'request', reviewer.node)).toEqual({ state: 'approved' })
   })
 
   it('takes the values a router clears when it assigns or moves a task to another computer', () => {
