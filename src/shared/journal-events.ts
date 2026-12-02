@@ -74,6 +74,7 @@ export const journalEvents = {
   'merge.attempt_finished': ['attempt', 'head', 'durationMs', 'outcome', 'reason', 'permanent', 'retryAt'],
   'merge.blocked': ['reason'],
   'merge.blocked.repeated': repeatFields,
+  'merge.github_limited': ['retryAt'],
   'merge.caught_up': ['from', 'to', 'main'],
   'merge.checks_back': ['key', 'waitedMs', 'tasks'],
   'merge.checks_failed': ['ownFailedFiles', 'untouchedFailedFiles', 'output'],

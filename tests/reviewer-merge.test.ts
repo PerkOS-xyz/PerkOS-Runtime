@@ -8,7 +8,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vite
 import { CheckCache } from '../src/main/core/check-cache'
 import { checkJournal, runChecks } from '../src/main/core/proof'
 import { checkLine } from '../src/main/core/check-line'
-import { gitMergeTurnStore, hostGithub, withGitTiming } from '../src/main/core/git'
+import { GithubRateLimitError, gitMergeTurnStore, hostGithub, withGitTiming } from '../src/main/core/git'
 import * as gitModule from '../src/main/core/git'
 import { mergeChain } from '../src/main/core/merge-group'
 import * as mergeGroup from '../src/main/core/merge-group'
@@ -20,7 +20,7 @@ import { releaseWorkFolderTemp, useWorkFolderTemp, withTaskStep } from '../src/m
 import { WORK_TMP, WorkFolder } from '../src/main/core/work-folder'
 import * as shell from '../src/main/core/shell'
 import * as setup from '../src/main/core/worktree-setup'
-import { CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree, type MergeOptions } from '../src/main/core/reviewer-merge'
+import { CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, githubMergeLimit, mergeGithubRequest, mergeReviewedTask, NOTHING_TO_MERGE, reviewedTree, type MergeOptions } from '../src/main/core/reviewer-merge'
 import { Work } from '../src/main/core/work'
 import type { Project, ReviewRecord, Task } from '../src/shared/contract'
 import { MERGE_BASE_MOVED, MERGE_TURN_STOP_ACTION, MERGE_TURN_WAITING, noticeLine, reviewExit } from '../src/shared/review-exits'
@@ -87,6 +87,194 @@ beforeEach(() => {
 })
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); rmSync(dir, { recursive: true, force: true }) })
 it('all gates pass and it merges', async () => { expect(await run()).toBe("Merged by PerkOS Runtime after Reviewer's review"); expect(merged).toBe(true); expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-merge-') })
+
+it.each([
+  ['403 with a reset', 'gh: API rate limit exceeded (HTTP 403)', 1_200_000, (at: number) => `X-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: ${at / 1000}`],
+  ['429 with Retry-After', 'gh: Too Many Requests (HTTP 429)', 90_000, () => 'Retry-After: 90'],
+  ['403 without a reset', 'gh: API rate limit exceeded (HTTP 403)', 900_000, () => ''],
+] as const)('parks merges across repositories after a %s', async (_name, stderr, wait, headers) => {
+  const now = Date.UTC(2026, 0, 1, 16)
+  const retryAt = now + wait
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  const write = vi.fn(), attemptFinished = vi.fn()
+  const mergeOptions = { checkTurn: { code: task.id, log: { write } as never }, attemptFinished }
+  const api = (args: string[]) => hostGithub(args, async () => ({
+    code: 1, stdout: `HTTP/2.0 ${stderr.includes('429') ? '429 Too Many Requests' : '403 Forbidden'}\r\n${headers(retryAt)}\r\n\r\n`, stderr,
+  }))
+  const nextApi = vi.fn(async () => { throw new Error('GitHub could not read pull request: Gh: Resource not accessible by integration (HTTP 403)') })
+  const second = { ...task, id: 'second-task', pushRepo: 'other/repo', pr: 'https://github.com/other/repo/pull/2' }
+  const secondProject = { ...project, id: 'second-project' }
+  const retrySecond = () => mergeReviewedTask(repo, secondProject, second, review, 'owner', nextApi, approved, undefined, mergeOptions)
+  try {
+    const notice = `GitHub's limit for this account is used up; the merge tries again at ${new Date(retryAt).toTimeString().slice(0, 5)}.`
+    expect(await mergeReviewedTask(repo, project, task, review, 'owner', api, approved, undefined, mergeOptions)).toBe(notice)
+    expect(noticeLine(notice, true, undefined, 0)).toBe(notice)
+    expect(reviewExit(notice).kind).toBe('none')
+    clock.mockReturnValue(retryAt - 1)
+    expect(await retrySecond()).toBe(notice)
+    expect(nextApi).not.toHaveBeenCalled()
+    expect(attemptFinished.mock.calls.map(([attempt]) => attempt)).toEqual(Array.from({ length: 2 }, () => expect.objectContaining({
+      outcome: 'stopped', permanent: false, retryAt, reason: notice,
+    })))
+    expect(write.mock.calls.filter(([, event]) => event === 'merge.github_limited')).toEqual([
+      ['warn', 'merge.github_limited', expect.objectContaining({ data: { retryAt } })],
+    ])
+
+    clock.mockReturnValue(retryAt)
+    expect(await retrySecond()).toContain('Waiting for you: GitHub could not read pull request:')
+    expect(nextApi).toHaveBeenCalledOnce()
+    expect(attemptFinished).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: 'blocked', permanent: true, retryAt: null }))
+  } finally {
+    clock.mockReturnValue(retryAt)
+    githubMergeLimit()
+    clock.mockRestore()
+  }
+})
+
+it('checks the shared GitHub limit again after waiting before dispatch', async () => {
+  const now = Date.UTC(2026, 0, 1, 16)
+  const retryAt = now + 90_000
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  const attemptFinished = vi.fn()
+  const request = vi.fn(github)
+  const beforeGithubRequest = vi.fn(async () => {
+    const other = mergeGithubRequest(async () => { throw new GithubRateLimitError('Rate limit', retryAt) }, {})
+    await expect(other).rejects.toMatchObject({ retryAt })
+  })
+  try {
+    await mergeReviewedTask(repo, project, task, review, 'owner', request, approved, undefined, { beforeGithubRequest, attemptFinished })
+    expect(beforeGithubRequest).toHaveBeenCalledOnce()
+    expect(request).not.toHaveBeenCalled()
+    expect(attemptFinished).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outcome: 'stopped', permanent: false, retryAt }))
+  } finally {
+    clock.mockReturnValue(retryAt)
+    githubMergeLimit()
+    clock.mockRestore()
+  }
+})
+
+it('extends the shared GitHub limit to the later reset reported by an in-flight request', async () => {
+  const now = Date.UTC(2026, 0, 1, 16)
+  const initial = now + 60_000
+  const extended = now + 120_000
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  const write = vi.fn()
+  const journal = { log: { write } as never }
+  let firstResponse!: (error: Error) => void
+  let secondResponse!: (error: Error) => void
+  const first = mergeGithubRequest(() => new Promise<never>((_resolve, reject) => { firstResponse = reject }), journal)
+  const second = mergeGithubRequest(() => new Promise<never>((_resolve, reject) => { secondResponse = reject }), journal)
+  const request = vi.fn(async () => 'sent')
+  try {
+    firstResponse(new GithubRateLimitError('Rate limit', initial))
+    await expect(first).rejects.toMatchObject({ retryAt: initial })
+    secondResponse(new GithubRateLimitError('Rate limit', extended))
+    await expect(second).rejects.toMatchObject({ retryAt: extended })
+    clock.mockReturnValue(initial)
+    await expect(mergeGithubRequest(request, journal)).rejects.toMatchObject({ retryAt: extended })
+    expect(request).not.toHaveBeenCalled()
+    expect(write).toHaveBeenCalledExactlyOnceWith('warn', 'merge.github_limited', expect.objectContaining({ data: { retryAt: initial } }))
+
+    clock.mockReturnValue(extended)
+    await expect(mergeGithubRequest(request, journal)).resolves.toBe('sent')
+    expect(request).toHaveBeenCalledOnce()
+  } finally {
+    clock.mockReturnValue(extended)
+    githubMergeLimit()
+    clock.mockRestore()
+  }
+})
+
+it('checks the shared GitHub limit before retrying a transient transport failure', async () => {
+  const now = Date.UTC(2026, 0, 1, 16)
+  const retryAt = now + 90_000
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  const runner = vi.fn(async () => ({ code: 1, stdout: '', stderr: 'The connection timed out.' }))
+  vi.mocked(delay).mockImplementationOnce(async () => {
+    const other = mergeGithubRequest(async () => { throw new GithubRateLimitError('Rate limit', retryAt) }, {})
+    await expect(other).rejects.toMatchObject({ retryAt })
+  })
+  try {
+    const pending = mergeGithubRequest(() => hostGithub(['api', 'repos/a/b/pulls/1'], runner), {})
+    await expect(pending).rejects.toMatchObject({ retryAt })
+    expect(runner).toHaveBeenCalledOnce()
+  } finally {
+    clock.mockReturnValue(retryAt)
+    githubMergeLimit()
+    clock.mockRestore()
+  }
+})
+
+it('parks a checked merge-train follower at the turn and lets it land after the reset', async () => {
+  const now = Date.now()
+  const retryAt = now + 90_000
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
+  try {
+    task.approvedHead = head
+    task.reviewTree = sh(repo, 'rev-parse', 'HEAD^{tree}')
+    const candidate = { ...(await mergeChain(repo, base, [head]))!, parent: base }
+    const origin = join(dir, 'origin')
+    let front = false
+    let preparingTurn = false
+    let tookTurn = 0
+    const api = vi.fn(async (args: string[]) => {
+      if (preparingTurn && args[1]?.endsWith('/git/ref/heads/main') && Date.now() < retryAt) {
+        return hostGithub(args, async () => ({
+          code: 1, stdout: 'HTTP/2.0 403 Forbidden\r\nRetry-After: 90\r\n\r\n', stderr: 'gh: API rate limit exceeded (HTTP 403)',
+        }))
+      }
+      return github(args)
+    })
+    response = (route, value) => route.endsWith('/pulls/1') ? { ...value, mergeable: true, mergeable_state: 'clean' } : value
+    const advance = vi.fn(async () => {
+      sh(repo, 'push', '-q', 'origin', `${candidate.commit}:refs/heads/main`)
+      return 'advanced' as const
+    })
+    const take = vi.fn(async () => ({ candidate, computer: 'Peer', result: 'passed' as const }))
+    const landed = vi.fn()
+    const attemptFinished = vi.fn()
+    const mergeOptions: MergeOptions = {
+      ...options, attemptFinished,
+      beforeTurn: () => {}, waitForEarlier: () => !front,
+      runAttempt: async (finish, validate, _waiting, _fullTime, beforeTake, _id, _idle, finishOnly) => {
+        validate()
+        front = true
+        preparingTurn = finishOnly === true
+        await beforeTake?.(new AbortController().signal)
+        expect(finishOnly).toBe(true)
+        tookTurn += 1
+        return finish()
+      },
+      train: { advance, eligible: async heads => heads, reject: () => false, parallel: {
+        has: (sha, frontOnly) => sha === head && (!frontOnly || front), take, start: async () => undefined, landed,
+      } },
+    }
+    const merge = () => mergeReviewedTask(repo, project, task, review, 'owner', api, approved, undefined, mergeOptions)
+    const notice = `GitHub's limit for this account is used up; the merge tries again at ${new Date(retryAt).toTimeString().slice(0, 5)}.`
+    expect(await merge()).toBe(notice)
+    expect(take).toHaveBeenCalledExactlyOnceWith(base, head)
+    expect(attemptFinished).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ outcome: 'stopped', permanent: false, retryAt }))
+    expect(tookTurn).toBe(0)
+    expect(advance).not.toHaveBeenCalled()
+    expect(landed).not.toHaveBeenCalled()
+    expect(sh(origin, 'rev-parse', 'main')).toBe(base)
+
+    api.mockClear()
+    clock.mockReturnValue(retryAt - 1)
+    expect(await merge()).toBe(notice)
+    expect(api).not.toHaveBeenCalled()
+    clock.mockReturnValue(retryAt)
+    expect(await merge()).toContain('Merged by PerkOS Runtime')
+    expect(tookTurn).toBe(1)
+    expect(advance).toHaveBeenCalledExactlyOnceWith(repo, 'a/b', 'main', base, candidate.commit, undefined)
+    expect(landed).toHaveBeenCalledExactlyOnceWith(head)
+    expect(sh(origin, 'rev-parse', 'main^{tree}')).toBe(candidate.tree)
+  } finally {
+    clock.mockReturnValue(retryAt)
+    githubMergeLimit()
+    clock.mockRestore()
+  }
+})
 
 it.each([
   'matching tree',

@@ -41,9 +41,15 @@ interface Run {
 
 type GitFields = { projectId: string; taskCode?: string; taskId?: string; signal?: AbortSignal }
 const gitFields = new AsyncLocalStorage<GitFields>()
+const githubDispatch = new AsyncLocalStorage<() => void>()
 
 export function withGitTiming<T>(fields: GitFields, run: () => T): T {
   return gitFields.run(fields, run)
+}
+
+/** Let a merge check the shared limit immediately before a GitHub API attempt, including transport retries. */
+export function guardGithubDispatch<T>(check: () => void, run: () => Promise<T>): Promise<T> {
+  return githubDispatch.run(check, run)
 }
 
 const gitCommands = new Set([
@@ -77,6 +83,24 @@ export function isGitRemoteRefusal(output: string): boolean {
   return /\b(?:HTTP(?: error)?[ :]+|returned error: )(?:401|409)\b|bad credentials|authentication failed|not (?:logged|signed) in|gh auth login|permission denied|could not read Username|non-fast-forward|\[(?:remote )?rejected\]|GitHub refused the push:|merge conflicts?|\bCONFLICT \(/i.test(output)
 }
 
+export function githubRateLimitRetryAt(message: string, headers = message, now = Date.now()): number | undefined {
+  if (!/\bHTTP(?:\/\d+(?:\.\d+)?| error)?[ :]+(?:403|429)\b/i.test(message + '\n' + headers)) return undefined
+  const retryAfter = /^retry-after:[ \t]*(.+)$/im.exec(headers)?.[1]?.trim()
+  const remaining = /^x-ratelimit-remaining:[ \t]*(\d+)/im.exec(headers)?.[1]
+  const reset = /^x-ratelimit-reset:[ \t]*(\d+)/im.exec(headers)?.[1]
+  const limited = /\brate limit\b/i.test(message)
+  const after = retryAfter === undefined ? NaN : /^\d+$/.test(retryAfter) ? now + Number(retryAfter) * 1000 : Date.parse(retryAfter)
+  const resetAt = reset !== undefined && (remaining === undefined || remaining === '0') ? Number(reset) * 1000 : NaN
+  const time = Math.max(...[after, resetAt].filter(at => Number.isFinite(at) && at <= 8.64e15))
+  if (time > now) return time
+  if (limited || remaining === '0' || Number.isFinite(time)) return now + 15 * 60_000
+  return undefined
+}
+
+export class GithubRateLimitError extends Error {
+  constructor(message: string, readonly retryAt: number) { super(message) }
+}
+
 function transientNetworkError(result: Run): string | undefined {
   if (result.code === 0) return undefined
   const output = result.stderr || result.stdout
@@ -86,9 +110,15 @@ function transientNetworkError(result: Run): string | undefined {
 }
 
 async function retryNetwork(op: string, attempt: () => Promise<Run>, signal?: AbortSignal): Promise<Run> {
-  let result = await attempt()
+  const dispatch = (): Promise<Run> => {
+    if (op === 'gh.api') githubDispatch.getStore()?.()
+    return attempt()
+  }
+  let result = await dispatch()
+  const networkError = () => op === 'gh.api' && result.code !== 0 && githubRateLimitRetryAt(result.stderr + '\n' + result.stdout) !== undefined
+    ? undefined : transientNetworkError(result)
   for (const [index, pauseMs] of [500, 1_000, 2_000].entries()) {
-    const error = transientNetworkError(result)
+    const error = networkError()
     if (!error || signal?.aborted) return result
     const { projectId, taskId, taskCode } = gitFields.getStore() ?? {}
     journalNetworkRetry({ projectId, taskId, taskCode }, { op, retry: index + 1, pauseMs, error })
@@ -98,9 +128,9 @@ async function retryNetwork(op: string, attempt: () => Promise<Run>, signal?: Ab
       throw error
     }
     if (signal?.aborted) return result
-    result = await attempt()
+    result = await dispatch()
   }
-  const error = transientNetworkError(result)
+  const error = networkError()
   return error && !signal?.aborted ? { ...result, stderr: `Network retries exhausted: ${error}` } : result
 }
 
@@ -2582,9 +2612,16 @@ export async function hostGithub(args: string[], runner?: (command: string[]) =>
   if (!operation) throw new Error('Unsupported host GitHub operation.')
   const result = await (runner
     ? retryNetwork('gh.api', () => runner(args), gitFields.getStore()?.signal)
-    : run(ghBinary(), args, tempRootOrSystem(), NETWORK_MS))
-  if (result.code !== 0) throw new Error('GitHub could not ' + operation + ': ' + failure(result, 'request failed').message)
-  return result.stdout
+    : run(ghBinary(), [...args, '--include'], tempRootOrSystem(), NETWORK_MS))
+  const header = /^HTTP\/\S+ [^\r\n]+\r?\n(?:[^\r\n]+\r?\n)*\r?\n/.exec(result.stdout)?.[0] ?? ''
+  const stdout = result.stdout.slice(header.length)
+  if (result.code !== 0) {
+    const message = 'GitHub could not ' + operation + ': ' + failure({ ...result, stdout }, 'request failed').message
+    const retryAt = githubRateLimitRetryAt(`${result.stderr}\n${stdout}`, header || `${result.stderr}\n${stdout}`)
+    if (retryAt !== undefined) throw new GithubRateLimitError(message, retryAt)
+    throw new Error(message)
+  }
+  return stdout
 }
 
 /** Keep immutable comparison commits before branch cleanup; no code is stored. */
