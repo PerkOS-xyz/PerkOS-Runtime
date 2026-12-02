@@ -9,6 +9,40 @@ import { LINK_ACTIONS } from '../src/shared/contract'
 
 vi.mock('qrcode', () => ({ default: { toDataURL: vi.fn(async () => 'data:image/png;base64,qr') } }))
 
+it('shows the lending request and pre-fills the window’s grant review with its limits', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const limits = { until: Date.now() + 3_600_000, taskLimit: 2, tokenBudget: 1000, minuteBudget: 10, concurrent: 1,
+    maxBundleBytes: 1000, maxPatchBytes: 2000, maxTaskMinutes: 5 }
+  const terms = { outputOwner: 'borrower', deletionPromise: 'Delete the workspace.' }
+  const request = { deviceId: 'borrower', borrower: 'Ana', network: 'Same network', purpose: 'Update two pages', projectName: 'Docs',
+    expectedTasks: 2, limits, offer: { agent: { name: 'Guest coder', role: 'Builder' }, modelRoute: 'builtin/local', terms, limits } }
+  const status = { enabled: false, port: 3170, urls: [], devices: [], lendingRequests: [request] }
+  const call = vi.fn(async method => method === 'remote.status' ? status : method === 'remote.linkRequests' ? [] : undefined)
+  window.perkos = buildApi(call, () => () => {})
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(<DevicesSection />))
+    const requests = container.querySelector('[aria-label="Lending requests"]')
+    expect(requests.textContent).toContain('Ana requests Guest coder for Docs')
+    expect(requests.textContent).toContain('Update two pages')
+    await act(async () => requests.querySelector('button').click())
+    const form = container.querySelector('[aria-label="Issue a lending grant"]')
+    expect(form.elements.modelRoute.readOnly).toBe(true)
+    expect(form.elements.taskLimit.value).toBe('2')
+    form.elements.taskLimit.value = '1'
+    await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+    expect(call).toHaveBeenCalledWith('lend.grant', 'borrower', expect.objectContaining({
+      seat: { id: 'Guest coder', modelRoute: 'builtin/local' }, terms, limits: expect.objectContaining({ taskLimit: 1 }),
+    }))
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    delete window.perkos
+    vi.unstubAllGlobals()
+  }
+})
+
 it('puts the computer fingerprint in the HTTPS pairing QR and shows a new device at Only look', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const fingerprint = '56E9-D81A-390B-05D2'

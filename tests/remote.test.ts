@@ -2,7 +2,7 @@ import { approvePending, legacyComputer } from './link-fixture'
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
-import { LINK_ACTIONS, type CoreEvent, type LendingGrantDraft, type RuntimeStatus } from '../src/shared/contract'
+import { LENDING_ACTIONS, LINK_ACTIONS, type CoreEvent, type LendingDeskCalls, type LendingGrantDraft, type LendingOffer, type RuntimeStatus } from '../src/shared/contract'
 import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
 import { LINK_QUEUE_CHARS } from '../src/main/core/link-queue'
 import { Coordinator } from '../src/coordinator/client'
@@ -37,6 +37,7 @@ import { INTRODUCTION_WAITS, IntroductionWaits } from '../src/main/core/link-req
 import { NodeKey, thumbprintOf } from '../src/main/core/node-key'
 import { grantId, LINK_ENDED, tokenHash } from '../src/main/core/link-ended'
 import { LENDING_GRANTS_HEADER } from '../src/main/core/lending-grant'
+import { callLendingDesk, LENDING_NOT_SUPPORTED, LENDING_PATH } from '../src/main/plugins/lending'
 import { nodeFingerprint } from '../src/shared/key'
 import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS, type LinkReachRequest } from '../src/main/remote'
 import { freePort } from './free-port'
@@ -641,14 +642,17 @@ describe('remote access', () => {
       const receivePhoneFrame = (raw: WebSocket.RawData) => phoneFrames.push(JSON.parse(String(raw)))
       phone.socket.on('message', receivePhoneFrame)
       expect(await phone.call(method, args)).toHaveProperty('error', expect.stringContaining('on the computer itself'))
+      expect(await phone.call('lend.grant', args)).toHaveProperty('error', expect.stringContaining('on the computer itself'))
       await coordinator.pair(remote.pairAgent('coordinate').code, 'Lending coordinator')
       await coordinator.connect()
       await expect(coordinator.call(method, args)).rejects.toThrow('on the computer itself')
+      await expect(coordinator.call('lend.grant', args)).rejects.toThrow('on the computer itself')
       const link = borrowerCtx.nodes['links'].get(node.id)!
       await expect(link.call('bots.list', [], AT_THE_WINDOW)).rejects.toThrow('not allowed')
       await expect(link.call(method, args, AT_THE_WINDOW)).rejects.toThrow('not allowed')
       remote.setLinkPermission(device.id, { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
       await expect(link.call(method, args, AT_THE_WINDOW)).rejects.toThrow('on the computer itself')
+      await expect(link.call('lend.grant', args, AT_THE_WINDOW)).rejects.toThrow('not allowed')
       remote.setLinkPermission(device.id, invitation.permission)
       expect(confirm).not.toHaveBeenCalled()
 
@@ -732,6 +736,137 @@ describe('remote access', () => {
       local.dispose()
       await borrower.dispose()
       await borrowerCtx.fiber.dispose()
+      rmSync(borrowerDir, { recursive: true, force: true })
+    }
+  })
+
+  it('serves the fixed lending calls on their own TLS path through reconnects', async () => {
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
+    await remote.enable()
+    const borrowerDir = mkdtempSync(join(tmpdir(), 'perkos-desk-borrower-'))
+    const borrower = new Context()
+    await borrower.plugin(Secrets, { dataDir: borrowerDir, box: fileBox(borrowerDir) })
+    await borrower.plugin(Nodes, { dataDir: borrowerDir, link: { retryMinMs: 40, retryMaxMs: 150 } })
+    const local = createApi(ctx, { local: true, remote, pickFolder: async () => undefined, openExternal: async () => {} })
+    const lender = ctx.nodes.key!.jwk
+    const address = () => 'https://127.0.0.1:' + (tlsServer().address() as { port: number }).port
+    const terms = { outputOwner: 'borrower', deletionPromise: 'Delete the workspace at the end.' } as const
+    const limits = { until: Date.now() + 60_000, taskLimit: 5, tokenBudget: 1000, minuteBudget: 10, concurrent: 1,
+      maxBundleBytes: 1000, maxPatchBytes: 2000, maxTaskMinutes: 5 } as const
+    const offer: LendingOffer = { agent: { name: 'Guest coder', role: 'Builder' }, modelRoute: 'builtin/local', terms, limits }
+    const request = { purpose: 'One small change', projectName: 'Borrower project', expectedTasks: 2, limits }
+    const anonymous = () => ({ address: address(), lender })
+    const agent = new PinnedLinkAgent(lender)
+    let phoneSocket: WebSocket | undefined
+    try {
+      local.handlers['remote.inviteForLending']!(base, { ...offer, privateProjectId: 'secret' })
+      const invitation = remote.currentInvitation()!
+      const invitationSecret = new URL(invitation.text).searchParams.get('lend')!
+      await expect(callLendingDesk(anonymous(), 'lend.offer', { invitation: invitation.code })).rejects.toThrow('current lending invitation')
+      const advertised = await callLendingDesk(anonymous(), 'lend.offer', { invitation: invitationSecret })
+      expect(advertised).toEqual({ ...offer, modelRouteNotice: expect.stringContaining('personal subscription') })
+      const insecure = await fetch(base + LENDING_PATH, {
+        method: 'POST', body: JSON.stringify({ method: 'lend.offer', args: { invitation: invitationSecret } }),
+      })
+      expect(insecure.status).toBe(403)
+      await expect(callLendingDesk(anonymous(), 'lend.request', request)).rejects.toThrow('current signature')
+
+      const node = await approvePending(borrower.nodes, remote, await borrower.nodes.link(invitation.text, ''))
+      const link = borrower.nodes['links'].get(node.id)!
+      const linked = { token: (await borrower.secrets.get('node/' + node.id))!, key: borrower.nodes.key! }
+      const desk = <M extends keyof LendingDeskCalls>(method: M, args: LendingDeskCalls[M]['args']) =>
+        callLendingDesk({ ...anonymous(), borrower: linked }, method, args)
+      await expect(desk('lend.offer', { invitation: invitationSecret })).rejects.toThrow('current lending invitation')
+      await expect(desk('lend.request', { ...request, expectedTasks: 6 })).rejects.toThrow('offered limits')
+      await expect(desk('lend.request', { ...request, limits: { ...limits, taskLimit: 1 } })).rejects.toThrow('offered limits')
+      const wrong = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+      const stolen = () => ({ ...anonymous(), borrower: { ...linked, key: wrong } })
+      await expect(callLendingDesk(stolen(), 'lend.request', request)).rejects.toThrow('current signature')
+      const original = JSON.stringify({ method: 'lend.request', args: request })
+      const proof = linked.key.sign('perkos-lending-call-v1+jwt', {
+        aud: thumbprintOf(lender), digest: createHash('sha256').update(original).digest('base64url'), at: Date.now(),
+      })
+      const tampered = await pinnedPost(new URL(LENDING_PATH, address()), agent,
+        { authorization: 'Bearer ' + linked.token, 'perkos-lending-proof': proof }, original.replace(request.purpose, 'Another purpose'))
+      expect(tampered.status).toBe(403)
+      expect(remote.status().lendingRequests).toBeUndefined()
+      const phone = await (await pairWith(remote.pair().pairing!.code)).json() as { token: string }
+      phoneSocket = new WebSocket(base.replace('http:', 'ws:') + '/ws?ticket=' + await ticketFor(phone.token))
+      const phoneEvents: CoreEvent[] = []
+      phoneSocket.on('message', frame => {
+        const event = JSON.parse(String(frame)).event as CoreEvent | undefined
+        if (event?.type === 'remote') phoneEvents.push(event)
+      })
+      await new Promise<void>((resolve, reject) => {
+        phoneSocket!.once('open', resolve)
+        phoneSocket!.once('error', reject)
+      })
+      await expect(desk('lend.request', request)).resolves.toEqual({ received: true })
+      await expect(desk('lend.request', request)).resolves.toEqual({ received: true })
+      expect(remote.status().lendingRequests).toEqual([expect.objectContaining({ ...request, offer, network: 'Same network' })])
+      await vi.waitFor(() => expect(phoneEvents).not.toHaveLength(0))
+      expect(JSON.stringify(phoneEvents)).not.toContain(request.purpose)
+
+      const deviceId = remote.status().lendingRequests![0]!.deviceId
+      const draft: LendingGrantDraft = {
+        seat: { id: 'guest', modelRoute: offer.modelRoute }, may: [...LENDING_ACTIONS], terms, limits, network: { egress: [] },
+      }
+      const confirm = vi.fn(async (_request: LinkReachRequest) => true)
+      remote.confirmReachAtWindow = confirm
+      await expect(local.handlers['lend.grant']!(deviceId, { ...draft, limits: { ...limits, taskLimit: 6 } })).rejects.toThrow('requested limits')
+      await local.handlers['lend.grant']!(deviceId, draft)
+      expect(confirm.mock.calls[0]?.[0].change.detail).toContain(request.purpose)
+      expect(remote.status().lendingRequests).toBeUndefined()
+
+      for (const method of ['bots.list', 'remote.status', 'lend.grant', 'constructor', '__proto__']) {
+        const denied = await pinnedPost(new URL(LENDING_PATH, address()), agent, { authorization: 'Bearer ' + linked.token },
+          JSON.stringify({ method, args: {} }))
+        expect(denied.status, method).toBe(403)
+        expect(await denied.json()).toEqual({ error: 'This call is not available at the lending desk.' })
+      }
+      expect(await refused(base.replace('http:', 'ws:') + LENDING_PATH + '?ticket=' + await ticketFor(phone.token))).toBe(405)
+
+      const { grant } = remote.lending.list()[0]!
+      const ref = { grantId: grant.id, taskId: 'task-1', counter: 4 }
+      const task = { ...ref, text: 'Update the docs.', acceptance: 'Explain the change.', files: ['docs/start.md'] }
+      await expect(desk('lend.submit', task)).resolves.toMatchObject({ ...ref, state: 'queued' })
+      await remote.disable()
+      await remote.enable()
+      await expect(desk('lend.submit', task)).resolves.toMatchObject({ ...ref, state: 'queued' })
+      await expect(desk('lend.events', ref)).resolves.toEqual([{ state: 'queued', at: expect.any(Number) }])
+      const question = remote.lendingDesk.ask(ref, 'Which heading?', ctx.nodes.key!.thumbprint)
+      await expect(desk('lend.status', ref)).resolves.toMatchObject({ state: 'waiting for an answer', renewedAt: expect.any(Number) })
+      await expect(desk('lend.ask', ref)).resolves.toEqual(question)
+      const answer = { ...ref, questionId: question.id, text: 'The first one.' }
+      await expect(desk('lend.answer', answer)).resolves.toMatchObject({ state: 'queued' })
+      await expect(desk('lend.result', ref)).resolves.toBe('not built yet')
+      await expect(desk('lend.cancel', ref)).resolves.toMatchObject({ state: 'cancelled' })
+
+      const methods = ['lend.submit', 'lend.status', 'lend.events', 'lend.ask', 'lend.answer', 'lend.cancel', 'lend.result', 'lend.end'] as const
+      const args = { ...task, ...answer }
+      const allRefused = (check: (method: typeof methods[number]) => Promise<unknown>, reason: string) =>
+        Promise.all(methods.map(method => expect(check(method), method).rejects.toThrow(reason)))
+      await allRefused(method => desk(method, { ...args, grantId: crypto.randomUUID() }), 'does not allow')
+      await allRefused(method => callLendingDesk(stolen(), method, args), 'current signature')
+      const another = remote.lending.issue(ctx.nodes.key!, linked.key.jwk, 'Borrower', draft)
+      remote.lending.recordUsage(another.id, { tasks: 0, tokens: limits.tokenBudget, minutes: 0 })
+      await allRefused(method => desk(method, { ...args, grantId: another.id }), 'used its budget')
+      await expect(desk('lend.end', ref)).resolves.toEqual({ ended: true })
+      await allRefused(method => desk(method, args), 'does not allow')
+      await vi.waitFor(() => expect(link.open).toBe(true))
+
+      // Previous versions fall through to the regular unsupported HTTP response and keep their core link.
+      remote.setLinkPermission(deviceId, { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
+      const earlierRoutes = (incoming: IncomingMessage) => { if (incoming.url === LENDING_PATH) incoming.url = '/old-unknown-path' }
+      tlsServer().prependListener('request', earlierRoutes)
+      await expect(desk('lend.status', ref)).rejects.toThrow(LENDING_NOT_SUPPORTED)
+      await vi.waitFor(async () => expect(await link.call('bots.list', [], AT_THE_WINDOW)).toEqual(expect.any(Array)))
+    } finally {
+      phoneSocket?.terminate()
+      agent.destroy()
+      local.dispose()
+      await borrower.fiber.dispose()
       rmSync(borrowerDir, { recursive: true, force: true })
     }
   })

@@ -20,11 +20,11 @@ import type { Socket } from 'node:net'
 import { networkInterfaces, platform } from 'node:os'
 import { extname, join, resolve, sep } from 'node:path'
 import { setTimeout as yieldTimer } from 'node:timers/promises'
-import type { Context } from '@deepseek-ai/cordis'
+import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_REACH_PART_MS } from '../shared/linked-timeout'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/board-events'
-import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
+import { LENDING_ROUTE_NOTICE, LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LendingOffer, type LendingRequestView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
 import { type Asking, askingOf, sayable } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler, LINKED_SEND_BACK, WORK_CALLS, WORK_PERMISSION } from './api'
@@ -47,6 +47,8 @@ import { networkLabel, networkRank, parseHardwarePorts } from '../shared/network
 import { forOthers, forwardEvents, NOT_TO_LINKED_COMPUTERS } from './events'
 import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, REACH_NEEDS_WINDOW, taskInPermission, versionForLink, type LinkReachChange } from './link-permission'
 import type {} from './plugins/node-load'
+import * as lending from './plugins/lending'
+import { fitsLimits, LendingDesk, lendingOffer } from './plugins/lending/desk'
 import { QuestionQueue, type LinkReachRequest } from './reach-confirm'
 import { LINK_RENEW_CALL, LINK_RENEW_HEADER, LINK_RENEW_VERSION, linkedReachProgress } from './core/node-link'
 import type { AllowWriter } from './core/projects'
@@ -164,6 +166,7 @@ interface Device {
   pendingRenewal?: { challenge: string; issued?: { tokenHash: string; key: PublicJwk } }
   pairedAt: number
   invitationId?: string
+  lendingOffer?: LendingOffer
   mcp?: boolean
   lastSeenAt?: number
   workProjectId?: string
@@ -283,6 +286,10 @@ interface Session {
 
 export class RemoteAccess {
   readonly lending: LendingGrants
+  readonly lendingDesk: LendingDesk
+  private readonly lendingPlugin: Fiber
+  private lendingListener?: lending.DeskListener
+  private lendingInvitation?: { id: string; secret: string; offer: LendingOffer }
   private server: Server | undefined
   private hardwarePorts?: Record<string, string>
   private tlsPort: number | undefined
@@ -416,6 +423,14 @@ export class RemoteAccess {
       this.changed()
       for (const notice of notices) this.ctx.emit('lending/notice', record.grant.seat.id, notice)
     })
+    this.lendingDesk = new LendingDesk(join(options.dataDir, 'lending-desk'), this.lending, () => this.changed())
+    this.lendingPlugin = ctx.plugin(lending, {
+      desk: this.lendingDesk,
+      register: listen => {
+        this.lendingListener = listen
+        return () => { this.lendingListener = undefined }
+      },
+    })
     this.replayFile = join(options.dataDir, 'remote-events.json')
     this.sequenceFile = join(options.dataDir, 'remote-sequence.json')
     const saved = readJson(this.replayFile, undefined) as SavedReplay | undefined
@@ -523,7 +538,7 @@ export class RemoteAccess {
     let event = forOthers(told)
     if (event === undefined) return
     if (event.type === 'remote') {
-      const { lendingGrants: _privateGrants, ...remote } = event.remote
+      const { lendingGrants: _privateGrants, lendingRequests: _privateRequests, ...remote } = event.remote
       event = { ...event, remote }
     }
     const seq = ++this.seq
@@ -683,23 +698,44 @@ export class RemoteAccess {
     return this.devices().find(device => device.nodeId === nodeId)?.permission
   }
 
+  private lendingBorrower(device: Device | undefined): device is Device & { key: PublicJwk; nodeId: string } {
+    return device?.nodeId !== undefined && device.key !== undefined && device.mcp !== true
+      && !this.deviceExpired(device) && !this.unconfirmed(device) && !this.keyMismatches.has(device.id)
+      && (device.permission === undefined || permissionEnd(device.permission) === undefined)
+  }
+
+  private pendingLendingRequest(device: Device & { key: PublicJwk }, grants = this.lending.list()) {
+    if (device.lendingOffer === undefined) return
+    const request = this.lendingDesk.requestFor(device.id)
+    if (request === undefined || request.limits.until <= Date.now()) return
+    const holder = thumbprintOf(device.key)
+    if (grants.some(({ direction, grant }) => direction === 'lent' && grant.holder === holder && grant.issuedAt >= request.at)) return
+    const { at: _at, ...details } = request
+    return { ...details, deviceId: device.id, borrower: device.name, offer: device.lendingOffer } satisfies LendingRequestView
+  }
+
   async issueLendingGrant(deviceId: string, value: unknown): Promise<void> {
     const draft = lendingDraft(value)
     const peer = () => {
       const device = this.devices().find(each => each.id === deviceId)
-      if (device?.nodeId === undefined || device.key === undefined || this.unconfirmed(device) || this.keyMismatches.has(deviceId)
-        || (device.permission !== undefined && permissionEnd(device.permission) !== undefined)) {
+      if (!this.lendingBorrower(device)) {
         throw new Error('Choose an active computer link with a verified key.')
       }
-      return { name: device.name, key: device.key }
+      return device
     }
     const borrower = peer()
     const key = this.ctx.get('nodes')?.key
     if (key === undefined) throw new Error('Unlock this computer’s signing key before lending.')
     if (draft.limits.until <= Date.now()) throw new Error('Choose an expiry in the future.')
-    const network = [...this.sockets.clients].map(socket => socket as WatchedSocket)
-      .find(socket => socket.deviceId === deviceId && socket.readyState === socket.OPEN)?.lendingPeer?.network
     const { seat, limits, terms } = draft
+    const request = this.pendingLendingRequest(borrower)
+    const network = request?.network ?? [...this.sockets.clients].map(socket => socket as WatchedSocket)
+      .find(socket => socket.deviceId === deviceId && socket.readyState === socket.OPEN)?.lendingPeer?.network
+    const offer = borrower.lendingOffer
+    if (offer !== undefined && (seat.modelRoute !== offer.modelRoute || terms.outputOwner !== offer.terms.outputOwner
+      || terms.deletionPromise !== offer.terms.deletionPromise || !fitsLimits(limits, request?.limits ?? offer.limits))) {
+      throw new Error('Use the offered route and terms and stay within the requested limits.')
+    }
     const signal = this.reachLifetime.signal
     const approved = await this.allowQueue.run(() => this.askKeptReach(() => ({
       computer: sayable(borrower.name) || 'Linked computer',
@@ -709,7 +745,11 @@ export class RemoteAccess {
         detail: [
           `Borrower fingerprint ${nodeFingerprint(borrower.key)} · ${network ?? 'Network unavailable'}`,
           `Model route ${seat.modelRoute}`,
-          'A vendor’s terms may restrict using a personal subscription to serve other people.',
+          LENDING_ROUTE_NOTICE,
+          ...(request === undefined ? [] : [
+            `Project ${request.projectName} · ${request.expectedTasks} expected tasks`,
+            `Borrower’s purpose ${JSON.stringify(request.purpose)}`,
+          ]),
           `Allowed actions ${draft.may.join(', ')}`,
           `Budget ${limits.taskLimit} accepted results, ${limits.tokenBudget} tokens, ${limits.minuteBudget} minutes`,
           `Concurrency limit in the grant: ${limits.concurrent}. Up to ${limits.maxTaskMinutes} minutes per task.`,
@@ -725,6 +765,7 @@ export class RemoteAccess {
     if (thumbprintOf(current.key) !== thumbprintOf(borrower.key) || this.ctx.get('nodes')?.key?.thumbprint !== key.thumbprint) {
       throw new Error('A signing key changed while the grant was being confirmed.')
     }
+    if (!isDeepStrictEqual(this.pendingLendingRequest(current), request)) throw new Error('The lending request changed. Review it again.')
     this.lending.issue(key, current.key, current.name, draft)
   }
 
@@ -1152,15 +1193,21 @@ export class RemoteAccess {
     const addresses = enabled ? this.urls(reach) : { urls: [], ...(reach === 'network' ? { networks: [] } : {}) }
     const fingerprint = this.ctx.get('nodes')?.self().fingerprint
     const lendingGrants = this.lending.list()
+    const devices = this.devices()
+    const lendingRequests = devices.flatMap(device => {
+      const request = this.lendingBorrower(device) ? this.pendingLendingRequest(device, lendingGrants) : undefined
+      return request === undefined ? [] : [request]
+    })
     return {
       enabled,
       ...(lendingGrants.length === 0 ? {} : { lendingGrants }),
+      ...(lendingRequests.length === 0 ? {} : { lendingRequests }),
       ...(fingerprint === undefined ? {} : { fingerprint }),
       reach,
       port: this.port,
       ...addresses,
       ...(this.pairing !== undefined && this.pairing.expiresAt > Date.now() ? { pairing: { code: this.pairing.code, expiresAt: this.pairing.expiresAt } } : {}),
-      devices: this.devices().map((device): DeviceView & { invitedAgent?: true } => ({
+      devices: devices.map((device): DeviceView & { invitedAgent?: true } => ({
         id: device.id,
         name: device.name,
         ...(device.key === undefined ? {} : { fingerprint: nodeFingerprint(device.key) }),
@@ -1260,14 +1307,23 @@ export class RemoteAccess {
     return this.invitations.invite(key, address, permission, this.pairing?.code)
   }
 
-  inviteForLending(address: string): void {
+  inviteForLending(address: string, value?: unknown): void {
     if (this.tlsPort === undefined) throw new Error('Turn on encrypted network access before inviting a borrower.')
-    if (this.currentInvitation() !== undefined) throw new Error('Finish or cancel the open computer invitation first.')
-    this.invite(address, { agents: [], projects: [], may: [] })
+    if (this.currentInvitation() !== undefined || this.invitations.list().some(request =>
+      request.invitationId !== undefined && request.invitationId === this.lendingInvitation?.id)) {
+      throw new Error('Finish or cancel the open computer invitation first.')
+    }
+    const offer = value === undefined ? undefined : lendingOffer(value)
+    const { id } = this.invite(address, { agents: [], projects: [], may: [] })
+    this.lendingInvitation = offer === undefined ? undefined : { id, offer, secret: randomBytes(24).toString('base64url') }
+    this.changed()
   }
 
   currentInvitation(): LinkInvitation | undefined {
-    return this.invitations.current()
+    const current = this.invitations.current()
+    const lending = this.lendingInvitation
+    if (current === undefined || lending === undefined || current.id !== lending.id) return current
+    return { ...current, text: current.text + '&lend=' + lending.secret }
   }
 
   cancelInvitation(id: string): boolean {
@@ -1766,7 +1822,13 @@ export class RemoteAccess {
       })()
       const start = async (server: Server, host: string, port: number, tls: boolean): Promise<void> => {
         server.on('upgrade', (request, socket, head) => {
-          const params = new URL(request.url ?? '/', 'http://local').searchParams
+          const url = new URL(request.url ?? '/', 'http://local')
+          if (url.pathname === lending.LENDING_PATH) {
+            socket.once('error', () => socket.destroy())
+            socket.end('HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\n\r\n')
+            return
+          }
+          const params = url.searchParams
           const admitted = this.admit(request, params)
           if (admitted === undefined) {
             // The caller may drop the socket while the refusal is being sent.
@@ -1868,6 +1930,7 @@ export class RemoteAccess {
     this.stopWatchingChats?.()
     for (const stop of this.stopAccount) stop()
     await this.stop()
+    await this.lendingPlugin.dispose()
   }
 
   /** Tell every device the stream is alive, and end sockets that stopped answering pings. */
@@ -2730,6 +2793,30 @@ export class RemoteAccess {
       return
     }
     const url = new URL(request.url ?? '/', 'http://local')
+    if (url.pathname === lending.LENDING_PATH) {
+      if (this.lendingListener === undefined) {
+        response.writeHead(404, { 'cache-control': 'no-store' }).end()
+        return
+      }
+      await this.lendingListener(request, response, () => {
+        const issuer = this.ctx.get('nodes')?.key?.thumbprint
+        if (!tls || issuer === undefined) return
+        return {
+          issuer,
+          offer: secret => {
+            const invitation = this.lendingInvitation
+            if (invitation !== undefined && invitation.id === this.invitations.current()?.id && sameSecret(invitation.secret, secret)) {
+              return invitation.offer
+            }
+          },
+          borrower: () => {
+            const device = this.named(request)
+            if (this.lendingBorrower(device)) return { id: device.id, key: device.key, offer: device.lendingOffer }
+          },
+        }
+      })
+      return
+    }
     if (request.method === 'POST' && url.pathname === TLS_DISCOVERY) {
       const key = this.ctx.get('nodes')?.key
       const nonce = url.searchParams.get('nonce')
@@ -2950,7 +3037,10 @@ export class RemoteAccess {
       device.nodeId = node.id
       device.key = node.key
       device.permission = node.permission
-      if (node.invitationId !== undefined) device.invitationId = node.invitationId
+      if (node.invitationId !== undefined) {
+        device.invitationId = node.invitationId
+        if (this.lendingInvitation?.id === node.invitationId) device.lendingOffer = this.lendingInvitation.offer
+      }
       device.proofRequired = true
       if (node.introduced === true) device.introduced = true
       if (node.tls || replaced.some(each => each.tlsRequired === true)) device.tlsRequired = true

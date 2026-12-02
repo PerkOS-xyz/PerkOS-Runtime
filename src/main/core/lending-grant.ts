@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
-import { LENDING_ACTIONS, type LendingAction, type LendingGrant, type LendingGrantDraft, type LendingGrantUpdate, type LendingGrantView, type LendingUsage } from '../../shared/contract'
+import { LENDING_ACTIONS, type LendingAction, type LendingGrant, type LendingGrantDraft, type LendingGrantUpdate, type LendingGrantView, type LendingLimits, type LendingUsage } from '../../shared/contract'
 import { signEnd, verifiesEnd } from './link-ended'
 import { signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
 import { readJson, writeJson } from './store'
@@ -42,33 +42,41 @@ function positive(value: unknown, name: string): number {
   return value
 }
 
+export function lendingLimits(value: unknown): LendingLimits {
+  const { until, taskLimit, tokenBudget, minuteBudget, concurrent, maxBundleBytes, maxPatchBytes, maxTaskMinutes } = fields(value)
+  if (typeof until !== 'number' || !Number.isFinite(new Date(until).getTime())) throw new Error('Choose a valid expiry.')
+  if (concurrent !== 1) throw new Error('A guest seat can run one task at a time.')
+  return {
+    until, taskLimit: positive(taskLimit, 'task limit'), tokenBudget: positive(tokenBudget, 'token budget'),
+    minuteBudget: positive(minuteBudget, 'minute budget'), concurrent: 1,
+    maxBundleBytes: positive(maxBundleBytes, 'bundle bytes'), maxPatchBytes: positive(maxPatchBytes, 'patch bytes'),
+    maxTaskMinutes: positive(maxTaskMinutes, 'minutes per task'),
+  }
+}
+
+export function lendingTerms(value: unknown): LendingGrantDraft['terms'] {
+  const { outputOwner, deletionPromise } = fields(value)
+  if (outputOwner !== 'borrower' && outputOwner !== 'lender') throw new Error('Choose who owns the output.')
+  return { outputOwner, deletionPromise: label(deletionPromise, 'deletion promise', 1200) }
+}
+
 export function lendingDraft(value: unknown): LendingGrantDraft {
   const { seat, may, limits, network, terms } = fields(value)
   const { id, modelRoute } = fields(seat)
-  const { until, taskLimit, tokenBudget, minuteBudget, concurrent, maxBundleBytes, maxPatchBytes, maxTaskMinutes } = fields(limits)
   const { egress } = fields(network)
-  const { outputOwner, deletionPromise } = fields(terms)
   if (!Array.isArray(may) || may.length === 0 || may.some(action => !LENDING_ACTIONS.includes(action))) {
     throw new Error('Choose which actions the borrower may use.')
   }
-  if (typeof until !== 'number' || !Number.isFinite(new Date(until).getTime())) throw new Error('Choose a valid expiry.')
-  if (concurrent !== 1) throw new Error('A guest seat can run one task at a time.')
   if (!Array.isArray(egress) || egress.length > 32
     || egress.some(host => typeof host !== 'string' || !/^[\w.-]+(?::\d{1,5})?$/.test(host) || host.length > 253)) {
     throw new Error('Enter up to 32 egress hostnames, with optional ports.')
   }
-  if (outputOwner !== 'borrower' && outputOwner !== 'lender') throw new Error('Choose who owns the output.')
   return {
     seat: { id: label(id, 'guest seat ID'), modelRoute: label(modelRoute, 'model route') },
     may: [...new Set<LendingAction>(may)],
-    limits: {
-      until, taskLimit: positive(taskLimit, 'task limit'), tokenBudget: positive(tokenBudget, 'token budget'),
-      minuteBudget: positive(minuteBudget, 'minute budget'), concurrent: 1,
-      maxBundleBytes: positive(maxBundleBytes, 'bundle bytes'), maxPatchBytes: positive(maxPatchBytes, 'patch bytes'),
-      maxTaskMinutes: positive(maxTaskMinutes, 'minutes per task'),
-    },
+    limits: lendingLimits(limits),
     network: { egress: [...new Set<string>(egress)] },
-    terms: { outputOwner, deletionPromise: label(deletionPromise, 'deletion promise', 1200) },
+    terms: lendingTerms(terms),
   }
 }
 
@@ -216,12 +224,14 @@ export class LendingGrants {
   }
 
   /** Check the lender's current record before acting on a grant. */
-  authorize(id: string, holder: string, action: LendingAction, now = Date.now()): LendingGrant {
+  authorize(id: string, holder: string, action: LendingAction | 'end', now = Date.now(), deskIssuer?: string): LendingGrant {
     const record = this.stored().find(each => each.direction === 'lent' && each.grant.id === id && each.grant.holder === holder)
-    if (record === undefined || grantEnd(record) !== undefined || record.grant.limits.until <= now || !record.grant.may.includes(action)) {
+    if (record === undefined || grantEnd(record) !== undefined || record.grant.limits.until <= now
+      || (deskIssuer !== undefined && record.grant.issuer !== deskIssuer)
+      || (action !== 'end' && !record.grant.may.includes(action))) {
       throw new Error('This lending grant does not allow the call.')
     }
-    if (action === 'submit' && budget(record) >= 1) throw new Error('This lending grant has used its budget.')
+    if ((deskIssuer !== undefined || action === 'submit') && budget(record) >= 1) throw new Error('This lending grant has used its budget.')
     return record.grant
   }
 

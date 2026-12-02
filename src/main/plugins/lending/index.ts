@@ -1,0 +1,110 @@
+import { createHash } from 'node:crypto'
+import type { IncomingMessage, ServerResponse } from 'node:http'
+import type { Context } from '@deepseek-ai/cordis'
+import { LENDING_ROUTE_NOTICE, type LendingDeskCalls, type LendingOffer } from '../../../shared/contract'
+import { objectOf } from '../../core/link-exchange'
+import { linkNetwork } from '../../core/link-requests'
+import { pinnedPost, PinnedLinkAgent } from '../../core/link-tls'
+import { signedBy, thumbprintOf, type NodeKey, type PublicJwk } from '../../core/node-key'
+import { DeskRefusal, type LendingDesk, type TaskMethod } from './desk'
+
+export const name = 'lending'
+export const LENDING_PATH = '/lend'
+export const LENDING_NOT_SUPPORTED = 'Lending is not supported by this computer.'
+const PROOF = 'perkos-lending-call-v1+jwt'
+const PROOF_HEADER = 'perkos-lending-proof'
+const MAX_CALL_BYTES = 128 * 1024
+
+const taskMethods: ReadonlySet<string> = new Set<TaskMethod>([
+  'lend.submit', 'lend.status', 'lend.events', 'lend.ask', 'lend.answer', 'lend.cancel', 'lend.result', 'lend.end',
+])
+
+const digest = (body: Buffer | string) => createHash('sha256').update(body).digest('base64url')
+
+type DeskPeer = { id: string; key: PublicJwk; offer?: LendingOffer }
+type DeskAccess = { issuer: string; offer(invitation: unknown): LendingOffer | undefined; borrower(): DeskPeer | undefined }
+export type DeskListener = (request: IncomingMessage, response: ServerResponse, access: () => DeskAccess | undefined) => Promise<void>
+
+export function apply(ctx: Context, { desk, register }: { desk: LendingDesk; register: (listen: DeskListener) => () => void }): void {
+  ctx.effect(() => register((request, response, access) => listenAtDesk(desk, request, response, access)))
+}
+
+async function listenAtDesk(desk: LendingDesk, request: IncomingMessage, response: ServerResponse, access: () => DeskAccess | undefined): Promise<void> {
+  const reply = (status: number, body: unknown): void => {
+    response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body))
+  }
+  if (request.method !== 'POST') return reply(405, { error: 'Use POST for the lending desk.' })
+
+  const chunks: Buffer[] = []
+  let length = 0
+  try {
+    for await (const chunk of request.iterator({ destroyOnReturn: false })) {
+      length += chunk.length
+      if (length > MAX_CALL_BYTES) {
+        response.setHeader('connection', 'close')
+        return reply(413, { error: 'The lending call is too large.' })
+      }
+      chunks.push(chunk)
+    }
+    const body = Buffer.concat(chunks)
+    let call: Record<string, unknown>
+    try { call = objectOf(JSON.parse(body.toString('utf8'))) } catch {
+      return reply(400, { error: 'Send a JSON lending call.' })
+    }
+    const { method } = call
+    if (typeof method !== 'string' || (method !== 'lend.offer' && method !== 'lend.request' && !taskMethods.has(method))) {
+      return reply(403, { error: 'This call is not available at the lending desk.' })
+    }
+    let args: Record<string, unknown>
+    try { args = objectOf(call.args) } catch {
+      return reply(400, { error: 'Send the lending call arguments as a JSON object.' })
+    }
+    const allowed = access()
+    if (allowed === undefined) return reply(403, { error: 'The lending desk needs an encrypted link.' })
+    if (method === 'lend.offer') {
+      const offer = allowed.offer(args.invitation)
+      if (offer === undefined || offer.limits.until <= Date.now()) return reply(403, { error: 'A current lending invitation is required.' })
+      return reply(200, { result: { ...offer, modelRouteNotice: LENDING_ROUTE_NOTICE } })
+    }
+    const peer = allowed.borrower()
+    const proof = peer === undefined ? undefined : signedBy(request.headers[PROOF_HEADER], peer.key, PROOF)
+    if (peer === undefined || proof?.aud !== allowed.issuer || proof.digest !== digest(body)
+      || typeof proof.at !== 'number' || !Number.isSafeInteger(proof.at) || Math.abs(Date.now() - proof.at) > 120_000) {
+      return reply(403, { error: 'A current signature from the linked borrower is required.' })
+    }
+    if (method === 'lend.request') {
+      if (peer.offer === undefined) return reply(403, { error: 'Join with a lending invitation before requesting a grant.' })
+      return reply(200, { result: desk.request(peer.id, peer.offer, args, linkNetwork(request.socket.remoteAddress ?? '')) })
+    }
+    return reply(200, { result: desk.call(method as TaskMethod, args, thumbprintOf(peer.key), allowed.issuer) })
+  } catch (error) {
+    if (response.destroyed) return
+    if (error instanceof DeskRefusal) return reply(403, { error: error.message })
+    reply(500, { error: 'The lending desk could not complete the call.' })
+  }
+}
+
+/** Call the desk on the existing link's encrypted address with the lender's pinned identity. */
+export async function callLendingDesk<M extends keyof LendingDeskCalls>(
+  link: { address: string; lender: PublicJwk; borrower?: { token: string; key: NodeKey } },
+  method: M, args: LendingDeskCalls[M]['args'],
+): Promise<LendingDeskCalls[M]['result']> {
+  const url = new URL(LENDING_PATH, link.address)
+  if (url.protocol !== 'https:') throw new Error('The lending desk needs an encrypted link.')
+  const agent = new PinnedLinkAgent(link.lender)
+  const body = JSON.stringify({ method, args })
+  const headers: Record<string, string> = { 'content-type': 'application/json' }
+  if (link.borrower !== undefined) {
+    headers.authorization = 'Bearer ' + link.borrower.token
+    headers[PROOF_HEADER] = link.borrower.key.sign(PROOF, { aud: thumbprintOf(link.lender), digest: digest(body), at: Date.now() })
+  }
+  try {
+    const answer = await pinnedPost(url, agent, headers, body)
+    if (answer.status === 404 || answer.status === 405) throw new Error(LENDING_NOT_SUPPORTED)
+    const message = objectOf(await answer.json())
+    if (!answer.ok) throw new Error(typeof message.error === 'string' ? message.error : 'The lending call failed.')
+    return message.result as LendingDeskCalls[M]['result']
+  } finally {
+    agent.destroy()
+  }
+}

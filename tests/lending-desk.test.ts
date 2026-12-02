@@ -1,0 +1,85 @@
+import { generateKeyPairSync } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { LENDING_ACTIONS, type LendingGrantDraft } from '../src/shared/contract'
+import { LendingGrants } from '../src/main/core/lending-grant'
+import { NodeKey } from '../src/main/core/node-key'
+import { LendingDesk } from '../src/main/plugins/lending/desk'
+
+const key = () => new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+let dir: string
+beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'perkos-desk-')) })
+afterEach(() => rmSync(dir, { recursive: true, force: true }))
+
+it('keeps a queued task and its claim across restarts and never queues a replay twice', () => {
+  const lender = key()
+  const borrower = key()
+  const draft: LendingGrantDraft = {
+    seat: { id: 'guest', modelRoute: 'builtin/local' }, may: [...LENDING_ACTIONS],
+    limits: { until: Date.now() + 60_000, taskLimit: 3, tokenBudget: 10, minuteBudget: 10, concurrent: 1,
+      maxBundleBytes: 60, maxPatchBytes: 100, maxTaskMinutes: 5 },
+    network: { egress: [] }, terms: { outputOwner: 'borrower', deletionPromise: 'Delete workspace.' },
+  }
+  const grants = new LendingGrants(join(dir, 'grants.json'), vi.fn())
+  const { id } = grants.issue(lender, borrower.jwk, 'Borrower', draft)
+  const desk = () => new LendingDesk(dir, grants, vi.fn())
+  const args = { grantId: id, taskId: 'task', counter: 1, text: 'Do the work.', acceptance: 'It passes.', files: ['src/main.ts'] }
+  const call = (method: Parameters<LendingDesk['call']>[0], fields: Record<string, unknown> = {}) =>
+    desk().call(method, { ...args, ...fields }, borrower.thumbprint, lender.thumbprint)
+
+  expect(() => call('lend.submit', { files: ['../secret'] })).toThrow('project-relative files')
+  expect(() => call('lend.submit', { files: ['x'.repeat(61)] })).toThrow('bundle limit')
+  expect(() => call('lend.submit', { files: undefined, bundleHash: '1'.repeat(64), bundleBytes: 61 })).toThrow('bundle limit')
+  expect(call('lend.submit', { files: undefined, bundleHash: '1'.repeat(64), bundleBytes: 60 })).toMatchObject({ state: 'queued' })
+  expect(() => call('lend.submit')).toThrow('no longer current')
+  expect(() => call('lend.submit', { taskId: 'another' })).toThrow('already has a queued or active task')
+  expect(call('lend.events')).toEqual([{ state: 'queued', at: expect.any(Number) }])
+
+  const next = { ...args, counter: 2 }
+  expect(call('lend.submit', next)).toMatchObject({ counter: 2 })
+  expect(() => call('lend.status')).toThrow('no longer current')
+  const question = desk().ask(next, 'Which directory?', lender.thumbprint)
+  expect(call('lend.status', next)).toMatchObject({ counter: 2, state: 'waiting for an answer' })
+  expect(call('lend.ask', next)).toEqual(question)
+  expect(() => call('lend.answer', { ...next, questionId: 'older' })).toThrow('no longer current')
+  const answer = { ...next, questionId: question.id, text: 'Use src.' }
+  expect(call('lend.answer', answer)).toMatchObject({ state: 'queued' })
+  expect(call('lend.answer', answer)).toMatchObject({ state: 'queued' })
+  expect(call('lend.ask', next)).toBeNull()
+  expect(desk().cancel(next, lender.thumbprint)).toMatchObject({ state: 'cancelled' })
+  expect(call('lend.cancel', next)).toMatchObject({ state: 'cancelled' })
+  expect(call('lend.submit', next)).toMatchObject({ state: 'cancelled' })
+  expect(call('lend.events', next)).toMatchObject([
+    { state: 'queued' }, { state: 'waiting for an answer' }, { state: 'queued' }, { state: 'cancelled' },
+  ])
+  expect(grants.list()[0]?.usage.tasks).toBe(0)
+  expect(call('lend.submit', { taskId: 'another' })).toMatchObject({ state: 'queued' })
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(draft.limits.until)
+  try {
+    expect(() => call('lend.status', next)).toThrow('does not allow')
+  } finally {
+    clock.mockRestore()
+  }
+})
+
+it('checks each task method against the specific actions in its grant', () => {
+  const lender = key()
+  const borrower = key()
+  const grants = new LendingGrants(join(dir, 'grants.json'), vi.fn())
+  const { id } = grants.issue(lender, borrower.jwk, 'Borrower', {
+    seat: { id: 'guest', modelRoute: 'builtin/local' }, may: ['submit'],
+    limits: { until: Date.now() + 60_000, taskLimit: 1, tokenBudget: 1, minuteBudget: 1, concurrent: 1,
+      maxBundleBytes: 50, maxPatchBytes: 50, maxTaskMinutes: 1 },
+    network: { egress: [] }, terms: { outputOwner: 'lender', deletionPromise: 'Delete at the end.' },
+  })
+  const desk = new LendingDesk(dir, grants, vi.fn())
+  const args = { grantId: id, taskId: 'task', counter: 1, text: 'Task', acceptance: 'Test', files: ['source'] }
+  desk.call('lend.submit', args, borrower.thumbprint, lender.thumbprint)
+  expect(() => desk.call('lend.submit', args, borrower.thumbprint, key().thumbprint)).toThrow('does not allow')
+  for (const method of ['lend.status', 'lend.events', 'lend.ask', 'lend.answer', 'lend.cancel', 'lend.result'] as const) {
+    expect(() => desk.call(method, args, borrower.thumbprint, lender.thumbprint), method).toThrow('does not allow')
+  }
+  expect(desk.call('lend.end', args, borrower.thumbprint, lender.thumbprint)).toEqual({ ended: true })
+})
