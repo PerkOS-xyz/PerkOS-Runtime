@@ -6,6 +6,7 @@ import type { StoredThemeTemplate, ThemeTemplate, ThemeTemplateImage } from '../
 import { TaskJournal, type Decision, type MergePath } from './task-journal'
 import { journalIdentity } from './run-journal'
 import { invalidReviewerVerdict } from '../../shared/review-exits'
+import { wasMerged } from '../../shared/leftover'
 import { reviewResult, reviewTiming, type VerdictMetadata } from './review-journal'
 import { isJournalEvent, type JournalEvent } from '../../shared/journal-events'
 import type {} from './log'
@@ -23,7 +24,7 @@ import { cycleId } from '../../shared/cycles'
 import { isDeepStrictEqual } from 'node:util'
 import { currentReviewApproval, resolveBoardColumn, type BoardColumn } from '../../shared/board-columns'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../../shared/board-events'
-import { readRuntimeIdentity } from '../../shared/model'
+import { concreteModel, readRuntimeIdentity } from '../../shared/model'
 import { buildAccessNotice } from '../../shared/command-status'
 import { createHash, randomUUID } from 'node:crypto'
 import { AsyncLocalStorage } from 'node:async_hooks'
@@ -399,6 +400,8 @@ interface ReviewIndex {
 }
 
 type ReviewerVerdicts = ReadonlyMap<string, { invalid: number; lastValid: number; reviewer: TaskReview }>
+type ReviewMissEvidence = { mainChecksFailed: true } | { fixTaskId: string }
+const REVIEW_MISS = 'review-miss'
 type BoardRepair = { entity: string; id: string; fields: Record<string, unknown> }
 
 const THEME_IMAGE_PART_SIZE = 48 * 1024 // Base64 characters, with room for the JSON wrapper.
@@ -473,6 +476,7 @@ export class Projects extends Service {
     ctx.on('oplog/changed', (scope, touched) => {
       const projectId = scopeProject(scope)
       if (projectId === undefined) return
+      if (!touched || touched.some(change => change.entity === REVIEW_MISS)) this.verdictCache = undefined
       const projectChanged = !touched || touched.some(change => change.entity === PROJECT && change.entityId === projectId)
       const cyclesChanged = !touched || touched.some(change => change.entity === 'cycle')
       if (projectChanged) this.projectSettings.delete(projectId)
@@ -2247,11 +2251,11 @@ export class Projects extends Service {
   }
 
   /**
-   * @param draft - the project, a name, and optionally what to do, a column, a priority and an agent.
+   * @param draft - the task to create, with the original task id when this is a fix.
    * @param sharedId - optional identity for a task that linked computers may create independently.
    * @returns the new task.
    */
-  createTask(draft: TaskDraft, by?: Initiator, sharedId?: string, routerStatus?: RouterStatus): Task {
+  createTask(draft: TaskDraft & { fixesTaskId?: string }, by?: Initiator, sharedId?: string, routerStatus?: RouterStatus): Task {
     const project = this.items.find(item => item.id === draft.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
     const columns = this.boardColumns(project.id)
@@ -2272,7 +2276,16 @@ export class Projects extends Service {
     const unassigned = (draft.agentId ?? '') === '' && draft.ownerNode === undefined
     const place = !columns && unassigned && this.router(project.id)?.moves === true
     const assignee = unassigned && !place ? {} : this.assign(project, draft.agentId ?? '', place ? this.ctx.nodes.self().id : draft.ownerNode, routerStatus)
-    this.ctx.oplog.write(projectScope(project.id), TASK, id, {
+    const fixed = draft.fixesTaskId !== undefined ? this.task(draft.fixesTaskId, project.id)
+      // Health gives a recurrence task a stable id derived from the previous fix it follows.
+      : sharedId !== undefined && draft.healthCause !== undefined ? this.board(project.id).find(task =>
+        task.healthCause === draft.healthCause && task.status === 'Done' &&
+        createHash('sha256').update(JSON.stringify(['health-follow-up', project.id, task.id])).digest('hex').slice(0, 32) === sharedId)
+      : undefined
+    const miss = fixed && fixed.completion?.kind !== 'closed-without-merge'
+      && (fixed.completion !== undefined || fixed.mergeRequest?.state === 'merged' || wasMerged(fixed))
+      ? this.reviewMissWrite(fixed, { fixTaskId: id }) : undefined
+    const fields = {
       cycleId: this.currentCycleId(project.id),
       allocation, code: allocation,
       name: cleanName(draft.name, 'task'),
@@ -2290,7 +2303,10 @@ export class Projects extends Service {
       createdAt: now,
       // Kept with the task on every computer that works on the project.
       ...(by === undefined ? {} : { createdBy: initiatorText(by) }),
-    })
+    }
+    const scope = projectScope(project.id)
+    if (miss) this.ctx.oplog.writeBatch(scope, [{ entity: TASK, id, fields }, miss])
+    else this.ctx.oplog.write(scope, TASK, id, fields)
     const created = this.task(id, project.id)!
     this.step(created, 'task.created', by)
     return created
@@ -2329,16 +2345,51 @@ export class Projects extends Service {
     return sorted.map(review => ({ ...review }))
   }
 
+  private reviewMissWrite(task: Task, evidence: ReviewMissEvidence): BoardRepair | undefined {
+    const reviews = this.reviewSummaryIndex(task.projectId).byTask.get(task.id)
+    const approvalId = task.reviewApproval?.reviewId
+    // A multipart approval completes with its last verdict. Use the same record after the workflow approval is cleared.
+    const review = reviews?.findLast(each => each.state === 'approved' && each.finishedAt !== undefined
+      && each.finishedAt === task.reviewedAt
+      && (approvalId === undefined || each.id === approvalId || each.part?.group === approvalId))
+      ?? reviews?.find(each => each.id === approvalId && each.state === 'approved' && each.finishedAt !== undefined)
+    if (!review) return undefined
+    const previous = this.ctx.oplog.get(projectScope(task.projectId), REVIEW_MISS, review.id)
+    if ('fixTaskId' in evidence ? typeof previous?.fixTaskId === 'string' : previous?.mainChecksFailed === true) return undefined
+    return { entity: REVIEW_MISS, id: review.id, fields: evidence }
+  }
+
+  recordReviewMainCheckFailure(task: Task): void {
+    const miss = this.reviewMissWrite(task, { mainChecksFailed: true })
+    if (miss) this.ctx.oplog.write(projectScope(task.projectId), miss.entity, miss.id, miss.fields)
+  }
+
+  reviewMisses(projectId: string) {
+    const { records } = this.reviewIndex(projectId)
+    return this.ctx.oplog.list(projectScope(projectId), REVIEW_MISS).flatMap(({ id, fields }) => {
+      const review = records.get(id)?.summary
+      if (review?.state !== 'approved' || review.finishedAt === undefined) return []
+      const mainChecksFailed = fields.mainChecksFailed === true
+      const fixTaskId = text(fields.fixTaskId)
+      if (!mainChecksFailed && fixTaskId === undefined) return []
+      const { agentId, agentName, nodeId, nodeName } = review
+      return [{ reviewId: id, taskId: review.taskId, mainChecksFailed, fixTaskId,
+        reviewer: { agentId, agentName, nodeId, nodeName, model: concreteModel(review.observedRuntime?.model, review.runtime) } }]
+    })
+  }
+
   reviewerVerdicts(projectIds?: string[]): ReviewerVerdicts {
-    const snapshots = (projectIds ?? this.items.map(project => project.id)).map(id => this.reviewSummaryIndex(id).sorted)
+    const projects = projectIds ?? this.items.map(project => project.id)
+    const snapshots = projects.map(id => this.reviewSummaryIndex(id).sorted)
     const cached = projectIds === undefined ? this.verdictCache : undefined
     if (cached?.snapshots.length === snapshots.length && snapshots.every((snapshot, i) => snapshot === cached.snapshots[i])) return cached.history
+    const missed = new Map(projects.map(id => [id, new Set(this.reviewMisses(id).map(miss => miss.reviewId))]))
     const history = new Map<string, { invalid: number; lastValid: number; reviewer: TaskReview }>()
     const finished = snapshots.flat()
       .filter(review => review.finishedAt !== undefined)
       .sort((a, b) => a.finishedAt! - b.finishedAt! || a.createdAt - b.createdAt || a.id.localeCompare(b.id))
     for (const review of finished) {
-      const invalid = invalidReviewerVerdict(review)
+      const invalid = invalidReviewerVerdict(review) || missed.get(review.projectId)?.has(review.id) === true
       const valid = review.state === 'approved' || review.state === 'sent back' || review.state === 'asked the person'
       if (!invalid && !valid) continue
       const id = review.nodeId + ':' + review.agentId

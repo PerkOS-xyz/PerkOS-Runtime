@@ -484,17 +484,28 @@ it('parks a checked merge-train follower at the turn and lets it land after the 
 })
 
 it.each([
-  'matching tree',
-  'matching tree and a stale GitHub ref',
-  'matching tree after two stale reads from both refs',
-  'matching tree with both refs still stale after all retries',
-  'different tree',
-  'different tree with a failing check',
-  'different tree after person approval',
-  'different tree with both refs still stale after all retries',
-])('verifies main after a single merge with a %s', async scenario => {
-  const moved = scenario.startsWith('different tree')
-  const fails = scenario === 'different tree with a failing check'
+  ['matching tree', undefined],
+  ['matching tree and a stale GitHub ref', undefined],
+  ['matching tree after two stale reads from both refs', undefined],
+  ['matching tree with both refs still stale after all retries', undefined],
+  ['different tree', 'passed'],
+  ['different tree with a failing check', 'failed'],
+  ['different tree after person approval', 'passed'],
+  ['different tree with both refs still stale after all retries', 'passed'],
+  ['different tree with no configured checks', 'not-configured'],
+  ['different tree with a cancelled recheck', 'cancelled'],
+  ['different tree with skipped setup', 'setup-skipped'],
+  ['different tree with unreadable check settings', 'unavailable'],
+  ['different tree with a check that could not start', 'unavailable'],
+  ['different tree with a missing executable', 'unavailable'],
+  ['different tree with a check terminated without an exit code', 'unavailable'],
+] as const)('verifies main after a single merge with a %s', async (scenario, mainStatus) => {
+  const moved = mainStatus !== undefined
+  const fails = mainStatus === 'failed'
+  const skipsSetup = mainStatus === 'setup-skipped'
+  const startupError = scenario.includes('could not start')
+  const missingExecutable = scenario.includes('missing executable')
+  const terminated = scenario.includes('without an exit code')
   const personApproved = scenario === 'different tree after person approval'
   const staleReads = scenario.includes('all retries') ? Infinity : scenario.includes('two stale reads') ? 2 : 0
   const checkedBase = base
@@ -506,10 +517,14 @@ it.each([
     response = (route, value) => route.endsWith('/pulls/1') ? { ...value, mergeable: true } : value
   }
   const commandOnMain = `node -e "process.exit(${fails ? 1 : 0})" -- main`
+  const configOnMain = scenario.includes('unreadable') ? '{' : JSON.stringify({
+    checks: mainStatus === 'not-configured' ? [] : [commandOnMain],
+    ...(skipsSetup && { setup: 'node prepare.cjs' }),
+  })
   let postMergeReads = 0
   const host = vi.fn(async (args: string[]) => {
     // Another merge lands after the last pre-merge read of main.
-    if (moved && args.includes('PUT')) advance('perkos.json', JSON.stringify({ checks: [commandOnMain] }))
+    if (moved && args.includes('PUT')) advance('perkos.json', configOnMain)
     if (merged && args[1]?.endsWith('/git/ref/heads/main')) {
       postMergeReads += 1
       if (postMergeReads <= staleReads || scenario.includes('stale GitHub ref')) return JSON.stringify({ object: { sha: checkedBase } })
@@ -528,12 +543,20 @@ it.each([
   vi.spyOn(shell, 'runShell').mockImplementation(async ({ cwd, command }) => {
     if (merged) expect(holdingTurn).toBe(false)
     runs.push({ head: sh(cwd, 'rev-parse', 'HEAD'), tree: sh(cwd, 'write-tree'), command, afterMerge: merged })
+    if (merged && startupError) return { code: 127, signal: null, timedOut: false, output: 'tsc: command not found' }
+    if (merged && missingExecutable) return { code: 127, signal: null, timedOut: false, output: 'sh: task-check: not found' }
+    if (merged && terminated) return { code: null, signal: 'SIGTERM', timedOut: false, output: '' }
     return { code: merged && fails ? 1 : 0, signal: null, timedOut: false, output: '' }
   })
-  const reusedChecks = vi.fn()
+  const stop = new AbortController()
+  const reusedChecks = vi.fn((note: string) => {
+    if (mainStatus === 'cancelled' && note === 'Merged, not the checked code.') stop.abort()
+  })
   const checksMerged = vi.fn()
+  const mainChecked = vi.fn()
   const notice = await mergeReviewedTask(repo, project, task, review, 'owner', host, approved, task.approvedHead, {
-    ...options, reusedChecks, checksMerged,
+    ...options, reusedChecks, checksMerged, mainChecked, checkTurn: { code: task.id, signal: stop.signal },
+    ...(skipsSetup && { currentProject: () => merged ? { ...project, access: 'ask' } : project }),
     runAttempt: async finish => {
       holdingTurn = true
       try { return await finish() } finally { holdingTurn = false }
@@ -546,22 +569,25 @@ it.each([
   expect(postMergeReads).toBe(1 + retries)
   expect(pauses).toEqual(Array(retries).fill(2_000))
   expect(host.mock.calls.at(-1)?.[0]).toContain('repos/a/b/git/ref/heads/main')
+  const ranOnMain = mainStatus === 'passed' || fails || startupError || missingExecutable || terminated
   expect(runs).toEqual([
     { head: checkedBase, tree: checkedTree, command: 'node -e "process.exit(0)"', afterMerge: false },
-    ...(moved ? [{ head: main, tree: mainTree, command: commandOnMain, afterMerge: true }] : []),
+    ...(ranOnMain ? [{ head: main, tree: mainTree, command: commandOnMain, afterMerge: true }] : []),
   ])
   const success = "Merged by PerkOS Runtime after Reviewer's review"
   if (moved) {
     expect(mainTree).not.toBe(checkedTree)
     expect(notice).toBe(`${success}\n\nMerged, not the checked code.`)
     const warning = 'Merged, not the checked code.' + (personApproved ? ' GitHub reported no checks.' : '')
-    expect(reusedChecks).toHaveBeenLastCalledWith(`${warning}\nChecks on main ${fails ? 'did not pass' : 'passed'}.`)
+    expect(reusedChecks).toHaveBeenLastCalledWith(`${warning}\nChecks on main ${mainStatus === 'passed' ? 'passed' : 'did not pass'}.`)
+    expect(mainChecked).toHaveBeenCalledExactlyOnceWith(mainStatus === 'passed' ? { status: mainStatus, count: 1 } : { status: mainStatus })
   } else {
     expect(mainTree).toBe(checkedTree)
     expect(notice).toBe(success)
     expect(reusedChecks.mock.calls.flat().filter(Boolean)).toEqual([])
+    expect(mainChecked).not.toHaveBeenCalled()
   }
-  if (fails) expect(checksMerged).not.toHaveBeenCalled()
+  if (moved && mainStatus !== 'passed') expect(checksMerged).not.toHaveBeenCalled()
   else expect(checksMerged).toHaveBeenCalledExactlyOnceWith(1)
   expect(sh(repo, 'worktree', 'list')).not.toContain('perkos-base-recheck-')
 })

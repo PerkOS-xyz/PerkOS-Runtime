@@ -84,7 +84,7 @@ import { BUILD_MOVE, PROJECT, projectScope, readBuildMove, readTaskFiles, readTa
 import { buildReferences, missingBuildReferences, prerequisiteProducer } from './sparky-references'
 import { peerAgents } from './sparky-proposals'
 import { PAUSED } from './brakes'
-import { blockedSensitivePath, CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, fetchMergeBase, GithubMergeLimited, githubMergeLimit, mergeGithubRequest, mergeTestCount, MERGE_CHECK_RETRY_STOPPED, type MergeAttempt, type MergeOptions, type PeerMergeProof, peerMergeNotes, peerMergeProof, recheckMergeBase, requireGithubChecks, mergeReviewedTask, NOTHING_TO_MERGE, restoreGithubMergeLimit, reviewedTree, TEST_REDUCTION_NOTICE, warmChecks } from './reviewer-merge'
+import { blockedSensitivePath, CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, fetchMergeBase, GithubMergeLimited, githubMergeLimit, mergeGithubRequest, mergeTestCount, MERGE_CHECK_RETRY_STOPPED, type MainCheckResult, type MergeAttempt, type MergeOptions, type PeerMergeProof, peerMergeNotes, peerMergeProof, recheckMergeBase, requireGithubChecks, mergeReviewedTask, NOTHING_TO_MERGE, restoreGithubMergeLimit, reviewedTree, TEST_REDUCTION_NOTICE, warmChecks } from './reviewer-merge'
 import { inspectSensitivePath, readSensitiveBlob, sensitiveMergePath } from './merge-sensitive'
 import { closeEmptyPullRequest, githubPullRequests, PullRequestPublishError, type PullRequests, shipTask } from './ship'
 import { githubFix, isPullRequestHandoff, PULL_REQUEST_OPENED, pullRequestFailure, pullRequestNotice, pullRequestRetryNotice, type PullRequestDiagnosis } from './pull-request-retry'
@@ -2920,7 +2920,7 @@ export class Work extends Service {
         const lastClosed = repairs.filter(candidate => candidate.status === 'Done')
           .sort((a, b) => (b.statusAt ?? 0) - (a.statusAt ?? 0) || a.id.localeCompare(b.id))[0]
         const repair = repairs.find(candidate => candidate.status !== 'Done') ?? this.ctx.projects.createTask({
-          projectId: task.projectId, priority: 'High', healthCause: cause,
+          projectId: task.projectId, priority: 'High', healthCause: cause, fixesTaskId: lastClosed?.id,
           name: 'Fix an unhandled merge check error on main',
           prompt: 'Merge checks reported this unhandled error in ' + file + ': ' + error
             + '\nReproduce it on main, fix the cause and add regression coverage.',
@@ -4208,6 +4208,7 @@ export class Work extends Service {
             ...options,
             sensitivePaths: Array.isArray(request.sensitiveApprovals) ? request.sensitiveApprovals : [],
             reusedChecks: note => { mergeCheckReuse = note },
+            mainChecked: result => this.recordPostMergeCheckFailure(task, result),
             turnOverruns: value => { mergeTurnOverruns = value },
             checkTurn: options.checkTurn && {
               ...options.checkTurn,
@@ -4492,6 +4493,12 @@ export class Work extends Service {
     return this.mergeHistory(task, 'reviewer', { ...mergeJournal(task), reviewId: review.id, by: REVIEWER })
   }
 
+  private recordPostMergeCheckFailure(task: Task, result: MainCheckResult): void {
+    if (result.status === 'failed' && !this.gone()) {
+      this.ctx.projects.recordReviewMainCheckFailure(task)
+    }
+  }
+
   /** The reviewer's merge of a task this computer owns; the notice it ends with is recorded on the task. */
   private async reviewerMerge(project: Project, shipped: Task, record: TaskReview, history = this.reviewerMergeHistory(shipped, record), idle = false): Promise<string | undefined> {
     if (shipped.pr && await this.checkEmptyApproval(shipped, shipped.pr)) return undefined
@@ -4526,6 +4533,7 @@ export class Work extends Service {
           return delay(wait, undefined, { signal: options.checkTurn?.signal })
         },
         reusedChecks: note => { mergeCheckReuse = note },
+        mainChecked: result => this.recordPostMergeCheckFailure(shipped, result),
         turnOverruns: value => { mergeTurnOverruns = value },
         attemptFinished: attempt => {
           history.attemptFinished(attempt)
