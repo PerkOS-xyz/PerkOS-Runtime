@@ -1723,6 +1723,7 @@ export interface LinkPermission extends LinkPermissionDraft {
 }
 
 export const LENDING_ACTIONS = ['submit', 'status', 'events', 'ask', 'cancel', 'result'] as const
+export const LENDING_ROUTE_NOTICE = 'A vendor’s terms may restrict using a personal subscription to serve other people.'
 export type LendingAction = typeof LENDING_ACTIONS[number]
 
 export interface LendingGrantDraft {
@@ -1740,6 +1741,56 @@ export interface LendingGrantDraft {
   }
   network: { egress: string[] }
   terms: { outputOwner: 'borrower' | 'lender'; deletionPromise: string }
+}
+
+export type LendingLimits = LendingGrantDraft['limits']
+
+export interface LendingOffer {
+  agent: { name: string; role: string }
+  modelRoute: string
+  limits: LendingLimits
+  terms: LendingGrantDraft['terms']
+}
+
+export interface LendingRequest {
+  purpose: string
+  projectName: string
+  expectedTasks: number
+  limits: LendingLimits
+}
+
+export interface LendingRequestView extends LendingRequest {
+  deviceId: string
+  borrower: string
+  network: LinkRequest['network']
+  offer: LendingOffer
+}
+
+export interface LendingTaskRef {
+  grantId: string
+  taskId: string
+  counter: number
+}
+
+export type LendingSubmission = LendingTaskRef & { text: string; acceptance: string; notes?: string } &
+  ({ bundleHash: string; bundleBytes: number } | { files: string[] })
+
+export type LendingTaskState = 'queued' | 'running' | 'waiting for an answer' | 'done' | 'failed' | 'cancelled' | 'rejected'
+export type LendingTaskStatus = LendingTaskRef & { state: LendingTaskState; renewedAt?: number }
+export type LendingQuestion = { id: string; text: string }
+export type LendingTaskEvent = { state: LendingTaskState; at: number }
+
+export interface LendingDeskCalls {
+  'lend.offer': { args: { invitation: string }; result: LendingOffer & { modelRouteNotice: string } }
+  'lend.request': { args: LendingRequest; result: { received: true } }
+  'lend.submit': { args: LendingSubmission; result: LendingTaskStatus }
+  'lend.status': { args: LendingTaskRef; result: LendingTaskStatus }
+  'lend.events': { args: LendingTaskRef; result: LendingTaskEvent[] }
+  'lend.ask': { args: LendingTaskRef; result: LendingQuestion | null }
+  'lend.answer': { args: LendingTaskRef & { questionId: string; text: string }; result: LendingTaskStatus }
+  'lend.cancel': { args: LendingTaskRef; result: LendingTaskStatus }
+  'lend.result': { args: LendingTaskRef; result: 'not built yet' }
+  'lend.end': { args: { grantId: string }; result: { ended: true } }
 }
 
 export interface LendingGrant extends LendingGrantDraft {
@@ -1923,6 +1974,8 @@ export interface RemoteStatus {
   devices: DeviceView[]
   /** Signed grants kept on this computer, visible at its own window. */
   lendingGrants?: LendingGrantView[]
+  /** Pending requests, visible only in this computer's own window. */
+  lendingRequests?: LendingRequestView[]
   /** Why other devices cannot reach it, when they cannot. */
   problem?: string
 }
@@ -2576,7 +2629,7 @@ export interface PerkosApi {
   /** Other devices (the person's phone, another computer) reaching this computer's agents. Only this computer can change it. */
   remote: {
     status(): Promise<RemoteStatus>
-    inviteForLending(address: string): Promise<void>
+    inviteForLending(address: string, offer?: LendingOffer): Promise<void>
     issueLendingGrant(deviceId: string, draft: LendingGrantDraft): Promise<void>
     endLendingGrant(grantId: string): Promise<void>
     setReach(reach: RemoteReach): Promise<RemoteStatus>

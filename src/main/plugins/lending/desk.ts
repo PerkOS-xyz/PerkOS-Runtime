@@ -1,0 +1,210 @@
+import { createHash, randomUUID } from 'node:crypto'
+import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
+import type {
+  LendingAction, LendingDeskCalls, LendingLimits, LendingOffer, LendingQuestion, LendingRequest, LinkRequest,
+  LendingTaskEvent, LendingTaskRef, LendingTaskStatus,
+} from '../../../shared/contract'
+import { lendingLimits, lendingTerms, type LendingGrants } from '../../core/lending-grant'
+import { objectOf } from '../../core/link-exchange'
+import { readJson, writeJson } from '../../core/store'
+
+export class DeskRefusal extends Error {}
+
+type Work = { text: string; acceptance: string; notes?: string } &
+  ({ bundleHash: string; bundleBytes: number } | { files: string[] })
+type Task = LendingTaskRef & {
+  digest: string
+  work?: Work
+  events: LendingTaskEvent[]
+  question?: LendingQuestion & { answer?: string }
+}
+type SavedRequest = LendingRequest & { at: number; network: LinkRequest['network'] }
+
+const stateOf = (task: Task) => task.events[task.events.length - 1]!.state
+const active = (task: Task) => ['queued', 'running', 'waiting for an answer'].includes(stateOf(task))
+const identifier = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,100}$/.test(value)
+const whole = (value: unknown, minimum: number): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum
+
+function text(value: unknown, field: string, max: number, multiline = false): string {
+  if (typeof value !== 'string' || value.trim() === '' || value.length > max
+    || (multiline ? /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value) : /[\p{Cc}\p{Cf}]/u.test(value))) {
+    throw new DeskRefusal('Enter valid ' + field + '.')
+  }
+  return value
+}
+
+export function lendingOffer(value: unknown): LendingOffer {
+  const { agent, modelRoute, limits, terms } = objectOf(value)
+  const { name, role } = objectOf(agent)
+  const offer = {
+    agent: { name: text(name, 'agent name', 200), role: text(role, 'agent role', 200) },
+    modelRoute: text(modelRoute, 'model route', 200).trim(), limits: lendingLimits(limits), terms: lendingTerms(terms),
+  }
+  if (offer.limits.until <= Date.now()) throw new DeskRefusal('Choose an expiry in the future.')
+  return offer
+}
+
+export function fitsLimits(limits: LendingLimits, ceiling: LendingLimits): boolean {
+  return (Object.keys(ceiling) as Array<keyof LendingLimits>).every(field => limits[field] <= ceiling[field])
+}
+
+function submission(args: Record<string, unknown>, maxBytes: number): Work {
+  const { files, bundleHash, bundleBytes } = args
+  const details = {
+    text: text(args.text, 'task text', 32_000, true),
+    acceptance: text(args.acceptance, 'acceptance', 16_000, true),
+    ...(args.notes === undefined || args.notes === '' ? {} : { notes: text(args.notes, 'notes', 16_000, true) }),
+  }
+  if (Array.isArray(files) && files.length > 0 && files.length <= 500 && bundleHash === undefined && bundleBytes === undefined
+    && files.every(path => typeof path === 'string' && path.length <= 512 && !/[:\\\p{Cc}\p{Cf}]/u.test(path)
+      && path.split('/').every(part => part !== '' && part !== '.' && part !== '..'))) {
+    if (Buffer.byteLength(JSON.stringify(files)) > maxBytes) throw new DeskRefusal('The file list exceeds the grant’s bundle limit.')
+    return { ...details, files }
+  }
+  if (files !== undefined || typeof bundleHash !== 'string' || !/^[a-f\d]{64}$/.test(bundleHash) || !whole(bundleBytes, 1)) {
+    throw new DeskRefusal('Send a SHA-256 bundle hash and its size, or a list of project-relative files.')
+  }
+  if (bundleBytes > maxBytes) throw new DeskRefusal('The bundle exceeds the grant’s bundle limit.')
+  return { ...details, bundleHash, bundleBytes }
+}
+
+export type TaskMethod = Exclude<keyof LendingDeskCalls, 'lend.offer' | 'lend.request'>
+
+export class LendingDesk {
+  constructor(private readonly dir: string, private readonly grants: LendingGrants, private readonly changed: () => void) {}
+
+  requestFor(deviceId: string): SavedRequest | undefined {
+    return readJson(join(this.dir, 'request-' + deviceId + '.json'), undefined) as SavedRequest | undefined
+  }
+
+  request(deviceId: string, offer: LendingOffer, args: Record<string, unknown>, network: LinkRequest['network']): { received: true } {
+    const { purpose, projectName, expectedTasks, limits } = args
+    let wanted: LendingLimits
+    try { wanted = lendingLimits(limits) } catch (error) {
+      throw new DeskRefusal((error as Error).message)
+    }
+    if (!whole(expectedTasks, 1) || expectedTasks > wanted.taskLimit || !fitsLimits(wanted, offer.limits) || wanted.until <= Date.now()) {
+      throw new DeskRefusal('The request must fit the offered limits.')
+    }
+    const request = { purpose: text(purpose, 'purpose', 2000, true), projectName: text(projectName, 'project name', 200), expectedTasks, limits: wanted }
+    const previous = this.requestFor(deviceId)
+    if (previous === undefined) {
+      writeJson(join(this.dir, 'request-' + deviceId + '.json'), { ...request, at: Date.now(), network })
+      this.changed()
+    } else {
+      const { at: _at, network: _network, ...body } = previous
+      if (!isDeepStrictEqual(body, request)) throw new DeskRefusal('This invitation already has a lending request.')
+    }
+    return { received: true }
+  }
+
+  private file(grantId: string): string { return join(this.dir, 'tasks-' + grantId + '.json') }
+
+  private tasks(grantId: string): Task[] { return readJson(this.file(grantId), []) as Task[] }
+
+  private task(tasks: Task[], { taskId, counter }: LendingTaskRef): Task {
+    const task = tasks.find(each => each.taskId === taskId)
+    if (task === undefined || task.counter !== counter) throw new DeskRefusal('The task or its claim is no longer current.')
+    return task
+  }
+
+  private save(tasks: Task[], task: Task): void {
+    writeJson(this.file(task.grantId), [...tasks.filter(each => each.taskId !== task.taskId), task])
+  }
+
+  private status(task: Task): LendingTaskStatus {
+    const { grantId, taskId, counter } = task
+    return { grantId, taskId, counter, state: stateOf(task), ...(active(task) ? { renewedAt: Date.now() } : {}) }
+  }
+
+  private cancelTask(tasks: Task[], task: Task): LendingTaskStatus {
+    if (active(task)) {
+      task.events.push({ state: 'cancelled', at: Date.now() })
+      delete task.work
+      delete task.question
+      this.save(tasks, task)
+    }
+    return this.status(task)
+  }
+
+  /** The lender can cancel a task it currently holds. */
+  cancel(ref: LendingTaskRef, issuer: string): LendingTaskStatus {
+    const record = this.grants.list().find(each => each.direction === 'lent' && each.grant.id === ref.grantId
+      && each.grant.issuer === issuer)
+    if (record === undefined || record.endedAt !== undefined || record.grant.limits.until <= Date.now()) {
+      throw new DeskRefusal('This lending grant does not allow the call.')
+    }
+    const tasks = this.tasks(ref.grantId)
+    return this.cancelTask(tasks, this.task(tasks, ref))
+  }
+
+  /** The seat posts questions locally. The borrower can read and answer only the current question. */
+  ask(ref: LendingTaskRef, question: string, issuer: string): LendingQuestion {
+    const record = this.grants.list().find(each => each.direction === 'lent' && each.grant.id === ref.grantId)
+    if (record === undefined) throw new DeskRefusal('This lending grant does not allow the call.')
+    this.authorize(ref.grantId, record.grant.holder, 'ask', issuer)
+    const tasks = this.tasks(ref.grantId)
+    const task = this.task(tasks, ref)
+    if (!active(task) || stateOf(task) === 'waiting for an answer') throw new DeskRefusal('This task cannot take a new question.')
+    const pending = { id: randomUUID(), text: text(question, 'question', 4000, true) }
+    task.question = pending
+    task.events.push({ state: 'waiting for an answer', at: Date.now() })
+    this.save(tasks, task)
+    return pending
+  }
+
+  private authorize(grantId: string, holder: string, action: LendingAction | 'end', issuer: string) {
+    try { return this.grants.authorize(grantId, holder, action, Date.now(), issuer) }
+    catch (error) { throw new DeskRefusal((error as Error).message) }
+  }
+
+  call(method: TaskMethod, args: Record<string, unknown>, holder: string, issuer: string): unknown {
+    const { grantId, taskId, counter } = args
+    if (typeof grantId !== 'string' || !/^[a-f\d-]{36}$/.test(grantId)) throw new DeskRefusal('A lending grant is required.')
+    const action = method === 'lend.answer' ? 'ask' : method.slice(5) as LendingAction | 'end'
+    const grant = this.authorize(grantId, holder, action, issuer)
+    if (method === 'lend.end') {
+      this.grants.end(grantId)
+      return { ended: true }
+    }
+    if (!identifier(taskId) || !whole(counter, 0)) throw new DeskRefusal('A task ID and claim counter are required.')
+    const tasks = this.tasks(grantId)
+    if (method === 'lend.submit') return this.submit(tasks, { grantId, taskId, counter }, submission(args, grant.limits.maxBundleBytes))
+    const task = this.task(tasks, { grantId, taskId, counter })
+    const methods: Record<Exclude<TaskMethod, 'lend.submit' | 'lend.end'>, () => unknown> = {
+      'lend.status': () => this.status(task),
+      'lend.events': () => task.events,
+      'lend.ask': () => stateOf(task) === 'waiting for an answer' ? task.question : null,
+      'lend.answer': () => {
+        const answer = text(args.text, 'answer', 4000, true)
+        if (task.question === undefined || task.question.id !== args.questionId) throw new DeskRefusal('The question is no longer current.')
+        if (stateOf(task) === 'waiting for an answer') {
+          task.question.answer = answer
+          task.events.push({ state: task.events[task.events.length - 2]!.state, at: Date.now() })
+          this.save(tasks, task)
+        } else if (task.question.answer !== answer) throw new DeskRefusal('The question is no longer current.')
+        return this.status(task)
+      },
+      'lend.cancel': () => this.cancelTask(tasks, task),
+      'lend.result': () => 'not built yet',
+    }
+    return methods[method]()
+  }
+
+  private submit(tasks: Task[], ref: LendingTaskRef, work: Work): LendingTaskStatus {
+    const digest = createHash('sha256').update(JSON.stringify(work)).digest('base64url')
+    const old = tasks.find(task => task.taskId === ref.taskId)
+    if (old !== undefined && ref.counter <= old.counter) {
+      if (ref.counter === old.counter && digest === old.digest) return this.status(old)
+      throw new DeskRefusal('The task or its claim is no longer current.')
+    }
+    if (tasks.some(task => task.taskId !== ref.taskId && active(task))) throw new DeskRefusal('This grant already has a queued or active task.')
+    // Keep cancelled task IDs so a replay cannot reopen them. Bound the retained history per grant.
+    if (old === undefined && tasks.length >= 1024) throw new DeskRefusal('This grant has reached its task history limit.')
+    const task: Task = { ...ref, digest, work, events: [{ state: 'queued', at: Date.now() }] }
+    this.save(tasks, task)
+    return this.status(task)
+  }
+}

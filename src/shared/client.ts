@@ -278,8 +278,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     remote: {
       status: () => call('remote.status'),
-      inviteForLending: address => call('remote.inviteForLending', address),
-      issueLendingGrant: (deviceId, draft) => call('remote.issueLendingGrant', deviceId, draft),
+      inviteForLending: (address, offer) => call('remote.inviteForLending', address, offer),
+      issueLendingGrant: (deviceId, draft) => call('lend.grant', deviceId, draft),
       endLendingGrant: grantId => call('remote.endLendingGrant', grantId),
       setReach: reach => call('remote.setReach', reach),
       enable: () => call('remote.enable'),
