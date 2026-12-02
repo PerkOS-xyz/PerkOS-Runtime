@@ -50,6 +50,7 @@ import type {} from './core/account'
 import type {} from './core/listeners'
 import type {} from './core/listener-webhook'
 import type {} from './core/knowledge-sync'
+import { KNOWLEDGE_LABELS_VERSION, readSyncLabel } from './core/knowledge/sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
 import { SparkyDesk } from './core/sparky-desk'
@@ -2122,28 +2123,34 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     // Knowledge sync: only a linked computer (or this computer's own window) may, never a paired phone.
     'knowledge.sync.hello': () => {
       linkedOnly()
-      return { id: ctx.nodes.self().id, links: ctx.nodes.list().map(node => node.id) }
+      return { id: ctx.nodes.self().id, links: ctx.nodes.list().map(node => node.id), privacyLabels: KNOWLEDGE_LABELS_VERSION }
     },
-    'knowledge.sync.entries': scopeId => {
+    'knowledge.sync.entries': (scopeId, privacyLabels) => {
       linkedOnly()
-      return ctx.knowledge.syncEntries(text(scopeId, 'scope')).entries
+      const withLabels = privacyLabels === KNOWLEDGE_LABELS_VERSION
+      const { entries, scopeLabel } = ctx.knowledge.syncEntries(text(scopeId, 'scope'), withLabels)
+      return withLabels ? { entries, scopeLabel } : entries
     },
-    'knowledge.sync.read': (scopeId, ids) => {
+    'knowledge.sync.read': (scopeId, ids, privacyLabels) => {
       linkedOnly()
-      return ctx.knowledge.syncRead(text(scopeId, 'scope'), Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [])
+      return ctx.knowledge.syncRead(text(scopeId, 'scope'), Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string') : [],
+        privacyLabels === KNOWLEDGE_LABELS_VERSION)
     },
-    'knowledge.sync.apply': (scopeId, changes) => {
+    'knowledge.sync.apply': (scopeId, changes, privacyLabels, scopeLabel) => {
       linkedOnly()
       const peer = host.peer
       if (peer === undefined) throw new Error('Only a linked computer can send synced notes.')
       const name = ctx.nodes.list().find(node => node.id === peer)?.name
+      const labels = privacyLabels === KNOWLEDGE_LABELS_VERSION ? { scopeLabel: readSyncLabel(scopeLabel) } : undefined
       ctx.knowledge.syncApply(text(scopeId, 'scope'), (Array.isArray(changes) ? changes : []).flatMap(change => {
         const id = field(change, 'id')
         if (typeof id !== 'string') return []
         const path = field(change, 'path')
         const content = field(change, 'content')
-        return [{ id, ...(typeof path === 'string' ? { path } : {}), ...(typeof content === 'string' ? { content } : {}), ...(field(change, 'deleted') === true ? { deleted: true } : {}) }]
-      }), { id: peer, ...(name === undefined ? {} : { name }) })
+        const noteLabel = labels === undefined ? undefined : readSyncLabel(field(change, 'noteLabel'))
+        return [{ id, ...(typeof path === 'string' ? { path } : {}), ...(typeof content === 'string' ? { content } : {}),
+          ...(field(change, 'deleted') === true ? { deleted: true } : {}), ...(noteLabel === undefined ? {} : { noteLabel }) }]
+      }), { id: peer, ...(name === undefined ? {} : { name }) }, labels)
     },
     'knowledge.sync.now': async () => {
       linkedOnly()

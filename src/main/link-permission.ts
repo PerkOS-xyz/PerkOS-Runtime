@@ -294,7 +294,9 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
     const { id, name } = result as { id: string; name: string }
     return { id, name, ...versionForLink(result as ComputerVersion, true) }
   })
-  if (method === 'knowledge.sync.hello') return allow(true, allResources ? undefined : result => ({ id: field(result, 'id'), links: [] }))
+  if (method === 'knowledge.sync.hello') return allow(true, allResources ? undefined : result => ({
+    id: field(result, 'id'), links: [], privacyLabels: field(result, 'privacyLabels'),
+  }))
   if (method.startsWith('knowledge.sync.') && syncReads.has(method)) return allow(sharesScope(permission, first))
   if (method === 'oplog.since' || method === 'oplog.vector') {
     if (first === 'global' && !allResources) return allow(true, () => method === 'oplog.since' ? [] : {})
