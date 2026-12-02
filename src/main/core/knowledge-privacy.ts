@@ -70,6 +70,11 @@ export function explicitLabel(labels: Labels, id: string): KnowledgePrivacyLabel
   return Object.hasOwn(labels, id) ? labels[id] : undefined
 }
 
+/** Private Global notes stay local. Private project notes require a peer that understands labels. */
+export function holdsBackSync(scopeId: string, withLabels: boolean, ...labels: (KnowledgePrivacyLabel | undefined)[]): boolean {
+  return (scopeId === 'global' || !withLabels) && strictestLabel(labels) === 'private'
+}
+
 /** Install received labels in one write, before new Markdown can become visible to readers. */
 export function mergeKnowledgePrivacy(dataDir: string, scopeId: string, scopeLabel: KnowledgePrivacyLabel | undefined,
   notes: ReadonlyArray<readonly [string, KnowledgePrivacyLabel]>, orgId?: string): { updated?: KnowledgePrivacy; refused: number } {

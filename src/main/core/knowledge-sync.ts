@@ -18,6 +18,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { KnowledgePrivacyLabel, NodeUnlinkCleanup, NodeView, Project } from '../../shared/contract'
 import { strictestLabel } from '../../shared/knowledge-privacy'
 import { GLOBAL_SCOPE, hashOf, secretInNote, type KnowledgeSyncEntries, type KnowledgeSyncEntry } from './knowledge'
+import { holdsBackSync } from './knowledge-privacy'
 import { conflictPath, KNOWLEDGE_LABELS_VERSION, mergeNote, planSync, readSyncLabel, type SyncChange, type SyncContent, type SyncEntry, withId } from './knowledge/sync'
 import type {} from './nodes'
 import { readJson, writeJson } from './store'
@@ -317,10 +318,12 @@ export class KnowledgeSync extends Service {
     }
     const writable = canPush()
     const discarded = (id: string) => local.get(id)?.discarded === true || remote.get(id)?.discarded === true
-    const hiddenFromLegacy = () => withLabels ? () => false : this.ctx.knowledge.syncPolicy(scopeId).isPrivate
-    const hidden = hiddenFromLegacy()
+    const localPolicy = this.ctx.knowledge.syncPolicy(scopeId)
+    const peerHoldsBack = (id: string, scopeLabel = remoteSnapshot.scopeLabel, noteLabel?: KnowledgePrivacyLabel) =>
+      withLabels && holdsBackSync(scopeId, true, scopeLabel, remote.get(id)?.noteLabel, noteLabel)
     // Keep hidden notes out of the plan without treating them as deletions of previously shared copies.
-    const steps = planSync(local, remote, base).filter(({ id }) => !discarded(id) && !hidden(id))
+    const steps = planSync(local, remote, base).filter(({ id }) =>
+      !discarded(id) && !localPolicy.holdsBack(id, withLabels) && !peerHoldsBack(id))
     const contentSteps = steps.filter(({ kind }) => writable || kind === 'pull')
 
     // Read what each side must send, in one call each.
@@ -336,7 +339,7 @@ export class KnowledgeSync extends Service {
     const localNotes = this.ctx.knowledge.syncRead(scopeId, needLocal, withLabels)
     const fromRemote = new Map(remoteNotes.map(note => [note.id, note]))
     const fromLocal = new Map(localNotes.map(note => [note.id, note]))
-    const nowHidden = hiddenFromLegacy()
+    const currentPolicy = this.ctx.knowledge.syncPolicy(scopeId)
 
     const here: SyncChange[] = []
     const there: SyncChange[] = []
@@ -357,7 +360,7 @@ export class KnowledgeSync extends Service {
     // As in the plan: a note the base knows that a side no longer lists was deleted on that side.
     const seen = (entry: SyncEntry | undefined, s: SyncEntry | undefined): SyncEntry | undefined => entry ?? (s === undefined ? undefined : deleted(s))
     for (const step of steps) {
-      if (nowHidden(step.id)) continue
+      if (currentPolicy.holdsBack(step.id, withLabels) || peerHoldsBack(step.id, remoteScopeLabel, fromRemote.get(step.id)?.noteLabel)) continue
       const originalEntry = base.get(step.id)
       const a = seen(local.get(step.id), originalEntry)
       const b = seen(remote.get(step.id), originalEntry)
