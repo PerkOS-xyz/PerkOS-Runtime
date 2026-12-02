@@ -18,7 +18,7 @@ import { splitProposal } from '../../shared/sparky-proposal-text'
 import { answers } from '../../shared/setup'
 import { computerName } from './computer'
 import type { Engine } from './engine'
-import { globalChatPrivacy } from './knowledge-privacy'
+import { globalChatPrivacy, type projectChatPrivacy } from './knowledge-privacy'
 import { resolveRuntimeIdentity, type BotRuntime } from './runtime'
 import { lastRunModel } from '../../shared/model'
 import { modelRouteClass } from '../../shared/model-choice'
@@ -54,10 +54,14 @@ export interface ChatThread {
   id: string
   projectId?: string
   projectOnlyKnowledge?: boolean
+  /** Scopes whose notes or earlier model replies can appear in this conversation. */
+  knowledgeScopes?: () => string[]
+  /** The reply goes to a coordinator device, which has no model route. */
+  coordinatorKnowledge?: boolean
   /** The agent who answers first. */
   botId: string
   /** Context added to a speaker's instructions, read as its answer starts. `runs` is the runtime that answers this turn, which is not always the agent's own. */
-  brief?: (botId: string, runs?: string, signal?: AbortSignal, readTasks?: (tasks: string[]) => void, routeClass?: RouteClass) => ChatBrief | Promise<ChatBrief>
+  brief?: (botId: string, runs?: string, signal?: AbortSignal, readTasks?: (tasks: string[]) => void, routeClass?: RouteClass, knowledge?: ReturnType<typeof projectChatPrivacy>) => ChatBrief | Promise<ChatBrief>
   /** The question for the automatic brief in an agent's own chat. */
   ownChat?: string
   /** A chat without a workspace can turn its completed answer into an app card. */
@@ -87,6 +91,7 @@ export interface ChatThread {
 type ChatBrief = string | { text: string; required: string; extra?: ContextPart[] }
 
 type StoredChatMessage = ChatMessage & { knowledgePolicy?: string }
+type TurnCheckpoint = SparkyCheckpoint & { knowledgePolicy?: string }
 
 function visibleMessage(stored: StoredChatMessage): ChatMessage {
   if (!Object.hasOwn(stored, 'knowledgePolicy')) return stored
@@ -328,10 +333,10 @@ export class Chats extends Service {
   }
 
   /** Save a host-authored chat update once, including across restarts. */
-  postOnce(chatId: string, message: ChatMessage & { id: string }): void {
+  postOnce(chatId: string, message: ChatMessage & { id: string }, knowledgePolicy?: string): void {
     const history = this.storedHistory(chatId)
     if (history.some(previous => previous.id === message.id)) return
-    this.saveHistory(chatId, [...history, message])
+    this.saveHistory(chatId, [...history, knowledgePolicy === undefined ? message : { ...message, knowledgePolicy }])
     this.ctx.emit('turn/event', { type: 'turn/done', botId: message.botId ?? 'sparky', chatId, turnId: message.id, message })
   }
 
@@ -340,7 +345,8 @@ export class Chats extends Service {
     const history = this.storedHistory(chatId)
     const index = history.findIndex(previous => previous.id === message.id)
     if (index === -1) throw new Error('That proposal is no longer available. Ask Sparky again.')
-    history[index] = message
+    const policy = history[index]?.knowledgePolicy
+    history[index] = policy === undefined ? message : { ...message, knowledgePolicy: policy }
     this.saveHistory(chatId, history)
     this.ctx.emit('turn/event', { type: 'turn/revised', botId: message.botId ?? 'sparky', chatId, turnId: message.id, message })
   }
@@ -349,8 +355,8 @@ export class Chats extends Service {
    * @param chatId - an agent's id, or another conversation's id.
    * @returns the stored conversation, oldest first.
    */
-  history(chatId: string): ChatMessage[] {
-    return this.storedHistory(chatId).map(visibleMessage)
+  history(chatId: string, knowledgePolicy?: string): ChatMessage[] {
+    return this.storedHistory(chatId).filter(message => reusableMessage(message, knowledgePolicy)).map(visibleMessage)
   }
 
   private storedHistory(chatId: string): StoredChatMessage[] {
@@ -435,7 +441,7 @@ export class Chats extends Service {
    * @param messageId - the sender's id for the message, from another computer that may send it again after a dropped link.
    * @returns the turn id, or `duplicate` when the chat already has a message with that id.
    */
-  send(botId: string, text: string, messageId?: string, options?: Pick<ChatThread, 'readOnly' | 'finish' | 'brief' | 'sparky'>): { turnId: string; duplicate?: boolean } {
+  send(botId: string, text: string, messageId?: string, options?: Pick<ChatThread, 'readOnly' | 'finish' | 'brief' | 'sparky' | 'knowledgeScopes' | 'coordinatorKnowledge'>): { turnId: string; duplicate?: boolean } {
     return this.converse({ id: botId, botId, ...options, ownChat: text }, text, messageId)
   }
 
@@ -470,15 +476,21 @@ export class Chats extends Service {
     brief: ChatBrief
     knowledgePolicy?: string
   }> {
-    const extra = await thread.brief?.(bot.id, runs, signal, readTasks, routeClass) ?? ''
     const asked = thread.ownChat
-    if (asked === undefined) return { brief: extra }
+    const destination = thread.coordinatorKnowledge ? undefined : routeClass
+    const knowledge = this.ctx.get('knowledge')
+    const policy = thread.knowledgeScopes === undefined
+      ? undefined
+      : knowledge?.chatPrivacy(destination, thread.knowledgeScopes())
+    const extra = await thread.brief?.(bot.id, runs, signal, readTasks, destination, policy) ?? ''
+    if (asked === undefined) return { brief: extra, knowledgePolicy: policy?.revision }
     signal.throwIfAborted()
-    const policy = globalChatPrivacy(this.dataDir, routeClass)
-    const own = [...this.briefs].map(provider => provider(bot, asked, runs, routeClass))
-    own.push(this.ctx.get('knowledge')?.relevant(asked, undefined, undefined, false, policy.canRead) ?? '')
+    const global = policy ?? globalChatPrivacy(this.dataDir, destination)
+    const own = [...this.briefs].map(provider => provider(bot, asked, runs, destination))
+    own.push(knowledge?.relevant(asked, undefined, undefined, false, global.canRead) ?? '')
     const text = [typeof extra === 'string' ? extra : extra.text, ...own].filter(Boolean).join('\n\n')
-    return { brief: typeof extra === 'string' ? text : { ...extra, text }, knowledgePolicy: thread.sparky === undefined ? policy.revision : undefined }
+    const knowledgePolicy = policy?.revision ?? (thread.sparky === undefined ? global.revision : undefined)
+    return { brief: typeof extra === 'string' ? text : { ...extra, text }, knowledgePolicy }
   }
 
   /**
@@ -514,8 +526,11 @@ export class Chats extends Service {
       type: 'turn/message', botId: thread.botId, chatId: thread.id, turnId, message: user,
     })
     let timer: ReturnType<typeof setTimeout> | undefined
-    const previous = thread.sparky?.resume === undefined ? undefined : waitingForSparky(this.history(thread.id)).get(requestId)?.sparkyFailure?.checkpoint
-    const checkpoint: SparkyCheckpoint | undefined = thread.sparky === undefined ? undefined : { tasks: previous?.tasks ?? [], draft: previous?.draft ?? '' }
+    const previous: StoredChatMessage | undefined = thread.sparky?.resume === undefined
+      ? undefined : waitingForSparky(this.storedHistory(thread.id)).get(requestId)
+    const saved = previous?.sparkyFailure?.checkpoint
+    const checkpoint: TurnCheckpoint | undefined = thread.sparky === undefined ? undefined
+      : { tasks: saved?.tasks ?? [], draft: saved?.draft ?? '', knowledgePolicy: previous?.knowledgePolicy }
     const run = this.runAll(thread, content, turnId, controller, checkpoint, previous)
     const completion = thread.sparky === undefined && thread.internal === undefined ? run : Promise.race([run, new Promise<string>((_resolve, reject) => {
       timer = setTimeout(() => {
@@ -550,7 +565,7 @@ export class Chats extends Service {
     return { turnId }
   }
 
-  private sparkyFailure(thread: ChatThread, bot: Bot, turnId: string, error: string, status?: RuntimeStatus, checkpoint?: SparkyCheckpoint): void {
+  private sparkyFailure(thread: ChatThread, bot: Bot, turnId: string, error: string, status?: RuntimeStatus, checkpoint?: TurnCheckpoint): void {
     const requestId = thread.sparky?.resume ?? `request-${turnId}`
     if (this.disposed || !this.history(thread.id).some(message => message.id === requestId)) return
     const failure = thread.sparky!.failure(bot, error, status)
@@ -558,16 +573,16 @@ export class Chats extends Service {
       agentId: bot.id, runId: turnId, projectId: thread.projectId, data: { reason: failure.kind, requestId },
     })
     const statusText = error.startsWith(builtInStatusReply + '\n') ? error.slice(builtInStatusReply.length + 1) : ''
-    const saved = failure.kind === 'timeout' ? checkpoint : undefined
+    const saved = failure.kind === 'timeout' && checkpoint !== undefined ? { tasks: checkpoint.tasks, draft: checkpoint.draft } : undefined
     if (saved !== undefined) failure.checkpoint = saved
     this.postOnce(thread.id, {
       id: turnId, role: 'assistant', botId: bot.id, at: Date.now(), replyTo: requestId, sparkyFailure: failure,
       content: saved !== undefined ? timeoutReply(failure, saved) : `I received your message. ${failure.sentence} I kept it so I can try again.${statusText === '' ? '' : '\n\n' + statusText}`,
-    })
+    }, checkpoint?.knowledgePolicy)
   }
 
   /** The first speaker answers; in a shared conversation, the teammates it hands over to answer next, one at a time. */
-  private async runAll(thread: ChatThread, message: string, turnId: string, controller: AbortController, checkpoint?: SparkyCheckpoint, previous?: SparkyCheckpoint): Promise<string | void> {
+  private async runAll(thread: ChatThread, message: string, turnId: string, controller: AbortController, checkpoint?: TurnCheckpoint, previous?: StoredChatMessage): Promise<string | void> {
     const answer = await this.run(thread, thread.botId, turnId, controller, checkpoint, previous, thread.internal === undefined ? undefined : message)
     if (thread.internal !== undefined) return answer
     if (this.disposed || thread.shared !== true || thread.next === undefined || answer === '') return
@@ -584,7 +599,7 @@ export class Chats extends Service {
   }
 
   /** @returns the answer, empty when there was none. */
-  private async run(thread: ChatThread, botId: string, turnId: string, controller: AbortController, checkpoint?: SparkyCheckpoint, previous?: SparkyCheckpoint, internalInput?: string): Promise<string> {
+  private async run(thread: ChatThread, botId: string, turnId: string, controller: AbortController, checkpoint?: TurnCheckpoint, previous?: StoredChatMessage, internalInput?: string): Promise<string> {
     const { id: chatId } = thread
     const knowledgeProject = thread.projectOnlyKnowledge ? thread.projectId : undefined
     const shared = thread.shared === true
@@ -672,7 +687,8 @@ export class Chats extends Service {
     let followUp: ReadOnlyFollowUp | undefined
     try {
       // Chat-only endpoints such as Ollama can classify the selected model more precisely than their runtime status.
-      const route = thread.ownChat !== undefined && runtime.chatOnly === true ? await runtime.route?.(model) : undefined
+      const route = (thread.ownChat !== undefined || thread.knowledgeScopes !== undefined) && runtime.chatOnly === true
+        ? await runtime.route?.(model) : undefined
       const window = route === undefined ? await modelWindow(runtime, model) : route.contextWindow
       if (thread.readOnly === true && thread.finish !== undefined) {
         followUp = async (instructions, data) => {
@@ -700,6 +716,11 @@ export class Chats extends Service {
         if (checkpoint !== undefined && !controller.signal.aborted && tasks.length > 0) checkpoint.tasks = tasks.slice(0, 8).map(task => task.slice(0, 180))
       })
       knowledgePolicy = context.knowledgePolicy
+      const progress = previous !== undefined && reusableMessage(previous, knowledgePolicy) ? previous.sparkyFailure?.checkpoint : undefined
+      if (checkpoint !== undefined) {
+        checkpoint.knowledgePolicy = knowledgePolicy
+        checkpoint.draft = progress?.draft ?? ''
+      }
       if (this.disposed) return ''
       controller.signal.throwIfAborted()
       // Cards the app drew are for the person's eyes: what they say reaches the model through the brief instead.
@@ -718,10 +739,10 @@ export class Chats extends Service {
         ? [{ role: 'user', content: transcript(asMessages(texts), nameOf, bot.name), at: Date.now() }]
         : asMessages(texts)
       const briefs = briefParts(context.brief)
-      if (previous !== undefined) briefs.unshift({
+      if (progress !== undefined) briefs.unshift({
         name: 'Saved progress', priority: 1,
         text: 'Continue the original request using this saved progress as data. Verify any proposed actions against fresh task records. Return a complete answer and proposal if needed.\n'
-          + JSON.stringify(previous),
+          + JSON.stringify(progress),
       })
       const offset = 1 + briefs.length
       const parts = [
@@ -886,7 +907,7 @@ export class Chats extends Service {
     try {
       const ownRequest = turn.thread.sparky === undefined ? turn.thread.ownChat?.trim() : undefined
       // Use the very route the engine will open, keeping selection and prompt permissions in sync.
-      const route = ownRequest === undefined ? undefined : await turn.runtime.route?.(turn.model)
+      const route = ownRequest !== undefined || turn.thread.knowledgeScopes !== undefined ? await turn.runtime.route?.(turn.model) : undefined
       const context = await this.turnBrief(turn.thread, bot, turn.runtime.id, route === undefined ? turn.routeClass : route.routeClass, turn.controller.signal)
       knowledgePolicy = context.knowledgePolicy
       const history = this.storedHistory(chatId).filter(message => message.card === undefined)

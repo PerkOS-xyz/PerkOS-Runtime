@@ -29,7 +29,7 @@ import { looksPersonal, looksSecret, type PersonalData } from '../../shared/know
 import type {} from './chats'
 import type {} from './db'
 import type { LogFields } from './log'
-import { explicitLabel, holdsBackSync, mergeKnowledgePrivacy, privacyFilter, readKnowledgePrivacy, saveKnowledgePrivacy, syncScopeLabel } from './knowledge-privacy'
+import { explicitLabel, holdsBackSync, mergeKnowledgePrivacy, privacyFilter, projectChatPrivacy, readKnowledgePrivacy, saveKnowledgePrivacy, syncScopeLabel } from './knowledge-privacy'
 import { excerptOf, fileTitle, formatNote, parseNote } from './knowledge/note'
 import type { SyncChange, SyncContent, SyncEntry } from './knowledge/sync'
 import { readJson, writeJson } from './store'
@@ -335,12 +335,19 @@ export class Knowledge extends Service {
    * @returns whether each note may go there.
    */
   privacyFilter(routeClass: RouteClass | undefined): (note: PrivacyNote) => boolean {
+    return privacyFilter(this.dataDir, routeClass, this.privacyBusinesses())
+  }
+
+  chatPrivacy(routeClass: RouteClass | undefined, scopes: readonly string[]): ReturnType<typeof projectChatPrivacy> {
+    return projectChatPrivacy(this.dataDir, routeClass, scopes, this.privacyBusinesses())
+  }
+
+  private privacyBusinesses(): (scopeId: string) => string | undefined {
     const orgs = new Map<string, string | undefined>()
-    const orgOf = (scopeId: string): string | undefined => {
+    return scopeId => {
       if (!orgs.has(scopeId)) orgs.set(scopeId, this.projectOf(scopeId)?.orgId)
       return orgs.get(scopeId)
     }
-    return privacyFilter(this.dataDir, routeClass, orgOf)
   }
 
   /** @returns whether one note may go to a model on this route class. To test many notes, use `privacyFilter`. */
@@ -625,8 +632,9 @@ export class Knowledge extends Service {
    * @param scopeId - `global` or `project:<id>`.
    * @returns the scope's notes, newest first.
    */
-  notes(scopeId: string): KnowledgeNoteView[] {
-    return this.linkedNotes(scopeId).map(({ body: _body, ...view }) => view)
+  notes(scopeId: string, canRead?: (note: PrivacyNote) => boolean): KnowledgeNoteView[] {
+    return this.linkedNotes(scopeId).filter(note => canRead?.(note) ?? true)
+      .map(({ body: _body, ...view }) => this.visibleLinks(view, canRead))
   }
 
   /**
@@ -634,10 +642,20 @@ export class Knowledge extends Service {
    * @param noteId - the note.
    * @returns the note with its text.
    */
-  read(scopeId: string, noteId: string): KnowledgeNote {
-    const note = this.linkedNotes(scopeId).find(each => each.id === noteId)
+  read(scopeId: string, noteId: string, canRead?: (note: PrivacyNote) => boolean): KnowledgeNote {
+    const note = this.linkedNotes(scopeId).find(each => each.id === noteId && (canRead?.(each) ?? true))
     if (note === undefined) throw new Error('That note is gone. It may have been moved or deleted in the folder.')
-    return note
+    return this.visibleLinks(note, canRead)
+  }
+
+  private visibleLinks<T extends KnowledgeNoteView>(note: T, canRead?: (note: PrivacyNote) => boolean): T {
+    if (canRead === undefined) return note
+    return {
+      ...note,
+      ...(note.links === undefined ? {} : { links: note.links.filter(canRead) }),
+      ...(note.backlinks === undefined ? {} : { backlinks: note.backlinks.filter(canRead) }),
+      ...(note.related === undefined ? {} : { related: note.related.filter(canRead) }),
+    }
   }
 
   /**
@@ -1098,10 +1116,10 @@ export class Knowledge extends Service {
    * @param scopeId - the scope.
    * @returns the document.
    */
-  export(scopeId: string): string {
+  export(scopeId: string, canRead?: (note: PrivacyNote) => boolean): string {
     const { label } = this.plan(scopeId)
-    const overview = this.locate(scopeId) === undefined ? '' : this.overview(scopeId).trim()
-    const notes = this.all(scopeId)
+    const overview = this.locate(scopeId) !== undefined && (canRead?.({ scopeId, id: '' }) ?? true) ? this.overview(scopeId).trim() : ''
+    const notes = this.all(scopeId).filter(note => canRead?.(note) ?? true)
     const groups = new Map<string, KnowledgeNote[]>()
     for (const note of notes) {
       const category = awaitsAcceptance(note) ? 'Notes awaiting acceptance' : note.category
@@ -1167,8 +1185,8 @@ export class Knowledge extends Service {
     }).filter(row => row.score > 0).sort((a, b) => b.score - a.score || a.note.path.localeCompare(b.note.path)).slice(0, 4).map(row => row.note)
   }
 
-  ruleNotes(projectId: string): KnowledgeNote[] {
-    return this.all(`project:${projectId}`).filter(note => note.category === 'Rules' && !awaitsAcceptance(note) && this.safe(note))
+  ruleNotes(projectId: string, canRead?: (note: PrivacyNote) => boolean): KnowledgeNote[] {
+    return this.all(`project:${projectId}`).filter(note => note.category === 'Rules' && !awaitsAcceptance(note) && (canRead?.(note) ?? true) && this.safe(note))
   }
 
   addLesson(projectId: string, lesson: { text: string; evidence: string[] }): KnowledgeNoteView {
@@ -1197,12 +1215,12 @@ export class Knowledge extends Service {
     return saved
   }
 
-  lessons(projectId: string): string {
+  lessons(projectId: string, canRead?: (note: PrivacyNote) => boolean): string {
     const heading = 'Project lessons'
     const lines: string[] = []
     let size = heading.length
     for (const note of this.all(`project:${projectId}`)) {
-      if (note.category !== LESSONS || awaitsAcceptance(note) || !this.safe(note)) continue
+      if (note.category !== LESSONS || awaitsAcceptance(note) || canRead?.(note) === false || !this.safe(note)) continue
       const line = note.body.trim()
       if (size + 2 + line.length > 2000) continue
       lines.push(line)
@@ -1212,14 +1230,14 @@ export class Knowledge extends Service {
   }
 
   /** Accepted rules have their own fixed context budget. */
-  rules(projectId: string): string {
-    return this.rulesWithOverflow(projectId).text
+  rules(projectId: string, canRead?: (note: PrivacyNote) => boolean): string {
+    return this.rulesWithOverflow(projectId, canRead).text
   }
 
-  rulesWithOverflow(projectId: string): { text: string; omitted: number } {
+  rulesWithOverflow(projectId: string, canRead?: (note: PrivacyNote) => boolean): { text: string; omitted: number } {
     const heading = 'Project rules'
     // ruleNotes inherits newest-first ordering from all().
-    const notes = this.ruleNotes(projectId)
+    const notes = this.ruleNotes(projectId, canRead)
     const lines: string[] = []
     let size = heading.length
     for (const note of notes) {
@@ -1236,9 +1254,10 @@ export class Knowledge extends Service {
   relevant(request: string, projectId?: string, projectHeading = 'What the team already knows in this project (its knowledge notes):', projectOnly = false, ...visibility: [canRead?: (note: PrivacyNote) => boolean]): string {
     const scopes = projectId ? [{ id: `project:${projectId}`, heading: projectHeading }] : []
     if (!projectOnly) scopes.push({ id: GLOBAL_SCOPE, heading: 'What you know across every business (the global knowledge notes):' })
-    const selected = scopes.map(scope => ({ ...scope, matches: this.search(scope.id, request, ...visibility) }))
+    const filter = visibility[0] === undefined ? [] as const : visibility
+    const selected = scopes.map(scope => ({ ...scope, matches: this.search(scope.id, request, ...filter) }))
     const bodies = selected.flatMap(scope => scope.matches.length ? [scope.heading, ...scope.matches.map(note => forAgent(note, `### ${note.category} · ${note.title}\n${note.body.slice(0, 2400)}`))] : [])
-    const remaining = selected.map(scope => this.brief(scope.id, scope.heading, new Set(scope.matches.map(note => note.id)), ...visibility)).filter(Boolean)
+    const remaining = selected.map(scope => this.brief(scope.id, scope.heading, new Set(scope.matches.map(note => note.id)), ...filter)).filter(Boolean)
     return [...bodies, ...remaining].join('\n\n')
   }
 

@@ -110,10 +110,15 @@ export function mergeKnowledgePrivacy(dataDir: string, scopeId: string, scopeLab
  * @returns whether a note may go to that route: `noteLabel` decides its label.
  */
 export function privacyFilter(dataDir: string, routeClass: RouteClass | undefined, orgOf: (scopeId: string) => string | undefined): (note: PrivacyNote) => boolean {
+  return privacyAccess(dataDir, routeClass, orgOf).canRead
+}
+
+function privacyAccess(dataDir: string, routeClass: RouteClass | undefined, orgOf?: (scopeId: string) => string | undefined) {
   const privacy = readKnowledgePrivacy(dataDir)
   // Losing the labels must not send notes the person labelled off this computer: `noteLabel` makes them Private.
   const trusted = privacy.unreadable ? [] : trustedRoutes(dataDir)
-  return note => labelAllows(noteLabel(privacy, note, orgOf(note.scopeId)), routeClass, trusted)
+  const canRead = (note: PrivacyNote): boolean => labelAllows(noteLabel(privacy, note, orgOf?.(note.scopeId)), routeClass, trusted)
+  return { privacy, trusted, canRead }
 }
 
 /** A single policy snapshot for the automatic Global brief and any reply or session derived from it. */
@@ -121,9 +126,7 @@ export function globalChatPrivacy(dataDir: string, routeClass: RouteClass | unde
   canRead: (note: PrivacyNote) => boolean
   revision: string
 } {
-  const privacy = readKnowledgePrivacy(dataDir)
-  const trusted = privacy.unreadable ? [] : trustedRoutes(dataDir)
-  const canRead = (note: PrivacyNote): boolean => labelAllows(noteLabel(privacy, note), routeClass, trusted)
+  const { privacy, trusted, canRead } = privacyAccess(dataDir, routeClass)
   const scopeLabel = privacy.unreadable ? 'private' : privacy.scopes['global'] ?? DEFAULT_KNOWLEDGE_PRIVACY
   const defaultAllowed = labelAllows(scopeLabel, routeClass, trusted)
   const exceptions = defaultAllowed
@@ -132,4 +135,19 @@ export function globalChatPrivacy(dataDir: string, routeClass: RouteClass | unde
   // Use policy metadata only. Include labels of moved or missing notes so earlier material stays covered.
   const revision = createHash('sha256').update(JSON.stringify([1, defaultAllowed, exceptions])).digest('hex')
   return { canRead, revision }
+}
+
+/** The policy for the notes and any model replies a project conversation can reuse. */
+export function projectChatPrivacy(dataDir: string, routeClass: RouteClass | undefined, scopes: readonly string[], orgOf: (scopeId: string) => string | undefined): {
+  canRead?: (note: PrivacyNote) => boolean
+  revision?: string
+} {
+  const { privacy, canRead } = privacyAccess(dataDir, routeClass, orgOf)
+  const labelledNotes = Object.keys(privacy.notes).sort()
+  const blocked = scopes.slice().sort().flatMap(scopeId => {
+    if (!canRead({ scopeId, id: '' })) return [[scopeId]]
+    const notes = labelledNotes.filter(id => !canRead({ scopeId, id }))
+    return notes.length === 0 ? [] : [[scopeId, ...notes]]
+  })
+  return blocked.length === 0 ? {} : { canRead, revision: createHash('sha256').update(JSON.stringify(blocked)).digest('hex') }
 }

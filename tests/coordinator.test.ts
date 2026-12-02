@@ -737,33 +737,93 @@ async function machine(serve = false): Promise<{ ctx: Context; remote?: RemoteAc
 
 const agent = { role: 'developer', runtime: 'fake', model: '', instructions: '' }
 
+it.each(['coordinate', 'view'] as const)('returns only Open notes through the coordinator knowledge tools with %s access', async permission => {
+  const { ctx, remote, port } = await machine(true)
+  const dataDir = folders.at(-1)!
+  await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Launch' })
+  const scope = `project:${project.id}`
+  const open = ctx.knowledge.write(scope, { title: 'Launch hours', body: 'The launch doors open at six.' })
+  const privateNote = ctx.knowledge.write(scope, { title: 'Launch venue', body: 'The launch is at Willow Hall.' })
+  const trusted = ctx.knowledge.write(scope, { title: 'Launch crew', body: 'The launch has two attendants.' })
+  const rule = ctx.knowledge.write(scope, { category: 'Rules', title: 'Launch checklist', body: 'Review the launch checklist.' })
+  const client = new CoordinatorClient(port, join(dataDir, 'coordinator.json'))
+  try {
+    await client.pair(remote!.pairAgent(permission).code, 'Knowledge helper')
+    await client.connect()
+    const search = () => callTool(client, 'knowledge_search', { project: project.id, query: 'launch' })
+    expect(await search()).toEqual(expect.arrayContaining([expect.objectContaining({ id: privateNote.id })]))
+    for (const note of [privateNote, rule]) ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+    ctx.knowledge.setPrivacy({ kind: 'note', id: trusted.id }, 'trusted')
+    expect(await search()).toEqual([expect.objectContaining({ id: open.id })])
+    expect(await client.call('knowledge.notes', [scope])).toEqual([expect.objectContaining({ id: open.id })])
+    await expect(client.call('knowledge.read', [scope, privateNote.id])).rejects.toThrow(/note is gone/)
+    expect(await client.call('knowledge.export', [scope])).not.toContain('Willow Hall')
+    expect(await callTool(client, 'learning', { project: project.id })).toEqual([])
+    expect(ctx.knowledge.read(scope, privateNote.id).body).toContain('Willow Hall')
+
+    ctx.knowledge.setPrivacy({ kind: 'scope', id: 'business:' + project.orgId }, 'private')
+    expect(await search()).toEqual([])
+
+    const linked = await machine(true)
+    await linked.ctx.plugin(Knowledge, { dir: join(folders.at(-1)!, 'knowledge') })
+    const computer = await linkComputers(ctx.nodes, linked.remote!)
+    await vi.waitFor(() => expect(ctx.nodes.list().find(node => node.id === computer.id)?.state).toBe('online'), { timeout: 3000 })
+    const global = linked.ctx.knowledge.write('global', { title: 'Linked launch details', body: 'The launch is at Willow Hall.' })
+    const linkedNotes = () => client.call('nodes.call', [computer.id, 'knowledge.notes', ['global']])
+    expect(await linkedNotes()).toEqual([expect.objectContaining({ id: global.id })])
+    linked.ctx.knowledge.setPrivacy({ kind: 'note', id: global.id }, 'private')
+    expect(await linkedNotes()).toEqual([])
+  } finally {
+    client.close()
+  }
+})
+
 it.each([
   { rules: true, lessons: true },
   { rules: true, lessons: false },
   { rules: false, lessons: true },
   { rules: false, lessons: false },
-])('includes project guidance in both repair prompts when rules=$rules and lessons=$lessons', async ({ rules, lessons }) => {
+  { rules: true, lessons: true, labelled: true },
+])('filters project guidance in both repair prompts ($rules rules, $lessons lessons, labelled=$labelled)', async ({ rules, lessons, labelled }) => {
   const { ctx } = await machine()
   await ctx.plugin(Knowledge, { dir: join(folders.at(-1)!, 'knowledge') })
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Repair guidance' })
   const rule = 'Run the type check before handing in.'
   const lesson = 'Initialize the cache before reading from it.'
-  if (rules) ctx.knowledge.write(`project:${project.id}`, { title: 'Type check', body: rule, category: 'Rules' })
+  const scope = `project:${project.id}`
+  if (rules) ctx.knowledge.write(scope, { title: 'Type check', body: rule, category: 'Rules' })
   if (lessons) ctx.knowledge.addLesson(project.id, { text: lesson, evidence: ['TASK-1'] })
+  if (labelled) ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Fix', ownerNode: ctx.nodes.self().id })
   ctx.projects.record(task.id, { status: 'Review', reviewRounds: 2 })
-  const consult = vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"action":"continue"}')
+  const prompts: string[] = []
+  ctx.runtimes.add({
+    ...fake,
+    id: 'repair-guidance',
+    chatOnly: true,
+    status: async () => ({ ...await fake.status(), id: 'repair-guidance', routeClass: 'local' }),
+    route: async model => ({
+      id: 'repair-guidance', label: 'Repair guidance', routeClass: 'free', model, baseURL: 'http://127.0.0.1', apiKey: '',
+      contextWindow: 32_000, maxTokens: 4_000,
+    }),
+    async *chat(request) {
+      prompts.push(request.messages.at(-1)!.content)
+      yield { type: 'text', delta: '{"action":"continue"}' }
+    },
+  })
+  ctx.bots.update(ctx.bots.list().find(bot => bot.name === 'Sparky')!.id, { runtime: 'repair-guidance' })
 
   await ctx.coordinator.rethink(task.id, 'Second reviewer note.')
   await ctx.coordinator.splitOversized(project, ctx.projects.task(task.id)!, 'Too large.', undefined, new AbortController().signal)
 
-  expect(consult).toHaveBeenCalledTimes(2)
-  for (const [prompt] of consult.mock.calls) {
-    if (rules) expect(prompt).toContain(`Project rules\n### Rules · Type check\n${rule}`)
+  expect(prompts).toHaveLength(2)
+  for (const prompt of prompts) {
+    if (rules && !labelled) expect(prompt).toContain(`Project rules\n### Rules · Type check\n${rule}`)
     else expect(prompt).not.toContain('Project rules')
-    if (lessons) expect(prompt).toContain(`Lessons from this project\n\n${lesson}`)
+    if (lessons && !labelled) expect(prompt).toContain(`Lessons from this project\n\n${lesson}`)
     else expect(prompt).not.toContain('Lessons from this project')
-    expect(prompt.includes('Follow them unless the task says otherwise.')).toBe(rules || lessons)
+    expect(prompt.includes('Follow them unless the task says otherwise.')).toBe((rules || lessons) && !labelled)
   }
 })
 
