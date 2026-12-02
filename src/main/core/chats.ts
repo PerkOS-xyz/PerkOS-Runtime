@@ -389,15 +389,17 @@ export class Chats extends Service {
     this.ctx.emit('turn/event', { type: 'turn/done', botId, chatId, turnId: randomUUID(), message })
   }
 
-  private append(chatId: string, message: ChatMessage, knowledgePolicy?: string, sanitizer?: KnowledgeSanitizer): ChatMessage {
+  private append(chatId: string, message: ChatMessage, knowledgePolicy?: string, sanitizer?: KnowledgeSanitizer, fileNotice?: string): ChatMessage {
     const content = sanitizer?.restore(message.content) ?? message.content
     sanitizer?.clear()
     const restoredKnowledge = content !== message.content
-    const visible = restoredKnowledge ? { ...message, content } : message
+    const visible = fileNotice !== undefined ? { ...message, content: [content, fileNotice].filter(Boolean).join('\n\n') }
+      : restoredKnowledge ? { ...message, content } : message
     this.saveHistory(chatId, [...this.storedHistory(chatId), {
       ...visible,
       ...(knowledgePolicy === undefined ? {} : { knowledgePolicy }),
-      ...(restoredKnowledge ? { restoredKnowledge: true } : {}),
+      // File notices are for the person. Workspace paths never become model history.
+      ...(restoredKnowledge || fileNotice !== undefined ? { restoredKnowledge: true } : {}),
     }])
     return visible
   }
@@ -704,6 +706,7 @@ export class Chats extends Service {
     let failure: string | undefined
     let knowledgePolicy: string | undefined
     let sanitizer: KnowledgeSanitizer | undefined
+    let fileNotice: string | undefined
     let followUp: ReadOnlyFollowUp | undefined
     try {
       // Chat-only endpoints such as Ollama can classify the selected model more precisely than their runtime status.
@@ -767,8 +770,9 @@ export class Chats extends Service {
           + JSON.stringify(progress),
       })
       const offset = 1 + briefs.length
+      const fileInstruction = workspace === undefined ? undefined : sanitizer?.fileInstruction()
       const parts = [
-        { name: 'Instructions', priority: 0, required: true, text: bot.instructions },
+        { name: 'Instructions', priority: 0, required: true, text: fileInstruction ? [bot.instructions, fileInstruction].filter(Boolean).join('\n\n') : bot.instructions },
         ...briefs,
         ...recent.map((message, i) => ({ name: 'Older messages', priority: i === recent.length - 1 ? 1 : 5, required: i === recent.length - 1 || i === recent.findLastIndex(m => m.role === 'user'), text: message.content })),
       ]
@@ -782,9 +786,12 @@ export class Chats extends Service {
       const messages = messagesOf(fitted.slice(offset))
       let identity = journalRun.identity
       if (thread.sparky?.choice === undefined && runtime.id === bot.runtime) this.ctx.bots.observe(bot, identity)
-      const chunks = runtime.chat({ bot: speaker, model, cliVersion: identity.cliVersion, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
+      const checkPlaceholderWrites = workspace === undefined || sanitizer === undefined ? undefined : await sanitizer.watchFiles(workspace.folder, controller.signal)
+      if (this.disposed) return ''
+      controller.signal.throwIfAborted()
       const asked = new Set<string>()
       try {
+        const chunks = runtime.chat({ bot: speaker, model, cliVersion: identity.cliVersion, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
         for await (const chunk of chunks) {
           if (controller.signal.aborted && (thread.sparky !== undefined || thread.internal !== undefined
             || controller.signal.reason === TASK_CHAT_CLEARED)) break
@@ -836,6 +843,7 @@ export class Chats extends Service {
       } finally {
         // A turn that ends with approvals still on the queue (the runtime withdrew them) must not keep the map growing.
         for (const id of asked) this.pendingApprovals.delete(id)
+        if (!this.disposed && checkPlaceholderWrites !== undefined) fileNotice = (await checkPlaceholderWrites())?.text
       }
     } catch (error) {
       failure = controller.signal.aborted ? undefined : (error instanceof Error ? error.message : String(error))
@@ -858,7 +866,7 @@ export class Chats extends Service {
       }
     }
     const partial = controller.signal.aborted || failure !== undefined
-    if (answer !== '' || tools.length > 0) {
+    if (answer !== '' || tools.length > 0 || fileNotice !== undefined) {
       const where = workspace === undefined ? source : `${source} · ${workspace.folder.split(/[\\/]/).pop() ?? ''}`
       const raw: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: where, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}), ...(shared ? { botId } : {}) }
       const finished = thread.finish === undefined ? raw : await thread.finish(raw, turnId, controller.signal, followUp)
@@ -874,14 +882,14 @@ export class Chats extends Service {
       const message = thread.sparky === undefined ? finished : { ...finished, id: finished.id ?? turnId, replyTo: thread.sparky.resume ?? `request-${turnId}` }
       // A coordinator receives the model-safe reply directly and may use it in its next request.
       if (thread.coordinatorKnowledge) sanitizer?.clear()
-      const visible = this.append(chatId, message, knowledgePolicy, sanitizer)
+      const visible = this.append(chatId, message, knowledgePolicy, sanitizer, fileNotice)
       if (thread.sparky?.resume !== undefined) this.ctx.get('log')?.write('info', 'sparky.turn_resumed', {
         ...journalFields, data: { requestId: thread.sparky.resume },
       })
       emit({ type: 'turn/done', botId, chatId, turnId, message: visible })
     }
     if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: whose(failure) })
-    else if (answer === '' && tools.length === 0) emit({ type: 'turn/error', botId, chatId, turnId, error: controller.signal.aborted ? 'Stopped.' : whose('The agent returned an empty answer.') })
+    else if (answer === '' && tools.length === 0 && fileNotice === undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: controller.signal.aborted ? 'Stopped.' : whose('The agent returned an empty answer.') })
     return answer
   }
 
@@ -930,6 +938,7 @@ export class Chats extends Service {
     let failure: string | undefined
     let knowledgePolicy: string | undefined
     let sanitizer: KnowledgeSanitizer | undefined
+    let fileNotice: string | undefined
     let stopped = false
     try {
       const ownRequest = turn.thread.sparky === undefined ? turn.thread.ownChat?.trim() : undefined
@@ -938,6 +947,8 @@ export class Chats extends Service {
       const answeringRoute = route === undefined ? turn.routeClass : route.routeClass
       sanitizer = knowledgeSanitizer(answeringRoute)
       const context = await this.turnBrief(turn.thread, bot, turn.runtime.id, answeringRoute, turn.controller.signal, sanitizer)
+      const fileInstruction = sanitizer?.fileInstruction()
+      if (fileInstruction) persona += '\n\n' + fileInstruction
       knowledgePolicy = context.knowledgePolicy
       const history = this.storedHistory(chatId).filter(message => message.card === undefined)
       const latest = history.at(-1)
@@ -968,6 +979,9 @@ export class Chats extends Service {
         const text = fitted[index + 1]!
         return name === 'Knowledge' || name === 'Project rules' ? knowledge?.sessionNotes(text, turn.knowledgeProject) : text
       })].filter(Boolean).join('\n\n')
+      const checkPlaceholderWrites = sanitizer === undefined ? undefined : await sanitizer.watchFiles(turn.folder, turn.controller.signal)
+      if (this.disposed) return ''
+      turn.controller.signal.throwIfAborted()
       const result = await engine.turn({
         chatId,
         folder: turn.folder,
@@ -1014,6 +1028,8 @@ export class Chats extends Service {
         onUsage: (route, prompt, output, cached) => {
           journalRun.count({ type: 'usage', route: route.id, prompt, output, cached, turns: 1 }, route.model)
         },
+      }).finally(async () => {
+        if (!this.disposed && checkPlaceholderWrites !== undefined) fileNotice = (await checkPlaceholderWrites())?.text
       })
       tools = result.tools.map(tool => ({ ...tool, ...(tool.output === undefined ? {} : { output: tool.output.slice(-300) }) }))
       if (result.outcome.kind === 'error') failure = result.outcome.message
@@ -1025,13 +1041,13 @@ export class Chats extends Service {
 
     if (this.disposed) return ''
     const partial = stopped || failure !== undefined
-    if (answer !== '' || tools.length > 0) {
+    if (answer !== '' || tools.length > 0 || fileNotice !== undefined) {
       const message: ChatMessage = { role: 'assistant', content: answer, at: Date.now(), source: `${turn.source} · ${turn.folder.split(/[\\/]/).pop() ?? ''}`, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}) }
-      const visible = this.append(chatId, message, knowledgePolicy, sanitizer)
+      const visible = this.append(chatId, message, knowledgePolicy, sanitizer, fileNotice)
       emit({ type: 'turn/done', botId, chatId, turnId, message: visible })
     }
     if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: failure })
-    else if (answer === '' && tools.length === 0) emit({ type: 'turn/error', botId, chatId, turnId, error: stopped ? 'Stopped.' : 'The agent returned an empty answer.' })
+    else if (answer === '' && tools.length === 0 && fileNotice === undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: stopped ? 'Stopped.' : 'The agent returned an empty answer.' })
     return answer
   }
 

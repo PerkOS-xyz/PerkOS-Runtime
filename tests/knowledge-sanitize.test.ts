@@ -1,3 +1,6 @@
+import { appendFile, mkdir, mkdtemp, open, readFile, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { knowledgeSanitizer } from '../src/main/core/knowledge-sanitize'
 
@@ -40,5 +43,70 @@ describe('turn-local knowledge sanitization', () => {
     const next = knowledgeSanitizer('free', true)!
     expect(next.mask('sam@example.test')).toBe('[EMAIL_1]')
     expect(next.restore('[EMAIL_1]')).toBe('sam@example.test')
+  })
+
+  it('reports newly written occurrences of dispatched placeholders without changing files', async () => {
+    const folder = await mkdtemp(join(tmpdir(), 'perkos-placeholder-'))
+    try {
+      const turn = knowledgeSanitizer('free', true)!
+      expect(await turn.watchFiles(folder)).toBeUndefined()
+      const email = 'ada@example.test'
+      const token = turn.mask(email)
+      const trimmed = turn.mask('sam@example.test')
+      const sample = join(folder, 'sample.txt')
+      await writeFile(sample, `Existing example ${token}`)
+      const check = (await turn.watchFiles(folder))!
+      turn.retain(token)
+
+      await writeFile(sample, `An edited example ${token}`)
+      await writeFile(join(folder, 'unrelated.txt'), trimmed)
+      expect(await check()).toBeUndefined()
+
+      await writeFile(sample, `An edited example ${token}\nAnother occurrence ${token}`)
+      const draft = join(folder, 'draft.txt')
+      const contents = 'a'.repeat(64 * 1024 - 3) + token
+      await writeFile(draft, contents)
+      const notice = await check()
+      expect(notice?.found).toBe(true)
+      expect(notice?.text).toContain('wrote knowledge placeholders into "draft.txt", "sample.txt"')
+      expect(notice?.text).not.toContain(email)
+      expect(await readFile(draft, 'utf8')).toBe(contents)
+    } finally {
+      await rm(folder, { recursive: true, force: true })
+    }
+  })
+
+  it('skips workspace metadata and directory links, and warns for changed files beyond the scan limit', async () => {
+    const parent = await mkdtemp(join(tmpdir(), 'perkos-placeholder-limits-'))
+    try {
+      const folder = join(parent, 'workspace')
+      const outside = join(parent, 'outside')
+      await mkdir(folder)
+      await mkdir(outside)
+      await symlink(outside, join(folder, 'linked'), 'junction')
+      const metadata = ['.git', '.perkos', 'node_modules']
+      for (const name of metadata) await mkdir(join(folder, name))
+      const large = join(folder, 'large.bin')
+      const dropped = await open(large, 'w')
+      try { await dropped.truncate(4 * 1024 * 1024 + 1) } finally { await dropped.close() }
+      const turn = knowledgeSanitizer('free', true)!
+      const value = 'ada@example.test'
+      const token = turn.mask(value)
+      const check = (await turn.watchFiles(folder))!
+      for (const name of metadata) await writeFile(join(folder, name, 'sample.txt'), token)
+      await writeFile(join(outside, 'sample.txt'), token)
+      expect(await check()).toBeUndefined()
+
+      await appendFile(large, token)
+      expect(await check()).toMatchObject({ found: false, text: expect.stringContaining('could not check every changed workspace file') })
+      await writeFile(join(folder, value + '.txt'), token)
+      const notice = await check()
+      expect(notice?.found).toBe(true)
+      expect(notice?.text).toContain('a file with a hidden name')
+      expect(notice?.text).not.toContain(value)
+      expect(await readFile(join(outside, 'sample.txt'), 'utf8')).toBe(token)
+    } finally {
+      await rm(parent, { recursive: true, force: true })
+    }
   })
 })
