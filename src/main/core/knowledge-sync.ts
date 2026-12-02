@@ -190,6 +190,7 @@ export class KnowledgeSync extends Service {
     if (nodeId >= this.ctx.nodes.self().id || !this.ctx.nodes.hasOutgoingLink(nodeId) || this.recoveringLegacy.has(nodeId)) return
     // The denied v1 manifest ends that pass. Refuse a new v1 hello from this peer until our pass exits.
     this.recoveringLegacy.add(nodeId)
+    // Silent: queueSync journals the failure, and the peer can retry after the reservation clears.
     void this.queueSync(nodeId, true).catch(() => undefined).finally(() => this.recoveringLegacy.delete(nodeId))
   }
 
