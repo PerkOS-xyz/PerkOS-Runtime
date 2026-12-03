@@ -8,7 +8,7 @@ import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { hashOf, Knowledge, syncPath } from '../src/main/core/knowledge'
-import { isEncryptedNote } from '../src/main/core/knowledge-crypto'
+import { decryptNote, isEncryptedNote } from '../src/main/core/knowledge-crypto'
 import { knowledgeScopeKeyRef, setKnowledgeScopePrivacy } from '../src/main/core/knowledge-keys'
 import { PRIVATE_SCOPE_SYNC_VERSION, pendingPrivateRemovals } from '../src/main/core/knowledge-privacy'
 import { KnowledgeSync, pruneKnowledgeSyncObjects } from '../src/main/core/knowledge-sync'
@@ -111,7 +111,7 @@ async function inProcessPair(ownerInitiates = false) {
   const wire = (from: Machine, id: string, to: Machine, peer: string, permission: () => LinkPermission, incoming: () => LinkPermission) => {
     const self = { ...from.ctx.nodes.self(), id, name: id }
     vi.spyOn(from.ctx.nodes, 'self').mockReturnValue(self)
-    vi.spyOn(from.ctx.nodes, 'list').mockReturnValue([{ id: peer, name: peer, url: '', state: 'online', linkedAt: 0, queued: [] }])
+    vi.spyOn(from.ctx.nodes, 'list').mockReturnValue([{ id: peer, name: peer, url: '', state: 'online', encrypted: true, linkedAt: 0, queued: [] }])
     vi.spyOn(from.ctx.nodes, 'hasOutgoingLink').mockImplementation(nodeId => nodeId === peer)
     linkGrants.set(from.ctx.root, nodeId => nodeId === peer ? incoming() : undefined)
     const deliver: typeof from.ctx.nodes.call = async (nodeId, method, args, asking) => {
@@ -148,6 +148,8 @@ const bodyOf = (m: Machine, scopeId: string, title: string): string => {
   const note = m.ctx.knowledge.notes(scopeId).find(each => each.title === title)
   return note === undefined ? '' : m.ctx.knowledge.read(scopeId, note.id).body
 }
+const privateObject = (m: Machine, peer: string, scopeId: string, hash: string) =>
+  join(m.ctx.knowledge.syncDir, 'private-history', hashOf(peer), encodeURIComponent(scopeId), hash.slice(0, 2), hash)
 
 function failPeerFolderRemoval(laptop: Machine, homeId: string, offer: NodeUnlinkCleanup): void {
   const peer = join(laptop.ctx.knowledge.syncDir, 'peers', homeId)
@@ -223,7 +225,7 @@ describe('bounded Private project repair (in-process links)', () => {
     expect(pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)).toEqual([current])
   })
 
-  it('syncs and merges Private changes with a chosen computer while encrypting the owner’s files and merge base', async () => {
+  it('syncs and merges Private changes with each computer’s own key for its files and sync objects', async () => {
     const { laptop, home, laptopId, homeId } = await inProcessPair(true)
     const scope = fixtureProject(home, laptop)
     const knowledge = home.ctx.knowledge
@@ -238,16 +240,24 @@ describe('bounded Private project repair (in-process links)', () => {
     await home.ctx.knowledgeSync.sync(laptopId)
     expect(bodyOf(laptop, scope, note.title)).toBe(original.body + '\n')
     const receivedPath = join(laptop.ctx.knowledge.dir, laptop.ctx.knowledge.read(scope, note.id).path)
-    const sealed = readFileSync(receivedPath, 'utf8')
-    expect(isEncryptedNote(sealed)).toBe(true)
-    expect(sealed).not.toContain(original.body)
-    expect(laptop.ctx.secrets.has(knowledgeScopeKeyRef(scope))).toBe(true)
     expect(laptop.ctx.knowledge.privateSyncPolicy(scope, homeId, true, { mode: 'chosen', offer: 1 }).visible(note.id)).toBe(true)
     const [revision] = knowledge.syncRead(scope, [note.id])
     const hash = hashOf(revision!.content)
-    const base = join(knowledge.syncDir, 'private-history', hashOf(laptopId), encodeURIComponent(scope), hash.slice(0, 2), hash)
-    expect(isEncryptedNote(readFileSync(base, 'utf8'))).toBe(true)
-    expect(isEncryptedNote(readFileSync(notePath, 'utf8'))).toBe(true)
+    const base = privateObject(home, laptopId, scope, hash)
+    const replica = privateObject(laptop, homeId, scope, hash)
+    const keyOf = async (machine: Machine) =>
+      Buffer.from(JSON.parse((await machine.ctx.secrets.get(knowledgeScopeKeyRef(scope)))!).key, 'base64')
+    const [homeKey, laptopKey] = await Promise.all([keyOf(home), keyOf(laptop)])
+    expect(homeKey).not.toEqual(laptopKey)
+    for (const [files, key, peerKey] of [[[notePath, base], homeKey, laptopKey], [[receivedPath, replica], laptopKey, homeKey]] as const) {
+      for (const file of files) {
+        const sealed = readFileSync(file, 'utf8')
+        expect(isEncryptedNote(sealed)).toBe(true)
+        expect(sealed).not.toContain(original.body)
+        expect(decryptNote(key, scope, sealed, note.id).content).toBe(revision!.content)
+        expect(() => decryptNote(peerKey, scope, sealed, note.id)).toThrow('could not be authenticated')
+      }
+    }
 
     knowledge.write(scope, { ...original, id: note.id, body: original.body.replace('Intro.', 'New introduction.') })
     laptop.ctx.knowledge.write(scope, { ...original, id: note.id, body: original.body.replace('End.', 'New ending.') })
@@ -257,6 +267,9 @@ describe('bounded Private project repair (in-process links)', () => {
     expect(laptop.ctx.knowledge.read(scope, note.id).body).toBe(merged)
     expect(isEncryptedNote(readFileSync(notePath, 'utf8'))).toBe(true)
     expect(isEncryptedNote(readFileSync(receivedPath, 'utf8'))).toBe(true)
+    const mergedHash = knowledge.syncEntries(scope).entries[0]!.hash
+    expect(isEncryptedNote(readFileSync(privateObject(home, laptopId, scope, mergedHash), 'utf8'))).toBe(true)
+    expect(isEncryptedNote(readFileSync(privateObject(laptop, homeId, scope, mergedHash), 'utf8'))).toBe(true)
     await setKnowledgeScopePrivacy(home.ctx, scope, 'open', approval)
     expect(readFileSync(base, 'utf8')).toBe(revision!.content)
     expect(readFileSync(notePath, 'utf8')).toContain(merged)
@@ -274,6 +287,14 @@ describe('bounded Private project repair (in-process links)', () => {
     const history = join(initiator.ctx.knowledge.syncDir, 'private-history', hashOf(peer), encodeURIComponent(scope))
     const keychain = vi.spyOn(laptop.ctx.secrets, 'available').mockResolvedValue(false)
     await expect(initiator.ctx.knowledgeSync.sync(peer)).rejects.toThrow('no system keychain')
+    expect(vi.mocked(initiator.ctx.nodes.call).mock.calls.filter(([, method, args]) =>
+      (method === 'knowledge.sync.read' || method === 'knowledge.sync.apply') && args[0] === scope)).toEqual([])
+    expect(desktop(laptop)['knowledge.privateSync']?.(scope)).toMatchObject({
+      label: 'open', failures: [{ id: homeId, message: expect.stringContaining('This computer has no system keychain') }],
+    })
+    expect(desktop(home)['knowledge.privateSync']?.(scope)).toMatchObject({
+      failures: [{ id: laptopId, message: expect.stringContaining(`${laptopId} has no system keychain`) }],
+    })
     expect(laptop.ctx.secrets.has(knowledgeScopeKeyRef(scope))).toBe(false)
     expect(laptop.ctx.knowledge.privacy().scopes[scope]).toBeUndefined()
     expect(laptop.ctx.knowledge.privateScopeSync(scope).copies).toEqual({})
@@ -285,7 +306,72 @@ describe('bounded Private project repair (in-process links)', () => {
     const received = laptop.ctx.knowledge.read(scope, note.id)
     expect(received.body).toBe('Keep this revision encrypted.\n')
     expect(isEncryptedNote(readFileSync(join(laptop.ctx.knowledge.dir, received.path), 'utf8'))).toBe(true)
-    expect(isEncryptedNote(readFileSync(join(history, hash.slice(0, 2), hash), 'utf8'))).toBe(true)
+    for (const [machine, id] of [[home, laptopId], [laptop, homeId]] as const) {
+      expect(isEncryptedNote(readFileSync(privateObject(machine, id, scope, hash), 'utf8'))).toBe(true)
+      expect(desktop(machine)['knowledge.privateSync']?.(scope)).toMatchObject({ failures: [] })
+    }
+  })
+
+  it('recovers an encrypted sync object when its note was installed before the cache write failed', async () => {
+    const { laptop, home, laptopId, homeId } = await inProcessPair(true)
+    const scope = fixtureProject(home, laptop)
+    const note = home.ctx.knowledge.write(scope, { title: 'Retry first copy', body: 'Revision for retry.' })
+    await setKnowledgeScopePrivacy(home.ctx, scope, 'private', { surface: 'serve', confirm: () => true })
+    desktop(home)['knowledge.setPrivateSync']?.(scope, [laptopId])
+    const [revision] = home.ctx.knowledge.syncRead(scope, [note.id])
+    const hash = hashOf(revision!.content)
+    const object = privateObject(laptop, homeId, scope, hash)
+    const knowledge = laptop.ctx.knowledge
+    const noteFile = knowledge.noteFile.bind(knowledge)
+    const write = vi.spyOn(knowledge, 'noteFile').mockImplementation((scopeId, path, access) => {
+      if (path === object) throw new Error('Could not save the sync object.')
+      return noteFile(scopeId, path, access)
+    })
+    await expect(home.ctx.knowledgeSync.sync(laptopId)).rejects.toThrow('Could not save the sync object.')
+    expect(bodyOf(laptop, scope, note.title)).toBe('Revision for retry.\n')
+    expect(existsSync(object)).toBe(false)
+    write.mockRestore()
+
+    await home.ctx.knowledgeSync.sync(laptopId)
+    expect(isEncryptedNote(readFileSync(object, 'utf8'))).toBe(true)
+    expect(isEncryptedNote(readFileSync(privateObject(home, laptopId, scope, hash), 'utf8'))).toBe(true)
+  })
+
+  it('refuses to send Private contents on a link without TLS', async () => {
+    const { laptop, home, laptopId, homeId, laptopLink } = await inProcessPair()
+    const scope = fixtureProject(home, laptop)
+    home.ctx.knowledge.write(scope, { title: 'Private draft', body: 'Keep this on the encrypted link.' })
+    await setKnowledgeScopePrivacy(home.ctx, scope, 'private', { surface: 'serve', confirm: () => true })
+    desktop(home)['knowledge.setPrivateSync']?.(scope, [laptopId])
+    vi.mocked(laptop.ctx.nodes.list).mockReturnValue(laptop.ctx.nodes.list().map(node => ({ ...node, encrypted: false })))
+    await expect(laptop.ctx.knowledgeSync.sync(homeId)).rejects.toThrow('requires an encrypted computer link')
+    expect(laptopLink.calls.mock.calls.filter(([, method, args]) => method === 'knowledge.sync.read' && args[0] === scope)).toEqual([])
+    expect(laptop.ctx.secrets.has(knowledgeScopeKeyRef(scope))).toBe(false)
+    expect(titles(laptop, scope)).toEqual([])
+  })
+
+  it('keeps Private notes off peers that support choosing computers but cannot confirm a local key', async () => {
+    const { laptop, home, laptopId, homeId, laptopLink } = await inProcessPair()
+    const scope = fixtureProject(home, laptop)
+    const open = fixtureProject(home, laptop)
+    const note = home.ctx.knowledge.write(scope, { title: 'Private draft', body: 'Wait for key confirmation.' })
+    home.ctx.knowledge.write(open, { title: 'Open draft', body: 'Share this revision.' })
+    await setKnowledgeScopePrivacy(home.ctx, scope, 'private', { surface: 'serve', confirm: () => true })
+    desktop(home)['knowledge.setPrivateSync']?.(scope, [laptopId])
+    laptopLink.calls.mockImplementation((nodeId, method, args, asking) => method === 'knowledge.sync.hello'
+      ? Promise.resolve({ id: homeId, privacyLabels: { version: KNOWLEDGE_LABELS_VERSION, privateScopes: PRIVATE_SCOPE_SYNC_VERSION } })
+      : laptopLink.deliver(nodeId, method, args, asking))
+    await expect(laptop.ctx.knowledgeSync.sync(homeId)).rejects.toThrow('confirms a local key')
+    expect(titles(laptop, open)).toEqual(['Open draft'])
+    expect(titles(laptop, scope)).toEqual([])
+
+    await expect(laptopLink.deliver(homeId, 'knowledge.sync.read',
+      [scope, [note.id], KNOWLEDGE_LABELS_VERSION, { mode: 'copy', offer: 1 }], BY_ITSELF)).rejects.toThrow('confirms a local key')
+    const changes = home.ctx.knowledge.syncRead(scope, [note.id])
+    await expect(home.ctx.nodes.call(laptopId, 'knowledge.sync.apply',
+      [scope, changes, KNOWLEDGE_LABELS_VERSION, 'private', { mode: 'chosen', offer: 1 }], BY_ITSELF)).rejects.toThrow('confirms a local key')
+    expect(laptop.ctx.secrets.has(knowledgeScopeKeyRef(scope))).toBe(false)
+    expect(titles(laptop, scope)).toEqual([])
   })
 
   it('queues a selection after claim, retries a lost acknowledgement, and rejects old work after reauthorization', async () => {
@@ -347,8 +433,10 @@ describe('bounded Private project repair (in-process links)', () => {
     select([laptopId])
     await sync()
     const shared = object(join(syncDir, 'objects'), oldHash)
+    const remotePrivateObjects = join(home.ctx.knowledge.syncDir, 'private-history', hashOf(laptopId), encodeURIComponent(scope))
     expect(readFileSync(shared, 'utf8')).toContain('Older revision.')
     expect(isEncryptedNote(readFileSync(object(privateObjects, oldHash), 'utf8'))).toBe(true)
+    expect(isEncryptedNote(readFileSync(object(remotePrivateObjects, oldHash), 'utf8'))).toBe(true)
 
     home.ctx.knowledge.write(scope, { ...draft, body: 'Current private revision.' }, 'person', timestamp + 1000)
     const newHash = latestHash()
@@ -378,6 +466,7 @@ describe('bounded Private project repair (in-process links)', () => {
     expect(pendingPrivateRemovals(home.ctx.knowledge.syncDir, laptopId)).toEqual([])
     expect(laptop.ctx.knowledge.privateScopeSync(scope).removed[homeId]).toMatchObject({ offer: work?.offer })
     expect(existsSync(privateObjects)).toBe(false)
+    expect(existsSync(remotePrivateObjects)).toBe(false)
     expect(readFileSync(shared, 'utf8')).toContain('Older revision.')
     expect(titles(laptop, scope)).toEqual([])
     expect(bodyOf(laptop, openScope, note.title)).toBe('Older revision.\n')
@@ -608,9 +697,30 @@ describe('knowledge between two nodes', () => {
     await laptop.ctx.knowledgeSync.sync(homeId)
     expect(titles(laptop, scope)).toEqual([local.title])
     owner['knowledge.setPrivateSync']?.(scope, [laptopId])
+    const keychain = vi.spyOn(laptop.ctx.secrets, 'available').mockResolvedValue(false)
+    await expect(laptop.ctx.knowledgeSync.sync(homeId)).rejects.toThrow('no system keychain')
+    expect(titles(laptop, scope)).toEqual([local.title])
+    expect(owner['knowledge.privateSync']?.(scope)).toMatchObject({
+      failures: [{ id: laptopId, message: expect.stringContaining('no system keychain') }],
+    })
+    expect(recipient['knowledge.privateSync']?.(scope)).toMatchObject({
+      failures: [{ id: homeId, message: expect.stringContaining('This computer has no system keychain') }],
+    })
+    keychain.mockRestore()
     await laptop.ctx.knowledgeSync.sync(homeId)
     await other.ctx.knowledgeSync.sync(homeId)
     expect(titles(laptop, scope)).toEqual([local.title, homeNote.title, note.title])
+    const [revision] = home.ctx.knowledge.syncRead(scope, [note.id])
+    const hash = hashOf(revision!.content)
+    for (const [machine, peer] of [[home, laptopId], [laptop, homeId]] as const) {
+      const file = join(machine.ctx.knowledge.dir, machine.ctx.knowledge.read(scope, note.id).path)
+      for (const path of [file, privateObject(machine, peer, scope, hash)]) {
+        const sealed = readFileSync(path, 'utf8')
+        expect(isEncryptedNote(sealed)).toBe(true)
+        expect(sealed).not.toContain('Scope shared by invitation.')
+      }
+      expect(bodyOf(machine, scope, note.title)).toBe('Scope shared by invitation.\n')
+    }
     expect(laptop.ctx.knowledge.privacy().scopes[scope]).toBe('private')
     expect(laptop.ctx.knowledge.privacy().notes[note.id]).toBe('trusted')
     expect(titles(other, scope)).toEqual([])

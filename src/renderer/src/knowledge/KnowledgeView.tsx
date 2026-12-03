@@ -30,6 +30,7 @@ type KnowledgePrivateSyncView = {
   computers: Array<{ id: string; name: string; chosen: boolean }>
   revoked: Array<{ id: string; name: string; pending: boolean; queued: boolean }>
   removed: Array<{ id: string; name: string }>
+  failures: Array<{ id: string; message: string }>
 }
 
 function ScopePrivacy({ scopeId }: { scopeId: string }) {
@@ -67,7 +68,8 @@ function ScopePrivacy({ scopeId }: { scopeId: string }) {
     }
   }
 
-  if (sync?.label !== 'private' && !sync?.revoked.length && !sync?.removed.length && error === undefined) return null
+  const failures = sync?.failures ?? []
+  if (sync?.label !== 'private' && !sync?.revoked.length && !sync?.removed.length && failures.length === 0 && error === undefined) return null
   return <>
     {sync?.label === 'private' && <details className="kn-note-meta">
       <summary>Private sync</summary>
@@ -87,6 +89,7 @@ function ScopePrivacy({ scopeId }: { scopeId: string }) {
       </fieldset>}
     </details>}
     {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+    {failures.map(({ id, message }) => <p className="error-line" role="alert" key={id}>{message}</p>)}
     {sync !== undefined && (sync.revoked.length > 0 || sync.removed.length > 0) && <div role="status">
       {sync.revoked.map(computer => <p className="kn-note-meta" key={computer.id}>{computer.pending
         ? `The Private copy will be removed from ${computer.name} at its next sync.${computer.queued ? ' Sharing will resume after removal is confirmed.' : ''}`

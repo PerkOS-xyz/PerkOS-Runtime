@@ -17,6 +17,9 @@ import { writeJson } from './store'
 
 export const KNOWLEDGE_PRIVACY_FILE = 'knowledge-privacy.json'
 export const PRIVATE_SCOPE_SYNC_VERSION = 2
+export const PRIVATE_SCOPE_KEY_SYNC = 'scope-key-v1'
+export const PRIVATE_SYNC_REQUIRES_TLS = 'Private knowledge sync requires an encrypted computer link.'
+export const PRIVATE_SYNC_REQUIRES_KEYS = 'Both computers need a Runtime version that confirms a local key before Private sync.'
 
 const ROUTE_DESCRIPTIONS: Record<RouteClass, string> = {
   local: 'a local route',
@@ -50,6 +53,10 @@ export function privateSyncAccess(value: unknown): PrivateSyncAccess | undefined
   return undefined
 }
 
+export function privateSyncUsesKey(access: PrivateSyncAccess | undefined): boolean {
+  return access?.mode === 'chosen' || access?.mode === 'copy'
+}
+
 export function canSyncScope(here: PrivateSyncAccess, there: PrivateSyncAccess): boolean {
   if (here.mode === 'copy') return there.mode === 'chosen' && here.offer === there.offer
   if (there.mode === 'copy') return here.mode === 'chosen' && there.offer === here.offer
@@ -60,11 +67,26 @@ export function samePrivateAccess(a: PrivateSyncAccess, b: PrivateSyncAccess): b
   return a.mode === b.mode && field(a, 'offer') === field(b, 'offer')
 }
 
+const PRIVATE_SYNC_FAILURE = {
+  keychain: 'has no system keychain for Private sync.',
+  key: 'could not protect the Private scope with its data key.',
+} as const
+export type PrivateSyncFailure = keyof typeof PRIVATE_SYNC_FAILURE
+
+export function readPrivateSyncFailure(value: unknown): PrivateSyncFailure | undefined {
+  return value === 'keychain' || value === 'key' ? value : undefined
+}
+
+export function privateSyncFailureMessage(failure: PrivateSyncFailure, computer = 'This computer'): string {
+  return `${computer} ${PRIVATE_SYNC_FAILURE[failure]}`
+}
+
 export interface KnowledgePrivateSyncView {
   label: KnowledgePrivacyLabel
   computers: Array<{ id: string; name: string; chosen: boolean }>
   revoked: Array<{ id: string; name: string; pending: boolean; queued: boolean }>
   removed: Array<{ id: string; name: string }>
+  failures: Array<{ id: string; message: string }>
 }
 
 type Computer = { name: string }

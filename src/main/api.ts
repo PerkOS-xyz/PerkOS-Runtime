@@ -52,7 +52,7 @@ import type {} from './core/account'
 import type {} from './core/listeners'
 import type {} from './core/listener-webhook'
 import type {} from './core/knowledge-sync'
-import { canSyncScope, isPrivateProject, pendingPrivateRemovals, PRIVATE_SCOPE_SYNC_VERSION, privateRemoval, privateSyncAccess, type KnowledgePrivateSyncView } from './core/knowledge-privacy'
+import { canSyncScope, isPrivateProject, pendingPrivateRemovals, PRIVATE_SCOPE_KEY_SYNC, PRIVATE_SCOPE_SYNC_VERSION, PRIVATE_SYNC_REQUIRES_KEYS, privateRemoval, privateSyncAccess, privateSyncFailureMessage, readPrivateSyncFailure, samePrivateAccess, type KnowledgePrivateSyncView } from './core/knowledge-privacy'
 import { KNOWLEDGE_LABELS_VERSION, readSyncLabel } from './core/knowledge/sync'
 import type {} from './core/coordinator'
 import type {} from './core/plan'
@@ -78,7 +78,7 @@ import { plainFolderReason, type RouterStatus } from '../shared/routing'
 import { AT_THE_COMPUTER } from './plugins/desks'
 import { isLinkedRequestId } from '../shared/linked-timeout'
 import { isPrivacyLabel } from '../shared/knowledge-privacy'
-import { protectKnowledgeScope, setKnowledgeScopePrivacy } from './core/knowledge-keys'
+import { setKnowledgeScopePrivacy } from './core/knowledge-keys'
 
 /** Only the linked transport can attach an authenticated delivery ID to a send-back. */
 export const LINKED_SEND_BACK = Symbol('linked send-back')
@@ -601,7 +601,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   }
   const privateSyncView = (scopeId: string): KnowledgePrivateSyncView => {
     const label = ctx.knowledge.syncPolicy(scopeId).scopeLabel ?? 'open'
-    if (!isPrivateProject(scopeId)) return { label, computers: [], revoked: [], removed: [] }
+    if (!isPrivateProject(scopeId)) return { label, computers: [], revoked: [], removed: [], failures: [] }
     const { chosen, revoked, removed, copies } = ctx.knowledge.privateScopeSync(scopeId)
     const peers = new Map<string, string>(Object.entries(chosen).map(([id, computer]) => [id, computer.name]))
     for (const { id, name } of host.remote?.incomingComputers() ?? []) peers.set(id, name)
@@ -614,6 +614,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         return pending || !Object.hasOwn(chosen, id) ? [{ id, name, pending, queued }] : []
       }),
       removed: Object.entries(removed).flatMap(([id, { name }]) => Object.hasOwn(copies, id) ? [] : [{ id, name }]),
+      failures: (ctx.get('knowledgeSync')?.privateSyncFailures(scopeId) ?? []).map(({ id, failure, local }) => {
+        const name = peers.get(id) ?? 'another computer'
+        return { id, message: `Private sync with ${name} was refused. ${privateSyncFailureMessage(failure, local ? undefined : name)}` }
+      }),
     }
   }
   const setPrivateSync = (value: unknown, ids: unknown): KnowledgePrivateSyncView => {
@@ -635,6 +639,14 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     const policy = ctx.knowledge.privateSyncPolicy(scopeId, host.peer, remote !== undefined, remote)
     if (remote !== undefined && !canSyncScope(policy.access, remote)) throw new Error('This Private scope is not shared with this computer.')
     return policy
+  }
+  const syncComputerName = (peer: string) => ctx.nodes.list().find(node => node.id === peer)?.name
+    ?? ownedListeners.get(ctx.root)?.peers().find(node => node.id === peer)?.name
+  const requirePrivateSyncKey = async (scopeId: string, peer: string): Promise<void> => {
+    const failure = await ctx.knowledgeSync.preparePrivateSync(scopeId)
+    if (failure === undefined) return
+    ctx.knowledgeSync.setPrivateSyncFailure(scopeId, peer, failure, true)
+    throw new Error(privateSyncFailureMessage(failure))
   }
   const knowledgeReadPolicy = (): ((note: PrivacyNote) => boolean) | undefined => {
     const coordinatorRead = coordinatorKnowledge ? ctx.knowledge.privacyFilter(undefined) : undefined
@@ -2285,7 +2297,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (host.peer === undefined || behind?.for.kind !== 'sparky') throw new Error('Only linked Runtime sync can exchange Private copy status.')
       // The existing link filter retains privacyLabels on restricted links. Only explicit v2
       // requests get the expanded envelope, so old peers still receive the numeric label version.
-      const privacyLabels = { version: KNOWLEDGE_LABELS_VERSION, privateScopes: PRIVATE_SCOPE_SYNC_VERSION }
+      const privacyLabels = { version: KNOWLEDGE_LABELS_VERSION, privateScopes: PRIVATE_SCOPE_SYNC_VERSION, scopeKey: PRIVATE_SCOPE_KEY_SYNC }
       if (command === undefined) return { ...hello, privacyLabels: { ...privacyLabels,
         removals: pendingPrivateRemovals(ctx.knowledge.syncDir, host.peer) } }
       const request = privateRemoval(work)
@@ -2293,14 +2305,34 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const accepted = ctx.knowledgeSync.privateRemovalAction(host.peer, command, request)
       return { ...hello, privacyLabels: { ...privacyLabels, accepted } }
     },
-    'knowledge.sync.entries': (value, privacyLabels, mode, probe) => {
+    'knowledge.sync.entries': (value, privacyLabels, mode, probe, encryption) => {
       linkedOnly()
       const withLabels = privacyLabels === KNOWLEDGE_LABELS_VERSION
       const scopeId = text(value, 'scope')
       if (withLabels && probe === PRIVATE_SCOPE_SYNC_VERSION && host.peer !== undefined && isPrivateProject(scopeId)) {
+        const peer = host.peer
         const remote = privateSyncAccess(mode)
         if (remote === undefined) throw new Error('Invalid Private scope access.')
-        return ctx.knowledge.privateSyncPolicy(scopeId, host.peer, true, remote).access
+        const current = () => ctx.knowledge.privateSyncPolicy(scopeId, peer, true, remote).access
+        const access = current()
+        if (canSyncScope(access, remote) && access.mode === 'open') {
+          ctx.get('knowledgeSync')?.setPrivateSyncFailure(scopeId, peer)
+          return access
+        }
+        if (encryption === undefined || !canSyncScope(access, remote)) return access
+        if (behind?.for.kind !== 'sparky') throw new Error('Only linked Runtime sync can check Private scope keys.')
+        const failure = readPrivateSyncFailure(encryption)
+        if (failure !== undefined) {
+          ctx.knowledgeSync.setPrivateSyncFailure(scopeId, peer, failure)
+          return access
+        }
+        if (encryption !== PRIVATE_SCOPE_KEY_SYNC) throw new Error('Invalid Private scope key status.')
+        return ctx.knowledgeSync.preparePrivateSync(scopeId).then(problem => {
+          const latest = current()
+          if (!samePrivateAccess(latest, access)) return latest
+          ctx.knowledgeSync.setPrivateSyncFailure(scopeId, peer, problem, true)
+          return { ...latest, encryption: problem ?? PRIVATE_SCOPE_KEY_SYNC }
+        })
       }
       const policy = knowledgeSyncPolicy(scopeId, withLabels ? mode : undefined)
       if (policy?.access.mode === 'blocked') {
@@ -2314,16 +2346,32 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const { entries, scopeLabel } = ctx.knowledge.syncEntries(scopeId, withLabels, policy?.visible)
       return withLabels ? { entries, scopeLabel } : entries
     },
-    'knowledge.sync.read': (value, ids, privacyLabels, mode) => {
+    'knowledge.sync.read': (value, ids, privacyLabels, mode, keyVersion) => {
       linkedOnly()
       const scopeId = text(value, 'scope')
       const withLabels = privacyLabels === KNOWLEDGE_LABELS_VERSION
       const policy = knowledgeSyncPolicy(scopeId, withLabels ? mode : undefined)
       if (policy?.access.mode === 'blocked') return []
-      const wanted = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string' && (policy?.visible(id) ?? true)) : []
-      return ctx.knowledge.syncRead(scopeId, wanted, withLabels)
+      const read = (current: typeof policy) => {
+        const wanted = Array.isArray(ids) ? ids.filter((id): id is string => typeof id === 'string' && (current?.visible(id) ?? true)) : []
+        return wanted.length === 0 ? [] : ctx.knowledge.syncRead(scopeId, wanted, withLabels)
+      }
+      const peer = host.peer
+      const access = policy?.access
+      if (peer === undefined || (access?.mode !== 'copy' && access?.mode !== 'chosen')) return read(policy)
+      if (keyVersion !== PRIVATE_SCOPE_KEY_SYNC) {
+        if (!Array.isArray(ids) || !ids.some(id => typeof id === 'string' && policy?.visible(id))) return []
+        throw new Error(PRIVATE_SYNC_REQUIRES_KEYS)
+      }
+      return requirePrivateSyncKey(scopeId, peer).then(() => {
+        const current = knowledgeSyncPolicy(scopeId, mode)
+        if (current === undefined || !samePrivateAccess(current.access, access)) return []
+        const notes = read(current)
+        ctx.knowledgeSync.keepPrivateSyncObjects(scopeId, peer, notes)
+        return notes
+      })
     },
-    'knowledge.sync.apply': (value, changes, privacyLabels, scopeLabel, mode) => {
+    'knowledge.sync.apply': (value, changes, privacyLabels, scopeLabel, mode, keyVersion) => {
       linkedOnly()
       const peer = host.peer
       if (peer === undefined) throw new Error('Only a linked computer can send synced notes.')
@@ -2331,8 +2379,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const withLabels = privacyLabels === KNOWLEDGE_LABELS_VERSION
       const policy = knowledgeSyncPolicy(scopeId, withLabels ? mode : undefined)
       if (policy?.access.mode === 'blocked') return
-      const name = ctx.nodes.list().find(node => node.id === peer)?.name
-        ?? ownedListeners.get(ctx.root)?.peers().find(node => node.id === peer)?.name
+      const name = syncComputerName(peer)
       const labels = withLabels ? { scopeLabel: readSyncLabel(scopeLabel === null && mode !== undefined ? undefined : scopeLabel) } : undefined
       const access = policy?.access
       const chosen = privateSyncAccess(mode)
@@ -2341,20 +2388,33 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         && !(access?.mode === 'chosen' && chosen?.mode === 'copy')) return
       if (receiveOffer !== undefined && ctx.knowledge.syncPolicy(scopeId).scopeLabel !== 'private'
         && labels?.scopeLabel !== 'private') throw new Error('Private scope sharing requires a Private label.')
-      const apply = (current: typeof policy) => ctx.knowledge.syncApply(scopeId, (Array.isArray(changes) ? changes : []).flatMap(change => {
-        const id = field(change, 'id')
-        if (typeof id !== 'string') return []
-        const path = field(change, 'path')
-        const content = field(change, 'content')
-        const noteLabel = labels === undefined ? undefined : readSyncLabel(field(change, 'noteLabel'))
-        return [{ id, ...(typeof path === 'string' ? { path } : {}), ...(typeof content === 'string' ? { content } : {}),
-          ...(field(change, 'deleted') === true ? { deleted: true } : {}), ...(noteLabel === undefined ? {} : { noteLabel }) }]
-      }), { id: peer, ...(name === undefined ? {} : { name }) }, labels, current === undefined ? undefined
-        : { visible: current.visible, receiveOffer })
-      if (access?.mode !== 'copy' && access?.mode !== 'chosen') return apply(policy)
-      return protectKnowledgeScope(ctx, scopeId).then(() => {
+      const apply = (current: typeof policy) => {
+        const updates = (Array.isArray(changes) ? changes : []).flatMap(change => {
+          const id = field(change, 'id')
+          if (typeof id !== 'string') return []
+          const path = field(change, 'path')
+          const content = field(change, 'content')
+          const noteLabel = labels === undefined ? undefined : readSyncLabel(field(change, 'noteLabel'))
+          return [{ id, ...(typeof path === 'string' ? { path } : {}), ...(typeof content === 'string' ? { content } : {}),
+            ...(field(change, 'deleted') === true ? { deleted: true as const } : {}), ...(noteLabel === undefined ? {} : { noteLabel }) }]
+        })
+        ctx.knowledge.syncApply(scopeId, updates, { id: peer, ...(name === undefined ? {} : { name }) }, labels,
+          current === undefined ? undefined : { visible: current.visible, receiveOffer })
+        return updates
+      }
+      if (access?.mode !== 'copy' && access?.mode !== 'chosen') {
+        apply(policy)
+        return
+      }
+      if (keyVersion !== PRIVATE_SCOPE_KEY_SYNC) throw new Error(PRIVATE_SYNC_REQUIRES_KEYS)
+      return requirePrivateSyncKey(scopeId, peer).then(() => {
         const current = knowledgeSyncPolicy(scopeId, mode)
-        if (current?.access.mode === access.mode && current.access.offer === access.offer) apply(current)
+        if (current === undefined || !samePrivateAccess(current.access, access)) return
+        const revisions = new Map(apply(current).filter(change => change.deleted !== true && change.path !== undefined
+          && change.content !== undefined).map(({ id, content }) => [id, content]))
+        if (revisions.size === 0) return
+        const installed = ctx.knowledge.syncRead(scopeId, [...revisions.keys()], withLabels)
+        ctx.knowledgeSync.keepPrivateSyncObjects(scopeId, peer, installed.filter(note => note.content === revisions.get(note.id)))
       })
     },
     'knowledge.sync.now': async () => {
