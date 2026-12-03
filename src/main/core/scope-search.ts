@@ -178,9 +178,10 @@ async function migrationMatches(folder: string, main: string, task: ScopeTask, s
   return found
 }
 
-type BuilderScopeRequest =
-  | { added: string[]; dropped?: string[] }
-  | { error: string; builderFiles?: string[]; dropped?: string[] }
+type BuilderScopeRequest = ({ added: string[] } | { error: string; builderFiles?: string[] }) & {
+  dropped?: string[]
+  excludedMatches?: string[]
+}
 
 export async function searchBuilderScope(
   answer: string, task: ScopeTask, folder: string, main: string | undefined, project: Project, signal: AbortSignal,
@@ -199,16 +200,20 @@ export async function searchBuilderScope(
   const report = dropped.length ? { dropped } : {}
   const proposed = new Set(builderFiles)
   const extras = [...matches.keys()].filter(path => !current.has(path) && !proposed.has(path)).sort()
-  const expansion = validateScopePaths([...builderFiles, ...extras], folder, project)
-  if ('error' in expansion) return { ...expansion, ...report }
-  if (expansion.paths.length <= MOST_SCOPE_FILES) return { added: expansion.paths, ...report }
-
   const describe = (path: string): string => {
     const match = matches.get(path)
     const reasons = [match?.names.length ? 'matched ' + match.names.join(', ') : '',
       match?.testOf === undefined ? '' : 'related test for ' + match.testOf].filter(Boolean)
     return '- ' + JSON.stringify(path) + (reasons.length ? ' (' + reasons.join(', ') + ')' : '')
   }
+  const combined = [...builderFiles, ...extras]
+  if (builderFiles.length <= MOST_SCOPE_FILES && combined.length > MOST_SCOPE_FILES) {
+    return { added: builderFiles, excludedMatches: extras.map(describe), ...report }
+  }
+  const expansion = validateScopePaths(combined, folder, project)
+  if ('error' in expansion) return { ...expansion, ...report }
+  if (expansion.paths.length <= MOST_SCOPE_FILES) return { added: expansion.paths, ...report }
+
   const error = [
     'Adding more than ' + MOST_SCOPE_FILES + ' files needs your decision.',
     'Builder’s files', ...builderFiles.map(describe),

@@ -80,9 +80,16 @@ it.each([
   expect(readMissingFileRequest(answer, folder, [])).toEqual({ error: expect.stringContaining(`protected path (${JSON.stringify(file)})`) })
 })
 
-it('sends a long or unsafe list to the person', () => {
-  const long = JSON.stringify({ action: 'missing_allowed_file', files: Array.from({ length: MOST_SCOPE_FILES + 1 }, (_, index) => `src/file-${index}.ts`) })
+it('requires approval when the builder explicitly requests more than the limit', () => {
+  const files = Array.from({ length: MOST_SCOPE_FILES + 1 }, (_, index) => `src/file-${index}.ts`)
+  const long = JSON.stringify({ action: 'missing_allowed_file', files })
+  expect(readMissingFileRequest(long, folder, [])).toEqual({
+    error: `Adding more than ${MOST_SCOPE_FILES} files needs your decision. Requested paths are ${files.map(path => JSON.stringify(path)).join(', ')}.`,
+  })
   expect(missingAllowedFiles(long, folder, [])).toBeUndefined()
+})
+
+it('does not add paths from unsafe or empty scope requests', () => {
   expect(missingAllowedFiles(JSON.stringify({ action: 'missing_allowed_file', files: ['src/ok.ts', '../outside.ts'] }), folder, [])).toBeUndefined()
   expect(missingAllowedFiles(JSON.stringify({ action: 'missing_allowed_file', files: [] }), folder, [])).toBeUndefined()
   expect(missingAllowedFile(JSON.stringify({ action: 'missing_allowed_file', files: ['a.ts', 'b.ts'] }), folder, [])).toBeUndefined()
