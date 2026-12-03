@@ -68,7 +68,7 @@ it('finds uses of exports and calls named in the task', async () => {
     .toEqual({ added: ['src/publisher.ts', 'src/alias.ts', 'src/legacy.ts', 'src/receiver.ts'] })
 })
 
-it('keeps the TASK-873 request to the six paths and their direct tests', async () => {
+it('keeps the TASK-873 request to the six requested paths and reports the extra test', async () => {
   const files = ['src/main/core/project-chat.ts', 'sparky-desk.ts', 'work.ts', 'projects.ts', 'board.ts', 'src/shared/contract.ts']
   const consumers = Object.fromEntries(Array.from({ length: 30 }, (_, i) => [
     `src/renderer/view-${i}.tsx`, "import type { Task } from '../shared/contract'\nhistory(); send(); clear(); answer();\n",
@@ -93,14 +93,58 @@ it('keeps the TASK-873 request to the six paths and their direct tests', async (
   }
 
   const result = await searchBuilderScope(notice(...files), task, folder, main, project, new AbortController().signal)
-  expect(result).toMatchObject({
-    builderFiles: files,
-    error: expect.stringContaining('"tests/project-chat.test.ts"'),
+  expect(result).toEqual({
+    added: files,
+    excludedMatches: ['- "tests/project-chat.test.ts" (related test for src/main/core/project-chat.ts)'],
     dropped: ['answer', 'clear', 'history', 'send'],
   })
-  expect(result && 'error' in result ? result.error.match(/"[^"]+\.[jt]sx?"/g) : []).toEqual(
-    [...files, 'tests/project-chat.test.ts'].map(path => JSON.stringify(path)),
-  )
+})
+
+it.each([false, true])('reports two extra tests when the builder requests five files (protected match: %s)', async protectedMatch => {
+  const files = ['src/producer.ts', 'src/consumer.ts', 'src/board.ts', 'src/work.ts', 'src/settings.ts']
+  const main = commit({
+    ...Object.fromEntries(files.map(path => [path, 'export {}\n'])),
+    'tests/event.test.ts': "expect(event).toBe('tasks/changed')\n",
+    'tests/producer.test.ts': "import '../src/producer'\n",
+  })
+  const task = { name: 'Replace tasks/changed', prompt: '' }
+  const settings = protectedMatch ? { ...project, mergeSensitivePaths: ['tests/event.test.ts'] } : project
+
+  expect(await searchBuilderScope(notice(...files), task, folder, main, settings, new AbortController().signal)).toEqual({
+    added: files,
+    excludedMatches: [
+      '- "tests/event.test.ts" (matched tasks/changed)',
+      '- "tests/producer.test.ts" (related test for src/producer.ts)',
+    ],
+  })
+})
+
+it.each([1, 3])('holds seven explicit paths with two already allowed and %i search matches', async count => {
+  const files = Array.from({ length: 7 }, (_, index) => `src/file-${index}.ts`)
+  const extras = Array.from({ length: count }, (_, index) => `tests/event-${index}.test.ts`)
+  const main = commit({
+    ...Object.fromEntries(files.map(path => [path, 'export {}\n'])),
+    ...Object.fromEntries(extras.map(path => [path, "expect(event).toBe('tasks/changed')\n"])),
+  })
+  const task = { name: 'Replace tasks/changed', prompt: '', files: files.slice(0, 2) }
+
+  expect(await searchBuilderScope(notice(...files), task, folder, main, project, new AbortController().signal)).toEqual({
+    error: [
+      'Adding more than 6 files needs your decision.',
+      'Builder’s files', ...files.map(path => `- "${path}"`),
+      'Files found by search', ...extras.map(path => `- "${path}" (matched tasks/changed)`),
+    ].join('\n'),
+    builderFiles: files.slice(2),
+  })
+})
+
+it('holds seven explicit paths even when all are already allowed', async () => {
+  const files = Array.from({ length: 7 }, (_, index) => `src/file-${index}.ts`)
+  const task = { name: 'Update the files', prompt: '', files }
+
+  expect(await searchBuilderScope(notice(...files), task, folder, undefined, project, new AbortController().signal)).toEqual({
+    error: expect.stringContaining('more than 6 files'),
+  })
 })
 
 it('does not seed names or related tests from a shared contract', async () => {
@@ -132,11 +176,12 @@ it('drops names found in over 25 code files and keeps names at the limit', async
   })
   const task = { name: 'Replace the event', prompt: 'Replace tasks/changed and `send`.' }
   const result = await searchBuilderScope(notice('listeners/0.ts'), task, folder, main, project, new AbortController().signal)
-  expect(result).toMatchObject({ dropped: ['send'], builderFiles: ['listeners/0.ts'] })
-  const detail = result && 'error' in result ? result.error : ''
-  expect(detail.match(/"listeners\/\d+\.ts"/g)).toHaveLength(25)
-  expect(detail).toContain('"listeners/24.ts" (matched tasks/changed)')
-  expect(detail).not.toContain('callers/')
+  expect(result).toEqual({
+    added: ['listeners/0.ts'],
+    dropped: ['send'],
+    excludedMatches: Array.from({ length: 24 }, (_, i) => `listeners/${i + 1}.ts`).sort()
+      .map(path => `- "${path}" (matched tasks/changed)`),
+  })
 })
 
 it('adds non-code files and scripts only when explicitly requested', async () => {

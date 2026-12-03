@@ -2164,7 +2164,13 @@ it('hands in a builder answer that requests scope for proof captures only', asyn
   } finally { await ctx.fiber.dispose() }
 })
 
-it.each([5, 8])('offers all %i migration files after the builder names two', async count => {
+it.each([
+  { count: 6, requested: 2, alreadyAllowed: 0 },
+  { count: 8, requested: 5, alreadyAllowed: 0 },
+  { count: 8, requested: 7, alreadyAllowed: 0 },
+  { count: 8, requested: 7, alreadyAllowed: 2 },
+  { count: 10, requested: 7, alreadyAllowed: 2 },
+])('handles $requested requested paths among $count migration matches with $alreadyAllowed already allowed', async ({ count, requested, alreadyAllowed }) => {
   const repo = testCheckout(dataDir)
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' })
   const files = Array.from({ length: count }, (_, index) => 'listener-' + index + '.ts')
@@ -2174,16 +2180,21 @@ it.each([5, 8])('offers all %i migration files after the builder names two', asy
   git('-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'Listeners')
   const ctx = await core()
   try {
+    await ctx.plugin(ProjectChat)
     await ctx.plugin(Roster)
     await ctx.plugin(Coordinator)
     const { task } = setup(ctx, false)
     const item = task('Replace the event', 'Replace the tasks/changed event and update `clear`.')
     ctx.projects.setFolder(item.projectId, repo)
-    ctx.projects.updateTask(item.id, { files: ['shared.ts'] })
+    const builderFiles = [files[1]!, files[0]!, ...files.slice(2, requested)]
+    const initialFiles = ['shared.ts', ...builderFiles.slice(0, alreadyAllowed)]
+    const newFiles = builderFiles.slice(alreadyAllowed)
+    ctx.projects.updateTask(item.id, { files: initialFiles })
     const judge = vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"needed":true,"reason":"The event is used in each file."}')
+    const notes = vi.spyOn(ctx.projectChat, 'note')
     const prompts: string[] = []
-    const builderFiles = [files[1]!, files[0]!]
-    const allFiles = [...builderFiles, ...files.slice(2)]
+    const extras = files.slice(requested)
+    const matches = extras.map(path => `- "${path}" (matched tasks/changed)`)
     reply = async function* (request) {
       prompts.push(request.messages.at(-1)!.content)
       yield prompts.length === 1
@@ -2192,7 +2203,7 @@ it.each([5, 8])('offers all %i migration files after the builder names two', asy
     }
 
     ctx.work.start(item.id)
-    const needsPerson = count > 6
+    const needsPerson = requested > 6
     await until(() => ctx.work.states().length === 0 && (needsPerson
       ? ctx.projects.task(item.id)?.dispatchState === 'held'
       : ctx.projects.task(item.id)?.status === 'Review'))
@@ -2201,34 +2212,42 @@ it.each([5, 8])('offers all %i migration files after the builder names two', asy
     if (needsPerson) {
       expect(judge).not.toHaveBeenCalled()
       expect(prompts).toHaveLength(1)
-      expect(current.files).toEqual(['shared.ts'])
+      expect(current.files).toEqual(initialFiles)
       expect(current.scopeRetried).toBeUndefined()
       const detail = [
         'Adding more than 6 files needs your decision.',
         'Builder’s files', ...builderFiles.map(path => `- "${path}" (matched tasks/changed)`),
-        'Files found by search', ...files.slice(2).map(path => `- "${path}" (matched tasks/changed)`),
+        'Files found by search', ...matches,
         '', 'Dropped common names clear.',
       ].join('\n')
       expect(current.error).toContain(detail)
       expect(questions).toEqual([expect.objectContaining({
         taskId: item.id, to: 'person', detail,
-        action: expect.objectContaining({ kind: 'add-builder-files', label: "Add only the builder's files", files: builderFiles }),
+        action: expect.objectContaining({ kind: 'add-builder-files', label: "Add only the builder's files", files: newFiles }),
       })])
       const question = questions[0]!
       expect(() => ctx.coordinator.act(item.projectId, question.id, { kind: 'sparky' })).toThrow('Only the person')
       await ctx.coordinator.act(item.projectId, question.id, { kind: 'person' })
       await until(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review')
-      expect(ctx.projects.task(item.id)?.files).toEqual(['shared.ts', ...builderFiles])
+      expect(ctx.projects.task(item.id)?.files).toEqual([...initialFiles, ...newFiles])
       expect(prompts).toHaveLength(2)
-      expect(prompts[1]).toContain(JSON.stringify(['shared.ts', ...builderFiles]))
+      expect(prompts[1]).toContain(JSON.stringify([...initialFiles, ...newFiles]))
       expect(ctx.coordinator.messages(item.projectId).find(message => message.id === question.id)?.ok).toBe(true)
     } else {
+      const added = newFiles.length + extras.length > 6 ? newFiles : [...newFiles, ...extras]
       expect(judge).toHaveBeenCalledOnce()
+      const review = JSON.parse(judge.mock.calls[0]![0].split('\n\n').at(-1)!)
+      expect(review.files.map((file: { path: string }) => file.path)).toEqual(added)
       expect(prompts).toHaveLength(2)
-      expect(prompts[1]).toContain(JSON.stringify(['shared.ts', ...allFiles]))
-      expect(current.files).toEqual(['shared.ts', ...allFiles])
+      expect(prompts[1]).toContain(JSON.stringify([...initialFiles, ...added]))
+      expect(current.files).toEqual([...initialFiles, ...added])
       expect(current.scopeRetried).toBe(true)
       expect(questions).toEqual([])
+      if (newFiles.length + extras.length > 6) {
+        expect(notes).toHaveBeenCalledWith(item.projectId, expect.stringContaining([
+          'Files found by search and excluded from the allowed files', ...matches, '', 'Dropped common names clear.',
+        ].join('\n')))
+      }
     }
   } finally { await ctx.fiber.dispose() }
 })
@@ -2734,7 +2753,7 @@ it.each([
     ctx.work.start(item.id)
     await until(() => prompt !== undefined && ctx.work.states().length === 0)
     expect(prompt).toContain('Open checklist')
-    const seesPrivate = routeClass === 'local' || !labelled
+    const seesPrivate = !labelled
     for (const note of [rule, matched, fallback]) {
       const body = ctx.knowledge.read(note.scopeId, note.id).body.trim()
       if (seesPrivate) expect(prompt).toContain(body)
@@ -2830,15 +2849,16 @@ it.each([
       expect(prompt).toContain(oldResult)
     }
     expect(ctx.projectChat.history(item.projectId).filter(message => message.content === 'Personal values masked: 1')).toHaveLength(protectedRoute ? 1 : 0)
-    if (routeClass === 'local') expect(prompt).toContain(privateBody)
-    else {
-      expect(prompt).not.toContain(rule.title)
-      expect(prompt).not.toContain(privateBody)
+    expect(prompt).not.toContain(rule.title)
+    expect(prompt).not.toContain(privateBody)
+    if (routeClass === 'local') {
+      const messages = ctx.projectChat.history(item.projectId).map(message => message.content)
+      expect(messages.filter(text => text.includes('Private note was left out'))).toEqual([
+        `${item.code} ${item.name}: 1 Private note was left out: this turn uses a project folder.`,
+      ])
     }
     const entries = (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId: reviewer.id })).entries
-    const titles = routeClass === 'local' ? [open.title, rule.title] : [open.title]
-    expect(entries.map(entry => entry.data)).toEqual([{ titles: expect.arrayContaining(titles) }])
-    expect((entries[0]?.data as { titles?: string[] })?.titles).toHaveLength(titles.length)
+    expect(entries.map(entry => entry.data)).toEqual([{ titles: [open.title] }])
     if (protectedRoute) {
       const cut = reviewPrompt({ ...item, result: oldResult }, diff.repeat(1000))
       const readRules = vi.spyOn(ctx.knowledge, 'rules')
@@ -2870,7 +2890,8 @@ it.each([
     const scope = `project:${item.projectId}`
     const rule = ctx.knowledge.write(scope, { title: 'Greeting rule', category: 'Rules', body: 'Use the preview greeting for malformed-greeting@example.test.' })
     if (label !== 'open') ctx.knowledge.setPrivacy({ kind: 'note', id: rule.id }, label)
-    const malformed = 'I checked the preview greeting for ' + (enabled ? '[EMAIL_1]' : 'malformed-greeting@example.test') + '.'
+    const malformed = label === 'private' ? 'I checked the preview greeting.'
+      : 'I checked the preview greeting for ' + (enabled ? '[EMAIL_1]' : 'malformed-greeting@example.test') + '.'
     let cloudReady = false
     let localPrompt: string | undefined
     let firstReviewId: string | undefined
@@ -2896,9 +2917,14 @@ it.each([
     ctx.projects.setReview(item.projectId, 'reviewer')
     ctx.projects.record(item.id, { status: 'Review', result: 'Updated the greeting.', worktree: ctx.projects.project(item.projectId)!.folder! })
     await until(() => firstReviewId !== undefined && ctx.projects.reviewRecord(item.projectId, firstReviewId)?.finishedAt !== undefined)
-    expect(localPrompt).toContain('Use the preview greeting for ' + (enabled ? '[EMAIL_1].' : 'malformed-greeting@example.test.'))
+    if (label === 'private') {
+      expect(localPrompt).not.toContain('malformed-greeting@example.test')
+      expect(cloudPrompts.join('\n')).not.toContain('malformed-greeting@example.test')
+    } else {
+      expect(localPrompt).toContain('Use the preview greeting for ' + (enabled ? '[EMAIL_1].' : 'malformed-greeting@example.test.'))
+    }
     const first = ctx.projects.reviewRecord(item.projectId, firstReviewId!)
-    if (label === 'open' && !enabled) {
+    if (label !== 'trusted' && !enabled) {
       expect(first?.state).toBe('approved')
       expect(cloudPrompts).toEqual([expect.stringContaining(malformed)])
     } else {
@@ -3030,7 +3056,7 @@ it('starts a separate task session when knowledge permissions change', async () 
     expect(free?.chatId).not.toBe(unlabelled?.chatId)
     expect(free?.text).not.toContain(body)
     expect(local?.chatId).not.toBe(free?.chatId)
-    expect(local?.text).toContain(body)
+    expect(local?.text).not.toContain(body)
     expect(retry?.chatId).toBe(local?.chatId)
     expect(freeAgain?.chatId).toBe(free?.chatId)
     expect(freeAgain?.text).not.toContain(body)

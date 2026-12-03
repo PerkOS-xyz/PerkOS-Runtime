@@ -513,7 +513,7 @@ export class Chats extends Service {
     }
   }
 
-  private async turnBrief(thread: ChatThread, bot: Bot, runs: string, routeClass: RouteClass | undefined, signal: AbortSignal, protectedTurn?: ProtectedTurn, readTasks?: (tasks: string[]) => void): Promise<{
+  private async turnBrief(thread: ChatThread, bot: Bot, runs: string, routeClass: RouteClass | undefined, folder: string | undefined, signal: AbortSignal, protectedTurn?: ProtectedTurn, readTasks?: (tasks: string[]) => void): Promise<{
     brief: ChatBrief
     knowledgePolicy?: string
     privacyNotice?: string
@@ -522,11 +522,11 @@ export class Chats extends Service {
     const destination = thread.coordinatorKnowledge ? undefined : routeClass
     const knowledge = this.ctx.get('knowledge')
     const scopes = thread.knowledgeScopes?.() ?? (protectedTurn !== undefined && thread.projectId !== undefined ? ['project:' + thread.projectId] : undefined)
-    const policy = scopes === undefined ? undefined : knowledge?.chatPrivacy(destination, scopes)
+    const policy = scopes === undefined ? undefined : knowledge?.chatPrivacy(destination, scopes, folder)
     const sanitizer = protectedTurn?.sanitizer
-    const omissions = privacyOmissions(destination)
+    const omissions = privacyOmissions(destination, folder)
     const briefKnowledge: ChatKnowledge | undefined = policy === undefined && protectedTurn === undefined ? undefined : {
-      canRead: omissions.track(policy?.canRead ?? (protectedTurn === undefined ? undefined : knowledge?.privacyFilter(destination))),
+      canRead: omissions.track(policy?.canRead ?? (protectedTurn === undefined ? undefined : knowledge?.privacyFilter(destination, folder))),
       revision: sanitizer === undefined ? policy?.revision : protectedTurn?.revision,
       sanitizer: thread.projectId === undefined ? undefined : sanitizer,
       sanitizerForProject: id => protectedTurn?.projects.has(id) ? sanitizer : undefined,
@@ -534,7 +534,7 @@ export class Chats extends Service {
     const extra = await thread.brief?.(bot.id, runs, signal, readTasks, destination, briefKnowledge) ?? ''
     if (asked === undefined) return { brief: extra, knowledgePolicy: briefKnowledge?.revision, privacyNotice: omissions.notice() }
     signal.throwIfAborted()
-    const global = briefKnowledge === undefined ? globalChatPrivacy(this.dataDir, destination) : undefined
+    const global = briefKnowledge === undefined ? globalChatPrivacy(this.dataDir, destination, folder) : undefined
     const own = [...this.briefs].map(provider => provider(bot, asked, runs, destination))
     own.push(knowledge?.relevant(asked, undefined, undefined, false, briefKnowledge?.canRead ?? omissions.track(global?.canRead), briefKnowledge?.sanitizer) ?? '')
     const text = [typeof extra === 'string' ? extra : extra.text, ...own].filter(Boolean).join('\n\n')
@@ -773,7 +773,7 @@ export class Chats extends Service {
       const answeringRoute = route === undefined ? routeClass : route.routeClass
       sanitizer = knowledgeSanitizer(answeringRoute, enabled, thread.projectId === undefined ? HOME_PLACEHOLDER_START : undefined)
       const protectedTurn = enabled ? { sanitizer, revision: `sanitized:${turnId}`, projects: protectedProjects } : undefined
-      const context = await this.turnBrief(thread, configured, runtime.id, answeringRoute, controller.signal, protectedTurn, tasks => {
+      const context = await this.turnBrief(thread, configured, runtime.id, answeringRoute, folder, controller.signal, protectedTurn, tasks => {
         if (checkpoint !== undefined && !controller.signal.aborted && tasks.length > 0) checkpoint.tasks = tasks.slice(0, 8).map(task => task.slice(0, 180))
       })
       knowledgePolicy = context.knowledgePolicy
@@ -1002,7 +1002,7 @@ export class Chats extends Service {
         turn.thread.projectId === undefined ? HOME_PLACEHOLDER_START : undefined)
       // Placeholder numbers can refer to different values in the next turn.
       const protectedTurn = enabled ? { sanitizer, revision: `sanitized:${turnId}`, projects: turn.protectedProjects } : undefined
-      const context = await this.turnBrief(turn.thread, bot, turn.runtime.id, answeringRoute, turn.controller.signal, protectedTurn)
+      const context = await this.turnBrief(turn.thread, bot, turn.runtime.id, answeringRoute, turn.folder, turn.controller.signal, protectedTurn)
       const fileInstruction = sanitizer?.fileInstruction()
       if (fileInstruction) persona += '\n\n' + fileInstruction
       knowledgePolicy = context.knowledgePolicy
