@@ -3022,10 +3022,11 @@ export class Projects extends Service {
   }
 
   /** Keep the closure note with the status change, then retire any pending merge card. */
-  finishReplacedReview(task: Task, reason: string, by: Initiator, completion: TaskCompletion): void {
+  finishReplacedReview(task: Task, reason: string, by: Initiator, completion: TaskCompletion, replacement = false): void {
     const note = { id: randomUUID(), text: reason, author: initiatorText(by), at: Date.now(), state: 'recorded' as const }
     this.record(task.id, {
       status: 'Done', completion, reviewClosed: true, notes: [...(task.notes ?? []), note], dispatchState: null, waitNotice: null,
+      ...(replacement && completion.kind === 'pull-request' ? { pr: completion.pr, approvedHead: null, approvalBy: null } : {}),
       reviewNotice: null, reviewAttempt: null, reviewRetry: null, checksWithout: null, mergeApproval: null,
       mergeCheckOutput: null, mergeCheckReuse: null, catchUps: null, catchUp: null, error: null,
     }, by, completion.kind === 'closed-without-merge' ? undefined : { via: 'by-hand' })
