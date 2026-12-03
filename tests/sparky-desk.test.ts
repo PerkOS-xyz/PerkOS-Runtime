@@ -1152,7 +1152,7 @@ describe("a project's own chat with Sparky", () => {
       const self = ctx.nodes.self()
       ctx.projects.setRouter(project.id, { nodeId: self.id, name: self.name, moves: true })
       ctx.projects.createTask({ projectId: project.id, name: 'Publish checkout', parents: [task.id] })
-      const live = { remoteWorking: 0, look: 0, lookAt: undefined as number | undefined }
+      const live = { remoteWorking: 0, look: 0, lookAt: undefined as number | undefined, unanswered: [] as string[] }
       const status = (nodeId: string, working: number): RouterStatus => ({
         version: ROUTING_VERSION, at: Date.now(), nodeId, name: nodeId, stopped: false, updating: false, updatePending: false,
         takes: true, limit: 8, working, queued: 0,
@@ -1163,7 +1163,7 @@ describe("a project's own chat with Sparky", () => {
         overview: () => ({
           computer: { id: self.id, name: self.name },
           projects: [{ id: project.id, name: project.name, moves: true, whyNot: {}, reviewHold: { held: [], open: [] } }],
-          lastLook: { at: live.lookAt ?? Date.now() + live.look, durationMs: 1, ready: 0, unanswered: [] },
+          lastLook: { at: live.lookAt ?? Date.now() + live.look, durationMs: 1, ready: 0, unanswered: live.unanswered },
           statuses: { [self.id]: status(self.id, 0), peer: status('peer', live.remoteWorking) },
           decisionsLastHour: 0,
         }),
@@ -1281,6 +1281,59 @@ describe("a project's own chat with Sparky", () => {
         await observe()
         expect(news()).toHaveLength(1)
         expect(shared()).toHaveLength(1)
+      } finally {
+        vi.useRealTimers()
+        await ctx.fiber.dispose()
+      }
+    })
+
+    it('does not say it when autoRun is switched off before the line posts', async () => {
+      const { ctx, project, live, news, shared, observe } = await idleFixture()
+      try {
+        await observe()
+        live.look++
+        await vi.advanceTimersByTimeAsync(14_705)
+        ctx.projects.setAutoRun(project.id, false)
+        await vi.advanceTimersByTimeAsync(300)
+        expect(news()).toEqual([])
+        expect(shared()).toEqual([])
+      } finally {
+        vi.useRealTimers()
+        await ctx.fiber.dispose()
+      }
+    })
+
+    it('does not count a look where an allowed computer did not answer', async () => {
+      const { ctx, live, news, shared, observe } = await idleFixture()
+      try {
+        live.unanswered = ['peer']
+        await observe(4)
+        expect(news()).toEqual([])
+        expect(shared()).toEqual([])
+        live.unanswered = []
+        await observe()
+        expect(news()).toEqual([])
+        await observe()
+        expect(news()).toHaveLength(1)
+      } finally {
+        vi.useRealTimers()
+        await ctx.fiber.dispose()
+      }
+    })
+
+    it('needs two looks for a new decision on the same card', async () => {
+      const { ctx, task, news, observe } = await idleFixture()
+      try {
+        await observe(2)
+        expect(news()).toHaveLength(1)
+        // The card goes back to work and returns to Review: a new decision, one look in.
+        ctx.projects.record(task.id, { status: 'In progress', result: 'Fixing it.' })
+        await vi.advanceTimersByTimeAsync(1_000)
+        ctx.projects.record(task.id, { status: 'Review', result: 'Built it again.', reviewNotice: 'Waiting for you: checks: npm test' })
+        await observe()
+        expect(news()).toHaveLength(1)
+        await observe()
+        expect(news()).toHaveLength(2)
       } finally {
         vi.useRealTimers()
         await ctx.fiber.dispose()

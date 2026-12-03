@@ -2844,10 +2844,10 @@ export class SparkyDesk extends Service {
       return
     }
     const state = this.idleBlocks.get(project.id)
-    const same = state?.key === block.taskId
+    const same = state?.key === block.episode
     // The same look read again is not a second observation.
     const next = same ? { ...state, looks: block.look === state.look ? state.looks : state.looks + 1, look: block.look }
-      : { key: block.taskId, looks: 1, look: block.look, since: Date.now(), said: false }
+      : { key: block.episode, looks: 1, look: block.look, since: Date.now(), said: false }
     this.idleBlocks.set(project.id, next)
     if (next.looks < 2 || next.said) return
     next.said = true
@@ -2856,8 +2856,10 @@ export class SparkyDesk extends Service {
       key: id, what: 'sparky', name: 'Sparky', line: block.line,
       beforePost: () => {
         // The block or the idleness may have ended while the line waited.
-        const now = this.idleBlock(project)
-        if (now === undefined || now.taskId !== block.taskId) {
+        // Read the project again: autoRun, the episode and the step must be exactly the ones that were confirmed.
+        const fresh = this.ctx.projects.project(project.id)
+        const now = fresh === undefined ? undefined : this.idleBlock(fresh)
+        if (now === undefined || now.episode !== block.episode) {
           if (this.idleBlocks.get(project.id)?.since === next.since) this.idleBlocks.delete(project.id)
           return false
         }
@@ -2884,6 +2886,8 @@ export class SparkyDesk extends Service {
     if (readyToRoute(board).length > 0) return undefined
     const input = { project, settings: project.router?.settings, statuses: overview.statuses, now, board, promised: {} }
     const allowed = Object.entries(overview.statuses).filter(([id]) => buildNodeExclusion(project, id) === undefined)
+    // An allowed computer that did not answer this look leaves the picture unconfirmed.
+    if (overview.lastLook?.unanswered.some(id => buildNodeExclusion(project, id) === undefined)) return undefined
     if (this.ctx.get('work')?.builderStatus().running) return undefined
     // Builds anywhere on an allowed computer, remote ones included, mean the project is working.
     if (allowed.some(([, status]) => status.working > 0 || status.queued > 0)) return undefined
@@ -2902,7 +2906,7 @@ export class SparkyDesk extends Service {
     const dependents = item.waitingTasks ?? 0
     const line = `${project.name} is idle waiting for your decision on ${item.code || item.name}: ${item.reason.replace(/ · [^·]*$/, '')}. `
       + `Next: ${step} ${dependents} ${dependents === 1 ? 'task waits' : 'tasks wait'} for it.`
-    return { taskId, look, line }
+    return { taskId, look, line, episode: `${taskId}|${item.since ?? ''}|${item.reason}|${step}` }
   }
 
   private checkBoardCompletion(projectId: string, tasks: readonly Task[]): void {
