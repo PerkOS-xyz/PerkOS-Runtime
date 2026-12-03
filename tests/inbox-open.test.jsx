@@ -3,12 +3,16 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { App } from '../src/renderer/src/App'
+import { HomeDecisions } from '../src/renderer/src/home/HomeDecisions'
 import { projectChatId, sparkyChatId } from '../src/shared/chats'
 
 vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
 vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
 vi.mock('../src/renderer/src/home/HomeView', () => ({
-  HomeView: ({ summary }) => <main data-home>{summary?.review.map(item => item.name).join(', ')}</main>,
+  HomeView: ({ summary, approvalItems, approvalCount, approvalStatus, onOpenInbox }) => <main>
+    <span data-home>{summary?.review.map(item => item.name).join(', ')}</span>
+    <HomeDecisions items={approvalItems} count={approvalCount} status={approvalStatus} onOpen={onOpenInbox} />
+  </main>,
 }))
 vi.mock('../src/renderer/src/work/BoardMotion', () => ({
   BoardMotion: ({ children }) => children,
@@ -126,6 +130,18 @@ afterEach(async () => {
 const click = element => act(async () => element.click())
 const button = (label, within = host) => [...within.querySelectorAll('button')].find(el => el.textContent === label)
 const row = (...parts) => [...host.querySelectorAll('.inbox-list > li')].find(el => parts.every(part => el.textContent.includes(part)))
+
+it('shows five preview decisions and opens the selected action without mixing alerts', async () => {
+  await click(host.querySelector('.rail-tab[title^="Home ("]'))
+  const rows = [...host.querySelectorAll('.home-decision-row')]
+  expect(rows).toHaveLength(5)
+  await click(rows.find(button => button.textContent.includes('Local review')))
+  expect(host.querySelector('.inbox-view h1').textContent).toBe('Pending decisions')
+  expect(document.activeElement).toBe(row('Local review'))
+  expect(button('Approve', row('Local review'))).toBeTruthy()
+  await click(button('Show all Inbox items'))
+  expect(host.querySelector('.inbox-view h1').textContent).toBe('Inbox')
+})
 
 it('opens the selected task once across businesses and keeps the board request consumed on return', async () => {
   await click(button('Open task', row('Local review')))

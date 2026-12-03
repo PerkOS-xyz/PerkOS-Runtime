@@ -2716,6 +2716,40 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 
 .home-pick { display: flex; flex-direction: column; gap: 12px; padding: 14px; border-radius: 16px; border: 1px solid var(--line); background: var(--surface-72); animation: rise 360ms cubic-bezier(.2,.8,.2,1) both; }
 .home-dashboard { min-width: 0; min-height: 0; overflow: auto; padding: clamp(12px, 2.5vw, 28px); }
+.home-decisions {
+  flex: none;
+  display: grid;
+  gap: 8px;
+  margin-bottom: 16px;
+  padding: 14px 16px;
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--surface);
+}
+.home-decisions header { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+.home-decisions h2, .home-decisions p, .home-decisions ol { margin: 0; }
+.home-decisions h2 { font-size: 15px; }
+.home-decisions :is(header > span, p, small, .home-decision-impact) { color: var(--text-muted); font-size: 12px; }
+.home-decisions ol { list-style: none; padding: 0; }
+.home-decisions li + li { border-top: 1px solid var(--line); }
+.home-decision-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 2px;
+  border: 0;
+  background: var(--transparent);
+  color: var(--text);
+  text-align: left;
+}
+.home-decision-row:hover, .home-decision-row:focus-visible { background: var(--surface-hover); }
+.home-decision-row:focus-visible { outline: 2px solid var(--text); outline-offset: -2px; }
+.home-decision-row:has(.home-decision-impact) { grid-template-columns: minmax(0, 1fr) auto auto; }
+.home-decision-row :is(strong, small) { display: block; overflow-wrap: anywhere; }
+.home-decision-row strong { font-size: 13px; }
+.home-decisions > .link-button { justify-self: start; }
 .builder-idle-notice { margin: 0; color: var(--text-muted); font-size: 12px; overflow-wrap: anywhere; }
 .home-dashboard > .builder-idle-notice { margin-bottom: 12px; }
 .home-dashboard .home-pick { gap: 16px; border: 0; padding: 0; background: var(--transparent); animation: none; }
@@ -4861,6 +4895,7 @@ button.kn-privacy:hover { border-color: currentColor; }
 .inbox-view > h1,
 .inbox-view > p,
 .inbox-list,
+.inbox-filter,
 .inbox-manual-merges,
 .inbox-incomplete {
   max-width: 880px;
