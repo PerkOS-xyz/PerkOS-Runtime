@@ -210,7 +210,7 @@ export function tempRootOrSystem(): string {
   return workTempRoot() ?? tmpdir()
 }
 
-/** The system's temporary folder: only to sweep what earlier versions of the app left there. */
+/** The system's temporary folder, for sweeping old leftovers and operations that need its local filesystem. */
 export function systemTempRoot(): string {
   return tmpdir()
 }

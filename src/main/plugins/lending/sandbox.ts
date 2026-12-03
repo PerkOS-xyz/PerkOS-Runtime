@@ -1,0 +1,181 @@
+import { execFile, spawn } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
+import { addAbortListener } from 'node:events'
+import { lstat, opendir, realpath } from 'node:fs/promises'
+import { homedir } from 'node:os'
+import { isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { promisify } from 'node:util'
+import type { LendingGrant } from '../../../shared/contract'
+import { lendingSandboxLimits } from '../../core/lending-grant'
+import { runLendingSetup } from '../../core/worktree-setup'
+import { containerRelay, egressProxy, PROXY_PORT, relay } from './egress-proxy'
+
+export const SANDBOX_UNSUPPORTED = 'Lending execution is not supported on this system yet. It requires Linux with Docker.'
+const image = 'docker.io/library/node:24-bookworm@sha256:cc20f01f0ea153efb1ec65804424f45637920784bba93874171d228c386fcb5f'
+const label = 'com.perkos.lending-sandbox'
+const dockerArgs = ['--host', 'unix:///var/run/docker.sock', '--config', '/nonexistent']
+const dockerEnv = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/nonexistent' }
+const exec = promisify(execFile)
+
+async function docker(args: string[], timeout = 20_000, signal?: AbortSignal): Promise<string> {
+  const { stdout } = await exec('docker', [...dockerArgs, ...args], { env: dockerEnv, cwd: '/', timeout, signal, maxBuffer: 1024 * 1024 })
+  return stdout
+}
+
+const within = (base: string, path: string) => {
+  const rest = relative(base, path)
+  return !isAbsolute(rest) && rest !== '..' && !rest.startsWith('..' + sep)
+}
+
+/** Only a dedicated, quiescent checkout assembled by the lender may be handed to Docker. */
+async function checkCheckout(path: string, signal: AbortSignal): Promise<void> {
+  for await (const entry of await opendir(path)) {
+    signal.throwIfAborted()
+    const child = join(path, entry.name)
+    const info = await lstat(child)
+    if (info.isDirectory()) await checkCheckout(child, signal)
+    else if (!(info.isFile() && info.nlink === 1) && !info.isSymbolicLink()) {
+      throw new Error('The sandbox checkout contains a special or hard-linked file.')
+    }
+  }
+}
+
+export type GuestCommands = {
+  readonly signal: AbortSignal
+  run(argv: string[]): Promise<string>
+}
+
+type Active = { stop: AbortController; finished: Promise<unknown> }
+
+export class LendingSandbox {
+  private readonly selector: string
+  private readonly active = new Map<string, Active>()
+  private ready?: Promise<void>
+  private disposed = false
+
+  constructor(private readonly dataDir: string, private readonly refused: (grantId: string, target: string) => void) {
+    this.selector = label + '=' + createHash('sha256').update(resolve(dataDir)).digest('hex')
+  }
+
+  start(): Promise<void> {
+    if (process.platform !== 'linux') return Promise.resolve()
+    return this.ready ??= this.reap().catch(error => {
+      this.ready = undefined
+      throw error
+    })
+  }
+
+  private async reap(): Promise<void> {
+    const ids = (await docker(['ps', '-aq', '--filter', 'label=' + this.selector])).trim().split(/\s+/).filter(Boolean)
+    if (ids.length > 0) await docker(['rm', '-f', ...ids])
+  }
+
+  cancel(grantId: string): void {
+    this.active.get(grantId)?.stop.abort(new Error('The lending task was cancelled.'))
+  }
+
+  running(grantId: string): boolean { return this.active.has(grantId) }
+
+  async dispose(): Promise<void> {
+    this.disposed = true
+    const running = [...this.active.values()]
+    for (const grantId of this.active.keys()) this.cancel(grantId)
+    await Promise.allSettled([...running.map(run => run.finished), this.ready])
+  }
+
+  async run<T>(grant: LendingGrant, checkout: string, deadline: number, work: (guest: GuestCommands) => Promise<T>): Promise<T> {
+    if (process.platform !== 'linux') throw new Error(SANDBOX_UNSUPPORTED)
+    const caps = lendingSandboxLimits(grant.sandbox)
+    if (this.disposed || this.active.has(grant.id)) throw new Error('The lending sandbox is unavailable or already in use.')
+    const until = Math.min(deadline, grant.limits.until, Date.now() + grant.limits.maxTaskMinutes * 60_000)
+    if (!Number.isFinite(until) || until <= Date.now()) throw new Error('The lending task has no time left.')
+    const stop = new AbortController()
+    const timer = setTimeout(() => stop.abort(new Error('The lending task reached its wall-clock limit.')),
+      Math.min(until - Date.now(), 2 ** 31 - 1))
+    const finished = this.execute(grant, checkout, until, stop.signal, caps, work)
+    this.active.set(grant.id, { stop, finished })
+    try { return await finished } finally {
+      clearTimeout(timer)
+      this.active.delete(grant.id)
+    }
+  }
+
+  private async execute<T>(grant: LendingGrant, checkout: string, until: number, signal: AbortSignal,
+    caps: ReturnType<typeof lendingSandboxLimits>, work: (guest: GuestCommands) => Promise<T>): Promise<T> {
+    await this.start()
+    const source = await realpath(checkout)
+    const data = await realpath(this.dataDir)
+    const home = await realpath(homedir())
+    if (within(source, home) || within(source, data) || within(data, source) || /[",\r\n]/.test(source)) {
+      throw new Error('Choose a dedicated task checkout outside the application data folder.')
+    }
+    await checkCheckout(source, signal)
+    const info = JSON.parse(await docker(['info', '--format', '{{json .}}'], 20_000, signal)) as Record<string, unknown>
+    if (info.OSType !== 'linux' || !['MemoryLimit', 'SwapLimit', 'CpuCfsPeriod', 'CpuCfsQuota', 'PidsLimit']
+      .every(key => info[key] === true)) throw new Error('Docker cannot enforce every lending resource limit.')
+    try {
+      await docker(['image', 'inspect', image, '--format', '{{.Id}}'], 20_000, signal)
+    } catch {
+      // A cold Docker host needs the trusted image before it can create a sandbox.
+      signal.throwIfAborted()
+      await docker(['image', 'pull', image], 300_000, signal)
+    }
+    signal.throwIfAborted()
+
+    const name = 'perkos-lending-' + randomUUID()
+    const proxyUrl = 'http://127.0.0.1:' + PROXY_PORT
+    const env = {
+      HOME: '/work/home', TMPDIR: '/work/tmp', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0',
+      HTTP_PROXY: proxyUrl, HTTPS_PROXY: proxyUrl, http_proxy: proxyUrl, https_proxy: proxyUrl,
+      ALL_PROXY: proxyUrl, all_proxy: proxyUrl, NO_PROXY: '', no_proxy: '', NODE_USE_ENV_PROXY: '1',
+    }
+    const proxy = await egressProxy(grant.network.egress, target => this.refused(grant.id, target))
+    let tunnel: ReturnType<typeof relay> | undefined
+    let created = false
+    let abortListener: ReturnType<typeof addAbortListener> | undefined
+    const abort = new Promise<never>((_, reject) => { abortListener = addAbortListener(signal, () => reject(signal.reason)) })
+    // Silent: The same rejection is consumed by the races below, including if setup is still starting.
+    void abort.catch(() => undefined)
+    try {
+      signal.throwIfAborted()
+      await docker(['create', '--name', name, '--label', this.selector, '--pull=never',
+        '--network=none', '--ipc=none', '--read-only', '--cap-drop=ALL', '--security-opt=no-new-privileges',
+        '--log-driver=none', '--pids-limit=128', '--user=1000:1000',
+        '--cpus=' + caps.cpus, '--memory=' + caps.memoryMiB + 'm', '--memory-swap=' + caps.memoryMiB + 'm',
+        '--mount', 'type=bind,src=' + source + ',dst=/checkout,readonly,bind-recursive=disabled',
+        '--tmpfs', '/work:rw,exec,nosuid,nodev,size=' + caps.diskMiB + 'm,uid=1000,gid=1000,mode=0700',
+        ...Object.entries(env).flatMap(([key, value]) => ['--env', key + '=' + value]),
+        '--entrypoint', '/bin/sleep', image, String(Math.max(0, until - Date.now()) / 1000)])
+      created = true
+      signal.throwIfAborted()
+      await docker(['start', name])
+      signal.throwIfAborted()
+      await docker(['exec', name, '/bin/sh', '-ec', 'mkdir /work/home /work/tmp /work/repo && cp -R /checkout/. /work/repo'], 300_000, signal)
+      const child = spawn('docker', [...dockerArgs, 'exec', '-i', name, '/usr/local/bin/node', '-e', containerRelay],
+        { env: dockerEnv, cwd: '/', stdio: ['pipe', 'pipe', 'ignore'] })
+      const connected = new Promise<void>(resolve => { tunnel = relay(child.stdout, child.stdin, proxy.open, resolve) })
+      const disconnected = new Promise<never>((_, reject) => {
+        child.once('close', () => reject(new Error('The lending sandbox proxy stopped.')))
+        child.once('error', reject)
+      })
+      const run = (argv: string[]) => {
+        signal.throwIfAborted()
+        return docker(['exec', '--workdir', '/work/repo', name, ...argv], Math.max(1, Math.ceil(until - Date.now())), signal)
+      }
+      await Promise.race([connected, disconnected, abort])
+      await Promise.race([runLendingSetup(run), disconnected, abort])
+      return await Promise.race([work({ signal, run }), disconnected, abort])
+    } catch (error) {
+      signal.throwIfAborted()
+      throw error
+    } finally {
+      abortListener?.[Symbol.dispose]()
+      tunnel?.stop()
+      try {
+        if (created) await docker(['rm', '-f', name])
+      } finally {
+        await proxy.close()
+      }
+    }
+  }
+}

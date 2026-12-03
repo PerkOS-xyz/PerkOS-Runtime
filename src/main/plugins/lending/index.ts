@@ -7,6 +7,7 @@ import { linkNetwork } from '../../core/link-requests'
 import { pinnedPost, PinnedLinkAgent } from '../../core/link-tls'
 import { signedBy, thumbprintOf, type NodeKey, type PublicJwk } from '../../core/node-key'
 import { DeskRefusal, type LendingDesk, type TaskMethod } from './desk'
+import type { LendingSandbox } from './sandbox'
 
 export const name = 'lending'
 export const LENDING_PATH = '/lend'
@@ -25,7 +26,15 @@ type DeskPeer = { id: string; key: PublicJwk; offer(): LendingOffer | undefined 
 type DeskAccess = { issuer: string; offer(invitation: unknown): LendingOffer | undefined; borrower(): DeskPeer | undefined }
 export type DeskListener = (request: IncomingMessage, response: ServerResponse, access: () => DeskAccess | undefined) => Promise<void>
 
-export function apply(ctx: Context, { desk, register }: { desk: LendingDesk; register: (listen: DeskListener) => () => void }): void {
+export function apply(ctx: Context, { desk, sandbox, register }: {
+  desk: LendingDesk; sandbox: LendingSandbox; register: (listen: DeskListener) => () => void
+}): void {
+  ctx.effect(() => {
+    void sandbox.start().then(() => desk.recover()).catch(error => {
+      ctx.get('log')?.error('io.step', 'lending sandbox recovery', error, { expected: true })
+    })
+    return () => sandbox.dispose()
+  })
   ctx.effect(() => register((request, response, access) => listenAtDesk(desk, request, response, access)))
 }
 

@@ -34,7 +34,7 @@ import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey
 import { encryptedPort, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
-import { LENDING_GRANTS_HEADER, lendingDraft, LendingGrants } from './core/lending-grant'
+import { LENDING_GRANTS_HEADER, lendingDraft, LendingGrants, lendingSandboxLimits } from './core/lending-grant'
 import { INTRODUCTION_DECLINED, INTRODUCTION_WAITS, IntroductionDeclined, IntroductionWaits, LinkRequests, linkNetwork, nearby } from './core/link-requests'
 import { nodeFingerprint } from '../shared/key'
 import { LINK_FROM_OWNED, LINK_GUEST, OWNED_METHODS, OWNED_REQUEST, OWNED_ROLLBACK_READ, UNCHECKED_MS, ownComputerLink, ownedListeners, type ByAccount, type LinkClosed, type OwnedCall, type OwnedPeer } from './core/nodes'
@@ -50,6 +50,7 @@ import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, per
 import type {} from './plugins/node-load'
 import * as lending from './plugins/lending'
 import { fitsLimits, LendingDesk } from './plugins/lending/desk'
+import { LendingSandbox, SANDBOX_UNSUPPORTED } from './plugins/lending/sandbox'
 import { LendingSeats } from './plugins/lending/seat'
 import { QuestionQueue, type LinkReachRequest } from './reach-confirm'
 import { LINK_RENEW_CALL, LINK_RENEW_HEADER, LINK_RENEW_VERSION, linkedReachProgress } from './core/node-link'
@@ -419,8 +420,12 @@ export class RemoteAccess {
     this.introductionsFile = join(options.dataDir, 'introductions.json')
     if (!existsSync(this.introductionsFile)) this.seedIntroductions(options.dataDir)
     this.linkEnds = new LinkEndNotes(join(options.dataDir, 'incoming-link-ends.json'))
+    const sandbox = new LendingSandbox(options.dataDir, (grantId, target) => {
+      ctx.get('log')?.error('io.step', 'lending egress', `Refused ${target}`, { expected: true, extra: { grantId, target } })
+    })
     this.lending = new LendingGrants(join(options.dataDir, 'lending-grants.json'), (record, notices) => {
       if (record.direction === 'lent') {
+        if (record.endedAt !== undefined || notices.includes('exhausted')) sandbox.cancel(record.grant.id)
         this.lendingSeats.reap()
         for (const socket of this.sockets.clients) this.sendLendingGrants(socket as WatchedSocket, record.grant.id)
       }
@@ -428,9 +433,10 @@ export class RemoteAccess {
       for (const notice of notices) this.ctx.emit('lending/notice', record.grant.seat.id, notice)
     })
     this.lendingSeats = new LendingSeats(ctx, options.dataDir, this.lending)
-    this.lendingDesk = new LendingDesk(join(options.dataDir, 'lending-desk'), this.lending, () => this.changed(), this.lendingSeats)
+    this.lendingDesk = new LendingDesk(join(options.dataDir, 'lending-desk'), this.lending, () => this.changed(), this.lendingSeats, sandbox)
     this.lendingPlugin = ctx.plugin(lending, {
       desk: this.lendingDesk,
+      sandbox,
       register: listen => {
         this.lendingListener = listen
         return () => { this.lendingListener = undefined }
@@ -723,6 +729,7 @@ export class RemoteAccess {
 
   async issueLendingGrant(deviceId: string, value: unknown): Promise<void> {
     const draft = lendingDraft(value)
+    const caps = lendingSandboxLimits(draft.sandbox)
     const peer = () => {
       const device = this.devices().find(each => each.id === deviceId)
       if (!this.lendingBorrower(device)) {
@@ -766,6 +773,7 @@ export class RemoteAccess {
           `Allowed actions ${draft.may.join(', ')}`,
           `Budget ${limits.taskLimit} accepted results, ${limits.tokenBudget} tokens, ${limits.minuteBudget} minutes`,
           `Concurrency limit in the grant: ${limits.concurrent}. Up to ${limits.maxTaskMinutes} minutes per task.`,
+          `Sandbox ${caps.cpus} CPUs, ${caps.memoryMiB} MiB memory, ${caps.diskMiB} MiB disk per task`,
           `Up to ${limits.maxBundleBytes} bundle bytes and ${limits.maxPatchBytes} patch bytes per task`,
           `Egress ${draft.network.egress.join(', ') || 'None'}`,
           `The ${terms.outputOwner} owns the output.`,
@@ -1222,6 +1230,7 @@ export class RemoteAccess {
       enabled,
       ...(lendingGrants.length === 0 ? {} : { lendingGrants }),
       ...(lendingRequests.length === 0 ? {} : { lendingRequests }),
+      ...(process.platform === 'linux' ? {} : { lendingExecutionUnavailable: SANDBOX_UNSUPPORTED }),
       ...(fingerprint === undefined ? {} : { fingerprint }),
       reach,
       port: this.port,

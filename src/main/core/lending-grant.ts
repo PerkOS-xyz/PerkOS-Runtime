@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
-import { LENDING_ACTIONS, type LendingAction, type LendingGrant, type LendingGrantDraft, type LendingGrantUpdate, type LendingGrantView, type LendingLimits, type LendingUsage } from '../../shared/contract'
+import { LENDING_ACTIONS, type LendingAction, type LendingGrant, type LendingGrantDraft, type LendingGrantUpdate, type LendingGrantView, type LendingLimits, type LendingSandboxLimits, type LendingUsage } from '../../shared/contract'
 import { signEnd, verifiesEnd } from './link-ended'
 import { signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
 import { readJson, writeJson } from './store'
@@ -60,21 +60,34 @@ export function lendingTerms(value: unknown): LendingGrantDraft['terms'] {
   return { outputOwner, deletionPromise: label(deletionPromise, 'deletion promise', 1200) }
 }
 
+export function lendingSandboxLimits(value: unknown): LendingSandboxLimits {
+  if (value === undefined) throw new Error('Sandbox execution requires explicit CPU, memory and disk limits in the grant.')
+  const { cpus, memoryMiB, diskMiB } = fields(value)
+  const limits = { cpus: positive(cpus, 'sandbox CPUs'), memoryMiB: positive(memoryMiB, 'sandbox memory MiB'),
+    diskMiB: positive(diskMiB, 'sandbox disk MiB') }
+  if (limits.memoryMiB < 16 || limits.memoryMiB > 1_048_576 || limits.diskMiB > 1_048_576) {
+    throw new Error('Sandbox memory must be 16–1,048,576 MiB and disk must be 1–1,048,576 MiB.')
+  }
+  return limits
+}
+
 export function lendingDraft(value: unknown): LendingGrantDraft {
-  const { seat, may, limits, network, terms } = fields(value)
+  const { seat, may, limits, sandbox, network, terms } = fields(value)
   const { id, modelRoute } = fields(seat)
   const { egress } = fields(network)
   if (!Array.isArray(may) || may.length === 0 || may.some(action => !LENDING_ACTIONS.includes(action))) {
     throw new Error('Choose which actions the borrower may use.')
   }
   if (!Array.isArray(egress) || egress.length > 32
-    || egress.some(host => typeof host !== 'string' || !/^[\w.-]+(?::\d{1,5})?$/.test(host) || host.length > 253)) {
+    || egress.some(host => typeof host !== 'string' || !/^[\w.-]+(?::\d{1,5})?$/.test(host) || host.length > 253
+      || (sandbox !== undefined && host.includes(':') && (+host.split(':')[1]! < 1 || +host.split(':')[1]! > 65535)))) {
     throw new Error('Enter up to 32 egress hostnames, with optional ports.')
   }
   return {
     seat: { id: label(id, 'guest seat ID'), modelRoute: label(modelRoute, 'model route') },
     may: [...new Set<LendingAction>(may)],
     limits: lendingLimits(limits),
+    ...(sandbox === undefined ? {} : { sandbox: lendingSandboxLimits(sandbox) }),
     network: { egress: [...new Set<string>(egress)] },
     terms: lendingTerms(terms),
   }

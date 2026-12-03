@@ -644,6 +644,7 @@ describe('remote access', () => {
         seat, may: ['submit', 'result'],
         limits: { until: Date.now() + 60_000, taskLimit: 5, tokenBudget: 1000, minuteBudget: 10, concurrent: 1,
           maxBundleBytes: 1000, maxPatchBytes: 2000, maxTaskMinutes: 5 },
+        sandbox: { cpus: 1, memoryMiB: 512, diskMiB: 256 },
         network: { egress: [] }, terms: { outputOwner: 'borrower', deletionPromise: 'Delete the workspace at the end.' },
       }
       const method = 'remote.issueLendingGrant'
@@ -674,6 +675,7 @@ describe('remote access', () => {
       await expect(link.call('lend.grant', args, AT_THE_WINDOW)).rejects.toThrow('not allowed')
       remote.setLinkPermission(device.id, invitation.permission)
       expect(confirm).not.toHaveBeenCalled()
+      await expect(local.handlers[method]!(device.id, { ...draft, sandbox: undefined })).rejects.toThrow('explicit CPU, memory and disk limits')
 
       const issue = () => Promise.resolve(local.handlers[method]!(...args))
       const refused = issue()
@@ -685,6 +687,7 @@ describe('remote access', () => {
       const accepted = issue()
       await vi.waitFor(() => expect(confirm).toHaveBeenCalledTimes(2))
       expect(confirm.mock.calls[1]?.[0].change.detail).toContain(`${seat.modelRoute} · Local`)
+      expect(confirm.mock.calls[1]?.[0].change.detail).toContain('Sandbox 1 CPUs, 512 MiB memory, 256 MiB disk per task')
       expect(confirm.mock.calls[1]?.[0].change.detail).not.toContain(LENDING_ROUTE_NOTICE)
       answers[1]!(true)
       await accepted
@@ -834,7 +837,7 @@ describe('remote access', () => {
 
       const deviceId = remote.status().lendingRequests![0]!.deviceId
       const draft: LendingGrantDraft = {
-        seat, may: [...LENDING_ACTIONS], terms, limits, network: { egress: [] },
+        seat, may: [...LENDING_ACTIONS], terms, limits, sandbox: { cpus: 1, memoryMiB: 512, diskMiB: 256 }, network: { egress: [] },
       }
       const confirm = vi.fn(async (_request: LinkReachRequest) => true)
       remote.confirmReachAtWindow = confirm

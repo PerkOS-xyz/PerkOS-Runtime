@@ -17,7 +17,8 @@ it('shows the lending request and pre-fills the window’s grant review with its
   const request = { deviceId: 'borrower', borrower: 'Ana', network: 'Same network', purpose: 'Update two pages', projectName: 'Docs',
     expectedTasks: 2, limits, offer: { seatId: 'guest-seat', agent: { name: 'Guest coder', role: 'Builder' },
       modelRoute: 'builtin/local', routeClass: 'local', packLabels: ['Shared checklist'], terms, limits } }
-  const status = { enabled: false, port: 3170, urls: [], devices: [], lendingRequests: [request] }
+  const status = { enabled: false, port: 3170, urls: [], devices: [], lendingRequests: [request],
+    lendingExecutionUnavailable: 'Lending execution is not supported on this system yet.' }
   const call = vi.fn(async method => method === 'remote.status' ? status : method === 'remote.linkRequests' ? [] : undefined)
   window.perkos = buildApi(call, () => () => {})
   const container = document.body.appendChild(document.createElement('div'))
@@ -26,6 +27,7 @@ it('shows the lending request and pre-fills the window’s grant review with its
     await act(async () => root.render(<DevicesSection />))
     const requests = container.querySelector('[aria-label="Lending requests"]')
     expect(requests.textContent).toContain('Ana requests Guest coder for Docs')
+    expect(container.textContent).toContain(status.lendingExecutionUnavailable)
     expect(requests.textContent).toContain('Update two pages')
     await act(async () => requests.querySelector('button').click())
     const form = container.querySelector('[aria-label="Issue a lending grant"]')
@@ -34,9 +36,16 @@ it('shows the lending request and pre-fills the window’s grant review with its
     expect(form.textContent).toContain('Shared checklist')
     expect(form.elements.taskLimit.value).toBe('2')
     form.elements.taskLimit.value = '1'
+    expect(form.elements.cpus.required).toBe(true)
+    expect(form.elements.memoryMiB.required).toBe(true)
+    expect(form.elements.diskMiB.required).toBe(true)
+    form.elements.cpus.value = '2'
+    form.elements.memoryMiB.value = '512'
+    form.elements.diskMiB.value = '256'
     await act(async () => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
     expect(call).toHaveBeenCalledWith('lend.grant', 'borrower', expect.objectContaining({
       seat: { id: 'guest-seat', modelRoute: 'builtin/local' }, terms, limits: expect.objectContaining({ taskLimit: 1 }),
+      sandbox: { cpus: 2, memoryMiB: 512, diskMiB: 256 },
     }))
   } finally {
     act(() => root.unmount())

@@ -39,9 +39,30 @@ export async function readSetup(folder: string): Promise<string | undefined> {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined
     throw error
   }
+  return setupCommand(source)
+}
+
+function setupCommand(source: string): string | undefined {
   const config: unknown = JSON.parse(source)
   const command = typeof config === 'object' && config !== null && 'setup' in config ? config.setup : undefined
   return typeof command === 'string' && command.trim() !== '' ? command.trim() : undefined
+}
+
+/** Read and run repository setup in the guest. The host never opens its config or runs its command. */
+export async function runLendingSetup(run: (argv: string[]) => Promise<string>): Promise<void> {
+  await run(['/usr/local/bin/node', '-e', `
+    const { readFileSync } = require('node:fs');
+    const { spawnSync } = require('node:child_process');
+    let source;
+    try { source = readFileSync('perkos.json', 'utf8'); }
+    catch (error) { if (error.code === 'ENOENT') process.exit(0); throw error; }
+    const command = (${setupCommand.toString()})(source);
+    if (command !== undefined) {
+      const result = spawnSync('/bin/sh', ['-c', command], { stdio: 'inherit' });
+      if (result.error) throw result.error;
+      process.exit(result.status ?? 1);
+    }
+  `])
 }
 
 const npmLockfiles = ['npm-shrinkwrap.json', 'package-lock.json'] as const

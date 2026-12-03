@@ -7,6 +7,8 @@ import { LENDING_ACTIONS, type LendingGrantDraft } from '../src/shared/contract'
 import { LendingGrants } from '../src/main/core/lending-grant'
 import { NodeKey } from '../src/main/core/node-key'
 import { LendingDesk } from '../src/main/plugins/lending/desk'
+import type { LendingSandbox } from '../src/main/plugins/lending/sandbox'
+import type { LendingSeats } from '../src/main/plugins/lending/seat'
 
 const key = () => new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
 let dir: string
@@ -82,4 +84,43 @@ it('checks each task method against the specific actions in its grant', () => {
     expect(() => desk.call(method, args, borrower.thumbprint, lender.thumbprint), method).toThrow('does not allow')
   }
   expect(desk.call('lend.end', args, borrower.thumbprint, lender.thumbprint)).toEqual({ ended: true })
+})
+
+it('requires signed caps at checkout handoff and cancels the running claim without overwriting its status', async () => {
+  const lender = key()
+  const borrower = key()
+  const grants = new LendingGrants(join(dir, 'grants.json'), vi.fn())
+  const draft: LendingGrantDraft = {
+    seat: { id: 'guest', modelRoute: 'test' }, may: [...LENDING_ACTIONS],
+    limits: { until: Date.now() + 60_000, taskLimit: 2, tokenBudget: 10, minuteBudget: 10, concurrent: 1,
+      maxBundleBytes: 100, maxPatchBytes: 100, maxTaskMinutes: 1 },
+    network: { egress: [] }, terms: { outputOwner: 'borrower', deletionPromise: 'Delete the workspace.' },
+  }
+  const stop = new AbortController()
+  const run = vi.fn(() => new Promise((_, reject) => {
+    stop.signal.addEventListener('abort', () => reject(stop.signal.reason), { once: true })
+  }))
+  const cancel = vi.fn(() => stop.abort(new Error('cancelled')))
+  const context = vi.fn(() => ({ prompt: 'Guest instructions' }))
+  const desk = new LendingDesk(dir, grants, vi.fn(), { context } as unknown as LendingSeats,
+    { run, cancel, running: () => false } as unknown as LendingSandbox)
+  const call = (method: Parameters<LendingDesk['call']>[0], ref: { grantId: string; taskId: string; counter: number }) =>
+    desk.call(method, { text: 'Task', acceptance: 'Test', files: ['src'], ...ref }, borrower.thumbprint, lender.thumbprint)
+  const legacy = { grantId: grants.issue(lender, borrower.jwk, 'Borrower', draft).id, taskId: 'task', counter: 1 }
+  call('lend.submit', legacy)
+  await expect(desk.run(legacy, lender.thumbprint, dir, vi.fn())).rejects.toThrow('explicit CPU, memory and disk limits')
+  expect(run).not.toHaveBeenCalled()
+
+  const sandbox = { cpus: 1, memoryMiB: 512, diskMiB: 256 }
+  const grant = grants.issue(lender, borrower.jwk, 'Borrower', { ...draft, sandbox })
+  const ref = { ...legacy, grantId: grant.id }
+  call('lend.submit', ref)
+  const running = desk.run(ref, lender.thumbprint, dir, vi.fn())
+  expect(run).toHaveBeenCalledWith(grant, dir, expect.any(Number), expect.any(Function))
+  expect(call('lend.status', ref)).toMatchObject({ state: 'running' })
+  expect(() => call('lend.submit', { ...ref, counter: 2 })).toThrow('Cancel the active task')
+  expect(call('lend.cancel', ref)).toMatchObject({ state: 'cancelled' })
+  await expect(running).rejects.toThrow('cancelled')
+  expect(cancel).toHaveBeenCalledWith(grant.id)
+  expect(call('lend.status', ref)).toMatchObject({ state: 'cancelled' })
 })

@@ -5,8 +5,9 @@ import type {
   LendingAction, LendingDeskCalls, LendingLimits, LendingOffer, LendingQuestion, LendingRequest, LinkRequest,
   LendingTaskEvent, LendingTaskRef, LendingTaskStatus,
 } from '../../../shared/contract'
-import { lendingLimits, type LendingGrants } from '../../core/lending-grant'
+import { lendingLimits, lendingSandboxLimits, type LendingGrants } from '../../core/lending-grant'
 import { readJson, writeJson } from '../../core/store'
+import type { GuestCommands, LendingSandbox } from './sandbox'
 import type { LendingSeats } from './seat'
 
 export class DeskRefusal extends Error {}
@@ -63,7 +64,57 @@ export type TaskMethod = Exclude<keyof LendingDeskCalls, 'lend.offer' | 'lend.re
 
 export class LendingDesk {
   constructor(private readonly dir: string, private readonly grants: LendingGrants, private readonly changed: () => void,
-    private readonly seats?: LendingSeats) {}
+    private readonly seats?: LendingSeats, private readonly sandbox?: LendingSandbox) {}
+
+  /** After Docker has reaped the old containers, retire any task interrupted while running. */
+  recover(): void {
+    for (const { direction, grant } of this.grants.list()) {
+      if (direction !== 'lent' || this.sandbox?.running(grant.id)) continue
+      const tasks = this.tasks(grant.id)
+      for (const task of tasks) {
+        if (active(task) && task.events.some(event => event.state === 'running')) {
+          task.events.push({ state: 'failed', at: Date.now() })
+          this.save(tasks, task)
+        }
+      }
+    }
+  }
+
+  /** Local handoff: a trusted runner supplies the task's staged checkout and uses guest commands for all task code. */
+  async run<T>(ref: LendingTaskRef, issuer: string, checkout: string,
+    work: (guest: GuestCommands, context: ReturnType<LendingSeats['context']>, task: Work) => Promise<T>): Promise<T> {
+    const record = this.grants.list().find(each => each.direction === 'lent' && each.grant.id === ref.grantId)
+    if (record === undefined) throw new DeskRefusal('This lending grant does not allow the call.')
+    const grant = this.authorize(ref.grantId, record.grant.holder, 'submit', issuer)
+    lendingSandboxLimits(grant.sandbox)
+    if (this.sandbox === undefined || this.seats === undefined) throw new Error('The lending sandbox is unavailable.')
+    if (this.sandbox.running(grant.id)) throw new DeskRefusal('The previous sandbox is still in use.')
+    const context = this.seats.context(grant.id)
+    const tasks = this.tasks(grant.id)
+    const task = this.task(tasks, ref)
+    const taskWork = task.work
+    if (stateOf(task) !== 'queued' || taskWork === undefined) throw new DeskRefusal('This task is not ready to run.')
+    const started = Date.now()
+    const deadline = started + (grant.limits.minuteBudget - record.usage.minutes) * 60_000
+    const state = (next: LendingTaskEvent['state']) => {
+      const latest = this.tasks(grant.id)
+      const current = latest.find(each => each.taskId === ref.taskId && each.counter === ref.counter)
+      if (current === undefined || !active(current)) return
+      current.events.push({ state: next, at: Date.now() })
+      this.save(latest, current)
+    }
+    state('running')
+    try {
+      const result = await this.sandbox.run(grant, checkout, deadline, guest => work(guest, context, taskWork))
+      state('done')
+      return result
+    } catch (error) {
+      state('failed')
+      throw error
+    } finally {
+      this.grants.recordUsage(grant.id, { tasks: 0, tokens: 0, minutes: (Date.now() - started) / 60_000 })
+    }
+  }
 
   requestFor(deviceId: string): SavedRequest | undefined {
     return readJson(join(this.dir, 'request-' + deviceId + '.json'), undefined) as SavedRequest | undefined
@@ -113,6 +164,7 @@ export class LendingDesk {
 
   private cancelTask(tasks: Task[], task: Task): LendingTaskStatus {
     if (active(task)) {
+      if (task.events.some(event => event.state === 'running')) this.sandbox?.cancel(task.grantId)
       task.events.push({ state: 'cancelled', at: Date.now() })
       delete task.work
       delete task.question
@@ -195,6 +247,9 @@ export class LendingDesk {
     if (old !== undefined && ref.counter <= old.counter) {
       if (ref.counter === old.counter && digest === old.digest) return this.status(old)
       throw new DeskRefusal('The task or its claim is no longer current.')
+    }
+    if (old !== undefined && active(old) && old.events.some(event => event.state === 'running')) {
+      throw new DeskRefusal('Cancel the active task before replacing its claim.')
     }
     if (tasks.some(task => task.taskId !== ref.taskId && active(task))) throw new DeskRefusal('This grant already has a queued or active task.')
     // Keep cancelled task IDs so a replay cannot reopen them. Bound the retained history per grant.
