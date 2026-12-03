@@ -184,6 +184,55 @@ it.each([false, true])('uses a window approval for the exact commit of a legacy 
   } else expect(f.relaunch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target: f.target }))
 })
 
+it.each([false, true])('queues only the selected release and waits for work to finish (main advances: %s)', async advances => {
+  const f = await setup()
+  const repo = 'test/runtime'
+  const run = f.run.getMockImplementation()!
+  f.run.mockImplementation((cwd, command, args) => command === 'git' && args.join(' ') === 'remote get-url origin'
+    ? Promise.resolve('https://github.com/' + repo + '.git') : run(cwd, command, args))
+  const confirmCommit = vi.fn()
+  const updater = f.restart({ releaseRepository: repo, verifiedTree: undefined, confirmCommit, updateWhenIdle: false })
+  f.busy()
+  await updater.check(true)
+  const requested = { repository: repo, commit: f.target }
+  expect(updater.status.updateRelease).toEqual(requested)
+  expect(updater.status.updateWaitReason).toBe('approval')
+  expect(await updater.requestUpdate({ ...requested, repository: 'other/runtime' })).toBe('unavailable')
+  expect(await updater.requestUpdate(requested)).toBe('after-runs')
+  await updater.check(true)
+  expect(f.relaunch).not.toHaveBeenCalled()
+  expect(confirmCommit).not.toHaveBeenCalled()
+  const latest = advances ? await advanceMain(f) : f.target
+  f.idle()
+  await updater.check(true, true)
+  expect(await f.git('rev-parse', 'HEAD')).toBe(advances ? f.old : f.target)
+  if (advances) {
+    expect(f.relaunch).not.toHaveBeenCalled()
+    expect(updater.status.updateRelease).toEqual({ repository: repo, commit: latest })
+    expect(updater.status.updateWaitReason).toBe('approval')
+    expect(await updater.requestUpdate(requested)).toBe('unavailable')
+  } else expect(f.relaunch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target: f.target }))
+})
+
+it('does not restart a selected computer while Sparky still has work', async () => {
+  let sparkyActive = true
+  const f = await setup()
+  const release = { repository: 'test/runtime', commit: f.target }
+  const run = f.run.getMockImplementation()!
+  f.run.mockImplementation((cwd, command, args) => command === 'git' && args.join(' ') === 'remote get-url origin'
+    ? Promise.resolve('https://github.com/' + release.repository) : run(cwd, command, args))
+  const updater = f.restart({ releaseRepository: release.repository, verifiedTree: undefined, sparkyInUse: () => sparkyActive })
+  await updater.check(true)
+  expect(await updater.requestUpdate(release)).toBe('after-runs')
+  await updater.check(true)
+  vi.mocked(Date.now).mockReturnValue(Date.now() + 4 * 60_000)
+  await updater.check(true, true)
+  expect(f.relaunch).not.toHaveBeenCalled()
+  sparkyActive = false
+  await updater.check(true, true)
+  expect(f.relaunch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target: release.commit }))
+})
+
 it('checks the build checkout still holds the selected commit before running scripts', async () => {
   const f = await setup(true)
   const run = f.run.getMockImplementation()!

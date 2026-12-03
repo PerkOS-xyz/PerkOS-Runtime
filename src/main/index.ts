@@ -4,6 +4,8 @@
  * through the preload bridge.
  */
 import { AutoUpdate, recordUpdateLaunch, runUpdateCommand, updateEnabled, verifiedMergeTree, type PendingUpdateWait } from './core/auto-update'
+import { scheduledMainChecks } from './core/update-evidence'
+import { githubRepo } from './core/git'
 import { checkLine } from './core/check-line'
 import { savedNodeLinks } from './core/node-key'
 import { ownedListeners } from './core/nodes'
@@ -319,6 +321,7 @@ async function main(): Promise<void> {
       const manifest = readJson(join(root, 'package.json'), {}) as { name?: string }
       if (top === root && manifest.name === 'perkos-runtime') {
         ctx.nodes.updateOrigin = await runUpdateCommand(root, 'git', ['remote', 'get-url', 'origin'])
+        const releaseRepository = githubRepo(ctx.nodes.updateOrigin)?.toLowerCase()
         const readUpdateSettings = () => readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean; batchMinutes?: number; updateWhenIdle?: boolean; waitingSince?: Record<string, number>; pendingWait?: PendingUpdateWait }
         const saved = readUpdateSettings()
         const nodeId = ctx.nodes.self().id
@@ -332,6 +335,8 @@ async function main(): Promise<void> {
           version: __PERKOS_VERSION__,
           log: (event, data) => { ctx.log.write(event.endsWith('failed') ? 'error' : 'info', event, { data }); if (event === 'update.starts_allowed' || event === 'update.waiting') ctx.log.flush() },
           enabled: updateEnabled(saved.enabled, nodeId, ctx.projects.list()),
+          ...(releaseRepository === undefined ? {} : { releaseRepository }),
+          verifiedExternal: scheduledMainChecks(args => runUpdateCommand(root, 'git', args)),
           verifiedTree: commit => verifiedMergeTree(ctx, ctx.nodes.updateOrigin, commit, id =>
             ctx.nodes.sharingFrom(id)?.syncWrites !== false && (ownedListeners.get(ctx.root)?.peers().some(peer => peer.id === id && peer.key !== undefined)
               || (ctx.nodes.takesOplogCheckpointsFrom(id) && savedNodeLinks(dataDir).get(id)?.key != null))),

@@ -22,12 +22,13 @@ import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type EncryptionKeyChange, type EncryptionPublicJwk, type IdleUpdateAnswer, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedLinkedCall, type QueuedMessage, type RuntimeStatus, type UpdateAnswer } from '../../shared/contract'
+import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type EncryptionKeyChange, type EncryptionPublicJwk, type IdleUpdateAnswer, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedLinkedCall, type QueuedMessage, type RuntimeStatus, type UpdateAnswer, type UpdateRelease } from '../../shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
 import { activityLimit, incomingActivity, isBuilderWait, type Activity } from '../../shared/activity'
 import type {} from './roster'
 import { linkEvent, linkGrants, versionForLink } from '../link-permission'
+import { matchesUpdateRelease } from '../../shared/update-release'
 import type { NotPeer } from './account'
 import { computerName } from './computer'
 import { ENCRYPTION_KEY_PROOF, KEY_CHANGED, encryptionKeyFingerprint, nodeEncryptionKey, nodeKey, publicJwk, readLinkSecret, signedBy, takeEncryptionKey, thumbprintOf, type EncryptionKeyRefusal, type LinkCredentials, type NodeKey, type PublicJwk } from './node-key'
@@ -361,9 +362,52 @@ export class Nodes extends Service {
     await this.updater?.updateNow()
   }
 
-  async requestUpdate(): Promise<UpdateAnswer> {
+  async requestUpdate(release?: UpdateRelease): Promise<UpdateAnswer> {
     if (this.ctx.get('brakes')?.stopped === true || this.updater === undefined) return 'unavailable'
-    return this.updater.requestUpdate()
+    return this.updater.requestUpdate(release)
+  }
+
+  releaseTargets(release: UpdateRelease, ids: string[]): { id: string; name: string; fingerprint?: string }[] {
+    const available = [this.self(), ...this.list().filter(node => node.canApproveUpdateRelease === true)]
+    return ids.map(id => {
+      const node = available.find(each => each.id === id)
+      if (!node || !matchesUpdateRelease(node.updateRelease, release)) {
+        throw new Error('The selected computers or their update changed. Check the update card again.')
+      }
+      return { id, name: node.name, ...(node.fingerprint === undefined ? {} : { fingerprint: node.fingerprint }) }
+    })
+  }
+
+  async approveUpdateRelease(release: UpdateRelease, targets: ReturnType<Nodes['releaseTargets']>): Promise<ComputerUpdateAnswer[]> {
+    const answers: ComputerUpdateAnswer[] = []
+    const self = this.identity.id
+    // Get linked computers' acknowledgements before this window can restart.
+    for (const computer of targets.filter(target => target.id !== self)) {
+      const linked = this.linked().find(node => node.id === computer.id)
+      const link = this.links.get(computer.id)
+      let answer: UpdateAnswer = 'no-answer'
+      if (link?.open && linked !== undefined) {
+        if (!this.canApproveUpdateOn(linked) || linked.key === undefined || nodeFingerprint(linked.key) !== computer.fingerprint
+          || !matchesUpdateRelease(linked.computer?.updateRelease, release)) answer = 'unavailable'
+        else {
+          try {
+            answer = await link.call<UpdateAnswer>('nodes.acceptUpdateRelease', [release], AT_THE_WINDOW)
+          } catch (error) {
+            if (link.open) answer = reasonOf(error) === 'Unknown call nodes.acceptUpdateRelease.' ? 'unsupported' : 'unavailable'
+          }
+        }
+      }
+      answers.push({ id: computer.id, name: computer.name, answer })
+    }
+    if (targets.some(target => target.id === self)) {
+      answers.push({ id: self, name: this.identity.name, answer: await this.requestUpdate(release) })
+    }
+    return answers
+  }
+
+  private canApproveUpdateOn(node: Linked): boolean {
+    return node.key !== undefined && node.encrypted === true && node.permissionEnded == null
+      && ownComputerLink(node.permission, node.account !== undefined) && this.links.get(node.id)?.open === true
   }
 
   async requestIdleUpdate(): Promise<IdleUpdateAnswer> {
@@ -699,6 +743,7 @@ export class Nodes extends Service {
         name: node.name,
         url: node.url,
         state: this.links.get(node.id)?.open === true ? 'online' : 'offline',
+        canApproveUpdateRelease: this.canApproveUpdateOn(node),
         encrypted: node.tlsRequired === true && node.encrypted !== true ? undefined : node.encrypted,
         linkedAt: node.linkedAt,
         ...(node.lastSeenAt === undefined ? {} : { lastSeenAt: node.lastSeenAt }),

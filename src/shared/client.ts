@@ -332,6 +332,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       rename: name => call('nodes.rename', name),
       updateNow: () => call('nodes.updateNow'),
       updateAll: () => call('nodes.updateAll'),
+      approveUpdateRelease: (release, computers) => call('nodes.approveUpdateRelease', release, computers),
       updateComputer: nodeId => call('nodes.updateComputer', nodeId),
       updateEvenWhenBusy: enabled => call('nodes.updateEvenWhenBusy', enabled),
       keepLatest: enabled => call('nodes.keepLatest', enabled),

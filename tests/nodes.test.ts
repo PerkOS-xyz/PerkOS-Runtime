@@ -1033,6 +1033,29 @@ describe('linked computers', () => {
     expect(localUpdate).toHaveBeenCalledOnce()
   })
 
+  it('forwards one native approval only to the selected encrypted peer and exact release', async () => {
+    const laptop = await computer()
+    const studio = await computer({ serve: true })
+    const release = { repository: 'perkos-xyz/perkos-runtime', commit: 'a'.repeat(40) }
+    studio.ctx.nodes.rename('Studio')
+    studio.ctx.nodes.version = { updateRelease: release, updateWaitReason: 'approval' }
+    const studioId = await linkTo(laptop, studio)
+    await until(() => laptop.ctx.nodes.list().some(node => node.id === studioId && node.canApproveUpdateRelease === true && node.updateRelease?.commit === release.commit))
+    const update = vi.spyOn(studio.ctx.nodes, 'requestUpdate').mockResolvedValue('after-runs')
+    const confirmation = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const host: ApiHost = { local: true, confirmUpdateRelease: confirmation, pickFolder: async () => undefined, openExternal: async () => {} }
+    const api = createApi(laptop.ctx, host).handlers
+
+    await expect(api['nodes.approveUpdateRelease']!(release, [studioId])).resolves.toBeNull()
+    expect(update).not.toHaveBeenCalled()
+    await expect(api['nodes.approveUpdateRelease']!({ ...release, commit: 'b'.repeat(40) }, [studioId])).rejects.toThrow('changed')
+    expect(() => api['nodes.call']!(studioId, 'nodes.acceptUpdateRelease', [release])).toThrow('decision card')
+    await expect(api['nodes.approveUpdateRelease']!(release, [studioId]))
+      .resolves.toEqual([{ id: studioId, name: 'Studio', answer: 'after-runs' }])
+    expect(confirmation.mock.calls).toEqual([[release, ['Studio']], [release, ['Studio']]])
+    expect(update).toHaveBeenCalledExactlyOnceWith(release)
+  })
+
   it('keeps fleet updates at the desktop and only accepts a peer request from its window', async () => {
     const home = await computer()
     const host: ApiHost = { local: false, pickFolder: async () => { throw new Error('no picker') }, openExternal: async () => undefined }

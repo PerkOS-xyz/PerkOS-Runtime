@@ -37,6 +37,7 @@ export function IdleUpdateSetting({ computer, onChange }: { computer: ComputerVe
 
 export function canRestartUpdate(computer: ComputerVersion): boolean {
   return computer.keepLatest === true && !!computer.updatingTo && computer.updateWaitReason !== 'installing'
+    && !(computer.updateWaitReason === 'approval' && computer.updateRelease !== undefined)
 }
 
 export function RestartUpdateNotice({ computer }: { computer: ComputerVersion }) {

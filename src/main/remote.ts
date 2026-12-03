@@ -2630,6 +2630,14 @@ export class RemoteAccess {
         send({ id, result: accepted })
         return
       }
+      if (method === 'nodes.acceptUpdateRelease') {
+        const caller = this.devices().find(device => device.id === deviceId)
+        if (!tls || peer === undefined || caller?.nodeId !== peer || !this.ownedDevice(caller)
+          || key === undefined || caller.key === undefined || thumbprintOf(key) !== thumbprintOf(caller.key)) {
+          send({ id, error: 'Approve updates only over an encrypted link to one of your computers.' })
+          return
+        }
+      }
       // These stay off the API table. Pairing messages are between the computers on this socket.
       const ownedMethod = OWNED_METHODS.find(each => each === method)
       if (ownedMethod !== undefined || method === 'nodes.ownedReady' || method === 'nodes.ownedReply') {

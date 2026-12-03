@@ -3,6 +3,7 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { InboxView } from '../src/renderer/src/inbox/InboxView'
+import { collectUpdateDecisions } from '../src/renderer/src/inbox/UpdateDecisionCard'
 import { InboxFollowUpError } from '../src/renderer/src/inbox/inboxActions'
 import { HomeDecisions } from '../src/renderer/src/home/HomeDecisions'
 
@@ -237,4 +238,31 @@ it('clears feedback when the same row receives a new review revision', async () 
   await render([{ ...review, actions: [{ ...action, decision: { ...decision, revision: 'second' } }] }])
   expect(feedback.value).toBe('')
   expect(button('Send back').getAttribute('aria-disabled')).toBe('true')
+})
+
+
+it('groups the exact release once and approves only explicitly selected online computers', async () => {
+  const release = { repository: 'perkos-xyz/perkos-runtime', commit: 'a'.repeat(40) }
+  const waiting = { updateRelease: release, updateWaitReason: 'approval', version: '0.0.100' }
+  const updates = collectUpdateDecisions('local', { ...waiting, name: 'Laptop' }, [
+    { ...waiting, id: 'studio', name: 'Mac Studio', state: 'online', canApproveUpdateRelease: true },
+    { ...waiting, id: 'mini', name: 'Mac mini', state: 'offline', canApproveUpdateRelease: false },
+    { ...waiting, id: 'current', name: 'Already installed', state: 'online', versionCommit: release.commit },
+  ])
+  const approveUpdateRelease = vi.fn().mockResolvedValue([{ id: 'studio', name: 'Mac Studio', answer: 'after-runs' }])
+  vi.stubGlobal('perkos', { nodes: { approveUpdateRelease } })
+  await act(async () => root.render(<InboxView snapshot={{ rows: [] }} updates={updates} {...callbacks} approvalsOnly
+    focusRowId={updates[0].id} />))
+  expect(host.querySelectorAll('.inbox-update')).toHaveLength(1)
+  expect(document.activeElement.dataset.inboxRow).toBe(updates[0].id)
+  expect(host.textContent).toContain(release.commit)
+  expect(host.textContent).not.toContain('Already installed')
+  const [laptop, studio, mini] = host.querySelectorAll('input[type=checkbox]')
+  expect(laptop.checked).toBe(false)
+  expect(mini.disabled).toBe(true)
+  expect(button('Review and approve update').disabled).toBe(true)
+  await click(studio)
+  await click(button('Review and approve update'))
+  expect(approveUpdateRelease).toHaveBeenCalledExactlyOnceWith(release, ['studio'])
+  expect(host.textContent).toContain('Approved · waiting for current work')
 })

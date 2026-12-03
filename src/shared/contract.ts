@@ -1919,6 +1919,11 @@ export interface CheckSlots {
   workers: number
 }
 
+export interface UpdateRelease {
+  repository: string
+  commit: string
+}
+
 export type UpdateAnswer = 'updating' | 'after-runs' | 'unsupported' | 'no-answer' | 'up-to-date' | 'unavailable'
 
 export type IdleUpdateAnswer =
@@ -1951,6 +1956,9 @@ export interface ComputerVersion {
   latestBuild?: number
   /** Pending upstream commit, including when automatic updates are off. */
   updateTarget?: string
+  /** The exact GitHub main revision currently awaiting installation. */
+  updateRelease?: UpdateRelease
+  updateFailedCommit?: string
   updatesSupported?: boolean
   updateRequestsSupported?: true
   updateEvenWhenBusy?: boolean
@@ -1976,6 +1984,7 @@ export interface QueuedLinkedCall {
 }
 
 export interface NodeView extends ComputerVersion {
+  canApproveUpdateRelease?: boolean
   encrypted?: boolean
   id: string
   name: string
@@ -2713,6 +2722,7 @@ export interface PerkosApi {
     rename(name: string): Promise<{ id: string; name: string } & ComputerVersion>
     updateNow(): Promise<void>
     updateAll(): Promise<ComputerUpdateAnswer[]>
+    approveUpdateRelease(release: UpdateRelease, computers: string[]): Promise<ComputerUpdateAnswer[] | null>
     updateComputer(nodeId: string): Promise<IdleUpdateAnswer>
     /** Desktop call retained under its original name. Saves the idle-only restart preference. */
     updateEvenWhenBusy(enabled: boolean): Promise<void>
