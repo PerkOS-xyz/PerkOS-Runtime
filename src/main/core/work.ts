@@ -5752,6 +5752,7 @@ export class Work extends Service {
       if (this.gone()) throw new Error('Review stopped.')
       let sentRules = ''
       let restrictedRules = false
+      let privacyNotice: string | undefined
       const trims = Array.isArray(promptTrims) ? [...promptTrims] : []
       const capture = (trim: ContextTrim) => trims.push(trim)
       const task = typeof subject?.taskId === 'string' && project !== undefined ? this.ctx.projects.task(subject.taskId, project.id) : undefined
@@ -5799,12 +5800,15 @@ export class Work extends Service {
         }
         const vault = this.ctx.get('knowledge')
         if (rebuild && vault && project && owner) {
-          const canRead = vault.privacyFilter(routeClass)
+          const canRead = vault.privacyFilter(routeClass, pluginFolder)
+          const omissions = privacyOmissions(routeClass, pluginFolder)
+          const track = omissions.track(canRead)!
           evidence.rules = vault.rules(project.id, note => {
-            if (!canRead(note)) return false
+            if (!track(note)) return false
             if (canRead.isRestricted?.(note)) restrictedRules = true
             return true
           })
+          privacyNotice = omissions.notice()
         }
         if (typeof evidence.rules === 'string') {
           if (sanitizer !== undefined) evidence.rules = sanitizer.mask(evidence.rules)
@@ -5850,6 +5854,7 @@ export class Work extends Service {
         sanitizer.clear()
         this.reportMaskedKnowledge(project.id, count)
       }
+      if (privacyNotice !== undefined && task !== undefined) this.say(task, privacyNotice)
       for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions }, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal: reviewSignal, seatTools, reviewOnly: true, ...(responseSchema === undefined ? {} : { responseSchema }), ...(readsFolder ? { workspace: { folder: folder!, access: 'ask' as const } } : {}) })) {
         if (this.gone() || reviewSignal.aborted) throw new Error('Review stopped or timed out.')
         journalRun.chunk(chunk)
@@ -8284,10 +8289,10 @@ export class Work extends Service {
       if (promptTask?.status !== 'In progress' || promptTask.agentId !== agent.id || promptTask.attempt?.runId !== attempt.runId
         || !this.ctx.projects.owns(promptTask)) return
       const vault = this.ctx.get('knowledge')
-      const policy = vault?.privacyFilter(routeClass)
+      const policy = vault?.privacyFilter(routeClass, folder)
       // The live engine history can still contain note bodies from earlier turns.
       const privacyKey = policy?.sessionKey
-      const omissions = privacyOmissions(routeClass)
+      const omissions = privacyOmissions(routeClass, folder)
       const canRead = privacyKey === undefined ? undefined : omissions.track(policy)
       run.chatId = workspace.chatId = buildChatId(taskId, projectOnlyKnowledge, privacyKey === undefined ? undefined : `${project.orgId}-${privacyKey}`)
       const knowledge = vault?.relevant(`${task.name}\n${task.prompt}`, project.id, undefined, projectOnlyKnowledge, canRead, sanitizer)

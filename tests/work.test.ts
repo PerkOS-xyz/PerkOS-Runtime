@@ -2734,7 +2734,7 @@ it.each([
     ctx.work.start(item.id)
     await until(() => prompt !== undefined && ctx.work.states().length === 0)
     expect(prompt).toContain('Open checklist')
-    const seesPrivate = routeClass === 'local' || !labelled
+    const seesPrivate = !labelled
     for (const note of [rule, matched, fallback]) {
       const body = ctx.knowledge.read(note.scopeId, note.id).body.trim()
       if (seesPrivate) expect(prompt).toContain(body)
@@ -2830,15 +2830,16 @@ it.each([
       expect(prompt).toContain(oldResult)
     }
     expect(ctx.projectChat.history(item.projectId).filter(message => message.content === 'Personal values masked: 1')).toHaveLength(protectedRoute ? 1 : 0)
-    if (routeClass === 'local') expect(prompt).toContain(privateBody)
-    else {
-      expect(prompt).not.toContain(rule.title)
-      expect(prompt).not.toContain(privateBody)
+    expect(prompt).not.toContain(rule.title)
+    expect(prompt).not.toContain(privateBody)
+    if (routeClass === 'local') {
+      const messages = ctx.projectChat.history(item.projectId).map(message => message.content)
+      expect(messages.filter(text => text.includes('Private note was left out'))).toEqual([
+        `${item.code} ${item.name}: 1 Private note was left out: this turn uses a project folder.`,
+      ])
     }
     const entries = (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId: reviewer.id })).entries
-    const titles = routeClass === 'local' ? [open.title, rule.title] : [open.title]
-    expect(entries.map(entry => entry.data)).toEqual([{ titles: expect.arrayContaining(titles) }])
-    expect((entries[0]?.data as { titles?: string[] })?.titles).toHaveLength(titles.length)
+    expect(entries.map(entry => entry.data)).toEqual([{ titles: [open.title] }])
     if (protectedRoute) {
       const cut = reviewPrompt({ ...item, result: oldResult }, diff.repeat(1000))
       const readRules = vi.spyOn(ctx.knowledge, 'rules')
@@ -2870,7 +2871,8 @@ it.each([
     const scope = `project:${item.projectId}`
     const rule = ctx.knowledge.write(scope, { title: 'Greeting rule', category: 'Rules', body: 'Use the preview greeting for malformed-greeting@example.test.' })
     if (label !== 'open') ctx.knowledge.setPrivacy({ kind: 'note', id: rule.id }, label)
-    const malformed = 'I checked the preview greeting for ' + (enabled ? '[EMAIL_1]' : 'malformed-greeting@example.test') + '.'
+    const malformed = label === 'private' ? 'I checked the preview greeting.'
+      : 'I checked the preview greeting for ' + (enabled ? '[EMAIL_1]' : 'malformed-greeting@example.test') + '.'
     let cloudReady = false
     let localPrompt: string | undefined
     let firstReviewId: string | undefined
@@ -2896,9 +2898,14 @@ it.each([
     ctx.projects.setReview(item.projectId, 'reviewer')
     ctx.projects.record(item.id, { status: 'Review', result: 'Updated the greeting.', worktree: ctx.projects.project(item.projectId)!.folder! })
     await until(() => firstReviewId !== undefined && ctx.projects.reviewRecord(item.projectId, firstReviewId)?.finishedAt !== undefined)
-    expect(localPrompt).toContain('Use the preview greeting for ' + (enabled ? '[EMAIL_1].' : 'malformed-greeting@example.test.'))
+    if (label === 'private') {
+      expect(localPrompt).not.toContain('malformed-greeting@example.test')
+      expect(cloudPrompts.join('\n')).not.toContain('malformed-greeting@example.test')
+    } else {
+      expect(localPrompt).toContain('Use the preview greeting for ' + (enabled ? '[EMAIL_1].' : 'malformed-greeting@example.test.'))
+    }
     const first = ctx.projects.reviewRecord(item.projectId, firstReviewId!)
-    if (label === 'open' && !enabled) {
+    if (label !== 'trusted' && !enabled) {
       expect(first?.state).toBe('approved')
       expect(cloudPrompts).toEqual([expect.stringContaining(malformed)])
     } else {
@@ -3030,7 +3037,7 @@ it('starts a separate task session when knowledge permissions change', async () 
     expect(free?.chatId).not.toBe(unlabelled?.chatId)
     expect(free?.text).not.toContain(body)
     expect(local?.chatId).not.toBe(free?.chatId)
-    expect(local?.text).toContain(body)
+    expect(local?.text).not.toContain(body)
     expect(retry?.chatId).toBe(local?.chatId)
     expect(freeAgain?.chatId).toBe(free?.chatId)
     expect(freeAgain?.text).not.toContain(body)

@@ -163,7 +163,10 @@ describe('chats on the agent engine', () => {
       await root.chats.setFolder(bot.id, dataDir)
       const body = 'Quasar stores the synthetic rollback in a violet cabinet.'
       const note = root.knowledge.write('global', { title: 'Quasar rollback', body })
-      root.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+      root.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'trusted')
+      const privateBody = 'Quasar uses a synthetic amber recovery code.'
+      const privateNote = root.knowledge.write('global', { title: 'Quasar recovery code', body: privateBody })
+      root.knowledge.setPrivacy({ kind: 'note', id: privateNote.id }, 'private')
       root.chats.post(bot.id, bot.id, 'Legacy assistant material.')
       writeFileSync(join(dataDir, 'engine', 'conversations.json'), JSON.stringify({ [bot.id]: { folder: dataDir, sessionId: 'legacy' } }))
       const send = async (question: string) => {
@@ -178,10 +181,13 @@ describe('chats on the agent engine', () => {
       await send('Continue Quasar with the folder.')
       expect(opens).toEqual([undefined])
       expect(requests[0]?.persona).toContain(body)
+      expect(requests[0]?.persona).not.toContain(privateNote.title)
+      expect(requests[0]?.persona).not.toContain(privateBody)
+      expect(root.chats.history(bot.id).at(-1)?.privacyNotice).toBe('1 Private note was left out: this turn uses a project folder.')
       expect(requests[0]?.text).toBe('First Quasar question.')
       expect(requests[1]?.text).toBe('Continue Quasar with the folder.')
 
-      root.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+      root.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'trusted')
       await root.fiber.dispose()
       root = await boot()
       await send('Continue Quasar after restart.')

@@ -537,14 +537,15 @@ export class Knowledge extends Service {
   /**
    * Read the labels and the trusted routes once, for a reader about to send notes to one route.
    * @param routeClass - the route the notes would go to; unknown routes get Open notes only.
+   * @param folder - the project folder for this turn, when assigned.
    * @returns whether each note may go there.
    */
-  privacyFilter(routeClass: RouteClass | undefined): ReturnType<typeof privacyFilter> {
-    return privacyFilter(this.dataDir, routeClass, this.privacyBusinesses())
+  privacyFilter(routeClass: RouteClass | undefined, folder?: string): ReturnType<typeof privacyFilter> {
+    return privacyFilter(this.dataDir, routeClass, this.privacyBusinesses(), folder)
   }
 
-  chatPrivacy(routeClass: RouteClass | undefined, scopes: readonly string[]): ReturnType<typeof projectChatPrivacy> {
-    return projectChatPrivacy(this.dataDir, routeClass, scopes, this.privacyBusinesses())
+  chatPrivacy(routeClass: RouteClass | undefined, scopes: readonly string[], folder?: string): ReturnType<typeof projectChatPrivacy> {
+    return projectChatPrivacy(this.dataDir, routeClass, scopes, this.privacyBusinesses(), folder)
   }
 
   private privacyBusinesses(): (scopeId: string) => string | undefined {
