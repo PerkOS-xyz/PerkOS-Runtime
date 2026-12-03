@@ -6,6 +6,7 @@ import type { SparkyCard } from '../../../shared/sparky-status'
 import { ProposalCard } from '../chat/ProposalCard'
 import { InboxFollowUpError, type InboxDecisionInput, type InboxViewAction } from './inboxActions'
 import { usePullRequestStates } from './usePullRequestStates'
+import { UpdateDecisionCard, type UpdateDecision } from './UpdateDecisionCard'
 
 export type { InboxViewAction } from './inboxActions'
 
@@ -34,6 +35,7 @@ export type InboxViewSnapshot = {
 
 export type InboxViewProps = {
   snapshot: InboxViewSnapshot
+  updates?: readonly UpdateDecision[] | undefined
   onAction: (row: InboxViewRow, action: InboxViewAction, input: InboxDecisionInput) => void | Promise<void>
   onNavigate: (row: InboxViewRow, destinationId: string) => void
   onRetry: () => void
@@ -177,12 +179,12 @@ function InboxActionButton({ action, busy, feedbackMissing, onClick }: {
   </div>
 }
 
-export function InboxView({ snapshot, onAction, onNavigate, onRetry, checkPullRequest, approvalsOnly = false, focusRowId, onShowAll }: InboxViewProps) {
+export function InboxView({ snapshot, updates = [], onAction, onNavigate, onRetry, checkPullRequest, approvalsOnly = false, focusRowId, onShowAll }: InboxViewProps) {
   const headingId = useId()
   const manualHeadingId = useId()
   const heading = useRef<HTMLHeadingElement>(null)
   const list = useRef<HTMLOListElement>(null)
-  const previousRows = useRef<readonly InboxViewRow[]>([])
+  const previousRows = useRef<readonly string[]>([])
   const focusedRow = useRef<string | undefined>(undefined)
   const initialFocus = useRef<string | undefined>(undefined)
   const focusedHeading = useRef(false)
@@ -213,23 +215,23 @@ export function InboxView({ snapshot, onAction, onNavigate, onRetry, checkPullRe
     }
   }
 
+  const visibleRowIds = useMemo(() => [...updates.map(row => row.id), ...rows.map(row => row.id)], [updates, rows])
   useLayoutEffect(() => {
     const id = focusedRow.current
-    const previousIndex = previousRows.current.findIndex(row => row.id === id)
-    if (previousIndex >= 0 && !rows.some(row => row.id === id)) {
+    const previousIndex = id === undefined ? -1 : previousRows.current.indexOf(id)
+    if (id !== undefined && previousIndex >= 0 && !visibleRowIds.includes(id)) {
       focusedRow.current = undefined
       const active = document.activeElement
       if (active === document.body || list.current?.contains(active)) {
-        const nextId = previousRows.current.slice(previousIndex + 1).find(oldRow =>
-          rows.some(row => row.id === oldRow.id))?.id
-        const nextIndex = rows.findIndex(row => row.id === nextId)
+        const nextId = previousRows.current.slice(previousIndex + 1).find(oldId => visibleRowIds.includes(oldId))
+        const nextIndex = nextId === undefined ? -1 : visibleRowIds.indexOf(nextId)
         const next = list.current?.children.item(nextIndex) as HTMLLIElement | null | undefined
         const target = next ?? heading.current
         target?.focus()
       }
     }
-    previousRows.current = rows
-  }, [rows])
+    previousRows.current = visibleRowIds
+  }, [visibleRowIds])
 
   useLayoutEffect(() => {
     if (!approvalsOnly || (focusRowId !== undefined && initialFocus.current === focusRowId)) return
@@ -242,7 +244,7 @@ export function InboxView({ snapshot, onAction, onNavigate, onRetry, checkPullRe
       focusedHeading.current = true
       heading.current?.focus()
     }
-  }, [approvalsOnly, focusRowId, rows])
+  }, [approvalsOnly, focusRowId, visibleRowIds])
 
   return <section className="inbox-view" aria-labelledby={headingId}>
     <h1 id={headingId} ref={heading} tabIndex={-1}>{approvalsOnly ? 'Pending decisions' : 'Inbox'}</h1>
@@ -270,13 +272,14 @@ export function InboxView({ snapshot, onAction, onNavigate, onRetry, checkPullRe
         </li>
       })}</ul>
     </section>}
-    {rows.length === 0 && (approvalsOnly || manualLinks.length === 0) && !loading && !checkingPullRequests &&
+    {updates.length === 0 && rows.length === 0 && (approvalsOnly || manualLinks.length === 0) && !loading && !checkingPullRequests &&
       <p>{approvalsOnly ? 'No confirmed pending decisions.' : incomplete ? 'No Inbox items from the computers checked.' : 'No Inbox items.'}</p>}
     <ol ref={list} className="inbox-list" role="list"
       onFocus={event => { focusedRow.current = (event.target as HTMLElement).closest<HTMLElement>('[data-inbox-row]')?.dataset.inboxRow }}
       onBlur={event => {
         if (event.relatedTarget && !event.currentTarget.contains(event.relatedTarget)) focusedRow.current = undefined
       }}>
+      {updates.map(decision => <UpdateDecisionCard key={decision.id} decision={decision} />)}
       {rows.map(row => <InboxItem key={row.id} row={row} onAction={submit} onNavigate={onNavigate}
         followUpPending={followUps.has(row.id)} />)}
     </ol>

@@ -3,6 +3,7 @@ import { waitingTasksLine } from '../../shared/needs-you'
 import { sensitiveMergeApproval } from '../../shared/review'
 import { InboxTaskDetails } from './inbox/InboxTaskDetails'
 import { InboxView, type InboxViewRow } from './inbox/InboxView'
+import { collectUpdateDecisions, type UpdateDecision } from './inbox/UpdateDecisionCard'
 import { createInboxActionHandler, messageDecisionRevision, planDecisionRevision, taskDecisionRevision, type InboxViewAction } from './inbox/inboxActions'
 import { type InboxReadApi } from './inbox/readInbox'
 import { useInboxSelection, useInboxSource } from './inbox/useInbox'
@@ -544,6 +545,8 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
   }, [summary, projects, mergeStalls])
   // Who can take the open project's tasks: this computer's agents, then each linked computer that works on it.
   const computer = useComputer()
+  const updateDecisions = useMemo(() => onDevice ? [] : collectUpdateDecisions(localId, computer, nodes),
+    [onDevice, localId, computer, nodes])
   const updateNotice = !onDevice && canRestartUpdate(computer) ? <RestartUpdateNotice computer={computer} /> : undefined
   const crews: Crew[] = [
     { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, runtimes, busyAgents: new Set(work.map(run => run.agentId)), updateForcedUntil: computer.updateForcedUntil, updatingTo: computer.keepLatest && !computer.updatePending ? computer.updatingTo : undefined },
@@ -1061,6 +1064,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
             profile={profile}
             sparky={sparky}
             summary={homeSummary}
+            updateDecisions={updateDecisions}
             firstDay={firstDay}
             bots={bots}
             orgs={orgs}
@@ -1116,7 +1120,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
           />
         )
         : view === 'inbox'
-        ? <InboxPage boards={boardStore} projects={projects} orgs={orgs} nodes={nodes} request={inboxRequest}
+        ? <InboxPage boards={boardStore} projects={projects} orgs={orgs} nodes={nodes} request={inboxRequest} updates={updateDecisions}
           onOpenTask={openNotice} onOpenConversation={openInboxConversation} />
         : view === 'my-tasks' || view === 'my-agents-work'
         ? <CrossProjectPage
@@ -1374,12 +1378,13 @@ function WindowNotifications({ projects, mergeStalls, onOpen, onOpenComputers, u
   return <AllProjectNotifications groups={groups} computerAlerts={alerts} onOpen={onOpen} onOpenComputers={onOpenComputers} update={update} />
 }
 
-function InboxPage({ boards, projects, orgs, nodes, request, onOpenTask, onOpenConversation }: {
+function InboxPage({ boards, projects, orgs, nodes, request, updates, onOpenTask, onOpenConversation }: {
   boards: BoardStore
   projects: Project[]
   orgs: Org[]
   nodes: NodeView[]
   request?: { rowId?: string } | undefined
+  updates: UpdateDecision[]
   onOpenTask: (projectId: string, taskIds: string[]) => void
   onOpenConversation: (row: Extract<InboxRow, { kind: 'approval' | 'proposal' }>, here: boolean) => void
 }) {
@@ -1397,6 +1402,7 @@ function InboxPage({ boards, projects, orgs, nodes, request, onOpenTask, onOpenC
     snapshot={{ ...inbox, rows: (approvalsOnly ? inbox.rows.filter(isInboxApproval).sort(compareInboxApprovals) : inbox.rows)
       .map(row => inboxViewRow(row, inbox.localId, onDevice, projects, orgs, nodes)) }}
     approvalsOnly={approvalsOnly}
+    updates={updates}
     focusRowId={request?.rowId}
     onShowAll={() => setShowAll(true)}
     checkPullRequest={onDevice ? undefined : window.perkos.inbox?.pullRequestState}
@@ -1590,7 +1596,8 @@ function homeDecision(row: InboxRow): HomeDecision {
   return { ...base, title: row.label ?? 'Sparky proposal', action: 'Review proposal' }
 }
 
-function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed' | 'approvalCount' | 'approvalStatus' | 'approvalItems'>) {
+function LiveHome({ updateDecisions, ...props }: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed' | 'approvalCount' | 'approvalStatus' | 'approvalItems'>
+  & { updateDecisions: UpdateDecision[] }) {
   const live = useLiveTurn(props.sparky?.id)
   const completed = useCompletedTurn(props.sparky?.id)
   const inbox = useInboxSelection(useContext(InboxContext)!, selectInboxHome)
@@ -1600,7 +1607,7 @@ function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'complet
   const pullStates = usePullRequestStates(urlsKey, checkPullRequest)
   const checking = inbox.loading || (checkPullRequest !== undefined && inbox.manual.some(pr => !pullStates.has(pr)))
   const approvals = inboxApprovals(inbox.approvals, pullStates)
-  const approvalCount = checking ? undefined : approvals.length
+  const approvalCount = checking ? undefined : approvals.length + updateDecisions.length
   const incomplete = inbox.incomplete || inbox.manual.some(pr => !['OPEN', 'CLOSED', 'MERGED'].includes(pullStates.get(pr) ?? ''))
   const approvalStatus = checking ? 'Checking Inbox…' : incomplete ? 'Confirmed so far' : undefined
   const summary = useMemo(() => props.summary && ({
@@ -1614,7 +1621,11 @@ function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'complet
     }), ...props.summary.review],
   }), [inbox.review, props.summary])
   return <HomeView {...props} summary={summary} approvalCount={approvalCount} approvalStatus={approvalStatus}
-    approvalItems={approvals.slice(0, 5).map(homeDecision)} live={live} completed={completed} />
+    approvalItems={[...updateDecisions.map(decision => ({
+      id: decision.id,
+      title: 'Runtime update · ' + decision.release.commit.slice(0, 7),
+      action: `${decision.computers.length} ${decision.computers.length === 1 ? 'computer' : 'computers'} · Review update`,
+    })), ...approvals.slice(0, 5).map(homeDecision)].slice(0, 5)} live={live} completed={completed} />
 }
 
 function useBoardView<T>(boards: BoardStore, projectId: string | undefined, select: (tasks: Task[]) => T): T {

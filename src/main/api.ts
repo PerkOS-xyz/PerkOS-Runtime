@@ -10,6 +10,8 @@ import { MAIN_TEST_CALL } from './core/main-test-call'
 import { checkTestOnMain } from './core/main-test'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_REVIEW, type ReplacementReviewDecision } from '../shared/sparky-proposal'
+import type { UpdateRelease } from '../shared/contract'
+import { readUpdateRelease } from '../shared/update-release'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
 import { scopePath } from './core/task-scope'
 import type { DeskAction } from '../shared/sparky-status'
@@ -102,6 +104,7 @@ export interface ApiHost {
   local: boolean
   /** Show and wait for the warning before preparing a Private knowledge scope. */
   confirmPrivateKnowledge?(warning: string): Promise<boolean>
+  confirmUpdateRelease?(release: UpdateRelease, computers: string[]): Promise<boolean>
   /** Send a system notice on the desktop host. */
   testNotice?(): void
   openWindow?(projectId: string): void
@@ -167,7 +170,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'lend.grant',
+  'lend.grant', 'nodes.approveUpdateRelease',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
@@ -182,7 +185,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
  */
 export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
   'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
-  'chats.answer', 'projects.setReview', 'projects.setMergePolicy',
+  'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy',
 ])
 export const COORDINATOR_CANNOT_APPROVE = 'A coordinator cannot approve: the person approves.'
 
@@ -2475,6 +2478,24 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       }
       return ctx.nodes.requestUpdate()
     },
+    'nodes.approveUpdateRelease': async (value, computers) => {
+      if (!host.local || host.peer !== undefined || host.confirmUpdateRelease === undefined) throw new Error(NOT_AT_THE_WINDOW)
+      const release = readUpdateRelease(value)
+      if (release === undefined || !Array.isArray(computers) || computers.length === 0 || computers.length > 100
+        || !computers.every(id => typeof id === 'string' && id.length > 0 && id.length <= 128)) {
+        throw new Error('Choose the exact update and the computers to install it on.')
+      }
+      const ids = [...new Set<string>(computers)]
+      const targets = ctx.nodes.releaseTargets(release, ids)
+      if (!await host.confirmUpdateRelease(release, targets.map(node => node.name))) return null
+      return ctx.nodes.approveUpdateRelease(release, targets)
+    },
+    'nodes.acceptUpdateRelease': value => {
+      if (!ownLinkPeer() || behind?.for.kind !== 'person' || device) throw new Error(NOT_AT_THE_WINDOW)
+      const release = readUpdateRelease(value)
+      if (release === undefined) throw new Error('Choose the exact GitHub main revision.')
+      return ctx.nodes.requestUpdate(release)
+    },
     'nodes.updateComputer': nodeId => {
       if (!paired || !coordinate || host.updateComputers !== true) throw new Error(COORDINATOR_NO_UPDATE)
       return ctx.nodes.requestPeerIdleUpdate(text(nodeId, 'computer'), through())
@@ -2651,6 +2672,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (method === MAIN_TEST_CALL) throw new Error(NOT_FOR_AN_AGENT)
       if (typeof method === 'string' && method.startsWith('listeners.')) throw new Error(NOT_FROM_A_DEVICE)
       if (method === FINISH_REVIEW) throw new Error('Use Do it on Sparky’s proposal card.')
+      if (method === 'nodes.acceptUpdateRelease') throw new Error('Approve the update from the decision card.')
       if (method === PR_DIAGNOSIS || method === PR_RETRY) throw new Error('Use Sparky’s pull request card in the PerkOS Runtime window.')
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
       if (device && method === PROJECT_DECISIONS) throw new Error(DECISIONS_DESKTOP_ONLY)

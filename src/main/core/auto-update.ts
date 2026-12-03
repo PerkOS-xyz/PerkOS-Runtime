@@ -15,16 +15,16 @@ import { makeTempOnDiskOf, npmCacheEnvironment } from './run-temp'
 import { readJson, writeJson } from './store'
 import type { DatabaseBackup } from './update-backup'
 import { parseBuildNumber } from '../../shared/build-version'
-import type { ComputerVersion, IdleUpdateAnswer, Project, UpdateAnswer } from '../../shared/contract'
+import type { ComputerVersion, IdleUpdateAnswer, Project, UpdateAnswer, UpdateRelease } from '../../shared/contract'
+import { matchesUpdateRelease, readUpdateRelease, updateCommitPattern as fullOid } from '../../shared/update-release'
 
 type UpdateDecision = Exclude<UpdateAnswer, 'unsupported' | 'no-answer'>
 type UpdateRequest =
-  | { idleOnly?: false; answer: (decision: UpdateDecision) => void }
+  | { idleOnly?: false; answer: (decision: UpdateDecision) => void; release?: UpdateRelease }
   | { idleOnly: true; answer: (decision: IdleUpdateAnswer) => void }
 
 export const VERIFIED_MAIN_MERGE = 'verified-main-merge'
-const fullOid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
-const approvalNotice = 'This main commit needs your approval. Choose Restart to update to see the full commit SHA.'
+const approvalNotice = 'This main commit needs your approval.'
 
 /** Read the selected merger's own evidence for this repository and commit. */
 export function verifiedMergeTree(ctx: Pick<Context, 'projects' | 'oplog' | 'nodes'>, origin: string, commit: string, ownPeer: (id: string) => boolean): string | undefined {
@@ -167,6 +167,8 @@ export class AutoUpdate {
     confirmSparkyRestart?: () => Promise<boolean>
     confirmCommit?: (commit: string) => Promise<boolean>
     verifiedTree?: (commit: string) => string | undefined
+    releaseRepository?: string
+    verifiedExternal?: (before: string, release: UpdateRelease) => Promise<boolean>
     blockingRuns?: () => string[]
     waitingSince?: Record<string, number>
     saveWaitingSince?: (waits: Record<string, number>) => void
@@ -199,8 +201,14 @@ export class AutoUpdate {
 
   private setResult(result: UpdateResult): void {
     this.status.lastUpdate = result
-    if (result.outcome === 'failed') this.status.updateError = result.error
-    else delete this.status.updateError
+    if (result.outcome === 'failed') {
+      this.status.updateError = result.error
+      if (fullOid.test(result.target)) this.status.updateFailedCommit = result.target
+      else delete this.status.updateFailedCommit
+    } else {
+      delete this.status.updateError
+      delete this.status.updateFailedCommit
+    }
   }
 
   private saveResult(result: UpdateResult): void {
@@ -238,6 +246,7 @@ export class AutoUpdate {
   private manual = false
   private oneShot = false
   private approvedCommit?: string
+  private selectedRelease?: UpdateRelease
   private awaitingApproval = false
   private sparkyRestartAccepted = false
   private sparkyWaitUntil?: number
@@ -265,7 +274,9 @@ export class AutoUpdate {
   private readonly held = { starts: new Set<string>(), reviews: new Set<string>() }
 
   private waitForSparky(): boolean {
-    if (this.sparkyRestartAccepted || this.options.sparkyInUse?.() !== true) return false
+    if (this.options.sparkyInUse?.() !== true) return false
+    if (this.selectedRelease !== undefined) return true
+    if (this.sparkyRestartAccepted) return false
     const now = Date.now()
     // Keep the first deadline while following newer builds of the same pending update.
     this.sparkyWaitUntil ??= now + sparkyWaitLimitMs
@@ -397,11 +408,13 @@ export class AutoUpdate {
   }
 
   /** Acknowledge the decision before building or restarting closes the link. */
-  async requestUpdate(): Promise<UpdateDecision> {
+  async requestUpdate(release?: UpdateRelease): Promise<UpdateDecision> {
     while (this.checking && !this.applying) await this.checking
+    if (release !== undefined && !matchesUpdateRelease(this.status.updateRelease, release)) return 'unavailable'
     if (this.applying) return 'updating'
     return new Promise(resolve => {
-      void this.check(true, true, true, { answer: resolve }).then(() => resolve('unavailable'), () => resolve('unavailable'))
+      void this.check(true, true, true, { answer: resolve, ...(release === undefined ? {} : { release }) })
+        .then(() => resolve('unavailable'), () => resolve('unavailable'))
     })
   }
 
@@ -510,6 +523,7 @@ export class AutoUpdate {
     if (this.quitting || this.running || (!dispatch && Date.now() - this.started < 120_000)) return
     const answer = request?.idleOnly === true ? undefined : request?.answer
     const idleAnswer = request?.idleOnly === true ? request.answer : undefined
+    const release = request?.idleOnly === true ? undefined : request?.release
     const wantsUpdate = () => idleAnswer !== undefined || this.wantsUpdate
     const now = Date.now()
     const batchedDrain = this.batchMs > 0 && !this.manual
@@ -520,7 +534,7 @@ export class AutoUpdate {
     }
     if (idleAnswer === undefined) this.holdForGap()
     // A scheduled drain keeps its reserved target. A window approval or idle-only request checks upstream again.
-    const fetchDue = idleAnswer !== undefined || confirmCommit !== undefined
+    const fetchDue = idleAnswer !== undefined || release !== undefined || confirmCommit !== undefined
       || (!(batchedDrain && this.drainingAt !== undefined) && (forceFetch || Date.now() - this.lastFetch >= 60_000))
     if (!fetchDue && this.awaitingApproval) return
     if (!fetchDue && this.failed?.target === this.fetchedTarget && now - this.failed.at < 30 * 60_000) return
@@ -537,9 +551,9 @@ export class AutoUpdate {
     let target = ''
     let ready = false
     let waiting = false
-    if (answer !== undefined) this.oneShot = true
+    if (answer !== undefined && release === undefined) this.oneShot = true
     try {
-      const blocked = !wantsUpdate() ? undefined : await git('branch', '--show-current') !== 'main' ? 'not on main' : await git('status', '--porcelain') !== '' ? 'uncommitted changes' : undefined
+      const blocked = !wantsUpdate() && release === undefined ? undefined : await git('branch', '--show-current') !== 'main' ? 'not on main' : await git('status', '--porcelain') !== '' ? 'uncommitted changes' : undefined
       if (blocked) {
         this.status.updateBlocked = blocked
         if (!this.blockedLogged.has(blocked)) {
@@ -570,13 +584,37 @@ export class AutoUpdate {
       if (!wantsUpdate() && !fetchDue) return
       target = this.fetchedTarget
       const before = await git('rev-parse', 'HEAD')
-      if (target === before) delete this.status.updateTarget
-      else this.status.updateTarget = target.slice(0, 7)
+      if (target === before) {
+        delete this.status.updateTarget
+        delete this.status.updateRelease
+      } else {
+        this.status.updateTarget = target.slice(0, 7)
+        const repository = this.options.releaseRepository
+        if (repository !== undefined && fetchDue) {
+          const currentOrigin = await git('remote', 'get-url', 'origin')
+          const currentRepo = githubRepo(currentOrigin)?.toLowerCase()
+          const candidate = readUpdateRelease({ repository, commit: target })
+          if (currentRepo === repository && candidate !== undefined) this.status.updateRelease = candidate
+          else delete this.status.updateRelease
+        }
+      }
+      // Cancel a selection if main or its repository moves. Approval never follows a branch name.
+      if (this.selectedRelease !== undefined && !matchesUpdateRelease(this.status.updateRelease, this.selectedRelease)) {
+        if (this.approvedCommit === this.selectedRelease.commit) this.approvedCommit = undefined
+        this.selectedRelease = undefined
+        this.oneShot = false
+        this.manual = false
+        this.releaseDrain()
+      }
+      if (release !== undefined && !matchesUpdateRelease(this.status.updateRelease, release)) {
+        waiting = true
+        return
+      }
       if (idleAnswer !== undefined) {
         const reason = this.idleUpdateBlocker()
         if (reason !== undefined) { idleAnswer({ answer: 'busy', reason }); return }
       }
-      if (!wantsUpdate() || this.quitting) return
+      if ((!wantsUpdate() && release === undefined) || this.quitting) return
       if (idleAnswer === undefined && this.target !== target) this.manual = false
       if (this.prepared && this.prepared.target !== target) await this.discardPrepared()
       if (!requested && this.failed?.target === target && Date.now() - this.failed.at < retryMs) {
@@ -599,6 +637,11 @@ export class AutoUpdate {
       if (target !== this.fetchedMain) throw new Error('Origin main changed during fetch or was not fetched.')
       stage = 'fast-forward pull'
       await git('merge-base', '--is-ancestor', before, target)
+      if (release !== undefined) {
+        this.selectedRelease = release
+        this.oneShot = true
+        this.options.log?.('update.approved', { target, repository: release.repository })
+      }
       if (!wantsUpdate()) return
       if (idleAnswer === undefined && this.target !== target) {
         const keepDeadline = this.drainingAt !== undefined || (this.target !== '' && this.settled(now))
@@ -624,7 +667,10 @@ export class AutoUpdate {
       stage = 'verify main commit'
       const tree = this.approvedCommit === target ? undefined : this.options.verifiedTree?.(target)
       if (this.approvedCommit !== target && (tree === undefined || tree !== await git('rev-parse', target + '^{tree}'))) {
-        const confirmed = confirmCommit && fullOid.test(target) && await confirmCommit(target)
+        const candidate = this.status.updateRelease
+        const checkedExternally = release === undefined && candidate !== undefined
+          && await this.options.verifiedExternal?.(before, candidate) === true
+        const confirmed = release !== undefined || checkedExternally || (confirmCommit && fullOid.test(target) && await confirmCommit(target))
         if (!wantsUpdate()) return
         if (confirmed) this.approvedCommit = target
         else {

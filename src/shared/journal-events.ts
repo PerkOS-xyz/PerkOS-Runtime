@@ -236,6 +236,7 @@ export const journalEvents = {
   'task.tidy_failed': [],
   'task.tidy_kept': ['path', 'branch', 'reason'],
   'task.work_kept': ['files', 'folder'],
+  'update.approved': ['target', 'repository'],
   'update.blocked': ['reason'],
   'update.check': ['target', 'reason'],
   'update.database_restored': ['lost', 'recovery', 'before'],

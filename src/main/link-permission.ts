@@ -281,6 +281,7 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
     },
   ))
   if (method === 'nodes.requestUpdate' || method === 'nodes.requestIdleUpdate') return allow(allResources)
+  if (method === 'nodes.acceptUpdateRelease') return allow(full && permission.until === undefined && permission.taskLimit === undefined)
   if (method === 'chats.history') return allow(full ? typeof first === 'string' : grantedTaskChat(ctx, permission, first) !== undefined,
     result => (result as ChatMessage[]).filter(message => folderCardInPermission(permission, message)))
   if (full) return allow(true)

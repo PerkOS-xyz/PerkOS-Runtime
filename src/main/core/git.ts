@@ -2609,6 +2609,7 @@ export async function hostGithub(args: string[], runner?: (command: string[]) =>
     : read && new RegExp('^' + repo + '/commits/[a-fA-F0-9]{40,64}/status$').test(route ?? '') ? 'read commit status'
     : read && new RegExp('^' + repo + '/git/ref/heads/[^\\s]+$').test(route ?? '') ? 'read default branch'
     : read && new RegExp('^' + repo + '/compare/[a-f0-9]{40}(?:[a-f0-9]{24})?\\.\\.\\.[a-f0-9]{40}(?:[a-f0-9]{24})?$').test(route ?? '') ? 'compare commits'
+    : read && /^repos\/perkos-xyz\/perkos-runtime\/actions\/workflows\/main-full-checks\.yml\/runs\?branch=main&event=schedule&status=success&per_page=5&head_sha=(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(route ?? '') ? 'read full main checks'
     : merge && new RegExp('^' + repo + '/pulls/[1-9][0-9]*/merge$').test(route ?? '') ? 'merge pull request' : undefined
   if (!operation) throw new Error('Unsupported host GitHub operation.')
   const result = await (runner
