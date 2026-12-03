@@ -1139,6 +1139,58 @@ describe("a project's own chat with Sparky", () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('says once per transition that the whole project is idle on a decision, and again after each rearm', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+    const ctx = await core(true)
+    try {
+      const status = vi.spyOn(ctx.work, 'builderStatus').mockReturnValue({ cores: 8, limit: 8, running: 0, queued: 0 })
+      const { project, task } = stuck(ctx)
+      ctx.bots.create({ name: 'Builder', runtime: 'echo', role: 'builder', model: '', instructions: '', orgId: ctx.orgs.active() })
+      ctx.projects.setAutoRun(project.id, true)
+      ctx.projects.setSelfRepair(project.id, false)
+      ctx.projects.createTask({ projectId: project.id, name: 'Publish checkout', parents: [task.id] })
+      const lines = () => cards(ctx.sparkyDesk.history(project.id), 'news').flatMap(message => message.content.split('\n'))
+        .filter(line => line.includes('is idle waiting for your decision'))
+      const observe = async (times = 1) => {
+        for (let i = 0; i < times; i++) await vi.advanceTimersByTimeAsync(15_300)
+      }
+      await observe()
+      expect(lines()).toEqual([])
+      await observe()
+      expect(lines()).toEqual([`Coffee shop is idle waiting for your decision on ${task.code}: Checks failed. 1 task waits for it.`])
+      await observe(3)
+      expect(lines()).toHaveLength(1)
+
+      // Work resumes: no notice while it runs, and the same block is announced again afterwards.
+      status.mockReturnValue({ cores: 8, limit: 8, running: 1, queued: 0 })
+      await observe(2)
+      status.mockReturnValue({ cores: 8, limit: 8, running: 0, queued: 0 })
+      await observe()
+      expect(lines()).toHaveLength(1)
+      await observe()
+      expect(lines()).toHaveLength(2)
+
+      // A different blocker rearms too, and needs two observations of its own.
+      const other = ctx.projects.createTask({ projectId: project.id, name: 'Menu' })
+      ctx.projects.record(other.id, { status: 'Review', result: 'Built it.', reviewNotice: 'Waiting for you: checks: npm test' })
+      ctx.projects.createTask({ projectId: project.id, name: 'Print menu', parents: [other.id] })
+      ctx.projects.createTask({ projectId: project.id, name: 'Post menu', parents: [other.id] })
+      await observe()
+      expect(lines()).toHaveLength(2)
+      await observe()
+      expect(lines()).toHaveLength(3)
+      expect(lines()[2]).toContain(`${other.code}`)
+      expect(lines()[2]).toContain('2 tasks wait for it.')
+
+      ctx.projects.setAutoRun(project.id, false)
+      await observe(3)
+      expect(lines()).toHaveLength(3)
+    } finally {
+      vi.useRealTimers()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('includes the idle reason and groups in the status card and answer', async () => {
     const ctx = await core(true)
     try {

@@ -37,7 +37,7 @@ import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
 import { activeMergeStalls, mergeStallForBoard } from '../merge-stall'
 import { builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
-import { pullLabel, taskLabel } from '../../shared/tasks'
+import { pullLabel, taskLabel, waitingFor } from '../../shared/tasks'
 import { reviewHoldNotice } from '../../shared/review-limit'
 import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, readyToRoute, reportedBuildAccessNotice, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterOverview, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
@@ -545,6 +545,7 @@ export class SparkyDesk extends Service {
   private readonly seen = new Set<string>()
   private readonly completedBoards = new Map<string, Set<string>>()
   private readonly executing = new Set<string>()
+  private readonly idleBlocks = new Map<string, { key: string; seen: number; said: boolean }>()
   private readonly linkedStops = new Map<string, { projectId: string; stop: StopProposal }>()
   private readonly startedAt = Date.now()
 
@@ -586,7 +587,10 @@ export class SparkyDesk extends Service {
       wasReady = current !== undefined && canAnswer(current, ctx.runtimes.known())
       this.resumeWaiting()
     })
-    const recoveryPoll = setInterval(() => this.resumeWaiting(true), RECOVERY_POLL_MS)
+    const recoveryPoll = setInterval(() => {
+      this.resumeWaiting(true)
+      this.observeIdle()
+    }, RECOVERY_POLL_MS)
     recoveryPoll.unref()
     const offStalls = activeMergeStalls(ctx).listen((projectId, alert, previous) => {
       const at = alert?.at ?? previous?.at
@@ -2819,6 +2823,50 @@ export class SparkyDesk extends Service {
       at: Date.now(),
       card: { kind: 'status', status },
     })
+  }
+
+  /** Say once per decision that the whole project sits idle on it, after the same block shows in two observations in a row. */
+  private observeIdle(): void {
+    for (const project of this.ctx.projects.list()) {
+      try {
+        this.observeIdleProject(project)
+      } catch (error) {
+        this.ctx.get('log')?.error('work.step', 'Observe idle project', error)
+      }
+    }
+  }
+
+  private observeIdleProject(project: Project): void {
+    const block = this.idleBlock(project)
+    if (block === undefined) {
+      this.idleBlocks.delete(project.id)
+      return
+    }
+    const state = this.idleBlocks.get(project.id)
+    const next = state?.key === block.taskId ? { ...state, seen: state.seen + 1 } : { key: block.taskId, seen: 1, said: false }
+    if (next.seen >= 2 && !next.said) {
+      next.said = true
+      const { item } = block
+      const dependents = item.waitingTasks ?? 0
+      this.queue(project.id, {
+        key: `idle-blocked:${project.id}:${block.taskId}:${randomUUID()}`, what: 'sparky', name: 'Sparky',
+        line: `${project.name} is idle waiting for your decision on ${item.code || item.name}: ${item.reason.replace(/ · [^·]*$/, '')}. ${dependents} ${dependents === 1 ? 'task waits' : 'tasks wait'} for it.`,
+      })
+    }
+    this.idleBlocks.set(project.id, next)
+  }
+
+  private idleBlock(project: Project) {
+    if (project.autoRun !== true) return undefined
+    const { builderIdle: idle, freeComputers } = this.statusPeriod(project, new Map())
+    if (idle === undefined || freeComputers.length === 0 || this.ctx.get('work')?.builderStatus().running) return undefined
+    if (idle.waitingGroups.some(group => group.kind === 'running' || group.kind === 'queued')) return undefined
+    const taskId = (idle as { blocker?: string }).blocker
+    if (taskId === undefined) return undefined
+    const tasks = this.ctx.projects.board(project.id)
+    const waitingIds = new Set([...waitingFor(tasks)].filter(([, blockers]) => blockers.length > 0).map(([id]) => id))
+    const item = needsYou(project, tasks, this.messages(project.id), { publicReasons: true, waitingIds }).find(each => each.taskId === taskId)
+    return item === undefined ? undefined : { taskId, item }
   }
 
   private checkBoardCompletion(projectId: string, tasks: readonly Task[]): void {
