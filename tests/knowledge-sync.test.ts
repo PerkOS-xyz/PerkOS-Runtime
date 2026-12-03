@@ -1,5 +1,5 @@
 import { linkComputers } from './link-fixture'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -7,6 +7,7 @@ import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
+import { Housekeeping } from '../src/main/core/housekeeping'
 import { hashOf, Knowledge, syncPath } from '../src/main/core/knowledge'
 import { isEncryptedNote } from '../src/main/core/knowledge-crypto'
 import { knowledgeScopeKeyRef, setKnowledgeScopePrivacy } from '../src/main/core/knowledge-keys'
@@ -19,6 +20,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
 import { Secrets } from '../src/main/core/secrets'
+import { WorkFolder } from '../src/main/core/work-folder'
 import { RemoteAccess } from '../src/main/remote'
 import { freePort } from './free-port'
 import { LINK_ACTIONS, type LinkPermission, type NodeUnlinkCleanup } from '../src/shared/contract'
@@ -174,6 +176,55 @@ afterEach(async () => {
 })
 
 describe('bounded Private project repair (in-process links)', () => {
+  it('rejects Open and Trusted for received Private copies and still labels local notes', async () => {
+    const { laptop, home, laptopId, homeId } = await inProcessPair()
+    const scope = fixtureProject(home, laptop)
+    const note = home.ctx.knowledge.write(scope, { title: 'Transferred', body: 'Private instructions.' })
+    const local = laptop.ctx.knowledge.write(scope, { title: 'Local instructions', body: 'Written here.' })
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
+    desktop(home)['knowledge.setPrivateSync']!(scope, [laptopId])
+    await laptop.ctx.knowledgeSync.sync(homeId)
+
+    const { knowledge } = laptop.ctx
+    const setLabel = desktop(laptop)['knowledge.setPrivacy']!
+    const target = { kind: 'note', id: note.id }
+    const received = knowledge.read(scope, note.id)
+    expect(knowledge.privacyFilter('free')(received)).toBe(false)
+    setLabel(target, 'private')
+    for (const label of ['open', 'trusted'] as const) {
+      expect(() => setLabel(target, label)).toThrow('Private copy from another computer')
+      expect(knowledge.privacy().notes[note.id]).toBe('private')
+      expect(setLabel({ kind: 'note', id: local.id }, label)).toMatchObject({ notes: { [local.id]: label } })
+    }
+  })
+
+  it('reconciles a saved Private tombstone only with matching copy provenance', async () => {
+    const { laptop, home, laptopId, homeId } = await inProcessPair()
+    const scope = fixtureProject(home, laptop)
+    const note = home.ctx.knowledge.write(scope, { title: 'Transferred', body: 'Private instructions.' })
+    home.ctx.knowledge.setPrivacy({ kind: 'scope', id: scope }, 'private')
+    desktop(home)['knowledge.setPrivateSync']!(scope, [laptopId])
+    await laptop.ctx.knowledgeSync.sync(homeId)
+
+    const { knowledge } = laptop.ctx
+    const reviews = join(knowledge.syncDir, 'private-reviews', `${hashOf(scope)}.json`)
+    const receipt = JSON.parse(readFileSync(reviews, 'utf8'))[note.id]
+    expect(receipt).toMatchObject({ computer: { id: homeId }, received: { hash: expect.any(String) } })
+    home.ctx.knowledge.remove(scope, note.id)
+    await laptop.ctx.knowledgeSync.sync(homeId)
+    expect(JSON.parse(readFileSync(reviews, 'utf8'))[note.id]).toEqual({ computer: receipt.computer })
+    expect(isEncryptedNote(readFileSync(join(knowledge.dir, '.trash', note.path), 'utf8'))).toBe(true)
+
+    const mismatched = { ...receipt, computer: { id: 'another-peer' } }
+    writeFileSync(reviews, JSON.stringify({ [note.id]: mismatched }))
+    knowledge.syncEntries(scope)
+    expect(JSON.parse(readFileSync(reviews, 'utf8'))[note.id]).toEqual(mismatched)
+
+    writeFileSync(reviews, JSON.stringify({ [note.id]: receipt }))
+    knowledge.syncEntries(scope)
+    expect(JSON.parse(readFileSync(reviews, 'utf8'))[note.id]).toEqual({ computer: receipt.computer })
+  })
+
   it('cancels an advertised, unclaimed removal on reselect and rejects its generation', async () => {
     const { laptop, home, laptopId, homeId, laptopLink } = await inProcessPair()
     const scope = fixtureProject(home, laptop)
@@ -978,6 +1029,76 @@ describe('knowledge between two nodes', () => {
     expect(titles(home, 'global')).toEqual([])
     expect(pruneKnowledgeSyncObjects(knowledge.syncDir, false)).toBe(1)
     expect(existsSync(newObject)).toBe(false)
+  })
+
+  it.each([false, true])('releases a received revision after a remote delete (saved legacy tombstone: %s)', async legacy => {
+    const { laptop, home, homeId } = await inProcessPair()
+    const { knowledge, knowledgeSync } = laptop.ctx
+    const scope = 'global'
+    const day = 24 * 60 * 60_000
+    const note = home.ctx.knowledge.write(scope, { title: 'Retired note', body: 'Keep in trash for undo.' })
+    const active = home.ctx.knowledge.write(scope, { title: 'Active note', body: 'Keep the live revision.' })
+    await knowledgeSync.sync(homeId)
+    const live = join(knowledge.dir, note.path)
+    const contents = readFileSync(live, 'utf8')
+    const object = (hash: string) => join(knowledge.syncDir, 'objects', hash.slice(0, 2), hash)
+    const retiredObject = object(hashOf(contents))
+    const activeHash = hashOf(readFileSync(join(knowledge.dir, active.path), 'utf8'))
+    const activeObject = object(activeHash)
+    const reviewFile = join(knowledge.syncDir, 'reviews', `${hashOf(scope)}.json`)
+    const reviews = () => JSON.parse(readFileSync(reviewFile, 'utf8'))
+    const before = reviews()
+    expect(before[note.id]).toMatchObject({ computer: { id: homeId }, received: { hash: hashOf(contents) } })
+    expect([retiredObject, activeObject].every(existsSync)).toBe(true)
+
+    const oldEdit = (Date.now() - 45 * day) / 1000
+    utimesSync(live, oldEdit, oldEdit)
+    // Keep the fixture's receipt consistent with an old file that was received unchanged.
+    before[note.id].received.changedAt = statSync(live).ctimeMs
+    writeFileSync(reviewFile, JSON.stringify(before))
+    home.ctx.knowledge.remove(scope, note.id)
+    await knowledgeSync.sync(homeId)
+    const baseFile = join(knowledge.syncDir, 'peers', homeId, `${scope}.json`)
+    expect(JSON.parse(readFileSync(baseFile, 'utf8'))[note.id]).toMatchObject({ deleted: true, hash: '' })
+    expect(titles(laptop, scope)).toEqual([active.title])
+    if (legacy) {
+      // An earlier node saved the tombstone but left the receipt behind.
+      writeFileSync(reviewFile, JSON.stringify(before))
+      const stateFile = join(knowledge.syncDir, 'state', `${scope}.json`)
+      const state = JSON.parse(readFileSync(stateFile, 'utf8'))
+      const tombstone = state[note.id]
+      const activeTombstone = { ...state[active.id], deleted: true, hash: '' }
+      for (const invalid of [{ ...tombstone, path: 'Other.md' }, { ...tombstone, hash: activeHash }, { ...tombstone, deleted: false }]) {
+        writeFileSync(stateFile, JSON.stringify({ ...state, [note.id]: invalid, [active.id]: activeTombstone }))
+        knowledge.syncEntries(scope)
+        expect(reviews()).toEqual(before)
+      }
+      writeFileSync(stateFile, JSON.stringify(state))
+      await knowledgeSync.sync(homeId)
+    }
+    expect(reviews()[note.id]).toEqual({ computer: before[note.id].computer })
+    expect(reviews()[active.id]).toEqual(before[active.id])
+
+    const trash = join(knowledge.dir, '.trash', note.path)
+    const { ctimeMs, mtimeMs } = statSync(trash)
+    const cutoff = Math.max(ctimeMs, mtimeMs) + 30 * day
+    let now = cutoff - 1
+    const housekeeping = new Housekeeping({
+      dataDir: laptop.dataDir, workFolder: new WorkFolder(laptop.dataDir), busy: () => false,
+      repos: () => [], keepBranch: () => false, expiredProofImages: () => [], log: () => {},
+      now: () => now, temporaryFolder: join(laptop.dataDir, 'unused-temp'),
+    })
+    const sweep = () => {
+      writeFileSync(join(laptop.dataDir, 'housekeeping.json'), JSON.stringify({ firstAt: now - day, last: { trashFiles: 0, syncObjects: 0 } }))
+      return housekeeping.run()
+    }
+    expect(await sweep()).toMatchObject({ syncObjects: 1, trashFiles: 0 })
+    expect(existsSync(retiredObject)).toBe(false)
+    expect(existsSync(activeObject)).toBe(true)
+    expect(readFileSync(trash, 'utf8')).toBe(contents)
+    now = cutoff + day
+    expect(await housekeeping.run()).toMatchObject({ trashFiles: 2 })
+    expect(existsSync(trash)).toBe(false)
   })
 
   it('holds a seed phrase added in another editor without deleting the last shared copy', async () => {
