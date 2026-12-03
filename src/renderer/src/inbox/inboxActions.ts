@@ -3,7 +3,7 @@ import type { CoordinationMessage, PerkosApi, Project, ProjectPlan, Task } from 
 import { wasMerged } from '../../../shared/leftover'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeCardState } from '../../../shared/merges'
 import { needsYou } from '../../../shared/needs-you'
-import { manualMergeLine } from '../../../shared/review'
+import { manualMergeLine, sensitiveMergeApproval } from '../../../shared/review'
 import { personApprovalLine } from '../../../shared/review-exits'
 import { sparkyOf } from '../../../shared/setup'
 import { isSparkyAnswer } from '../../../shared/sparky-status'
@@ -120,7 +120,8 @@ export function createInboxActionHandler({
           const ownerRetry = decision.requestId === taskId && decision.accept && canRetryOwnerMerge(task)
           requireCurrent((ownerRetry ? task.ownerNode : project.merger?.nodeId ?? localId) === nodeId)
           const request = task.mergeRequest
-          requireCurrent(ownerRetry || (request && request.id === decision.requestId
+          const sensitive = project.merger !== undefined && decision.accept && sensitiveMergeApproval(task)?.request === decision.requestId
+          requireCurrent(ownerRetry || sensitive || (request && request.id === decision.requestId
             && mergeCardState(project, task) && !manualMergeLine(task)
             && (request.state === 'ready' || (decision.accept ? canRetryMergeCard(request) : request.state === 'dismissed'))))
           await api.tasks.mergeDecision(taskId, decision.requestId, decision.accept)

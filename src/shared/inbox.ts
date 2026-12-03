@@ -2,10 +2,11 @@ import type { ApprovalView, ChatMessage, CoordinationMessage, InboxProposal, Liv
 import { wasMerged } from './leftover'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeCardState } from './merges'
 import { needsYou, type NeedsYouItem } from './needs-you'
-import { manualMergeLine } from './review'
+import { manualMergeLine, sensitiveMergeApproval } from './review'
 import { personApprovalLine, repairsToday } from './review-exits'
 import { settledBy } from './sparky-notes'
 import type { SparkyCard } from './sparky-status'
+import { waitersOf } from './tasks'
 
 type InboxProject = Pick<Project, 'id' | 'name' | 'orgId' | 'sharedBusiness' | 'selfRepair' | 'merger' | 'mergeAfterApproval' | 'review'>
 
@@ -22,7 +23,7 @@ export interface InboxProjectSnapshot {
 export type InboxTaskAction =
   | { kind: 'approve'; label: string }
   | { kind: 'send-back'; requiresNote: true }
-  | { kind: 'merge' | 'decline-merge' | 'retry-merge' | 'ask-again'; requestId: string }
+  | { kind: 'merge' | 'decline-merge' | 'retry-merge' | 'ask-again'; requestId: string; label?: string }
   | { kind: 'open-pull-request'; pr: string }
 
 export interface InboxConversationSnapshot {
@@ -40,6 +41,7 @@ interface InboxRowBase {
   sourceNode: string
   since: number
   sourceName?: string
+  waitingTasks?: number
 }
 
 type ProjectRowBase = InboxRowBase & { project: InboxProject }
@@ -58,25 +60,43 @@ type ApprovalRow = ConversationRowBase & { kind: 'approval'; turnId: string; bot
 type ProposalRow = ConversationRowBase & { kind: 'proposal'; proposalId: string; proposal?: Extract<SparkyCard, { kind: 'proposal' }>; label?: InboxProposal['label'] }
 export type InboxRow = ProjectRow | ApprovalRow | ProposalRow
 
-/** Explicit approvals for Home. Retries, health alerts and dependency waits still appear in Inbox. */
-export function inboxApprovalCount(rows: readonly InboxRow[], pullStates: ReadonlyMap<string, string>): number {
-  const openManual = new Set<string>()
-  let approvals = 0
-  for (const row of rows) {
-    if (row.kind === 'question') continue
-    if (row.kind === 'task' && row.manualMergePr !== undefined) {
-      if (pullStates.get(row.manualMergePr) === 'OPEN') openManual.add(row.manualMergePr)
-      continue
-    }
-    if (row.kind !== 'task' || row.actions.some(action => action.kind === 'approve' || action.kind === 'merge')) approvals++
-  }
-  return approvals + openManual.size
-}
-
 const compareIds = (a: string, b: string): number => a < b ? -1 : a > b ? 1 : 0
 
 export function compareInboxRows(a: InboxRow, b: InboxRow): number {
   return b.since - a.since || compareIds(a.id, b.id)
+}
+
+export function isInboxApproval(row: InboxRow): boolean {
+  if (row.kind === 'question') {
+    const choice = row.message.action?.kind
+    return choice === 'add-builder-files' || choice === 'drop-wait' || choice === 'keep-latest' || choice === 'add-reviewer'
+  }
+  return row.kind !== 'task' || row.manualMergePr !== undefined
+    || row.actions.some(action => action.kind === 'approve' || action.kind === 'merge')
+}
+
+const highPriority = (row: InboxRow): number => (row.kind === 'task' || row.kind === 'question')
+  && row.task?.priority === 'High' ? 1 : 0
+
+export function compareInboxApprovals(a: InboxRow, b: InboxRow): number {
+  return (b.waitingTasks ?? 0) - (a.waitingTasks ?? 0) || highPriority(b) - highPriority(a)
+    || a.since - b.since || compareIds(a.id, b.id)
+}
+
+/** Confirmed pending approvals in the order that clears the most work first. */
+export function inboxApprovals(rows: readonly InboxRow[], pullStates: ReadonlyMap<string, string>): InboxRow[] {
+  const seenPullRequests = new Set<string>()
+  return rows.filter(isInboxApproval).sort(compareInboxApprovals).filter(row => {
+    const pr = row.kind === 'task' ? row.manualMergePr : undefined
+    if (pr === undefined) return true
+    if (seenPullRequests.has(pr) || pullStates.get(pr) !== 'OPEN') return false
+    seenPullRequests.add(pr)
+    return true
+  })
+}
+
+export function inboxApprovalCount(rows: readonly InboxRow[], pullStates: ReadonlyMap<string, string>): number {
+  return inboxApprovals(rows, pullStates).length
 }
 
 export function projectConversationInbox(conversations: readonly InboxConversationSnapshot[]): (ApprovalRow | ProposalRow)[] {
@@ -128,6 +148,8 @@ function taskActions(project: InboxProject, task: Task, item: NeedsYouItem, toda
 
   const card = mergeCardState(project, task)
   const mergeDecision = card !== undefined && manualMergeLine(task, project.selfRepair !== false, today) === undefined
+  const sensitive = card === undefined ? undefined : sensitiveMergeApproval(task)
+  if (sensitive !== undefined) actions.push({ kind: 'merge', requestId: sensitive.request, label: 'Approve and merge' })
   if (request !== undefined && mergeDecision) {
     if (request.state === 'ready') actions.push({ kind: 'merge', requestId: request.id }, { kind: 'decline-merge', requestId: request.id })
     if (request.state === 'dismissed') actions.push({ kind: 'ask-again', requestId: request.id })
@@ -165,18 +187,21 @@ export function projectInbox({ project, sourceNode, tasks, messages = [], plan, 
     if (task === undefined || task.status === 'Done' || activeIds?.has(task.id) || task.dispatchState === 'working'
       || task.dispatchState === 'queued' || task.dispatchState === 'after_update' || task.mergeRequest?.state === 'merging'
       || task.mergeRequest?.state === 'retry' || task.mergeRequest?.state === 'merged') continue
-    const manualMergePr = item.action === 'open-pull-request' && !wasMerged(task)
+    const canApproveSensitive = mergeCardState(project, task) !== undefined && sensitiveMergeApproval(task) !== undefined
+    const manualMergePr = item.action === 'open-pull-request' && !wasMerged(task) && !canApproveSensitive
       && manualMergeLine(task, project.selfRepair !== false, today)?.startsWith('Needs a manual merge on GitHub:')
       ? item.pr : undefined
     taskRows.set(task.id, {
       ...base, id: id('task', task.id), kind: 'task', task, reason: item.reason, since: item.since,
       sourceNode: item.ownerNode ?? sourceNode, sourceName: task.ownerName,
       actions: taskActions(project, task, item, today), reminders: [],
+      ...(item.waitingTasks === undefined ? {} : { waitingTasks: item.waitingTasks }),
       ...(manualMergePr === undefined ? {} : { manualMergePr }),
     })
   }
 
   const questions = new Map<string, QuestionRow>()
+  const unfinished = tasks.filter(task => task.status !== 'Done' && !wasMerged(task))
   for (const message of [...messages].sort((a, b) => a.ts - b.ts || compareIds(b.id, a.id))) {
     if (message.to !== 'person' || message.ok === true || message.action?.kind === 'accept-rule') continue
     const task = message.taskId === undefined ? undefined : byId.get(message.taskId)
@@ -194,8 +219,11 @@ export function projectInbox({ project, sourceNode, tasks, messages = [], plan, 
     const previous = questions.get(rowId)
     const reminders = previous?.reminders ?? []
     if (previous !== undefined && previous.message.id !== message.id) reminders.push(previous.message)
+    const waitingTasks = taskRow?.waitingTasks ?? (task !== undefined && message.action !== undefined
+      ? waitersOf(unfinished, task.id).size : 0)
     questions.set(rowId, {
       ...base, id: rowId, kind: 'question', task, message, reminders, since: previous?.since ?? message.ts,
+      ...(waitingTasks > 0 ? { waitingTasks } : {}),
       sourceNode: message.from, sourceName: message.fromName,
     })
   }

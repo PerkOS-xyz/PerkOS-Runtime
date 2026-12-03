@@ -186,6 +186,26 @@ describe('Inbox decisions', () => {
     expect(browser.api.tasks.mergeDecision).not.toHaveBeenCalled()
   })
 
+  it('approves a sensitive merge only for the current approved head and exact path', async () => {
+    const { api, submit, setTasks } = setup()
+    const pr = 'https://github.com/a/b/pull/1'
+    const merging: Task = { ...task, pr, approvedHead: 'abc', approvalBy: 'person', dispatchState: 'awaiting_merge',
+      mergeRequest: { id: 'merge', state: 'blocked', head: 'abc', pr, summary: '',
+        reason: 'Needs a manual merge on GitHub: changes src/main/remote.ts (a sensitive path)' } }
+    const place = (current: Task) => {
+      setTasks([current])
+      setTasks([current], 'peer')
+    }
+    place(merging)
+    const target: InboxDecision = { ...taskAction(merging, 'peer'), kind: 'merge', requestId: 'sensitive:merge:src/main/remote.ts', accept: true }
+    await submit(target)
+    await expect(submit({ ...target, requestId: 'sensitive:merge:src/main/bridge.ts' })).rejects.toThrow('decision changed')
+    const moved = { ...merging, approvedHead: 'new-head' }
+    place(moved)
+    await expect(submit({ ...target, revision: taskDecisionRevision(moved) })).rejects.toThrow('decision changed')
+    expect(api.tasks.mergeDecision).toHaveBeenCalledExactlyOnceWith('t', target.requestId, true)
+  })
+
   it('approves only the current plan, defaults auto-run off, and uses the scoped peer for a remote plan', async () => {
     const { api, submit } = setup()
     await submit(planAction)
