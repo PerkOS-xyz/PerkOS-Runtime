@@ -267,14 +267,15 @@ it('filters many notes from one read of the labels and the trusted routes', asyn
   expect([kept, labelled].filter(ctx.knowledge.privacyFilter('own-vendor'))).toEqual([])
 })
 
-async function chatRuntime() {
+async function chatRuntime(routeClass: RouteClass = 'free', worksInFolders = false) {
   await ctx.plugin(Runtimes)
   await ctx.plugin(Chats, { dataDir })
   const requests: RuntimeChatRequest[] = []
   const runtime: BotRuntime = {
     id: 'privacy-test',
-    status: async () => ({ id: 'privacy-test', label: 'Test runtime', where: 'Test', state: 'ready', local: false,
-      routeClass: 'free', detail: '', models: ['synthetic'], defaultModel: 'synthetic', actions: [] }),
+    worksInFolders,
+    status: async () => ({ id: 'privacy-test', label: 'Test runtime', where: 'Test', state: 'ready', local: routeClass === 'local',
+      routeClass, detail: '', models: ['synthetic'], defaultModel: 'synthetic', actions: [] }),
     async *chat(request) {
       requests.push(request)
       yield { type: 'text', delta: 'Synthetic reply.' }
@@ -284,6 +285,33 @@ async function chatRuntime() {
   const bot = ctx.bots.create({ name: 'Test agent', role: 'builder', runtime: runtime.id, model: 'synthetic', instructions: '' })
   return { bot, runtime, requests }
 }
+
+it('includes Private knowledge in a local chat until a folder is attached', async () => {
+  const { bot, requests } = await chatRuntime('local', true)
+  const note = noteIn()
+  ctx.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'private')
+  const trusted = ctx.knowledge.write('global', { title: 'Launch checklist', body: 'Review the launch checklist.' })
+  ctx.knowledge.setPrivacy({ kind: 'note', id: trusted.id }, 'trusted')
+
+  const send = async (question: string) => {
+    ctx.chats.send(bot.id, question)
+    await expect.poll(() => ctx.chats.answeringIn(id => id === bot.id)).toBe(false)
+    const reply = ctx.chats.history(bot.id).at(-1)
+    expect(reply?.role).toBe('assistant')
+    return reply
+  }
+  expect(await send('When do we launch?')).not.toHaveProperty('privacyNotice')
+  expect(requests[0]?.workspace).toBeUndefined()
+  expect(requests[0]?.bot.instructions).toContain('We launch on Friday.')
+
+  await ctx.chats.setFolder(bot.id, root)
+  await ctx.chats.setAccess(bot.id, 'full')
+  expect(await send('What are the launch plans?')).toHaveProperty('privacyNotice',
+    '1 Private note was left out: this turn uses a project folder.')
+  expect(requests[1]?.workspace).toMatchObject({ folder: root, access: 'full' })
+  expect(requests[1]?.bot.instructions).toContain('Review the launch checklist.')
+  expect(JSON.stringify(requests[1])).not.toMatch(/Launch plans|We launch on Friday|Synthetic reply/)
+})
 
 it('shows one task-chat notice on both linked nodes with masking off, and none when all notes are allowed', async () => {
   const { bot, runtime, requests } = await chatRuntime()
@@ -366,12 +394,13 @@ it.each(['agent', 'project', 'sparky'] as const)('shows a single notice with bot
   expect(JSON.stringify(requests[0])).not.toMatch(/Launch plans|Synthetic private (title|body)/)
 })
 
-it('reports the notes and rules withheld from a task build in one project activity line', async () => {
-  const { bot, requests } = await chatRuntime()
+it.each(['free', 'local'] as const)('reports the notes and rules withheld from a %s task build in one project activity line', async route => {
+  const { bot, requests } = await chatRuntime(route, true)
   await ctx.plugin(ProjectChat)
   await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
   vi.spyOn(ctx.work, 'checkAgentAccess').mockImplementation(() => {})
   const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Synthetic build project' })
+  ctx.projects.setAccess(project.id, 'full')
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Synthetic build', agentId: bot.id })
   const scope = 'project:' + project.id
   const note = ctx.knowledge.write(scope, { title: 'Synthetic omitted rule', category: 'Rules', body: 'Use the restricted test procedure.' })
@@ -380,9 +409,11 @@ it('reports the notes and rules withheld from a task build in one project activi
   ctx.work.start(task.id)
 
   await expect.poll(() => requests.length, { timeout: 10_000 }).toBe(1)
+  expect(requests[0]?.workspace).toMatchObject({ folder: expect.any(String), access: 'full' })
   expect(requests[0]?.messages.at(-1)?.content).not.toMatch(/Synthetic omitted rule|restricted test procedure|Launch plans|Private notes were left out/)
   const activity = ctx.projectChat.history(project.id).filter(message => message.content.includes('Private notes were left out'))
-  expect(activity.map(message => message.content)).toEqual([`${task.code} Synthetic build: 2 Private notes were left out: this turn uses a free provider.`])
+  const destination = route === 'local' ? 'a project folder' : 'a free provider'
+  expect(activity.map(message => message.content)).toEqual([`${task.code} Synthetic build: 2 Private notes were left out: this turn uses ${destination}.`])
   await expect.poll(() => ctx.work.states().length, { timeout: 10_000 }).toBe(0)
 })
 
