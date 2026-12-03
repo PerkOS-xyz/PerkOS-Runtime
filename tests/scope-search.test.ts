@@ -119,6 +119,34 @@ it.each([false, true])('reports two extra tests when the builder requests five f
   })
 })
 
+it.each([1, 3])('holds seven explicit paths with two already allowed and %i search matches', async count => {
+  const files = Array.from({ length: 7 }, (_, index) => `src/file-${index}.ts`)
+  const extras = Array.from({ length: count }, (_, index) => `tests/event-${index}.test.ts`)
+  const main = commit({
+    ...Object.fromEntries(files.map(path => [path, 'export {}\n'])),
+    ...Object.fromEntries(extras.map(path => [path, "expect(event).toBe('tasks/changed')\n"])),
+  })
+  const task = { name: 'Replace tasks/changed', prompt: '', files: files.slice(0, 2) }
+
+  expect(await searchBuilderScope(notice(...files), task, folder, main, project, new AbortController().signal)).toEqual({
+    error: [
+      'Adding more than 6 files needs your decision.',
+      'Builder’s files', ...files.map(path => `- "${path}"`),
+      'Files found by search', ...extras.map(path => `- "${path}" (matched tasks/changed)`),
+    ].join('\n'),
+    builderFiles: files.slice(2),
+  })
+})
+
+it('holds seven explicit paths even when all are already allowed', async () => {
+  const files = Array.from({ length: 7 }, (_, index) => `src/file-${index}.ts`)
+  const task = { name: 'Update the files', prompt: '', files }
+
+  expect(await searchBuilderScope(notice(...files), task, folder, undefined, project, new AbortController().signal)).toEqual({
+    error: expect.stringContaining('more than 6 files'),
+  })
+})
+
 it('does not seed names or related tests from a shared contract', async () => {
   const main = commit({
     'src/shared/contract.ts': 'export interface Task {}\n',

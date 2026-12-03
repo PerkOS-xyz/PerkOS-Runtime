@@ -2165,10 +2165,12 @@ it('hands in a builder answer that requests scope for proof captures only', asyn
 })
 
 it.each([
-  { count: 6, requested: 2 },
-  { count: 8, requested: 5 },
-  { count: 8, requested: 7 },
-])('handles $requested requested paths among $count migration matches', async ({ count, requested }) => {
+  { count: 6, requested: 2, alreadyAllowed: 0 },
+  { count: 8, requested: 5, alreadyAllowed: 0 },
+  { count: 8, requested: 7, alreadyAllowed: 0 },
+  { count: 8, requested: 7, alreadyAllowed: 2 },
+  { count: 10, requested: 7, alreadyAllowed: 2 },
+])('handles $requested requested paths among $count migration matches with $alreadyAllowed already allowed', async ({ count, requested, alreadyAllowed }) => {
   const repo = testCheckout(dataDir)
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' })
   const files = Array.from({ length: count }, (_, index) => 'listener-' + index + '.ts')
@@ -2184,11 +2186,13 @@ it.each([
     const { task } = setup(ctx, false)
     const item = task('Replace the event', 'Replace the tasks/changed event and update `clear`.')
     ctx.projects.setFolder(item.projectId, repo)
-    ctx.projects.updateTask(item.id, { files: ['shared.ts'] })
+    const builderFiles = [files[1]!, files[0]!, ...files.slice(2, requested)]
+    const initialFiles = ['shared.ts', ...builderFiles.slice(0, alreadyAllowed)]
+    const newFiles = builderFiles.slice(alreadyAllowed)
+    ctx.projects.updateTask(item.id, { files: initialFiles })
     const judge = vi.spyOn(ctx.work, 'consult').mockResolvedValue('{"needed":true,"reason":"The event is used in each file."}')
     const notes = vi.spyOn(ctx.projectChat, 'note')
     const prompts: string[] = []
-    const builderFiles = [files[1]!, files[0]!, ...files.slice(2, requested)]
     const extras = files.slice(requested)
     const matches = extras.map(path => `- "${path}" (matched tasks/changed)`)
     reply = async function* (request) {
@@ -2208,7 +2212,7 @@ it.each([
     if (needsPerson) {
       expect(judge).not.toHaveBeenCalled()
       expect(prompts).toHaveLength(1)
-      expect(current.files).toEqual(['shared.ts'])
+      expect(current.files).toEqual(initialFiles)
       expect(current.scopeRetried).toBeUndefined()
       const detail = [
         'Adding more than 6 files needs your decision.',
@@ -2219,27 +2223,27 @@ it.each([
       expect(current.error).toContain(detail)
       expect(questions).toEqual([expect.objectContaining({
         taskId: item.id, to: 'person', detail,
-        action: expect.objectContaining({ kind: 'add-builder-files', label: "Add only the builder's files", files: builderFiles }),
+        action: expect.objectContaining({ kind: 'add-builder-files', label: "Add only the builder's files", files: newFiles }),
       })])
       const question = questions[0]!
       expect(() => ctx.coordinator.act(item.projectId, question.id, { kind: 'sparky' })).toThrow('Only the person')
       await ctx.coordinator.act(item.projectId, question.id, { kind: 'person' })
       await until(() => ctx.work.states().length === 0 && ctx.projects.task(item.id)?.status === 'Review')
-      expect(ctx.projects.task(item.id)?.files).toEqual(['shared.ts', ...builderFiles])
+      expect(ctx.projects.task(item.id)?.files).toEqual([...initialFiles, ...newFiles])
       expect(prompts).toHaveLength(2)
-      expect(prompts[1]).toContain(JSON.stringify(['shared.ts', ...builderFiles]))
+      expect(prompts[1]).toContain(JSON.stringify([...initialFiles, ...newFiles]))
       expect(ctx.coordinator.messages(item.projectId).find(message => message.id === question.id)?.ok).toBe(true)
     } else {
-      const added = count > 6 ? builderFiles : [...builderFiles, ...extras]
+      const added = newFiles.length + extras.length > 6 ? newFiles : [...newFiles, ...extras]
       expect(judge).toHaveBeenCalledOnce()
       const review = JSON.parse(judge.mock.calls[0]![0].split('\n\n').at(-1)!)
       expect(review.files.map((file: { path: string }) => file.path)).toEqual(added)
       expect(prompts).toHaveLength(2)
-      expect(prompts[1]).toContain(JSON.stringify(['shared.ts', ...added]))
-      expect(current.files).toEqual(['shared.ts', ...added])
+      expect(prompts[1]).toContain(JSON.stringify([...initialFiles, ...added]))
+      expect(current.files).toEqual([...initialFiles, ...added])
       expect(current.scopeRetried).toBe(true)
       expect(questions).toEqual([])
-      if (count > 6) {
+      if (newFiles.length + extras.length > 6) {
         expect(notes).toHaveBeenCalledWith(item.projectId, expect.stringContaining([
           'Files found by search and excluded from the allowed files', ...matches, '', 'Dropped common names clear.',
         ].join('\n')))

@@ -190,9 +190,10 @@ export async function searchBuilderScope(
   if (asked === undefined) return
   const checked = validateScopePaths(asked, folder, project)
   if ('error' in checked) return checked
+  const withinLimit = asked.length <= MOST_SCOPE_FILES
   const current = new Set(task.files)
   const builderFiles = checked.paths.filter(path => !current.has(path))
-  if (!builderFiles.length) return
+  if (!builderFiles.length && withinLimit) return
   const found = main === undefined ? { matches: new Map<string, Match>(), dropped: [] }
     : await migrationMatches(folder, main, task, checked.paths, signal)
   if (found === undefined) return { error: 'Main could not be searched for related files. Requested paths are ' + scopePathList(checked.paths) + '.' }
@@ -207,17 +208,17 @@ export async function searchBuilderScope(
     return '- ' + JSON.stringify(path) + (reasons.length ? ' (' + reasons.join(', ') + ')' : '')
   }
   const combined = [...builderFiles, ...extras]
-  if (builderFiles.length <= MOST_SCOPE_FILES && combined.length > MOST_SCOPE_FILES) {
+  if (withinLimit && combined.length > MOST_SCOPE_FILES) {
     return { added: builderFiles, excludedMatches: extras.map(describe), ...report }
   }
   const expansion = validateScopePaths(combined, folder, project)
   if ('error' in expansion) return { ...expansion, ...report }
-  if (expansion.paths.length <= MOST_SCOPE_FILES) return { added: expansion.paths, ...report }
+  if (withinLimit && expansion.paths.length <= MOST_SCOPE_FILES) return { added: expansion.paths, ...report }
 
   const error = [
     'Adding more than ' + MOST_SCOPE_FILES + ' files needs your decision.',
-    'Builder’s files', ...builderFiles.map(describe),
+    'Builder’s files', ...checked.paths.map(describe),
     ...(extras.length ? ['Files found by search', ...extras.map(describe)] : []),
   ].join('\n')
-  return { error, builderFiles, ...report }
+  return { error, builderFiles: builderFiles.length ? builderFiles : undefined, ...report }
 }
