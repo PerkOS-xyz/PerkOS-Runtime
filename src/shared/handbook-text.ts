@@ -10,7 +10,7 @@
  */
 
 /** Goes up with every change to the text, so a newer copy can be told from an older one. */
-export const HANDBOOK_VERSION = 8
+export const HANDBOOK_VERSION = 9
 
 export const HANDBOOK_TEXT = `
 ### Always
@@ -50,7 +50,7 @@ Topics: menu, sidebar, shortcut, keyboard, business, stop, resume, settings, act
 - Stop, in the top bar, stops the running tasks and reviews on this computer and on every linked computer, once the person confirms with Stop everything. Nothing starts until they press Resume. An answer in a chat is stopped with the square button in the box.
 - Closing the window leaves the app and its tasks running. The PerkOS icon in the menu bar or system tray opens it again. Quit asks first when tasks are running, then stops them, and they go back to Backlog.
 - While the window is not in front, the computer shows a notice when work waits for review, when Sparky needs the person, or when an agent asks to go further. To check that notices arrive, open Settings, choose General, and press Send test in the Notifications card header.
-- In Settings, General, the Updates card has Keep this computer on the latest version and Update even when busy.
+- In Settings, General, the Updates card has Keep this computer on the latest version and Restart automatically when idle. A prepared update applies when you quit and reopen PerkOS. You can also choose Restart to update from the window or the notifications bell.
 
 ### 2. Home and Sparky
 

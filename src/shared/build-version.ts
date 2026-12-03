@@ -41,6 +41,9 @@ const updateWaitLabels: Record<NonNullable<ComputerVersion['updateWaitReason']>,
   sparky: 'Waiting for Sparky’s chat',
   retry: 'Waiting to retry',
   installing: 'Installing update',
+  preparing: 'Preparing update in the background',
+  ready: 'Ready to restart',
+  approval: 'Waiting for commit approval',
 }
 
 function builderUpdateHold(computer: ComputerVersion): string | undefined {
@@ -55,6 +58,7 @@ export function computerUpdateLine(computer: ComputerVersion): string | undefine
     return `Next update planned for ${time}`
   }
   return builderUpdateHold(computer)
+    ?? (computer.updateWaitReason && ['preparing', 'ready', 'approval'].includes(computer.updateWaitReason) ? 'Update waiting · ' + updateWaitLabels[computer.updateWaitReason] : undefined)
     ?? (computer.updatePending ? 'Update waits for merges to settle' : 'Updating after the current runs')
 }
 

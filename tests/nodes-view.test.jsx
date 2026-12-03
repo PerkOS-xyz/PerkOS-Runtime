@@ -15,6 +15,8 @@ import { forwardEvents } from '../src/main/events'
 import { sharedData } from './shared-data'
 import { SettingsView } from '../src/renderer/src/settings/SettingsView'
 import { NodesView } from '../src/renderer/src/nodes/NodesView'
+import { RestartUpdateNotice } from '../src/renderer/src/nodes/LocalUpdate'
+import { ProjectNotifications } from '../src/renderer/src/work/ProjectNotifications'
 import { BotDialog } from '../src/renderer/src/BotDialog'
 import { OnDevice } from '../src/renderer/src/remote/device'
 
@@ -72,7 +74,7 @@ afterEach(() => {
   delete window.perkos
 })
 
-const render = () => act(async () => root.render(<NodesView nodes={nodes} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
+const render = (computers = nodes) => act(async () => root.render(<NodesView nodes={computers} teams={{ studio: { bots: [], runtimes: [] } }} onChat={() => {}} />))
 const openUnlink = () => act(async () => container.querySelector('button[title="End the link with Studio Mac"]').click())
 const unlinkDialog = () => container.querySelector('[role="alertdialog"]')
 const unlinkButton = label => [...unlinkDialog().querySelectorAll('button')].find(item => item.textContent.trim() === label)
@@ -328,7 +330,7 @@ it.each(['list', 'map'])('shows the pinned fingerprints and copies the local fin
   expect(writeText).toHaveBeenCalledExactlyOnceWith(fingerprint)
 })
 
-it.each(['list', 'map'])('shows waiting time, reason and Update now on the local %s card', async mode => {
+it.each(['list', 'map'])('shows waiting time, reason and Restart to update on the local %s card', async mode => {
   vi.useFakeTimers()
   localStorage.setItem('perkos.nodes.mode', mode)
   const computer = {
@@ -339,17 +341,33 @@ it.each(['list', 'map'])('shows waiting time, reason and Update now on the local
   window.perkos.nodes.self.mockResolvedValue(computer)
   window.perkos.nodes.updateNow = vi.fn().mockResolvedValue(undefined)
   window.perkos.checks = { slots: vi.fn().mockResolvedValue(undefined) }
-  await render()
+  await render(nodes.map(node => node.id === 'studio'
+    ? { ...node, updatingTo: '1234567', updateWaitReason: 'ready' } : node))
   const card = container.querySelector(mode === 'list' ? '[aria-label="This computer"]' : '.netmap-panel')
+  const linked = container.querySelector(mode === 'list' ? '#node-studio' : '.netmap-card:has(input[value="studio"])')
+  expect(linked.textContent).toContain('Update waiting · Ready to restart')
   expect(card.textContent).toContain('Update waiting 45 min · Updating after this merge check')
   expect(card.textContent).toContain('Merges waiting for an update · 3 min')
   expect(card.textContent).not.toContain('Starts after this computer updates')
   await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
   expect(card.textContent).toContain('Update waiting 46 min')
   expect(card.textContent).toContain('Merges waiting for an update · 4 min')
-  const button = [...card.querySelectorAll('button')].find(item => item.textContent === 'Update now')
+  const button = [...card.querySelectorAll('button')].find(item => item.textContent === 'Restart to update')
   await act(async () => button.click())
   expect(window.perkos.nodes.updateNow).toHaveBeenCalledOnce()
+})
+
+it('counts a waiting update in the project bell and restarts from its notice', async () => {
+  const computer = { keepLatest: true, updatingTo: '1234567', updateNotice: 'An update is ready to install.' }
+  const updateNow = window.perkos.nodes.updateNow = vi.fn().mockResolvedValue(undefined)
+  const noop = () => {}
+  await act(async () => root.render(<ProjectNotifications projectId="p" count={0} open onToggle={noop}
+    tasks={[]} questions={[]} handled={[]} onOpen={noop} onError={noop} update={<RestartUpdateNotice computer={computer} />} />))
+  expect(container.querySelector('button[aria-label="1 item needs you"]')).not.toBeNull()
+  const bell = container.querySelector('[aria-label="Project notifications"]')
+  expect(bell.textContent).toContain(computer.updateNotice)
+  await act(async () => [...bell.querySelectorAll('button')].find(button => button.textContent === 'Restart to update').click())
+  expect(updateNow).toHaveBeenCalledOnce()
 })
 
 it.each([true, false])('shows the local build in General with an update waiting: %s', async waiting => {
@@ -366,7 +384,7 @@ it.each([true, false])('shows the local build in General with an update waiting:
   await act(async () => root.render(<SettingsView tab="general" onTab={noop} runtimes={[]}
     connections={[]} profile={{ name: 'Alex', introduced: true }} onProfile={noop} onRunSetup={noop} />))
   const updates = container.querySelector('[aria-labelledby="updates-title"]')
-  const updateButton = parent => [...parent.querySelectorAll('button')].find(button => button.textContent === 'Update now')
+  const updateButton = parent => [...parent.querySelectorAll('button')].find(button => button.textContent === 'Restart to update')
   expect(updates.textContent).toContain(waiting ? 'Installed version v1.4.182' : 'Installed version v1.4.241')
   expect(updates.querySelector('select, input[type="checkbox"]')).toBeNull()
   if (!waiting) {

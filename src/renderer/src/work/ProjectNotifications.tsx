@@ -44,7 +44,8 @@ function ComputerAlerts({ alerts, onOpen }: { alerts: readonly ComputerAlert[]; 
   </section>
 }
 
-export function ProjectNotifications({ count, open, onToggle, onOpen, onOpenComputers, mergeStall, cleanupOffer, ...notes }: Omit<ComponentProps<typeof SparkyNotes>, 'inNotifications' | 'hideEmpty'> & {
+export function ProjectNotifications({ count, open, onToggle, onOpen, onOpenComputers, mergeStall, cleanupOffer, update, ...notes }: Omit<ComponentProps<typeof SparkyNotes>, 'inNotifications' | 'hideEmpty'> & {
+  update?: ReactNode
   mergeStall?: MergeStall | undefined
   cleanupOffer?: ProjectCleanupOffer | undefined
   onOpenComputers?: (() => void) | undefined
@@ -99,7 +100,8 @@ export function ProjectNotifications({ count, open, onToggle, onOpen, onOpenComp
       setBusy(false)
     }
   }
-  return <Notifications count={count + proposals.length + diskAlerts.length + Number(cleanupOffer !== undefined)} label="Project notifications" open={open} onToggle={onToggle}>
+  return <Notifications count={count + proposals.length + diskAlerts.length + Number(cleanupOffer !== undefined) + Number(update != null)} label="Project notifications" open={open} onToggle={onToggle}>
+    {open && update}
     {open && diskAlerts.length > 0 && <ComputerAlerts alerts={diskAlerts} onOpen={onOpenComputers === undefined ? undefined : () => { onToggle(false); onOpenComputers() }} />}
     {open && cleanupOffer && <ProjectCleanupCard key={cleanupOffer.id} projectId={projectId} offer={cleanupOffer} />}
     {open && (proposals.length > 0 || error !== undefined) && <section className="sparky-notes sparky-proposal-notices" aria-label="Sparky proposals">
@@ -117,11 +119,12 @@ export function ProjectNotifications({ count, open, onToggle, onOpen, onOpenComp
       <header><strong>Merge turn stalled</strong></header>
       <p>{mergeStall.text}</p>
     </section>}
-    <SparkyNotes {...notes} inNotifications hideEmpty={proposals.length > 0 || mergeStall !== undefined || diskAlerts.length > 0 || cleanupOffer !== undefined} onOpen={task => { onToggle(false); onOpen(task) }} />
+    <SparkyNotes {...notes} inNotifications hideEmpty={proposals.length > 0 || mergeStall !== undefined || diskAlerts.length > 0 || cleanupOffer !== undefined || update != null} onOpen={task => { onToggle(false); onOpen(task) }} />
   </Notifications>
 }
 
-export function AllProjectNotifications({ groups, computerAlerts, onOpen, onOpenComputers }: {
+export function AllProjectNotifications({ groups, computerAlerts, onOpen, onOpenComputers, update }: {
+  update?: ReactNode
   groups: { projectId: string; name: string; alerts: { id: string; text: string }[]; cleanupOffer?: ProjectCleanupOffer | undefined }[]
   computerAlerts: readonly ComputerAlert[]
   onOpen: (projectId: string) => void
@@ -129,11 +132,12 @@ export function AllProjectNotifications({ groups, computerAlerts, onOpen, onOpen
 }) {
   const [open, setOpen] = useState(false)
   const groupCount = (group: (typeof groups)[number]): number => group.alerts.length + Number(group.cleanupOffer !== undefined)
-  const count = groups.reduce((total, group) => total + groupCount(group), computerAlerts.length)
+  const count = groups.reduce((total, group) => total + groupCount(group), computerAlerts.length + Number(update != null))
   return <Notifications count={count} label="Notifications across projects" open={open} onToggle={setOpen}>
     {open && (count === 0
       ? <p className="sparky-notes-empty">No project alerts need you.</p>
       : <ul className="project-notifications-list">
+        {update != null && <li>{update}</li>}
         {computerAlerts.length > 0 && <li><ComputerAlerts alerts={computerAlerts} onOpen={() => { setOpen(false); onOpenComputers() }} /></li>}
         {groups.map(group => <li key={group.projectId}>
           <button type="button" className="ghost project-notifications-row" onClick={() => { setOpen(false); onOpen(group.projectId) }}>

@@ -1,17 +1,18 @@
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, realpathSync, writeFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp } from 'node:fs/promises'
+import { access, mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
-import { AutoUpdate, runUpdateCommand, settleMs, updateEnabled, updateEnvironment, recoveryScript, VERIFIED_MAIN_MERGE, verifiedMergeTree } from '../src/main/core/auto-update'
+import { AutoUpdate, runUpdateCommand, settleMs, updateEnabled, updateEnvironment, recordUpdateLaunch, recoveryScript, VERIFIED_MAIN_MERGE, verifiedMergeTree } from '../src/main/core/auto-update'
 import { disks as diskProbe, releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
 import { WorkFolder } from '../src/main/core/work-folder'
 import { CheckLine, checkLine } from '../src/main/core/check-line'
 import { Work } from '../src/main/core/work'
 import type { Project, Task } from '../src/shared/contract'
 import { SparkyDrafts } from '../src/main/sparky-drafts'
+import { acquireInstanceLock } from '../src/main/instance-lock'
 import type { DatabaseBackup } from '../src/main/core/update-backup'
 
 it('defaults to keeping the local merger updated only when no choice was saved', () => {
@@ -80,7 +81,7 @@ afterAll(async () => {
 })
 
 type UpdateOptions = ConstructorParameters<typeof AutoUpdate>[0]
-type UpdateTiming = Pick<UpdateOptions, 'batchMinutes' | 'settleMs' | 'maxDelayMs' | 'drainMs' | 'retryMs' | 'drainForUpdate' | 'canTakeGap' | 'checkingMerges' | 'turnTaken' | 'lastTurnAt' | 'freeBuilders'>
+type UpdateTiming = Pick<UpdateOptions, 'batchMinutes' | 'settleMs' | 'maxDelayMs' | 'drainMs' | 'retryMs' | 'updateWhenIdle' | 'canTakeGap' | 'checkingMerges' | 'freeBuilders'>
 
 async function setup(lockChanged = false, computerBusy?: () => boolean, timingOrBackup: UpdateTiming | ((commit: string) => DatabaseBackup) = { settleMs: 0 }, options: Pick<UpdateOptions, 'sparkyInUse' | 'confirmSparkyRestart' | 'verifiedTree' | 'confirmCommit'> = {}) {
   const timing = typeof timingOrBackup === "function" ? { settleMs: 0 } : timingOrBackup
@@ -107,7 +108,7 @@ async function setup(lockChanged = false, computerBusy?: () => boolean, timingOr
   })
   const log = vi.fn()
   const tree = await git('rev-parse', target + '^{tree}')
-  const restart = (override: Partial<UpdateOptions> = {}) => new AutoUpdate({ batchMinutes: 0, ...timing, verifiedTree: () => tree, ...options, port: 4317, recoveryLog: join(root, '.git', 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log, backupDatabase, ...override })
+  const restart = (override: Partial<UpdateOptions> = {}) => new AutoUpdate({ batchMinutes: 0, updateWhenIdle: true, ...timing, verifiedTree: () => tree, ...options, port: 4317, recoveryLog: join(root, '.git', 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log, backupDatabase, ...override })
   const updater = restart()
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
   return { root, old, target, git, updater, restart, run, relaunch, log, busy: () => { busy = true }, idle: () => { busy = false }, fail: () => { failBuild = true } }
@@ -152,6 +153,7 @@ it.each(['verified', 'wrong tree', 'later commit', 'wrong author'] as const)('re
     expect(await updater.requestUpdate()).toBe('unavailable')
     expect(await updater.requestIdleUpdate()).toEqual({ answer: 'unavailable' })
     expect(confirmCommit).not.toHaveBeenCalled()
+    await updater.applyOnQuit()
     expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
     expect(f.run.mock.calls.some(([, command]) => command === 'npm')).toBe(false)
     expect(f.relaunch).not.toHaveBeenCalled()
@@ -326,7 +328,7 @@ async function policySetup(current = 'old', relaunched = false, timing = { settl
   const log = vi.fn()
   const relaunch = vi.fn()
   const published = vi.fn()
-  const updater: AutoUpdate = new AutoUpdate({ root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, batchMinutes: 0, ...timing, relaunched, busy, changed: () => published({ ...updater.status }), relaunch, run, log, verifiedTree: commit => commit, ...options })
+  const updater: AutoUpdate = new AutoUpdate({ root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, batchMinutes: 0, updateWhenIdle: true, ...timing, relaunched, busy, changed: () => published({ ...updater.status }), relaunch, run, log, verifiedTree: commit => commit, ...options })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
   return { root, updater, run, log, relaunch, published, newer: (tip = 'newer-commit') => { target = tip; return target } }
 }
@@ -469,7 +471,7 @@ it('relaunches when the last blocking check finishes without a periodic look', a
 })
 
 it('reports starts and reviews held before the drain target changes', async () => {
-  const f = await setup()
+  const f = await setup(false, undefined, { settleMs: 0, canTakeGap: () => true })
   f.busy()
   await f.updater.check(true)
   advanceClock(40 * 60_000)
@@ -711,9 +713,15 @@ describe('idle source updates', () => {
     await f.git('checkout', 'main')
     f.busy()
     f.run.mockClear()
-    await f.updater.check()
-    expect(f.updater.updating).toBe(true)
-    expect(f.relaunch).not.toHaveBeenCalled()
+    try {
+      await f.updater.check()
+      expect(f.updater.updating).toBe(true)
+      expect(f.relaunch).not.toHaveBeenCalled()
+    } finally {
+      // Let background preparation finish before the fixture removes its Git checkout.
+      f.updater.setEnabled(false)
+      await f.updater.applyOnQuit()
+    }
   })
   it('keeps the old checkout and running version when build fails and shows the step and log', async () => {
     const f = await setup(true)
@@ -904,40 +912,76 @@ it.each(['path.txt missing', 'Electron binary missing', 'node-pty cannot load', 
   expect(f.log).toHaveBeenCalledWith('update.step_failed', { step: 'verify dependencies', reason: 'Error: ' + reason })
 })
 
-it.each([[true, false], [false, false], [false, true]])('watchdog recovery: healthy=%s, locked=%s', async (healthy, locked) => {
+it.each([[true, false, false], [false, false, false], [false, true, false], [true, false, true], [false, false, true]])(
+  'watchdog recovery: healthy=%s, locked=%s, quit=%s', async (healthy, locked, waitForLaunch) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'perkos-update-recovery-'))
+  folders.push(dataDir)
+  const temporary = join(dataDir, 'generation')
+  const earlier = join(dataDir, 'prior-generation')
+  const lockFile = join(dataDir, 'runtime.pid')
+  const restartFile = join(dataDir, 'update-window.json')
+  const resultFile = join(dataDir, 'update-result.json')
+  const logFile = join(dataDir, 'recovery.log')
+  const root = '/app'
+  const target = 'b'.repeat(40)
+  const register = (temporary: string) => writeFileSync(join(dataDir, 'update-recovery.json'), JSON.stringify({ root, target, temporary }))
+  await mkdir(temporary)
+  await mkdir(earlier)
+  register(earlier)
+  recordUpdateLaunch(dataDir, root, target)
+  register(temporary)
+  recordUpdateLaunch(dataDir, root, 'a'.repeat(40))
   let time = 0
+  let firstProbe: number | undefined
   const run = vi.fn()
   const fs = {
     readFile: vi.fn(async (file: string) => {
-      if (file === '/data/update-window.json') return JSON.stringify({ hidden: true })
-      if (locked) return '456'
-      throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+      if (file === restartFile) return JSON.stringify({ hidden: true })
+      if (locked && file === lockFile) return '456'
+      return readFile(file, 'utf8')
     }),
-    access: vi.fn(), rm: vi.fn(), rename: vi.fn(), appendFile: vi.fn(),
+    access,
+    rm: vi.fn(), rename: vi.fn(), appendFile: vi.fn(),
+    stat: vi.fn().mockRejectedValue(new Error('missing')),
     writeFile: vi.fn().mockResolvedValue(undefined), unlink: vi.fn(),
   }
   const child = { unref: vi.fn() }
-  const script = recoveryScript({ root: '/app', temporary: '/backup', before: 'old', target: 'new-build', port: 4317, logFile: '/data/recovery.log', parent: 123, folders: ['node_modules', 'out'] })
+  const script = recoveryScript({ root, temporary, before: 'old', target, port: 4317, logFile, parent: 123, folders: ['node_modules', 'out'], waitForLaunch })
   await runInNewContext(script, {
     require: (name: string) => name === 'node:fs/promises' ? fs : name === 'node:path' ? { join, dirname } : { execFileSync: run, spawn: run.mockReturnValue(child) },
     process: { pid: 789, kill: (pid: number) => { if (locked && pid === 456) return; throw Object.assign(Error('exited'), { code: 'ESRCH' }) } },
     Date: { now: () => time },
-    setTimeout: (resolve: () => void, ms: number) => { time += ms; resolve() },
-    fetch: async () => { if (!healthy) throw Error('offline') },
+    setTimeout: (resolve: () => void, ms: number) => {
+      time += ms
+      if (time > 210_000) throw Error('Recovery exceeded the test clock')
+      if (waitForLaunch && time === 120_000) {
+        recordUpdateLaunch(dataDir, root, target)
+        const release = acquireInstanceLock(dataDir)!
+        expect(existsSync(lockFile)).toBe(true)
+        release()
+        expect(existsSync(lockFile)).toBe(false)
+      }
+      resolve()
+    },
+    fetch: async () => {
+      firstProbe ??= time
+      if (!healthy) throw Error('offline')
+    },
     AbortSignal, console,
   })
-  if (locked) expect(run).not.toHaveBeenCalled()
+  expect(firstProbe).toBe(waitForLaunch ? 120_000 : 0)
+  if (locked || healthy) expect(run).not.toHaveBeenCalled()
   expect(fs.rename).toHaveBeenCalledTimes(healthy || locked ? 0 : 3)
   if (!healthy && !locked) {
-    expect(time).toBeGreaterThanOrEqual(90000)
-    expect(run).toHaveBeenCalledWith('git', ['reset', '--hard', 'old'], { cwd: '/app' })
+    expect(time).toBe(firstProbe! + 90_000)
+    expect(run).toHaveBeenCalledWith('git', ['reset', '--hard', 'old'], { cwd: root })
     expect(run).toHaveBeenCalledWith('npm', ['run', 'start'], expect.objectContaining({ detached: true }))
-    expect(fs.appendFile).toHaveBeenCalledWith('/data/recovery.log', expect.stringContaining('update.step_failed'))
-    expect(fs.writeFile).toHaveBeenCalledWith('/data/update-result.json.tmp', JSON.stringify({
-      outcome: 'failed', target: 'new-build', error: 'Update to new-bui failed at relaunch\nApp did not answer within 90 seconds',
+    expect(fs.appendFile).toHaveBeenCalledWith(logFile, expect.stringContaining('update.step_failed'))
+    expect(fs.writeFile).toHaveBeenCalledWith(resultFile + '.tmp', JSON.stringify({
+      outcome: 'failed', target, error: 'Update to bbbbbbb failed at relaunch\nApp did not answer within 90 seconds',
     }), { mode: 0o600 })
-    expect(fs.rename).toHaveBeenCalledWith('/data/update-result.json.tmp', '/data/update-result.json')
-    expect(fs.writeFile).toHaveBeenCalledWith('/data/update-window.json', JSON.stringify({ hidden: true, relaunched: true }))
+    expect(fs.rename).toHaveBeenCalledWith(resultFile + '.tmp', resultFile)
+    expect(fs.writeFile).toHaveBeenCalledWith(restartFile, JSON.stringify({ hidden: true, relaunched: true }))
   }
 })
 
@@ -973,7 +1017,6 @@ it('does not count looking for an update as updating', async () => {
 
 it('restores the old build after a failed manual relaunch and limits the retry drain', async () => {
   const f = await setup(true)
-  f.updater.status.updateEvenWhenBusy = false
   f.relaunch.mockImplementation(() => { throw new Error('launcher failed') })
   await f.updater.updateNow()
   expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
@@ -1065,7 +1108,7 @@ describe('settling and bounded draining', () => {
     expect(await f.updater.beforeWork()).toBe(false)
     expect(f.updater.status).toMatchObject({
       updatingTo: 'latest-',
-      updatePendingSince: pendingSince,
+      updatePendingSince: pendingSince + minute * 60_000,
       updateWaitReason: minute === 15 ? 'merge check' : 'settling',
     })
   })
@@ -1074,12 +1117,10 @@ describe('settling and bounded draining', () => {
     let checkingMerges = true
     // Keep the check running and isolate the settle deadline from the separate maximum-age deadline.
     const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 60 * 60_000 }, () => checkingMerges, {
-      updateEvenWhenBusy: false,
       drainMs: 60 * 60_000,
       checkingMerges: () => checkingMerges,
     })
     await f.updater.check(true)
-    const pendingSince = Date.now()
     let latest = ''
     for (let minute = 5; minute <= 45; minute += 5) {
       advanceClock(5 * 60_000)
@@ -1087,7 +1128,7 @@ describe('settling and bounded draining', () => {
       await f.updater.check(true, true)
       if (minute === 20) expect(await f.updater.beforeWork()).toBe(false)
     }
-    expect(f.updater.status).toMatchObject({ updatePendingSince: pendingSince, updateWaitReason: 'merge check' })
+    expect(f.updater.status).toMatchObject({ updatePendingSince: Date.now(), updateWaitReason: 'merge check' })
     expect(f.run.mock.calls.some(([, command]) => command === 'npm')).toBe(false)
     checkingMerges = false
     await f.updater.check(true)
@@ -1280,7 +1321,6 @@ it('uses the oldest unapplied commit age to bound settling after restart', async
 
 it('retries draining on schedule when a newer tip is still settling', async () => {
   const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 4_000_000 }, () => true)
-  f.updater.status.updateEvenWhenBusy = false
   await f.updater.check(true)
   advanceClock(600_000)
   await f.updater.check(true)
@@ -1296,117 +1336,117 @@ it('retries draining on schedule when a newer tip is still settling', async () =
   expect(f.updater.updating).toBe(true)
 })
 
-describe('busy update turns', () => {
-  it('installs as soon as active work finishes before the builder grace period ends', async () => {
-    const f = await setup(false, undefined, { settleMs: 600_000 })
+describe('idle restarts', () => {
+  it.each([false, true])('never forces a busy computer to restart with the legacy setting on (idle switch %s)', async updateWhenIdle => {
+    const f = await setup()
+    const saved = { updateEvenWhenBusy: true, updateWhenIdle }
+    const updater = f.restart(saved)
     f.busy()
-    const now = Date.now()
-    await f.updater.check(true)
-    vi.mocked(Date.now).mockReturnValue(now + 40 * 60_000)
-    await f.updater.check(true)
-    expect(f.updater.draining).toBe(true)
+    await updater.check(true)
+    for (const minutes of [40, 10, 15]) {
+      advanceClock(minutes * 60_000)
+      await updater.check(true)
+      expect(f.relaunch).not.toHaveBeenCalled()
+      expect(updater.status.updateForcedUntil).toBeUndefined()
+      expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
+    }
     f.idle()
-    await f.updater.check(true)
-    expect(f.relaunch).toHaveBeenCalledOnce()
-    expect(f.log).toHaveBeenCalledWith('update.turn', { target: f.target, pendingMs: 40 * 60_000, pausedCodes: [] })
+    await updater.workFinished()
+    expect(f.relaunch).toHaveBeenCalledTimes(updateWhenIdle ? 1 : 0)
+    await updater.applyOnQuit()
   })
 
-  it('retries builder pauses and defers a forced turn at the drain limit', async () => {
-    const drain = vi.fn((): string[] => [])
-    const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => true, { drainForUpdate: drain })
-    const now = Date.now()
-    await f.updater.check(true)
-    for (const minutes of [40, 50]) {
-      if (minutes === 50) drain.mockReturnValueOnce(['TASK-7'])
-      vi.mocked(Date.now).mockReturnValue(now + minutes * 60_000)
-      await f.updater.check(true)
-    }
-    expect(drain).toHaveBeenLastCalledWith(true)
-    drain.mockReturnValueOnce(['TASK-8'])
-    vi.mocked(Date.now).mockReturnValue(now + 51 * 60_000)
-    await f.updater.check(true)
-    expect(f.log.mock.calls.filter(([event]) => event === 'update.turn')).toHaveLength(0)
-    vi.mocked(Date.now).mockReturnValue(now + 55 * 60_000)
-    await f.updater.check(true)
-    expect(f.updater.draining).toBe(false)
-    expect(f.updater.updating).toBe(false)
+  it.each([
+    'default', 'idle restarts on', 'fetch offline', 'ls-remote offline', 'different default branch', 'different advertised SHA',
+  ])('handles a prepared update on quit (%s)', async scenario => {
+    const f = await setup(true)
+    const origin = join(f.root, 'origin.git')
+    await f.git('remote', 'set-url', 'origin', origin)
+    const updateWhenIdle = scenario === 'idle restarts on' ? true : undefined
+    const updater = f.restart({ updateWhenIdle, batchMinutes: 12 })
+    expect(updater.status.updateWhenIdle).toBe(updateWhenIdle === true)
+    advanceClock(120_001)
+    await updater.check()
+    if (!updateWhenIdle) await vi.waitFor(() => expect(updater.status.updateWaitReason).toBe('ready'))
+    expect(updater.holdingStarts).toBe(false)
+    await updater.workFinished()
     expect(f.relaunch).not.toHaveBeenCalled()
-    expect(f.log).toHaveBeenCalledWith('update.deferred', { target: 'target-commit', drainedMs: 15 * 60_000 })
+    expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
+    expect(await readFile(join(f.root, 'out/version'), 'utf8')).toBe('old')
+
+    const stagedBuild = await vi.waitFor(async () => {
+      const checkout = f.run.mock.calls.find(([, command, args]) => command === 'npm' && args[0] === 'run')?.[0]
+      expect(checkout).toBeDefined()
+      const path = join(dirname(checkout!), 'prepared-out', 'version')
+      expect(await readFile(path, 'utf8')).toBe('new')
+      return path
+    }, { timeout: 3_000 })
+
+    const differentBranch = scenario === 'different default branch'
+    const differentSha = scenario === 'different advertised SHA'
+    const rejected = differentBranch || differentSha
+    if (differentBranch) await f.git('--git-dir', origin, 'branch', '-m', 'main', 'other')
+    if (scenario === 'fetch offline') await f.git('remote', 'set-url', 'origin', join(f.root, 'missing.git'))
+    const run = f.run.getMockImplementation()!
+    f.run.mockImplementation(async (cwd, command, args) => {
+      if (command === 'git' && args[0] === 'ls-remote') {
+        if (scenario === 'ls-remote offline') throw new Error('ls-remote offline')
+        if (differentSha) return `ref: refs/heads/main\tHEAD\n${f.old}\tHEAD`
+      }
+      return run(cwd, command, args)
+    })
+    await updater.check(true, true)
+    if (differentBranch) expect(updater.status.updateError).toContain('The origin default branch must be main')
+    if (differentSha) expect(updater.status.updateError).toContain('Origin main changed during fetch or was not fetched.')
+    if (scenario === 'fetch offline') expect(updater.status.updateError).toContain('missing.git')
+    if (scenario === 'ls-remote offline') expect(updater.status.updateError).toContain('ls-remote offline')
+    const keptStagedBuild = existsSync(stagedBuild)
+    await updater.applyOnQuit()
+    expect(f.relaunch).not.toHaveBeenCalled()
+    expect(await f.git('rev-parse', 'HEAD')).toBe(rejected ? f.old : f.target)
+    expect(keptStagedBuild).toBe(!rejected)
+    if (!rejected) expect(JSON.parse(await readFile(join(f.root, '.git', 'update-recovery.json'), 'utf8'))).toMatchObject({ root: f.root, target: f.target })
+    const entrypointVersion = await readFile(join(f.root, 'out/version'), 'utf8')
+    expect(entrypointVersion).toBe(rejected ? 'old' : 'new')
+    expect(f.restart({ version: entrypointVersion }).status.version).toBe(entrypointVersion)
+    expect(f.run.mock.calls.filter(([, command, args]) => command === 'npm' && args[0] === 'run')).toHaveLength(1)
   })
 
-  it('finishes queued merge retries and installs before the forced drain expires', async () => {
-    const line = new CheckLine()
-    line.choose(1)
-    let release!: () => void
-    const active = new Promise<void>(resolve => { release = resolve })
-    const first = line.run({ code: 'ACTIVE' }, () => active)
-    const stop = new AbortController()
-    const build = vi.fn(async () => {})
-    const merge = vi.fn(async () => {})
-    const queuedBuild = line.run({ code: 'BUILD', signal: stop.signal }, build).catch(() => {})
-    // Work keeps the merge operation busy from entry through completion.
-    let merging = true
-    const queuedMerge = line.run({ code: 'MERGE', kind: 'merge', whenIdle: true, signal: stop.signal }, merge)
-      .finally(() => { merging = false })
-    const settledMerge = queuedMerge.catch(() => {})
-    try {
-      const f = await setup(false, () => merging || line.running > 0, {
-        settleMs: 45 * 60_000,
-        drainForUpdate: () => { line.holdForUpdate(true); return [] },
-      })
-      await f.updater.check(true)
-      advanceClock(40 * 60_000)
-      await f.updater.check(true)
-      expect(f.updater.draining).toBe(true)
-      expect(line.depth).toBe(2)
-      release()
-      await first
-      expect(merge).toHaveBeenCalledOnce()
-      await queuedMerge
-      expect(build).not.toHaveBeenCalled()
-      expect(line.running).toBe(0)
-      await f.updater.check(true)
-      expect(f.relaunch).toHaveBeenCalledOnce()
-    } finally {
-      release()
-      stop.abort()
-      await Promise.all([first, queuedBuild, settledMerge])
-    }
+  it('restarts automatically when the person turns on the idle switch', async () => {
+    const f = await setup()
+    const updater = f.restart({ updateWhenIdle: undefined })
+    await updater.check(true)
+    await vi.waitFor(() => expect(updater.status.updateWaitReason).toBe('ready'))
+    updater.setUpdateWhenIdle(true)
+    await updater.check(true)
+    expect(f.relaunch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target: f.target }))
+    expect(f.run.mock.calls.filter(([, command, args]) => command === 'npm' && args[0] === 'run')).toHaveLength(1)
   })
 
-  it.each([true, false])('takes a turn at forty minutes only when enabled (%s)', async enabled => {
-    const drain = vi.fn(() => ['TASK-7'])
-    const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => true, { drainForUpdate: drain })
-    f.updater.status.updateEvenWhenBusy = enabled
-    const now = Date.now()
-    await f.updater.check(true)
-    for (const minutes of [10, 25, 39]) {
-      vi.mocked(Date.now).mockReturnValue(now + minutes * 60_000)
-      await f.updater.check(true)
-    }
-    expect(drain).not.toHaveBeenCalled()
-    vi.mocked(Date.now).mockReturnValue(now + 40 * 60_000)
-    await f.updater.check(true)
-    await f.updater.check(true)
-    expect(drain).toHaveBeenCalledTimes(enabled ? 1 : 0)
-    if (enabled) {
-      expect(drain).toHaveBeenLastCalledWith(false)
-      vi.mocked(Date.now).mockReturnValue(now + 50 * 60_000)
-      await f.updater.check(true)
-      expect(drain).toHaveBeenLastCalledWith(true)
-      expect(f.log.mock.calls.filter(([event]) => event === 'update.turn')).toHaveLength(0)
-    }
+  it('keeps an explicit restart request while a merge check runs with idle restarts off', async () => {
+    let checking = true
+    const f = await setup()
+    const updater = f.restart({ updateWhenIdle: false, checkingMerges: () => checking })
+    await updater.check(true)
+    await vi.waitFor(() => expect(updater.status.updateWaitReason).toBe('ready'))
+    await updater.updateNow()
+    advanceClock(60 * 60_000)
+    await updater.check(true)
+    expect(f.relaunch).not.toHaveBeenCalled()
+    expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
+
+    checking = false
+    await updater.workFinished()
+    expect(f.relaunch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target: f.target }))
   })
 
   it('holds builder starts during a reserved merge gap without taking a forced turn', async () => {
     let checking = true
     let canTakeGap = true
-    const turnTaken = vi.fn()
     const f = await setup(false, () => checking, {
       settleMs: 0,
       checkingMerges: () => checking,
       canTakeGap: () => canTakeGap,
-      turnTaken,
     })
     expect(await f.updater.beforeWork()).toBe(true)
     expect(f.updater.takingGap).toBe(true)
@@ -1415,25 +1455,12 @@ describe('busy update turns', () => {
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 40 * 60_000)
     expect(await f.updater.beforeWork()).toBe(true)
     expect(f.updater.status.updateForcedUntil).toBeUndefined()
-    expect(turnTaken).not.toHaveBeenCalled()
     checking = false
     await f.updater.workFinished()
     expect(f.relaunch).toHaveBeenCalledOnce()
   })
 
-  it('honors the persisted two-hour cooldown', async () => {
-    const drain = vi.fn(() => [])
-    const lastTurnAt = Date.now() + 120_001
-    const f = await policySetup('old', false, { settleMs: 600_000, maxDelayMs: 2_700_000 }, () => true, { drainForUpdate: drain, lastTurnAt })
-    const now = Date.now()
-    await f.updater.check(true)
-    vi.mocked(Date.now).mockReturnValue(now + 119 * 60_000)
-    await f.updater.check(true)
-    expect(drain).not.toHaveBeenCalled()
-    vi.mocked(Date.now).mockReturnValue(now + 120 * 60_000)
-    await f.updater.check(true)
-    expect(drain).toHaveBeenCalledExactlyOnceWith(false)
-  })
+
 })
 
 it.each(['settled', 'maximum delay'] as const)('takes a %s update between approved merge checks and resumes in order', async (deadline) => {
@@ -1478,11 +1505,9 @@ it.each(['settled', 'maximum delay'] as const)('takes a %s update between approv
     reconcilePullRequest: async () => 'OPEN', prepareMerge: async () => {}, acceptMerge,
   })
   let work: Work
-  const turnTaken = vi.fn()
   const fixture = await setup(false, () => work.computerBusy(), {
     settleMs: deadline === 'settled' ? 1_000 : 60 * 60_000, maxDelayMs: 45 * 60_000,
     canTakeGap: () => work.canTakeUpdateGap(), checkingMerges: () => work.checkingMerges(),
-    turnTaken, lastTurnAt: Date.now(),
   })
   work = makeWork(fixture.updater)
   fixture.relaunch.mockImplementation(() => { order.push('relaunch') })
@@ -1494,7 +1519,6 @@ it.each(['settled', 'maximum delay'] as const)('takes a %s update between approv
     vi.mocked(Date.now).mockReturnValue(Date.now() + (deadline === 'settled' ? 1_000 : 45 * 60_000))
     await fixture.updater.check(true)
     expect(fixture.updater.status.updateWaitReason).toBe('merge gap')
-    expect(turnTaken).not.toHaveBeenCalled()
     checkFinished.resolve()
     await mergeStarted.promise
     vi.mocked(Date.now).mockReturnValue(Date.now() + 15 * 60_000 + 1)

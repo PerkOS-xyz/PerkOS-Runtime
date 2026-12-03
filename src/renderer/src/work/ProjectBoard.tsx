@@ -211,10 +211,11 @@ function useBuilderRouting(projectId: string, routerNode: string | undefined, lo
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, boards, mergeStall, notificationsHost, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
+export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, boards, mergeStall, notificationsHost, updateNotice, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
   project: Project & { boardColumns?: readonly BoardColumn[] }
   mergeStall?: MergeStall | undefined
   notificationsHost?: HTMLDivElement | null
+  updateNotice?: ReactNode
   /** A clicked system notice: one task opens its dialog, several are marked on the board. */
   open?: { taskIds: string[]; questionId?: string; notifications?: true; version: number }
   /** Told once the board acted on the request, so it is not acted on again. */
@@ -760,7 +761,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     ? ['maximize', 'newWindow']
     : header.row2.flatMap<HeaderControl>(control => control === 'settings' ? ['newWindow', control] : [control])
   const notifications = <ProjectNotifications key={project.id} count={attention.length} open={notificationsOpen} onToggle={toggleNotifications}
-    onOpenComputers={onOpenNodes}
+    onOpenComputers={onOpenNodes} update={updateNotice}
     projectId={project.id} mergeStall={mergeStall} cleanupOffer={project.cleanupOffer} sparky={sparky} questions={questions} handled={decided} tasks={tasks} onOpen={task => setDialog({ task })} onError={setError} />
   const controls: Record<HeaderControl, ReactNode> = {
     title: <h1 className="board-name" title={project.name}>{project.name}</h1>,

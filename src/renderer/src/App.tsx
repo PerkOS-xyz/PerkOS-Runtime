@@ -11,7 +11,7 @@ import type { BoardSnapshot } from '../../shared/board-events'
 import { agentModel } from '../../shared/model'
 import { setCurrentView, ViewBoundary } from './ViewBoundary'
 import { useComputer } from './nodes/useComputer'
-import { MergeUpdateWait, SparkyUpdate } from './nodes/LocalUpdate'
+import { canRestartUpdate, MergeUpdateWait, RestartUpdateNotice, SparkyUpdate } from './nodes/LocalUpdate'
 import { activityStore, BOARD_POLL_MS, BoardStore } from './work/activity-store'
 import { AllProjectNotifications, useDiskAlerts } from './work/ProjectNotifications'
 import { Toasts } from './Toasts'
@@ -544,6 +544,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
   }, [summary, projects, mergeStalls])
   // Who can take the open project's tasks: this computer's agents, then each linked computer that works on it.
   const computer = useComputer()
+  const updateNotice = !onDevice && canRestartUpdate(computer) ? <RestartUpdateNotice computer={computer} /> : undefined
   const crews: Crew[] = [
     { nodeId: localId, short: shortNodeName(localName), name: localName, local: true, offline: false, agents, runtimes, busyAgents: new Set(work.map(run => run.agentId)), updateForcedUntil: computer.updateForcedUntil, updatingTo: computer.keepLatest && !computer.updatePending ? computer.updatingTo : undefined },
     ...(allProjects.find(item => item.projectId === projectId)?.nodes ?? []).flatMap(chip => (chip.nodeId === undefined ? [] : [{
@@ -1031,7 +1032,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
           sparky={sparky}
           summary={summary}
           {...(inProject ? { notificationsRef: setNotificationsHost } : {
-            notifications: <WindowNotifications projects={projects} mergeStalls={mergeStalls}
+            notifications: <WindowNotifications projects={projects} mergeStalls={mergeStalls} update={updateNotice}
               onOpen={openProjectNotifications} onOpenComputers={() => navigateRail('nodes')} />,
           })}
           onBusiness={switchBusiness}
@@ -1049,6 +1050,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
             else { setHomeVisit(visit => visit + 1); setView('home') }
           }}
         />
+      {view !== 'nodes' && view !== 'settings' && updateNotice !== undefined && <aside aria-label="PerkOS update">{updateNotice}</aside>}
 
       {/* One boundary for the main view shown, new for each view: a view that fails offers a reload, the rest of the window stays. */}
       <ViewBoundary key={view} view={view}>
@@ -1171,6 +1173,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
             boards={boardStore}
             mergeStall={mergeStalls[project.id]}
             notificationsHost={notificationsHost}
+            updateNotice={updateNotice}
             agents={agents}
             crews={crews}
             localId={localId}
@@ -1328,7 +1331,8 @@ function InboxShell(shell: ComponentProps<typeof AppShell>) {
   return <AppShell {...shell} inboxCount={useInboxSelection(source, selectInboxCount)} />
 }
 
-function WindowNotifications({ projects, mergeStalls, onOpen, onOpenComputers }: {
+function WindowNotifications({ projects, mergeStalls, onOpen, onOpenComputers, update }: {
+  update?: ReactNode
   projects: Project[]
   mergeStalls: Record<string, MergeStall>
   onOpen: (projectId: string) => void
@@ -1367,7 +1371,7 @@ function WindowNotifications({ projects, mergeStalls, onOpen, onOpenComputers }:
     return alerts.size === 0 && cleanupOffer === undefined ? [] : [{ projectId: id, name, cleanupOffer, alerts: Array.from(alerts, ([id, text]) => ({ id, text })) }]
   })
   const alerts = [...diskAlerts, ...Array.from(computerAlerts, text => ({ id: 'notice:' + text, text }))]
-  return <AllProjectNotifications groups={groups} computerAlerts={alerts} onOpen={onOpen} onOpenComputers={onOpenComputers} />
+  return <AllProjectNotifications groups={groups} computerAlerts={alerts} onOpen={onOpen} onOpenComputers={onOpenComputers} update={update} />
 }
 
 function InboxPage({ boards, projects, orgs, nodes, request, onOpenTask, onOpenConversation }: {

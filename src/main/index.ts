@@ -3,7 +3,7 @@
  * The window is sandboxed with context isolation; it only reaches the core
  * through the preload bridge.
  */
-import { AutoUpdate, runUpdateCommand, updateEnabled, verifiedMergeTree } from './core/auto-update'
+import { AutoUpdate, recordUpdateLaunch, runUpdateCommand, updateEnabled, verifiedMergeTree, type PendingUpdateWait } from './core/auto-update'
 import { checkLine } from './core/check-line'
 import { savedNodeLinks } from './core/node-key'
 import { ownedListeners } from './core/nodes'
@@ -66,6 +66,9 @@ async function main(): Promise<void> {
   startKeeper = crashes
   guardProcess(crashes, process, app)
   if (!app.requestSingleInstanceLock({ dataDir })) { app.exit(0); return }
+  const root = resolve(import.meta.dirname, '../..')
+  try { recordUpdateLaunch(dataDir, root, __PERKOS_COMMIT__) }
+  catch (error) { crashes.record('warn', 'watchdog.failed', 'Could not record the update launch', { message: String(error) }) }
   const release = acquireInstanceLock(dataDir)
   if (!release) { app.exit(0); return }
   process.once('exit', release)
@@ -102,7 +105,6 @@ async function main(): Promise<void> {
   // Errors nobody caught, journalled as error.caught; the crash record above is unchanged.
   journalProcessErrors(process, () => ctx.get('log'))
   journalNoticeFailures(error => ctx.get('log')?.error('app.notify', 'notify.ts showNotice', error, { expected: true }))
-  const root = resolve(import.meta.dirname, '../..')
   const watchdogWindow = join(dataDir, 'watchdog', 'restart-window.json')
   const recovered = readJson(watchdogWindow, {}) as { hidden?: boolean }
   const restartFile = join(dataDir, 'update-window.json')
@@ -317,7 +319,7 @@ async function main(): Promise<void> {
       const manifest = readJson(join(root, 'package.json'), {}) as { name?: string }
       if (top === root && manifest.name === 'perkos-runtime') {
         ctx.nodes.updateOrigin = await runUpdateCommand(root, 'git', ['remote', 'get-url', 'origin'])
-        const readUpdateSettings = () => readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean; batchMinutes?: number; updateEvenWhenBusy?: boolean; lastTurnAt?: number; waitingSince?: Record<string, number> }
+        const readUpdateSettings = () => readJson(join(dataDir, 'auto-update.json'), {}) as { enabled?: boolean; batchMinutes?: number; updateWhenIdle?: boolean; waitingSince?: Record<string, number>; pendingWait?: PendingUpdateWait }
         const saved = readUpdateSettings()
         const nodeId = ctx.nodes.self().id
         const isSparkyChat = (chatId: string): boolean =>
@@ -342,12 +344,11 @@ async function main(): Promise<void> {
             cancelId: 0,
           })).response === 1 && ctx.brakes.stopped !== true,
           batchMinutes: saved.batchMinutes,
-          updateEvenWhenBusy: saved.updateEvenWhenBusy,
-          lastTurnAt: saved.lastTurnAt,
+          updateWhenIdle: saved.updateWhenIdle,
           waitingSince: saved.waitingSince,
           saveWaitingSince: waitingSince => ctx.nodes.saveUpdateSettings({ waitingSince }),
-          turnTaken: at => ctx.nodes.saveUpdateSettings({ lastTurnAt: at }),
-          drainForUpdate: pause => ctx.work.drainForUpdate(pause),
+          pendingWait: saved.pendingWait,
+          savePendingWait: pendingWait => ctx.nodes.saveUpdateSettings({ pendingWait }),
           freeBuilders: () => {
             const { limit, running, queued } = ctx.work.builderStatus()
             return Math.max(0, limit - running - queued)
@@ -494,10 +495,11 @@ async function main(): Promise<void> {
     count: () => ctx.work.states().length,
     subscribe: update => ctx.on('work/changed', update),
     failed: error => ctx.get('log')?.error('app.lifecycle', 'lifecycle.ts finish', error),
-    stopping: watchdog.stop,
+    stopping: () => { watchdog.stop(); ctx.nodes.updater?.beginQuit() },
     stopServer: shutdownBuiltinEngines,
     dispose: async () => {
       noteStopping(ctx, 'quit')
+      if (ctx.brakes.stopped !== true) await ctx.nodes.updater?.applyOnQuit()
       stopNotices()
       stopReachMenu()
       stopSpeech()

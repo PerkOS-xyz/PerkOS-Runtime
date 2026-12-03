@@ -3331,7 +3331,7 @@ it('uses free builder slots until the scheduled update and resumes held starts i
     const relaunch = vi.fn((report: Parameters<typeof ctx.work.saveUpdateRelaunch>[0]) => ctx.work.saveUpdateRelaunch(report))
     const updater = new AutoUpdate({
       port: 0, recoveryLog: join(updaterRoot, 'recovery.log'), root: updaterRoot, version: 'old', enabled: true,
-      batchMinutes: 12,
+      batchMinutes: 12, updateWhenIdle: true,
       busy: () => ctx.work.computerBusy(true),
       changed: () => ctx.nodes.publishVersion(),
       relaunch, log, verifiedTree: commit => commit,
