@@ -8,6 +8,9 @@ import type { Secrets } from './secrets'
 const EDITOR_WARNING = 'Private note files are encrypted. You can edit them only in PerkOS Runtime.'
 const SAME_DISK_WARNING = 'This server keeps the key that protects its scope keys on the same disk as the knowledge files.'
 const NO_KEYCHAIN = 'This computer has no system keychain, so a knowledge scope cannot be made Private here.'
+export class KnowledgeKeychainUnavailable extends Error {
+  constructor() { super(NO_KEYCHAIN) }
+}
 export const PRIVATE_EXIT_WARNING = 'Turning off Private writes this scope’s note files to disk as plain text.'
 const pendingChanges = new WeakMap<Context, Set<string>>()
 
@@ -56,18 +59,21 @@ function childScopes(ctx: Context, scopeId: string): string[] {
     .map(project => `project:${project.id}`)
 }
 
-/** Protect local files before a chosen copy is applied or its merge base is written. */
+/** Protect local files before sync, or when inheriting protection from a local business. */
 export async function protectKnowledgeScope(ctx: Context, scopeId: string, allowSameDisk = false): Promise<void> {
   await scopeChange(ctx, scopeId, async () => {
     const secrets = ctx.get('secrets')
+    if (!secrets || (!allowSameDisk && (secrets.storesKeyOnSameDisk() || !(await secrets.available())))) {
+      throw new KnowledgeKeychainUnavailable()
+    }
     const ref = knowledgeScopeKeyRef(scopeId)
-    const record = secrets?.has(ref) ? await readKey(secrets, ref) : undefined
+    const record = secrets.has(ref) ? await readKey(secrets, ref) : undefined
     if (record?.files === 'protected') {
       ctx.knowledge.setScopeKey(scopeId, record)
       return
     }
     if (record?.files === 'decrypting') throw new Error('The knowledge scope is still turning off Private.')
-    if (!secrets || (!allowSameDisk && secrets.storesKeyOnSameDisk()) || !(await secrets.available())) throw new Error(NO_KEYCHAIN)
+    if (allowSameDisk && !(await secrets.available())) throw new KnowledgeKeychainUnavailable()
     const next = record?.files === 'encrypting' ? record
       : { key: record?.key ?? randomBytes(32), files: 'encrypting', implicit: true } as const
     await saveKey(ctx, secrets, scopeId, next)

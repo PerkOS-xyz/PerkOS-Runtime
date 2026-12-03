@@ -134,6 +134,24 @@ it('sets the scope and note labels from the window and displays the stricter inh
   expect(container.querySelector('.kn-privacy-dialog .dialog-lead').textContent).toContain('An enclosing scope requires Trusted.')
 })
 
+it('shows a Private sync refusal on the receiving computer before the scope becomes Private', async () => {
+  const project = projects[0]
+  const view = { label: 'open', computers: [], revoked: [], removed: [], failures: [] }
+  window.perkos.nodes = { call: vi.fn(async () => ({ ...view })) }
+  await act(async () => root.render(<KnowledgeView scope={project} />))
+  expect(container.querySelector('[role="alert"]')).toBeNull()
+  const refresh = async () => act(async () => {
+    for (const listener of listeners) listener({ type: 'knowledge', scopeId: project.id })
+  })
+  const message = 'Private sync with Studio was refused. This computer has no system keychain for Private sync.'
+  view.failures = [{ id: 'studio', message }]
+  await refresh()
+  expect(container.querySelector('[role="alert"]').textContent).toBe(message)
+  view.failures = []
+  await refresh()
+  expect(container.querySelector('[role="alert"]')).toBeNull()
+})
+
 it('updates the labels on a paired phone and gives the reason they are read-only', async () => {
   await act(async () => root.render(<OnDevice.Provider value><KnowledgeView scope={scope} onBrowse={onBrowse} /></OnDevice.Provider>))
   expect(chipTexts('.kn-summary-notes')).toEqual(['Private', 'Trusted', 'Open'])

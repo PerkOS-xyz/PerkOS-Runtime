@@ -30,6 +30,7 @@ import { agentPermissions, type AgentPairing, type AgentPermission, type Connect
 import { type Asking, askingOf, sayable } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler, LINKED_SEND_BACK, WORK_CALLS, WORK_PERMISSION } from './api'
 import type { NotPeer, Peer } from './core/account'
+import { PRIVATE_SCOPE_SYNC_VERSION, PRIVATE_SYNC_REQUIRES_TLS, privateSyncAccess, privateSyncUsesKey } from './core/knowledge-privacy'
 import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey, renewedLinkKey, takeEncryptionKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
 import { encryptedPort, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
@@ -2678,6 +2679,16 @@ export class RemoteAccess {
       if (permission?.error !== undefined) {
         send({ id, error: permission.error })
         return
+      }
+      if (peer !== undefined && !tls) {
+        const mode = method === 'knowledge.sync.read' ? values[3]
+          : method === 'knowledge.sync.apply' ? values[4]
+          : method === 'knowledge.sync.entries' && (values[3] !== PRIVATE_SCOPE_SYNC_VERSION || values[4] !== undefined) ? values[2]
+          : undefined
+        if (privateSyncUsesKey(privateSyncAccess(mode))) {
+          send({ id, error: PRIVATE_SYNC_REQUIRES_TLS })
+          return
+        }
       }
       // A linked computer says who is behind each call there, and the call is kept under what that someone could do
       // here. A phone or browser says nothing of the kind: what it may do is what this computer gave it.
