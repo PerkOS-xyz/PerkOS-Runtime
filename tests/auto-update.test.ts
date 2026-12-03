@@ -1350,8 +1350,13 @@ describe('idle restarts', () => {
     await updater.applyOnQuit()
   })
 
-  it.each([undefined, true])('loads a background update on the next launch (idle switch %s)', async updateWhenIdle => {
+  it.each([
+    'default', 'idle restarts on', 'fetch offline', 'ls-remote offline', 'different default branch', 'different advertised SHA',
+  ])('handles a prepared update on quit (%s)', async scenario => {
     const f = await setup(true)
+    const origin = join(f.root, 'origin.git')
+    await f.git('remote', 'set-url', 'origin', origin)
+    const updateWhenIdle = scenario === 'idle restarts on' ? true : undefined
     const updater = f.restart({ updateWhenIdle, batchMinutes: 12 })
     expect(updater.status.updateWhenIdle).toBe(updateWhenIdle === true)
     advanceClock(120_001)
@@ -1363,13 +1368,41 @@ describe('idle restarts', () => {
     expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
     expect(await readFile(join(f.root, 'out/version'), 'utf8')).toBe('old')
 
+    const stagedBuild = await vi.waitFor(async () => {
+      const checkout = f.run.mock.calls.find(([, command, args]) => command === 'npm' && args[0] === 'run')?.[0]
+      expect(checkout).toBeDefined()
+      const path = join(dirname(checkout!), 'prepared-out', 'version')
+      expect(await readFile(path, 'utf8')).toBe('new')
+      return path
+    }, { timeout: 3_000 })
+
+    const differentBranch = scenario === 'different default branch'
+    const differentSha = scenario === 'different advertised SHA'
+    const rejected = differentBranch || differentSha
+    if (differentBranch) await f.git('--git-dir', origin, 'branch', '-m', 'main', 'other')
+    if (scenario === 'fetch offline') await f.git('remote', 'set-url', 'origin', join(f.root, 'missing.git'))
+    const run = f.run.getMockImplementation()!
+    f.run.mockImplementation(async (cwd, command, args) => {
+      if (command === 'git' && args[0] === 'ls-remote') {
+        if (scenario === 'ls-remote offline') throw new Error('ls-remote offline')
+        if (differentSha) return `ref: refs/heads/main\tHEAD\n${f.old}\tHEAD`
+      }
+      return run(cwd, command, args)
+    })
+    await updater.check(true, true)
+    if (differentBranch) expect(updater.status.updateError).toContain('The origin default branch must be main')
+    if (differentSha) expect(updater.status.updateError).toContain('Origin main changed during fetch or was not fetched.')
+    if (scenario === 'fetch offline') expect(updater.status.updateError).toContain('missing.git')
+    if (scenario === 'ls-remote offline') expect(updater.status.updateError).toContain('ls-remote offline')
+    const keptStagedBuild = existsSync(stagedBuild)
     await updater.applyOnQuit()
     expect(f.relaunch).not.toHaveBeenCalled()
-    expect(await f.git('rev-parse', 'HEAD')).toBe(f.target)
-    expect(JSON.parse(await readFile(join(f.root, '.git', 'update-recovery.json'), 'utf8'))).toMatchObject({ root: f.root, target: f.target })
+    expect(await f.git('rev-parse', 'HEAD')).toBe(rejected ? f.old : f.target)
+    expect(keptStagedBuild).toBe(!rejected)
+    if (!rejected) expect(JSON.parse(await readFile(join(f.root, '.git', 'update-recovery.json'), 'utf8'))).toMatchObject({ root: f.root, target: f.target })
     const entrypointVersion = await readFile(join(f.root, 'out/version'), 'utf8')
-    expect(entrypointVersion).toBe('new')
-    expect(f.restart({ version: entrypointVersion }).status.version).toBe('new')
+    expect(entrypointVersion).toBe(rejected ? 'old' : 'new')
+    expect(f.restart({ version: entrypointVersion }).status.version).toBe(entrypointVersion)
     expect(f.run.mock.calls.filter(([, command, args]) => command === 'npm' && args[0] === 'run')).toHaveLength(1)
   })
 
