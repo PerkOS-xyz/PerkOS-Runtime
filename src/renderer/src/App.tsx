@@ -1,4 +1,6 @@
-import { inboxApprovalCount, type InboxRow } from '../../shared/inbox'
+import { compareInboxApprovals, inboxApprovals, isInboxApproval, type InboxRow } from '../../shared/inbox'
+import { waitingTasksLine } from '../../shared/needs-you'
+import { sensitiveMergeApproval } from '../../shared/review'
 import { InboxTaskDetails } from './inbox/InboxTaskDetails'
 import { InboxView, type InboxViewRow } from './inbox/InboxView'
 import { createInboxActionHandler, messageDecisionRevision, planDecisionRevision, taskDecisionRevision, type InboxViewAction } from './inbox/inboxActions'
@@ -43,6 +45,7 @@ import { SetupWizard } from './welcome/SetupWizard'
 import { Welcome } from './welcome/Welcome'
 import { TopBar } from './nav/TopBar'
 import { HomeView } from './home/HomeView'
+import type { HomeDecision } from './home/HomeDecisions'
 import { BusinessDialog, ProjectDialog } from './work/Dialogs'
 import { DeskPicker, DeskWizard } from './desks/DeskWizard'
 import { ChatsView } from './chat/ChatsView'
@@ -111,6 +114,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
   const [nodeFocus, setNodeFocus] = useState<{ nodeId: string }>()
   const [settingFocus, setSettingFocus] = useState<{ projectId: string; field: 'reviewLimit' | 'workspace' }>()
   const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; questionId?: string; notifications?: true; version: number } | undefined>()
+  const [inboxRequest, setInboxRequest] = useState<{ rowId?: string }>()
   const leaveProjectSettings = useRef<((after?: () => void) => void) | undefined>(undefined)
   const navigate = useCallback((action: () => void): void => {
     if (leaveProjectSettings.current) leaveProjectSettings.current(action)
@@ -500,6 +504,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
   const navigateRail = useCallback((to: typeof TABS[number]['id']): void => navigate(() => {
     setNodeFocus(undefined)
     setRailExpanded(false)
+    setInboxRequest(undefined)
     if (to === 'home') setHomeVisit(visit => visit + 1)
     setView(to)
   }), [navigate])
@@ -1078,7 +1083,10 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
             notice={sparky !== undefined && notice?.chatId === sparky.id ? notice.text : undefined}
             onOpenChat={openChat}
             onOpenProject={openProject}
-            onOpenInbox={() => navigate(() => setView('inbox'))}
+            onOpenInbox={rowId => navigate(() => {
+              setInboxRequest(rowId === undefined ? {} : { rowId })
+              setView('inbox')
+            })}
             onOpenNeedsYou={({ projectId, orgId, taskId, questionId, mergeStall }) => {
               if (taskId !== undefined || questionId !== undefined || mergeStall) {
                 setOpenRequest({
@@ -1108,7 +1116,8 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
           />
         )
         : view === 'inbox'
-        ? <InboxPage boards={boardStore} projects={projects} orgs={orgs} nodes={nodes} onOpenTask={openNotice} onOpenConversation={openInboxConversation} />
+        ? <InboxPage boards={boardStore} projects={projects} orgs={orgs} nodes={nodes} request={inboxRequest}
+          onOpenTask={openNotice} onOpenConversation={openInboxConversation} />
         : view === 'my-tasks' || view === 'my-agents-work'
         ? <CrossProjectPage
             tasksPage={view === 'my-tasks'}
@@ -1294,7 +1303,7 @@ const selectInboxHome = (inbox: InboxState) => ({
   loading: inbox.loading,
   incomplete: inbox.unavailableComputers.length > 0,
   review: inbox.homeReview,
-  approvals: inboxApprovalCount(inbox.rows, new Map()),
+  approvals: inbox.rows.filter(isInboxApproval),
   manual: [...new Set(inbox.rows.flatMap(row => row.kind === 'task' ? row.manualMergePr ?? [] : []))].sort(),
 })
 
@@ -1365,11 +1374,12 @@ function WindowNotifications({ projects, mergeStalls, onOpen, onOpenComputers, u
   return <AllProjectNotifications groups={groups} computerAlerts={alerts} onOpen={onOpen} onOpenComputers={onOpenComputers} update={update} />
 }
 
-function InboxPage({ boards, projects, orgs, nodes, onOpenTask, onOpenConversation }: {
+function InboxPage({ boards, projects, orgs, nodes, request, onOpenTask, onOpenConversation }: {
   boards: BoardStore
   projects: Project[]
   orgs: Org[]
   nodes: NodeView[]
+  request?: { rowId?: string } | undefined
   onOpenTask: (projectId: string, taskIds: string[]) => void
   onOpenConversation: (row: Extract<InboxRow, { kind: 'approval' | 'proposal' }>, here: boolean) => void
 }) {
@@ -1377,12 +1387,18 @@ function InboxPage({ boards, projects, orgs, nodes, onOpenTask, onOpenConversati
   const inbox = useSyncExternalStore(source.subscribe, source.get)
   const onDevice = useOnDevice()
   const [taskDetails, setTaskDetails] = useState<ComponentProps<typeof InboxTaskDetails>['target']>()
+  const [showAll, setShowAll] = useState(false)
+  const approvalsOnly = request !== undefined && !showAll
   if (taskDetails !== undefined) {
     return <InboxTaskDetails boards={boards} target={taskDetails} node={nodes.find(node => node.id === taskDetails.nodeId)}
       onBack={() => setTaskDetails(undefined)} />
   }
   return <InboxView
-    snapshot={{ ...inbox, rows: inbox.rows.map(row => inboxViewRow(row, inbox.localId, onDevice, projects, orgs, nodes)) }}
+    snapshot={{ ...inbox, rows: (approvalsOnly ? inbox.rows.filter(isInboxApproval).sort(compareInboxApprovals) : inbox.rows)
+      .map(row => inboxViewRow(row, inbox.localId, onDevice, projects, orgs, nodes)) }}
+    approvalsOnly={approvalsOnly}
+    focusRowId={request?.rowId}
+    onShowAll={() => setShowAll(true)}
     checkPullRequest={onDevice ? undefined : window.perkos.inbox?.pullRequestState}
     onAction={createInboxActionHandler({ api: window.perkos, boards, refresh: source.refresh, atWindow: () => !onDevice })}
     onNavigate={(item, destination) => {
@@ -1432,14 +1448,17 @@ function inboxViewRow(row: InboxRow, localId: string | undefined, onDevice: bool
         const labels = { merge: 'Merge', 'decline-merge': 'Decline merge', 'retry-merge': 'Retry merge', 'ask-again': 'Ask again' }
         const nodeId = action.requestId === row.task.id ? row.sourceNode : row.project.merger?.nodeId ?? localId ?? row.sourceNode
         actions.push({
-          id: action.kind, label: labels[action.kind],
+          id: action.kind, label: action.label ?? labels[action.kind],
           decision: { ...target, nodeId, kind: 'merge', requestId: action.requestId, accept: action.kind !== 'decline-merge' },
           ...(onDevice || local === undefined ? { disabledReason: 'Open this project in PerkOS Runtime to decide the merge.' } : {}),
         })
       }
     }
     const evidence = row.task.result === undefined ? [] : [{ label: 'Result', text: row.task.result }]
-    return { ...base, title: row.reason, evidence, actions, destinations, manualMergePr: row.manualMergePr }
+    const sensitive = sensitiveMergeApproval(row.task)
+    const title = sensitive === undefined ? row.reason : 'Approval required for ' + sensitive.path
+      + (row.waitingTasks === undefined ? '' : ' · ' + waitingTasksLine(row.waitingTasks))
+    return { ...base, title, evidence, actions, destinations, manualMergePr: row.manualMergePr }
   }
   if (row.kind === 'question') {
     const { message } = row
@@ -1553,7 +1572,25 @@ function CrossProjectPage({ tasksPage, input, filters, onFiltersChange, onNaviga
     issues={[...issues, ...rosterGaps.map(computer => `Agent roster unavailable on ${computer.name}.`)]} />
 }
 
-function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed' | 'approvalCount' | 'approvalStatus'>) {
+function homeDecision(row: InboxRow): HomeDecision {
+  const base = { id: row.id, project: row.project?.name, waitingTasks: row.waitingTasks }
+  if (row.kind === 'task') {
+    const action = row.actions.find(action => action.kind === 'approve' || action.kind === 'merge')
+    const title = [row.task.code, row.task.name].filter(Boolean).join(' · ')
+    const label = action?.kind === 'approve' ? action.label
+      : action?.kind === 'merge' ? action.label ?? 'Merge pull request' : 'Review pull request'
+    return { ...base, title, action: label }
+  }
+  if (row.kind === 'question') {
+    const title = row.task === undefined ? row.message.text : [row.task.code, row.task.name].filter(Boolean).join(' · ')
+    return { ...base, title, action: row.message.action?.label ?? 'Review decision' }
+  }
+  if (row.kind === 'plan') return { ...base, title: row.project.name, action: 'Approve plan' }
+  if (row.kind === 'approval') return { ...base, title: row.approval.tool, action: 'Review permission' }
+  return { ...base, title: row.label ?? 'Sparky proposal', action: 'Review proposal' }
+}
+
+function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed' | 'approvalCount' | 'approvalStatus' | 'approvalItems'>) {
   const live = useLiveTurn(props.sparky?.id)
   const completed = useCompletedTurn(props.sparky?.id)
   const inbox = useInboxSelection(useContext(InboxContext)!, selectInboxHome)
@@ -1562,7 +1599,8 @@ function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'complet
   const checkPullRequest = onDevice ? undefined : window.perkos.inbox?.pullRequestState
   const pullStates = usePullRequestStates(urlsKey, checkPullRequest)
   const checking = inbox.loading || (checkPullRequest !== undefined && inbox.manual.some(pr => !pullStates.has(pr)))
-  const approvalCount = checking ? undefined : inbox.approvals + inbox.manual.filter(pr => pullStates.get(pr) === 'OPEN').length
+  const approvals = inboxApprovals(inbox.approvals, pullStates)
+  const approvalCount = checking ? undefined : approvals.length
   const incomplete = inbox.incomplete || inbox.manual.some(pr => !['OPEN', 'CLOSED', 'MERGED'].includes(pullStates.get(pr) ?? ''))
   const approvalStatus = checking ? 'Checking Inbox…' : incomplete ? 'Confirmed so far' : undefined
   const summary = useMemo(() => props.summary && ({
@@ -1575,7 +1613,8 @@ function LiveHome(props: Omit<ComponentProps<typeof HomeView>, 'live' | 'complet
       return [{ ...item, action: 'open' as const, reason }]
     }), ...props.summary.review],
   }), [inbox.review, props.summary])
-  return <HomeView {...props} summary={summary} approvalCount={approvalCount} approvalStatus={approvalStatus} live={live} completed={completed} />
+  return <HomeView {...props} summary={summary} approvalCount={approvalCount} approvalStatus={approvalStatus}
+    approvalItems={approvals.slice(0, 5).map(homeDecision)} live={live} completed={completed} />
 }
 
 function useBoardView<T>(boards: BoardStore, projectId: string | undefined, select: (tasks: Task[]) => T): T {

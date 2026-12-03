@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { InboxView } from '../src/renderer/src/inbox/InboxView'
 import { InboxFollowUpError } from '../src/renderer/src/inbox/inboxActions'
+import { HomeDecisions } from '../src/renderer/src/home/HomeDecisions'
 
 const review = {
   id: 'review', title: 'Ready for review', business: 'Cafe', project: 'Ordering',
@@ -47,6 +48,25 @@ afterEach(async () => {
 const render = (rows, state) => act(async () => root.render(<InboxView snapshot={{ rows, ...state }} {...callbacks} />))
 const button = label => [...host.querySelectorAll('button')].find(element => element.textContent === label)
 const click = element => act(async () => element.click())
+
+it('opens the selected decision from Home and focuses its current Inbox card', async () => {
+  const open = vi.fn()
+  const showAll = vi.fn()
+  await act(async () => root.render(<HomeDecisions count={9} items={[
+    { id: 'review', title: 'OR-12 · Receipt layout', project: 'Ordering', action: 'Approve', waitingTasks: 4 },
+  ]} onOpen={open} />))
+  expect(host.textContent).toContain('9 pending')
+  expect(host.textContent).toContain('4 tasks wait')
+  await click(host.querySelector('.home-decision-row'))
+  expect(open).toHaveBeenCalledExactlyOnceWith('review')
+
+  await act(async () => root.render(<InboxView snapshot={{ rows: [review] }} {...callbacks}
+    approvalsOnly focusRowId="review" onShowAll={showAll} />))
+  expect(host.querySelector('h1').textContent).toBe('Pending decisions')
+  expect(document.activeElement.dataset.inboxRow).toBe('review')
+  await click(button('Show all Inbox items'))
+  expect(showAll).toHaveBeenCalledOnce()
+})
 
 it('lists unique manual merge links together and removes the section on reconciliation', async () => {
   const pr = 'https://github.com/o/r/pull/42'

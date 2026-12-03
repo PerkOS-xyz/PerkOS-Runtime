@@ -1,5 +1,6 @@
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, BookOpen, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, UserPlus } from 'lucide-react'
+import { HomeDecisions, type HomeDecision } from './HomeDecisions'
 import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, HomeWorkload, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import { checkAnswers, type Desk, type DeskAnswers, type DeskCard, type DeskLook } from '../../../shared/desks'
 import { answersOf, reviewerSeated, seatCandidates, startState, withLook, type WizardState } from '../../../shared/desk-wizard'
@@ -51,13 +52,14 @@ function homeAuthorLabel(message?: ChatMessage): string {
   return project === undefined ? SPARKY_ADMIN : `${SPARKY_PM} · ${project}`
 }
 
-export function HomeView({ profile, sparky, summary, approvalCount, approvalStatus, onOpenInbox, firstDay, bots, orgs, activeOrgId, runtimes, modelProblem, sparkyRecovery, updateNotice, mergeUpdateNotice, history, live, completed, notice, confirmedProjects, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, approvalCount, approvalStatus, approvalItems, onOpenInbox, firstDay, bots, orgs, activeOrgId, runtimes, modelProblem, sparkyRecovery, updateNotice, mergeUpdateNotice, history, live, completed, notice, confirmedProjects, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
   approvalCount?: number | undefined
   approvalStatus?: string | undefined
-  onOpenInbox?: (() => void) | undefined
+  approvalItems?: readonly HomeDecision[] | undefined
+  onOpenInbox?: ((rowId?: string) => void) | undefined
   /**
    * There is no project yet, on this computer or on a linked one: nothing needs the person, so the question and
    * the starts are the ones that make sense before any work exists. The app knows it before Home shows, so that
@@ -267,11 +269,12 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
     return () => { active = false; window.clearInterval(timer) }
   }, [])
   const idleNotice = workload === 'failed' ? undefined : workload?.idleNotice
+  const showDecisions = !firstDay && approvalItems !== undefined && onOpenInbox !== undefined
   const pickUp = (
     <section className="home-pick" aria-label="At a glance">
       <HomeDataPanel now={now} computers={workload === 'failed' ? workload : workload?.computers} projects={known} waiting={summary?.review ?? []} rulesToReview={summary?.rulesToReview} onOpenProject={onOpenProject}
         openTaskGroups={workload === 'failed' ? undefined : workload?.openTaskGroups} graph={summary?.graph}
-        approvalCount={approvalCount} approvalStatus={approvalStatus} onOpenInbox={onOpenInbox}
+        approvalCount={approvalCount} approvalStatus={approvalStatus} onOpenInbox={onOpenInbox} showApprovals={!showDecisions}
         onOpenItem={onOpenNeedsYou} onOpenNodes={onOpenNodes} />
       {known.length > 0 && (
         <KnowledgeView scope={{ id: 'global', kind: 'global', label: 'Global' }}
@@ -320,6 +323,7 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
   return (
     <main className="stage home" data-alone={alone} data-knowledge={knowledge ? 'open' : 'closed'}>
       <div className="home-dashboard" ref={dashboard}>
+        {showDecisions && <HomeDecisions items={approvalItems} count={approvalCount} status={approvalStatus} onOpen={onOpenInbox} />}
         {idleNotice !== undefined && <p className="builder-idle-notice">{idleNotice}</p>}
         {mergeUpdateNotice}
         {summary?.pausedReviewers?.map(({ agentId, nodeId, agentName, nodeName }) =>
