@@ -494,7 +494,7 @@ export class Knowledge extends Service {
     if (target.kind === 'note' && !NOTE_ID.test(target.id)) throw new Error('Invalid note id.')
     if (target.kind === 'scope') this.assertPrivacyScope(target.id)
     const orgId = target.kind === 'scope' ? businessOfScope(target.id) : undefined
-    const scopes = target.kind === 'note' ? this.scopesWithNote(target.id)
+    const scopes = target.kind === 'note' ? this.scopesWithNote(target.id, label)
       : orgId === undefined ? [target.id]
         : this.ctx.projects.list().filter(project => project.orgId === orgId).map(project => `project:${project.id}`)
     if (target.kind === 'note' && scopes.length === 0) throw new Error('That note is gone. It may have been moved or deleted in the folder.')
@@ -524,12 +524,21 @@ export class Knowledge extends Service {
     }
   }
 
-  private scopesWithNote(noteId: string): string[] {
+  private scopesWithNote(noteId: string, label: KnowledgePrivacyLabel): string[] {
     const scopes: string[] = []
     for (const scopeId of this.located().keys()) {
+      let notes: KnowledgeNote[]
       try {
-        if (this.all(scopeId).some(note => note.id === noteId)) scopes.push(scopeId)
-      } catch { /* A folder of a project that is gone holds no note to label. */ }
+        notes = this.all(scopeId).filter(note => note.id === noteId)
+      } catch { continue /* A folder of a project that is gone holds no note to label. */ }
+      if (notes.length === 0) continue
+      if (label !== 'private') {
+        const identities = new Set(notes.map(note => fileIdentity(join(this.dir, note.path))))
+        if (Object.values(this.privateScopeSync(scopeId).copies).some(copy => copy.files.some(file => identities.has(file.identity)))) {
+          throw new Error('This note is a Private copy from another computer.')
+        }
+      }
+      scopes.push(scopeId)
     }
     return scopes
   }
@@ -696,13 +705,14 @@ export class Knowledge extends Service {
   }
 
   /** The Markdown files of a scope's folder, without its overview or the folders of other scopes inside it. */
-  private files(folder: string, limit = MOST_NOTES): Array<{ path: string; category: string }> {
+  private files(folder: string, limit = MOST_NOTES, onReadError?: () => void): Array<{ path: string; category: string }> {
     const found: Array<{ path: string; category: string }> = []
     const visit = (current: string): void => {
       let entries
       try {
         entries = readdirSync(join(this.dir, current), { withFileTypes: true })
       } catch {
+        onReadError?.()
         return
       }
       for (const entry of entries) {
@@ -1324,19 +1334,31 @@ export class Knowledge extends Service {
     const now: Record<string, KnowledgeSyncEntry> = Object.create(null)
     const held: string[] = []
     let reviewsChanged = false
-    for (const file of folder === undefined ? [] : this.files(folder)) {
+    const tombstones = new Map([...reviews].filter(([id, review]) => {
+      const entry = previous[id]
+      return Boolean(review.computer?.id) && review.acceptedRevision === undefined && review.discarded === undefined
+        && entry?.id === id && entry.deleted === true && entry.hash === '' && entry.path === review.received?.path
+    }))
+    let complete = true
+    const files = folder === undefined ? [] : this.files(folder, tombstones.size === 0 ? MOST_NOTES : Infinity, () => { complete = false })
+    for (const [index, file] of files.entries()) {
+      const withinLimit = index < MOST_NOTES
+      if (!withinLimit && tombstones.size === 0) break
       const absolute = join(this.dir, file.path)
       let content: string
       try {
         content = this.noteFile(scopeId, absolute)
       } catch (error) {
         // A failed authentication must not become a deletion on a chosen computer.
-        if (this.scopeKey(scopeId)?.files === 'protected') throw error
+        if (withinLimit && this.scopeKey(scopeId)?.files === 'protected') throw error
+        complete = false
         continue
       }
-      const path = relative(folder ?? '', file.path).split(sep).join('/')
       const note = parseNote(content)
       let id = note.fields.get('perkos-id')
+      if (id !== undefined) tombstones.delete(id)
+      if (!withinLimit) continue
+      const path = relative(folder ?? '', file.path).split(sep).join('/')
       const review = id === undefined ? undefined : reviews.get(id)
       if (review?.received !== undefined && !matchesReceived(review.received, path, content, absolute)) {
         delete review.received
@@ -1366,6 +1388,17 @@ export class Knowledge extends Service {
         this.warnPersonal(scopeId, id, personal)
       }
       now[id] = { id, path, hash: hashOf(content) }
+    }
+    if (folder !== undefined && complete && tombstones.size > 0) {
+      // Older nodes kept the sole-source receipt after writing a tombstone. A live note, even a held one, wins.
+      const copies = Object.entries(this.privateScopeSync(scopeId).copies)
+      for (const [id, review] of tombstones) {
+        const path = previous[id]!.path
+        if (syncPath(path) !== path || existsSync(join(this.dir, folder, path))) continue
+        if (copies.some(([peer, copy]) => peer !== review.computer?.id && copy.files.some(file => file.id === id))) continue
+        delete review.received
+        reviewsChanged = true
+      }
     }
     if (reviewsChanged) writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
     // Keep the last live entry for discarded copies so older computers do not read them as deletes.
@@ -1507,7 +1540,7 @@ export class Knowledge extends Service {
     // Record provenance before a Markdown file can become visible to prompt readers.
     if (newReviews) writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
     // What arrives is part of the last look too, so a later delete or edit here is seen as one.
-    let receivedNotes = false
+    let reviewsChanged = false
     for (const { id, path, content, received, personal } of ready) {
       const current = where.get(id)
       if (path === undefined || content === undefined) {
@@ -1516,6 +1549,11 @@ export class Knowledge extends Service {
         if (current === undefined) continue
         this.trash(scopeId, current)
         where.delete(id)
+        const review = reviews.get(id)
+        if (review?.computer?.id === computer.id && review.received?.path === inScope(current)) {
+          delete review.received
+          reviewsChanged = true
+        }
         continue
       }
       let target = join(folder, path)
@@ -1532,11 +1570,11 @@ export class Knowledge extends Service {
       state.set(id, entry)
       if (received) {
         reviews.set(id, { computer, received: { path: entry.path, hash: entry.hash, changedAt: statSync(absolute).ctimeMs } })
-        receivedNotes = true
+        reviewsChanged = true
       }
       if (personal !== undefined) this.warnPersonal(scopeId, id, personal)
     }
-    if (receivedNotes) writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
+    if (reviewsChanged) writeJson(this.reviewFile(scopeId), Object.fromEntries(reviews))
     writeJson(this.syncStateFile(scopeId), Object.fromEntries(state))
     this.ctx.emit('knowledge/changed', scopeId)
   }
