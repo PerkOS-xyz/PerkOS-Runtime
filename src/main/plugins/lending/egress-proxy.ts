@@ -3,9 +3,9 @@ import { once } from 'node:events'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { createServer, request, type IncomingHttpHeaders } from 'node:http'
 import { BlockList, connect, isIPv4, type Socket } from 'node:net'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
+import { systemTempRoot } from '../../core/run-temp'
 
 const privateAddresses = new BlockList()
 for (const [address, bits] of [['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
@@ -104,7 +104,8 @@ export async function egressProxy(egress: string[], refused: (target: string) =>
   })
   // Log refused destinations without URL paths, headers or query strings.
   server.on('clientError', (_error, socket) => { refused('Malformed proxy request'); socket.destroy() })
-  const dir = await mkdtemp(join(tmpdir(), 'perkos-proxy-'))
+  // A configured work folder may have a long path or a filesystem without Unix sockets.
+  const dir = await mkdtemp(join(systemTempRoot(), 'perkos-proxy-'))
   const path = join(dir, 'socket')
   try {
     await once(server.listen(path), 'listening')
