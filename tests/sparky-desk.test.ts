@@ -83,7 +83,9 @@ const echo: BotRuntime = {
 }
 
 /** @param lead - with the coordinator, whose settled messages the chat reads. */
-async function core(lead = false, testDataDir = dataDir, pullRequests?: PullRequests, keepRuntime = false): Promise<Context> {
+async function core(lead = false, testDataDir = dataDir, pullRequests?: PullRequests, keepRuntime = false,
+  github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') },
+): Promise<Context> {
   const ctx = new Context()
   const dataDir = testDataDir
   await ctx.plugin(Runtimes)
@@ -95,7 +97,7 @@ async function core(lead = false, testDataDir = dataDir, pullRequests?: PullRequ
   await ctx.plugin(ProjectChat)
   if (lead) {
     await ctx.plugin(Work, {
-      github: async () => { throw new Error('Fake GitHub: unexpected call') },
+      github,
       dataDir, pullRequests, reviewSpacingMs: 0,
     })
     await ctx.plugin(Roster)
@@ -3625,6 +3627,89 @@ describe('Sparky proposals', () => {
       await remote.fiber.dispose()
       await ctx.fiber.dispose()
     }
+  })
+
+  it('closes a linked Review task with a verified replacement pull request in main', async () => {
+    const replaced = 'https://github.com/example/repo/pull/12'
+    const replacementPr = 'https://github.com/example/repo/pull/13'
+    const commit = 'a'.repeat(40)
+    const main = 'b'.repeat(40)
+    const routes: Record<string, object> = {
+      'repos/example/repo/pulls/13': {
+        merged: true, merge_commit_sha: commit, base: { ref: 'main', repo: { full_name: 'example/repo' } },
+      },
+      'repos/example/repo/git/ref/heads/main': { object: { sha: main } },
+      [`repos/example/repo/compare/${commit}...${main}`]: { status: 'ahead', merge_base_commit: { sha: commit } },
+    }
+    const github = vi.fn(async ([method, route]: string[]) => {
+      if (method !== 'api' || route === undefined || !(route in routes)) throw new Error('Unexpected GitHub call')
+      return JSON.stringify(routes[route])
+    })
+    const ctx = await core()
+    const remote = await core(true, join(dataDir, 'replacement-owner'), undefined, false, github)
+    try {
+      const owner = remote.nodes.self()
+      const project = remote.projects.create({ orgId: remote.orgs.active(), name: 'Coffee shop' })
+      const task = remote.projects.createTask({ projectId: project.id, name: 'Checkout page', status: 'Review', ownerNode: owner.id })
+      remote.projects.record(task.id, {
+        pr: replaced, pushRepo: 'example/repo', branch: 'original-attempt', approvedHead: 'c'.repeat(40),
+      })
+      const scope = 'project:' + project.id
+      ctx.projects.adopt(remote.projects.project(project.id)!)
+      ctx.oplog.apply(scope, remote.oplog.since(scope, {}))
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...owner, url: 'http://peer', linkedAt: 0, queued: [], state: 'online' }])
+      const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_node, method, args, asking) =>
+        createApi(remote, { ...host, local: false, peer: ctx.nodes.self().id, asking }).handlers[method]!(...args))
+      const reason = 'The verified implementation replaced the original attempt.'
+      const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'done', task: task.code, reason, replacementPr }])
+      expect(proposal.reply?.card).toMatchObject({ kind: 'proposal', buttonOnly: true, rows: [
+        { label: expect.stringContaining('from Review to Done'), details: [reason, 'Replacement pull request ' + replacementPr] },
+      ] })
+      await expect(proposal.decide(true, 'voice')).rejects.toThrow('Choose Do it')
+      expect(github).not.toHaveBeenCalled()
+      await proposal.decide(true)
+      expect(call).toHaveBeenCalledWith(owner.id, FINISH_REVIEW, [task.id, { reason, replacementPr }], AT_THE_WINDOW)
+      expect(github.mock.calls).toEqual(Object.keys(routes).map(route => [['api', route]]))
+      const closed = remote.projects.task(task.id)!
+      expect(closed).toMatchObject({
+        status: 'Done', pr: replacementPr, completion: { kind: 'pull-request', pr: replacementPr }, branch: 'original-attempt',
+        notes: [{ state: 'recorded', text: expect.stringContaining(commit) }],
+      })
+      expect(closed.approvedHead).toBeUndefined()
+    } finally {
+      await remote.fiber.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each([
+    ['belongs to a different repo', 'other/repo', true, 'main', true, 'must belong'],
+    ['is open', 'example/repo', false, 'main', true, 'must be merged into main'],
+    ['targets a different branch', 'example/repo', true, 'staging', true, 'must be merged into main'],
+    ['is no longer an ancestor of main', 'example/repo', true, 'main', false, 'no longer in main'],
+  ])('preserves Review when the replacement %s', async (_label, repo, merged, branch, ancestor, message) => {
+    const commit = 'a'.repeat(40)
+    const main = 'b'.repeat(40)
+    const routes: Record<string, object> = {
+      'repos/example/repo/pulls/13': { merged, merge_commit_sha: commit, base: { ref: branch, repo: { full_name: 'example/repo' } } },
+      'repos/example/repo/git/ref/heads/main': { object: { sha: main } },
+      [`repos/example/repo/compare/${commit}...${main}`]: { status: ancestor ? 'ahead' : 'diverged', merge_base_commit: { sha: ancestor ? commit : 'c'.repeat(40) } },
+    }
+    const github = vi.fn(async ([method, route]: string[]) => {
+      if (method !== 'api' || route === undefined || !(route in routes)) throw new Error('Unexpected GitHub call')
+      return JSON.stringify(routes[route])
+    })
+    const ctx = await core(true, dataDir, undefined, false, github)
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Checkout page', status: 'Review' })
+      ctx.projects.record(task.id, { pushRepo: 'example/repo' })
+      await expect(ctx.work.finishReplacedReview(task.id, 'The work was replaced.', { kind: 'person' },
+        `https://github.com/${repo}/pull/13`)).rejects.toThrow(message)
+      expect(ctx.projects.task(task.id)?.status).toBe('Review')
+      expect(ctx.projects.task(task.id)?.completion).toBeUndefined()
+      if (repo !== 'example/repo') expect(github).not.toHaveBeenCalled()
+    } finally { await ctx.fiber.dispose() }
   })
 
   it('finishes a task whose branch commits reach origin main while local main is stale', async () => {

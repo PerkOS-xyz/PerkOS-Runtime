@@ -23,7 +23,13 @@ export class InvalidTaskName extends Error {
   }
 }
 export const FINISH_REVIEW = 'tasks.finishReplacedReview'
-const doneBrief = '{"kind":"done","task":"TASK-2","reason":"..."}. Use only when the person asks to mark a Review task Done because its pull request was closed or its work is already in main. The person must press Do it on the card.'
+const doneBrief = '{"kind":"done","task":"TASK-2","reason":"...","replacementPr":"https://github.com/owner/repo/pull/12"}. Use only when the person asks to close work in Review because its pull request was closed or its work is already in main. Include replacementPr only for an explicit replacement pull request URL supplied by the person. Runtime verifies it is merged into main before closing the task. The person must press Do it on the card.'
+export type ReplacementReviewDecision = { reason: string; replacementPr: string }
+
+export function replacementPullRequest(url: string): { repo: string; number: string } | undefined {
+  const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9][0-9]*)$/.exec(url)
+  return match ? { repo: match[1]!, number: match[2]! } : undefined
+}
 const referenceBrief = 'Backtick existing paths and functions. Write existing flows as "name" flow.'
 
 type Fields = {
@@ -42,7 +48,7 @@ export type ProposedAction =
   | ({ kind: 'update'; task: string; outsideWaits?: string[] } & Fields)
   | { kind: 'start' | 'stop' | 'review-again'; task: string }
   | { kind: 'note' | 'send-back'; task: string; note: string }
-  | { kind: 'done'; task: string; reason: string }
+  | { kind: 'done'; task: string; reason: string; replacementPr?: string }
   | { kind: 'drop-wait'; task: string; parent: string }
   | { kind: 'close-cycle'; cycle: number }
   | { kind: 'goal'; goal: string }
@@ -260,9 +266,15 @@ function parseAction(raw: unknown, index: number, home = false): ProposedAction 
     case 'send-back':
       only(value, ['task', 'note'])
       return { kind, task: string(value.task, 'task', 200), note: string(value.note, 'note', 4000) }
-    case 'done':
-      only(value, ['task', 'reason'])
-      return { kind, task: string(value.task, 'task', 200), reason: string(value.reason, 'reason', 4000) }
+    case 'done': {
+      only(value, ['task', 'reason', 'replacementPr'])
+      const task = string(value.task, 'task', 200)
+      const reason = string(value.reason, 'reason', 4000)
+      if (!Object.hasOwn(value, 'replacementPr')) return { kind, task, reason }
+      const replacementPr = string(value.replacementPr, 'replacement pull request', 500)
+      if (!replacementPullRequest(replacementPr)) throw new Error('Use the full GitHub pull request URL for the replacement.')
+      return { kind, task, reason, replacementPr }
+    }
     case 'drop-wait':
       only(value, ['task', 'parent'])
       return { kind, task: string(value.task, 'task', 200), parent: string(value.parent, 'parent', 200) }

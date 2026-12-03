@@ -83,6 +83,7 @@ import { INVALID_REVIEW_VERDICT, invalidReviewerVerdict, BUILDER_STOPPED, ASKS_T
 import { BUILD_MOVE, PROJECT, projectScope, readBuildMove, readTaskFiles, readTaskPlanning, scopeProject, TASK, type BuildMove } from './board'
 import { buildReferences, missingBuildReferences, prerequisiteProducer } from './sparky-references'
 import { peerAgents } from './sparky-proposals'
+import { replacementPullRequest } from '../../shared/sparky-proposal'
 import { PAUSED } from './brakes'
 import { blockedSensitivePath, CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, fetchMergeBase, GithubMergeLimited, githubMergeLimit, mergeGithubRequest, mergeTestCount, MERGE_CHECK_RETRY_STOPPED, type MainCheckResult, type MergeAttempt, type MergeOptions, type PeerMergeProof, peerMergeNotes, peerMergeProof, recheckMergeBase, requireGithubChecks, mergeReviewedTask, NOTHING_TO_MERGE, restoreGithubMergeLimit, reviewedTree, TEST_REDUCTION_NOTICE, warmChecks } from './reviewer-merge'
 import { inspectSensitivePath, readSensitiveBlob, sensitiveMergePath } from './merge-sensitive'
@@ -5087,7 +5088,7 @@ export class Work extends Service {
   }
 
   /** A confirmed proposal can finish replaced work on the computer that owns it. */
-  async finishReplacedReview(taskId: string, reason: string, by: Initiator): Promise<void> {
+  async finishReplacedReview(taskId: string, reason: string, by: Initiator, replacementPr?: string): Promise<void> {
     const personReason = reason.trim()
     if (personReason === '' || personReason.length > 4000) throw new Error('Give a reason for moving the task to Done.')
     const currentReview = () => {
@@ -5101,7 +5102,11 @@ export class Work extends Service {
     const folder = this.pullRequestFolder(task)
     let evidence: string | undefined
     let completion: TaskCompletion | undefined
-    if (prUrl !== undefined || (task.pushRepo !== undefined && task.branch !== undefined)) {
+    if (replacementPr !== undefined) {
+      const commit = await this.verifyReplacementPullRequest(task, replacementPr)
+      evidence = `Replacement pull request ${replacementPr} was verified in main at commit ${commit}.`
+      completion = { kind: 'pull-request', pr: replacementPr }
+    } else if (prUrl !== undefined || (task.pushRepo !== undefined && task.branch !== undefined)) {
       const unreadable = 'Could not read the pull request on the task’s computer.'
       if (folder === undefined) throw new Error(unreadable)
       const pr = await (prUrl !== undefined
@@ -5127,11 +5132,39 @@ export class Work extends Service {
       evidence = 'The task branch’s commits are already in main.'
     }
     const latest = currentReview()
-    if (latest.ownerNode !== task.ownerNode || latest.pr !== task.pr || latest.mergeRequest?.pr !== task.mergeRequest?.pr
+    if (latest.ownerNode !== task.ownerNode || latest.statusAt !== task.statusAt || latest.pr !== task.pr || latest.mergeRequest?.pr !== task.mergeRequest?.pr
       || latest.branch !== task.branch || latest.pushRepo !== task.pushRepo || latest.worktree !== task.worktree
       || latest.editedAt !== task.editedAt || latest.attempt?.attemptId !== task.attempt?.attemptId
       || this.pullRequestFolder(latest) !== folder) throw new Error('The task changed while it was being checked.')
-    this.ctx.projects.finishReplacedReview(latest, evidence + ' ' + personReason, by, completion)
+    this.ctx.projects.finishReplacedReview(latest, evidence + ' ' + personReason, by, completion, replacementPr !== undefined)
+  }
+
+  private async verifyReplacementPullRequest(task: Task, url: string): Promise<string> {
+    const replacement = replacementPullRequest(url)
+    if (!replacement || replacement.repo.toLowerCase() !== task.pushRepo?.toLowerCase()) {
+      throw new Error('The replacement pull request must belong to the task’s GitHub repository.')
+    }
+    const github = this.mergeGithub(task)
+    const route = `repos/${replacement.repo}`
+    const pr: unknown = JSON.parse(await github(['api', `${route}/pulls/${replacement.number}`]))
+    const base = field(pr, 'base')
+    const repo = field(field(base, 'repo'), 'full_name')
+    const commit = field(pr, 'merge_commit_sha')
+    const isSha = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(value)
+    if (field(pr, 'merged') !== true || field(base, 'ref') !== 'main'
+      || typeof repo !== 'string' || repo.toLowerCase() !== replacement.repo.toLowerCase() || !isSha(commit)) {
+      throw new Error('The replacement pull request must be merged into main in the task’s repository.')
+    }
+    const ref: unknown = JSON.parse(await github(['api', `${route}/git/ref/heads/main`]))
+    const main = field(field(ref, 'object'), 'sha')
+    if (!isSha(main)) throw new Error('GitHub could not verify the head of main.')
+    if (main !== commit) {
+      const comparison: unknown = JSON.parse(await github(['api', `${route}/compare/${commit}...${main}`]))
+      if (field(comparison, 'status') !== 'ahead' || field(field(comparison, 'merge_base_commit'), 'sha') !== commit) {
+        throw new Error('The replacement pull request’s merge commit is no longer in main.')
+      }
+    }
+    return commit
   }
 
   private pullRequestFolder(task: Task): string | undefined {

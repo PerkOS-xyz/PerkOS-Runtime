@@ -9,7 +9,7 @@ import { TASK_RUN_EVIDENCE, taskRunEvidence } from './core/task-run-evidence'
 import { MAIN_TEST_CALL } from './core/main-test-call'
 import { checkTestOnMain } from './core/main-test'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
-import { FINISH_REVIEW } from '../shared/sparky-proposal'
+import { FINISH_REVIEW, type ReplacementReviewDecision } from '../shared/sparky-proposal'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
 import { scopePath } from './core/task-scope'
 import type { DeskAction } from '../shared/sparky-status'
@@ -823,8 +823,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     pending.initial = attempt()
     return report(pending)
   }
-  const finishReview = (id: string, reason: string) =>
-    onOwner(id, FINISH_REVIEW, [reason], taskId => ctx.work.finishReplacedReview(taskId, reason, by))
+  const finishReviewHere = (id: string, decision: unknown) => typeof decision === 'string'
+    ? ctx.work.finishReplacedReview(id, decision, by)
+    : ctx.work.finishReplacedReview(id, text(field(decision, 'reason'), 'reason'), by,
+      text(field(decision, 'replacementPr'), 'replacement pull request'))
+  const finishReview = (id: string, decision: string | ReplacementReviewDecision) =>
+    onOwner(id, FINISH_REVIEW, [decision], taskId => finishReviewHere(taskId, decision))
   /** A project's folder, for git: it must have one. */
   const folderOf = (id: unknown): string => {
     const project = ctx.projects.project(text(id, 'project'))
@@ -1926,9 +1930,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return ctx.oplog.approveAtWindow(id, () =>
         ctx.work.retryPullRequest(id, text(token, 'pull request failure'), approvalBy('tasks.approve', [id])))
     },
-    [FINISH_REVIEW]: (taskId, reason) => {
+    [FINISH_REVIEW]: (taskId, decision) => {
       if (host.peer === undefined || behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(NOT_AT_THE_WINDOW)
-      return ctx.work.finishReplacedReview(text(taskId, 'task'), text(reason, 'reason'), by)
+      return finishReviewHere(text(taskId, 'task'), decision)
     },
     'tasks.reviewEvidence': (id, reviewId) => {
       const task = ctx.projects.task(text(id, 'task'))
