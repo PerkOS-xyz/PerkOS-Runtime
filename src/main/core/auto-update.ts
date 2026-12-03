@@ -727,6 +727,7 @@ export class AutoUpdate {
   private async discardPrepared(): Promise<void> {
     const prepared = this.prepared
     this.prepared = undefined
+    // Silent: any leftover files are unreachable for activation once the preparation is cleared.
     if (prepared) await rm(prepared.temporary, { recursive: true, force: true }).catch(() => undefined)
   }
 
@@ -787,11 +788,14 @@ export class AutoUpdate {
       return
     } finally {
       if (temporary) {
+        // Silent: the checkout may never have been created, and any verified artifacts have already been moved out of it.
         await git('worktree', 'remove', '--force', join(temporary, 'checkout')).catch(() => undefined)
+        // Silent: cleanup of a failed build must preserve the preparation failure handled above.
         if (!prepared) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
       }
     }
     if ((!this.wantsUpdate && !this.installing) || this.fetchedTarget !== target) {
+      // Silent: a canceled or superseded build is discarded here even if its temporary files remain.
       await rm(prepared.temporary, { recursive: true, force: true }).catch(() => undefined)
       return
     }
