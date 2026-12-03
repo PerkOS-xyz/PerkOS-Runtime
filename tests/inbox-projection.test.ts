@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import type { ChatMessage, CoordinationMessage, LiveTurnView, ProjectPlan, Task } from '../src/shared/contract'
-import { compareInboxRows, inboxApprovalCount, projectConversationInbox, projectInbox, type InboxProjectSnapshot } from '../src/shared/inbox'
+import { compareInboxRows, inboxApprovalCount, inboxApprovals, projectConversationInbox, projectInbox, type InboxProjectSnapshot } from '../src/shared/inbox'
 
 const project = { id: 'project', name: 'Project', orgId: 'business' }
 const task = (id: string, patch: Partial<Task> = {}): Task => ({
@@ -102,6 +102,49 @@ it('counts explicit approvals and unique confirmed manual merges for Home', () =
   })
   expect(inboxApprovalCount(projected, new Map())).toBe(1)
   expect(inboxApprovalCount(projected, new Map([[open, 'OPEN'], [merged, 'MERGED'], [unknown, 'UNKNOWN']]))).toBe(2)
+})
+
+it('puts sensitive merge decisions and their dependent work ahead of informational alerts', () => {
+  const pr = 'https://github.com/o/r/pull/42'
+  const gate = task('gate', {
+    pr, approvedHead: 'abc', approvalBy: 'person', dispatchState: 'awaiting_merge', statusAt: 50,
+    mergeRequest: { id: 'request', pr, head: 'abc', state: 'blocked', summary: '',
+      reason: 'Needs a manual merge on GitHub: changes src/main/remote.ts (a sensitive path)' },
+  })
+  const board = rows({ project: { ...project, merger: { nodeId: 'studio', agentId: 'merger', name: 'Studio' } }, tasks: [
+    task('old', { statusAt: 10 }),
+    task('high', { priority: 'High', statusAt: 30 }),
+    gate,
+    task('next', { status: 'Backlog', parents: [gate.id] }),
+    task('later', { status: 'Backlog', parents: ['next', gate.id] }),
+    task('failed', { status: 'Backlog', dispatchState: 'failed' }),
+  ], messages: [question('alert')] })
+
+  expect(inboxApprovals(board, new Map())).toEqual([
+    expect.objectContaining({ task: gate, waitingTasks: 2, actions: expect.arrayContaining([
+      { kind: 'merge', requestId: 'sensitive:request:src/main/remote.ts', label: 'Approve and merge' },
+    ]) }),
+    expect.objectContaining({ task: expect.objectContaining({ id: 'high' }) }),
+    expect.objectContaining({ task: expect.objectContaining({ id: 'old' }) }),
+  ])
+  expect(board.find(row => row.kind === 'task' && row.task === gate)).not.toHaveProperty('manualMergePr')
+  expect(rows({ tasks: [gate] })[0]).toMatchObject({
+    kind: 'task', task: gate, manualMergePr: pr,
+    actions: expect.not.arrayContaining([expect.objectContaining({ kind: 'merge' })]),
+  })
+})
+
+it('counts affected work for a pending decision on a task that is still waiting', () => {
+  const waiting = task('waiting', { status: 'Backlog', parents: ['held'] })
+  const ask = question('drop', { taskId: waiting.id, action: { kind: 'drop-wait', parentId: 'held', blockerId: 'held', label: 'Drop the wait' } })
+  const board = rows({ tasks: [
+    task('old', { statusAt: 10 }),
+    task('held', { status: 'Backlog', dispatchState: 'held' }),
+    waiting,
+    task('next', { status: 'Backlog', parents: [waiting.id] }),
+    task('closed', { status: 'Done', parents: [waiting.id] }),
+  ], messages: [ask] })
+  expect(inboxApprovals(board, new Map())[0]).toMatchObject({ kind: 'question', message: ask, waitingTasks: 1 })
 })
 
 it('groups keyed reminders by decision and keeps source records and the original waiting time', () => {

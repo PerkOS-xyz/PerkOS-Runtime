@@ -105,7 +105,7 @@ function ComputerGauge({ computer, isLocal, tasks, onOpen, onOpenItem }: {
   </li>
 }
 
-export function HomeDataPanel({ projects, waiting, rulesToReview = [], approvalCount, approvalStatus, onOpenInbox, onOpenProject, onOpenItem, onOpenNodes, computers, openTaskGroups, graph, now }: {
+export function HomeDataPanel({ projects, waiting, rulesToReview = [], approvalCount, approvalStatus, onOpenInbox, showApprovals = true, onOpenProject, onOpenItem, onOpenNodes, computers, openTaskGroups, graph, now }: {
   computers: Computer[] | 'failed' | undefined
   openTaskGroups: HomeWorkload['openTaskGroups'] | undefined
   graph: HomeSummary['graph'] | undefined
@@ -114,6 +114,7 @@ export function HomeDataPanel({ projects, waiting, rulesToReview = [], approvalC
   waiting: readonly Waiting[]
   rulesToReview?: HomeSummary['rulesToReview']
   approvalCount?: number | undefined
+  showApprovals?: boolean
   approvalStatus?: string | undefined
   onOpenInbox?: (() => void) | undefined
   onOpenProject: (id: string, orgId: string) => void
@@ -197,14 +198,14 @@ export function HomeDataPanel({ projects, waiting, rulesToReview = [], approvalC
 
   return <section className="home-data" aria-label="Work at a glance">
     <dl className="home-headlines" aria-label="Work totals">
-      <div data-approvals={approvalCount !== undefined && approvalCount > 0}>
+      {showApprovals && <div data-approvals={approvalCount !== undefined && approvalCount > 0}>
         <dt>Approvals</dt>
         <dd>
           <b>{approvalCount ?? '—'}</b>
           {approvalStatus && <small role="status">{approvalStatus}</small>}
-          {onOpenInbox && <button type="button" onClick={onOpenInbox}>Open Inbox</button>}
+          {onOpenInbox && <button type="button" onClick={() => onOpenInbox()}>Open Inbox</button>}
         </dd>
-      </div>
+      </div>}
       {headlines.map(([label, count, note]) => <div key={label}>
         <dt>{label}</dt><dd><b>{count}</b>{note && <small>{note}</small>}</dd>
       </div>)}

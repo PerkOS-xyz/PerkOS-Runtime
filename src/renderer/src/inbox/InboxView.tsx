@@ -38,6 +38,9 @@ export type InboxViewProps = {
   onNavigate: (row: InboxViewRow, destinationId: string) => void
   onRetry: () => void
   checkPullRequest?: PerkosApi['inbox']['pullRequestState'] | undefined
+  approvalsOnly?: boolean
+  focusRowId?: string | undefined
+  onShowAll?: () => void
 }
 
 const needsFeedback = (action: InboxViewAction): boolean => action.decision
@@ -174,23 +177,31 @@ function InboxActionButton({ action, busy, feedbackMissing, onClick }: {
   </div>
 }
 
-export function InboxView({ snapshot, onAction, onNavigate, onRetry, checkPullRequest }: InboxViewProps) {
+export function InboxView({ snapshot, onAction, onNavigate, onRetry, checkPullRequest, approvalsOnly = false, focusRowId, onShowAll }: InboxViewProps) {
   const headingId = useId()
   const manualHeadingId = useId()
   const heading = useRef<HTMLHeadingElement>(null)
   const list = useRef<HTMLOListElement>(null)
   const previousRows = useRef<readonly InboxViewRow[]>([])
   const focusedRow = useRef<string | undefined>(undefined)
+  const initialFocus = useRef<string | undefined>(undefined)
+  const focusedHeading = useRef(false)
   const [followUps, setFollowUps] = useState<ReadonlyMap<string, InboxFollowUpError>>(new Map())
   const { loading, unavailableComputers } = snapshot
-  const rows = useMemo(() => snapshot.rows.filter(row => row.manualMergePr === undefined), [snapshot.rows])
-  const manual = new Map<string, InboxViewRow>()
-  for (const row of snapshot.rows) {
-    if (row.manualMergePr && !manual.has(row.manualMergePr)) manual.set(row.manualMergePr, row)
-  }
+  const inboxRows = useMemo(() => snapshot.rows.filter(row => row.manualMergePr === undefined), [snapshot.rows])
+  const manual = useMemo(() => {
+    const pullRequests = new Map<string, InboxViewRow>()
+    for (const row of snapshot.rows) {
+      if (row.manualMergePr && !pullRequests.has(row.manualMergePr)) pullRequests.set(row.manualMergePr, row)
+    }
+    return pullRequests
+  }, [snapshot.rows])
   const urlsKey = [...manual.keys()].sort().join('\n')
   const pullStates = usePullRequestStates(urlsKey, checkPullRequest)
   const manualLinks = [...manual].filter(([pr]) => !checkPullRequest || ['OPEN', 'UNKNOWN'].includes(pullStates.get(pr) ?? ''))
+  const rows = useMemo(() => approvalsOnly ? snapshot.rows.filter(row => row.manualMergePr === undefined
+    || (pullStates.get(row.manualMergePr) === 'OPEN' && manual.get(row.manualMergePr)?.id === row.id))
+    : inboxRows, [approvalsOnly, inboxRows, manual, pullStates, snapshot.rows])
   const checkingPullRequests = Boolean(checkPullRequest && [...manual.keys()].some(pr => !pullStates.has(pr)))
   const incomplete = Boolean(unavailableComputers?.length)
 
@@ -220,15 +231,32 @@ export function InboxView({ snapshot, onAction, onNavigate, onRetry, checkPullRe
     previousRows.current = rows
   }, [rows])
 
+  useLayoutEffect(() => {
+    if (!approvalsOnly || (focusRowId !== undefined && initialFocus.current === focusRowId)) return
+    const item = focusRowId === undefined ? undefined : Array.from(list.current?.children ?? []).find(child =>
+      child instanceof HTMLElement && child.dataset.inboxRow === focusRowId)
+    if (item instanceof HTMLElement && (!focusedHeading.current || document.activeElement === heading.current)) {
+      initialFocus.current = focusRowId
+      item.focus()
+    } else if (!focusedHeading.current) {
+      focusedHeading.current = true
+      heading.current?.focus()
+    }
+  }, [approvalsOnly, focusRowId, rows])
+
   return <section className="inbox-view" aria-labelledby={headingId}>
-    <h1 id={headingId} ref={heading} tabIndex={-1}>Inbox</h1>
+    <h1 id={headingId} ref={heading} tabIndex={-1}>{approvalsOnly ? 'Pending decisions' : 'Inbox'}</h1>
+    {approvalsOnly && <div className="inbox-filter"><button type="button" className="link-button" onClick={() => {
+      heading.current?.focus()
+      onShowAll?.()
+    }}>Show all Inbox items</button></div>}
     {loading && <p role="status">Checking Inbox…</p>}
     {incomplete && <div className="inbox-incomplete">
       <p role="status">Could not check {unavailableComputers?.join(', ')}.</p>
       <button type="button" className="ghost" disabled={loading} onClick={onRetry}>Retry</button>
     </div>}
     {checkingPullRequests && <p role="status">Checking pull requests on GitHub…</p>}
-    {manualLinks.length > 0 && <section className="inbox-row inbox-manual-merges" aria-labelledby={manualHeadingId}>
+    {!approvalsOnly && manualLinks.length > 0 && <section className="inbox-row inbox-manual-merges" aria-labelledby={manualHeadingId}>
       <h2 id={manualHeadingId}>Pull requests to merge on GitHub</h2>
       <p>Please review these pull requests and merge them if everything looks good.</p>
       <ul>{manualLinks.map(([pr, row]) => {
@@ -242,8 +270,8 @@ export function InboxView({ snapshot, onAction, onNavigate, onRetry, checkPullRe
         </li>
       })}</ul>
     </section>}
-    {rows.length === 0 && manualLinks.length === 0 && !loading && !checkingPullRequests &&
-      <p>{incomplete ? 'No Inbox items from the computers checked.' : 'No Inbox items.'}</p>}
+    {rows.length === 0 && (approvalsOnly || manualLinks.length === 0) && !loading && !checkingPullRequests &&
+      <p>{approvalsOnly ? 'No confirmed pending decisions.' : incomplete ? 'No Inbox items from the computers checked.' : 'No Inbox items.'}</p>}
     <ol ref={list} className="inbox-list" role="list"
       onFocus={event => { focusedRow.current = (event.target as HTMLElement).closest<HTMLElement>('[data-inbox-row]')?.dataset.inboxRow }}
       onBlur={event => {
