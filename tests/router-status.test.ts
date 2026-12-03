@@ -247,10 +247,10 @@ it('reports update and emergency stop state', async () => {
   await core()
   const updater = new AutoUpdate({
     port: 0, recoveryLog: join(dataDir, 'recovery.log'), root: dataDir, version: 'old', batchMinutes: 12, enabled: true,
-    busy: () => true, changed: () => {}, relaunch: () => {},
+    busy: () => true, changed: () => {}, relaunch: () => {}, verifiedTree: () => 'abcdef123',
     run: async (_cwd, _command, args) => {
       if (args[0] === 'branch') return 'main'
-      if (args[0] === 'ls-remote') return 'ref: refs/heads/main HEAD'
+      if (args[0] === 'ls-remote') return 'ref: refs/heads/main\tHEAD\nabcdef123\tHEAD'
       if (args[0] === 'rev-parse') return args[1] === 'HEAD' ? 'old' : 'abcdef123'
       return ''
     },

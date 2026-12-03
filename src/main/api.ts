@@ -2398,7 +2398,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return { report, vector: ctx.oplog.vector(shared) }
     },
     'nodes.updateNow': () => {
-      if (!host.local) throw new Error('Update on this computer.')
+      if (!host.local || host.peer !== undefined) throw new Error('Update on this computer.')
       return ctx.nodes.updateNow()
     },
     'nodes.updateAll': () => {

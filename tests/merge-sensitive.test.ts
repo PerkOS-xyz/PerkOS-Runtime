@@ -28,6 +28,9 @@ it('keeps the built-in sensitive paths when project settings add their own', asy
     '.github/dependabot.yml', 'perkos.json', 'package.json', 'web/yarn.lock', 'service/go.sum', 'docs/release/notes.md',
     'vitest.config.ts', 'packages/ui/vitest.workspace.mts', 'vite.config.ts', 'jest.config.cjs',
     'tsconfig.json', 'tsconfig.node.json', 'packages/ui/tsconfig.web.json',
+    'src/main/remote.ts', 'src/main/api.ts', 'src/main/link-permission.ts', 'src/main/bridge.ts',
+    'src/main/core/oplog.ts', 'src/main/core/oplog-sync.ts', 'src/main/core/nodes.ts',
+    'src/main/core/node-key.ts', 'src/main/core/node-link.ts', 'src/main/core/auto-update.ts',
   ]) {
     await expect(blocked(path)).resolves.toBe(path)
   }
