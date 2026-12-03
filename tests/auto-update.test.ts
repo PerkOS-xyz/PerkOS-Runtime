@@ -1,17 +1,18 @@
-import { existsSync, realpathSync } from 'node:fs'
+import { existsSync, realpathSync, writeFileSync } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
-import { mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp } from 'node:fs/promises'
+import { access, mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
-import { AutoUpdate, runUpdateCommand, settleMs, updateEnabled, updateEnvironment, recoveryScript, VERIFIED_MAIN_MERGE, verifiedMergeTree } from '../src/main/core/auto-update'
+import { AutoUpdate, runUpdateCommand, settleMs, updateEnabled, updateEnvironment, recordUpdateLaunch, recoveryScript, VERIFIED_MAIN_MERGE, verifiedMergeTree } from '../src/main/core/auto-update'
 import { disks as diskProbe, releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
 import { WorkFolder } from '../src/main/core/work-folder'
 import { CheckLine, checkLine } from '../src/main/core/check-line'
 import { Work } from '../src/main/core/work'
 import type { Project, Task } from '../src/shared/contract'
 import { SparkyDrafts } from '../src/main/sparky-drafts'
+import { acquireInstanceLock } from '../src/main/instance-lock'
 import type { DatabaseBackup } from '../src/main/core/update-backup'
 
 it('defaults to keeping the local merger updated only when no choice was saved', () => {
@@ -905,45 +906,76 @@ it.each(['path.txt missing', 'Electron binary missing', 'node-pty cannot load', 
   expect(f.log).toHaveBeenCalledWith('update.step_failed', { step: 'verify dependencies', reason: 'Error: ' + reason })
 })
 
-it.each([[true, false, false], [false, false, false], [false, true, false], [true, false, true]])(
+it.each([[true, false, false], [false, false, false], [false, true, false], [true, false, true], [false, false, true]])(
   'watchdog recovery: healthy=%s, locked=%s, quit=%s', async (healthy, locked, waitForLaunch) => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'perkos-update-recovery-'))
+  folders.push(dataDir)
+  const temporary = join(dataDir, 'generation')
+  const earlier = join(dataDir, 'prior-generation')
+  const lockFile = join(dataDir, 'runtime.pid')
+  const restartFile = join(dataDir, 'update-window.json')
+  const resultFile = join(dataDir, 'update-result.json')
+  const logFile = join(dataDir, 'recovery.log')
+  const root = '/app'
+  const target = 'b'.repeat(40)
+  const register = (temporary: string) => writeFileSync(join(dataDir, 'update-recovery.json'), JSON.stringify({ root, target, temporary }))
+  await mkdir(temporary)
+  await mkdir(earlier)
+  register(earlier)
+  recordUpdateLaunch(dataDir, root, target)
+  register(temporary)
+  recordUpdateLaunch(dataDir, root, 'a'.repeat(40))
   let time = 0
+  let firstProbe: number | undefined
   const run = vi.fn()
   const fs = {
     readFile: vi.fn(async (file: string) => {
-      if (file === '/data/update-window.json') return JSON.stringify({ hidden: true })
-      if (locked || (waitForLaunch && time >= 120_000)) return '456'
-      throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+      if (file === restartFile) return JSON.stringify({ hidden: true })
+      if (locked && file === lockFile) return '456'
+      return readFile(file, 'utf8')
     }),
-    access: vi.fn(), rm: vi.fn(), rename: vi.fn(), appendFile: vi.fn(),
+    access,
+    rm: vi.fn(), rename: vi.fn(), appendFile: vi.fn(),
     stat: vi.fn().mockRejectedValue(new Error('missing')),
     writeFile: vi.fn().mockResolvedValue(undefined), unlink: vi.fn(),
   }
   const child = { unref: vi.fn() }
-  const script = recoveryScript({ root: '/app', temporary: '/backup', before: 'old', target: 'new-build', port: 4317, logFile: '/data/recovery.log', parent: 123, folders: ['node_modules', 'out'], waitForLaunch })
+  const script = recoveryScript({ root, temporary, before: 'old', target, port: 4317, logFile, parent: 123, folders: ['node_modules', 'out'], waitForLaunch })
   await runInNewContext(script, {
     require: (name: string) => name === 'node:fs/promises' ? fs : name === 'node:path' ? { join, dirname } : { execFileSync: run, spawn: run.mockReturnValue(child) },
     process: { pid: 789, kill: (pid: number) => { if (locked && pid === 456) return; throw Object.assign(Error('exited'), { code: 'ESRCH' }) } },
     Date: { now: () => time },
-    setTimeout: (resolve: () => void, ms: number) => { time += ms; resolve() },
+    setTimeout: (resolve: () => void, ms: number) => {
+      time += ms
+      if (time > 210_000) throw Error('Recovery exceeded the test clock')
+      if (waitForLaunch && time === 120_000) {
+        recordUpdateLaunch(dataDir, root, target)
+        const release = acquireInstanceLock(dataDir)!
+        expect(existsSync(lockFile)).toBe(true)
+        release()
+        expect(existsSync(lockFile)).toBe(false)
+      }
+      resolve()
+    },
     fetch: async () => {
-      if (waitForLaunch) expect(time).toBeGreaterThanOrEqual(120_000)
+      firstProbe ??= time
       if (!healthy) throw Error('offline')
     },
     AbortSignal, console,
   })
-  if (locked || waitForLaunch) expect(run).not.toHaveBeenCalled()
+  expect(firstProbe).toBe(waitForLaunch ? 120_000 : 0)
+  if (locked || healthy) expect(run).not.toHaveBeenCalled()
   expect(fs.rename).toHaveBeenCalledTimes(healthy || locked ? 0 : 3)
   if (!healthy && !locked) {
-    expect(time).toBeGreaterThanOrEqual(90000)
-    expect(run).toHaveBeenCalledWith('git', ['reset', '--hard', 'old'], { cwd: '/app' })
+    expect(time).toBe(firstProbe! + 90_000)
+    expect(run).toHaveBeenCalledWith('git', ['reset', '--hard', 'old'], { cwd: root })
     expect(run).toHaveBeenCalledWith('npm', ['run', 'start'], expect.objectContaining({ detached: true }))
-    expect(fs.appendFile).toHaveBeenCalledWith('/data/recovery.log', expect.stringContaining('update.step_failed'))
-    expect(fs.writeFile).toHaveBeenCalledWith('/data/update-result.json.tmp', JSON.stringify({
-      outcome: 'failed', target: 'new-build', error: 'Update to new-bui failed at relaunch\nApp did not answer within 90 seconds',
+    expect(fs.appendFile).toHaveBeenCalledWith(logFile, expect.stringContaining('update.step_failed'))
+    expect(fs.writeFile).toHaveBeenCalledWith(resultFile + '.tmp', JSON.stringify({
+      outcome: 'failed', target, error: 'Update to bbbbbbb failed at relaunch\nApp did not answer within 90 seconds',
     }), { mode: 0o600 })
-    expect(fs.rename).toHaveBeenCalledWith('/data/update-result.json.tmp', '/data/update-result.json')
-    expect(fs.writeFile).toHaveBeenCalledWith('/data/update-window.json', JSON.stringify({ hidden: true, relaunched: true }))
+    expect(fs.rename).toHaveBeenCalledWith(resultFile + '.tmp', resultFile)
+    expect(fs.writeFile).toHaveBeenCalledWith(restartFile, JSON.stringify({ hidden: true, relaunched: true }))
   }
 })
 
@@ -1070,7 +1102,7 @@ describe('settling and bounded draining', () => {
     expect(await f.updater.beforeWork()).toBe(false)
     expect(f.updater.status).toMatchObject({
       updatingTo: 'latest-',
-      updatePendingSince: pendingSince,
+      updatePendingSince: pendingSince + minute * 60_000,
       updateWaitReason: minute === 15 ? 'merge check' : 'settling',
     })
   })
@@ -1083,7 +1115,6 @@ describe('settling and bounded draining', () => {
       checkingMerges: () => checkingMerges,
     })
     await f.updater.check(true)
-    const pendingSince = Date.now()
     let latest = ''
     for (let minute = 5; minute <= 45; minute += 5) {
       advanceClock(5 * 60_000)
@@ -1091,7 +1122,7 @@ describe('settling and bounded draining', () => {
       await f.updater.check(true, true)
       if (minute === 20) expect(await f.updater.beforeWork()).toBe(false)
     }
-    expect(f.updater.status).toMatchObject({ updatePendingSince: pendingSince, updateWaitReason: 'merge check' })
+    expect(f.updater.status).toMatchObject({ updatePendingSince: Date.now(), updateWaitReason: 'merge check' })
     expect(f.run.mock.calls.some(([, command]) => command === 'npm')).toBe(false)
     checkingMerges = false
     await f.updater.check(true)
@@ -1335,6 +1366,7 @@ describe('idle restarts', () => {
     await updater.applyOnQuit()
     expect(f.relaunch).not.toHaveBeenCalled()
     expect(await f.git('rev-parse', 'HEAD')).toBe(f.target)
+    expect(JSON.parse(await readFile(join(f.root, '.git', 'update-recovery.json'), 'utf8'))).toMatchObject({ root: f.root, target: f.target })
     const entrypointVersion = await readFile(join(f.root, 'out/version'), 'utf8')
     expect(entrypointVersion).toBe('new')
     expect(f.restart({ version: entrypointVersion }).status.version).toBe('new')

@@ -3,7 +3,7 @@
  * The window is sandboxed with context isolation; it only reaches the core
  * through the preload bridge.
  */
-import { AutoUpdate, runUpdateCommand, updateEnabled, verifiedMergeTree, type PendingUpdateWait } from './core/auto-update'
+import { AutoUpdate, recordUpdateLaunch, runUpdateCommand, updateEnabled, verifiedMergeTree, type PendingUpdateWait } from './core/auto-update'
 import { checkLine } from './core/check-line'
 import { savedNodeLinks } from './core/node-key'
 import { ownedListeners } from './core/nodes'
@@ -66,6 +66,9 @@ async function main(): Promise<void> {
   startKeeper = crashes
   guardProcess(crashes, process, app)
   if (!app.requestSingleInstanceLock({ dataDir })) { app.exit(0); return }
+  const root = resolve(import.meta.dirname, '../..')
+  try { recordUpdateLaunch(dataDir, root, __PERKOS_COMMIT__) }
+  catch (error) { crashes.record('warn', 'watchdog.failed', 'Could not record the update launch', { message: String(error) }) }
   const release = acquireInstanceLock(dataDir)
   if (!release) { app.exit(0); return }
   process.once('exit', release)
@@ -102,7 +105,6 @@ async function main(): Promise<void> {
   // Errors nobody caught, journalled as error.caught; the crash record above is unchanged.
   journalProcessErrors(process, () => ctx.get('log'))
   journalNoticeFailures(error => ctx.get('log')?.error('app.notify', 'notify.ts showNotice', error, { expected: true }))
-  const root = resolve(import.meta.dirname, '../..')
   const watchdogWindow = join(dataDir, 'watchdog', 'restart-window.json')
   const recovered = readJson(watchdogWindow, {}) as { hidden?: boolean }
   const restartFile = join(dataDir, 'update-window.json')

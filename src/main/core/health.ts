@@ -115,6 +115,7 @@ function reachableForRouting(projectId: string, id: string, linked: ReadonlyMap<
 }
 
 function cleanUpdateError<T extends ComputerVersion>(computer: T): T {
+  if (computer.updateWaitReason === 'approval') return { ...computer, updateError: undefined }
   if (typeof computer.updateError !== 'string') return computer
   const [heading = '', ...lines] = computer.updateError.split(/\r?\n/)
   // Older computers can still send output that has not been cleaned.

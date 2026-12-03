@@ -2,6 +2,7 @@ import { type JournalEvent } from '../../shared/journal-events'
 import type { Context } from '@deepseek-ai/cordis'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { writeFileSync } from 'node:fs'
 import { rm, symlink, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { promisify, stripVTControlCharacters } from 'node:util'
@@ -116,8 +117,22 @@ export interface UpdateRelaunch {
 type UpdateResult = { outcome: 'succeeded'; target: string } | { outcome: 'failed'; target: string; error: string }
 
 const UPDATE_RESULT_FILE = 'update-result.json'
+const UPDATE_RECOVERY_FILE = 'update-recovery.json'
+const UPDATE_LAUNCH_MARKER = 'launch-attempt'
 type PreparedUpdate = { before: string; target: string; temporary: string; folders: string[] }
-export type PendingUpdateWait = { before: string; since: number }
+export type PendingUpdateWait = { before: string; target: string; since: number }
+
+export function recordUpdateLaunch(dataDir: string, root: string, commit: string): void {
+  const recovery = readJson(join(dataDir, UPDATE_RECOVERY_FILE), undefined) as { root?: unknown; target?: unknown; temporary?: unknown } | undefined
+  if (recovery?.root !== root || recovery.target !== commit || typeof recovery.temporary !== 'string') return
+  try {
+    // The backup directory identifies this activation, even when retrying the same commit.
+    writeFileSync(join(recovery.temporary, UPDATE_LAUNCH_MARKER), '', { flag: 'wx', mode: 0o600 })
+  } catch (error) {
+    // The backup may already have been removed, or an earlier launch marked it.
+    if (!['ENOENT', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+  }
+}
 
 /** Source updates wait for their batch before reserving the computer for activation. */
 export class AutoUpdate {
@@ -156,7 +171,7 @@ export class AutoUpdate {
     waitingSince?: Record<string, number>
     saveWaitingSince?: (waits: Record<string, number>) => void
     pendingWait?: PendingUpdateWait
-    savePendingWait?: (pending: PendingUpdateWait) => void
+    savePendingWait?: (pending: PendingUpdateWait | undefined) => void
     changed: () => void
     relaunch: (report: UpdateRelaunch) => void | Promise<void>
     backupDatabase?: (commit: string) => DatabaseBackup
@@ -167,6 +182,7 @@ export class AutoUpdate {
     this.batchMs = Number.isFinite(minutes) && minutes >= 0 && Number.isSafeInteger(minutes * 60_000)
       ? minutes * 60_000 : defaultUpdateBatchMinutes * 60_000
     for (const [target, since] of Object.entries(options.waitingSince ?? {})) if (Number.isFinite(since)) this.waitSince.set(target, since)
+    this.pendingWait = options.pendingWait
     this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled, updateWhenIdle: options.updateWhenIdle === true }
     this.resultFile = join(dirname(options.recoveryLog), UPDATE_RESULT_FILE)
     try {
@@ -212,7 +228,7 @@ export class AutoUpdate {
 
   private target = ''
   private pendingSince = 0
-  private pendingWaitSince = 0
+  private pendingWait?: PendingUpdateWait
   private gapAt?: number
   private readonly heldMergeChecks = new Set<string>()
   private firstSeen = 0
@@ -270,7 +286,7 @@ export class AutoUpdate {
       delete this.status.updateWaitReason
     } else {
       const now = Date.now()
-      if (this.target) this.status.updatePendingSince = this.pendingWaitSince
+      if (this.target) this.status.updatePendingSince = this.pendingWait?.since
       if (this.wantsRestart && !this.awaitingApproval && this.batchMs > 0 && !this.installing && !this.manual && this.drainingAt === undefined) {
         this.status.updatePlannedAt = Math.max(this.pendingSince + this.batchMs, this.retryAt)
       }
@@ -435,10 +451,17 @@ export class AutoUpdate {
 
   private clearTarget(): void {
     this.target = ''
+    if (this.pendingWait) this.savePendingWait(undefined)
     this.sparkyWaitUntil = undefined
     this.startsAllowedLogged = false
     this.held.starts.clear()
     this.held.reviews.clear()
+  }
+
+  private savePendingWait(wait: PendingUpdateWait | undefined): void {
+    this.pendingWait = wait
+    try { this.options.savePendingWait?.(wait) }
+    catch (error) { this.options.log?.('update.step_failed', { step: 'save pending update timing', reason: updateOutputTail(String(error)) }) }
   }
 
   private clearApprovalNotice(): void {
@@ -579,11 +602,10 @@ export class AutoUpdate {
           if (!this.wantsUpdate) return
           const oldest = Number(commits.split('\n')[0]) * 1000
           this.firstSeen = oldest > 0 ? Math.min(oldest, now) : now
-          const saved = this.options.pendingWait
-          this.pendingWaitSince = Math.min(now, this.waitSince.get(target) ?? now,
-            saved?.before === before && Number.isFinite(saved.since) ? saved.since : now)
-          try { this.options.savePendingWait?.({ before, since: this.pendingWaitSince }) }
-          catch (error) { this.options.log?.('update.step_failed', { step: 'save pending update timing', reason: updateOutputTail(String(error)) }) }
+        }
+        const saved = this.pendingWait
+        if (saved?.before !== before || saved.target !== target || !Number.isFinite(saved.since) || saved.since > now) {
+          this.savePendingWait({ before, target, since: now })
         }
         this.target = target
         // Keep following main after the reset window closes without moving the settle deadline.
@@ -811,6 +833,7 @@ export class AutoUpdate {
       stage = 'start recovery watchdog'
       const watchdog = join(temporary, 'watchdog.cjs')
       await writeFile(watchdog, recoveryScript({ root: this.options.root, temporary, before, target, port: this.options.port, parent: process.pid, folders: swapped, logFile: this.options.recoveryLog, database, waitForLaunch: onQuit }))
+      writeJson(join(dirname(this.options.recoveryLog), UPDATE_RECOVERY_FILE), { root: this.options.root, target, temporary })
       await run(this.options.root, 'node', ['-e', `const child = require('node:child_process').spawn(process.execPath, [${JSON.stringify(watchdog)}], { detached: true, stdio: 'ignore', env: process.env }); child.once('error', e => { throw e }); child.once('spawn', () => child.unref());`])
       stage = 'relaunch'
       // Work can start during the filesystem operations. Check again before restarting.
@@ -862,10 +885,10 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
   const dataDir = dirname(logFile);
   const lockFile = join(dataDir, 'runtime.pid');
   if (waitForLaunch || await fs.stat(join(temporary, 'wait-for-launch')).then(() => true, () => false)) {
+    const marker = join(temporary, ${JSON.stringify(UPDATE_LAUNCH_MARKER)});
     while (true) {
       try { await fs.access(temporary); } catch { return; }
-      const pid = await fs.readFile(lockFile, 'utf8').catch(() => '');
-      if (/^\\d+$/.test(pid) && Number(pid) !== parent) break;
+      if (await fs.access(marker).then(() => true, () => false)) break;
       await sleep(1000);
     }
   }

@@ -7,6 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { createApi } from '../src/main/api'
+import { AutoUpdate, type PendingUpdateWait } from '../src/main/core/auto-update'
 import { projectScope } from '../src/main/core/board'
 import { Bots } from '../src/main/core/bots'
 import { Brakes } from '../src/main/core/brakes'
@@ -22,6 +23,7 @@ import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Scheduler } from '../src/main/core/scheduler'
 import { SparkyDesk } from '../src/main/core/sparky-desk'
+import { readJson } from '../src/main/core/store'
 import { Work } from '../src/main/core/work'
 import * as router from '../src/main/plugins/router'
 import { RemoteAccess } from '../src/main/remote'
@@ -1295,14 +1297,38 @@ it('reports each computer and what kept failing on it, what still happens first'
   expect((await ctx.health.report()).problems).toEqual([expect.objectContaining({ over: true })])
 })
 
-it('reports why updates are overdue or turned off while main is ahead', async () => {
-  const { ctx } = await machine({ everyMs: 0 })
+it('keeps the approval wait across a relaunch and reports it after one day', async () => {
+  const { ctx, dir } = await machine({ everyMs: 0 })
   const { project: made } = project(ctx)
   const self = ctx.nodes.rename('Laptop')
-  const now = Date.now()
-  const pending = { version: '0.0.1028', keepLatest: true, latestBuild: 1029, updatingTo: 'abcdef0',
-    updateWaitReason: 'ready' as const, updatePendingSince: now - 86_400_000 }
-  ctx.nodes.version = pending
+  const since = Date.now()
+  const now = since + 86_400_000
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(since)
+  const before = 'a'.repeat(40)
+  let target = 'b'.repeat(40)
+  const settings = () => readJson(join(dir, 'auto-update.json'), {}) as { pendingWait?: PendingUpdateWait }
+  const launch = () => {
+    const updater = new AutoUpdate({ root: dir, recoveryLog: join(dir, 'update-restart.log'), port: 4317,
+      version: '0.0.1028', enabled: true, updateWhenIdle: true, busy: () => false, changed: () => {}, relaunch: vi.fn(),
+      ...settings(), savePendingWait: pendingWait => ctx.nodes.saveUpdateSettings({ pendingWait }),
+      run: async (_cwd, command, args) => {
+        expect(command).toBe('git')
+        if (args[0] === 'branch') return 'main'
+        if (args[0] === 'ls-remote') return `ref: refs/heads/main\tHEAD\n${target}\tHEAD`
+        if (args[0] === 'rev-list') return '1029'
+        if (args[0] === 'rev-parse') return args[1] === 'HEAD' ? before : args[1] === '--is-shallow-repository' ? 'false' : target
+        return ''
+      },
+    })
+    ctx.nodes.version = updater.status
+    return updater
+  }
+  await launch().check(true)
+  expect(settings().pendingWait).toEqual({ before, target, since })
+  clock.mockReturnValue(now)
+  const restarted = launch()
+  await restarted.check(true)
+  expect(restarted.status).toMatchObject({ updatePendingSince: since, updateWaitReason: 'approval' })
   const studio: NodeView = { id: 'studio', name: 'Studio', url: '', state: 'offline', linkedAt: 0, queued: [], version: '0.0.1028', keepLatest: false }
   const nodes = vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio])
 
@@ -1312,14 +1338,30 @@ it('reports why updates are overdue or turned off while main is ahead', async ()
   ])
   await ctx.health.watchComputers(now + 1)
   expect((await ctx.health.report(now + 1)).problems).toContainEqual(expect.objectContaining({
-    nodeId: self.id, text: 'Laptop has had an update waiting for more than a day. Ready to restart.', over: false,
+    nodeId: self.id, text: 'Laptop has had an update waiting for more than a day. Waiting for commit approval.', over: false,
   }))
   expect(questions(ctx, made.id)).toHaveLength(2)
+
+  clock.mockReturnValue(now + 2)
+  const newer = 'c'.repeat(40)
+  target = newer
+  await restarted.check(true, true)
+  expect(restarted.status.updatePendingSince).toBe(now + 2)
+  target = before
+  await restarted.check(true, true)
+  expect(restarted.status.updatePendingSince).toBeUndefined()
+  expect(settings().pendingWait).toBeUndefined()
 
   ctx.nodes.version = { version: '0.0.1029', latestBuild: 1029, keepLatest: true }
   nodes.mockReturnValue([{ ...studio, version: '0.0.1029' }])
   await ctx.health.watchComputers(now + 2)
   expect((await ctx.health.report(now + 2)).problems.every(problem => problem.over)).toBe(true)
+
+  clock.mockReturnValue(now + 3)
+  target = newer
+  const afterResolution = launch()
+  await afterResolution.check(true)
+  expect(afterResolution.status.updatePendingSince).toBe(now + 3)
 })
 
 it('shows the failed update output and each computer’s last update result in Health', async () => {
