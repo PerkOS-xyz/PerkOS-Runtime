@@ -21,7 +21,7 @@ import { deskSparky } from '../../shared/desks'
 import { statedWaitReason } from '../../shared/file-waits'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
 import { wasMerged } from '../../shared/leftover'
-import { needsYou } from '../../shared/needs-you'
+import { needsYou, waitingTasksLine } from '../../shared/needs-you'
 import { checksOf } from '../../shared/proof'
 import { taskReport } from '../../shared/reports'
 import { noticeLine, repairsToday } from '../../shared/review-exits'
@@ -37,7 +37,7 @@ import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
 import { activeMergeStalls, mergeStallForBoard } from '../merge-stall'
 import { builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
-import { pullLabel, taskLabel } from '../../shared/tasks'
+import { pullLabel, taskLabel, waitingFor } from '../../shared/tasks'
 import { reviewHoldNotice } from '../../shared/review-limit'
 import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, readyToRoute, reportedBuildAccessNotice, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterOverview, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
@@ -345,7 +345,8 @@ function approved(task: Task | undefined): boolean {
 }
 
 /** The news of a task's milestone, before its line is written; a question names its coordination message. */
-type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string; at?: number }
+/** `beforePost` runs as the line is about to be posted; false drops it (it may say the line another way). */
+type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string; at?: number; beforePost?: () => boolean }
 type DelegatePart = Pick<RequestPart, 'key' | 'brief'>
 type ProposalTarget = { projectId: string; cycleId: string | undefined; delegate?: DelegatePart & { waitReasons?: Record<string, string> }; outsideWaits?: number[] }
 type DelegateEntries = ReturnType<typeof parseDeskHomeActions>
@@ -545,6 +546,7 @@ export class SparkyDesk extends Service {
   private readonly seen = new Set<string>()
   private readonly completedBoards = new Map<string, Set<string>>()
   private readonly executing = new Set<string>()
+  private readonly idleBlocks = new Map<string, { key: string; looks: number; look: number; since: number; said: boolean }>()
   private readonly linkedStops = new Map<string, { projectId: string; stop: StopProposal }>()
   private readonly startedAt = Date.now()
 
@@ -586,7 +588,10 @@ export class SparkyDesk extends Service {
       wasReady = current !== undefined && canAnswer(current, ctx.runtimes.known())
       this.resumeWaiting()
     })
-    const recoveryPoll = setInterval(() => this.resumeWaiting(true), RECOVERY_POLL_MS)
+    const recoveryPoll = setInterval(() => {
+      this.resumeWaiting(true)
+      this.observeIdle()
+    }, RECOVERY_POLL_MS)
     recoveryPoll.unref()
     const offStalls = activeMergeStalls(ctx).listen((projectId, alert, previous) => {
       const at = alert?.at ?? previous?.at
@@ -2821,6 +2826,93 @@ export class SparkyDesk extends Service {
     })
   }
 
+  /** Say once per decision that the whole project sits idle on it, after two distinct router looks show the same block. Only the project's router says it. */
+  private observeIdle(): void {
+    for (const project of this.ctx.projects.list()) {
+      try {
+        this.observeIdleProject(project)
+      } catch (error) {
+        this.ctx.get('log')?.error('work.step', 'Observe idle project', error)
+      }
+    }
+  }
+
+  private observeIdleProject(project: Project): void {
+    const block = this.idleBlock(project)
+    if (block === undefined) {
+      this.idleBlocks.delete(project.id)
+      return
+    }
+    const state = this.idleBlocks.get(project.id)
+    const same = state?.key === block.episode
+    // The same look read again is not a second observation.
+    const next = same ? { ...state, looks: block.look === state.look ? state.looks : state.looks + 1, look: block.look }
+      : { key: block.episode, looks: 1, look: block.look, since: Date.now(), said: false }
+    this.idleBlocks.set(project.id, next)
+    if (next.looks < 2 || next.said) return
+    next.said = true
+    const id = `idle-blocked:${project.id}:${block.taskId}:${next.since}`
+    this.queue(project.id, {
+      key: id, what: 'sparky', name: 'Sparky', line: block.line,
+      beforePost: () => {
+        // The block or the idleness may have ended while the line waited.
+        // Read the project again: autoRun, the episode and the step must be exactly the ones that were confirmed.
+        const fresh = this.ctx.projects.project(project.id)
+        const now = fresh === undefined ? undefined : this.idleBlock(fresh)
+        if (now === undefined || now.episode !== block.episode) {
+          if (this.idleBlocks.get(project.id)?.since === next.since) this.idleBlocks.delete(project.id)
+          return false
+        }
+        // Shared with the other computers under the same id. The turn event of that note brings the line into
+        // Sparky's own chat here, so this queued line is dropped rather than posted twice.
+        this.ctx.get('projectChat')?.note(project.id, now.line, id)
+        return false
+      },
+    })
+  }
+
+  /** The decision holding the whole project idle, from the router's live view of the allowed computers; only on the project's router. */
+  private idleBlock(project: Project) {
+    const self = this.ctx.nodes.self()
+    if (project.autoRun !== true || project.router?.nodeId !== self.id) return undefined
+    const overview = this.ctx.get('router')?.overview()
+    const now = Date.now()
+    const look = overview?.lastLook?.at
+    const routing = overview?.projects.find(each => each.id === project.id)
+    if (overview === undefined || look === undefined || now - look > ROUTER_STATUS_MAX_AGE_MS || routing === undefined) return undefined
+    // Ready work the router has not placed yet is not idleness.
+    if (routing.waiting?.length) return undefined
+    const board = this.ctx.projects.board(project.id)
+    if (readyToRoute(board).length > 0) return undefined
+    const settings = project.router.settings
+    const input = { project, settings, statuses: overview.statuses, now, board, promised: {} }
+    const canRouteTo = (id: string) => buildNodeExclusion(project, id) === undefined && settings?.excluded?.includes(id) !== true
+    const allowed = Object.entries(overview.statuses).filter(([id]) => canRouteTo(id))
+    // The board still records active work on computers excluded from routing.
+    if (overview.lastLook?.unanswered.some(canRouteTo)) return undefined
+    if (this.ctx.get('work')?.builderStatus().running) return undefined
+    // Builds anywhere on an allowed computer, remote ones included, mean the project is working.
+    if (allowed.some(([, status]) => status.working > 0 || status.queued > 0)) return undefined
+    if (!allowed.some(([id]) => buildAvailability(id, input).builders !== undefined)) return undefined
+    const capacity = allowed.filter(([, status]) => status.version === ROUTING_VERSION && now - status.at <= ROUTER_STATUS_MAX_AGE_MS)
+      .map(([id, status]) => ({ id, online: status.hold === undefined && !status.stopped && !status.updating,
+        used: status.working, allowed: status.limit, queued: status.queued }))
+    const idle = this.builderIdle(project, capacity)
+    if (idle === undefined || idle.waitingGroups.some(group => group.kind === 'running' || group.kind === 'queued')) return undefined
+    const taskId = (idle as { blocker?: string }).blocker
+    if (taskId === undefined) return undefined
+    const waitingIds = new Set([...waitingFor(board)].filter(([, blockers]) => blockers.length > 0).map(([id]) => id))
+    const item = needsYou(project, board, this.messages(project.id), { publicReasons: true, waitingIds }).find(each => each.taskId === taskId)
+    const step = this.decisions(project).items.find(each => each.taskId === taskId)?.personAction
+    if (item === undefined || step === undefined) return undefined
+    const dependents = item.waitingTasks ?? 0
+    // The dependents count is not part of the decision: a new dependent must not make it a new episode.
+    const reason = dependents > 0 ? item.reason.replace(` · ${waitingTasksLine(dependents)}`, '') : item.reason
+    const line = `${project.name} is idle waiting for your decision on ${item.code || item.name}: ${reason}. `
+      + `Next: ${step} ${dependents} ${dependents === 1 ? 'task waits' : 'tasks wait'} for it.`
+    return { taskId, look, line, episode: `${taskId}|${item.since ?? ''}|${reason}|${step}` }
+  }
+
   private checkBoardCompletion(projectId: string, tasks: readonly Task[]): void {
     if (tasks.length === 0 || tasks.some(task => task.status !== 'Done')) return
 
@@ -2966,7 +3058,8 @@ export class SparkyDesk extends Service {
     const linked = this.ctx.nodes.list()
     const now = Date.now()
     const checkedItems: NewsItem[] = kept.flatMap(pending => {
-      const { key: _key, messageId, at, ...item } = pending
+      const { key: _key, messageId, at, beforePost, ...item } = pending
+      if (beforePost !== undefined && !beforePost()) return []
       if (item.what === 'needs-you' && messageId !== undefined) {
         const message = messages.find(each => each.id === messageId)
         if (message === undefined) return [{ ...item, line: 'I could not check whether this notice still applies.' }]
