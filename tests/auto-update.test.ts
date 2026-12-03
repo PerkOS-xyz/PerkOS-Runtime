@@ -713,9 +713,15 @@ describe('idle source updates', () => {
     await f.git('checkout', 'main')
     f.busy()
     f.run.mockClear()
-    await f.updater.check()
-    expect(f.updater.updating).toBe(true)
-    expect(f.relaunch).not.toHaveBeenCalled()
+    try {
+      await f.updater.check()
+      expect(f.updater.updating).toBe(true)
+      expect(f.relaunch).not.toHaveBeenCalled()
+    } finally {
+      // Let background preparation finish before the fixture removes its Git checkout.
+      f.updater.setEnabled(false)
+      await f.updater.applyOnQuit()
+    }
   })
   it('keeps the old checkout and running version when build fails and shows the step and log', async () => {
     const f = await setup(true)
