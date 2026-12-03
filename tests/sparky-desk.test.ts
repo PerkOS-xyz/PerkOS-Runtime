@@ -1139,56 +1139,153 @@ describe("a project's own chat with Sparky", () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('says once per transition that the whole project is idle on a decision, and again after each rearm', async () => {
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
-    const ctx = await core(true)
-    try {
-      const status = vi.spyOn(ctx.work, 'builderStatus').mockReturnValue({ cores: 8, limit: 8, running: 0, queued: 0 })
+  describe('idle on a decision', () => {
+    // Two computers as the router sees them: this one and a peer, each reading as a fresh look at every poll.
+    async function idleFixture() {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+      const ctx = await core(true)
+      vi.spyOn(ctx.work, 'builderStatus').mockReturnValue({ cores: 8, limit: 8, running: 0, queued: 0 })
       const { project, task } = stuck(ctx)
-      ctx.bots.create({ name: 'Builder', runtime: 'echo', role: 'builder', model: '', instructions: '', orgId: ctx.orgs.active() })
+      const builder = ctx.bots.create({ name: 'Builder', runtime: 'echo', role: 'builder', model: '', instructions: '', orgId: ctx.orgs.active() })
       ctx.projects.setAutoRun(project.id, true)
       ctx.projects.setSelfRepair(project.id, false)
+      const self = ctx.nodes.self()
+      ctx.projects.setRouter(project.id, { nodeId: self.id, name: self.name, moves: true })
       ctx.projects.createTask({ projectId: project.id, name: 'Publish checkout', parents: [task.id] })
-      const lines = () => cards(ctx.sparkyDesk.history(project.id), 'news').flatMap(message => message.content.split('\n'))
+      const live = { remoteWorking: 0, look: 0, lookAt: undefined as number | undefined }
+      const status = (nodeId: string, working: number): RouterStatus => ({
+        version: ROUTING_VERSION, at: Date.now(), nodeId, name: nodeId, stopped: false, updating: false, updatePending: false,
+        takes: true, limit: 8, working, queued: 0,
+        builders: [{ id: builder.id, name: 'Builder', runtime: 'echo', role: 'builder', free: working === 0 }],
+        projects: { [project.id]: { folder: true, held: false, builders: [builder.id] } },
+      })
+      ctx.provide('router', {
+        overview: () => ({
+          computer: { id: self.id, name: self.name },
+          projects: [{ id: project.id, name: project.name, moves: true, whyNot: {}, reviewHold: { held: [], open: [] } }],
+          lastLook: { at: live.lookAt ?? Date.now() + live.look, durationMs: 1, ready: 0, unanswered: [] },
+          statuses: { [self.id]: status(self.id, 0), peer: status('peer', live.remoteWorking) },
+          decisionsLastHour: 0,
+        }),
+        status: () => status(self.id, 0),
+      } as never)
+      const news = () => cards(ctx.sparkyDesk.history(project.id), 'news').flatMap(message => message.content.split('\n'))
         .filter(line => line.includes('is idle waiting for your decision'))
+      const shared = () => ctx.projectChat.history(project.id).filter(message => message.content.includes('is idle waiting for your decision'))
+      // Each poll is a new look at the computers.
       const observe = async (times = 1) => {
-        for (let i = 0; i < times; i++) await vi.advanceTimersByTimeAsync(15_300)
+        for (let i = 0; i < times; i++) { live.look++; await vi.advanceTimersByTimeAsync(15_300) }
       }
-      await observe()
-      expect(lines()).toEqual([])
-      await observe()
-      expect(lines()).toEqual([`Coffee shop is idle waiting for your decision on ${task.code}: Checks failed. 1 task waits for it.`])
-      await observe(3)
-      expect(lines()).toHaveLength(1)
-
-      // Work resumes: no notice while it runs, and the same block is announced again afterwards.
-      status.mockReturnValue({ cores: 8, limit: 8, running: 1, queued: 0 })
-      await observe(2)
-      status.mockReturnValue({ cores: 8, limit: 8, running: 0, queued: 0 })
-      await observe()
-      expect(lines()).toHaveLength(1)
-      await observe()
-      expect(lines()).toHaveLength(2)
-
-      // A different blocker rearms too, and needs two observations of its own.
-      const other = ctx.projects.createTask({ projectId: project.id, name: 'Menu' })
-      ctx.projects.record(other.id, { status: 'Review', result: 'Built it.', reviewNotice: 'Waiting for you: checks: npm test' })
-      ctx.projects.createTask({ projectId: project.id, name: 'Print menu', parents: [other.id] })
-      ctx.projects.createTask({ projectId: project.id, name: 'Post menu', parents: [other.id] })
-      await observe()
-      expect(lines()).toHaveLength(2)
-      await observe()
-      expect(lines()).toHaveLength(3)
-      expect(lines()[2]).toContain(`${other.code}`)
-      expect(lines()[2]).toContain('2 tasks wait for it.')
-
-      ctx.projects.setAutoRun(project.id, false)
-      await observe(3)
-      expect(lines()).toHaveLength(3)
-    } finally {
-      vi.useRealTimers()
-      await ctx.fiber.dispose()
+      return { ctx, project, task, live, news, shared, observe }
     }
+
+    it('says once per transition, with the card, the step and the dependents, and again after each rearm', async () => {
+      const { ctx, project, task, live, news, shared, observe } = await idleFixture()
+      try {
+        await observe()
+        expect(news()).toEqual([])
+        await observe()
+        expect(news()).toHaveLength(1)
+        expect(news()[0]).toContain(`Coffee shop is idle waiting for your decision on ${task.code}: Checks failed.`)
+        expect(news()[0]).toContain('Next: ')
+        expect(news()[0]).toContain('1 task waits for it.')
+        expect(shared()).toHaveLength(1)
+        await observe(3)
+        expect(news()).toHaveLength(1)
+        expect(shared()).toHaveLength(1)
+
+        // A build resumes on the other computer: nothing while it runs, then the same block is said again.
+        live.remoteWorking = 1
+        await observe(2)
+        live.remoteWorking = 0
+        await observe()
+        expect(news()).toHaveLength(1)
+        await observe()
+        expect(news()).toHaveLength(2)
+
+        // A different blocker rearms too.
+        const other = ctx.projects.createTask({ projectId: project.id, name: 'Menu' })
+        ctx.projects.record(other.id, { status: 'Review', result: 'Built it.', reviewNotice: 'Waiting for you: checks: npm test' })
+        ctx.projects.createTask({ projectId: project.id, name: 'Print menu', parents: [other.id] })
+        ctx.projects.createTask({ projectId: project.id, name: 'Post menu', parents: [other.id] })
+        await observe()
+        expect(news()).toHaveLength(2)
+        await observe()
+        expect(news()).toHaveLength(3)
+        expect(news()[2]).toContain(`${other.code}`)
+        expect(news()[2]).toContain('2 tasks wait for it.')
+
+        ctx.projects.setAutoRun(project.id, false)
+        await observe(3)
+        expect(news()).toHaveLength(3)
+      } finally {
+        vi.useRealTimers()
+        await ctx.fiber.dispose()
+      }
+    })
+
+    it('counts a look only once and stays quiet on a computer that is not the router', async () => {
+      const { ctx, project, live, news, shared, observe } = await idleFixture()
+      try {
+        // The same look read three times is one observation.
+        live.lookAt = Date.now()
+        await observe(3)
+        expect(news()).toEqual([])
+        live.lookAt = undefined
+        await observe(2)
+        expect(news()).toHaveLength(1)
+
+        // Another computer is the router: this one never says it, however long it looks.
+        const other = ctx.projects.createTask({ projectId: project.id, name: 'Menu' })
+        ctx.projects.record(other.id, { status: 'Review', result: 'Built it.', reviewNotice: 'Waiting for you: checks: npm test' })
+        ctx.projects.setRouter(project.id, { nodeId: 'someone-else', name: 'Other', moves: true })
+        await observe(4)
+        expect(news()).toHaveLength(1)
+        expect(shared()).toHaveLength(1)
+      } finally {
+        vi.useRealTimers()
+        await ctx.fiber.dispose()
+      }
+    })
+
+    it('does not say it while a build runs on another computer', async () => {
+      const { ctx, live, news, shared, observe } = await idleFixture()
+      try {
+        live.remoteWorking = 1
+        await observe(5)
+        expect(news()).toEqual([])
+        expect(shared()).toEqual([])
+        live.remoteWorking = 0
+        await observe(2)
+        expect(news()).toHaveLength(1)
+      } finally {
+        vi.useRealTimers()
+        await ctx.fiber.dispose()
+      }
+    })
+
+    it('drops a waiting line when the project recovers before it is posted, and says it later if idle again', async () => {
+      const { ctx, live, news, shared, observe } = await idleFixture()
+      try {
+        await observe()
+        // The second look queues the line; work resumes before the queue posts it.
+        live.look++
+        await vi.advanceTimersByTimeAsync(14_705)
+        live.remoteWorking = 1
+        await vi.advanceTimersByTimeAsync(300)
+        expect(news()).toEqual([])
+        expect(shared()).toEqual([])
+        live.remoteWorking = 0
+        await observe()
+        expect(news()).toEqual([])
+        await observe()
+        expect(news()).toHaveLength(1)
+        expect(shared()).toHaveLength(1)
+      } finally {
+        vi.useRealTimers()
+        await ctx.fiber.dispose()
+      }
+    })
   })
 
   it('includes the idle reason and groups in the status card and answer', async () => {

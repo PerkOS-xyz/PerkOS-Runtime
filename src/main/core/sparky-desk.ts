@@ -345,7 +345,8 @@ function approved(task: Task | undefined): boolean {
 }
 
 /** The news of a task's milestone, before its line is written; a question names its coordination message. */
-type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string; at?: number }
+/** `beforePost` runs as the line is about to be posted; false drops it (it may say the line another way). */
+type Pending = Omit<NewsItem, 'line'> & { line?: string; key: string; messageId?: string; at?: number; beforePost?: () => boolean }
 type DelegatePart = Pick<RequestPart, 'key' | 'brief'>
 type ProposalTarget = { projectId: string; cycleId: string | undefined; delegate?: DelegatePart & { waitReasons?: Record<string, string> }; outsideWaits?: number[] }
 type DelegateEntries = ReturnType<typeof parseDeskHomeActions>
@@ -545,7 +546,7 @@ export class SparkyDesk extends Service {
   private readonly seen = new Set<string>()
   private readonly completedBoards = new Map<string, Set<string>>()
   private readonly executing = new Set<string>()
-  private readonly idleBlocks = new Map<string, { key: string; seen: number; said: boolean }>()
+  private readonly idleBlocks = new Map<string, { key: string; looks: number; look: number; since: number; said: boolean }>()
   private readonly linkedStops = new Map<string, { projectId: string; stop: StopProposal }>()
   private readonly startedAt = Date.now()
 
@@ -2825,7 +2826,7 @@ export class SparkyDesk extends Service {
     })
   }
 
-  /** Say once per decision that the whole project sits idle on it, after the same block shows in two observations in a row. */
+  /** Say once per decision that the whole project sits idle on it, after two distinct router looks show the same block. Only the project's router says it. */
   private observeIdle(): void {
     for (const project of this.ctx.projects.list()) {
       try {
@@ -2843,30 +2844,65 @@ export class SparkyDesk extends Service {
       return
     }
     const state = this.idleBlocks.get(project.id)
-    const next = state?.key === block.taskId ? { ...state, seen: state.seen + 1 } : { key: block.taskId, seen: 1, said: false }
-    if (next.seen >= 2 && !next.said) {
-      next.said = true
-      const { item } = block
-      const dependents = item.waitingTasks ?? 0
-      this.queue(project.id, {
-        key: `idle-blocked:${project.id}:${block.taskId}:${randomUUID()}`, what: 'sparky', name: 'Sparky',
-        line: `${project.name} is idle waiting for your decision on ${item.code || item.name}: ${item.reason.replace(/ · [^·]*$/, '')}. ${dependents} ${dependents === 1 ? 'task waits' : 'tasks wait'} for it.`,
-      })
-    }
+    const same = state?.key === block.taskId
+    // The same look read again is not a second observation.
+    const next = same ? { ...state, looks: block.look === state.look ? state.looks : state.looks + 1, look: block.look }
+      : { key: block.taskId, looks: 1, look: block.look, since: Date.now(), said: false }
     this.idleBlocks.set(project.id, next)
+    if (next.looks < 2 || next.said) return
+    next.said = true
+    const id = `idle-blocked:${project.id}:${block.taskId}:${next.since}`
+    this.queue(project.id, {
+      key: id, what: 'sparky', name: 'Sparky', line: block.line,
+      beforePost: () => {
+        // The block or the idleness may have ended while the line waited.
+        const now = this.idleBlock(project)
+        if (now === undefined || now.taskId !== block.taskId) {
+          if (this.idleBlocks.get(project.id)?.since === next.since) this.idleBlocks.delete(project.id)
+          return false
+        }
+        // Shared with the other computers under the same id. The turn event of that note brings the line into
+        // Sparky's own chat here, so this queued line is dropped rather than posted twice.
+        this.ctx.get('projectChat')?.note(project.id, now.line, id)
+        return false
+      },
+    })
   }
 
+  /** The decision holding the whole project idle, from the router's live view of the allowed computers; only on the project's router. */
   private idleBlock(project: Project) {
-    if (project.autoRun !== true) return undefined
-    const { builderIdle: idle, freeComputers } = this.statusPeriod(project, new Map())
-    if (idle === undefined || freeComputers.length === 0 || this.ctx.get('work')?.builderStatus().running) return undefined
-    if (idle.waitingGroups.some(group => group.kind === 'running' || group.kind === 'queued')) return undefined
+    const self = this.ctx.nodes.self()
+    if (project.autoRun !== true || project.router?.nodeId !== self.id) return undefined
+    const overview = this.ctx.get('router')?.overview()
+    const now = Date.now()
+    const look = overview?.lastLook?.at
+    const routing = overview?.projects.find(each => each.id === project.id)
+    if (overview === undefined || look === undefined || now - look > ROUTER_STATUS_MAX_AGE_MS || routing === undefined) return undefined
+    // Ready work the router has not placed yet is not idleness.
+    if (routing.waiting?.length) return undefined
+    const board = this.ctx.projects.board(project.id)
+    if (readyToRoute(board).length > 0) return undefined
+    const input = { project, settings: project.router?.settings, statuses: overview.statuses, now, board, promised: {} }
+    const allowed = Object.entries(overview.statuses).filter(([id]) => buildNodeExclusion(project, id) === undefined)
+    if (this.ctx.get('work')?.builderStatus().running) return undefined
+    // Builds anywhere on an allowed computer, remote ones included, mean the project is working.
+    if (allowed.some(([, status]) => status.working > 0 || status.queued > 0)) return undefined
+    if (!allowed.some(([id]) => buildAvailability(id, input).builders !== undefined)) return undefined
+    const capacity = allowed.filter(([, status]) => status.version === ROUTING_VERSION && now - status.at <= ROUTER_STATUS_MAX_AGE_MS)
+      .map(([id, status]) => ({ id, online: status.hold === undefined && !status.stopped && !status.updating,
+        used: status.working, allowed: status.limit, queued: status.queued }))
+    const idle = this.builderIdle(project, capacity)
+    if (idle === undefined || idle.waitingGroups.some(group => group.kind === 'running' || group.kind === 'queued')) return undefined
     const taskId = (idle as { blocker?: string }).blocker
     if (taskId === undefined) return undefined
-    const tasks = this.ctx.projects.board(project.id)
-    const waitingIds = new Set([...waitingFor(tasks)].filter(([, blockers]) => blockers.length > 0).map(([id]) => id))
-    const item = needsYou(project, tasks, this.messages(project.id), { publicReasons: true, waitingIds }).find(each => each.taskId === taskId)
-    return item === undefined ? undefined : { taskId, item }
+    const waitingIds = new Set([...waitingFor(board)].filter(([, blockers]) => blockers.length > 0).map(([id]) => id))
+    const item = needsYou(project, board, this.messages(project.id), { publicReasons: true, waitingIds }).find(each => each.taskId === taskId)
+    const step = this.decisions(project).items.find(each => each.taskId === taskId)?.personAction
+    if (item === undefined || step === undefined) return undefined
+    const dependents = item.waitingTasks ?? 0
+    const line = `${project.name} is idle waiting for your decision on ${item.code || item.name}: ${item.reason.replace(/ · [^·]*$/, '')}. `
+      + `Next: ${step} ${dependents} ${dependents === 1 ? 'task waits' : 'tasks wait'} for it.`
+    return { taskId, look, line }
   }
 
   private checkBoardCompletion(projectId: string, tasks: readonly Task[]): void {
@@ -3014,7 +3050,8 @@ export class SparkyDesk extends Service {
     const linked = this.ctx.nodes.list()
     const now = Date.now()
     const checkedItems: NewsItem[] = kept.flatMap(pending => {
-      const { key: _key, messageId, at, ...item } = pending
+      const { key: _key, messageId, at, beforePost, ...item } = pending
+      if (beforePost !== undefined && !beforePost()) return []
       if (item.what === 'needs-you' && messageId !== undefined) {
         const message = messages.find(each => each.id === messageId)
         if (message === undefined) return [{ ...item, line: 'I could not check whether this notice still applies.' }]
