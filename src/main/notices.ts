@@ -3,7 +3,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { join } from 'node:path'
-import type { CoordinationMessage, DiskAlert, Project, Task } from '../shared/contract'
+import type { ComputerVersion, CoordinationMessage, DiskAlert, Project, Task } from '../shared/contract'
 import { DEFAULT_NOTICE_PREFS, type NoticePrefs } from '../shared/notice-prefs'
 import { needsYou, waitingTasksLine } from '../shared/needs-you'
 import { isWorkRetryNotice, noticeLine, personApprovalLine, repairsToday, reviewExit } from '../shared/review-exits'
@@ -27,6 +27,11 @@ export interface Notice {
   body: string
   projectId: string
   reason?: string
+}
+
+export function updateNotice(computer: ComputerVersion): string | undefined {
+  if (!computer.keepLatest || !computer.updatingTo || computer.updateWaitReason === 'installing') return undefined
+  return computer.updateWaitReason === 'ready' ? 'An update is ready to install.' : 'An update is waiting.'
 }
 
 export function parseNoticeWebhookUrl(value: unknown): string | null {

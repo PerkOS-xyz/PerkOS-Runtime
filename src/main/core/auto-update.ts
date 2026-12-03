@@ -23,7 +23,7 @@ type UpdateRequest =
 
 export const VERIFIED_MAIN_MERGE = 'verified-main-merge'
 const fullOid = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
-const approvalNotice = 'This main commit needs your approval. Choose Update now to see the full commit SHA.'
+const approvalNotice = 'This main commit needs your approval. Choose Restart to update to see the full commit SHA.'
 
 /** Read the selected merger's own evidence for this repository and commit. */
 export function verifiedMergeTree(ctx: Pick<Context, 'projects' | 'oplog' | 'nodes'>, origin: string, commit: string, ownPeer: (id: string) => boolean): string | undefined {
@@ -98,7 +98,6 @@ export const runUpdateCommand = async (cwd: string, command: string, args: strin
 
 export const settleMs = 10 * 60_000
 const sparkyWaitLimitMs = 3 * 60_000
-const forcedGraceMs = 10 * 60_000
 const settleResetLimitMs = 15 * 60_000
 export const maxDelayMs = 45 * 60_000
 export const drainMs = 15 * 60_000
@@ -117,6 +116,8 @@ export interface UpdateRelaunch {
 type UpdateResult = { outcome: 'succeeded'; target: string } | { outcome: 'failed'; target: string; error: string }
 
 const UPDATE_RESULT_FILE = 'update-result.json'
+type PreparedUpdate = { before: string; target: string; temporary: string; folders: string[] }
+export type PendingUpdateWait = { before: string; since: number }
 
 /** Source updates wait for their batch before reserving the computer for activation. */
 export class AutoUpdate {
@@ -127,7 +128,7 @@ export class AutoUpdate {
   private installing = false
   private readonly batchMs: number
 
-  get draining(): boolean { return this.forcedAt !== undefined || this.takingGap }
+  get draining(): boolean { return this.takingGap }
   get takingGap(): boolean { return this.gapAt !== undefined }
   get applying(): boolean { return this.installing }
   constructor(private readonly options: {
@@ -136,10 +137,7 @@ export class AutoUpdate {
     maxDelayMs?: number
     drainMs?: number
     retryMs?: number
-    updateEvenWhenBusy?: boolean
-    lastTurnAt?: number
-    turnTaken?: (at: number) => void
-    drainForUpdate?: (pause: boolean) => string[]
+    updateWhenIdle?: boolean
     port: number
     recoveryLog: string
     root: string
@@ -157,6 +155,8 @@ export class AutoUpdate {
     blockingRuns?: () => string[]
     waitingSince?: Record<string, number>
     saveWaitingSince?: (waits: Record<string, number>) => void
+    pendingWait?: PendingUpdateWait
+    savePendingWait?: (pending: PendingUpdateWait) => void
     changed: () => void
     relaunch: (report: UpdateRelaunch) => void | Promise<void>
     backupDatabase?: (commit: string) => DatabaseBackup
@@ -166,9 +166,8 @@ export class AutoUpdate {
     const minutes = options.batchMinutes ?? defaultUpdateBatchMinutes
     this.batchMs = Number.isFinite(minutes) && minutes >= 0 && Number.isSafeInteger(minutes * 60_000)
       ? minutes * 60_000 : defaultUpdateBatchMinutes * 60_000
-    this.lastTurnAt = options.lastTurnAt ?? -Infinity
     for (const [target, since] of Object.entries(options.waitingSince ?? {})) if (Number.isFinite(since)) this.waitSince.set(target, since)
-    this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled, updateEvenWhenBusy: options.updateEvenWhenBusy !== false }
+    this.status = { version: options.version, updatesSupported: true, keepLatest: options.enabled, updateWhenIdle: options.updateWhenIdle === true }
     this.resultFile = join(dirname(options.recoveryLog), UPDATE_RESULT_FILE)
     try {
       const saved = readJson(this.resultFile, undefined) as Partial<UpdateResult> | undefined
@@ -209,15 +208,13 @@ export class AutoUpdate {
   get updating(): boolean {
     return this.installing || (this.wantsUpdate && this.drainingAt !== undefined)
   }
-  get holdingStarts(): boolean { return this.applying || this.takingGap || (this.status.keepLatest === true && this.forcedAt !== undefined) }
+  get holdingStarts(): boolean { return this.applying || this.takingGap }
 
   private target = ''
   private pendingSince = 0
-  private forcedAt?: number
+  private pendingWaitSince = 0
   private gapAt?: number
   private readonly heldMergeChecks = new Set<string>()
-  private readonly pausedCodes = new Set<string>()
-  private lastTurnAt: number
   private firstSeen = 0
   private lastSeen = 0
   private drainingAt?: number
@@ -228,6 +225,17 @@ export class AutoUpdate {
   private awaitingApproval = false
   private sparkyRestartAccepted = false
   private sparkyWaitUntil?: number
+  private preparing?: Promise<PreparedUpdate | undefined>
+  private prepared?: PreparedUpdate
+  private quitting = false
+
+  private get wantsRestart(): boolean {
+    return this.manual || this.oneShot || (this.status.keepLatest === true && this.status.updateWhenIdle === true)
+  }
+
+  private busy(): boolean {
+    return this.options.busy() || this.options.checkingMerges?.() === true
+  }
 
   private get wantsUpdate(): boolean {
     return this.status.keepLatest === true || this.oneShot
@@ -256,22 +264,22 @@ export class AutoUpdate {
 
   private syncWaitStatus(): boolean {
     const previous = this.status.updateWaitReason
-    if (this.forcedAt === undefined) delete this.status.updateForcedUntil
-    else this.status.updateForcedUntil = this.forcedAt + forcedGraceMs
-    if (!this.status.updatingTo || this.awaitingApproval) {
+    delete this.status.updatePlannedAt
+    if (!this.status.updatingTo) {
       delete this.status.updatePendingSince
       delete this.status.updateWaitReason
-      delete this.status.updatePlannedAt
     } else {
       const now = Date.now()
-      if (this.pendingSince) this.status.updatePendingSince = this.pendingSince
-      if (this.batchMs > 0 && !this.installing && !this.manual && this.drainingAt === undefined) {
+      if (this.target) this.status.updatePendingSince = this.pendingWaitSince
+      if (this.wantsRestart && !this.awaitingApproval && this.batchMs > 0 && !this.installing && !this.manual && this.drainingAt === undefined) {
         this.status.updatePlannedAt = Math.max(this.pendingSince + this.batchMs, this.retryAt)
-      } else delete this.status.updatePlannedAt
+      }
       const due = this.installing || this.drainingAt !== undefined || this.manual || this.retryAt > 0 || this.settled(now)
       if (this.installing) this.status.updateWaitReason = 'installing'
+      else if (this.awaitingApproval) this.status.updateWaitReason = 'approval'
+      else if (!this.wantsRestart) this.status.updateWaitReason = this.prepared ? 'ready' : this.failed?.target === this.target ? 'retry' : 'preparing'
       else if (due && this.waitForSparky()) this.status.updateWaitReason = 'sparky'
-      else if (this.drainingAt === undefined && now < this.retryAt && this.options.busy()) this.status.updateWaitReason = 'retry'
+      else if (this.drainingAt === undefined && now < this.retryAt && this.busy()) this.status.updateWaitReason = 'retry'
       else if (this.drainingAt === undefined && !this.manual && !this.settled(now)) this.status.updateWaitReason = 'settling'
       else if (this.takingGap && this.options.checkingMerges?.()) this.status.updateWaitReason = 'merge gap'
       else if (this.options.checkingMerges?.()) this.status.updateWaitReason = 'merge check'
@@ -293,10 +301,10 @@ export class AutoUpdate {
   holdForGap(): boolean {
     if (this.takingGap) return true
     const now = Date.now()
-    if (this.applying || !this.wantsUpdate || !this.status.updatingTo || this.status.updateBlocked || this.awaitingApproval
+    if (this.quitting || !this.wantsRestart || this.applying || !this.wantsUpdate || !this.status.updatingTo || this.status.updateBlocked || this.awaitingApproval
       || (this.failed?.target === this.target && now - this.failed.at < retryMs)
-      || this.forcedAt !== undefined || now < this.retryAt || !(this.manual || this.settled(now))
-      || (!(this.batchMs > 0 && !this.manual && this.status.updateEvenWhenBusy !== false) && !this.options.canTakeGap?.())
+      || now < this.retryAt || !(this.manual || this.settled(now))
+      || (!(this.batchMs > 0 && !this.manual) && !this.options.canTakeGap?.())
       || this.waitForSparky()) return false
     this.gapAt = now
     this.heldMergeChecks.clear()
@@ -319,11 +327,9 @@ export class AutoUpdate {
 
   private releaseDrain(): void {
     this.gapAt = undefined
-    this.forcedAt = undefined
     delete this.status.updateDraining
     delete this.status.mergeUpdateWaitSince
     this.heldMergeChecks.clear()
-    this.pausedCodes.clear()
     this.drainingAt = undefined
     this.drainLogged = false
     this.held.starts.clear()
@@ -331,9 +337,11 @@ export class AutoUpdate {
 
   setEnabled(enabled: boolean): void {
     this.status.keepLatest = enabled
+    if (!enabled && !this.oneShot) this.manual = false
     if (!enabled && !this.applying && !this.oneShot) {
       this.clearApprovalNotice()
       this.clearTarget()
+      void this.discardPrepared()
       this.releaseDrain()
       this.retryAt = 0
       this.manual = false
@@ -342,6 +350,23 @@ export class AutoUpdate {
       delete this.status.updatePending
     }
     this.publishStatus()
+  }
+
+  setUpdateWhenIdle(enabled: boolean): void {
+    this.status.updateWhenIdle = enabled
+    if (!this.wantsRestart && !this.applying) this.releaseDrain()
+    this.publishStatus()
+  }
+
+  beginQuit(): void { this.quitting = true }
+
+  async applyOnQuit(): Promise<void> {
+    this.beginQuit()
+    if (this.applying) await this.checking
+    await this.preparing
+    const prepared = this.prepared
+    if (prepared && prepared.target === this.fetchedTarget && this.status.keepLatest && !this.awaitingApproval && await this.activate(prepared, true)) return
+    await this.discardPrepared()
   }
 
   async updateNow(): Promise<void> {
@@ -366,7 +391,7 @@ export class AutoUpdate {
 
   private idleUpdateBlocker(): string | undefined {
     const checkingMerges = this.options.checkingMerges?.()
-    if (checkingMerges || this.options.busy()) {
+    if (this.busy()) {
       const runs = [...new Set(this.options.blockingRuns?.() ?? [])]
       return runs.length ? `Waiting for ${runs.join(', ')}.`
         : checkingMerges ? 'Waiting for a merge check.' : 'Waiting for current work to finish.'
@@ -402,11 +427,10 @@ export class AutoUpdate {
 
   /** Recheck after any in-flight look has finished reading the current work state. */
   async workFinished(mayCheck = () => true): Promise<void> {
-    const waiting = () => this.updating || (this.oneShot && !this.waitForSparky())
-      || (this.batchMs > 0 && this.wantsUpdate && this.status.updatingTo !== undefined && this.settled(Date.now()))
-    if (!waiting() || this.applying) return
+    const waiting = () => this.wantsRestart && this.wantsUpdate && this.status.updatingTo !== undefined
+    if (this.quitting || !waiting() || this.applying) return
     await this.checking
-    if (waiting() && !this.applying && mayCheck() && !this.options.busy()) await this.check(true)
+    if (waiting() && !this.applying && mayCheck() && !this.busy()) await this.check(true)
   }
 
   private clearTarget(): void {
@@ -440,7 +464,7 @@ export class AutoUpdate {
     this.options.log?.('update.check', result)
   }
 
-  /** Hold builders for a forced turn, reserved merge gap, or installation. */
+  /** Hold builders for a reserved merge gap or installation. */
   async beforeWork(): Promise<boolean> {
     if (this.applying) return true
     if (!this.status.keepLatest) return false
@@ -449,6 +473,7 @@ export class AutoUpdate {
   }
 
   async check(dispatch = false, forceFetch = false, requested = false, request?: UpdateRequest, confirmCommit?: (commit: string) => Promise<boolean>): Promise<void> {
+    if (this.quitting) return
     if (!requested && !this.updating && this.options.relaunched && Date.now() - this.started < 3 * 60_000) return
     if (this.checking) return this.checking
     this.checking = Promise.resolve().then(() => this.performCheck(dispatch, forceFetch, requested, request, confirmCommit)).finally(() => {
@@ -459,41 +484,28 @@ export class AutoUpdate {
   }
 
   private async performCheck(dispatch: boolean, forceFetch: boolean, requested: boolean, request?: UpdateRequest, confirmCommit?: (commit: string) => Promise<boolean>): Promise<void> {
-    if (this.running || (!dispatch && Date.now() - this.started < 120_000)) return
+    if (this.quitting || this.running || (!dispatch && Date.now() - this.started < 120_000)) return
     const answer = request?.idleOnly === true ? undefined : request?.answer
     const idleAnswer = request?.idleOnly === true ? request.answer : undefined
     const wantsUpdate = () => idleAnswer !== undefined || this.wantsUpdate
     const now = Date.now()
     const batchedDrain = this.batchMs > 0 && !this.manual
     const drainLimit = this.options.drainMs ?? (batchedDrain ? batchDrainMs : drainMs)
-    if (request === undefined && (batchedDrain || !this.takingGap) && this.drainingAt !== undefined && now - this.drainingAt >= drainLimit && this.options.busy()) {
+    if (request === undefined && (batchedDrain || !this.takingGap) && this.drainingAt !== undefined && now - this.drainingAt >= drainLimit && this.busy()) {
       this.deferUpdate()
       return
     }
     if (idleAnswer === undefined) this.holdForGap()
-    if (this.batchMs === 0 && request === undefined && !this.oneShot && this.target && !this.takingGap && !this.options.canTakeGap?.() && this.status.updateEvenWhenBusy !== false && this.forcedAt === undefined && now - this.pendingSince >= 40 * 60_000 && now - this.lastTurnAt >= 2 * 60 * 60_000 && !this.waitForSparky() && this.options.busy()) {
-      this.status.updateDraining = true
-      this.forcedAt = this.lastTurnAt = now
-      this.options.turnTaken?.(now)
-      this.drainingAt ??= now
-      delete this.status.updatePending
-      this.options.drainForUpdate?.(false)
-      this.publishStatus()
-    }
-    if (idleAnswer === undefined && this.forcedAt !== undefined && now - this.forcedAt >= forcedGraceMs) {
-      const codes = this.options.drainForUpdate?.(true) ?? []
-      for (const code of codes) this.pausedCodes.add(code)
-    }
     // A scheduled drain keeps its reserved target. A window approval or idle-only request checks upstream again.
     const fetchDue = idleAnswer !== undefined || confirmCommit !== undefined
       || (!(batchedDrain && this.drainingAt !== undefined) && (forceFetch || Date.now() - this.lastFetch >= 60_000))
     if (!fetchDue && this.awaitingApproval) return
     if (!fetchDue && this.failed?.target === this.fetchedTarget && now - this.failed.at < 30 * 60_000) return
-    if (!fetchDue && !this.status.updatingTo) return
+    if (!fetchDue && (!this.status.updatingTo || (!requested && !this.wantsRestart && (this.prepared || this.preparing)))) return
     if (!fetchDue && this.target) {
-      if (!requested && this.drainingAt !== undefined && this.options.busy() && this.drainLogged) return
+      if (!requested && this.drainingAt !== undefined && this.busy() && this.drainLogged) return
       if (this.drainingAt === undefined && !this.manual && !this.settled(now) && this.retryAt === 0) return
-      if (this.drainingAt === undefined && now < this.retryAt && this.options.busy() && !this.manual) return
+      if (this.drainingAt === undefined && now < this.retryAt && this.busy() && !this.manual) return
     }
     this.running = true
     const run = this.options.run ?? runUpdateCommand
@@ -502,9 +514,6 @@ export class AutoUpdate {
     let target = ''
     let ready = false
     let waiting = false
-    let waitedMs = 0
-    let temporary: string | undefined
-    let rollback: (() => Promise<void>) | undefined
     if (answer !== undefined) this.oneShot = true
     try {
       const blocked = !wantsUpdate() ? undefined : await git('branch', '--show-current') !== 'main' ? 'not on main' : await git('status', '--porcelain') !== '' ? 'uncommitted changes' : undefined
@@ -538,9 +547,13 @@ export class AutoUpdate {
         const reason = this.idleUpdateBlocker()
         if (reason !== undefined) { idleAnswer({ answer: 'busy', reason }); return }
       }
-      if (!wantsUpdate()) return
+      if (!wantsUpdate() || this.quitting) return
       if (idleAnswer === undefined && this.target !== target) this.manual = false
-      if (idleAnswer === undefined && this.failed?.target === target && Date.now() - this.failed.at < retryMs) return
+      if (this.prepared && this.prepared.target !== target) await this.discardPrepared()
+      if (!requested && this.failed?.target === target && Date.now() - this.failed.at < retryMs) {
+        waiting = true
+        return
+      }
       if (target === before) {
         this.logCheck({})
         this.clearApprovalNotice()
@@ -549,17 +562,37 @@ export class AutoUpdate {
         this.manual = false
         answer?.('up-to-date')
         idleAnswer?.({ answer: 'up-to-date' })
-        if (idleAnswer !== undefined) {
-          delete this.status.updatingTo
-          delete this.status.updatePending
-          this.releaseDrain()
-        }
+        delete this.status.updatingTo
+        delete this.status.updatePending
+        this.releaseDrain()
         return
       }
       if (target !== this.fetchedMain) throw new Error('Origin main changed during fetch or was not fetched.')
       stage = 'fast-forward pull'
       await git('merge-base', '--is-ancestor', before, target)
       if (!wantsUpdate()) return
+      if (idleAnswer === undefined && this.target !== target) {
+        const keepDeadline = this.drainingAt !== undefined || (this.target !== '' && this.settled(now))
+        if (!this.target) {
+          this.pendingSince = now
+          const commits = await git('log', '--first-parent', '--reverse', '--format=%ct', `${before}..${target}`)
+          if (!this.wantsUpdate) return
+          const oldest = Number(commits.split('\n')[0]) * 1000
+          this.firstSeen = oldest > 0 ? Math.min(oldest, now) : now
+          const saved = this.options.pendingWait
+          this.pendingWaitSince = Math.min(now, this.waitSince.get(target) ?? now,
+            saved?.before === before && Number.isFinite(saved.since) ? saved.since : now)
+          try { this.options.savePendingWait?.({ before, since: this.pendingWaitSince }) }
+          catch (error) { this.options.log?.('update.step_failed', { step: 'save pending update timing', reason: updateOutputTail(String(error)) }) }
+        }
+        this.target = target
+        // Keep following main after the reset window closes without moving the settle deadline.
+        if (!keepDeadline && now - this.pendingSince < settleResetLimitMs) this.lastSeen = now
+        if (!this.pendingLogged.has(target)) {
+          this.pendingLogged.add(target)
+          this.options.log?.('update.pending', { target, waitedMs: now - this.firstSeen, restarted: this.pendingLogged.size === 1 && this.firstSeen < this.started })
+        }
+      }
       stage = 'verify main commit'
       const tree = this.approvedCommit === target ? undefined : this.options.verifiedTree?.(target)
       if (this.approvedCommit !== target && (tree === undefined || tree !== await git('rev-parse', target + '^{tree}'))) {
@@ -567,7 +600,6 @@ export class AutoUpdate {
         if (!wantsUpdate()) return
         if (confirmed) this.approvedCommit = target
         else {
-          this.clearTarget()
           this.releaseDrain()
           this.retryAt = 0
           this.manual = false
@@ -576,7 +608,7 @@ export class AutoUpdate {
           this.awaitingApproval = true
           this.status.updatingTo = this.status.updateTarget
           this.status.updateError = approvalNotice
-          delete this.status.updatePending
+          this.status.updatePending = true
           this.logCheck({ target, reason: 'waiting for commit approval' })
           waiting = true
           return
@@ -594,35 +626,21 @@ export class AutoUpdate {
         this.status.updatingTo = target.slice(0, 7)
         delete this.status.updatePending
       } else {
-        if (this.target !== target) {
-          const keepDeadline = this.drainingAt !== undefined || (this.target !== '' && this.settled(now))
-          if (!this.target) {
-            this.pendingSince = now
-            const commits = await git('log', '--first-parent', '--reverse', '--format=%ct', `${before}..${target}`)
-            if (!this.wantsUpdate) return
-            const oldest = Number(commits.split('\n')[0]) * 1000
-            this.firstSeen = oldest > 0 ? Math.min(oldest, now) : now
-          }
-          this.target = target
-          // Keep following main after the reset window closes without moving the settle deadline.
-          if (!keepDeadline && now - this.pendingSince < settleResetLimitMs) this.lastSeen = now
-          if (!this.pendingLogged.has(target)) {
-            this.pendingLogged.add(target)
-            this.options.log?.('update.pending', { target, waitedMs: now - this.firstSeen, restarted: this.pendingLogged.size === 1 && this.firstSeen < this.started })
-          }
-        }
         this.status.updatingTo = target.slice(0, 7)
         if (requested || (this.oneShot && this.retryAt === 0)) this.manual = true
         this.holdForGap()
         const due = this.drainingAt !== undefined || this.manual || this.retryAt > 0 || this.settled(now)
         waiting = true
-        if (due && this.waitForSparky()) {
+        if (this.wantsRestart && due && this.waitForSparky()) {
           this.status.updatePending = true
           answer?.('after-runs')
+          if (!dispatch && !this.manual && !this.oneShot) void this.prepare(before, target)
           return
         }
-        if (this.drainingAt === undefined && due
-          && (this.manual || (this.batchMs === 0 && now >= this.retryAt) || !this.options.busy())) {
+        const busy = this.busy()
+        const mayDrainWhileBusy = this.status.updateWhenIdle === true || this.oneShot
+        if (this.wantsRestart && this.drainingAt === undefined && due
+          && (!busy || (mayDrainWhileBusy && (this.manual || (this.batchMs === 0 && now >= this.retryAt))))) {
           this.drainingAt = now
           delete this.status.updatePending
           this.publishStatus()
@@ -632,7 +650,6 @@ export class AutoUpdate {
           this.options.log?.('update.draining', { target, waitedMs: now - this.firstSeen })
         }
         this.status.updatePending = this.drainingAt === undefined ? true : undefined
-        const busy = this.options.busy()
         if (busy && !this.holdingStarts && !this.startsAllowedLogged) {
           this.startsAllowedLogged = true
           this.options.log?.('update.starts_allowed', { target, freeBuilders: this.options.freeBuilders?.() ?? 0 })
@@ -645,19 +662,67 @@ export class AutoUpdate {
         }
         if (this.drainingAt === undefined || busy) {
           answer?.('after-runs')
+          if (!this.oneShot && (!dispatch || this.status.updateWhenIdle !== true)) void this.prepare(before, target)
           return
         }
-      }
-      waitedMs = this.waitSince.has(target) ? Math.max(0, now - this.waitSince.get(target)!) : 0
-      if (this.forcedAt !== undefined) {
-        this.options.log?.('update.turn', { target, pendingMs: now - this.pendingSince, pausedCodes: [...this.pausedCodes] })
       }
       waiting = false
       this.installing = true
       this.publishStatus()
       answer?.('updating')
       idleAnswer?.({ answer: 'updating' })
-      stage = 'prepare build'
+      const prepared = await this.prepare(before, target)
+      if (prepared && !this.quitting && (idleAnswer !== undefined ? this.idleUpdateBlocker() === undefined : this.wantsRestart && !this.busy() && !this.waitForSparky())) {
+        ready = await this.activate(prepared, false, idleAnswer !== undefined)
+      } else if (prepared && !this.wantsUpdate) await this.discardPrepared()
+    } catch (error) {
+      const reason = updateOutputTail(String(error))
+      if (stage === 'fetch') this.logCheck({ reason: reason.replace(/\s+/g, ' ').trim().slice(0, 240) })
+      else this.options.log?.('update.step_failed', { step: stage, reason })
+      if (stage !== 'fetch' || wantsUpdate()) this.recordFailure(target, stage, error)
+    } finally {
+      if (!ready && !waiting && (idleAnswer === undefined || this.installing)) {
+        this.oneShot = false
+        this.sparkyRestartAccepted = false
+        if (this.prepared) this.status.updatePending = true
+        else if (!this.failed?.target) {
+          delete this.status.updatingTo
+          delete this.status.updatePending
+        }
+        this.releaseDrain()
+      }
+      this.installing = this.running = ready
+      this.publishStatus()
+    }
+  }
+
+  private async discardPrepared(): Promise<void> {
+    const prepared = this.prepared
+    this.prepared = undefined
+    if (prepared) await rm(prepared.temporary, { recursive: true, force: true }).catch(() => undefined)
+  }
+
+  private prepare(before: string, target: string): Promise<PreparedUpdate | undefined> {
+    if (this.preparing) return this.preparing.then(result => {
+      if (result?.target === target && result.before === before) return result
+      if (!this.quitting && this.fetchedTarget === target && this.failed?.target !== target) return this.prepare(before, target)
+    })
+    if (this.prepared?.target === target && this.prepared.before === before) return Promise.resolve(this.prepared)
+    this.preparing = this.buildUpdate(before, target).finally(() => {
+      this.preparing = undefined
+      this.publishStatus()
+    })
+    return this.preparing
+  }
+
+  private async buildUpdate(before: string, target: string): Promise<PreparedUpdate | undefined> {
+    const run = this.options.run ?? runUpdateCommand
+    const git = (...args: string[]): Promise<string> => run(this.options.root, 'git', args)
+    let stage = 'prepare build'
+    let temporary: string | undefined
+    let prepared: PreparedUpdate | undefined
+    try {
+      await this.discardPrepared()
       temporary = await makeTempOnDiskOf(this.options.root, 'perkos-update-')
       const checkout = join(temporary, 'checkout')
       await git('worktree', 'add', '--detach', checkout, before)
@@ -685,9 +750,37 @@ export class AutoUpdate {
       await run(checkout, 'npm', ['run', 'build'])
       stage = 'verify dependencies'
       await run(checkout, 'node', ['-e', `const fs = require('node:fs'); const path = require('node:path'); const binary = fs.readFileSync('node_modules/electron/path.txt', 'utf8').trim(); const executable = path.join('node_modules/electron/dist', binary); if (!binary || !fs.statSync(executable).isFile()) throw Error('Electron binary missing'); fs.accessSync(executable, fs.constants.X_OK); require('node-pty'); require('koffi');`])
-      stage = 'activate checkout'
+      const folders = changedLock ? ['node_modules', 'out'] : ['out']
+      for (const folder of folders) await rename(join(checkout, folder), join(temporary, 'prepared-' + folder))
+      prepared = { before, target, temporary, folders }
+    } catch (error) {
+      this.options.log?.('update.step_failed', { step: stage, reason: updateOutputTail(String(error)) })
+      if (this.fetchedTarget === target) this.recordFailure(target, stage, error)
+      return
+    } finally {
+      if (temporary) {
+        await git('worktree', 'remove', '--force', join(temporary, 'checkout')).catch(() => undefined)
+        if (!prepared) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
+      }
+    }
+    if ((!this.wantsUpdate && !this.installing) || this.fetchedTarget !== target) {
+      await rm(prepared.temporary, { recursive: true, force: true }).catch(() => undefined)
+      return
+    }
+    this.failed = undefined
+    return this.prepared = prepared
+  }
+
+  private async activate(prepared: PreparedUpdate, onQuit: boolean, idleOnly = false): Promise<boolean> {
+    const { before, target, temporary, folders } = prepared
+    const run = this.options.run ?? runUpdateCommand
+    const git = (...args: string[]): Promise<string> => run(this.options.root, 'git', args)
+    const canRestart = () => !this.quitting && (idleOnly ? this.idleUpdateBlocker() === undefined : this.wantsRestart && !this.busy() && !this.waitForSparky())
+    let stage = 'activate checkout'
+    let rollback: (() => Promise<void>) | undefined
+    try {
       if (await git('branch', '--show-current') !== 'main' || await git('status', '--porcelain') !== '' || await git('rev-parse', 'HEAD') !== before
-        || (idleAnswer === undefined ? this.options.busy() || this.waitForSparky() : this.idleUpdateBlocker() !== undefined)) return
+        || (!onQuit && !canRestart())) return false
       stage = 'back up database'
       const database = this.options.backupDatabase?.(before)
       stage = 'activate checkout'
@@ -695,10 +788,10 @@ export class AutoUpdate {
       stage = 'activate build'
       const swapped: string[] = []
       try {
-        for (const folder of changedLock ? ['node_modules', 'out'] : ['out']) {
+        for (const folder of folders) {
           await rename(join(this.options.root, folder), join(temporary, folder))
           swapped.push(folder)
-          await rename(join(checkout, folder), join(this.options.root, folder))
+          await rename(join(temporary, 'prepared-' + folder), join(this.options.root, folder))
         }
       } catch (error) {
         for (const folder of swapped.reverse()) {
@@ -711,83 +804,50 @@ export class AutoUpdate {
       rollback = async () => {
         for (const folder of [...swapped].reverse()) {
           await rm(join(this.options.root, folder), { recursive: true, force: true })
-          await rename(join(temporary!, folder), join(this.options.root, folder))
+          await rename(join(temporary, folder), join(this.options.root, folder))
         }
         await git('reset', '--hard', before)
       }
       stage = 'start recovery watchdog'
       const watchdog = join(temporary, 'watchdog.cjs')
-      await writeFile(watchdog, recoveryScript({ root: this.options.root, temporary, before, target, port: this.options.port, parent: process.pid, folders: swapped, logFile: this.options.recoveryLog, database }))
+      await writeFile(watchdog, recoveryScript({ root: this.options.root, temporary, before, target, port: this.options.port, parent: process.pid, folders: swapped, logFile: this.options.recoveryLog, database, waitForLaunch: onQuit }))
       await run(this.options.root, 'node', ['-e', `const child = require('node:child_process').spawn(process.execPath, [${JSON.stringify(watchdog)}], { detached: true, stdio: 'ignore', env: process.env }); child.once('error', e => { throw e }); child.once('spawn', () => child.unref());`])
       stage = 'relaunch'
-      ready = true
+      // Work can start during the filesystem operations. Check again before restarting.
+      while (!onQuit && !idleOnly && !this.quitting && this.wantsRestart && !canRestart()) {
+        if (this.syncWaitStatus()) this.options.changed()
+        await new Promise<void>(resolve => setTimeout(resolve, 1_000))
+      }
+      if (!onQuit && !canRestart()) {
+        if (!this.quitting) { await rollback(); await this.discardPrepared(); return false }
+        // A person already chose Quit. Wait for their next launch before starting the recovery timer.
+        await writeFile(join(temporary, 'wait-for-launch'), '')
+      }
+      if (this.gapAt !== undefined) this.options.log?.('update.took_gap', {
+        target, heldMergeChecks: this.heldMergeChecks.size, heldReviews: this.held.reviews.size,
+        heldMs: Date.now() - this.gapAt,
+      })
+      this.saveResult({ outcome: 'succeeded', target })
+      if (!onQuit && !this.quitting) await this.options.relaunch({
+        target, waitedMs: Math.max(0, Date.now() - (this.waitSince.get(target) ?? Date.now())),
+        heldStarts: this.held.starts.size, heldReviews: this.held.reviews.size, beganStarts: 0,
+      })
+      this.prepared = undefined
+      return true
     } catch (error) {
       await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: updateOutputTail(String(rollbackError)) }))
-      const reason = updateOutputTail(String(error))
-      if (stage === 'fetch') this.logCheck({ reason: reason.replace(/\s+/g, ' ').trim().slice(0, 240) })
-      else this.options.log?.('update.step_failed', { step: stage, reason })
-      if (stage === 'fetch' && !wantsUpdate()) return
+      await this.discardPrepared()
+      this.options.log?.('update.step_failed', { step: stage, reason: updateOutputTail(String(error)) })
       this.recordFailure(target, stage, error)
-    } finally {
-      if (temporary) {
-        // Silent: tidying the temporary checkout is best effort; it is in a temporary folder and the outcome is already said.
-        await git('worktree', 'remove', '--force', join(temporary, 'checkout')).catch(() => undefined)
-        // No prune: the app's checkout may share its registry with task checkouts on an unplugged work-folder disk.
-        if (!ready) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
-      }
-      if (!ready && !waiting && (idleAnswer === undefined || this.installing)) {
-        this.oneShot = false
-        this.sparkyRestartAccepted = false
-        delete this.status.updatingTo
-        delete this.status.updatePending
-        this.releaseDrain()
-      }
-      this.installing = this.running = ready
-      // Publish checkout blocks and their clearance even if the check returns early.
-      this.publishStatus()
-    }
-    if (ready) {
-      try {
-        if (idleAnswer !== undefined) {
-          const reason = this.idleUpdateBlocker()
-          if (reason !== undefined) throw new Error(reason)
-        }
-        // Activation and watchdog startup yield to new typing and chat requests.
-        while (idleAnswer === undefined && (this.waitForSparky() || this.options.busy())) {
-          if (this.syncWaitStatus()) this.options.changed()
-          await new Promise<void>(resolve => setTimeout(resolve, 1_000))
-        }
-        if (this.gapAt !== undefined) this.options.log?.('update.took_gap', {
-          target, heldMergeChecks: this.heldMergeChecks.size, heldReviews: this.held.reviews.size,
-          heldMs: Date.now() - this.gapAt,
-        })
-        // The relaunch can exit this process before it returns. The watchdog records a failure if the new app cannot start.
-        this.saveResult({ outcome: 'succeeded', target })
-        await this.options.relaunch({
-          target, waitedMs, heldStarts: this.held.starts.size, heldReviews: this.held.reviews.size, beganStarts: 0,
-        })
-      } catch (error) {
-        await rollback?.().catch(rollbackError => this.options.log?.('update.step_failed', { step: 'rollback', reason: updateOutputTail(String(rollbackError)) }))
-        // Silent: tidying the temporary folder is best effort; the failed relaunch is said just below.
-        if (temporary) await rm(temporary, { recursive: true, force: true }).catch(() => undefined)
-        this.options.log?.('update.step_failed', { step: 'relaunch', reason: updateOutputTail(String(error)) })
-        this.oneShot = false
-        this.sparkyRestartAccepted = false
-        this.installing = this.running = false
-        delete this.status.updatingTo
-        delete this.status.updatePending
-        this.releaseDrain()
-        this.recordFailure(target, 'relaunch', error)
-      }
-      this.publishStatus()
+      return false
     }
   }
 }
 
 /** Runs outside Electron so quitting or a broken new binary cannot stop recovery. */
-export function recoveryScript(config: { root: string; temporary: string; before: string; target?: string; port: number; parent: number; folders: string[]; logFile: string; database?: DatabaseBackup }): string {
+export function recoveryScript(config: { root: string; temporary: string; before: string; target?: string; port: number; parent: number; folders: string[]; logFile: string; database?: DatabaseBackup; waitForLaunch?: boolean }): string {
   return `
-const { root, temporary, before, target, port, parent, folders, logFile, database } = ${JSON.stringify(config)};
+const { root, temporary, before, target, port, parent, folders, logFile, database, waitForLaunch } = ${JSON.stringify(config)};
 const fs = require('node:fs/promises');
 const { dirname, join } = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
@@ -799,6 +859,16 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     try { process.kill(parent, 0); } catch { break; }
     await sleep(250);
   }
+  const dataDir = dirname(logFile);
+  const lockFile = join(dataDir, 'runtime.pid');
+  if (waitForLaunch || await fs.stat(join(temporary, 'wait-for-launch')).then(() => true, () => false)) {
+    while (true) {
+      try { await fs.access(temporary); } catch { return; }
+      const pid = await fs.readFile(lockFile, 'utf8').catch(() => '');
+      if (/^\\d+$/.test(pid) && Number(pid) !== parent) break;
+      await sleep(1000);
+    }
+  }
   const deadline = Date.now() + 90000;
   while (Date.now() < deadline) {
     try {
@@ -809,8 +879,6 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     await sleep(1000);
   }
   // Hold the same lock as the app while changing its checkout and database.
-  const dataDir = dirname(logFile);
-  const lockFile = join(dataDir, 'runtime.pid');
   try {
     const pid = Number(await fs.readFile(lockFile, 'utf8'));
     if (!Number.isSafeInteger(pid) || pid <= 0) return;

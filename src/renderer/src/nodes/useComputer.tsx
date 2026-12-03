@@ -1,7 +1,7 @@
 import { SettingRow, SettingSwitch } from '../settings/SettingControls'
 import { useEffect, useState } from 'react'
 import { buildNumber, buildStatus, computerUpdateLine, formatBuildVersion, latestKnownBuild } from '../../../shared/build-version'
-import { LocalUpdate } from './LocalUpdate'
+import { IdleUpdateSetting, LocalUpdate, updateWhenIdle } from './LocalUpdate'
 import type { ComputerVersion } from '../../../shared/contract'
 
 export function computerLabel(name: string, computer: ComputerVersion): string {
@@ -24,8 +24,7 @@ export function useComputer() {
 }
 
 const latestVersion = 'Keep this computer on the latest version'
-const updateWhenBusy = 'Update even when busy'
-export const computerUpdateNames = [latestVersion, updateWhenBusy] as const
+export const computerUpdateNames = [latestVersion, updateWhenIdle] as const
 
 export function ComputerUpdateSetting({ nodes }: { nodes: readonly ComputerVersion[] }) {
   const computer = useComputer()
@@ -42,20 +41,18 @@ export function ComputerUpdateSetting({ nodes }: { nodes: readonly ComputerVersi
         <div className="settings-update-status">
           <strong>{installedBuild === undefined ? 'Version unknown' : 'Installed version ' + formatBuildVersion(computer.version)}</strong>
           <p className="hint">{behindMain ? status + ' main' : status}</p>
-          <LocalUpdate computer={computer} showAction={installedBuild === undefined || behindMain} />
+          <LocalUpdate computer={computer} />
         </div>
       </div>
       {computer.updatesSupported && <>
-        <SettingRow label={latestVersion} help="Install available updates automatically.">
+        <SettingRow label={latestVersion} help="Prepare available updates in the background.">
           <SettingSwitch label={latestVersion} checked={computer.keepLatest === true} onChange={on => {
             void window.perkos.nodes.keepLatest(on).catch(failure => setError(String(failure)))
           }} />
         </SettingRow>
-        <SettingRow label={updateWhenBusy} help="Allow updates while the computer is working.">
-          <SettingSwitch label={updateWhenBusy} checked={computer.updateEvenWhenBusy !== false} onChange={on => {
-            void window.perkos.nodes.updateEvenWhenBusy(on).catch(failure => setError(String(failure)))
-          }} />
-        </SettingRow>
+        <IdleUpdateSetting computer={computer} onChange={on => {
+          void window.perkos.nodes.updateEvenWhenBusy(on).catch(failure => setError(String(failure)))
+        }} />
       </>}
       {error && <p className="hint" role="alert">{error}</p>}
     </section>

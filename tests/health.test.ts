@@ -1295,6 +1295,33 @@ it('reports each computer and what kept failing on it, what still happens first'
   expect((await ctx.health.report()).problems).toEqual([expect.objectContaining({ over: true })])
 })
 
+it('reports why updates are overdue or turned off while main is ahead', async () => {
+  const { ctx } = await machine({ everyMs: 0 })
+  const { project: made } = project(ctx)
+  const self = ctx.nodes.rename('Laptop')
+  const now = Date.now()
+  const pending = { version: '0.0.1028', keepLatest: true, latestBuild: 1029, updatingTo: 'abcdef0',
+    updateWaitReason: 'ready' as const, updatePendingSince: now - 86_400_000 }
+  ctx.nodes.version = pending
+  const studio: NodeView = { id: 'studio', name: 'Studio', url: '', state: 'offline', linkedAt: 0, queued: [], version: '0.0.1028', keepLatest: false }
+  const nodes = vi.spyOn(ctx.nodes, 'list').mockReturnValue([studio])
+
+  await ctx.health.watchComputers(now)
+  expect((await ctx.health.report(now)).problems).toEqual([
+    expect.objectContaining({ nodeId: studio.id, text: 'Studio is behind main because updates are turned off.', over: false }),
+  ])
+  await ctx.health.watchComputers(now + 1)
+  expect((await ctx.health.report(now + 1)).problems).toContainEqual(expect.objectContaining({
+    nodeId: self.id, text: 'Laptop has had an update waiting for more than a day. Ready to restart.', over: false,
+  }))
+  expect(questions(ctx, made.id)).toHaveLength(2)
+
+  ctx.nodes.version = { version: '0.0.1029', latestBuild: 1029, keepLatest: true }
+  nodes.mockReturnValue([{ ...studio, version: '0.0.1029' }])
+  await ctx.health.watchComputers(now + 2)
+  expect((await ctx.health.report(now + 2)).problems.every(problem => problem.over)).toBe(true)
+})
+
 it('shows the failed update output and each computer’s last update result in Health', async () => {
   const { ctx } = await machine({ everyMs: 0 })
   const { project: made } = project(ctx)

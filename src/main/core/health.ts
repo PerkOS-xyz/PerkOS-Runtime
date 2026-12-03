@@ -17,7 +17,7 @@ import { appendFileSync, mkdirSync, readFileSync } from 'node:fs'
 import { readdir, realpath, stat } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { createHash } from 'node:crypto'
-import type { BoardPass, PassWrite } from './projects'
+import type { BoardPass } from './projects'
 import { agentWorkRoot, folderContains } from './git'
 import { setTimeout as delay } from 'node:timers/promises'
 import { type Context, Service } from '@deepseek-ai/cordis'
@@ -25,11 +25,11 @@ import { watchdogEnabled, setWatchdogEnabled } from '../watchdog'
 import { isJournalEvent } from '../../shared/journal-events'
 import { ERROR_EVENT } from '../../shared/error-codes'
 import type { ComputerVersion, CoordinationAction, DiskAlert, HealthComputer, HealthCrash, HealthDay, HealthError, HealthProblem, HealthReport, NodeDiskReading, NodeView, Project, Task } from '../../shared/contract'
-import { formatBuildVersion } from '../../shared/build-version'
+import { buildNumber, formatBuildVersion, latestKnownBuild, updateWaitLine } from '../../shared/build-version'
 import { proposeReviewer } from '../../shared/propose-reviewer'
 import { reviewBusiness, supportsReview, waitingForReviewer } from '../../shared/review'
 import { reviewExit } from '../../shared/review-exits'
-import { AppMemoryWatch, computerProblems, cpuWindow, diskAlert, type WatchedComputer } from '../../shared/computer-watch'
+import { AppMemoryWatch, computerProblems, cpuWindow, diskAlert } from '../../shared/computer-watch'
 import { sparkyChatId } from '../../shared/chats'
 import { electRouter, hasFreshRouterStatus, routerPredecessors, type RouterStatus } from '../../shared/routing'
 import { BY_ITSELF } from '../../shared/initiator'
@@ -74,7 +74,19 @@ export interface HealthConfig {
 }
 
 const RECORD = 'health'
-const COMPUTER_WARNINGS = new Set(['update-failed', 'low-disk', 'app-memory'])
+const COMPUTER_WARNINGS = new Set(['update-failed', 'update-off', 'update-overdue', 'low-disk', 'app-memory'])
+
+function updateProblem(computer: ComputerVersion & { name: string }, latest: number, newer: boolean, now: number) {
+  const installed = buildNumber(computer.version)
+  if (computer.keepLatest === false && (newer || (installed !== undefined && installed < latest))) {
+    return { rule: 'update-off', text: `${computer.name} is behind main because updates are turned off.` }
+  }
+  if (computer.updatingTo && computer.updatePendingSince !== undefined && now - computer.updatePendingSince > 86_400_000) {
+    const reason = (computer.updateWaitReason === 'retry' ? computer.updateError?.split('\n', 1)[0] : undefined)
+      ?? updateWaitLine({ ...computer, updatePendingSince: undefined, updatePlannedAt: undefined }, now) ?? 'Waiting to restart'
+    return { rule: 'update-overdue', text: `${computer.name} has had an update waiting for more than a day. ${reason.replace(/\.$/, '')}.` }
+  }
+}
 const ROUTER_OFFLINE = 'router-offline'
 const ROUTER_TAKEOVER = 'router-takeover'
 export const ROUTER_TAKEOVER_NOTICE_PREFIX = `${ROUTER_TAKEOVER}:`
@@ -270,7 +282,6 @@ export class Health extends Service {
   /** Since when this computer has been watching: a quiet shorter than one window proves nothing. */
   private since = Date.now()
   private restored?: LogEntry
-  private behindSince?: number
   private readonly answering = new Map<string, number>()
   private readonly routerAnswers = new Map<string, { since: number; lastAnsweredAt?: number }>()
   private readonly appMemory = new AppMemoryWatch()
@@ -363,26 +374,13 @@ export class Health extends Service {
 
   private async checkComputers(now: number): Promise<void> {
     const snapshot = this.ctx.projects.boardSnapshot()
-    const writes: PassWrite[] = []
     const over = (rule: string, cause: string, nodeId?: string, answer?: string) => this.over(rule, cause, nodeId, answer, snapshot)
     this.watchReviewers(now, snapshot)
     const self = cleanUpdateError(this.ctx.nodes.self())
     const nodes = this.ctx.nodes.list().map(cleanUpdateError)
     const entries = [...snapshot.values()]
-    const projects = entries.map(({ project }) => project)
     const boards = entries.map(({ tasks }) => tasks)
     const newer = nodes.some(node => Date.parse(node.versionDate ?? '') > Date.parse(self.versionDate ?? ''))
-    if (newer) {
-      const saved = projects.flatMap(project => this.ctx.oplog.list(projectScope(project.id), 'computer-watch')).find(record => record.id === self.id)?.fields['behindSince']
-      this.behindSince ??= typeof saved === 'number' ? saved : now
-    } else this.behindSince = undefined
-    for (const project of projects) {
-      const scope = projectScope(project.id)
-      const before = this.ctx.oplog.get(scope, 'computer-watch', self.id)
-      if (before?.['behindSince'] !== (this.behindSince ?? null)) {
-        writes.push({ scope, entity: 'computer-watch', id: self.id, fields: { behindSince: this.behindSince ?? null } })
-      }
-    }
     const samples: Record<string, NodeLoadSample[]> = { [self.id]: this.ctx.get('nodeLoad')?.read().series ?? [] }
     const memory = this.appMemory.read(now)
     const [, , view] = await Promise.all([
@@ -393,9 +391,9 @@ export class Health extends Service {
       })),
       memory.warnings.length === 0 ? undefined : this.readMemoryView(),
     ])
-    const watched: WatchedComputer = { ...self, ...(this.behindSince === undefined ? {} : { behindSince: this.behindSince }) }
     const computers = [self, ...nodes]
-    for (const problem of computerProblems(watched, nodes, boards, samples, now, memory.warnings, view)) {
+    for (const problem of computerProblems(self, nodes, boards, samples, now, memory.warnings, view)) {
+      if (problem.kind === 'behind' && problem.cause === 'off') continue
       let text = problem.text
       if (problem.kind === 'update-failed') {
         const output = computers.find(node => node.id === problem.nodeId)?.updateError?.split('\n').slice(1).join('\n')
@@ -413,14 +411,23 @@ export class Health extends Service {
       if (now - this.answering.get(node.id)! >= 5 * 60_000) over('offline', `${node.id}:offline`, node.id)
     }
     over('behind', `${self.id}:failed`)
-    if (!newer) for (const cause of ['off', 'blocked', 'overdue']) over('behind', `${self.id}:${cause}`)
+    for (const cause of ['off', 'overdue']) over('behind', `${self.id}:${cause}`)
+    if (!newer || !self.updateBlocked) over('behind', `${self.id}:blocked`)
     const linked = new Set(this.ctx.nodes.list().map(node => node.id))
     let removedDisk = false
     for (const id of this.disks.keys()) {
       if (id !== self.id && !linked.has(id)) removedDisk = this.disks.delete(id) || removedDisk
     }
     if (removedDisk) this.ctx.emit('health/disk', this.diskAlerts())
+    const latest = latestKnownBuild(computers)
     for (const node of [{ ...self, state: 'online' }, ...nodes]) {
+      const pending = updateProblem(node, latest, node.id === self.id && newer, now)
+      if (pending) this.tellOnce(pending.rule, node.id, pending.text,
+        pending.rule === 'update-off' && node.id === self.id ? { kind: 'keep-latest', label: 'Keep it updated', nodeId: self.id } : undefined,
+        node.id, undefined, snapshot)
+      for (const rule of ['update-off', 'update-overdue']) {
+        if (pending?.rule !== rule) over(rule, node.id, node.id)
+      }
       if (!node.updateError && node.state === 'online') {
         over('update-failed', `${node.id}:update-failed`, node.id, 'The update failure cleared.')
       }
@@ -432,7 +439,6 @@ export class Health extends Service {
       }
       if (cpuWindow(series, now, 5, cpu => cpu < 50)) over('busy', `${node.id}:busy`, node.id)
     }
-    this.ctx.projects.writePass(writes)
   }
 
   private async readMemoryView(): Promise<string | undefined> {
@@ -818,6 +824,7 @@ export class Health extends Service {
   async report(now = Date.now()): Promise<HealthReport> {
     await this.ready
     const self = this.ctx.nodes.self()
+    const nodes = this.ctx.nodes.list()
     const roster = this.ctx.get('roster')?.list() ?? []
     const crew = (nodeId: string): Pick<HealthComputer, 'agents' | 'reviewers'> => {
       const agents = roster.find(node => node.nodeId === nodeId)?.agents ?? []
@@ -833,7 +840,7 @@ export class Health extends Service {
     }
     const computers: HealthComputer[] = [
       { nodeId: self.id, name: self.name, local: true, online: true, ...version(self), ...crew(self.id) },
-      ...this.ctx.nodes.list().map(node => ({ nodeId: node.id, name: node.name, local: false, online: node.state === 'online', ...version(node), ...(node.problem === undefined ? {} : { problem: node.problem }), ...crew(node.id) })),
+      ...nodes.map(node => ({ nodeId: node.id, name: node.name, local: false, online: node.state === 'online', ...version(node), ...(node.problem === undefined ? {} : { problem: node.problem }), ...crew(node.id) })),
     ]
     const problems = new Map<string, HealthProblem>()
     const told = new Set<string>()
@@ -864,6 +871,17 @@ export class Health extends Service {
         before.over = before.over && over
         told.add(`${key}\0${version}`)
       }
+    }
+    const latest = latestKnownBuild([self, ...nodes])
+    for (const node of [self, ...nodes]) {
+      const newer = node.id === self.id && nodes.some(peer => Date.parse(peer.versionDate ?? '') > Date.parse(self.versionDate ?? ''))
+      const pending = updateProblem(cleanUpdateError(node), latest, newer, now)
+      if (pending === undefined) continue
+      const key = `${node.id}\0${pending.rule}\0${node.id}`
+      if (!problems.has(key)) problems.set(key, {
+        id: `${pending.rule}:${node.id}`, nodeId: node.id, computer: node.name, text: pending.text, fix: '',
+        at: node.updatePendingSince ?? now, times: 1, over: false, projects: [], version: node.version ?? 'unknown',
+      })
     }
     const storage = await this.ctx.get('work')?.workFolder?.status()
     if (storage) {

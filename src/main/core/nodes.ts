@@ -13,7 +13,7 @@
  * agents and chats still show while it is unreachable.
  */
 import type { BoardSnapshot } from '../../shared/board-events'
-import { runUpdateCommand, type AutoUpdate } from './auto-update'
+import { runUpdateCommand, type AutoUpdate, type PendingUpdateWait } from './auto-update'
 import { randomBytes, randomUUID } from 'node:crypto'
 import { setTimeout as delay } from 'node:timers/promises'
 import { mkdirSync, renameSync, rmSync } from 'node:fs'
@@ -45,6 +45,7 @@ import { isSharedScope } from './oplog-sync'
 import { PeerLinkJournal } from './peer-link-journal'
 import { timed } from './perf'
 import { readJson, writeJson } from './store'
+import { updateNotice } from '../notices'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -344,7 +345,7 @@ export class Nodes extends Service {
   }
 
   private publishComputer(): void {
-    const computer = { ...this.version, ...this.keyView(), missingOwnedLinks: this.missingOwnedLinks }
+    const computer = { ...this.version, ...this.keyView(), updateNotice: updateNotice(this.version), missingOwnedLinks: this.missingOwnedLinks }
     this.ctx.emit('nodes/version', computer)
   }
 
@@ -406,16 +407,16 @@ export class Nodes extends Service {
 
   updateOrigin = ''
 
-  saveUpdateSettings(patch: { enabled?: boolean; updateEvenWhenBusy?: boolean; lastTurnAt?: number; waitingSince?: Record<string, number> }): void {
+  saveUpdateSettings(patch: { enabled?: boolean; updateWhenIdle?: boolean; waitingSince?: Record<string, number>; pendingWait?: PendingUpdateWait }): void {
     const file = join(this.config.dataDir, 'auto-update.json')
     writeJson(file, { ...(readJson(file, {}) as Record<string, unknown>), ...patch })
   }
 
   updateEvenWhenBusy(enabled: boolean): void {
     if (!this.updater) throw new Error('Updates require a source checkout.')
-    this.saveUpdateSettings({ updateEvenWhenBusy: enabled })
-    this.updater.status.updateEvenWhenBusy = enabled
-    this.publishVersion()
+    this.saveUpdateSettings({ updateWhenIdle: enabled })
+    this.updater.setUpdateWhenIdle(enabled)
+    if (enabled && this.ctx.get('brakes')?.stopped !== true) void this.updater.check(true)
   }
 
   keepLatest(enabled: boolean): void {
@@ -548,7 +549,7 @@ export class Nodes extends Service {
 
   /** @returns this computer, as linked computers know it. */
   self(): { id: string; name: string; missingOwnedLinks?: OwnedPair[] } & ComputerVersion {
-    return { ...this.identity, ...this.version, ...this.keyView(), largeReviewDiffs: true, updateRequestsSupported: true,
+    return { ...this.identity, ...this.version, ...this.keyView(), updateNotice: updateNotice(this.version), largeReviewDiffs: true, updateRequestsSupported: true,
       ...(this.missingOwnedLinks.length === 0 ? {} : { missingOwnedLinks: this.missingOwnedLinks }) }
   }
 

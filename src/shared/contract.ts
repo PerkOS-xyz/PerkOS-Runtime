@@ -1946,6 +1946,8 @@ export interface ComputerVersion {
   updatesSupported?: boolean
   updateRequestsSupported?: true
   updateEvenWhenBusy?: boolean
+  updateWhenIdle?: boolean
+  updateNotice?: string
   keepLatest?: boolean
   updateDraining?: boolean
   updatePending?: boolean
@@ -1953,7 +1955,7 @@ export interface ComputerVersion {
   updatePendingSince?: number
   updatePlannedAt?: number
   mergeUpdateWaitSince?: number
-  updateWaitReason?: 'settling' | 'merge check' | 'merge gap' | 'current work' | 'sparky' | 'retry' | 'installing'
+  updateWaitReason?: 'settling' | 'merge check' | 'merge gap' | 'current work' | 'sparky' | 'retry' | 'installing' | 'preparing' | 'ready' | 'approval'
   updatingTo?: string
   updateError?: string
 }
@@ -2703,6 +2705,7 @@ export interface PerkosApi {
     updateNow(): Promise<void>
     updateAll(): Promise<ComputerUpdateAnswer[]>
     updateComputer(nodeId: string): Promise<IdleUpdateAnswer>
+    /** Desktop call retained under its original name. Saves the idle-only restart preference. */
     updateEvenWhenBusy(enabled: boolean): Promise<void>
     keepLatest(enabled: boolean): Promise<void>
     builderStatus(): Promise<BuilderStatus>

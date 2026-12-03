@@ -28,7 +28,7 @@ const updateComputer = async patch => {
   listener?.({ type: 'computer', computer })
 }
 const keepLatest = vi.fn(on => updateComputer({ keepLatest: on }))
-const updateEvenWhenBusy = vi.fn(on => updateComputer({ updateEvenWhenBusy: on }))
+const updateEvenWhenBusy = vi.fn(on => updateComputer({ updateWhenIdle: on }))
 const reopenGeneral = async () => {
   act(() => root.unmount())
   root = createRoot(container)
@@ -76,23 +76,23 @@ afterEach(() => { act(() => root.unmount()); container.remove(); delete window.r
 it('shows three General cards with shared controls and saves and reloads both update options', async () => {
   await settings('computer')
   const latest = 'Keep this computer on the latest version'
-  const busy = 'Update even when busy'
+  const idle = 'Restart automatically when idle'
   expect(control(latest)).toBeNull()
-  expect(control(busy)).toBeNull()
+  expect(control(idle)).toBeNull()
   await settings('general')
   expect(headings()).toEqual(['Notifications', 'Daily summary', 'Updates'])
   expect(container.querySelector('select, input[type="checkbox"]')).toBeNull()
-  for (const label of [latest, busy]) {
+  for (const label of [latest, idle]) {
     expect(control(label).getAttribute('role')).toBe('switch')
-    expect(control(label).textContent).toBe('On')
+    expect(control(label).textContent).toBe(label === latest ? 'On' : 'Off')
     await click(control(label))
-    expect(control(label).textContent).toBe('Off')
+    expect(control(label).textContent).toBe(label === latest ? 'Off' : 'On')
   }
   expect(keepLatest).toHaveBeenCalledExactlyOnceWith(false)
-  expect(updateEvenWhenBusy).toHaveBeenCalledExactlyOnceWith(false)
+  expect(updateEvenWhenBusy).toHaveBeenCalledExactlyOnceWith(true)
   await reopenGeneral()
   expect(control(latest).textContent).toBe('Off')
-  expect(control(busy).textContent).toBe('Off')
+  expect(control(idle).textContent).toBe('On')
 })
 
 it('loads the notification settings, updates the count, and reloads saved changes', async () => {
