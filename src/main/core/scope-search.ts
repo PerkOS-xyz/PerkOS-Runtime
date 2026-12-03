@@ -178,9 +178,10 @@ async function migrationMatches(folder: string, main: string, task: ScopeTask, s
   return found
 }
 
-type BuilderScopeRequest =
-  | { added: string[]; dropped?: string[] }
-  | { error: string; builderFiles?: string[]; dropped?: string[] }
+type BuilderScopeRequest = ({ added: string[] } | { error: string; builderFiles?: string[] }) & {
+  dropped?: string[]
+  excludedMatches?: string[]
+}
 
 export async function searchBuilderScope(
   answer: string, task: ScopeTask, folder: string, main: string | undefined, project: Project, signal: AbortSignal,
@@ -189,9 +190,10 @@ export async function searchBuilderScope(
   if (asked === undefined) return
   const checked = validateScopePaths(asked, folder, project)
   if ('error' in checked) return checked
+  const withinLimit = asked.length <= MOST_SCOPE_FILES
   const current = new Set(task.files)
   const builderFiles = checked.paths.filter(path => !current.has(path))
-  if (!builderFiles.length) return
+  if (!builderFiles.length && withinLimit) return
   const found = main === undefined ? { matches: new Map<string, Match>(), dropped: [] }
     : await migrationMatches(folder, main, task, checked.paths, signal)
   if (found === undefined) return { error: 'Main could not be searched for related files. Requested paths are ' + scopePathList(checked.paths) + '.' }
@@ -199,20 +201,24 @@ export async function searchBuilderScope(
   const report = dropped.length ? { dropped } : {}
   const proposed = new Set(builderFiles)
   const extras = [...matches.keys()].filter(path => !current.has(path) && !proposed.has(path)).sort()
-  const expansion = validateScopePaths([...builderFiles, ...extras], folder, project)
-  if ('error' in expansion) return { ...expansion, ...report }
-  if (expansion.paths.length <= MOST_SCOPE_FILES) return { added: expansion.paths, ...report }
-
   const describe = (path: string): string => {
     const match = matches.get(path)
     const reasons = [match?.names.length ? 'matched ' + match.names.join(', ') : '',
       match?.testOf === undefined ? '' : 'related test for ' + match.testOf].filter(Boolean)
     return '- ' + JSON.stringify(path) + (reasons.length ? ' (' + reasons.join(', ') + ')' : '')
   }
+  const combined = [...builderFiles, ...extras]
+  if (withinLimit && combined.length > MOST_SCOPE_FILES) {
+    return { added: builderFiles, excludedMatches: extras.map(describe), ...report }
+  }
+  const expansion = validateScopePaths(combined, folder, project)
+  if ('error' in expansion) return { ...expansion, ...report }
+  if (withinLimit && expansion.paths.length <= MOST_SCOPE_FILES) return { added: expansion.paths, ...report }
+
   const error = [
     'Adding more than ' + MOST_SCOPE_FILES + ' files needs your decision.',
-    'Builder’s files', ...builderFiles.map(describe),
+    'Builder’s files', ...checked.paths.map(describe),
     ...(extras.length ? ['Files found by search', ...extras.map(describe)] : []),
   ].join('\n')
-  return { error, builderFiles, ...report }
+  return { error, builderFiles: builderFiles.length ? builderFiles : undefined, ...report }
 }

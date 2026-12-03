@@ -8486,6 +8486,8 @@ export class Work extends Service {
             || !this.ctx.projects.owns(searched)) return
           let notice: string
           const dropped = request.dropped?.length ? '\n\nDropped common names ' + request.dropped.join(', ') + '.' : ''
+          const excluded = request.excludedMatches?.length
+            ? '\n\nFiles found by search and excluded from the allowed files\n' + request.excludedMatches.join('\n') : ''
           if ('error' in request || (!tests && searched.scopeRetried)) {
             notice = 'error' in request ? request.error : `The builder still needs ${request.added.join(', ')} after the automatic file-scope retry.`
           } else {
@@ -8512,7 +8514,7 @@ export class Work extends Service {
                 dispatchState: 'queued', error: null, failures: null,
               })
               run.retryBuild = true
-              this.say(current, note + dropped)
+              this.say(current, note + excluded + dropped)
               return
             }
             const reason = !sameTask || tree !== scopeTree ? (tests ? 'The task or its work changed while the test imports were checked.'
@@ -8520,7 +8522,7 @@ export class Work extends Service {
               : checked && 'error' in checked ? checked.error : decision.reason
             notice = `The builder requested ${scopePathList(added)}. ${reason}`
           }
-          notice += dropped
+          notice += excluded + dropped
           const held = this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'held', error: FILE_SCOPE_NOTICE + notice, result: answer.trim() })
           const action = 'error' in request && request.builderFiles !== undefined ? {
             kind: 'add-builder-files' as const, label: "Add only the builder's files", files: request.builderFiles,
