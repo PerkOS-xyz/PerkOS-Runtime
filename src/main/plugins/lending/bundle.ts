@@ -1,12 +1,13 @@
 import { Buffer, constants, isUtf8 } from 'node:buffer'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { devNull, tmpdir } from 'node:os'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { devNull } from 'node:os'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { looksSecret } from '../../../shared/knowledge-scan'
 import { findCli } from '../../core/cli'
+import { makeTemp } from '../../core/run-temp'
 
 const exec = promisify(execFile)
 const baseRef = 'refs/heads/lending-base'
@@ -47,7 +48,7 @@ export async function lendingGit(cwd: string, args: string[], limit?: ByteLimit)
 }
 
 async function withTemp<T>(work: (dir: string) => Promise<T>): Promise<T> {
-  const dir = await mkdtemp(join(tmpdir(), 'perkos-lending-'))
+  const dir = await makeTemp('perkos-lending-')
   try { return await work(dir) }
   finally { await rm(dir, { recursive: true, force: true }) }
 }
