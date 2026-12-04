@@ -1,16 +1,18 @@
 import { linkComputers } from './link-fixture'
+import { randomBytes } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
-import { createApi } from '../src/main/api'
+import { createApi, type ApiHost } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Housekeeping } from '../src/main/core/housekeeping'
 import { hashOf, Knowledge, syncPath } from '../src/main/core/knowledge'
 import { decryptNote, isEncryptedNote } from '../src/main/core/knowledge-crypto'
-import { knowledgeScopeKeyRef, setKnowledgeScopePrivacy } from '../src/main/core/knowledge-keys'
+import { knowledgeScopeKeyRef, restoreScopeRecoveryKey, setKnowledgeScopePrivacy } from '../src/main/core/knowledge-keys'
+import { SAVE_RECOVERY_COPY } from '../src/main/core/knowledge-recovery'
 import { PRIVATE_SCOPE_SYNC_VERSION, pendingPrivateRemovals } from '../src/main/core/knowledge-privacy'
 import { KnowledgeSync, pruneKnowledgeSyncObjects } from '../src/main/core/knowledge-sync'
 import { KNOWLEDGE_LABELS_VERSION, mergeNote, planSync, type SyncEntry } from '../src/main/core/knowledge/sync'
@@ -67,8 +69,7 @@ describe('deciding each note', () => {
 interface Machine { ctx: Context; dataDir: string; remote?: RemoteAccess; port: number }
 const machines: Machine[] = []
 
-async function machine(serve: boolean, useSocket = true): Promise<Machine> {
-  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-ksync-'))
+async function machine(serve: boolean, useSocket = true, dataDir = mkdtempSync(join(tmpdir(), 'perkos-ksync-'))): Promise<Machine> {
   const ctx = new Context()
   const { available, encrypt, decrypt } = fileBox(dataDir)
   await ctx.plugin(Secrets, { dataDir, box: { available, encrypt, decrypt } })
@@ -175,6 +176,99 @@ afterEach(async () => {
     rmSync(each.dataDir, { recursive: true, force: true })
   }
   vi.restoreAllMocks()
+})
+
+describe('Private key recovery over pinned links', () => {
+  const scope = { kind: 'scope', id: 'global' } as const
+  const ref = knowledgeScopeKeyRef(scope.id)
+  const localRecovery = (m: Machine, confirmPrivateRecoveryIdentity?: ApiHost['confirmPrivateRecoveryIdentity']) =>
+    createApi(m.ctx, { local: true, confirmPrivateRecoveryIdentity, pickFolder: async () => undefined,
+      openExternal: async () => undefined }).handlers['nodes.call']!
+  const restart = async (m: Machine) => {
+    await m.ctx.fiber.dispose()
+    machines.splice(machines.indexOf(m), 1)
+    return machine(false, true, m.dataDir)
+  }
+
+  it.each(['scope key', 'keychain'] as const)('restores encrypted notes after losing the %s and restarting', async lost => {
+    const { laptop, home, homeId } = await pair()
+    const holder = home.remote!
+    const consent = vi.fn(async () => true)
+    holder.confirmRecoveryAtWindow = consent
+    const originalId = laptop.ctx.nodes.self().id
+    const originalIdentity = laptop.ctx.nodes.key?.thumbprint
+    const note = laptop.ctx.knowledge.write(scope.id, { title: 'Private fixture', body: 'Recover these synthetic notes.' })
+    await setKnowledgeScopePrivacy(laptop.ctx, scope.id, 'private', { surface: 'window', confirm: () => true })
+    const body = bodyOf(laptop, scope.id, 'Private fixture')
+    const path = join(laptop.ctx.knowledge.dir, note.path)
+    const ciphertext = readFileSync(path, 'utf8')
+    expect(isEncryptedNote(ciphertext)).toBe(true)
+    await until(() => laptop.ctx.nodes.privateRecoveryComputers().some(node => node.id === homeId))
+    await localRecovery(laptop)('', 'knowledge.saveRecoveryCopy', [scope.id, homeId])
+    expect(consent).toHaveBeenCalledWith('save', scope.id, expect.objectContaining({ id: originalId, fingerprint: expect.any(String) }), expect.any(AbortSignal))
+
+    if (lost === 'keychain') {
+      await laptop.ctx.nodes.unlink(homeId)
+      writeFileSync(join(laptop.dataDir, '.secret-key'), randomBytes(32))
+    } else {
+      laptop.ctx.secrets.delete(ref)
+    }
+    let restarted = await restart(laptop)
+    const authorizeIdentity = vi.fn(async () => true)
+    expect(restarted.ctx.nodes.self().id).toBe(originalId)
+    expect(await restarted.ctx.secrets.get(ref)).toBeUndefined()
+    expect(() => restarted.ctx.knowledge.noteFile(scope.id, path)).toThrow('could not be opened')
+    expect(() => restarted.ctx.knowledge.write(scope.id, { title: 'Must not be written', body: 'Synthetic Private content.' })).toThrow('could not be opened')
+    await expect(restoreScopeRecoveryKey(restarted.ctx, scope.id, randomBytes(32))).rejects.toThrow('does not match')
+    if (lost === 'keychain') {
+      expect(restarted.ctx.nodes.key).toBeUndefined()
+      await expect(localRecovery(restarted)('', 'knowledge.prepareRecoveryIdentity', [scope.id])).rejects.toThrow('not approved')
+      await localRecovery(restarted, authorizeIdentity)('', 'knowledge.prepareRecoveryIdentity', [scope.id])
+      expect(authorizeIdentity).toHaveBeenCalledOnce()
+      expect(restarted.ctx.nodes.key).toBeUndefined()
+      restarted = await restart(restarted)
+      expect(restarted.ctx.nodes.key?.thumbprint).toBeDefined()
+      expect(restarted.ctx.nodes.key?.thumbprint).not.toBe(originalIdentity)
+      await linkComputers(restarted.ctx.nodes, holder)
+    } else {
+      expect(restarted.ctx.nodes.key?.thumbprint).toBe(originalIdentity)
+    }
+    await until(() => restarted.ctx.nodes.privateRecoveryComputers().some(node => node.id === homeId))
+    const call = localRecovery(restarted)
+    consent.mockResolvedValueOnce(false)
+    await expect(call('', 'knowledge.recoverFromCopy', [scope.id, homeId])).rejects.toThrow('did not approve')
+    expect(await restarted.ctx.secrets.get(ref)).toBeUndefined()
+
+    await call('', 'knowledge.recoverFromCopy', [scope.id, homeId])
+    expect(bodyOf(restarted, scope.id, 'Private fixture')).toBe(body)
+    expect(readFileSync(path, 'utf8')).toBe(ciphertext)
+    expect(await restarted.ctx.secrets.get(ref)).toBeDefined()
+    await expect(call('', 'knowledge.recoverFromCopy', [scope.id, homeId])).rejects.toThrow('does not need')
+  })
+
+  it('only keeps the backup for its intended holder and refuses altered envelopes before prompting', async () => {
+    const { laptop, home, homeId } = await pair()
+    const other = await machine(true)
+    const otherId = (await linkComputers(laptop.ctx.nodes, other.remote!)).id
+    await setKnowledgeScopePrivacy(laptop.ctx, scope.id, 'private', { surface: 'window', confirm: () => true })
+    await until(() => laptop.ctx.nodes.privateRecoveryComputers().length === 2)
+    const allowHome = vi.fn(async () => true)
+    const allowOther = vi.fn(async () => true)
+    home.remote!.confirmRecoveryAtWindow = allowHome
+    other.remote!.confirmRecoveryAtWindow = allowOther
+    const calls = vi.spyOn(laptop.ctx.nodes, 'callPrivateRecovery')
+    await localRecovery(laptop)('', 'knowledge.saveRecoveryCopy', [scope.id, homeId])
+    const sent = calls.mock.calls.find(([, method]) => method === SAVE_RECOVERY_COPY)![2]
+    const { enc, ct } = sent[1] as { enc: string; ct: string }
+    await expect(laptop.ctx.nodes.callPrivateRecovery(laptop.ctx.nodes.privateRecoveryPeer(otherId), SAVE_RECOVERY_COPY, sent))
+      .rejects.toThrow('could not be authenticated')
+    const changed = (ct[0] === 'A' ? 'B' : 'A') + ct.slice(1)
+    await expect(laptop.ctx.nodes.callPrivateRecovery(laptop.ctx.nodes.privateRecoveryPeer(homeId), SAVE_RECOVERY_COPY, [scope.id, { enc, ct: changed }]))
+      .rejects.toThrow('could not be authenticated')
+    expect(allowHome).toHaveBeenCalledOnce()
+    expect(allowOther).not.toHaveBeenCalled()
+    expect(() => localRecovery(laptop)(homeId, SAVE_RECOVERY_COPY, sent)).toThrow('local Knowledge window')
+  })
 })
 
 describe('bounded Private project repair (in-process links)', () => {

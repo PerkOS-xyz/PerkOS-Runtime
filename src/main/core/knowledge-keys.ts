@@ -68,6 +68,7 @@ export async function protectKnowledgeScope(ctx: Context, scopeId: string, allow
     }
     const ref = knowledgeScopeKeyRef(scopeId)
     const record = secrets.has(ref) ? await readKey(secrets, ref) : undefined
+    if (record === undefined && ctx.knowledge.hasScopeRecoveryVerifier(scopeId)) throw new Error('Recover the saved Private scope key first.')
     if (record?.files === 'protected') {
       ctx.knowledge.setScopeKey(scopeId, record)
       return
@@ -97,6 +98,7 @@ async function finishMigration(ctx: Context, secrets: Secrets, scopeId: string, 
       })
     }
     // Keep the key until every file and the privacy label have been committed.
+    ctx.knowledge.forgetScopeRecoveryKey(scopeId)
     secrets.delete(knowledgeScopeKeyRef(scopeId))
     ctx.knowledge.setScopeKey(scopeId, undefined)
     return saved
@@ -148,6 +150,33 @@ export async function restoreKnowledgeScopeKeys(ctx: Context, scopeIds: Iterable
   }
 }
 
+/** Read only the key of a fully protected scope. The caller seals it before it leaves the core. */
+export async function readScopeRecoveryKey(ctx: Context, scopeId: string): Promise<Buffer> {
+  return scopeChange(ctx, scopeId, async () => {
+    ctx.knowledge.assertPrivateRecoveryScope(scopeId)
+    const record = await readKey(ctx.secrets, knowledgeScopeKeyRef(scopeId))
+    try {
+      if (record.files !== 'protected') throw new Error('Finish protecting this Private scope before saving a recovery copy.')
+      ctx.knowledge.rememberScopeRecoveryKey(scopeId, record.key)
+      return Buffer.from(record.key)
+    } finally {
+      record.key.fill(0)
+    }
+  })
+}
+
+/** Restore the original key without migrating or rewriting the encrypted notes. */
+export async function restoreScopeRecoveryKey(ctx: Context, scopeId: string, key: Buffer): Promise<void> {
+  await scopeChange(ctx, scopeId, async () => {
+    if (key.length !== 32 || !(await ctx.knowledge.needsScopeRecovery(scopeId))) {
+      throw new Error('This Private scope does not need a replacement key.')
+    }
+    ctx.knowledge.checkScopeRecoveryKey(scopeId, key)
+    await saveKey(ctx, ctx.secrets, scopeId, { key: Buffer.from(key), files: 'protected' })
+    ctx.emit('knowledge/changed', scopeId)
+  })
+}
+
 /** Applies a local person's decision to protect a scope or restore its plain files. */
 export function setKnowledgeScopePrivacy(ctx: Context, scopeId: string, label: KnowledgePrivacyLabel, approval?: PrivateScopeConfirmation): KnowledgePrivacy | Promise<KnowledgePrivacy> {
   ctx.knowledge.assertPrivacyScope(scopeId)
@@ -173,6 +202,7 @@ async function changeScopePrivacy(ctx: Context, secrets: Secrets | undefined, sc
   approval?: PrivateScopeConfirmation): Promise<KnowledgePrivacy> {
   const ref = knowledgeScopeKeyRef(scopeId)
   const record = secrets?.has(ref) ? await readKey(secrets, ref) : undefined
+  if (record === undefined && ctx.knowledge.hasScopeRecoveryVerifier(scopeId)) throw new Error('Recover the saved Private scope key first.')
   if (label === 'private') {
     if (record?.files === 'protected') {
       ctx.knowledge.setScopeKey(scopeId, record)

@@ -30,8 +30,9 @@ import type {} from './roster'
 import { linkEvent, linkGrants, versionForLink } from '../link-permission'
 import { matchesUpdateRelease } from '../../shared/update-release'
 import type { NotPeer } from './account'
+import type { READ_RECOVERY_COPY, RecoveryPeer, SAVE_RECOVERY_COPY } from './knowledge-recovery'
 import { computerName } from './computer'
-import { ENCRYPTION_KEY_PROOF, KEY_CHANGED, encryptionKeyFingerprint, nodeEncryptionKey, nodeKey, publicJwk, readLinkSecret, signedBy, takeEncryptionKey, thumbprintOf, type EncryptionKeyRefusal, type LinkCredentials, type NodeKey, type PublicJwk } from './node-key'
+import { ENCRYPTION_KEY_PROOF, KEY_CHANGED, encryptionKeyFingerprint, nodeEncryptionKey, nodeKey, publicJwk, readLinkSecret, recoverNodeKeys, signedBy, takeEncryptionKey, thumbprintOf, type EncryptionKeyRefusal, type LinkCredentials, type NodeKey, type PublicJwk } from './node-key'
 import { discoverTls, encryptedAddress, pinnedPost, PinnedLinkAgent, tlsAddress, validTlsPort, WRONG_COMPUTER, WrongComputer } from './link-tls'
 import { objectOf, startExchange, type LinkChannel } from './link-exchange'
 import { IntroductionDeclined, IntroductionWaits, introductionError, nearby } from './link-requests'
@@ -821,6 +822,48 @@ export class Nodes extends Service {
   /** Any saved relationship, including a guest link, should be left as the person configured it. */
   hasOutgoingLink(id: string): boolean {
     return this.linked().some(node => node.id === id)
+  }
+
+  privateRecoveryPeer(id: string): RecoveryPeer {
+    const node = this.linked().find(each => each.id === id)
+    if (node?.key === undefined || node.encryptionKey === undefined || node.encryptionKeySigned !== true
+      || !ownComputerLink(node.permission) || node.permissionEnded != null || this.links.get(id)?.encrypted !== true) {
+      throw new Error('Private recovery needs an online, encrypted link to one of your computers with a signed encryption key.')
+    }
+    return { id, name: node.name, identity: thumbprintOf(node.key), fingerprint: nodeFingerprint(node.key), key: node.encryptionKey }
+  }
+
+  privateRecoveryComputers(): Array<{ id: string; name: string }> {
+    return this.linked().filter(node => node.key !== undefined && node.encryptionKey !== undefined
+      && node.encryptionKeySigned === true && ownComputerLink(node.permission) && node.permissionEnded == null
+      && this.links.get(node.id)?.encrypted === true).map(({ id, name }) => ({ id, name }))
+  }
+
+  async privateRecoveryNeedsIdentity(): Promise<boolean> {
+    const [signing, encryption] = await Promise.all([nodeKey(this.ctx.secrets, false), nodeEncryptionKey(this.ctx.secrets, false)])
+    return signing === undefined || encryption === undefined
+  }
+
+  async preparePrivateRecoveryIdentity(): Promise<void> {
+    if (this.ctx.secrets.storesKeyOnSameDisk() || !(await this.ctx.secrets.available())) {
+      throw new Error('Private recovery requires a system keychain.')
+    }
+    if (!(await this.privateRecoveryNeedsIdentity())) return
+    await recoverNodeKeys(this.ctx.secrets)
+    // The next start loads the identity and renews the TLS listener together.
+  }
+
+  async callPrivateRecovery(peer: RecoveryPeer, method: typeof SAVE_RECOVERY_COPY | typeof READ_RECOVERY_COPY, args: unknown[]): Promise<unknown> {
+    const check = () => {
+      const current = this.privateRecoveryPeer(peer.id)
+      if (peer.identity !== current.identity || peer.key.x !== current.key.x) {
+        throw new Error('The Private recovery link changed. Try again from the window.')
+      }
+    }
+    check()
+    const result = await this.call(peer.id, method, args, AT_THE_WINDOW)
+    check()
+    return result
   }
 
   /** Checkpoint metadata can stand in for history on this person's own links. */
