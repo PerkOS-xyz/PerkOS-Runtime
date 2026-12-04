@@ -89,7 +89,8 @@ export async function discoverTls(base: string, expected: PublicJwk): Promise<nu
 }
 
 /** Send a small JSON request over a pinned connection, with no redirects. */
-export function pinnedPost(url: URL, agent: PinnedLinkAgent, headers: Record<string, string>, body?: string, timeout = 15_000): Promise<Response> {
+export function pinnedPost(url: URL, agent: PinnedLinkAgent, headers: Record<string, string>, body?: string,
+  timeout = 15_000, maxResponseBytes = 256 * 1024): Promise<Response> {
   return new Promise((resolve, reject) => {
     const outgoing = request(url, { method: 'POST', agent, headers, signal: AbortSignal.timeout(timeout) }, incoming => {
       const chunks: Buffer[] = []
@@ -97,7 +98,7 @@ export function pinnedPost(url: URL, agent: PinnedLinkAgent, headers: Record<str
       incoming.on('error', reject)
       incoming.on('data', (chunk: Buffer) => {
         length += chunk.length
-        if (length > 256 * 1024) {
+        if (length > maxResponseBytes) {
           incoming.destroy(new Error('The encrypted link response was too large.'))
           return
         }

@@ -1,12 +1,16 @@
 import { createHash } from 'node:crypto'
+import { readFile, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
-import type { LendingDeskCalls, LendingOffer } from '../../../shared/contract'
+import type { BrowserWindow, Dialog } from 'electron'
+import type { LendingDeskCalls, LendingGrant, LendingOffer } from '../../../shared/contract'
 import { objectOf } from '../../core/link-exchange'
+import { verifiesLendingGrant } from '../../core/lending-grant'
 import { linkNetwork } from '../../core/link-requests'
 import { pinnedPost, PinnedLinkAgent } from '../../core/link-tls'
 import { signedBy, thumbprintOf, type NodeKey, type PublicJwk } from '../../core/node-key'
 import { DeskRefusal, type LendingDesk, type TaskMethod } from './desk'
+import { createLendingBundle, encodedArtifactBytes } from './bundle'
 import type { LendingSandbox } from './sandbox'
 
 export const name = 'lending'
@@ -14,6 +18,7 @@ export const LENDING_PATH = '/lend'
 export const LENDING_NOT_SUPPORTED = 'Lending is not supported by this computer.'
 const PROOF = 'perkos-lending-call-v1+jwt'
 const PROOF_HEADER = 'perkos-lending-proof'
+const BUNDLE_GRANT_HEADER = 'perkos-lending-bundle-grant'
 const MAX_CALL_BYTES = 128 * 1024
 
 const taskMethods: ReadonlySet<string> = new Set<TaskMethod>([
@@ -24,18 +29,27 @@ const digest = (body: Buffer | string) => createHash('sha256').update(body).dige
 
 type DeskPeer = { id: string; key: PublicJwk; offer(): LendingOffer | undefined }
 type DeskAccess = { issuer: string; offer(invitation: unknown): LendingOffer | undefined; borrower(): DeskPeer | undefined }
+type DeskLink = { address: string; lender: PublicJwk; borrower?: { token: string; key: NodeKey } }
 export type DeskListener = (request: IncomingMessage, response: ServerResponse, access: () => DeskAccess | undefined) => Promise<void>
+
+declare module '@deepseek-ai/cordis' {
+  interface Events {
+    'lending/patch-held'(...patch: Parameters<NonNullable<LendingDesk['onHeld']>>): void
+  }
+}
 
 export function apply(ctx: Context, { desk, sandbox, register }: {
   desk: LendingDesk; sandbox: LendingSandbox; register: (listen: DeskListener) => () => void
 }): void {
   ctx.effect(() => {
+    desk.onHeld = (...patch) => ctx.emit('lending/patch-held', ...patch)
     void sandbox.start().then(() => desk.recover()).catch(error => {
       ctx.get('log')?.error('io.step', 'lending sandbox recovery', error, { expected: true })
     })
-    return () => sandbox.dispose()
+    return () => { desk.onHeld = undefined; return sandbox.dispose() }
   })
   ctx.effect(() => register((request, response, access) => listenAtDesk(desk, request, response, access)))
+  ctx.on('lending/notice', (_seat, notice) => { if (notice === 'ended') desk.stopEndedGrants() })
 }
 
 async function listenAtDesk(desk: LendingDesk, request: IncomingMessage, response: ServerResponse, access: () => DeskAccess | undefined): Promise<void> {
@@ -47,9 +61,19 @@ async function listenAtDesk(desk: LendingDesk, request: IncomingMessage, respons
   const chunks: Buffer[] = []
   let length = 0
   try {
+    const bundleGrant = request.headers[BUNDLE_GRANT_HEADER]
+    let limit = MAX_CALL_BYTES
+    if (bundleGrant !== undefined) {
+      const allowed = access()
+      const peer = allowed?.borrower()
+      if (allowed === undefined || peer === undefined || typeof bundleGrant !== 'string' || !/^[a-f\d-]{36}$/.test(bundleGrant)) {
+        return reply(403, { error: 'A linked borrower and lending grant are required.' })
+      }
+      limit += encodedArtifactBytes(desk.bundleLimit(bundleGrant, thumbprintOf(peer.key), allowed.issuer))
+    }
     for await (const chunk of request.iterator({ destroyOnReturn: false })) {
       length += chunk.length
-      if (length > MAX_CALL_BYTES) {
+      if (length > limit) {
         response.setHeader('connection', 'close')
         return reply(413, { error: 'The lending call is too large.' })
       }
@@ -67,6 +91,9 @@ async function listenAtDesk(desk: LendingDesk, request: IncomingMessage, respons
     let args: Record<string, unknown>
     try { args = objectOf(call.args) } catch {
       return reply(400, { error: 'Send the lending call arguments as a JSON object.' })
+    }
+    if (bundleGrant !== undefined && (method !== 'lend.submit' || args.grantId !== bundleGrant || args.bundle === undefined)) {
+      return reply(403, { error: 'The bundle grant must match the signed submission.' })
     }
     const allowed = access()
     if (allowed === undefined) return reply(403, { error: 'The lending desk needs an encrypted link.' })
@@ -96,25 +123,82 @@ async function listenAtDesk(desk: LendingDesk, request: IncomingMessage, respons
 
 /** Call the desk on the existing link's encrypted address with the lender's pinned identity. */
 export async function callLendingDesk<M extends keyof LendingDeskCalls>(
-  link: { address: string; lender: PublicJwk; borrower?: { token: string; key: NodeKey } },
-  method: M, args: LendingDeskCalls[M]['args'],
+  link: DeskLink, method: M, args: LendingDeskCalls[M]['args'], grant?: LendingGrant,
 ): Promise<LendingDeskCalls[M]['result']> {
   const url = new URL(LENDING_PATH, link.address)
   if (url.protocol !== 'https:') throw new Error('The lending desk needs an encrypted link.')
+  if (grant !== undefined && method === 'lend.result'
+    && (!('grantId' in args) || grant.id !== args.grantId || !verifiesLendingGrant(grant, link.lender))) {
+    throw new Error('A matching lending grant is required to download the patch.')
+  }
   const agent = new PinnedLinkAgent(link.lender)
   const body = JSON.stringify({ method, args })
   const headers: Record<string, string> = { 'content-type': 'application/json' }
+  if (method === 'lend.submit' && 'bundle' in args && 'grantId' in args) headers[BUNDLE_GRANT_HEADER] = args.grantId
   if (link.borrower !== undefined) {
     headers.authorization = 'Bearer ' + link.borrower.token
     headers[PROOF_HEADER] = link.borrower.key.sign(PROOF, { aud: thumbprintOf(link.lender), digest: digest(body), at: Date.now() })
   }
   try {
-    const answer = await pinnedPost(url, agent, headers, body)
+    const maxPatchBytes = method === 'lend.result' && 'grantId' in args && grant?.id === args.grantId
+      && grant.issuer === thumbprintOf(link.lender) && grant.holder === link.borrower?.key.thumbprint
+      ? grant.limits.maxPatchBytes : undefined
+    const answer = await pinnedPost(url, agent, headers, body, undefined,
+      maxPatchBytes === undefined ? undefined : encodedArtifactBytes(maxPatchBytes) + 1024)
     if (answer.status === 404 || answer.status === 405) throw new Error(LENDING_NOT_SUPPORTED)
     const message = objectOf(await answer.json())
     if (!answer.ok) throw new Error(typeof message.error === 'string' ? message.error : 'The lending call failed.')
+    if (method === 'lend.result' && message.result === 'not built yet') return null as LendingDeskCalls[M]['result']
+    if (method === 'lend.result' && message.result !== null) {
+      const { patch, unfinished } = objectOf(message.result)
+      if (typeof patch !== 'string' || typeof unfinished !== 'boolean') throw new Error('The lending patch response is invalid.')
+      const bytes = Buffer.from(patch, 'base64')
+      if (bytes.toString('base64') !== patch) throw new Error('The lending patch response is invalid.')
+      if (maxPatchBytes === undefined) throw new Error('A lending grant is required to download the patch.')
+      if (bytes.length > maxPatchBytes) throw new Error('The patch exceeds the grant’s patch limit.')
+    }
     return message.result as LendingDeskCalls[M]['result']
   } finally {
     agent.destroy()
   }
+}
+
+/** Scan the base tree before opening the link or serializing the bundle. */
+export async function submitLendingTask(link: DeskLink, grant: LendingGrant,
+  task: Pick<LendingDeskCalls['lend.submit']['args'], 'taskId' | 'counter' | 'text' | 'acceptance' | 'notes'>,
+  repository: string, base: string): Promise<LendingDeskCalls['lend.submit']['result']> {
+  const { bytes, ...metadata } = await createLendingBundle(repository, base, grant.limits.maxBundleBytes)
+  return callLendingDesk(link, 'lend.submit', { ...task, grantId: grant.id, ...metadata, bundle: bytes.toString('base64') })
+}
+
+export function notifyHeldLendingPatches(ctx: Context, desk: LendingDesk, window: BrowserWindow,
+  dialog: Pick<Dialog, 'showMessageBox' | 'showSaveDialog' | 'showOpenDialog'>): () => void {
+  const present: NonNullable<LendingDesk['onHeld']> = (ref, issuer, reason) => {
+    if (window.isDestroyed()) return
+    const review = async () => {
+      const { response } = await dialog.showMessageBox(window, {
+        type: 'warning', title: 'Lending patch held', message: `Patch held for ${ref.taskId}`, detail: reason,
+        buttons: ['Keep held', 'Save for review…', 'Return edited patch…'], defaultId: 0, cancelId: 0,
+      })
+      if (window.isDestroyed()) return
+      if (response === 1) {
+        const { filePath } = await dialog.showSaveDialog(window, { defaultPath: ref.taskId + '.patch' })
+        if (filePath) {
+          await writeFile(filePath, await desk.reviewPatch(ref, issuer), { mode: 0o600 })
+          present(ref, issuer, reason)
+        }
+      } else if (response === 2) {
+        const { filePaths: [path] } = await dialog.showOpenDialog(window, { properties: ['openFile'] })
+        if (path) await desk.reviewPatch(ref, issuer, await readFile(path))
+      }
+    }
+    void review().catch(error => {
+      if (!window.isDestroyed()) dialog.showMessageBox(window, {
+        type: 'warning', message: 'The lending patch is still held.', detail: (error as Error).message,
+      }).catch(failure => ctx.get('log')?.error('app.notify', 'Held lending patch', failure, { expected: true }))
+    })
+  }
+  const stop = ctx.on('lending/patch-held', present)
+  for (const patch of desk.heldPatches()) present(...patch)
+  return stop
 }

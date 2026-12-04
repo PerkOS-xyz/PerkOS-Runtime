@@ -16,6 +16,14 @@ const sha256 = (bytes: Buffer) => createHash('sha256').update(bytes).digest('hex
 
 export type BundleSubmission = { bundleHash: string; bundleBytes: number }
 export type LendingBundle = BundleSubmission & { bytes: Buffer }
+export const encodedArtifactBytes = (bytes: number): number => 4 * Math.ceil(bytes / 3)
+
+export function verifyLendingBundle(bytes: Buffer, submitted: BundleSubmission, maxBundleBytes: number): void {
+  if (bytes.length > maxBundleBytes) throw limitError('bundle')
+  if (bytes.length !== submitted.bundleBytes || sha256(bytes) !== submitted.bundleHash) {
+    throw new Error('The bundle does not match the submitted hash and size.')
+  }
+}
 
 type ByteLimit = { bytes: number; artifact: 'bundle' | 'patch' }
 const limitError = (artifact: ByteLimit['artifact']) => new Error(`The ${artifact} exceeds the grant’s ${artifact} limit.`)
@@ -134,11 +142,8 @@ export async function createLendingBundle(repository: string, base: string, maxB
 /** Verify lend.submit's metadata, then create a fresh checkout and return its local base commit. */
 export async function unpackLendingBundle(bytes: Buffer, submitted: BundleSubmission, maxBundleBytes: number,
   checkout: string): Promise<string> {
-  if (bytes.length > maxBundleBytes) throw limitError('bundle')
   const verified = Buffer.from(bytes)
-  if (verified.length !== submitted.bundleBytes || sha256(verified) !== submitted.bundleHash) {
-    throw new Error('The bundle does not match the submitted hash and size.')
-  }
+  verifyLendingBundle(verified, submitted, maxBundleBytes)
   return withTemp(async dir => {
     const file = join(dir, 'base.bundle')
     await writeFile(file, verified, { mode: 0o600 })

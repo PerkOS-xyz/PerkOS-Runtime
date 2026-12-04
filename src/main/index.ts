@@ -34,6 +34,7 @@ import { SparkyDrafts } from './sparky-drafts'
 import { startWatchdog } from './watchdog'
 import { shutdownBuiltinEngines } from './plugins/runtime-builtin/engine'
 import { journalNoticeFailures, notifyApprovals, notifyClosedLinks, notifyLinkRequests, notifyWork, showNotice } from './notify'
+import { notifyHeldLendingPatches } from './plugins/lending'
 import { noteStopping, startCore } from './core/app'
 import statsWorker from './core/stats-worker?nodeWorker'
 import { journalProcessErrors } from './core/process-errors'
@@ -255,6 +256,7 @@ async function main(): Promise<void> {
   const stopWork = notifyWork(ctx, window)
   const stopClosed = notifyClosedLinks(ctx, window)
   const stopLinkRequests = notifyLinkRequests(ctx, window)
+  const stopHeldLendingPatches = notifyHeldLendingPatches(ctx, remote.lendingDesk, window, dialog)
   const stopLendingNotices = ctx.on('lending/notice', (seat, notice) => {
     if (window.isDestroyed()) return
     const message = notice === 'ended' ? 'The grant ended.'
@@ -308,6 +310,7 @@ async function main(): Promise<void> {
     stopWork()
     stopClosed()
     stopLinkRequests()
+    stopHeldLendingPatches()
     stopLendingNotices()
     stopWatching()
   }
