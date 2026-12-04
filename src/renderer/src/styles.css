@@ -1824,6 +1824,7 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
 [data-theme='robinhood-chain'] .board-card[data-needs-you='true']:not(.board-compact-task) { border-inline-start-width: 4px; box-shadow: none; }
 .board-card-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
 .board-card-heading .board-card-name { min-width: 0; overflow-wrap: anywhere; }
+.board-working-dot { display: inline-block; width: 8px; height: 8px; margin-inline-end: 6px; vertical-align: 1px; border-radius: 50%; background: var(--ok); }
 .board-state-pill {
   display: inline-flex;
   align-items: center;
@@ -1842,6 +1843,7 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
 .board-state-pill[data-state='attention'] { color: var(--secondary-text); }
 .board-state-pill[data-state='stopped'] { color: var(--danger-soft); }
 .board-state-pill i { flex: none; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+.board-card-heading:has(.board-working-dot) .board-state-pill[data-state='working'] i { display: none; }
 @media (prefers-reduced-motion: no-preference) {
   .board-state-pill:is([data-state='working'], [data-state='reviewing'], [data-state='merging']) i { will-change: opacity; animation: tool-pulse 1.5s ease-in-out infinite; }
 }
