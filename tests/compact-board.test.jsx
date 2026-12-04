@@ -319,6 +319,37 @@ it('shows one state pill on each full card and highlights tasks waiting for the 
   }
 })
 
+it('marks only active local and connected remote builds in both board views', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const computers = [
+    ...crews,
+    { nodeId: 'mini', short: 'Mac mini', agents: [], offline: false },
+    { nodeId: 'offline', short: 'Offline computer', agents: [], offline: true },
+  ]
+  const inProgress = { ...task, status: 'In progress' }
+  const tasks = [
+    { ...inProgress, id: 'local-run', code: 'TASK-41', ownerNode: 'local' },
+    { ...inProgress, id: 'remote-run', code: 'TASK-42', ownerNode: 'mini', dispatchState: 'working' },
+    { ...inProgress, id: 'queued', code: 'TASK-43', ownerNode: 'mini', dispatchState: 'queued' },
+    { ...inProgress, id: 'idle', code: 'TASK-44', ownerNode: 'local' },
+    { ...inProgress, id: 'offline-run', code: 'TASK-45', ownerNode: 'offline', dispatchState: 'working' },
+    { ...inProgress, id: 'retry', code: 'TASK-46', ownerNode: 'mini', dispatchState: 'working', connectionRetry: { drops: 1, at: 1 }, waitNotice: 'Retrying soon' },
+  ]
+  const work = [{ taskId: 'local-run', projectId: project.id, agentId: 'a', state: 'working', text: '' }]
+  const render = run => act(async () => root.render(<ProjectBoard project={project} tasks={tasks} crews={computers} agents={[]} work={run} onEdit={() => {}} />))
+  const markedTitles = () => [...host.querySelectorAll('.board-card-name [aria-label="Running now"]')]
+    .map(dot => dot.parentElement.textContent.split(' ')[0])
+
+  await render(work)
+  expect(markedTitles()).toEqual(['TASK-41', 'TASK-42'])
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(markedTitles()).toEqual(['TASK-41', 'TASK-42'])
+  await render([{ ...work[0], state: 'queued' }])
+  expect(markedTitles()).toEqual(['TASK-42'])
+})
+
 it('shows the merge checks on a Done card and labels earlier checks when merge proof is missing', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }

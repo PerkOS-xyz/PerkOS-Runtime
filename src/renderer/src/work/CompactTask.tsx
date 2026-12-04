@@ -46,8 +46,12 @@ export function TaskStatePill({ state }: { state: ReturnType<typeof compactTaskS
   </span>
 }
 
+export function WorkingDot() {
+  return <span className="board-working-dot" role="img" aria-label="Running now" title="Running now" />
+}
+
 /** The full card made shorter: one-line title, the stage bar, one status line and the footer, all built by the board. */
-export function CompactTask({ task, needsYou, lit, steps, status, foot, onOpen }: { task: Task; needsYou: boolean; lit: boolean; steps: ReactNode; status: ReactNode; foot: ReactNode; onOpen: () => void }) {
+export function CompactTask({ task, needsYou, lit, running, steps, status, foot, onOpen }: { task: Task; needsYou: boolean; lit: boolean; running: boolean; steps: ReactNode; status: ReactNode; foot: ReactNode; onOpen: () => void }) {
   const title = task.code ? `${task.code} ${task.name}` : task.name
   return <div role="button" tabIndex={0} className="board-card board-compact-task" data-needs-you={needsYou} data-lit={lit || undefined} onClick={onOpen} onKeyDown={event => {
     if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); onOpen(); return }
@@ -57,7 +61,7 @@ export function CompactTask({ task, needsYou, lit, steps, status, foot, onOpen }
     event.preventDefault()
     next?.focus()
   }}>
-    <span className="board-card-name compact-title" title={title}>{title}</span>
+    <span className="board-card-name compact-title" title={title}>{running && <WorkingDot />}{title}</span>
     {steps}
     {status}
     {foot}
