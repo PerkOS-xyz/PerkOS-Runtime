@@ -15,7 +15,7 @@ import type { RunAssignment } from '../../../shared/work-assignments'
 import { doneToday, took } from '../../../shared/board-stats'
 import { needsYou } from '../../../shared/needs-you'
 import { wasMerged } from '../../../shared/leftover'
-import { CompactTask, compactTaskState, TaskStatePill } from './CompactTask'
+import { CompactTask, compactTaskState, TaskStatePill, WorkingDot } from './CompactTask'
 import { SPARKY_PM } from '../../../shared/sparky-roles'
 import { taskModelLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
@@ -1226,6 +1226,8 @@ const TaskCard = memo(function TaskCard({
     && <BuildWaitLine taskId={task.id} wait={buildWait} readOnly={readOnly || custom} />
   const connectionWait = !afterUpdate && task.status === 'In progress' && task.connectionRetry !== undefined && task.waitNotice
     && <span className="board-card-live" role="status">{task.waitNotice}</span>
+  const running = task.status === 'In progress' && !connectionWait
+    && (run?.state === 'working' || (away === 'working' && owner?.offline !== true))
   const slowStatus = slowLine === undefined ? undefined : <span className="board-slow">{slowLine}</span>
   const noteStatus = queuedNotes.length > 0 && <span className="board-card-review" title={queuedNotes.map(note => note.text).join('\n')}>Note queued for the next run</span>
   const foot = (
@@ -1289,7 +1291,7 @@ const TaskCard = memo(function TaskCard({
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" data-sentence={reviewSentence} title={mergeOutput ?? reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{stageNotice}{linkedNotice}{status}{holderStatus}{trainStatus}{excludedAgentLine}{reuseStatus}{captureStatus}{proofActions}{custom && approveAction}{(custom || proofHandoff) && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} running={running} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{stageNotice}{linkedNotice}{status}{holderStatus}{trainStatus}{excludedAgentLine}{reuseStatus}{captureStatus}{proofActions}{custom && approveAction}{(custom || proofHandoff) && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
@@ -1305,7 +1307,9 @@ const TaskCard = memo(function TaskCard({
         onClick={event => { if (!(event.target as HTMLElement).closest('button, a, input, select, textarea, [role="button"]')) openTask(task) }}
       >
         <div className="board-card-heading">
-          <button type="button" className="board-card-name board-card-open" onClick={() => openTask(task)}>{task.code ? `${task.code} ${task.name}` : task.name}</button>
+          <button type="button" className="board-card-name board-card-open" onClick={() => openTask(task)}>
+            {running && <WorkingDot />}{task.code ? `${task.code} ${task.name}` : task.name}
+          </button>
           <TaskStatePill state={{ kind: stateKind, label: stateLabel }} />
         </div>
         {stageNotice}
