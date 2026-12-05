@@ -47,7 +47,7 @@ function setup() {
 it('passes the approved profile and grant context to the model and sends its operations to the sandbox', async () => {
   const { desk, ref, issuer, checkout, grant, guest, sandboxRun, call } = setup()
   const path = "-fixture with 'quotes'.txt"
-  const after = 'Texto "editado"\n$literal\0'
+  const after = 'Edición "literal"\n$fixture\0'
   guest.run.mockResolvedValueOnce('Original\n').mockResolvedValueOnce('').mockResolvedValueOnce('Fixture passed')
   const model = vi.fn<LendingExecutor<string>>(async ({ signal, readFile, writeFile, run }) => {
     expect(signal).toBe(guest.signal)
@@ -63,7 +63,7 @@ it('passes the approved profile and grant context to the model and sends its ope
   expect(sandboxRun).toHaveBeenCalledExactlyOnceWith(grant, checkout, expect.any(Number), expect.any(Function))
   expect(guest.run.mock.calls).toEqual([
     [['/usr/local/bin/node', '-e', expect.stringContaining('readFileSync'), '--', path]],
-    [['/usr/local/bin/node', '-e', expect.stringContaining('writeFileSync'), '--', path, JSON.stringify(after)]],
+    [['/usr/local/bin/node', '-e', expect.stringContaining('writeFileSync(process.argv[1], fs.readFileSync(0))'), '--', path], after],
     [['node', '--test', 'fixture.test.js']],
   ])
   expect(call('lend.status')).toMatchObject({ state: 'done' })

@@ -1,6 +1,5 @@
 import type { LendingTaskRef } from '../../../shared/contract'
 import type { LendingDesk } from './desk'
-import type { GuestCommands } from './sandbox'
 
 type DeskWork = Parameters<LendingDesk['run']>[3]
 type SeatContext = Parameters<DeskWork>[1]
@@ -13,7 +12,7 @@ export type LendingExecutor<T> = (input: {
   memory: SeatContext['memory']
   task: Parameters<DeskWork>[2]
   signal: AbortSignal
-  run: GuestCommands['run']
+  run(argv: string[]): Promise<string>
   readFile(path: string): Promise<string>
   writeFile(path: string, content: string): Promise<void>
 }) => Promise<T>
@@ -36,7 +35,7 @@ export class LendingRunner<T> {
           "process.stdout.write(require('node:fs').readFileSync(process.argv[1], 'utf8'))", '--', path]),
         writeFile: async (path, content) => {
           await guest.run(['/usr/local/bin/node', '-e',
-            "require('node:fs').writeFileSync(process.argv[1], JSON.parse(process.argv[2]))", '--', path, JSON.stringify(content)])
+            "const fs = require('node:fs'); fs.writeFileSync(process.argv[1], fs.readFileSync(0))", '--', path], content)
         },
       })
     })
