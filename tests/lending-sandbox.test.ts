@@ -119,6 +119,20 @@ describe.skipIf(Boolean(skipReason))('Linux Docker sandbox' + (skipReason ? ' â€
     expect(containers()).toBe('')
   }, 310_000)
 
+  it('passes file contents across stdin into the disposable checkout', async () => {
+    const content = Buffer.alloc(256 * 1024, 0xa5)
+    const expected = createHash('sha256').update(content).digest('hex')
+    await sandbox.run(grantFor(), checkout, deadline(), async guest => {
+      await guest.run(shell('cat > fixture.bin'), content)
+      expect((await guest.run(shell('sha256sum fixture.bin'))).split(' ')[0]).toBe(expected)
+      await guest.run(shell('cat > empty'), '')
+      await expect(guest.run(shell('wc -c < empty'))).resolves.toBe('0\n')
+      expect(() => guest.run(shell('cat > too-large'), Buffer.alloc(8 * 1024 ** 2 + 1))).toThrow('disk limit')
+    })
+    expect(existsSync(join(checkout, 'fixture.bin'))).toBe(false)
+    expect(containers()).toBe('')
+  }, 90_000)
+
   it('routes approved HTTP and CONNECT traffic, logs refusals, and blocks direct egress', async () => {
     const endpoint = createServer((_req, res) => res.end('model'))
     await once(endpoint.listen(0, '127.0.0.1'), 'listening')

@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type {
@@ -9,8 +8,8 @@ import type {
 import { lendingLimits, lendingSandboxLimits, type LendingGrants } from '../../core/lending-grant'
 import { readJson, writeJson } from '../../core/store'
 import { makeTemp, removeRunTemp } from '../../core/run-temp'
-import { encodedArtifactBytes, lendingGit, lendingSnapshot, unpackLendingBundle, verifyLendingBundle } from './bundle'
-import { createLendingPatch, type LendingPatch } from './patch'
+import { encodedArtifactBytes, unpackLendingBundle, verifyLendingBundle } from './bundle'
+import { normalizeLendingPatch, type LendingPatch } from './patch'
 import type { GuestCommands, LendingSandbox } from './sandbox'
 import type { LendingSeats } from './seat'
 
@@ -21,7 +20,8 @@ type Work = { text: string; acceptance: string; notes?: string } &
 type StoredPatch = LendingPatchPayload & { reason?: string }
 type HeldNotice = [ref: LendingTaskRef, issuer: string, reason: string]
 type Task = LendingTaskRef & {
-  digest: string
+  digest?: string
+  cancelledThrough?: number
   work?: Work
   events: LendingTaskEvent[]
   question?: LendingQuestion & { answer?: string }
@@ -30,6 +30,7 @@ type Task = LendingTaskRef & {
 type SavedRequest = LendingRequest & { at: number; network: LinkRequest['network'] }
 
 const stateOf = (task: Task) => task.events[task.events.length - 1]!.state
+const taskHistoryLimit = 1024
 const active = (task: Task) => ['queued', 'running', 'waiting for an answer'].includes(stateOf(task))
 const identifier = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,100}$/.test(value)
 const whole = (value: unknown, minimum: number): value is number =>
@@ -219,6 +220,20 @@ export class LendingDesk {
     return this.status(task)
   }
 
+  private cancelClaim(tasks: Task[], ref: LendingTaskRef): LendingTaskStatus {
+    const current = tasks.find(task => task.taskId === ref.taskId)
+    if (current === undefined) {
+      // At the permanent history limit, submit will always refuse a new task ID.
+      if (tasks.length < taskHistoryLimit) this.save(tasks, { ...ref, events: [{ state: 'cancelled', at: Date.now() }] })
+    } else if (current.counter === ref.counter) {
+      return this.cancelTask(tasks, current)
+    } else if (ref.counter > (current.cancelledThrough ?? current.counter)) {
+      // A cancellation can reach the desk before its submission. Preserve the current claim.
+      this.save(tasks, { ...current, cancelledThrough: ref.counter })
+    }
+    return { ...ref, state: 'cancelled' }
+  }
+
   /** The lender can cancel a task it currently holds. */
   cancel(ref: LendingTaskRef, issuer: string): LendingTaskStatus {
     const record = this.grants.list().find(each => each.direction === 'lent' && each.grant.id === ref.grantId
@@ -275,12 +290,7 @@ export class LendingDesk {
     try {
       const checkout = join(dir, 'checkout')
       const base = await unpackLendingBundle(Buffer.from(work.bundle, 'base64'), work, grant.limits.maxBundleBytes, checkout)
-      const file = join(dir, 'edited.patch')
-      await writeFile(file, replacement)
-      await lendingGit(checkout, ['apply', '--index', file])
-      const tree = (await lendingGit(checkout, ['write-tree'])).toString().trim()
-      await lendingGit(checkout, ['update-ref', 'HEAD', await lendingSnapshot(checkout, tree, 'Reviewed lending patch', base)])
-      const patch = await createLendingPatch(checkout, base, grant.limits.maxPatchBytes, { unfinished: result.unfinished })
+      const patch = await normalizeLendingPatch(checkout, base, replacement, grant.limits.maxPatchBytes, { unfinished: result.unfinished })
       if (patch.state === 'held') throw new DeskRefusal(patch.reason)
       this.authorize(grant.id, grant.holder, 'result', issuer, true)
       const tasks = this.tasks(grant.id)
@@ -312,9 +322,11 @@ export class LendingDesk {
       return { ended: true }
     }
     if (!refValid) throw new DeskRefusal('A task ID and claim counter are required.')
-    if (method === 'lend.submit') return this.submit(tasks, { grantId, taskId, counter }, submission(args, grant.limits.maxBundleBytes))
-    const task = this.task(tasks, { grantId, taskId, counter })
-    const methods: Record<Exclude<TaskMethod, 'lend.submit' | 'lend.end'>, () => unknown> = {
+    const ref = { grantId, taskId, counter }
+    if (method === 'lend.submit') return this.submit(tasks, ref, submission(args, grant.limits.maxBundleBytes))
+    if (method === 'lend.cancel') return this.cancelClaim(tasks, ref)
+    const task = this.task(tasks, ref)
+    const methods: Record<Exclude<TaskMethod, 'lend.submit' | 'lend.cancel' | 'lend.end'>, () => unknown> = {
       'lend.status': () => this.status(task),
       'lend.events': () => task.events,
       'lend.ask': () => stateOf(task) === 'waiting for an answer' ? task.question : null,
@@ -328,7 +340,6 @@ export class LendingDesk {
         } else if (task.question.answer !== answer) throw new DeskRefusal('The question is no longer current.')
         return this.status(task)
       },
-      'lend.cancel': () => this.cancelTask(tasks, task),
       'lend.result': () => {
         if (result === undefined) return null
         if (result.reason !== undefined) throw new DeskRefusal('The lender is reviewing the patch.')
@@ -342,16 +353,17 @@ export class LendingDesk {
     const digest = createHash('sha256').update(JSON.stringify(work)).digest('base64url')
     const old = tasks.find(task => task.taskId === ref.taskId)
     if (old !== undefined && ref.counter <= old.counter) {
-      if (ref.counter === old.counter && digest === old.digest) return this.status(old)
+      if (ref.counter === old.counter && (old.digest === undefined || digest === old.digest)) return this.status(old)
       throw new DeskRefusal('The task or its claim is no longer current.')
     }
+    if (old?.cancelledThrough !== undefined && ref.counter <= old.cancelledThrough) return { ...ref, state: 'cancelled' }
     if (old !== undefined && active(old) && old.events.some(event => event.state === 'running')) {
       throw new DeskRefusal('Cancel the active task before replacing its claim.')
     }
     if (old?.result?.reason !== undefined) throw new DeskRefusal('The lender is reviewing the patch.')
     if (tasks.some(task => task.taskId !== ref.taskId && active(task))) throw new DeskRefusal('This grant already has a queued or active task.')
     // Keep cancelled task IDs so a replay cannot reopen them. Bound the retained history per grant.
-    if (old === undefined && tasks.length >= 1024) throw new DeskRefusal('This grant has reached its task history limit.')
+    if (old === undefined && tasks.length >= taskHistoryLimit) throw new DeskRefusal('This grant has reached its task history limit.')
     const task: Task = { ...ref, digest, work, events: [{ state: 'queued', at: Date.now() }] }
     this.save(tasks, task)
     return this.status(task)

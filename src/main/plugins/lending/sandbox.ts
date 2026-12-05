@@ -19,8 +19,14 @@ const dockerArgs = ['--host', 'unix:///var/run/docker.sock', '--config', '/nonex
 const dockerEnv = { PATH: '/usr/local/bin:/usr/bin:/bin', HOME: '/nonexistent' }
 const exec = promisify(execFile)
 
-async function docker(args: string[], timeout = 20_000, signal?: AbortSignal): Promise<string> {
-  const { stdout } = await exec('docker', [...dockerArgs, ...args], { env: dockerEnv, cwd: '/', timeout, signal, maxBuffer: 1024 * 1024 })
+async function docker(args: string[], timeout = 20_000, signal?: AbortSignal, input?: string | Uint8Array): Promise<string> {
+  const command = exec('docker', [...dockerArgs, ...args], { env: dockerEnv, cwd: '/', timeout, signal, maxBuffer: 1024 * 1024 })
+  if (input !== undefined && command.child.stdin !== null) {
+    // Some commands exit without reading stdin. The subprocess reports whether it succeeded.
+    command.child.stdin.on('error', () => undefined)
+    command.child.stdin.end(input)
+  }
+  const { stdout } = await command
   return stdout
 }
 
@@ -44,7 +50,8 @@ async function checkCheckout(path: string, signal: AbortSignal): Promise<void> {
 
 export type GuestCommands = {
   readonly signal: AbortSignal
-  run(argv: string[]): Promise<string>
+  /** Feed file contents through the guest process's stdin rather than its command arguments. */
+  run(argv: string[], input?: string | Uint8Array): Promise<string>
 }
 
 type Active = { stop: AbortController; finished: Promise<unknown> }
@@ -211,9 +218,13 @@ export class LendingSandbox {
         child.once('close', () => reject(new Error('The lending sandbox proxy stopped.')))
         child.once('error', reject)
       })
-      const run = (argv: string[]) => {
+      const run: GuestCommands['run'] = (argv, input) => {
         signal.throwIfAborted()
-        return docker(['exec', '--workdir', '/work/repo', name, ...argv], Math.max(1, Math.ceil(until - Date.now())), signal)
+        if (input !== undefined && Buffer.byteLength(input) > caps.diskMiB * 1024 ** 2) {
+          throw new Error('The command input exceeds the lending sandbox disk limit.')
+        }
+        return docker(['exec', ...(input === undefined ? [] : ['-i']), '--workdir', '/work/repo', name, ...argv],
+          Math.max(1, Math.ceil(until - Date.now())), signal, input)
       }
       await Promise.race([connected, disconnected, abort])
       let result: T
