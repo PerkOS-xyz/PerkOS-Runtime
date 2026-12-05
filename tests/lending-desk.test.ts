@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -98,6 +98,27 @@ it('acknowledges cancellation before submission and keeps the latest accepted cl
   expect(call('lend.status', 2)).toMatchObject({ state: 'queued' })
   expect(call('lend.submit', 5)).toMatchObject({ counter: 5, state: 'queued' })
   expect(() => call('lend.submit', 4)).toThrow('no longer current')
+})
+
+it('acknowledges cancellation when a full history already precludes submission', () => {
+  const lender = key()
+  const borrower = key()
+  const grants = new LendingGrants(join(dir, 'grants.json'), vi.fn())
+  const { id } = grants.issue(lender, borrower.jwk, 'Borrower', {
+    seat: { id: 'guest', modelRoute: 'builtin/local' }, may: [...LENDING_ACTIONS],
+    limits: { until: Date.now() + 60_000, taskLimit: 3, tokenBudget: 10, minuteBudget: 10, concurrent: 1,
+      maxBundleBytes: 60, maxPatchBytes: 100, maxTaskMinutes: 5 },
+    network: { egress: [] }, terms: { outputOwner: 'borrower', deletionPromise: 'Delete workspace.' },
+  })
+  const history = Array.from({ length: 1024 }, (_, index) => ({
+    grantId: id, taskId: `task-${index}`, counter: 1, events: [{ state: 'cancelled', at: Date.now() }],
+  }))
+  writeFileSync(join(dir, `tasks-${id}.json`), JSON.stringify(history))
+  const desk = new LendingDesk(dir, grants, vi.fn())
+  const ref = { grantId: id, taskId: 'new-task', counter: 1 }
+  expect(desk.call('lend.cancel', ref, borrower.thumbprint, lender.thumbprint)).toEqual({ ...ref, state: 'cancelled' })
+  expect(() => desk.call('lend.submit', { ...ref, text: 'Task', acceptance: 'Test', files: ['source'] },
+    borrower.thumbprint, lender.thumbprint)).toThrow('task history limit')
 })
 
 it('checks each task method against the specific actions in its grant', () => {

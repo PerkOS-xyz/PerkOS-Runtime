@@ -224,8 +224,8 @@ export class LendingDesk {
   private cancelClaim(tasks: Task[], ref: LendingTaskRef): LendingTaskStatus {
     const current = tasks.find(task => task.taskId === ref.taskId)
     if (current === undefined) {
-      if (tasks.length >= taskHistoryLimit) throw new DeskRefusal('This grant has reached its task history limit.')
-      this.save(tasks, { ...ref, events: [{ state: 'cancelled', at: Date.now() }] })
+      // At the permanent history limit, submit will always refuse a new task ID.
+      if (tasks.length < taskHistoryLimit) this.save(tasks, { ...ref, events: [{ state: 'cancelled', at: Date.now() }] })
     } else if (current.counter === ref.counter) {
       return this.cancelTask(tasks, current)
     } else if (ref.counter > (current.cancelledThrough ?? current.counter)) {
