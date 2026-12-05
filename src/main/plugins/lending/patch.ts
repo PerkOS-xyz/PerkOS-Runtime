@@ -1,5 +1,7 @@
 import { Buffer } from 'node:buffer'
+import { writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
+import { join } from 'node:path'
 import { looksSecret } from '../../../shared/knowledge-scan'
 import {
   lendingBlob, lendingBlobText, lendingCommitId, lendingDisplayPath, lendingGit, lendingSnapshot, lendingTree, withLendingObjects,
@@ -83,24 +85,46 @@ async function patchFinding(dir: string, baseTree: string, resultTree: string, p
   if (containsHome(text)) return 'The patch includes a lender home path.'
 }
 
-/** Export the net committed changes from a quiescent, trusted checkout. Snapshot unfinished work before calling. */
-export async function createLendingPatch(checkout: string, base: string, maxPatchBytes: number, {
+type PatchOptions = { unfinished?: boolean; lenderHomes?: string[] }
+
+async function formatLendingPatch(dir: string, base: string, resultTree: string, maxPatchBytes: number, {
   unfinished = false, lenderHomes = [],
-}: { unfinished?: boolean; lenderHomes?: string[] } = {}): Promise<LendingPatch> {
+}: PatchOptions): Promise<LendingPatch> {
+  const baseTree = (await lendingGit(dir, ['rev-parse', '--verify', base + '^{tree}'])).toString().trim()
+  if (baseTree === resultTree) return { state: 'ready', patch: Buffer.alloc(0), unfinished }
+  const snapshot = await lendingSnapshot(dir, resultTree, unfinished ? 'Unfinished lending task' : 'Lending task changes', base)
+  const patch = await lendingGit(dir, [
+    'format-patch', '--stdout', '--binary', '--no-renames', '--no-ext-diff', '--no-textconv',
+    '--no-stat', '--no-signature', '--no-notes', '--no-base', '--full-index', `${base}..${snapshot}`,
+  ], { bytes: maxPatchBytes, artifact: 'patch' })
+  const reason = await patchFinding(dir, baseTree, resultTree, patch, [homedir(), '/work/home', ...lenderHomes])
+  return reason ? { state: 'held', localPatch: patch, reason, unfinished } : { state: 'ready', patch, unfinished }
+}
+
+/** Export the net committed changes from a quiescent, trusted checkout. Snapshot unfinished work before calling. */
+export async function createLendingPatch(checkout: string, base: string, maxPatchBytes: number,
+  options: PatchOptions = {}): Promise<LendingPatch> {
   lendingCommitId(base)
   const head = (await lendingGit(checkout, ['rev-parse', '--verify', 'HEAD^{commit}'])).toString().trim()
   return withLendingObjects(checkout, async dir => {
     await lendingGit(dir, ['merge-base', '--is-ancestor', base, head])
-    const treeId = async (commit: string) =>
-      (await lendingGit(dir, ['rev-parse', '--verify', commit + '^{tree}'])).toString().trim()
-    const [baseTree, resultTree] = await Promise.all([treeId(base), treeId(head)])
-    if (baseTree === resultTree) return { state: 'ready', patch: Buffer.alloc(0), unfinished }
-    const snapshot = await lendingSnapshot(dir, resultTree, unfinished ? 'Unfinished lending task' : 'Lending task changes', base)
-    const patch = await lendingGit(dir, [
-      'format-patch', '--stdout', '--binary', '--no-renames', '--no-ext-diff', '--no-textconv',
-      '--no-stat', '--no-signature', '--no-notes', '--no-base', '--full-index', `${base}..${snapshot}`,
-    ], { bytes: maxPatchBytes, artifact: 'patch' })
-    const reason = await patchFinding(dir, baseTree, resultTree, patch, [homedir(), '/work/home', ...lenderHomes])
-    return reason ? { state: 'held', localPatch: patch, reason, unfinished } : { state: 'ready', patch, unfinished }
+    const resultTree = (await lendingGit(dir, ['rev-parse', '--verify', head + '^{tree}'])).toString().trim()
+    return formatLendingPatch(dir, base, resultTree, maxPatchBytes, options)
+  })
+}
+
+/** Apply a proposed patch to a temporary index and scan the result before using it in a checkout. */
+export async function normalizeLendingPatch(repository: string, base: string, candidate: Buffer, maxPatchBytes: number,
+  options: PatchOptions = {}): Promise<LendingPatch> {
+  lendingCommitId(base)
+  if (candidate.length > maxPatchBytes) throw new Error('The patch exceeds the grant’s patch limit.')
+  const proposed = Buffer.from(candidate)
+  return withLendingObjects(repository, async dir => {
+    await lendingGit(dir, ['read-tree', base + '^{commit}'])
+    const file = join(dir, 'candidate.patch')
+    await writeFile(file, proposed, { mode: 0o600 })
+    await lendingGit(dir, ['apply', '--cached', '--binary', file])
+    const resultTree = (await lendingGit(dir, ['write-tree'])).toString().trim()
+    return formatLendingPatch(dir, base, resultTree, maxPatchBytes, options)
   })
 }

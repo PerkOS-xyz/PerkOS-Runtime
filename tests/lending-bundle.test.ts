@@ -14,7 +14,7 @@ import { NodeKey } from '../src/main/core/node-key'
 import { createLendingBundle, unpackLendingBundle } from '../src/main/plugins/lending/bundle'
 import { LendingDesk } from '../src/main/plugins/lending/desk'
 import { apply, callLendingDesk, notifyHeldLendingPatches, submitLendingTask, type DeskListener } from '../src/main/plugins/lending'
-import { createLendingPatch } from '../src/main/plugins/lending/patch'
+import { createLendingPatch, normalizeLendingPatch } from '../src/main/plugins/lending/patch'
 import type { LendingSandbox } from '../src/main/plugins/lending/sandbox'
 import type { LendingSeats } from '../src/main/plugins/lending/seat'
 
@@ -171,6 +171,36 @@ it('exports an applicable unfinished patch and enforces the exact byte cap', asy
   git(borrower, 'am', file)
   expect(readFileSync(join(borrower, 'readme.txt'), 'utf8')).toBe('partial café\n')
   expect(git(borrower, 'rev-parse', 'HEAD^{tree}')).toBe(git(lender, 'rev-parse', 'HEAD^{tree}'))
+})
+
+it('normalizes the returned patch against its base while leaving the borrower checkout and index alone', async () => {
+  const lenderBase = await lend()
+  writeFileSync(join(lender, 'readme.txt'), 'returned work\n')
+  commit(lender)
+  const returned = await createLendingPatch(lender, lenderBase, cap, { unfinished: true })
+  if (returned.state !== 'ready') throw new Error(returned.reason)
+
+  writeFileSync(join(borrower, 'readme.txt'), 'different committed contents\n')
+  const later = commit(borrower)
+  writeFileSync(join(borrower, 'staged.txt'), 'local staged file\n')
+  git(borrower, 'add', 'staged.txt')
+  writeFileSync(join(borrower, 'readme.txt'), 'local draft\n')
+  const status = git(borrower, 'status', '--porcelain')
+  const staged = git(borrower, 'write-tree')
+  const refs = git(borrower, 'for-each-ref')
+
+  const normalized = await normalizeLendingPatch(borrower, base, returned.patch, cap, { unfinished: true })
+  expect(normalized).toMatchObject({ state: 'ready', unfinished: true })
+  await expect(normalizeLendingPatch(borrower, later, returned.patch, cap)).rejects.toThrow('lending apply operation')
+  await expect(normalizeLendingPatch(borrower, base, returned.patch, returned.patch.length - 1)).rejects.toThrow('patch limit')
+  expect(git(borrower, 'status', '--porcelain')).toBe(status)
+  expect(git(borrower, 'write-tree')).toBe(staged)
+  expect(git(borrower, 'for-each-ref')).toBe(refs)
+  expect(readFileSync(join(borrower, 'readme.txt'), 'utf8')).toBe('local draft\n')
+  if (normalized.state !== 'ready') throw new Error(normalized.reason)
+  const file = join(root, 'normalized.patch')
+  writeFileSync(file, normalized.patch)
+  git(lender, 'apply', '--check', '--reverse', file)
 })
 
 it('round-trips a SHA-256 tree and returns a clean patch with Git object IDs', async () => {
