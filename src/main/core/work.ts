@@ -58,7 +58,7 @@ import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUN
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { DEFAULT_CLEANUP_GRACE_HOURS, MAX_BUILDER_LIMIT, type RouteClass } from '../../shared/contract'
 import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskCompletion, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
-import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, queuedWorkRecorded, TASK_LEASE_RENEW_MS } from '../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, nextOwnerCounter, queuedWorkRecorded, TASK_LEASE_RENEW_MS } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
 import { agentAccessBlock } from '../../shared/agent-access'
@@ -71,7 +71,7 @@ import { measureMergePhase } from './merge-telemetry'
 import { makeMergeTemp, outsideTaskStep, releaseWorkFolderTemp, removeMergeTemp, removeRunTemp, removeTaskTemp, type TaskStepKind, useWorkFolderTemp, withTaskStep } from './run-temp'
 import { gitAdvanceCheckedMain, baseBranch, CommitSecretError, folderRepository, gitBranchInMain, gitBuildBase, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, gitTaskMergePending, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, WorktreeRecoveryError, worktreeAdd, removeMergedTaskBranch, removePublishedWorktree } from './git'
 import { gitHubPullRequestState } from './git'
-import { prepareAgentWorkspace, projectWorktreeRoots, taskWorktreePaths } from './git'
+import { prepareAgentWorkspace, projectWorktreeRoots, taskWorktreePaths, worktreeRemove } from './git'
 import { CheckCache } from './check-cache'
 import { checkJournal, readChecks, runChecks, runShots, hasShotScript, suiteOnComputer, type Check } from './proof'
 import { isShotManifestPath, MAX_SHOTS, SHOT_MANIFEST_DIR } from './proof-manifest'
@@ -100,7 +100,8 @@ import { looksSecret } from './knowledge/note'
 import { redact } from './log'
 import { readJson, writeJson } from './store'
 import { taskSavedFileMatches, taskWriteFile } from './task-files'
-import { MAX_REVIEW_VALUE, MAX_VALUE } from './oplog'
+import { MAX_REVIEW_VALUE, MAX_VALUE, TASK_OWNERSHIP } from './oplog'
+import { applyBorrowedPatch, BorrowedCheckoutChanged, borrowedSeatId, isBorrowedSeat, type LendingBorrower } from '../plugins/lending/borrower'
 import type { ErrorCode } from '../../shared/error-codes'
 
 export { builderCapacity }
@@ -739,6 +740,7 @@ export class Work extends Service {
     ctx.on('projects/folder', projectId => {
       queueMicrotask(() => {
         if (this.gone()) return
+        this.resumeBorrowed(projectId)
         if (this.ctx.projects.board(projectId).some(task => task.dispatchState === 'queued' || task.dispatchState === 'after_update')) {
           this.resumeMovedBuilds(projectId)
           this.resumeDeferred()
@@ -786,7 +788,7 @@ export class Work extends Service {
       }
       if (touched === undefined) return
       const leaseTasks = new Set(touched.filter(change => change.entity === TASK
-        && (change.field === 'status' || change.field === 'ownerNode' || change.field === 'deleted')).map(change => change.entityId))
+        && (change.field === 'status' || change.field === 'ownerNode' || change.field === 'agentId' || change.field === 'deleted')).map(change => change.entityId))
       for (const id of leaseTasks) this.watchTaskLease(projectId, id)
       const ids = new Set(touched.filter(change => change.entity === TASK && change.field === BUILD_MOVE).map(change => change.entityId))
       for (const id of ids) {
@@ -941,7 +943,7 @@ export class Work extends Service {
   private watchTaskLease(projectId: string, id: string): void {
     const task = this.ctx.projects.task(id, projectId)
     if (task === undefined || task.status === 'Done') this.clearTaskTemps(id)
-    if (task?.status !== 'In progress' || task.ownerNode !== this.ctx.nodes.self().id) {
+    if (task?.status !== 'In progress' || task.ownerNode !== this.ctx.nodes.self().id || isBorrowedSeat(task.agentId)) {
       this.stopTaskLease(id)
       return
     }
@@ -1291,6 +1293,7 @@ export class Work extends Service {
       const taskId = this.unfinished.shift()!
       const task = this.ctx.projects.task(taskId)
       if (task === undefined || task.status !== 'In progress' || this.runs.has(taskId) || !this.ctx.projects.owns(task)) continue
+      if (isBorrowedSeat(task.agentId)) continue
       if (task.dispatchState === 'held' && task.connectionRetry?.at === null) continue
       if (task.dispatchState === 'queued' && this.movingBuild(task)) continue
       if (task.dispatchState === 'after_update') {
@@ -1313,6 +1316,7 @@ export class Work extends Service {
       moved += 1
     }
     for (const project of this.ctx.projects.list()) {
+      this.resumeBorrowed(project.id)
       for (const task of this.ctx.projects.board(project.id)) {
         if (task.status === 'In progress') this.watchTaskLease(project.id, task.id)
         if (task.planning?.state === 'running' && !this.planning.has(task.id)
@@ -1341,6 +1345,15 @@ export class Work extends Service {
     for (const id of this.slotWaits) if (!this.runs.has(id) && !this.deferred.has(id)) this.slotWaits.delete(id)
     this.note()
     return moved
+  }
+
+  private resumeBorrowed(projectId: string): void {
+    if (this.braked() || !this.ctx.get('lendingBorrower') || !this.ctx.projects.readyFolder(projectId)) return
+    for (const task of this.ctx.projects.board(projectId)) {
+      if (!isBorrowedSeat(task.agentId) || !this.ctx.projects.owns(task) || task.status !== 'In progress' || this.runs.has(task.id)) continue
+      try { this.startTask(task.id, undefined, true) }
+      catch (error) { this.logStartRefused(task.id, error) }
+    }
   }
 
   /** Reserve this computer, then pause builders after their grace period. */
@@ -3164,6 +3177,46 @@ export class Work extends Service {
     }
   }
 
+  /** The desktop assignment handler supplies a grant selected by the person at this window. */
+  assignBorrowed(taskId: string, grantId: string): Task {
+    const task = this.ctx.projects.task(taskId)
+    const project = task && this.ctx.projects.project(task.projectId)
+    const borrower = this.ctx.get('lendingBorrower')
+    const self = this.ctx.nodes.self()
+    if (!task || !project || !borrower || !this.ctx.projects.owns(task) || task.status !== 'Backlog' || this.runs.has(taskId)
+      || this.ctx.projects.boardColumns(project.id) || !this.ctx.projects.readyFolder(project.id)?.common
+      || task.branch !== undefined || task.worktree !== undefined) {
+      throw new Error('Choose a task in Backlog on a project with a Git checkout on this computer.')
+    }
+    const agentId = borrowedSeatId(grantId)
+    const exclusion = buildNodeExclusion(project, self.id) ?? buildAgentExclusion(project, self.id, agentId)
+    if (exclusion !== undefined) throw new Error(exclusion)
+    const { grant } = borrower.available(agentId)
+    return this.ctx.projects.reassign(taskId, { ownerNode: self.id, ownerName: self.name,
+      agentId, agentName: grant.seat.modelRoute, recoverStarted: true })
+  }
+
+  takeBackBorrowed(task: Task, reason: string, by?: Initiator): boolean {
+    const borrower = this.ctx.get('lendingBorrower')
+    const claim = borrower?.claim(task)
+    if (!borrower || !claim || !borrower.match(task.id, claim)) return false
+    const scope = projectScope(task.projectId)
+    this.ctx.oplog.transaction(() => {
+      const written = this.ctx.oplog.write(scope, TASK, task.id, {
+        [TASK_OWNERSHIP]: { ownerNode: claim.ownerNode, counter: nextOwnerCounter(claim.counter), seen: this.ctx.oplog.vector(scope) },
+      })
+      if (!written.some(op => op.field === TASK_OWNERSHIP)) throw new Error('The task’s ownership changed before takeback.')
+      this.ctx.projects.reassign(task.id, {
+        ownerNode: claim.ownerNode, ownerName: this.ctx.nodes.self().name, recoverStarted: true, rebalanceNotice: reason,
+      })
+      if (by !== undefined) this.ctx.oplog.write(scope, TASK, task.id, { dispatchState: 'held' })
+    })
+    this.ctx.get('log')?.write('info', 'task.stopped', { ...taskJournal(task), by, msg: reason })
+    this.stopLostTask(task.id)
+    void borrower.cancel(task.id).catch(this.caught('work.step', 'cancel borrowed task', undefined, { taskId: task.id }))
+    return true
+  }
+
   private logStartRefused(taskId: string, error: unknown, by?: Initiator): void {
     const task = this.ctx.projects.task(taskId)
     this.ctx.get('log')?.write('warn', 'task.start_refused', { taskId, taskCode: task?.code, projectId: task?.projectId, by, msg: error instanceof Error ? error.message : String(error) })
@@ -3374,7 +3427,17 @@ export class Work extends Service {
       }
       return
     }
-    if (stage.kind === 'legacy') {
+    const borrowed = isBorrowedSeat(agentId)
+    if (borrowed) {
+      const borrower = this.ctx.get('lendingBorrower')
+      if (!borrower || stage.kind !== 'legacy' || checkout.common === undefined || task.worktree !== undefined || task.branch !== undefined) {
+        throw new Error('This task cannot start in a borrowed seat.')
+      }
+      if (!resumed) {
+        borrower.available(agentId)
+        this.checkDependencies(task, by, true)
+      }
+    } else if (stage.kind === 'legacy') {
       let agent = this.ctx.bots.get(agentId)
       if (agent === undefined) throw new Error('That agent no longer exists.')
       const project = this.ctx.projects.project(task.projectId)
@@ -3396,7 +3459,7 @@ export class Work extends Service {
     // Who started it stays with the task for every computer; a start with nobody known clears the last one.
     if (!resumed) this.slotWaits.delete(taskId)
     const defer = this.ctx.nodes.updater?.holdingStarts === true
-    const preflightInBacklog = previous?.state.state !== 'working' && task.status === 'Backlog' && task.agentId !== undefined && checkout.common !== undefined
+    const preflightInBacklog = !borrowed && previous?.state.state !== 'working' && task.status === 'Backlog' && task.agentId !== undefined && checkout.common !== undefined
       && (task.dispatchState === 'prerequisite_wait' || (stage.kind === 'legacy' && task.dispatchState === undefined && buildReferences(task.prompt).length > 0))
     if (preflightInBacklog && !defer && task.dispatchState !== 'prerequisite_wait') {
       this.ctx.projects.record(taskId, { dispatchState: 'prerequisite_wait', waitNotice: 'Checking prerequisites on main.', ...buildKnowledgeChange(task, by, resumed) }, by)
@@ -3407,6 +3470,10 @@ export class Work extends Service {
       this.deferred.delete(taskId)
     }
     if (!preflightInBacklog || defer) this.recordQueuedBuild(task, by, resumed, defer)
+    if (borrowed && (task.attempt === undefined || task.status === 'Backlog')) {
+      const runNumber = (task.attempt?.runNumber ?? 0) + 1
+      this.ctx.projects.record(taskId, { attempt: { runId: randomUUID(), runNumber, attemptId: `${taskId}:${runNumber}`, agentId }, diffStart: null })
+    }
     if (defer) this.noteReady(task, 'updating')
     if (previous?.state.state === 'working') {
       // The old run still owns its workspace until it unwinds.
@@ -3570,6 +3637,7 @@ export class Work extends Service {
    */
   stop(taskId: string, by?: Initiator): void {
     const subject = this.ctx.projects.task(taskId)
+    if (subject && this.takeBackBorrowed(subject, 'Stopped using the borrowed seat.', by ?? { kind: 'person' })) return
     const planning = this.planning.get(taskId)
     if (planning) {
       this.planning.delete(taskId)
@@ -5457,6 +5525,7 @@ export class Work extends Service {
     if (stage.kind !== 'legacy') return stage.seat?.agentId
     const { agentId } = task
     if (agentId === undefined || !this.ctx.projects.owns(task)) return agentId
+    if (isBorrowedSeat(agentId)) return agentId
     const agent = this.ctx.bots.get(agentId)
     if (agent === undefined) return task.pin?.agentId === undefined ? undefined : agentId
     project ??= this.ctx.projects.project(task.projectId)
@@ -5790,7 +5859,7 @@ export class Work extends Service {
       const capture = (trim: ContextTrim) => trims.push(trim)
       const task = typeof subject?.taskId === 'string' && project !== undefined ? this.ctx.projects.task(subject.taskId, project.id) : undefined
       const pluginFolder = folder ?? (task?.ownerNode === this.ctx.nodes.self().id ? task?.worktree : undefined) ?? project?.folder
-      if (project) {
+      if (project && !isBorrowedSeat(task?.agentId)) {
         seatTools = await this.ctx.get('desks')?.seatTools(project.id,
           task ? this.ctx.projects.taskStage(task).seat?.seat : undefined, agent.id, picked.runtime,
           pluginFolder ? { folder: pluginFolder, access: 'read-only', allow: project.allow } : undefined, signal)
@@ -6521,8 +6590,9 @@ export class Work extends Service {
     const business = reviewBusiness(project, orgs)
     const local = { nodeId: self.id, name: self.name, fullAccessProjects: undefined, agents: this.ctx.bots.list().filter(bot => matchesReviewerBusiness(bot, business, orgs)) }
     const online = this.ctx.get('roster')?.reviewReachable() ?? this.ctx.nodes.reachable()
-    const nodes = [...(this.diskHold === undefined ? [local] : []),
-      ...(this.ctx.get('roster')?.list() ?? []).filter(node => node.nodeId !== self.id && online.has(node.nodeId) && !node.updateDraining && !node.diskHeld)]
+    const nodes = [...(this.diskHold === undefined && (!isBorrowedSeat(task.agentId) || task.ownerNode === self.id) ? [local] : []),
+      ...(isBorrowedSeat(task.agentId) ? [] : this.ctx.get('roster')?.list() ?? [])
+        .filter(node => node.nodeId !== self.id && online.has(node.nodeId) && !node.updateDraining && !node.diskHeld)]
     const verdicts = this.ctx.projects.reviewerVerdicts()
     return nodes.flatMap(node => node.agents.filter(agent => {
       const id = node.nodeId + ':' + agent.id
@@ -6973,7 +7043,7 @@ export class Work extends Service {
       const project = this.ctx.projects.project(record.projectId)
       if (project !== undefined && !localRuntimeAccess(this.ctx, runtime ?? '').includes(project.access ?? 'ask')) throw new Error(NO_ACCESS_REVIEWER)
       const task = this.ctx.projects.task(record.taskId)
-      const folder = record.part && task?.ownerNode === this.ctx.nodes.self().id ? task.worktree : undefined
+      const folder = record.part && !isBorrowedSeat(task?.agentId) && task?.ownerNode === this.ctx.nodes.self().id ? task.worktree : undefined
       let answer = await this.reviewAnswer(record.agentId, record.prompt, run.controller.signal, text => {
         // Journal how long the reviewer took to its first line of output.
         if (!firstLine && began !== undefined && text.length > 0) {
@@ -7092,6 +7162,8 @@ export class Work extends Service {
         if (run.state.state === 'queued') this.removeRun(id)
         continue
       }
+      const borrowed = this.ctx.projects.task(id)
+      if (borrowed && this.takeBackBorrowed(borrowed, reason, { kind: 'person' })) continue
       if (run.state.state === 'queued') {
         this.removeRun(id)
         this.activity.forget(id)
@@ -7301,6 +7373,7 @@ export class Work extends Service {
     if (workflow && previous.status === 'Done') {
       throw new Error('Use the board workflow actions to send this task back.')
     }
+    const borrowedReview = previous?.status === 'Review' && isBorrowedSeat(previous.agentId)
     const legacyNote = previous && legacyPersonSendBack(previous)
     const sendBackNote = by === 'person' ? {
       id: delivery?.noteId ?? randomUUID(), text: trimmed.slice(0, 4000), author: initiatorText(from),
@@ -7313,7 +7386,7 @@ export class Work extends Service {
       ...(by === 'person' || conflictFiles !== undefined ? { reviewRounds: null, catchUps: null, uncountedReviews: null, checksWithout: null } : {}), ...(by === 'person' ? { catchUp: null } : {}), sendBackNotes: [...(previous?.sendBackNotes ?? []), trimmed.slice(0, 4000)].slice(-8), feedback: by === 'reviewer' && previous?.reviews?.at(-1)?.part !== undefined ? trimmed : trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: by === 'person' ? PERSON_SENT_BACK : null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null }
     if (workflow && previous.status === 'Review') {
       this.ctx.projects.recordWorkflowDecision(taskId, { ...patch, status: 'Backlog' }, from)
-    } else this.ctx.projects.record(taskId, patch, from)
+    } else this.ctx.projects.record(taskId, borrowedReview ? { ...patch, status: 'Backlog', agentId: null, agentName: null } : patch, from)
     const task = this.ctx.projects.task(taskId)!
     if (by !== 'sparky') this.ctx.get('coordinator')?.proposeRule(task)
     // Retire the old request so a later approval can prepare a fresh card, even for the same head.
@@ -7324,6 +7397,7 @@ export class Work extends Service {
       taskId, taskCode: task.code, projectId: task.projectId, by: from,
       data: { note: trimmed.slice(0, 300), ...(delivery === undefined ? {} : { requestId: delivery.requestId }) },
     })
+    if (borrowedReview) return
     const agent = this.ctx.bots.get(task.agentId ?? '')
     if (agent !== undefined && cannotRunCommands(agent, task.projectId)) this.queueCommandRetry(task, agent, from)
     else {
@@ -7474,7 +7548,8 @@ export class Work extends Service {
       const preflightInBacklog = run.preflightInBacklog && task?.status === 'Backlog' && task.dispatchState === 'prerequisite_wait'
       const stage = task === undefined ? undefined : this.ctx.projects.taskStage(task)
       const assigned = preflightInBacklog && stage?.kind === 'build' ? stage.seat?.agentId : task?.agentId
-      if (task === undefined || (!preflightInBacklog && task.status !== 'In progress') || !this.ctx.projects.owns(task) || assigned !== agentId || agent === undefined) {
+      if (task === undefined || (!preflightInBacklog && task.status !== 'In progress') || !this.ctx.projects.owns(task) || assigned !== agentId
+        || (agent === undefined && !isBorrowedSeat(agentId))) {
         this.removeRun(id)
         this.slotWaits.delete(id)
         this.activity.forget(id)
@@ -7521,7 +7596,7 @@ export class Work extends Service {
           continue
         }
       }
-      if (cannotRunCommands(agent, task.projectId)) {
+      if (agent && cannotRunCommands(agent, task.projectId)) {
         this.removeRun(id)
         this.slotWaits.delete(id)
         this.activity.forget(id)
@@ -7529,7 +7604,7 @@ export class Work extends Service {
         continue
       }
       if (run.resumedAfterUpdate) nextHeld ??= run
-      const retryAt = Math.max(task.connectionRetry?.at ?? 0, this.ctx.get('runtimes')?.connectionRestUntil(agent.runtime) ?? 0)
+      const retryAt = Math.max(task.connectionRetry?.at ?? 0, (agent && this.ctx.get('runtimes')?.connectionRestUntil(agent.runtime)) ?? 0)
       if (retryAt > Date.now()) {
         nextConnectionTry = Math.min(nextConnectionTry, retryAt)
         continue
@@ -7704,6 +7779,10 @@ export class Work extends Service {
     const start = async (): Promise<void> => {
       run.state.state = 'working'
       this.refreshKeepAwake?.()
+      if (review === undefined && task && attempt && isBorrowedSeat(agentId)) {
+        await this.runBorrowed(task, run, task.attempt ?? attempt)
+        return
+      }
       let buildFolder: BuildFolder | undefined
       if (review === undefined && task !== undefined) {
         buildFolder = await this.prepareBuild(task, run)
@@ -7811,6 +7890,10 @@ export class Work extends Service {
       if (this.gone()) return
       if (run.lostOwnership) {
         this.activity.forget(run.state.taskId)
+        if (isBorrowedSeat(agentId)) {
+          this.note()
+          this.push(true)
+        }
         this.next()
         return
       }
@@ -7861,6 +7944,80 @@ export class Work extends Service {
     }).catch(error => {
       if (!this.gone()) this.ctx.get('log')?.write('error', 'work.run_failed', { ...logFields, msg: String(error) })
     })
+  }
+
+  private async runBorrowed(task: Task, run: Run, attempt: NonNullable<Task['attempt']>): Promise<void> {
+    const { id, projectId } = task
+    const { signal } = run.controller
+    const borrower: LendingBorrower | undefined = this.ctx.get('lendingBorrower')
+    const project = this.ctx.projects.project(projectId)
+    const repository = project?.folder
+    if (!borrower || !project || !repository) return
+    const running = this.ctx.projects.record(id, { attempt, dispatchState: 'working', waitNotice: 'Waiting for the lending computer.' })
+    const claim = borrower.claim(running)
+    if (!claim) return
+    if (task.diffStart === undefined) this.ctx.projects.renewTaskLease(running)
+    run.state.attemptId = attempt.attemptId
+    run.state.runId = attempt.runId
+    this.movement(run, 'Waiting for the lending computer.')
+    this.push(true)
+    const current = (): Task => {
+      signal.throwIfAborted()
+      const latest = borrower.match(id, claim)
+      if (!latest || this.ctx.projects.project(projectId)?.folder !== repository) throw new Error('The borrowed task or its project folder changed.')
+      return latest
+    }
+    let checkout: Awaited<ReturnType<typeof worktreeAdd>> | undefined
+    let handedIn = false
+    let checkoutChanged = false
+    try {
+      const base = task.diffStart ? { ref: 'HEAD', commit: task.diffStart } : await gitBuildBase(repository, signal)
+      if (base === undefined) throw new Error('Could not read the lending base commit.')
+      current()
+      if (task.diffStart === undefined) this.ctx.projects.record(id, { diffStart: base.commit })
+      const patch = await borrower.patch(current(), repository, base.commit, signal)
+      if (patch === undefined) return
+      current()
+      const branch = 'perkos/borrowed-' + attempt.runId
+      checkout = await worktreeAdd({ repoPath: repository, dataDir: this.dataDir, workFolder: this.workFolder,
+        projectId, taskId: id, shortId: id.slice(0, 8), branch, startAt: base })
+      const folder = checkout.worktreePath
+      await this.inTaskStep(id, 'build', async () => {
+        await gitExclude(folder, '.perkos/')
+        await gitExclude(folder, 'proof/')
+        await applyBorrowedPatch(folder, base.commit, patch, current().files, current)
+        const tree = await reviewedTree(folder)
+        const fields = taskJournal(task)
+        const checks = await readBuildChecks(folder, undefined, base.commit, signal)
+        const proof = checks.length === 0 ? [] : await checkLine.run({
+          code: task.code ?? id, kind: 'build', signal, log: this.ctx.get('log'), fields,
+          ready: () => { this.movement(run, 'Checking borrowed work'); this.push(true) },
+        }, async ({ workers }) => {
+          current()
+          return runChecks({ folder, checks, full: project.access === 'full', workers, signal, fresh: true,
+            checkMinutes: project.checkMinutes, proofProducer: 'build', computer: this.ctx.nodes.self().name,
+            onFinished: checkJournal(this.ctx.get('log'), fields) })
+        })
+        if (await reviewedTree(folder) !== tree) throw new Error('The borrowed work changed during checks.')
+        const destination = await gitStatus(repository)
+        current()
+        this.ctx.projects.recordBuild(id, { status: 'Review', worktree: folder, branch, diffStart: base.commit, diffBase: base.commit,
+          pushRepo: destination.github ?? null, proof: proof.map(check => ({ ...check, tree })), reviewTree: tree,
+          result: 'Received the patch from the borrowed seat.', error: null, waitNotice: null, dispatchState: null })
+        handedIn = true
+      })
+    } catch (error) {
+      checkoutChanged = error instanceof BorrowedCheckoutChanged
+      if (!signal.aborted && borrower.match(id, claim)) {
+        this.ctx.projects.recordBuild(id, { status: 'Backlog', dispatchState: 'held', diffStart: null,
+          waitNotice: null, error: error instanceof Error ? error.message : String(error) })
+      }
+    } finally {
+      if (!signal.aborted || run.lostOwnership) borrower.forgetPatch(id, claim.runId)
+      if (checkout && !handedIn && !checkoutChanged && (!signal.aborted || run.lostOwnership)) {
+        await worktreeRemove({ repoPath: repository, worktreePath: checkout.worktreePath, branch: checkout.branch, deleteBranch: true })
+      }
+    }
   }
 
   private async prepareBuild(task: Task, run: Run): Promise<BuildFolder | undefined> {

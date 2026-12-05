@@ -12,6 +12,7 @@ import { signedBy, thumbprintOf, type NodeKey, type PublicJwk } from '../../core
 import { DeskRefusal, type LendingDesk, type TaskMethod } from './desk'
 import { createLendingBundle, encodedArtifactBytes } from './bundle'
 import { builtinLendingExecutor, LendingRunner, type LendingExecutorResolver } from './runner'
+import { LendingBorrower } from './borrower'
 import type { LendingSandbox } from './sandbox'
 
 export const name = 'lending'
@@ -91,6 +92,7 @@ export function apply(ctx: Context, { desk, sandbox, register, resolveExecutor =
     }
   })
   ctx.effect(() => register((request, response, access) => listenAtDesk(desk, request, response, access, dispatch)))
+  ctx.inject(['db'], scope => { scope.plugin(LendingBorrower, { dataDir: scope.db.dataDir }) })
   ctx.on('lending/notice', (_seat, notice) => { if (notice === 'ended') desk.stopEndedGrants() })
 }
 
