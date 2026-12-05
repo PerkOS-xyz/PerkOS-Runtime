@@ -2,7 +2,7 @@ import { taskScope } from './task-scope'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Bot, BuildWait, Project, RosterNode, Routine, RoutineDraft, Task, TaskDraft, WorkState } from '../../shared/contract'
 import type { Initiator } from '../../shared/initiator'
-import { copyNames, FINISH_REVIEW, parseHomeProposal, parseProposal, routineSchedule, type ProposalOutcome, type ReplacementReviewDecision, type ProposedAction as SharedAction } from '../../shared/sparky-proposal'
+import { canFinishReplacedReview, copyNames, FINISH_REVIEW, parseHomeProposal, parseProposal, routineSchedule, type ProposalOutcome, type ReplacementReviewDecision, type ProposedAction as SharedAction } from '../../shared/sparky-proposal'
 import { REVIEW_LIMIT } from '../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, DEFAULT_MERGE_MAX_LINES, REVIEW_ROUND_CAP } from '../../shared/review'
 import type { SparkyCard } from '../../shared/sparky-status'
@@ -411,7 +411,7 @@ export function checkCycleClose(project: Project, number: unknown): CheckedActio
   return { label: 'Close Cycle ' + cycle.number, details: ['Starts Cycle ' + (cycle.number + 1) + ' and carries unfinished tasks forward.'], call: ['projects.closeCycle', project.id, cycle.id] }
 }
 
-type Board = Pick<Task, 'id' | 'name' | 'code' | 'status' | 'parents' | 'agentId' | 'ownerNode' | 'dispatchState' | 'files'>[]
+type Board = Pick<Task, 'id' | 'name' | 'code' | 'status' | 'parents' | 'agentId' | 'ownerNode' | 'dispatchState' | 'attempt' | 'files'>[]
 
 // A later explicit update can close a cycle through a wait we add now.
 function futureWaiters(board: Board, actions: readonly ProposedAction[], taskId: string): Set<string> {
@@ -761,10 +761,10 @@ export function checkActions(
           if (task!.status !== 'Review') throw new Error(label + ' is not in Review.')
           return { label: 'Review ' + label + ' again', details: [], taskId: task!.id, call: ['tasks.reviewAgain', task!.id] }
         case 'done': {
-          if (task!.status !== 'Review') throw new Error(label + ' is not in Review.')
+          if (!canFinishReplacedReview(task!, action.replacementPr)) throw new Error(label + ' must be in Review or held after a build attempt with a replacement pull request.')
           const decision = action.replacementPr === undefined ? action.reason : { reason: action.reason, replacementPr: action.replacementPr }
           const details = action.replacementPr === undefined ? [action.reason] : [action.reason, 'Replacement pull request ' + action.replacementPr]
-          return { label: 'Move ' + label + ' from Review to Done', details, taskId: task!.id, call: [FINISH_REVIEW, task!.id, decision] }
+          return { label: 'Move ' + label + ' from ' + task!.status + ' to Done', details, taskId: task!.id, call: [FINISH_REVIEW, task!.id, decision] }
         }
         case 'note':
           return { label: 'Send a note to ' + label, details: [action.note], taskId: task!.id, call: ['tasks.note', task!.id, action.note] }

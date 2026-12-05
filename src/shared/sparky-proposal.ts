@@ -1,4 +1,4 @@
-import type { Routine, RoutineDraft, TaskPriority } from './contract'
+import type { Routine, RoutineDraft, Task, TaskPriority } from './contract'
 import { sayable } from './initiator'
 import { sparkyAdminSentence } from './sparky-roles'
 import { hasUnseen } from './unseen'
@@ -23,8 +23,13 @@ export class InvalidTaskName extends Error {
   }
 }
 export const FINISH_REVIEW = 'tasks.finishReplacedReview'
-const doneBrief = '{"kind":"done","task":"TASK-2","reason":"...","replacementPr":"https://github.com/owner/repo/pull/12"}. Use only when the person asks to close work in Review because its pull request was closed or its work is already in main. Include replacementPr only for an explicit replacement pull request URL supplied by the person. Runtime verifies it is merged into main before closing the task. The person must press Do it on the card.'
+const doneBrief = '{"kind":"done","task":"TASK-2","reason":"...","replacementPr":"https://github.com/owner/repo/pull/12"}. Use when the person asks to close work in Review because its pull request was closed or its work is already in main. A previously attempted task held in Backlog can be closed only with an explicit replacement pull request. Include replacementPr only for a full URL supplied by the person. Runtime verifies it is merged into main before closing the task. The person must press Do it on the card.'
 export type ReplacementReviewDecision = { reason: string; replacementPr: string }
+
+export function canFinishReplacedReview(task: Pick<Task, 'status' | 'dispatchState' | 'attempt'>, replacementPr?: string): boolean {
+  return task.status === 'Review' || (replacementPr !== undefined && task.status === 'Backlog'
+    && task.dispatchState === 'held' && task.attempt !== undefined)
+}
 
 export function replacementPullRequest(url: string): { repo: string; number: string } | undefined {
   const match = /^https:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/([1-9][0-9]*)$/.exec(url)

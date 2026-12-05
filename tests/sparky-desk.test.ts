@@ -3629,7 +3629,7 @@ describe('Sparky proposals', () => {
     }
   })
 
-  it('closes a linked Review task with a verified replacement pull request in main', async () => {
+  it.each(['Review', 'Backlog'] as const)('closes a linked %s task with a verified replacement pull request in main', async status => {
     const replaced = 'https://github.com/example/repo/pull/12'
     const replacementPr = 'https://github.com/example/repo/pull/13'
     const commit = 'a'.repeat(40)
@@ -3650,9 +3650,12 @@ describe('Sparky proposals', () => {
     try {
       const owner = remote.nodes.self()
       const project = remote.projects.create({ orgId: remote.orgs.active(), name: 'Coffee shop' })
-      const task = remote.projects.createTask({ projectId: project.id, name: 'Checkout page', status: 'Review', ownerNode: owner.id })
+      const task = remote.projects.createTask({ projectId: project.id, name: 'Checkout page', status, ownerNode: owner.id })
       remote.projects.record(task.id, {
         pr: replaced, pushRepo: 'example/repo', branch: 'original-attempt', approvedHead: 'c'.repeat(40),
+        ...(status === 'Backlog' ? {
+          dispatchState: 'held', attempt: { attemptId: `${task.id}:1`, runId: 'run-1', runNumber: 1, agentId: 'builder' },
+        } : {}),
       })
       const scope = 'project:' + project.id
       ctx.projects.adopt(remote.projects.project(project.id)!)
@@ -3662,8 +3665,8 @@ describe('Sparky proposals', () => {
         createApi(remote, { ...host, local: false, peer: ctx.nodes.self().id, asking }).handlers[method]!(...args))
       const reason = 'The verified implementation replaced the original attempt.'
       const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'done', task: task.code, reason, replacementPr }])
-      expect(proposal.reply?.card).toMatchObject({ kind: 'proposal', buttonOnly: true, rows: [
-        { label: expect.stringContaining('from Review to Done'), details: [reason, 'Replacement pull request ' + replacementPr] },
+      expect(proposal.reply?.card, proposal.reply?.content).toMatchObject({ kind: 'proposal', buttonOnly: true, rows: [
+        { label: expect.stringContaining(`from ${status} to Done`), details: [reason, 'Replacement pull request ' + replacementPr] },
       ] })
       await expect(proposal.decide(true, 'voice')).rejects.toThrow('Choose Do it')
       expect(github).not.toHaveBeenCalled()
@@ -3676,10 +3679,29 @@ describe('Sparky proposals', () => {
         notes: [{ state: 'recorded', text: expect.stringContaining(commit) }],
       })
       expect(closed.approvedHead).toBeUndefined()
+      expect(closed.dispatchState).toBeUndefined()
     } finally {
       await remote.fiber.dispose()
       await ctx.fiber.dispose()
     }
+  })
+
+  it('requires both an attempt and a replacement pull request for a held Backlog task', async () => {
+    const github = vi.fn()
+    const ctx = await core(true, dataDir, undefined, false, github)
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Checkout page', status: 'Backlog' })
+      const reason = 'This work landed separately.'
+      const pr = 'https://github.com/example/repo/pull/13'
+      const person = { kind: 'person' } as const
+      ctx.projects.record(task.id, { pushRepo: 'example/repo', dispatchState: 'held' })
+      await expect(ctx.work.finishReplacedReview(task.id, reason, person, pr)).rejects.toThrow('after a build attempt')
+      ctx.projects.record(task.id, { attempt: { attemptId: `${task.id}:1`, runId: 'run-1', runNumber: 1, agentId: 'builder' } })
+      await expect(ctx.work.finishReplacedReview(task.id, reason, person)).rejects.toThrow('with a replacement pull request')
+      expect(github).not.toHaveBeenCalled()
+      expect(ctx.projects.task(task.id)?.status).toBe('Backlog')
+    } finally { await ctx.fiber.dispose() }
   })
 
   it.each([
