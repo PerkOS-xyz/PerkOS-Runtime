@@ -2,7 +2,7 @@ import { approvePending, legacyComputer } from './link-fixture'
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
-import { LENDING_ACTIONS, LENDING_ROUTE_NOTICE, LINK_ACTIONS, type CoreEvent, type LendingDeskCalls, type LendingGrantDraft, type RuntimeStatus } from '../src/shared/contract'
+import { LENDING_ACTIONS, LENDING_ROUTE_NOTICE, LINK_ACTIONS, type CoreEvent, type LendingDeskCalls, type LendingGrant, type LendingGrantDraft, type RuntimeStatus } from '../src/shared/contract'
 import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
 import { LINK_QUEUE_CHARS } from '../src/main/core/link-queue'
 import { Coordinator } from '../src/coordinator/client'
@@ -802,8 +802,19 @@ describe('remote access', () => {
       const node = await approvePending(borrower.nodes, remote, await borrower.nodes.link(invitation.text, ''))
       const link = borrower.nodes['links'].get(node.id)!
       const linked = { token: (await borrower.secrets.get('node/' + node.id))!, key: borrower.nodes.key! }
-      const desk = <M extends keyof LendingDeskCalls>(method: M, args: LendingDeskCalls[M]['args']) =>
-        callLendingDesk({ ...anonymous(), borrower: linked }, method, args)
+      const desk = <M extends keyof LendingDeskCalls>(method: M, args: LendingDeskCalls[M]['args'], grant?: LendingGrant) =>
+        callLendingDesk({ ...anonymous(), borrower: linked }, method, args, grant)
+      const rawDesk = async (method: keyof LendingDeskCalls, args: unknown, sender = linked): Promise<unknown> => {
+        const body = JSON.stringify({ method, args })
+        const proof = sender.key.sign('perkos-lending-call-v1+jwt', {
+          aud: thumbprintOf(lender), digest: createHash('sha256').update(body).digest('base64url'), at: Date.now(),
+        })
+        const response = await pinnedPost(new URL(LENDING_PATH, address()), agent,
+          { authorization: 'Bearer ' + sender.token, 'perkos-lending-proof': proof }, body)
+        const message = await response.json() as { result?: unknown; error?: string }
+        if (!response.ok) throw new Error(message.error)
+        return message.result
+      }
       await expect(desk('lend.offer', { invitation: invitationSecret })).rejects.toThrow('current lending invitation')
       await expect(desk('lend.request', { ...request, expectedTasks: 6 })).rejects.toThrow('offered limits')
       await expect(desk('lend.request', { ...request, limits: { ...limits, taskLimit: 1 } })).rejects.toThrow('offered limits')
@@ -860,10 +871,10 @@ describe('remote access', () => {
       remote.lendingSeats.remember(grant.id, 'Borrower memory')
       const ref = { grantId: grant.id, taskId: 'task-1', counter: 4 }
       const task = { ...ref, text: 'Update the docs.', acceptance: 'Explain the change.', files: ['docs/start.md'] }
-      await expect(desk('lend.submit', task)).resolves.toMatchObject({ ...ref, state: 'queued' })
+      await expect(desk('lend.submit', task, grant)).resolves.toMatchObject({ ...ref, state: 'queued' })
       await remote.disable()
       await remote.enable()
-      await expect(desk('lend.submit', task)).resolves.toMatchObject({ ...ref, state: 'queued' })
+      await expect(desk('lend.submit', task, grant)).resolves.toMatchObject({ ...ref, state: 'queued' })
       await expect(desk('lend.events', ref)).resolves.toEqual([{ state: 'queued', at: expect.any(Number) }])
       const question = remote.lendingDesk.ask(ref, 'Which heading?', ctx.nodes.key!.thumbprint)
       await expect(desk('lend.status', ref)).resolves.toMatchObject({ state: 'waiting for an answer', renewedAt: expect.any(Number) })
@@ -877,15 +888,15 @@ describe('remote access', () => {
       const args = { ...task, ...answer }
       const allRefused = (check: (method: typeof methods[number]) => Promise<unknown>, reason: string) =>
         Promise.all(methods.map(method => expect(check(method), method).rejects.toThrow(reason)))
-      await allRefused(method => desk(method, { ...args, grantId: crypto.randomUUID() }), 'does not allow')
-      await allRefused(method => callLendingDesk(stolen(), method, args), 'current signature')
+      await allRefused(method => rawDesk(method, { ...args, grantId: crypto.randomUUID() }), 'does not allow')
+      await allRefused(method => rawDesk(method, args, stolen().borrower), 'current signature')
       const another = remote.lending.issue(ctx.nodes.key!, linked.key.jwk, 'Borrower', draft)
       remote.lending.recordUsage(another.id, { tasks: 0, tokens: limits.tokenBudget, minutes: 0 })
-      await allRefused(method => desk(method, { ...args, grantId: another.id }), 'used its budget')
+      await allRefused(method => rawDesk(method, { ...args, grantId: another.id }), 'used its budget')
       await expect(desk('lend.end', ref)).resolves.toEqual({ ended: true })
       expect(readJson(join(dataDir, 'lending-seat-sessions', `${grant.id}.json`), null))
         .toEqual({ memory: 'Borrower memory', keepMemory: true })
-      await allRefused(method => desk(method, args), 'does not allow')
+      await allRefused(method => rawDesk(method, args), 'does not allow')
       await vi.waitFor(() => expect(link.open).toBe(true))
 
       // Previous versions fall through to the regular unsupported HTTP response and keep their core link.
