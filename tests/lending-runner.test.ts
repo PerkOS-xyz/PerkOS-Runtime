@@ -1,0 +1,124 @@
+import { generateKeyPairSync } from 'node:crypto'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import { LendingGrants } from '../src/main/core/lending-grant'
+import { NodeKey } from '../src/main/core/node-key'
+import { LendingDesk } from '../src/main/plugins/lending/desk'
+import { LendingRunner, type LendingExecutionProfile, type LendingExecutor } from '../src/main/plugins/lending/runner'
+import type { GuestCommands, LendingSandbox } from '../src/main/plugins/lending/sandbox'
+import type { LendingSeats } from '../src/main/plugins/lending/seat'
+import type { LendingTaskRef } from '../src/shared/contract'
+
+const key = () => new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+const profile: LendingExecutionProfile = { runtime: 'fixture', model: 'approved-model', routeClass: 'local' }
+const seatContext = { ...profile, prompt: 'Guest instructions and approved notes.', memory: 'Grant memory.' }
+const task = { text: 'Edit the fixture.', acceptance: 'The fixture passes.', files: ['fixture.txt'] }
+let dir: string
+beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'perkos-lending-runner-')) })
+afterEach(() => rmSync(dir, { recursive: true, force: true }))
+
+function setup() {
+  const lender = key()
+  const borrower = key()
+  const grants = new LendingGrants(join(dir, 'grants.json'), vi.fn())
+  const grant = grants.issue(lender, borrower.jwk, 'Borrower', {
+    seat: { id: 'guest', modelRoute: 'fixture/approved-model' }, may: ['submit', 'status', 'events'],
+    limits: { until: Date.now() + 60_000, taskLimit: 2, tokenBudget: 100, minuteBudget: 5, concurrent: 1,
+      maxBundleBytes: 100, maxPatchBytes: 100, maxTaskMinutes: 1 },
+    sandbox: { cpus: 1, memoryMiB: 512, diskMiB: 256 }, network: { egress: [] },
+    terms: { outputOwner: 'borrower', deletionPromise: 'Delete the workspace.' },
+  })
+  const ref = { grantId: grant.id, taskId: 'fixture', counter: 1 }
+  const checkout = join(dir, 'sandbox-checkout')
+  const guest = { signal: new AbortController().signal, run: vi.fn<GuestCommands['run']>() }
+  const sandboxRun = vi.fn(async (...[, , , work]: Parameters<LendingSandbox['run']>) => work(guest))
+  const seats = { context: vi.fn(() => ({ ...seatContext })) }
+  const makeDesk = () => new LendingDesk(dir, grants, vi.fn(), seats as unknown as LendingSeats,
+    { run: sandboxRun, running: () => false } as unknown as LendingSandbox)
+  const desk = makeDesk()
+  const call = (method: 'lend.submit' | 'lend.status' | 'lend.events', claim: LendingTaskRef = ref) =>
+    desk.call(method, { ...claim, ...task }, borrower.thumbprint, lender.thumbprint)
+  expect(call('lend.submit')).toMatchObject({ state: 'queued' })
+  return { checkout, grant, guest, issuer: lender.thumbprint, call, desk, makeDesk, ref, sandboxRun }
+}
+
+it('passes the approved profile and grant context to the model and sends its operations to the sandbox', async () => {
+  const { desk, ref, issuer, checkout, grant, guest, sandboxRun, call } = setup()
+  const path = "-fixture with 'quotes'.txt"
+  const after = 'Edición "literal"\n$fixture\0'
+  guest.run.mockResolvedValueOnce('Original\n').mockResolvedValueOnce('').mockResolvedValueOnce('Fixture passed')
+  const model = vi.fn<LendingExecutor<string>>(async ({ signal, readFile, writeFile, run }) => {
+    expect(signal).toBe(guest.signal)
+    expect(await readFile(path)).toBe('Original\n')
+    await writeFile(path, after)
+    return run(['node', '--test', 'fixture.test.js'])
+  })
+
+  await expect(new LendingRunner(desk, profile, model).run(ref, issuer, checkout)).resolves.toBe('Fixture passed')
+  expect(model).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    profile, prompt: seatContext.prompt, memory: seatContext.memory, task,
+  }))
+  expect(sandboxRun).toHaveBeenCalledExactlyOnceWith(grant, checkout, expect.any(Number), expect.any(Function))
+  expect(guest.run.mock.calls).toEqual([
+    [['/usr/local/bin/node', '-e', expect.stringContaining('readFileSync'), '--', path]],
+    [['/usr/local/bin/node', '-e', expect.stringContaining('writeFileSync(process.argv[1], fs.readFileSync(0))'), '--', path], after],
+    [['node', '--test', 'fixture.test.js']],
+  ])
+  expect(call('lend.status')).toMatchObject({ state: 'done' })
+})
+
+it('starts the model once for a claim, including after a replay through a new runner', async () => {
+  const { desk, makeDesk, ref, issuer, checkout, sandboxRun, call } = setup()
+  let finish!: (result: string) => void
+  const pending = new Promise<string>(resolve => { finish = resolve })
+  const model = vi.fn<LendingExecutor<string>>().mockReturnValueOnce(pending).mockResolvedValue('next')
+  const runner = new LendingRunner(desk, profile, model)
+  const started = runner.run(ref, issuer, checkout)
+  try {
+    expect(call('lend.submit')).toMatchObject({ state: 'running' })
+    await expect(runner.run(ref, issuer, checkout)).rejects.toThrow('not ready to run')
+    expect(model).toHaveBeenCalledTimes(1)
+    expect(sandboxRun).toHaveBeenCalledTimes(1)
+  } finally {
+    finish('done')
+    await started
+  }
+
+  expect(call('lend.submit')).toMatchObject({ state: 'done' })
+  const restarted = new LendingRunner(makeDesk(), profile, model)
+  await expect(restarted.run(ref, issuer, checkout)).rejects.toThrow('not ready to run')
+  expect(call('lend.events')).toMatchObject([{ state: 'queued' }, { state: 'running' }, { state: 'done' }])
+  expect(model).toHaveBeenCalledTimes(1)
+  expect(sandboxRun).toHaveBeenCalledTimes(1)
+
+  const next = { ...ref, counter: ref.counter + 1 }
+  expect(call('lend.submit', next)).toMatchObject({ state: 'queued' })
+  await expect(restarted.run(next, issuer, checkout)).resolves.toBe('next')
+  expect(model).toHaveBeenCalledTimes(2)
+})
+
+it('refuses a profile that differs from the grant before calling the model', async () => {
+  const { desk, ref, issuer, checkout, guest, call } = setup()
+  const model = vi.fn<LendingExecutor<string>>()
+  const runner = new LendingRunner(desk, { ...profile, model: 'other-model' }, model)
+
+  await expect(runner.run(ref, issuer, checkout)).rejects.toThrow('does not match the grant’s approved model route')
+  expect(model).not.toHaveBeenCalled()
+  expect(guest.run).not.toHaveBeenCalled()
+  expect(call('lend.status')).toMatchObject({ state: 'failed' })
+})
+
+it('propagates a sandbox operation failure without retrying or falling back', async () => {
+  const { desk, ref, issuer, checkout, guest, call } = setup()
+  guest.run.mockRejectedValue(new Error('Sandbox write refused'))
+  const model = vi.fn<LendingExecutor<void>>(async ({ writeFile }) => writeFile('fixture.txt', 'change'))
+  const runner = new LendingRunner(desk, profile, model)
+
+  await expect(runner.run(ref, issuer, checkout)).rejects.toThrow('Sandbox write refused')
+  expect(call('lend.status')).toMatchObject({ state: 'failed' })
+  await expect(runner.run(ref, issuer, checkout)).rejects.toThrow('not ready to run')
+  expect(guest.run).toHaveBeenCalledTimes(1)
+  expect(model).toHaveBeenCalledTimes(1)
+})
