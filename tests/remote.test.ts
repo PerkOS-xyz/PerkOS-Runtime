@@ -881,7 +881,10 @@ describe('remote access', () => {
       await allRefused(method => callLendingDesk(stolen(), method, args), 'current signature')
       const another = remote.lending.issue(ctx.nodes.key!, linked.key.jwk, 'Borrower', draft)
       remote.lending.recordUsage(another.id, { tasks: 0, tokens: limits.tokenBudget, minutes: 0 })
-      await allRefused(method => desk(method, { ...args, grantId: another.id }), 'used its budget')
+      const exhausted = { ...args, grantId: another.id }
+      await Promise.all(methods.filter(method => method !== 'lend.cancel').map(method =>
+        expect(desk(method, exhausted), method).rejects.toThrow('used its budget')))
+      await expect(desk('lend.cancel', exhausted)).resolves.toMatchObject({ grantId: another.id, state: 'cancelled' })
       await expect(desk('lend.end', ref)).resolves.toEqual({ ended: true })
       expect(readJson(join(dataDir, 'lending-seat-sessions', `${grant.id}.json`), null))
         .toEqual({ memory: 'Borrower memory', keepMemory: true })

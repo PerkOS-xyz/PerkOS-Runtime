@@ -61,9 +61,43 @@ it('keeps a queued task and its claim across restarts and never queues a replay 
   const clock = vi.spyOn(Date, 'now').mockReturnValue(draft.limits.until)
   try {
     expect(() => call('lend.status', next)).toThrow('does not allow')
+    expect(call('lend.cancel', next)).toMatchObject({ counter: 2, state: 'cancelled' })
+    expect(call('lend.cancel', { taskId: 'another' })).toMatchObject({ state: 'cancelled' })
+    expect(() => call('lend.submit', { taskId: 'another', counter: 2 })).toThrow('does not allow')
   } finally {
     clock.mockRestore()
   }
+})
+
+it('acknowledges cancellation before submission and keeps the latest accepted claim separate', () => {
+  const lender = key()
+  const borrower = key()
+  const grants = new LendingGrants(join(dir, 'grants.json'), vi.fn())
+  const { id } = grants.issue(lender, borrower.jwk, 'Borrower', {
+    seat: { id: 'guest', modelRoute: 'builtin/local' }, may: [...LENDING_ACTIONS],
+    limits: { until: Date.now() + 60_000, taskLimit: 3, tokenBudget: 10, minuteBudget: 10, concurrent: 1,
+      maxBundleBytes: 60, maxPatchBytes: 100, maxTaskMinutes: 5 },
+    network: { egress: [] }, terms: { outputOwner: 'borrower', deletionPromise: 'Delete workspace.' },
+  })
+  const call = (method: Parameters<LendingDesk['call']>[0], counter: number, holder = borrower.thumbprint) =>
+    new LendingDesk(dir, grants, vi.fn()).call(method, {
+      grantId: id, taskId: 'task', counter, text: 'Update the docs.', acceptance: 'Explain the change.', files: ['docs.md'],
+    }, holder, lender.thumbprint)
+
+  expect(() => call('lend.cancel', 6, key().thumbprint)).toThrow('does not allow')
+  expect(call('lend.cancel', 1)).toEqual({ grantId: id, taskId: 'task', counter: 1, state: 'cancelled' })
+  expect(call('lend.status', 1)).toMatchObject({ state: 'cancelled' })
+  expect(call('lend.submit', 1)).toMatchObject({ state: 'cancelled' })
+  expect(call('lend.submit', 2)).toMatchObject({ state: 'queued' })
+  expect(call('lend.cancel', 4)).toMatchObject({ counter: 4, state: 'cancelled' })
+  expect(call('lend.submit', 2)).toMatchObject({ state: 'queued' })
+  expect(call('lend.submit', 3)).toMatchObject({ counter: 3, state: 'cancelled' })
+  expect(call('lend.submit', 4)).toMatchObject({ counter: 4, state: 'cancelled' })
+  expect(call('lend.cancel', 4)).toMatchObject({ counter: 4, state: 'cancelled' })
+  expect(call('lend.cancel', 1)).toMatchObject({ counter: 1, state: 'cancelled' })
+  expect(call('lend.status', 2)).toMatchObject({ state: 'queued' })
+  expect(call('lend.submit', 5)).toMatchObject({ counter: 5, state: 'queued' })
+  expect(() => call('lend.submit', 4)).toThrow('no longer current')
 })
 
 it('checks each task method against the specific actions in its grant', () => {

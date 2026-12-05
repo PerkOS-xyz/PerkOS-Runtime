@@ -250,12 +250,13 @@ export class LendingGrants {
     returningPatch = false): LendingGrant {
     const record = this.stored().find(each => each.direction === 'lent' && each.grant.id === id && each.grant.holder === holder)
     const finalResult = action === 'result' && returningPatch
-    if (record === undefined || grantEnd(record) !== undefined || (!finalResult && record.grant.limits.until <= now)
+    const canSettle = finalResult || (action === 'cancel' && deskIssuer !== undefined)
+    if (record === undefined || grantEnd(record) !== undefined || (!canSettle && record.grant.limits.until <= now)
       || (deskIssuer !== undefined && record.grant.issuer !== deskIssuer)
       || (action !== 'end' && !record.grant.may.includes(action))) {
       throw new Error('This lending grant does not allow the call.')
     }
-    if (!finalResult && (deskIssuer !== undefined || action === 'submit') && budget(record) >= 1) {
+    if (!canSettle && (deskIssuer !== undefined || action === 'submit') && budget(record) >= 1) {
       throw new Error('This lending grant has used its budget.')
     }
     return record.grant
