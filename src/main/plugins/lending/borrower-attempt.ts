@@ -6,7 +6,11 @@ type BorrowerClaim = Readonly<Pick<TaskLease, 'ownerNode' | 'counter'> & { runId
 // Omit the reference from each submission variant so files and bundles stay distinct.
 type SubmissionBody<T = LendingSubmission> = T extends LendingTaskRef ? Omit<T, keyof LendingTaskRef> : never
 
+/** A returned `done` means the claim authority has accepted the result. */
+export type BorrowerAttemptState = LendingTaskState | 'result-pending'
+
 export interface BorrowerAttemptTransport {
+  /** Authenticate the lender and verify each result against the referenced grant and its patch limit. */
   <M extends AttemptMethod>(method: M, args: Readonly<LendingDeskCalls[M]['args']>, signal?: AbortSignal): Promise<unknown>
 }
 
@@ -14,7 +18,7 @@ export interface BorrowerClaimAuthority {
   currentClaim(taskId: string): BorrowerClaim | undefined
   /** Compare the expected claim, including the runId, and commit synchronously. */
   renewLease(taskId: string, claim: BorrowerClaim, lease: Readonly<TaskLease>): boolean
-  /** Compare the full claim and apply synchronously. Return true if this attempt already applied the result. */
+  /** Compare the full claim and apply synchronously. Return true on successful or previously recorded application. */
   applyResult(ref: Readonly<LendingTaskRef>, claim: BorrowerClaim, result: LendingPatchPayload): boolean
 }
 
@@ -46,7 +50,7 @@ function readState(response: unknown, ref: Readonly<LendingTaskRef>): LendingTas
   const status = response as Partial<LendingTaskStatus> | null | undefined
   if (status?.grantId !== ref.grantId || status.taskId !== ref.taskId || status.counter !== ref.counter
     || status.state === undefined || (!activeStates.has(status.state) && !terminalStates.has(status.state))
-    || (status.renewedAt !== undefined && !Number.isFinite(status.renewedAt))) {
+    || (status.renewedAt !== undefined && (!Number.isSafeInteger(status.renewedAt) || status.renewedAt < 1))) {
     throw new Error('The lending status response is invalid for this attempt.')
   }
   return status.state
@@ -70,7 +74,7 @@ export class BorrowerAttempts {
     private readonly storage: BorrowerAttemptStorage,
     private readonly now: () => number = Date.now) {}
 
-  async start(grantId: string, taskId: string, body: SubmissionBody): Promise<LendingTaskState | undefined> {
+  async start(grantId: string, taskId: string, body: SubmissionBody): Promise<BorrowerAttemptState | undefined> {
     const current = this.authority.currentClaim(taskId)
     if (current === undefined) return
     const latest = this.storage.latest(taskId)
@@ -91,7 +95,7 @@ export class BorrowerAttempts {
   }
 
   /** Retry an unacknowledged submission, or check the state of an acknowledged attempt. */
-  async poll(taskId: string): Promise<LendingTaskState | undefined> {
+  async poll(taskId: string): Promise<BorrowerAttemptState | undefined> {
     const attempt = this.storage.latest(taskId)
     if (attempt !== undefined) return this.update(attempt)
   }
@@ -104,6 +108,7 @@ export class BorrowerAttempts {
     if (attempt.phase !== 'cancel-pending') this.storage.save({ ...attempt, phase: 'cancel-pending' })
 
     const cancellation = Promise.resolve().then(async () => {
+      // An older lender may refuse an unknown reference even while its submit is in flight.
       const state = readState(await this.send('lend.cancel', attempt.ref), attempt.ref)
       if (!terminalStates.has(state)) throw new Error('The lending cancellation is still pending.')
       this.storage.save({ ...attempt, phase: 'finished', state, recovered: true })
@@ -122,21 +127,33 @@ export class BorrowerAttempts {
   private current(attempt: BorrowerAttemptRecord): boolean {
     const { ref, claim } = attempt
     const latest = this.storage.latest(ref.taskId)
-    return latest?.ref.counter === ref.counter && (latest.phase === 'submitting' || latest.phase === 'submitted')
+    return latest?.ref.counter === ref.counter && latest.ref.grantId === ref.grantId
+      && (latest.phase === 'submitting' || latest.phase === 'submitted')
       && sameClaim(claim, this.authority.currentClaim(ref.taskId))
   }
 
-  private async update(attempt: BorrowerAttemptRecord): Promise<LendingTaskState | undefined> {
+  private async update(attempt: BorrowerAttemptRecord): Promise<BorrowerAttemptState | undefined> {
     const { ref, claim } = attempt
     if (this.updates.has(ref.taskId) || !this.current(attempt)) return
     const controller = new AbortController()
     this.updates.set(ref.taskId, controller)
     try {
-      const response = attempt.phase === 'submitting'
-        ? await this.send('lend.submit', { ...structuredClone(attempt.body), ...ref }, controller.signal)
-        : await this.send('lend.status', ref, controller.signal)
-      const state = readState(response, ref)
+      let response: unknown
+      if (attempt.phase === 'submitting') {
+        response = await this.send('lend.submit', { ...structuredClone(attempt.body), ...ref }, controller.signal)
+      } else {
+        try {
+          response = await this.send('lend.status', ref, controller.signal)
+        } catch (error) {
+          // The desk uses a general refusal for expiry. The result call rechecks authorization independently.
+          if (!(error instanceof Error) || (error.message !== 'This lending grant does not allow the call.'
+            && error.message !== 'This lending grant has used its budget.')) throw error
+          if (!this.current(attempt)) return
+          return await this.deliver(attempt, controller.signal)
+        }
+      }
       if (!this.current(attempt)) return
+      const state = readState(response, ref)
       if (attempt.phase === 'submitting' && (activeStates.has(state) || state === 'done')) {
         this.storage.save({ ...attempt, phase: 'submitted' })
       }
@@ -144,13 +161,7 @@ export class BorrowerAttempts {
         if (this.authority.renewLease(ref.taskId, claim, taskLease(claim.ownerNode, claim.counter, this.now()))) return state
         return
       }
-      if (state === 'done') {
-        const response = await this.send('lend.result', ref, controller.signal)
-        const result = response === null ? null : readResult(response)
-        if (!this.current(attempt)) return
-        if (result === null) return state
-        if (!this.authority.applyResult(ref, claim, result)) return
-      }
+      if (state === 'done') return await this.deliver(attempt, controller.signal)
       this.storage.save({ ...attempt, phase: 'finished', state, recovered: false })
       return state
     } catch (error) {
@@ -158,5 +169,15 @@ export class BorrowerAttempts {
     } finally {
       if (this.updates.get(ref.taskId) === controller) this.updates.delete(ref.taskId)
     }
+  }
+
+  private async deliver(attempt: BorrowerAttemptRecord, signal: AbortSignal): Promise<BorrowerAttemptState | undefined> {
+    const { ref, claim } = attempt
+    const response = await this.send('lend.result', ref, signal)
+    if (!this.current(attempt)) return
+    if (response === null) return 'result-pending'
+    if (!this.authority.applyResult(ref, claim, readResult(response))) return
+    this.storage.save({ ...attempt, phase: 'finished', state: 'done', recovered: false })
+    return 'done'
   }
 }

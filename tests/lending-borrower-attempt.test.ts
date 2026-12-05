@@ -1,9 +1,16 @@
-import { expect, it, vi } from 'vitest'
+import { generateKeyPairSync } from 'node:crypto'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { expect, it, onTestFinished, vi } from 'vitest'
+import { LendingGrants } from '../src/main/core/lending-grant'
+import { NodeKey } from '../src/main/core/node-key'
 import {
   BorrowerAttempts, type BorrowerAttemptRecord, type BorrowerAttemptStorage, type BorrowerAttemptTransport,
   type BorrowerClaimAuthority,
 } from '../src/main/plugins/lending/borrower-attempt'
-import type { LendingTaskRef, LendingTaskState } from '../src/shared/contract'
+import { LendingDesk, type TaskMethod } from '../src/main/plugins/lending/desk'
+import { LENDING_ACTIONS, type LendingTaskRef, type LendingTaskState } from '../src/shared/contract'
 import { TASK_LEASE_RENEW_MS } from '../src/shared/routing'
 
 const first = { taskId: 'task-a', grantId: 'grant-a', counter: 0 }
@@ -42,6 +49,29 @@ function fixture() {
   }
   const reopen = () => new BorrowerAttempts(send, { currentClaim, renewLease, applyResult }, storage, now)
   return { claims, renewLease, applyResult, send, now, attempts: reopen(), history, reopen }
+}
+
+function lenderFixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-borrower-attempt-'))
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }))
+  const key = () => new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  const lender = key()
+  const holder = key()
+  const grants = new LendingGrants(join(dir, 'grants.json'), vi.fn())
+  const grant = grants.issue(lender, holder.jwk, 'Synthetic borrower', {
+    seat: { id: 'guest', modelRoute: 'builtin/local' }, may: [...LENDING_ACTIONS],
+    limits: { until: Date.now() + 60_000, taskLimit: 2, tokenBudget: 10, minuteBudget: 10, concurrent: 1,
+      maxBundleBytes: 100, maxPatchBytes: 100, maxTaskMinutes: 1 },
+    network: { egress: [] }, terms: { outputOwner: 'borrower', deletionPromise: 'Delete the workspace.' },
+  })
+  const ref = { ...first, grantId: grant.id }
+  const desk = new LendingDesk(dir, grants, vi.fn())
+  const call = async (method: TaskMethod, args: Readonly<LendingTaskRef>) =>
+    desk.call(method, args, holder.thumbprint, lender.thumbprint)
+  const complete = () => writeFileSync(join(dir, `tasks-${grant.id}.json`), JSON.stringify([
+    { ...ref, events: [{ state: 'done', at: Date.now() }], result: patch },
+  ]))
+  return { ref, grant, grants, call, complete }
 }
 
 it('captures the claim before sending and renews with the borrower clock after a valid response', async () => {
@@ -139,6 +169,8 @@ it.each([
   { ...status(first, 'running'), counter: first.counter + 1 },
   { ...first, state: 'unknown' },
   { ...status(first, 'running'), renewedAt: 'invalid' },
+  { ...status(first, 'running'), renewedAt: 0 },
+  { ...status(first, 'running'), renewedAt: 1.5 },
 ])('rejects an invalid status without renewing the lease', async response => {
   const { attempts, send, renewLease, applyResult } = fixture()
   send.mockResolvedValueOnce(response)
@@ -149,21 +181,125 @@ it.each([
 })
 
 it('waits for a valid patch and applies it once while the claim is current', async () => {
-  const { attempts, send, renewLease, applyResult } = fixture()
+  const { attempts, send, renewLease, applyResult, history, reopen } = fixture()
   send.mockResolvedValueOnce(status(first, 'queued'))
   await attempts.start(first.grantId, first.taskId, work)
   renewLease.mockClear()
 
   send.mockResolvedValueOnce(status(first, 'done')).mockResolvedValueOnce(null)
-  await expect(attempts.poll(first.taskId)).resolves.toBe('done')
+  await expect(attempts.poll(first.taskId)).resolves.toBe('result-pending')
+  expect(history.get(first.taskId)?.at(-1)).toMatchObject({ phase: 'submitted' })
+  expect(applyResult).not.toHaveBeenCalled()
   send.mockResolvedValueOnce(status(first, 'done')).mockResolvedValueOnce({ patch: 'incomplete response' })
   await expect(attempts.poll(first.taskId)).rejects.toThrow('result response is invalid')
   expect(applyResult).not.toHaveBeenCalled()
 
   send.mockResolvedValueOnce(status(first, 'done')).mockResolvedValueOnce(patch)
-  await expect(attempts.poll(first.taskId)).resolves.toBe('done')
+  await expect(reopen().poll(first.taskId)).resolves.toBe('done')
+  expect(history.get(first.taskId)?.at(-1)).toMatchObject({ phase: 'finished', state: 'done', recovered: false })
   await expect(attempts.poll(first.taskId)).resolves.toBeUndefined()
   expect(applyResult).toHaveBeenCalledExactlyOnceWith(first, firstClaim, patch)
+  expect(renewLease).not.toHaveBeenCalled()
+})
+
+it.each(['expiry', 'budget'] as const)('applies a patch authorized by the real lender after %s blocks status', async limit => {
+  const { attempts, send, applyResult, renewLease } = fixture()
+  const { ref, grant, grants, call, complete } = lenderFixture()
+  send.mockImplementation(call)
+  await expect(attempts.start(ref.grantId, ref.taskId, work)).resolves.toBe('queued')
+  renewLease.mockClear()
+
+  if (limit === 'expiry') {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    onTestFinished(() => { vi.useRealTimers() })
+    vi.setSystemTime(grant.limits.until)
+  } else {
+    grants.recordUsage(grant.id, { tasks: 0, minutes: 0, tokens: grant.limits.tokenBudget })
+  }
+  const refusal = limit === 'expiry' ? 'does not allow' : 'used its budget'
+  await expect(call('lend.status', ref)).rejects.toThrow(refusal)
+  await expect(attempts.poll(ref.taskId)).rejects.toThrow(refusal)
+  expect(send).toHaveBeenLastCalledWith('lend.result', ref, expect.any(AbortSignal))
+  expect(applyResult).not.toHaveBeenCalled()
+
+  complete()
+  await expect(attempts.poll(ref.taskId)).resolves.toBe('done')
+  expect(send).toHaveBeenLastCalledWith('lend.result', ref, expect.any(AbortSignal))
+  expect(applyResult).toHaveBeenCalledExactlyOnceWith(ref, firstClaim, patch)
+  expect(renewLease).not.toHaveBeenCalled()
+})
+
+it.each(claimChanges)('discards the fallback result if the claim %s changes while it is fetched', async (_field, change) => {
+  const { attempts, claims, send, renewLease, applyResult } = fixture()
+  send.mockResolvedValueOnce(status(first, 'queued'))
+  await attempts.start(first.grantId, first.taskId, work)
+  renewLease.mockClear()
+
+  const requested = deferred<void>()
+  const reply = deferred<unknown>()
+  send.mockRejectedValueOnce(new Error('This lending grant has used its budget.')).mockImplementationOnce(() => {
+    requested.resolve()
+    return reply.promise
+  })
+  const polling = attempts.poll(first.taskId)
+  await Promise.race([requested.promise, polling])
+  expect(send).toHaveBeenLastCalledWith('lend.result', first, expect.any(AbortSignal))
+  Object.assign(claims.get(first.taskId)!, change)
+  reply.resolve(patch)
+
+  await expect(polling).resolves.toBeUndefined()
+  expect(applyResult).not.toHaveBeenCalled()
+  expect(renewLease).not.toHaveBeenCalled()
+})
+
+it('checks the claim again after a status refusal before requesting the final result', async () => {
+  const { attempts, claims, send, renewLease, applyResult } = fixture()
+  send.mockResolvedValueOnce(status(first, 'queued'))
+  await attempts.start(first.grantId, first.taskId, work)
+  renewLease.mockClear()
+
+  const reply = deferred<void>()
+  send.mockImplementationOnce(async () => {
+    await reply.promise
+    throw new Error('This lending grant does not allow the call.')
+  })
+  const polling = attempts.poll(first.taskId)
+  claims.set(first.taskId, { ...firstClaim, counter: firstClaim.counter + 1 })
+  reply.resolve()
+
+  await expect(polling).resolves.toBeUndefined()
+  expect(send).toHaveBeenLastCalledWith('lend.status', first, expect.any(AbortSignal))
+  expect(applyResult).not.toHaveBeenCalled()
+  expect(renewLease).not.toHaveBeenCalled()
+})
+
+it('keeps the attempt open until the final result is authorized and available', async () => {
+  const { attempts, send, renewLease, applyResult, history } = fixture()
+  send.mockResolvedValueOnce(status(first, 'queued'))
+  await attempts.start(first.grantId, first.taskId, work)
+  renewLease.mockClear()
+
+  const refused = new Error('This lending grant does not allow the call.')
+  send.mockRejectedValueOnce(refused).mockRejectedValueOnce(refused)
+  await expect(attempts.poll(first.taskId)).rejects.toBe(refused)
+  send.mockRejectedValueOnce(refused).mockResolvedValueOnce(null)
+  await expect(attempts.poll(first.taskId)).resolves.toBe('result-pending')
+  expect(history.get(first.taskId)?.at(-1)).toMatchObject({ phase: 'submitted' })
+  expect(applyResult).not.toHaveBeenCalled()
+  expect(renewLease).not.toHaveBeenCalled()
+})
+
+it('does not request a final result after a network failure or invalid status', async () => {
+  const { attempts, send, applyResult, renewLease } = fixture()
+  send.mockResolvedValueOnce(status(first, 'queued'))
+  await attempts.start(first.grantId, first.taskId, work)
+  renewLease.mockClear()
+  send.mockRejectedValueOnce(new Error('Network unavailable')).mockResolvedValueOnce(status(second, 'done'))
+
+  await expect(attempts.poll(first.taskId)).rejects.toThrow('Network unavailable')
+  await expect(attempts.poll(first.taskId)).rejects.toThrow('status response is invalid')
+  expect(send.mock.calls.map(([method]) => method)).toEqual(['lend.submit', 'lend.status', 'lend.status'])
+  expect(applyResult).not.toHaveBeenCalled()
   expect(renewLease).not.toHaveBeenCalled()
 })
 
@@ -303,6 +439,10 @@ it('persists a failed cancellation for retry and discards the recovered attemptâ
   claims.set(first.taskId, { ...firstClaim, runId: 'new-run' })
   await expect(restarted.poll(first.taskId)).resolves.toBeUndefined()
   await expect(restarted.start(first.grantId, first.taskId, work)).rejects.toThrow('Recover the previous')
+  send.mockRejectedValueOnce(new Error('The task or its claim is no longer current.'))
+  await expect(restarted.recover(first.taskId)).rejects.toThrow('no longer current')
+  send.mockResolvedValueOnce(status(first, 'queued'))
+  await expect(restarted.recover(first.taskId)).rejects.toThrow('cancellation is still pending')
   send.mockResolvedValueOnce(status(second, 'cancelled'))
   await expect(restarted.recover(first.taskId)).rejects.toThrow('status response is invalid')
   expect(history.get(first.taskId)?.at(-1)).toMatchObject({ phase: 'cancel-pending' })
@@ -310,9 +450,34 @@ it('persists a failed cancellation for retry and discards the recovered attemptâ
   await restarted.recover(first.taskId)
   await restarted.recover(first.taskId)
   expect(send.mock.calls.filter(([method]) => method === 'lend.cancel')).toEqual([
-    ['lend.cancel', first], ['lend.cancel', first], ['lend.cancel', first],
+    ['lend.cancel', first], ['lend.cancel', first], ['lend.cancel', first], ['lend.cancel', first], ['lend.cancel', first],
   ])
   expect(history.get(first.taskId)).toEqual([
     { ref: first, claim: firstClaim, body: work, phase: 'finished', state: 'cancelled', recovered: true },
   ])
+})
+
+it('recovers through the real lender before a delayed submission reaches it', async () => {
+  const { attempts, send, renewLease, applyResult, history, reopen } = fixture()
+  const { ref, call } = lenderFixture()
+  const delayed = deferred<void>()
+  let submitted: unknown
+  send.mockImplementation(async (method, args) => {
+    if (method !== 'lend.submit') return call(method, args)
+    await delayed.promise
+    submitted = await call(method, args)
+    return submitted
+  })
+
+  const starting = attempts.start(ref.grantId, ref.taskId, work)
+  await expect(call('lend.status', ref)).rejects.toThrow('no longer current')
+  await reopen().recover(ref.taskId)
+  expect(history.get(ref.taskId)?.at(-1)).toMatchObject({ phase: 'finished', state: 'cancelled', recovered: true })
+  delayed.resolve()
+
+  await expect(starting).resolves.toBeUndefined()
+  expect(submitted).toEqual(status(ref, 'cancelled'))
+  await expect(call('lend.status', ref)).resolves.toEqual(status(ref, 'cancelled'))
+  expect(renewLease).not.toHaveBeenCalled()
+  expect(applyResult).not.toHaveBeenCalled()
 })
