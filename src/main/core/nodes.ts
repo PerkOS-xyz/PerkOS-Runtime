@@ -23,6 +23,7 @@ import { isIP } from 'node:net'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type EncryptionKeyChange, type EncryptionPublicJwk, type IdleUpdateAnswer, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedLinkedCall, type QueuedMessage, type RuntimeStatus, type UpdateAnswer, type UpdateRelease } from '../../shared/contract'
+import type { LendingDeskCalls, LendingGrant } from '../../shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
 import { activityLimit, incomingActivity, isBuilderWait, type Activity } from '../../shared/activity'
@@ -39,7 +40,7 @@ import { IntroductionDeclined, IntroductionWaits, introductionError, nearby } fr
 import { nodeFingerprint } from '../../shared/key'
 import { grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash, verifiesEnd, verifiesEndAck, type EndDelivery } from './link-ended'
 import type {} from './lending-grant'
-import { LinkUnavailable, NodeLink, type LinkOptions } from './node-link'
+import { LinkUnavailable, NodeLink, type BorrowedTaskCall, type LinkOptions } from './node-link'
 import { linkedQueued } from '../../shared/linked-timeout'
 import { projectScope } from './board'
 import { CHECKPOINT_SYNC, cleanVector } from './oplog'
@@ -1541,6 +1542,20 @@ export class Nodes extends Service {
     rmSync(this.folder(nodeId), { recursive: true, force: true })
     this.ctx.emit('roster/reviewCapability')
     this.changed()
+  }
+
+  /** Scope a borrowed task call to the current link to its lender. */
+  async borrowTask<M extends BorrowedTaskCall>(nodeId: string, grant: LendingGrant, method: M,
+    args: LendingDeskCalls[M]['args'], signal?: AbortSignal): Promise<LendingDeskCalls[M]['result']> {
+    const link = this.links.get(nodeId)
+    const available = () => {
+      const node = this.linked().find(each => each.id === nodeId)
+      return node?.encrypted === true && node.permissionEnded == null && this.links.get(nodeId) === link
+    }
+    if (link === undefined || !available()) throw new LinkUnavailable('The lending computer is unavailable.')
+    const result = await link.borrowTask(grant, method, args, signal)
+    if (!available()) throw new LinkUnavailable('The lending computer is unavailable.')
+    return result
   }
 
   /**

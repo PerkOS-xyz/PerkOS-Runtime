@@ -131,8 +131,9 @@ async function listenAtDesk(desk: LendingDesk, request: IncomingMessage, respons
 
 /** Call the desk on the existing link's encrypted address with the lender's pinned identity. */
 export async function callLendingDesk<M extends keyof LendingDeskCalls>(
-  link: DeskLink, method: M, args: LendingDeskCalls[M]['args'], grant?: LendingGrant,
+  link: DeskLink, method: M, args: LendingDeskCalls[M]['args'], grant?: LendingGrant, signal?: AbortSignal,
 ): Promise<LendingDeskCalls[M]['result']> {
+  signal?.throwIfAborted()
   const url = new URL(LENDING_PATH, link.address)
   if (url.protocol !== 'https:') throw new Error('The lending desk needs an encrypted link.')
   const expected = statusMethods.has(method) && 'grantId' in args && 'taskId' in args && 'counter' in args
@@ -156,7 +157,7 @@ export async function callLendingDesk<M extends keyof LendingDeskCalls>(
       && grant.issuer === thumbprintOf(link.lender) && grant.holder === link.borrower?.key.thumbprint
       ? grant.limits.maxPatchBytes : undefined
     const answer = await pinnedPost(url, agent, headers, body, undefined,
-      maxPatchBytes === undefined ? undefined : encodedArtifactBytes(maxPatchBytes) + 1024)
+      maxPatchBytes === undefined ? undefined : encodedArtifactBytes(maxPatchBytes) + 1024, signal)
     if (answer.status === 404 || answer.status === 405) throw new Error(LENDING_NOT_SUPPORTED)
     const message = objectOf(await answer.json())
     if (!answer.ok) throw new Error(typeof message.error === 'string' ? message.error : 'The lending call failed.')

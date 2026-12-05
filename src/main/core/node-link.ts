@@ -11,9 +11,10 @@ import type { IncomingMessage } from 'node:http'
 import { request } from 'node:https'
 import { KEY_CHANGED, NodeKey, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, publicJwk, readLinkSecret, signedBy, thumbprintOf, type EncryptionKeyRefusal, type LinkCredentials, type PublicJwk } from './node-key'
 import { LINK_ENDED, LINK_GRANT, type EndDelivery } from './link-ended'
-import { LENDING_GRANTS_HEADER } from './lending-grant'
+import { LENDING_GRANTS_HEADER, verifiesLendingGrant } from './lending-grant'
+import { callLendingDesk } from '../plugins/lending'
 import { WebSocket } from 'ws'
-import type { CoreEvent, EncryptionPublicJwk, LendingGrantUpdate } from '../../shared/contract'
+import type { CoreEvent, EncryptionPublicJwk, LendingDeskCalls, LendingGrant, LendingGrantUpdate } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
 import { heartbeatExpired, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_LAG_ALLOWANCE_MS, linkedTimeout, waitsForLinkReach } from '../../shared/linked-timeout'
 import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
@@ -36,6 +37,7 @@ export const linkedReachProgress = new AsyncLocalStorage<(() => void) | false>()
 export const LINK_RENEW_HEADER = 'x-perkos-link-renew'
 export const LINK_RENEW_VERSION = '2'
 export const LINK_RENEW_CALL = 'link.renew'
+export type BorrowedTaskCall = 'lend.submit' | 'lend.status' | 'lend.result' | 'lend.cancel'
 
 export interface LinkEvents {
   /** The link opened or closed. */
@@ -224,6 +226,32 @@ export class NodeLink {
    */
   async call<T>(method: string, args: unknown[], asking: Asking | undefined, requestId?: string): Promise<T> {
     return timed('NodeLink.call', async () => this.callSocket<T>(method, args, asking, requestId))
+  }
+
+  /** Use the same authenticated link for the fixed lending desk without exposing its credentials. */
+  async borrowTask<M extends BorrowedTaskCall>(grant: LendingGrant, method: M, args: LendingDeskCalls[M]['args'],
+    signal?: AbortSignal): Promise<LendingDeskCalls[M]['result']> {
+    signal?.throwIfAborted()
+    const socket = this.socket
+    const lender = this.options.pin?.().key
+    const holder = this.options.renewal?.key()
+    if (socket === undefined || !this.encrypted || this.renewing !== undefined || lender === undefined || holder === undefined) {
+      throw new LinkUnavailable('The lending desk needs an active encrypted computer link.')
+    }
+    if (!verifiesLendingGrant(grant, lender) || grant.holder !== holder.thumbprint || args.grantId !== grant.id) {
+      throw new Error('The lending grant does not match this computer link.')
+    }
+    const origin = new URL(socket.url)
+    origin.protocol = 'https:'
+    const { token } = this.credentials
+    const result = await callLendingDesk({ address: origin.origin, lender, borrower: { token, key: holder } }, method, args, grant, signal)
+    signal?.throwIfAborted()
+    const pin = this.options.pin?.().key
+    if (this.socket !== socket || !this.encrypted || this.renewing !== undefined || this.credentials.token !== token
+      || pin === undefined || thumbprintOf(pin) !== grant.issuer || this.options.renewal?.key()?.thumbprint !== grant.holder) {
+      throw new LinkUnavailable('The computer link changed during the lending call.')
+    }
+    return result
   }
 
   private async callSocket<T>(method: string, args: unknown[], asking: Asking | undefined, requestId: string | undefined): Promise<T> {
