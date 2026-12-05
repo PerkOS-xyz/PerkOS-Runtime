@@ -43,7 +43,7 @@ import { repairLine } from '../../../shared/sparky-notes'
 import { type CSSProperties, type ComponentProps, type ReactNode, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom'
 import { Check, LoaderCircle, BookOpen, CalendarClock, FileCode, Maximize, Minimize, GitCompareArrows, GitPullRequest, MessageSquare, PanelLeftClose, PanelLeftOpen, PanelRightClose, SquareKanban, Webhook, Zap, Play, Plus, Sparkles, SquareTerminal, X } from 'lucide-react'
-import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, MergeStall, NodeView, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
+import type { Bot, BuildWait, CoordinationMessage, CoreEvent, GitStatus, LendingGrantView, MergeStall, NodeView, Project, ProjectLead, Task, TaskStatus, WorkState } from '../../../shared/contract'
 import { linkedQueued } from '../../../shared/linked-timeout'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
@@ -94,6 +94,66 @@ export function saveChatHidden(hidden: boolean): void {
 }
 
 type CardRow = Omit<TaskCardProps, 'index'>
+
+function BorrowedBuilders({ tasks, localId, now, onError }: { tasks: Task[]; localId: string; now: number; onError: (error: string) => void }) {
+  const [grants, setGrants] = useState<LendingGrantView[]>([])
+  const [selection, setSelection] = useState<{ grant: string; task: string }>()
+  const [busy, setBusy] = useState(false)
+  useEffect(() => {
+    let current = true
+    let received = false
+    const off = window.perkos.onEvent(event => {
+      if (event.type !== 'remote') return
+      received = true
+      setGrants(event.remote.lendingGrants ?? [])
+    })
+    // Silent: the next remote status event can still populate the list.
+    void window.perkos.remote?.status().then(status => {
+      if (current && !received) setGrants(status.lendingGrants ?? [])
+    }, () => undefined)
+    return () => { current = false; off() }
+  }, [])
+  const borrowed = grants.flatMap(({ grant, direction, peerName, endedAt, usage }) => {
+    if (direction !== 'borrowed' || !grant.may.includes('submit')) return []
+    const assigned = tasks.filter(task => task.agentId === 'lending:' + grant.id && task.ownerNode === localId)
+    const running = assigned.find(task => task.status === 'In progress')
+    if (running === undefined && (endedAt !== undefined || grant.limits.until <= now || usage.tasks >= grant.limits.taskLimit
+      || usage.minutes >= grant.limits.minuteBudget || usage.tokens >= grant.limits.tokenBudget)) return []
+    const hours = Math.ceil((grant.limits.until - grant.issuedAt) / 3_600_000)
+    const duration = hours < 24 ? hours : Math.ceil(hours / 24)
+    const unit = hours < 24 ? 'hour' : 'day'
+    const { taskLimit } = grant.limits
+    return [{ id: grant.id, running, label: `${assigned[0]?.agentName ?? grant.seat.modelRoute}, lent by ${peerName}, ${duration} ${unit}${duration === 1 ? '' : 's'} or ${taskLimit} task${taskLimit === 1 ? '' : 's'}` }]
+  })
+  if (borrowed.length === 0) return null
+  const eligible = tasks.filter(task => task.status === 'Backlog' && task.ownerNode === localId
+    && task.branch === undefined && task.worktree === undefined)
+  const act = (operation: Promise<unknown>, done?: () => void) => {
+    setBusy(true)
+    void operation.then(done, error => onError(error instanceof Error ? error.message : String(error)))
+      .finally(() => setBusy(false))
+  }
+  return <ul className="board-builder-idle" aria-label="Borrowed builder seats">
+    {borrowed.map(({ id, label, running }) => <li key={id}>
+      {label}
+      {running !== undefined
+        ? <> <button type="button" className="link-button" disabled={busy}
+          onClick={() => act(window.perkos.tasks.stop(running.id))}>Stop using this seat</button></>
+        : eligible.length > 0 && <> <select aria-label={`Choose a task for ${label}`}
+          value={selection?.grant === id ? selection.task : ''} disabled={busy}
+          onChange={event => setSelection({ grant: id, task: event.target.value })}>
+          <option value="">Choose a task</option>
+          {eligible.map(task => <option key={task.id} value={task.id}>{[task.code, task.name].filter(Boolean).join(' · ')}</option>)}
+        </select> <button type="button" className="link-button"
+          disabled={busy || selection?.grant !== id || !eligible.some(task => task.id === selection.task)}
+          onClick={() => {
+            if (selection?.grant === id) act(window.perkos.tasks.update(selection.task, {
+              agentId: 'lending:' + id, ownerNode: localId,
+            }), () => setSelection(undefined))
+          }}>Assign</button></>}
+    </li>)}
+  </ul>
+}
 
 const BatchedCards = memo(function BatchedCards({ rows, batchSize, showAll }: {
   rows: CardRow[]
@@ -869,6 +929,8 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
               {selectedGroup !== undefined && <> <button type="button" className="link-button" onClick={() => setWaitingFilter(undefined)}>{resetFilterLabel}</button></>}</>}
             </p>}
           {showGit && <GitPanel project={project} onChanged={setGit} />}
+          {drawColumns && !columns && !readOnly && !onDevice && project.folder !== undefined &&
+            <BorrowedBuilders tasks={tasks} localId={localId} now={now} onError={setError} />}
           {drawColumns && (
           <BoardMotion key={`${project.id}:${shown}`} readOnly={readOnly}>
           <div className="board-columns" data-compact={compact} style={columns && { '--board-tracks': columns.length } as CSSProperties} inert={maximized && knowledge}>
