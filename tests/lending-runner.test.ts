@@ -2,11 +2,12 @@ import { generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { LendingGrants } from '../src/main/core/lending-grant'
 import { NodeKey } from '../src/main/core/node-key'
 import { LendingDesk } from '../src/main/plugins/lending/desk'
-import { LendingRunner, type LendingExecutionProfile, type LendingExecutor } from '../src/main/plugins/lending/runner'
+import { builtinLendingExecutor, LendingRunner, type LendingExecutionProfile, type LendingExecutor } from '../src/main/plugins/lending/runner'
 import type { GuestCommands, LendingSandbox } from '../src/main/plugins/lending/sandbox'
 import type { LendingSeats } from '../src/main/plugins/lending/seat'
 import type { LendingTaskRef } from '../src/shared/contract'
@@ -41,7 +42,7 @@ function setup() {
   const call = (method: 'lend.submit' | 'lend.status' | 'lend.events', claim: LendingTaskRef = ref) =>
     desk.call(method, { ...claim, ...task }, borrower.thumbprint, lender.thumbprint)
   expect(call('lend.submit')).toMatchObject({ state: 'queued' })
-  return { checkout, grant, guest, issuer: lender.thumbprint, call, desk, makeDesk, ref, sandboxRun }
+  return { checkout, grant, grants, guest, issuer: lender.thumbprint, call, desk, makeDesk, ref, sandboxRun }
 }
 
 it('passes the approved profile and grant context to the model and sends its operations to the sandbox', async () => {
@@ -100,12 +101,13 @@ it('starts the model once for a claim, including after a replay through a new ru
 })
 
 it('refuses a profile that differs from the grant before calling the model', async () => {
-  const { desk, ref, issuer, checkout, guest, call } = setup()
+  const { desk, ref, issuer, checkout, guest, sandboxRun, call } = setup()
   const model = vi.fn<LendingExecutor<string>>()
   const runner = new LendingRunner(desk, { ...profile, model: 'other-model' }, model)
 
   await expect(runner.run(ref, issuer, checkout)).rejects.toThrow('does not match the grant’s approved model route')
   expect(model).not.toHaveBeenCalled()
+  expect(sandboxRun).not.toHaveBeenCalled()
   expect(guest.run).not.toHaveBeenCalled()
   expect(call('lend.status')).toMatchObject({ state: 'failed' })
 })
@@ -121,4 +123,50 @@ it('propagates a sandbox operation failure without retrying or falling back', as
   await expect(runner.run(ref, issuer, checkout)).rejects.toThrow('not ready to run')
   expect(guest.run).toHaveBeenCalledTimes(1)
   expect(model).toHaveBeenCalledTimes(1)
+})
+
+it.each(['within budget', 'prompt too large'] as const)('keeps built-in credentials on the host with %s', async mode => {
+  const { desk, ref, issuer, checkout, guest, grants } = setup()
+  const ctx = new Context()
+  const builtin = { ...profile, runtime: 'builtin' }
+  const route = vi.fn(async () => ({ id: builtin.runtime, model: builtin.model, routeClass: builtin.routeClass,
+    baseURL: 'http://127.0.0.1:8000/v1', apiKey: 'synthetic-host-secret', maxTokens: 128, contextWindow: 96 }))
+  ctx.provide('runtimes', { get: () => ({ route }) })
+  const complete = vi.fn()
+    .mockReturnValueOnce({ action: 'write', path: 'fixture.txt', content: 'Sandbox change\n' })
+    .mockReturnValueOnce({ action: 'done' })
+  const promptTokens = mode === 'within budget' ? [1, 2, 3] : Array<number>(100).fill(1)
+  const fetchModel = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    expect(init).toMatchObject({
+      signal: guest.signal, redirect: 'error', headers: { authorization: 'Bearer synthetic-host-secret' },
+    })
+    const path = (url as URL).pathname
+    if (path === '/apply-template') return Response.json({ prompt: 'formatted fixture' })
+    if (path === '/tokenize') return Response.json({ tokens: promptTokens })
+    expect(path).toBe('/completion')
+    const action = complete(JSON.parse(init!.body as string))
+    return Response.json({ model: builtin.model, tokens_predicted: 5, content: JSON.stringify(action) })
+  })
+  try {
+    const execute = await builtinLendingExecutor(ctx)(builtin)
+    const run = new LendingRunner(desk, profile, execute).run(ref, issuer, checkout)
+    if (mode === 'prompt too large') {
+      await expect(run).rejects.toThrow('no room in the token budget or model context')
+      expect(complete).not.toHaveBeenCalled()
+      expect(guest.run).not.toHaveBeenCalled()
+      expect(grants.list()[0]?.usage.tokens).toBe(0)
+    } else {
+      await run
+      expect(route).toHaveBeenCalledExactlyOnceWith(builtin.model)
+      expect(complete).toHaveBeenNthCalledWith(1, expect.objectContaining({ prompt: promptTokens, n_predict: 90 }))
+      expect(complete).toHaveBeenNthCalledWith(2, expect.objectContaining({ prompt: promptTokens, n_predict: 86 }))
+      expect(guest.run).toHaveBeenCalledExactlyOnceWith(
+        ['/usr/local/bin/node', '-e', expect.stringContaining('writeFileSync'), '--', 'fixture.txt'], 'Sandbox change\n',
+      )
+      expect(grants.list()[0]?.usage.tokens).toBe(16)
+    }
+  } finally {
+    fetchModel.mockRestore()
+    await ctx.fiber.dispose()
+  }
 })
