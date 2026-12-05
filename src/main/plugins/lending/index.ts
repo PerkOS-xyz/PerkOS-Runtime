@@ -24,6 +24,7 @@ const MAX_CALL_BYTES = 128 * 1024
 const taskMethods: ReadonlySet<string> = new Set<TaskMethod>([
   'lend.submit', 'lend.status', 'lend.events', 'lend.ask', 'lend.answer', 'lend.cancel', 'lend.result', 'lend.end',
 ])
+const statusMethods: ReadonlySet<keyof LendingDeskCalls> = new Set(['lend.submit', 'lend.status', 'lend.answer', 'lend.cancel'])
 
 const digest = (body: Buffer | string) => createHash('sha256').update(body).digest('base64url')
 
@@ -134,9 +135,10 @@ export async function callLendingDesk<M extends keyof LendingDeskCalls>(
 ): Promise<LendingDeskCalls[M]['result']> {
   const url = new URL(LENDING_PATH, link.address)
   if (url.protocol !== 'https:') throw new Error('The lending desk needs an encrypted link.')
-  const submission = method === 'lend.submit' && 'grantId' in args && 'taskId' in args && 'counter' in args
+  const expected = statusMethods.has(method) && 'grantId' in args && 'taskId' in args && 'counter' in args
     ? { grantId: args.grantId, taskId: args.taskId, counter: args.counter } : undefined
-  if (method === 'lend.submit') requireSubmissionGrant(link, grant, submission?.grantId)
+  if (statusMethods.has(method) && expected === undefined) throw new Error('A task ID and claim counter are required.')
+  if (method === 'lend.submit') requireSubmissionGrant(link, grant, expected?.grantId)
   if (grant !== undefined && method === 'lend.result'
     && (!('grantId' in args) || grant.id !== args.grantId || !verifiesLendingGrant(grant, link.lender))) {
     throw new Error('A matching lending grant is required to download the patch.')
@@ -158,9 +160,9 @@ export async function callLendingDesk<M extends keyof LendingDeskCalls>(
     if (answer.status === 404 || answer.status === 405) throw new Error(LENDING_NOT_SUPPORTED)
     const message = objectOf(await answer.json())
     if (!answer.ok) throw new Error(typeof message.error === 'string' ? message.error : 'The lending call failed.')
-    if (submission !== undefined) {
+    if (expected !== undefined) {
       const status = objectOf(message.result)
-      if (status.grantId !== submission.grantId || status.taskId !== submission.taskId || status.counter !== submission.counter) {
+      if (status.grantId !== expected.grantId || status.taskId !== expected.taskId || status.counter !== expected.counter) {
         throw new Error('The lending desk answered for a different task or claim.')
       }
       const state = LENDING_TASK_STATES.find(state => state === status.state)
@@ -168,7 +170,7 @@ export async function callLendingDesk<M extends keyof LendingDeskCalls>(
       if (state === undefined || (renewedAt !== undefined && (typeof renewedAt !== 'number' || !Number.isSafeInteger(renewedAt) || renewedAt < 1))) {
         throw new Error('The lending desk returned an invalid task status.')
       }
-      return { ...submission, state, ...(renewedAt === undefined ? {} : { renewedAt }) } as LendingDeskCalls[M]['result']
+      return { ...expected, state, ...(renewedAt === undefined ? {} : { renewedAt }) } as LendingDeskCalls[M]['result']
     }
     if (method === 'lend.result' && message.result === 'not built yet') return null as LendingDeskCalls[M]['result']
     if (method === 'lend.result' && message.result !== null) {

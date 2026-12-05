@@ -320,6 +320,16 @@ describe('lending over the pinned desk connection', () => {
     },
   )
 
+  it.each(['lend.status', 'lend.cancel', 'lend.answer'] as const)('correlates a %s reply with the current claim', async method => {
+    const args = { ...ref, questionId: 'fixture-question', text: 'Use the fixture.' }
+    response = { ...ref, state: 'running', renewedAt: Date.now() }
+    await expect(callLendingDesk(link, method, args)).resolves.toEqual(response)
+    response = { ...ref, counter: ref.counter - 1, state: 'running' }
+    await expect(callLendingDesk(link, method, args)).rejects.toThrow('different task or claim')
+    response = { ...ref, state: 'unknown' }
+    await expect(callLendingDesk(link, method, args)).rejects.toThrow('invalid task status')
+  })
+
   it('refuses a mismatched hash and a bundle over the signed byte limit', async () => {
     const { bytes, bundleBytes } = await createLendingBundle(borrower, base, cap)
     await expect(callLendingDesk(link, 'lend.submit', { ...task(), bundleBytes,
