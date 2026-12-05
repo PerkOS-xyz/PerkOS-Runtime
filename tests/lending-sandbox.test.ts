@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { signLendingGrant } from '../src/main/core/lending-grant'
 import { NodeKey } from '../src/main/core/node-key'
 import { egressProxy } from '../src/main/plugins/lending/egress-proxy'
+import { lendingGit, lendingSnapshot } from '../src/main/plugins/lending/bundle'
 import { LendingSandbox, SANDBOX_UNSUPPORTED } from '../src/main/plugins/lending/sandbox'
 
 const docker = (...args: string[]) => execFileSync('docker', ['--host', 'unix:///var/run/docker.sock', ...args],
@@ -76,6 +77,23 @@ describe.skipIf(Boolean(skipReason))('Linux Docker sandbox' + (skipReason ? ' â€
   const containers = () => docker('ps', '-aq', '--filter', 'label=' + selector())
   const deadline = () => Date.now() + 300_000
   const shell = (script: string) => ['/bin/sh', '-ec', script]
+
+  it('captures an unfinished patch before the tmpfs and guest processes are removed', async () => {
+    await lendingGit(checkout, ['init', '--template='])
+    writeFileSync(join(checkout, 'fixture'), 'base\n')
+    await lendingGit(checkout, ['add', 'fixture'])
+    const tree = (await lendingGit(checkout, ['write-tree'])).toString().trim()
+    const base = await lendingSnapshot(checkout, tree, 'Base')
+    await lendingGit(checkout, ['update-ref', 'HEAD', base])
+    // Warm the image first so the short deadline measures execution.
+    await sandbox.run(grantFor(), checkout, deadline(), async () => {})
+    const collect = vi.fn()
+    await expect(sandbox.run(grantFor(), checkout, Date.now() + 10_000,
+      guest => guest.run(shell('echo partial > fixture; sleep 60')), { base, collect })).rejects.toThrow('wall-clock limit')
+    expect(collect).toHaveBeenCalledExactlyOnceWith({ state: 'ready', unfinished: true, patch: expect.any(Buffer) })
+    expect(collect.mock.calls[0]![0].patch.toString()).toContain('+partial')
+    expect(containers()).toBe('')
+  }, 90_000)
 
   it('runs repository setup and hooks inside the sandbox and destroys it on completion', async () => {
     const outside = join(data, 'private')

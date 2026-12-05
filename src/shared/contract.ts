@@ -1812,8 +1812,10 @@ export interface LendingTaskRef {
   counter: number
 }
 
+export type LendingBundlePayload = { bundleHash: string; bundleBytes: number; bundle: string }
 export type LendingSubmission = LendingTaskRef & { text: string; acceptance: string; notes?: string } &
-  ({ bundleHash: string; bundleBytes: number } | { files: string[] })
+  (LendingBundlePayload | Omit<LendingBundlePayload, 'bundle'> | { files: string[] })
+export type LendingPatchPayload = { patch: string; unfinished: boolean }
 
 export type LendingTaskState = 'queued' | 'running' | 'waiting for an answer' | 'done' | 'failed' | 'cancelled' | 'rejected'
 export type LendingTaskStatus = LendingTaskRef & { state: LendingTaskState; renewedAt?: number }
@@ -1829,7 +1831,7 @@ export interface LendingDeskCalls {
   'lend.ask': { args: LendingTaskRef; result: LendingQuestion | null }
   'lend.answer': { args: LendingTaskRef & { questionId: string; text: string }; result: LendingTaskStatus }
   'lend.cancel': { args: LendingTaskRef; result: LendingTaskStatus }
-  'lend.result': { args: LendingTaskRef; result: 'not built yet' }
+  'lend.result': { args: LendingTaskRef; result: LendingPatchPayload | null }
   'lend.end': { args: { grantId: string; keepMemory?: boolean }; result: { ended: true } }
 }
 

@@ -870,7 +870,7 @@ describe('remote access', () => {
       await expect(desk('lend.ask', ref)).resolves.toEqual(question)
       const answer = { ...ref, questionId: question.id, text: 'The first one.' }
       await expect(desk('lend.answer', answer)).resolves.toMatchObject({ state: 'queued' })
-      await expect(desk('lend.result', ref)).resolves.toBe('not built yet')
+      await expect(desk('lend.result', ref)).resolves.toBeNull()
       await expect(desk('lend.cancel', ref)).resolves.toMatchObject({ state: 'cancelled' })
 
       const methods = ['lend.submit', 'lend.status', 'lend.events', 'lend.ask', 'lend.answer', 'lend.cancel', 'lend.result', 'lend.end'] as const

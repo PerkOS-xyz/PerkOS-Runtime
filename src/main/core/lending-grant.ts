@@ -246,14 +246,18 @@ export class LendingGrants {
   }
 
   /** Check the lender's current record before acting on a grant. */
-  authorize(id: string, holder: string, action: LendingAction | 'end', now = Date.now(), deskIssuer?: string): LendingGrant {
+  authorize(id: string, holder: string, action: LendingAction | 'end', now = Date.now(), deskIssuer?: string,
+    returningPatch = false): LendingGrant {
     const record = this.stored().find(each => each.direction === 'lent' && each.grant.id === id && each.grant.holder === holder)
-    if (record === undefined || grantEnd(record) !== undefined || record.grant.limits.until <= now
+    const finalResult = action === 'result' && returningPatch
+    if (record === undefined || grantEnd(record) !== undefined || (!finalResult && record.grant.limits.until <= now)
       || (deskIssuer !== undefined && record.grant.issuer !== deskIssuer)
       || (action !== 'end' && !record.grant.may.includes(action))) {
       throw new Error('This lending grant does not allow the call.')
     }
-    if ((deskIssuer !== undefined || action === 'submit') && budget(record) >= 1) throw new Error('This lending grant has used its budget.')
+    if (!finalResult && (deskIssuer !== undefined || action === 'submit') && budget(record) >= 1) {
+      throw new Error('This lending grant has used its budget.')
+    }
     return record.grant
   }
 
