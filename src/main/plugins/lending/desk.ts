@@ -5,7 +5,8 @@ import type {
   LendingAction, LendingBundlePayload, LendingDeskCalls, LendingLimits, LendingOffer, LendingPatchPayload,
   LendingQuestion, LendingRequest, LinkRequest, LendingTaskEvent, LendingTaskRef, LendingTaskStatus,
 } from '../../../shared/contract'
-import { lendingLimits, lendingSandboxLimits, type LendingGrants } from '../../core/lending-grant'
+import { lendingLimits, lendingSandboxLimits, verifiesLendingGrant, type LendingGrants } from '../../core/lending-grant'
+import type { PublicJwk } from '../../core/node-key'
 import { readJson, writeJson } from '../../core/store'
 import { makeTemp, removeRunTemp } from '../../core/run-temp'
 import { encodedArtifactBytes, unpackLendingBundle, verifyLendingBundle } from './bundle'
@@ -14,6 +15,10 @@ import type { GuestCommands, LendingSandbox } from './sandbox'
 import type { LendingSeats } from './seat'
 
 export class DeskRefusal extends Error {}
+export class LendingRouteUnavailable extends Error {
+  static readonly reason = 'The approved model route does not support isolated lending execution.'
+  constructor(message = LendingRouteUnavailable.reason) { super(message) }
+}
 
 type Work = { text: string; acceptance: string; notes?: string } &
   (LendingBundlePayload | Omit<LendingBundlePayload, 'bundle'> | { files: string[] })
@@ -26,8 +31,16 @@ type Task = LendingTaskRef & {
   events: LendingTaskEvent[]
   question?: LendingQuestion & { answer?: string }
   result?: StoredPatch
+  unsupportedRoute?: true
 }
 type SavedRequest = LendingRequest & { at: number; network: LinkRequest['network'] }
+type SeatContext = ReturnType<LendingSeats['context']>
+type TokenBudget = { remaining(): number; spend(tokens: number): void }
+type WorkHandler<T> = (guest: GuestCommands, context: SeatContext, task: Work, budget: TokenBudget) => Promise<T>
+type RunOptions = {
+  bundle?: { holder: string; issuerKey(): PublicJwk | undefined }
+  prepare?(context: SeatContext): Promise<void> | void
+}
 
 const stateOf = (task: Task) => task.events[task.events.length - 1]!.state
 const taskHistoryLimit = 1024
@@ -106,29 +119,62 @@ export class LendingDesk {
     }
   }
 
+  queuedBundles(): Array<{ ref: LendingTaskRef; holder: string; issuer: string }> {
+    const now = Date.now()
+    return this.grants.list().flatMap(({ direction, grant, endedAt }) => {
+      if (direction !== 'lent' || endedAt !== undefined || grant.limits.until <= now) return []
+      return this.tasks(grant.id).flatMap(task => {
+        if (stateOf(task) !== 'queued' || task.work === undefined || !('bundle' in task.work)) return []
+        const { taskId, counter } = task
+        return [{ ref: { grantId: grant.id, taskId, counter }, holder: grant.holder, issuer: grant.issuer }]
+      })
+    })
+  }
+
   /** A trusted runner uses guest commands for all task code. Bundle tasks get a fresh checkout. */
-  async run<T>(ref: LendingTaskRef, issuer: string, checkout: string,
-    work: (guest: GuestCommands, context: ReturnType<LendingSeats['context']>, task: Work) => Promise<T>): Promise<T> {
-    const record = this.grants.list().find(each => each.direction === 'lent' && each.grant.id === ref.grantId)
+  async run<T>(ref: LendingTaskRef, issuer: string, checkout: string | undefined, work: WorkHandler<T>, options?: RunOptions): Promise<T> {
+    const bundleClaim = options?.bundle
+    const record = this.grants.list().find(each => each.direction === 'lent' && each.grant.id === ref.grantId
+      && each.grant.issuer === issuer && (bundleClaim === undefined || each.grant.holder === bundleClaim.holder))
     if (record === undefined) throw new DeskRefusal('This lending grant does not allow the call.')
-    const grant = this.authorize(ref.grantId, record.grant.holder, 'submit', issuer)
-    lendingSandboxLimits(grant.sandbox)
-    if (this.sandbox === undefined || this.seats === undefined) throw new Error('The lending sandbox is unavailable.')
-    if (this.sandbox.running(grant.id)) throw new DeskRefusal('The previous sandbox is still in use.')
-    const context = this.seats.context(grant.id)
+    const authorize = () => {
+      const grant = this.authorize(ref.grantId, record.grant.holder, 'submit', issuer)
+      if (bundleClaim !== undefined) {
+        const key = bundleClaim.issuerKey()
+        if (key === undefined || !verifiesLendingGrant(grant, key)) {
+          throw new DeskRefusal('The lending grant signature is no longer valid.')
+        }
+      }
+      return grant
+    }
+    const { grant } = record
+    if (this.sandbox?.running(grant.id)) throw new DeskRefusal('The previous sandbox is still in use.')
     const tasks = this.tasks(grant.id)
     const task = this.task(tasks, ref)
     const taskWork = task.work
-    if (stateOf(task) !== 'queued' || taskWork === undefined) throw new DeskRefusal('This task is not ready to run.')
+    if (stateOf(task) !== 'queued' || taskWork === undefined || (bundleClaim !== undefined && !('bundle' in taskWork))) {
+      throw new DeskRefusal('This task is not ready to run.')
+    }
     const started = Date.now()
-    const deadline = started + (grant.limits.minuteBudget - record.usage.minutes) * 60_000
+    const elapsed = performance.now()
+    const deadline = Math.min(grant.limits.until,
+      started + Math.min(grant.limits.minuteBudget - record.usage.minutes, grant.limits.maxTaskMinutes) * 60_000)
+    let tokens = 0
+    const budget: TokenBudget = {
+      remaining: () => grant.limits.tokenBudget - record.usage.tokens - tokens,
+      spend: amount => {
+        if (!whole(amount, 0) || amount > budget.remaining()) throw new Error('The lending task has no token budget left.')
+        tokens += amount
+      },
+    }
     let patch: LendingPatch | undefined
     let temporary: string | undefined
-    const state = (next: LendingTaskEvent['state']) => {
+    const state = (next: LendingTaskEvent['state'], unsupportedRoute = false) => {
       const latest = this.tasks(grant.id)
       const current = latest.find(each => each.taskId === ref.taskId && each.counter === ref.counter)
       if (current === undefined || !active(current)) return
       current.events.push({ state: next, at: Date.now() })
+      if (unsupportedRoute) current.unsupportedRoute = true
       if (patch !== undefined) {
         const { unfinished } = patch
         current.result = patch.state === 'ready' ? { patch: patch.patch.toString('base64'), unfinished }
@@ -140,26 +186,48 @@ export class LendingDesk {
     }
     state('running')
     try {
+      authorize()
+      lendingSandboxLimits(grant.sandbox)
+      const { sandbox, seats } = this
+      if (sandbox === undefined || seats === undefined) throw new Error('The lending sandbox is unavailable.')
+      const context = seats.context(grant.id, bundleClaim !== undefined)
+      const prepared = options?.prepare?.(context)
+      if (prepared !== undefined) await prepared
+      const recheck = () => {
+        if (!active(this.task(this.tasks(grant.id), ref))) throw new DeskRefusal('The lending task was cancelled.')
+        const current = authorize()
+        if (!isDeepStrictEqual(grant, current)) throw new DeskRefusal('The lending grant changed.')
+        if (Date.now() >= deadline) throw new DeskRefusal('The lending task has no time left.')
+        const latest = seats.context(grant.id, bundleClaim !== undefined)
+        if (latest.runtime !== context.runtime || latest.model !== context.model || latest.routeClass !== context.routeClass) {
+          throw new LendingRouteUnavailable()
+        }
+        return latest
+      }
       let result: T
       if ('bundle' in taskWork) {
         const { bundle, ...details } = taskWork
+        recheck()
         temporary = await makeTemp('perkos-lending-checkout-')
         const source = join(temporary, 'checkout')
         const base = await unpackLendingBundle(Buffer.from(bundle, 'base64'), details, grant.limits.maxBundleBytes, source)
-        if (!active(this.task(this.tasks(grant.id), ref))) throw new DeskRefusal('The lending task was cancelled.')
-        this.authorize(ref.grantId, record.grant.holder, 'submit', issuer)
-        result = await this.sandbox.run(grant, source, deadline, guest => work(guest, context, details), {
+        recheck()
+        result = await sandbox.run(grant, source, deadline, guest => work(guest, recheck(), details, budget), {
           base, collect: output => { patch = output },
         })
-      } else result = await this.sandbox.run(grant, checkout, deadline, guest => work(guest, context, taskWork))
+        if (patch === undefined) throw new Error('The lending sandbox did not produce a patch.')
+      } else {
+        if (checkout === undefined) throw new DeskRefusal('This lending task needs a bundle.')
+        result = await sandbox.run(grant, checkout, deadline, guest => work(guest, context, taskWork, budget))
+      }
       state('done')
       return result
     } catch (error) {
-      state(patch?.unfinished ? 'cancelled' : 'failed')
+      state(patch?.unfinished ? 'cancelled' : 'failed', error instanceof LendingRouteUnavailable)
       throw error
     } finally {
-      if (temporary !== undefined) await removeRunTemp(temporary)
-      this.grants.recordUsage(grant.id, { tasks: 0, tokens: 0, minutes: (Date.now() - started) / 60_000 })
+      try { if (temporary !== undefined) await removeRunTemp(temporary) }
+      finally { this.grants.recordUsage(grant.id, { tasks: 0, tokens, minutes: (performance.now() - elapsed) / 60_000 }) }
     }
   }
 
@@ -303,6 +371,8 @@ export class LendingDesk {
     } finally { await removeRunTemp(dir) }
   }
 
+  call(method: 'lend.submit', args: Record<string, unknown>, holder: string, issuer: string): LendingTaskStatus
+  call(method: TaskMethod, args: Record<string, unknown>, holder: string, issuer: string): unknown
   call(method: TaskMethod, args: Record<string, unknown>, holder: string, issuer: string): unknown {
     const { grantId, taskId, counter } = args
     if (typeof grantId !== 'string' || !/^[a-f\d-]{36}$/.test(grantId)) throw new DeskRefusal('A lending grant is required.')
@@ -341,6 +411,7 @@ export class LendingDesk {
         return this.status(task)
       },
       'lend.result': () => {
+        if (task.unsupportedRoute === true) throw new DeskRefusal(LendingRouteUnavailable.reason)
         if (result === undefined) return null
         if (result.reason !== undefined) throw new DeskRefusal('The lender is reviewing the patch.')
         return result

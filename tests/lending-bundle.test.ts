@@ -8,15 +8,16 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import type { BrowserWindow } from 'electron'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { LENDING_ACTIONS, type LendingGrant, type LendingTaskRef } from '../src/shared/contract'
+import { LENDING_ACTIONS, type LendingGrant, type LendingTaskRef, type LendingTaskState } from '../src/shared/contract'
 import { LendingGrants } from '../src/main/core/lending-grant'
 import { NodeKey } from '../src/main/core/node-key'
 import { createLendingBundle, unpackLendingBundle } from '../src/main/plugins/lending/bundle'
 import { LendingDesk } from '../src/main/plugins/lending/desk'
 import { apply, callLendingDesk, notifyHeldLendingPatches, submitLendingTask, type DeskListener } from '../src/main/plugins/lending'
 import { createLendingPatch, normalizeLendingPatch } from '../src/main/plugins/lending/patch'
+import { builtinLendingExecutor, type LendingExecutor, type LendingExecutorResolver } from '../src/main/plugins/lending/runner'
 import type { LendingSandbox } from '../src/main/plugins/lending/sandbox'
-import type { LendingSeats } from '../src/main/plugins/lending/seat'
+import { LendingSeats } from '../src/main/plugins/lending/seat'
 
 const token = 'ghp_' + 'SyntheticTestToken0123456789'.repeat(2)
 const cap = 64 * 1024
@@ -24,6 +25,12 @@ const git = (cwd: string, ...args: string[]) => execFileSync('git', args, {
   cwd, encoding: 'utf8',
   env: { ...process.env, GIT_CONFIG_GLOBAL: devNull, GIT_CONFIG_NOSYSTEM: '1' },
 }).trim()
+
+function latch() {
+  let resolve!: () => void
+  const promise = new Promise<void>(done => { resolve = done })
+  return { promise, resolve }
+}
 
 let root: string
 let borrower: string
@@ -225,6 +232,13 @@ describe('lending over the pinned desk connection', () => {
   let outsider: typeof link
   let server: ReturnType<typeof createServer>
   let incoming: ReturnType<typeof vi.fn<() => void>>
+  let sandboxStarts: ReturnType<typeof vi.fn<() => void>>
+  let tools: ReturnType<typeof vi.fn<(argv: string[]) => void>>
+  let execute: ReturnType<typeof vi.fn<LendingExecutor<void>>>
+  let resolveExecutor: LendingExecutorResolver<void>
+  let recovery: ReturnType<typeof latch>
+  let change: (source: string) => void
+  let stop: AbortController | undefined
   let unfinished: boolean
   let response: unknown
 
@@ -233,31 +247,57 @@ describe('lending over the pinned desk connection', () => {
     const issuer = key()
     const holder = key()
     const other = key()
+    ctx.provide('nodes', { key: issuer })
+    ctx.provide('runtimes', { known: () => [{ id: 'fixture', label: 'Fixture', routeClass: 'local',
+      state: 'ready', models: ['model'], defaultModel: 'model' }] })
     security = new LendingGrants(join(root, 'grants.json'), vi.fn())
+    const seats = new LendingSeats(ctx, root, security)
+    seats.save(undefined, { name: 'Guest', role: 'Builder', instructions: 'Edit the fixture.', runtime: 'fixture', model: '', pack: [] })
+    const seat = seats.resolve(seats.list()[0]!.id)
     grant = security.issue(issuer, holder.jwk, 'Borrower', {
-      seat: { id: 'guest', modelRoute: 'test' }, may: [...LENDING_ACTIONS],
+      seat: { id: seat.id, modelRoute: seat.route.modelRoute }, may: [...LENDING_ACTIONS],
       limits: { until: Date.now() + 60_000, taskLimit: 2, tokenBudget: 10, minuteBudget: 1, concurrent: 1,
         maxBundleBytes: 512 * 1024, maxPatchBytes: 300 * 1024, maxTaskMinutes: 1 },
       sandbox: { cpus: 1, diskMiB: 10, memoryMiB: 128 }, network: { egress: [] },
       terms: { outputOwner: 'borrower', deletionPromise: 'Delete the sandbox.' },
-    })
+    }, { prepare: id => seats.prepare(id, seat, false), discard: id => seats.discard(id) })
     ref = { grantId: grant.id, taskId: 'fixture', counter: 1 }
     response = undefined
+    stop = undefined
     unfinished = false
+    change = () => {}
+    recovery = latch()
+    sandboxStarts = vi.fn()
+    tools = vi.fn()
+    execute = vi.fn(async ({ run }) => { await run(['fixture-edit']) })
+    resolveExecutor = () => execute
     const run: LendingSandbox['run'] = async (_grant, source, _deadline, work, capture) => {
+      sandboxStarts()
       expect(capture?.base).toBe(git(source, 'rev-parse', 'HEAD'))
       expect(git(source, 'rev-list', '--count', 'HEAD')).toBe('1')
       expect(git(source, 'rev-parse', 'HEAD^{tree}')).toBe(git(borrower, 'rev-parse', base + '^{tree}'))
       expect(existsSync(join(source, 'untracked.txt'))).toBe(false)
-      const result = await work({ signal: new AbortController().signal, run: async () => source })
-      capture!.collect(await createLendingPatch(source, capture!.base, grant.limits.maxPatchBytes, { unfinished }))
-      if (unfinished) throw new Error('Wall-clock limit')
-      return result
+      const controller = stop = new AbortController()
+      try {
+        const result = await work({ signal: controller.signal, run: async argv => {
+          controller.signal.throwIfAborted()
+          tools(argv)
+          if (argv[0] !== 'fixture-edit') throw new Error('Unexpected fixture tool')
+          change(source)
+          return ''
+        } })
+        controller.signal.throwIfAborted()
+        git(source, '-c', 'user.name=Guest Fixture', '-c', 'user.email=guest@example.test', 'commit', '--quiet', '--allow-empty', '-m', 'Result', '-a')
+        capture!.collect(await createLendingPatch(source, capture!.base, grant.limits.maxPatchBytes, { unfinished }))
+        if (unfinished) throw new Error('Wall-clock limit')
+        return result
+      } finally { stop = undefined }
     }
-    const sandbox = { run, start: async () => {}, dispose: async () => {}, running: () => false } as unknown as LendingSandbox
-    desk = new LendingDesk(join(root, 'desk'), security, vi.fn(), { context: () => ({}) } as unknown as LendingSeats, sandbox)
+    const cancel = () => stop?.abort(new Error('The fixture run was cancelled.'))
+    const sandbox = { run, start: () => recovery.promise, dispose: async () => cancel(), running: () => stop !== undefined, cancel } as unknown as LendingSandbox
+    desk = new LendingDesk(join(root, 'desk'), security, vi.fn(), seats, sandbox)
     let listen: DeskListener
-    apply(ctx, { desk, sandbox, register: listener => { listen = listener; return () => {} } })
+    apply(ctx, { desk, sandbox, resolveExecutor: profile => resolveExecutor(profile), register: listener => { listen = listener; return () => {} } })
     incoming = vi.fn()
     server = createServer(issuer.certificate(), (req, res) => {
       incoming()
@@ -277,34 +317,117 @@ describe('lending over the pinned desk connection', () => {
   })
 
   afterEach(async () => {
+    recovery.resolve()
     await new Promise<void>(resolve => server.close(() => resolve()))
     await ctx.fiber.dispose()
   })
 
   const task = () => ({ ...ref, text: 'Update the fixture', acceptance: 'Patch applies' })
-  const submit = () => submitLendingTask(link, grant, task(), borrower, base)
+  const submit = (finishRecovery = true) => {
+    if (finishRecovery) recovery.resolve()
+    return submitLendingTask(link, grant, task(), borrower, base)
+  }
   const result = (peer = link) => callLendingDesk(peer, 'lend.result', ref, grant)
-  const run = (edit: (source: string) => void) => desk.run(ref, grant.issuer, '', async guest => {
-    const source = await guest.run([])
-    edit(source)
-    git(source, '-c', 'user.name=Guest Fixture', '-c', 'user.email=guest@example.test', 'commit', '--quiet', '-m', 'Result', '-a')
-    return git(source, 'rev-parse', 'HEAD^{tree}')
+  const waitForState = (state: LendingTaskState) => vi.waitFor(async () => {
+    expect(await callLendingDesk(link, 'lend.status', ref)).toMatchObject({ ...ref, state })
   })
   const edit = (content: string | Buffer) => (source: string) => writeFileSync(join(source, 'readme.txt'), content)
+
+  it('dispatches a verified bundle saved before the listener started without a duplicate submission', async () => {
+    const { bytes, bundleBytes, bundleHash } = await createLendingBundle(borrower, base, grant.limits.maxBundleBytes)
+    expect(desk.call('lend.submit', { ...task(), bundleBytes, bundleHash, bundle: bytes.toString('base64') },
+      grant.holder, grant.issuer)).toMatchObject({ ...ref, state: 'queued' })
+    change = edit('recovered\n')
+    recovery.resolve()
+    await waitForState('done')
+    expect(await result()).toMatchObject({ patch: expect.any(String), unfinished: false })
+    expect(sandboxStarts).toHaveBeenCalledOnce()
+  })
 
   it('sends a bundle above the JSON limit and returns a patch that reconstructs the guest tree', async () => {
     writeFileSync(join(borrower, 'asset.bin'), randomBytes(150 * 1024))
     base = commit(borrower)
     writeFileSync(join(borrower, 'untracked.txt'), token)
-    await expect(submit()).resolves.toMatchObject({ state: 'queued' })
-    expect(await result()).toBeNull()
-    const tree = await run(edit(randomBytes(230 * 1024)))
+    const content = randomBytes(230 * 1024)
+    const ready = latch()
+    change = edit(content)
+    execute.mockImplementation(async ({ run }) => { await ready.promise; await run(['fixture-edit']) })
+    try {
+      await expect(submit(false)).resolves.toMatchObject({ ...ref, state: 'queued' })
+      await expect(submit(false)).resolves.toMatchObject({ ...ref, state: 'queued' })
+      await waitForState('queued')
+      expect(sandboxStarts).not.toHaveBeenCalled()
+      recovery.resolve()
+      await waitForState('running')
+      await expect(result()).resolves.toBeNull()
+      await expect(submit()).resolves.toMatchObject({ ...ref, state: 'running' })
+    } finally { ready.resolve() }
+    await waitForState('done')
+    await expect(submit()).resolves.toMatchObject({ ...ref, state: 'done' })
+    expect(execute).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      profile: { runtime: 'fixture', model: 'model', routeClass: 'local' }, task: expect.objectContaining({ text: task().text }),
+    }))
+    expect(sandboxStarts).toHaveBeenCalledOnce()
+    expect(tools).toHaveBeenCalledExactlyOnceWith(['fixture-edit'])
+    expect(await callLendingDesk(link, 'lend.events', ref)).toMatchObject([
+      { state: 'queued' }, { state: 'running' }, { state: 'done' },
+    ])
     const output = (await result())!
     expect(output.unfinished).toBe(false)
     const file = join(root, 'returned.patch')
     writeFileSync(file, Buffer.from(output.patch, 'base64'))
     git(borrower, 'am', file)
-    expect(git(borrower, 'rev-parse', 'HEAD^{tree}')).toBe(tree)
+    expect(readFileSync(join(borrower, 'readme.txt')).equals(content)).toBe(true)
+  })
+
+  it('cancels the active sandbox and refuses tool calls from the cancelled attempt', async () => {
+    const started = latch()
+    const stopped = latch()
+    execute.mockImplementation(async ({ signal, writeFile }) => {
+      started.resolve()
+      await once(signal, 'abort')
+      try { await expect(writeFile('readme.txt', 'cancelled\n')).rejects.toThrow('cancelled') }
+      finally { stopped.resolve() }
+    })
+    await expect(submit()).resolves.toMatchObject({ ...ref, state: 'queued' })
+    await started.promise
+    await expect(callLendingDesk(link, 'lend.cancel', ref)).resolves.toMatchObject({ ...ref, state: 'cancelled' })
+    await stopped.promise
+    await expect(submit()).resolves.toMatchObject({ ...ref, state: 'cancelled' })
+    await expect(result()).resolves.toBeNull()
+    expect(sandboxStarts).toHaveBeenCalledOnce()
+    expect(execute).toHaveBeenCalledOnce()
+    expect(tools).not.toHaveBeenCalled()
+  })
+
+  it.each(['cancelled', 'exhausted'] as const)('keeps tools closed when the attempt is %s while resolving its route', async reason => {
+    const preparing = latch()
+    const ready = latch()
+    resolveExecutor = async () => { preparing.resolve(); await ready.promise; return execute }
+    try {
+      await expect(submit()).resolves.toMatchObject({ ...ref, state: 'queued' })
+      await preparing.promise
+      if (reason === 'cancelled') {
+        await expect(callLendingDesk(link, 'lend.cancel', ref)).resolves.toMatchObject({ ...ref, state: 'cancelled' })
+      } else security.recordUsage(grant.id, { tasks: 0, tokens: grant.limits.tokenBudget, minutes: 0 })
+    } finally { ready.resolve() }
+    await vi.waitFor(() => expect(security.list()[0]?.usage.minutes).toBeGreaterThan(0))
+    await expect(callLendingDesk(link, 'lend.cancel', ref)).resolves.toMatchObject({
+      ...ref, state: reason === 'cancelled' ? 'cancelled' : 'failed',
+    })
+    expect(sandboxStarts).not.toHaveBeenCalled()
+    expect(execute).not.toHaveBeenCalled()
+    expect(tools).not.toHaveBeenCalled()
+  })
+
+  it('fails a signed submission explicitly when its approved runtime lacks isolated execution', async () => {
+    resolveExecutor = builtinLendingExecutor(ctx)
+    await expect(submit()).resolves.toMatchObject({ ...ref, state: 'queued' })
+    await waitForState('failed')
+    await expect(result()).rejects.toThrow('approved model route does not support isolated lending execution')
+    await expect(submit()).resolves.toMatchObject({ ...ref, state: 'failed' })
+    expect(sandboxStarts).not.toHaveBeenCalled()
+    expect(tools).not.toHaveBeenCalled()
   })
 
   it('refuses a planted secret on the borrower before connecting', async () => {
@@ -376,13 +499,14 @@ describe('lending over the pinned desk connection', () => {
       rmSync(join(source, 'readme.txt'))
       symlinkSync('../fixture-private', join(source, 'readme.txt'))
     }],
-  ] as const)('holds %s and tells the lender’s window', async (reason, change) => {
+  ] as const)('holds %s and tells the lender’s window', async (reason, applyEdit) => {
     const window = { isDestroyed: () => false } as BrowserWindow
     const showMessageBox = vi.fn(async () => ({ response: 0, checkboxChecked: false }))
     const stop = notifyHeldLendingPatches(ctx, desk, window, { showMessageBox, showOpenDialog: vi.fn(), showSaveDialog: vi.fn() })
     try {
+      change = applyEdit
       await submit()
-      await run(change)
+      await waitForState('done')
       await expect(result()).rejects.toThrow('reviewing the patch')
       expect(showMessageBox).toHaveBeenCalledExactlyOnceWith(window, expect.objectContaining({
         title: 'Lending patch held', detail: expect.stringContaining(reason),
@@ -392,10 +516,10 @@ describe('lending over the pinned desk connection', () => {
 
   it.each(['authorized', 'other holder', 'revoked', 'broken link', 'held'] as const)(
     'checks access to an unfinished patch after expiry when %s', async status => {
-      await submit()
       unfinished = true
-      await expect(run(edit(status === 'held' || status === 'authorized' ? token : 'partial change\n')))
-        .rejects.toThrow('Wall-clock limit')
+      change = edit(status === 'held' || status === 'authorized' ? token : 'partial change\n')
+      await submit()
+      await waitForState('cancelled')
       const clock = vi.spyOn(Date, 'now').mockReturnValue(grant.limits.until)
       try {
         if (status === 'revoked') security.end(grant.id)
@@ -414,8 +538,9 @@ describe('lending over the pinned desk connection', () => {
   )
 
   it('enforces the outbound patch cap and keeps the general response cap for other calls', async () => {
+    change = edit(randomBytes(grant.limits.maxPatchBytes))
     await submit()
-    await expect(run(edit(randomBytes(grant.limits.maxPatchBytes)))).rejects.toThrow('patch limit')
+    await waitForState('failed')
     expect(await result()).toBeNull()
     response = { patch: Buffer.alloc(grant.limits.maxPatchBytes + 1).toString('base64'), unfinished: false }
     await expect(result()).rejects.toThrow('patch limit')

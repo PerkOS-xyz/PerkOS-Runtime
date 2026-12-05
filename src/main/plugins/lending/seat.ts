@@ -136,15 +136,20 @@ export class LendingSeats {
     }
     const state = readJson(this.file(id), undefined) as Session | undefined
     if (state?.seat === undefined) throw new Error('The grant has no guest seat.')
+    if (state.seat.id !== record.grant.seat.id || state.seat.route.modelRoute !== record.grant.seat.modelRoute) {
+      throw new Error('The guest seat does not match the grant’s approved model route.')
+    }
     return { ...state, seat: state.seat }
   }
 
   /** The guest runner gets only this grant's prompt and memory, with the approved route. */
-  context(id: string) {
+  context(id: string, resolveDefault = false) {
     const { seat, memory } = this.active(id)
     if (!isDeepStrictEqual(this.route(seat), seat.route)) throw new Error('The guest seat’s approved model route changed.')
+    const model = resolveDefault && seat.model === ''
+      ? this.ctx.get('runtimes')?.known().find(runtime => runtime.id === seat.runtime)?.defaultModel ?? '' : seat.model
     return {
-      runtime: seat.runtime, model: seat.model, routeClass: seat.route.routeClass, memory,
+      runtime: seat.runtime, model, routeClass: seat.route.routeClass, memory,
       prompt: [seat.instructions, ...this.packFor(seat).map(note => note.text)].join('\n\n'),
     }
   }
