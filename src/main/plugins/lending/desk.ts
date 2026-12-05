@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type {
@@ -9,8 +8,8 @@ import type {
 import { lendingLimits, lendingSandboxLimits, type LendingGrants } from '../../core/lending-grant'
 import { readJson, writeJson } from '../../core/store'
 import { makeTemp, removeRunTemp } from '../../core/run-temp'
-import { encodedArtifactBytes, lendingGit, lendingSnapshot, unpackLendingBundle, verifyLendingBundle } from './bundle'
-import { createLendingPatch, type LendingPatch } from './patch'
+import { encodedArtifactBytes, unpackLendingBundle, verifyLendingBundle } from './bundle'
+import { normalizeLendingPatch, type LendingPatch } from './patch'
 import type { GuestCommands, LendingSandbox } from './sandbox'
 import type { LendingSeats } from './seat'
 
@@ -275,12 +274,7 @@ export class LendingDesk {
     try {
       const checkout = join(dir, 'checkout')
       const base = await unpackLendingBundle(Buffer.from(work.bundle, 'base64'), work, grant.limits.maxBundleBytes, checkout)
-      const file = join(dir, 'edited.patch')
-      await writeFile(file, replacement)
-      await lendingGit(checkout, ['apply', '--index', file])
-      const tree = (await lendingGit(checkout, ['write-tree'])).toString().trim()
-      await lendingGit(checkout, ['update-ref', 'HEAD', await lendingSnapshot(checkout, tree, 'Reviewed lending patch', base)])
-      const patch = await createLendingPatch(checkout, base, grant.limits.maxPatchBytes, { unfinished: result.unfinished })
+      const patch = await normalizeLendingPatch(checkout, base, replacement, grant.limits.maxPatchBytes, { unfinished: result.unfinished })
       if (patch.state === 'held') throw new DeskRefusal(patch.reason)
       this.authorize(grant.id, grant.holder, 'result', issuer, true)
       const tasks = this.tasks(grant.id)
