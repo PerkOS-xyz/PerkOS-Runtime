@@ -641,7 +641,7 @@ describe('remote access', () => {
       const device = remote.status().devices.find(each => each.fingerprint === nodeFingerprint(borrowerCtx.nodes.key!.jwk))!
       await vi.waitFor(() => expect(remote.status().devices.find(each => each.id === device.id)).toMatchObject({ online: true, encrypted: true }))
       const draft: LendingGrantDraft = {
-        seat, may: ['submit', 'result'],
+        seat, may: ['submit', 'result', 'status'],
         limits: { until: Date.now() + 60_000, taskLimit: 5, tokenBudget: 1000, minuteBudget: 10, concurrent: 1,
           maxBundleBytes: 1000, maxPatchBytes: 2000, maxTaskMinutes: 5 },
         sandbox: { cpus: 1, memoryMiB: 512, diskMiB: 256 },
@@ -701,6 +701,17 @@ describe('remote access', () => {
       await remote.disable()
       await remote.enable()
       await vi.waitFor(() => expect(borrower.lending.list()[0]).toMatchObject({ grant, direction: 'borrowed' }))
+      const lendingTask = { grantId: grant.id, taskId: 'proof', counter: 3 }
+      const submit = { ...lendingTask, text: 'Update the fixture.', acceptance: 'The fixture changes.', files: ['fixture.txt'] }
+      await expect(borrowerCtx.nodes.borrowTask(node.id, grant, 'lend.submit', submit)).resolves.toMatchObject({ ...lendingTask, state: 'queued' })
+      await expect(borrowerCtx.nodes.borrowTask(node.id, grant, 'lend.status', lendingTask,
+        AbortSignal.abort(new Error('Stopped before sending.')))).rejects.toThrow('Stopped before sending')
+      await remote.renewLink(device.id)
+      await vi.waitFor(() => expect(remote.status().devices.find(each => each.id === device.id))
+        .toMatchObject({ renewal: 'renewed', online: true, encrypted: true }))
+      await expect(borrowerCtx.nodes.borrowTask(node.id, grant, 'lend.status', lendingTask)).resolves.toMatchObject({ ...lendingTask, state: 'queued' })
+      await expect(borrowerCtx.nodes.borrowTask(node.id, grant, 'lend.status', { ...lendingTask, grantId: crypto.randomUUID() }))
+        .rejects.toThrow('does not match this computer link')
       const reconnectedPhone = await connect(token, true)
       reconnectedPhone.socket.on('message', receivePhoneFrame)
       expect(remote.status().lendingGrants?.[0]?.grant).toEqual(grant)

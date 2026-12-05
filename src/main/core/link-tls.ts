@@ -90,9 +90,11 @@ export async function discoverTls(base: string, expected: PublicJwk): Promise<nu
 
 /** Send a small JSON request over a pinned connection, with no redirects. */
 export function pinnedPost(url: URL, agent: PinnedLinkAgent, headers: Record<string, string>, body?: string,
-  timeout = 15_000, maxResponseBytes = 256 * 1024): Promise<Response> {
+  timeout = 15_000, maxResponseBytes = 256 * 1024, signal?: AbortSignal): Promise<Response> {
+  const deadline = AbortSignal.timeout(timeout)
   return new Promise((resolve, reject) => {
-    const outgoing = request(url, { method: 'POST', agent, headers, signal: AbortSignal.timeout(timeout) }, incoming => {
+    const outgoing = request(url, { method: 'POST', agent, headers,
+      signal: signal === undefined ? deadline : AbortSignal.any([signal, deadline]) }, incoming => {
       const chunks: Buffer[] = []
       let length = 0
       incoming.on('error', reject)
