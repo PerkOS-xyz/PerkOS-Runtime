@@ -873,7 +873,7 @@ describe('remote access', () => {
       await expect(desk('lend.result', ref)).resolves.toBeNull()
       await expect(desk('lend.cancel', ref)).resolves.toMatchObject({ state: 'cancelled' })
 
-      const methods = ['lend.submit', 'lend.status', 'lend.events', 'lend.ask', 'lend.answer', 'lend.cancel', 'lend.result', 'lend.end'] as const
+      const methods = ['lend.submit', 'lend.status', 'lend.events', 'lend.ask', 'lend.answer', 'lend.result', 'lend.end'] as const
       const args = { ...task, ...answer }
       const allRefused = (check: (method: typeof methods[number]) => Promise<unknown>, reason: string) =>
         Promise.all(methods.map(method => expect(check(method), method).rejects.toThrow(reason)))
@@ -881,15 +881,19 @@ describe('remote access', () => {
       await allRefused(method => callLendingDesk(stolen(), method, args), 'current signature')
       const another = remote.lending.issue(ctx.nodes.key!, linked.key.jwk, 'Borrower', draft)
       remote.lending.recordUsage(another.id, { tasks: 0, tokens: limits.tokenBudget, minutes: 0 })
-      const exhausted = { ...args, grantId: another.id }
-      await Promise.all(methods.filter(method => method !== 'lend.cancel').map(method =>
-        expect(desk(method, exhausted), method).rejects.toThrow('used its budget')))
-      await expect(desk('lend.cancel', exhausted)).resolves.toMatchObject({ grantId: another.id, state: 'cancelled' })
+      await allRefused(method => desk(method, { ...args, grantId: another.id }), 'used its budget')
       await expect(desk('lend.end', ref)).resolves.toEqual({ ended: true })
       expect(readJson(join(dataDir, 'lending-seat-sessions', `${grant.id}.json`), null))
         .toEqual({ memory: 'Borrower memory', keepMemory: true })
       await allRefused(method => desk(method, args), 'does not allow')
       await vi.waitFor(() => expect(link.open).toBe(true))
+
+      // An authorized request may still cancel a claim after its grant runs out of budget.
+      const exhausted = { ...ref, grantId: another.id }
+      await expect(desk('lend.cancel', exhausted)).resolves.toMatchObject({ ...exhausted, state: 'cancelled' })
+      await expect(desk('lend.cancel', { ...ref, grantId: crypto.randomUUID() })).rejects.toThrow('does not allow')
+      await expect(callLendingDesk(stolen(), 'lend.cancel', exhausted)).rejects.toThrow('current signature')
+      await expect(desk('lend.cancel', ref)).rejects.toThrow('does not allow')
 
       // Previous versions fall through to the regular unsupported HTTP response and keep their core link.
       remote.setLinkPermission(deviceId, { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
