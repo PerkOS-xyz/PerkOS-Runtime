@@ -32,6 +32,13 @@ type DeskAccess = { issuer: string; offer(invitation: unknown): LendingOffer | u
 type DeskLink = { address: string; lender: PublicJwk; borrower?: { token: string; key: NodeKey } }
 export type DeskListener = (request: IncomingMessage, response: ServerResponse, access: () => DeskAccess | undefined) => Promise<void>
 
+function requireSubmissionGrant(link: DeskLink, grant: LendingGrant | undefined, grantId: unknown): void {
+  if (grant === undefined || !verifiesLendingGrant(grant, link.lender) || grant.id !== grantId
+    || grant.holder !== link.borrower?.key.thumbprint || !grant.may.includes('submit') || grant.limits.until <= Date.now()) {
+    throw new Error('A current lending grant for this borrower and lender is required to submit work.')
+  }
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Events {
     'lending/patch-held'(...patch: Parameters<NonNullable<LendingDesk['onHeld']>>): void
@@ -127,6 +134,9 @@ export async function callLendingDesk<M extends keyof LendingDeskCalls>(
 ): Promise<LendingDeskCalls[M]['result']> {
   const url = new URL(LENDING_PATH, link.address)
   if (url.protocol !== 'https:') throw new Error('The lending desk needs an encrypted link.')
+  const submission = method === 'lend.submit' && 'grantId' in args && 'taskId' in args && 'counter' in args
+    ? { grantId: args.grantId, taskId: args.taskId, counter: args.counter } : undefined
+  if (method === 'lend.submit') requireSubmissionGrant(link, grant, submission?.grantId)
   if (grant !== undefined && method === 'lend.result'
     && (!('grantId' in args) || grant.id !== args.grantId || !verifiesLendingGrant(grant, link.lender))) {
     throw new Error('A matching lending grant is required to download the patch.')
@@ -148,6 +158,12 @@ export async function callLendingDesk<M extends keyof LendingDeskCalls>(
     if (answer.status === 404 || answer.status === 405) throw new Error(LENDING_NOT_SUPPORTED)
     const message = objectOf(await answer.json())
     if (!answer.ok) throw new Error(typeof message.error === 'string' ? message.error : 'The lending call failed.')
+    if (submission !== undefined) {
+      const status = objectOf(message.result)
+      if (status.grantId !== submission.grantId || status.taskId !== submission.taskId || status.counter !== submission.counter) {
+        throw new Error('The lending desk answered for a different task or claim.')
+      }
+    }
     if (method === 'lend.result' && message.result === 'not built yet') return null as LendingDeskCalls[M]['result']
     if (method === 'lend.result' && message.result !== null) {
       const { patch, unfinished } = objectOf(message.result)
@@ -167,8 +183,10 @@ export async function callLendingDesk<M extends keyof LendingDeskCalls>(
 export async function submitLendingTask(link: DeskLink, grant: LendingGrant,
   task: Pick<LendingDeskCalls['lend.submit']['args'], 'taskId' | 'counter' | 'text' | 'acceptance' | 'notes'>,
   repository: string, base: string): Promise<LendingDeskCalls['lend.submit']['result']> {
+  requireSubmissionGrant(link, grant, grant.id)
   const { bytes, ...metadata } = await createLendingBundle(repository, base, grant.limits.maxBundleBytes)
-  return callLendingDesk(link, 'lend.submit', { ...task, grantId: grant.id, ...metadata, bundle: bytes.toString('base64') })
+  const submission = { ...task, grantId: grant.id, ...metadata, bundle: bytes.toString('base64') }
+  return callLendingDesk(link, 'lend.submit', submission, grant)
 }
 
 export function notifyHeldLendingPatches(ctx: Context, desk: LendingDesk, window: BrowserWindow,

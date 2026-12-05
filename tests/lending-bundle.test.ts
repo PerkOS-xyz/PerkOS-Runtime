@@ -284,12 +284,34 @@ describe('lending over the pinned desk connection', () => {
     expect(incoming).not.toHaveBeenCalled()
   })
 
+  it('checks the signed grant and both peer identities before preparing or sending work', async () => {
+    const tampered = { ...grant, limits: { ...grant.limits, maxBundleBytes: grant.limits.maxBundleBytes + 1 } }
+    const wrongLender = { ...link, lender: key().jwk }
+    const error = 'A current lending grant for this borrower and lender is required'
+    const missingRepo = join(root, 'missing')
+    await expect(submitLendingTask(outsider, grant, task(), missingRepo, base)).rejects.toThrow(error)
+    await expect(submitLendingTask(wrongLender, grant, task(), missingRepo, base)).rejects.toThrow(error)
+    await expect(submitLendingTask(link, tampered, task(), missingRepo, base)).rejects.toThrow(error)
+    await expect(callLendingDesk(link, 'lend.submit', { ...task(), files: ['readme.txt'] })).rejects.toThrow(error)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(grant.limits.until)
+    try {
+      await expect(submitLendingTask(link, grant, task(), missingRepo, base)).rejects.toThrow(error)
+    } finally { clock.mockRestore() }
+    expect(incoming).not.toHaveBeenCalled()
+  })
+
+  it('rejects an acknowledgement for an earlier claim from the authenticated lender', async () => {
+    response = { ...ref, counter: ref.counter - 1, state: 'queued' }
+    await expect(submit()).rejects.toThrow('answered for a different task or claim')
+    expect(incoming).toHaveBeenCalledOnce()
+  })
+
   it('refuses a mismatched hash and a bundle over the signed byte limit', async () => {
     const { bytes, bundleBytes } = await createLendingBundle(borrower, base, cap)
     await expect(callLendingDesk(link, 'lend.submit', { ...task(), bundleBytes,
-      bundleHash: '0'.repeat(64), bundle: bytes.toString('base64') })).rejects.toThrow('submitted hash and size')
+      bundleHash: '0'.repeat(64), bundle: bytes.toString('base64') }, grant)).rejects.toThrow('submitted hash and size')
     await expect(callLendingDesk(link, 'lend.submit', { ...task(), bundleBytes: grant.limits.maxBundleBytes + 1,
-      bundleHash: '0'.repeat(64), bundle: bytes.toString('base64') })).rejects.toThrow('bundle limit')
+      bundleHash: '0'.repeat(64), bundle: bytes.toString('base64') }, grant)).rejects.toThrow('bundle limit')
     await expect(callLendingDesk(link, 'lend.status', ref)).rejects.toThrow('no longer current')
   })
 
