@@ -1,4 +1,5 @@
 import { taskScope } from './task-scope'
+import { borrowedSeatGrant } from '../plugins/lending/borrower'
 import { mapThemeImages, validateProjectTheme } from '../../renderer/public/theme-palette.js'
 import { readThemeTemplate } from '../../shared/theme-template-file'
 import { waitNote } from '../../shared/file-waits'
@@ -2554,6 +2555,16 @@ export class Projects extends Service {
   updateTask(reference: string, patch: Partial<Omit<TaskDraft, 'projectId'>>, by?: Initiator, projectId?: string, routerStatus?: RouterStatus, completion?: TaskCompletion): Task {
     const current = projectId === undefined ? this.task(reference) : this.resolveTask(projectId, reference)
     if (current === undefined) throw new Error('That task no longer exists.')
+    const grant = borrowedSeatGrant(patch.agentId)
+    if (grant !== undefined) {
+      if (by?.kind !== 'person' || by.device !== undefined || patch.ownerNode !== this.ctx.nodes.self().id
+        || Object.keys(patch).some(key => key !== 'agentId' && key !== 'ownerNode')) {
+        throw new Error('Choose a borrowed seat in PerkOS Runtime on this computer.')
+      }
+      const work = this.ctx.get('work')
+      if (work === undefined) throw new Error('The borrowed builder is unavailable.')
+      return work.assignBorrowed(current.id, grant)
+    }
     const project = this.items.find(item => item.id === current.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
     const scope = projectScope(project.id)

@@ -1,0 +1,270 @@
+import { createHash } from 'node:crypto'
+import { existsSync, readdirSync } from 'node:fs'
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import { Service, type Context } from '@deepseek-ai/cordis'
+import type { LendingGrantView, LendingPatchPayload, Task } from '../../../shared/contract'
+import { looksSecret } from '../../../shared/knowledge-scan'
+import { TASK_LEASE_RENEW_MS } from '../../../shared/routing'
+import { LendingGrants } from '../../core/lending-grant'
+import { readJson, writeJson } from '../../core/store'
+import { BorrowerAttempts, type BorrowerAttemptRecord, type BorrowerClaimAuthority } from './borrower-attempt'
+import { createLendingBundle, lendingCommitId, lendingGit, withLendingObjects } from './bundle'
+import { normalizeLendingPatch } from './patch'
+
+const SEAT = 'lending:'
+export const borrowedSeatId = (grantId: string): string => SEAT + grantId
+export const isBorrowedSeat = (id: string | undefined): boolean => id?.startsWith(SEAT) === true
+export const borrowedSeatGrant = (id: string | undefined): string | undefined =>
+  id?.startsWith(SEAT) ? id.slice(SEAT.length) : undefined
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    lendingBorrower: LendingBorrower
+  }
+}
+
+type SavedAttempt = { record: BorrowerAttemptRecord; result?: LendingPatchPayload }
+type Claim = NonNullable<ReturnType<BorrowerClaimAuthority['currentClaim']>>
+
+export class LendingBorrower extends Service {
+  static readonly inject = ['nodes', 'projects']
+
+  private readonly attempts: BorrowerAttempts
+  private readonly stop = new AbortController()
+  private readonly calls = new Map<string, AbortSignal>()
+  private readonly cancelling = new Set<string>()
+  private readonly directory: string
+  private readonly grants: LendingGrants
+
+  constructor(ctx: Context, private readonly options: {
+    dataDir: string
+    pollMs?: number
+  }) {
+    super(ctx, 'lendingBorrower')
+    this.directory = join(options.dataDir, 'borrowed-attempts')
+    this.grants = new LendingGrants(join(options.dataDir, 'lending-grants.json'), () => {})
+    this.attempts = new BorrowerAttempts(async (method, args, signal) => {
+      const grant = this.grant(borrowedSeatId(args.grantId))?.grant
+      // The fingerprint locates the link. borrowTask authenticates the full signed grant and both keys.
+      const fingerprint = grant && Buffer.from(grant.issuer, 'base64url').subarray(0, 8).toString('hex').toUpperCase().match(/.{4}/g)?.join('-')
+      const peers = this.ctx.nodes.list().filter(node => node.fingerprint === fingerprint && fingerprint !== undefined)
+      if (grant === undefined || peers.length !== 1) throw new Error('The lending computer is unavailable.')
+      const signals = [this.stop.signal, AbortSignal.timeout(20_000)]
+      if (signal !== undefined) signals.push(signal)
+      const run = method === 'lend.cancel' ? undefined : this.calls.get(args.taskId)
+      if (run !== undefined) signals.push(run)
+      const response = await this.ctx.nodes.borrowTask(peers[0]!.id, grant, method, args, AbortSignal.any(signals))
+      if (method === 'lend.status' && response && 'state' in response && response.state === 'done'
+        && response.grantId === args.grantId && response.taskId === args.taskId && response.counter === args.counter) {
+        const saved = this.latest(args.taskId)?.record
+        const task = saved?.phase === 'submitted' && this.match(args.taskId, saved.claim)
+        if (task) this.ctx.projects.renewTaskLease(task)
+      }
+      return response
+    }, {
+      currentClaim: id => this.claim(this.ctx.projects.task(id)),
+      renewLease: (id, claim) => {
+        const task = this.match(id, claim)
+        return task !== undefined && this.ctx.projects.renewTaskLease(task) !== undefined
+      },
+      applyResult: (ref, claim, result) => {
+        const saved = this.latest(ref.taskId)
+        if (saved?.record.ref.counter !== ref.counter || saved.record.ref.grantId !== ref.grantId
+          || this.match(ref.taskId, claim) === undefined) return false
+        this.save({ ...saved, result })
+        return true
+      },
+    }, {
+      latest: id => this.latest(id)?.record,
+      save: record => this.save({ record }),
+    })
+    for (const file of existsSync(this.directory) ? readdirSync(this.directory) : []) {
+      if (!/^[a-f\d]{64}\.json$/.test(file)) continue
+      const latest = (readJson(join(this.directory, file), []) as SavedAttempt[]).at(-1)?.record
+      if (latest?.phase === 'cancel-pending') this.cancelling.add(latest.ref.taskId)
+    }
+    const retry = () => {
+      for (const id of this.cancelling) void this.cancel(id).catch(error => this.report(id, error))
+    }
+    ctx.on('nodes/changed', retry)
+    ctx.effect(() => {
+      const timer = setInterval(retry, TASK_LEASE_RENEW_MS).unref()
+      return () => {
+        clearInterval(timer)
+        this.stop.abort()
+      }
+    })
+  }
+
+  grant(seatId: string | undefined): LendingGrantView | undefined {
+    if (!isBorrowedSeat(seatId)) return
+    return this.grants.list().find(record => record.direction === 'borrowed' && borrowedSeatId(record.grant.id) === seatId)
+  }
+
+  available(seatId: string): LendingGrantView {
+    const record = this.grant(seatId)
+    if (record === undefined || record.endedAt !== undefined || record.grant.limits.until <= Date.now()
+      || !(['submit', 'status', 'result', 'cancel'] as const).every(action => record.grant.may.includes(action))
+      || record.grant.terms.outputOwner !== 'borrower' || record.grant.sandbox === undefined
+      || record.usage.tasks >= record.grant.limits.taskLimit
+      || record.usage.tokens >= record.grant.limits.tokenBudget || record.usage.minutes >= record.grant.limits.minuteBudget) {
+      throw new Error('This lending grant is unavailable for new tasks.')
+    }
+    return record
+  }
+
+  claim(task: Task | undefined): Claim | undefined {
+    if (task?.status !== 'In progress' || task.ownerNode !== this.ctx.nodes.self().id || !isBorrowedSeat(task.agentId)
+      || task.ownerCounter === undefined || task.attempt?.agentId !== task.agentId || task.attempt === undefined) return
+    return { ownerNode: task.ownerNode, counter: task.ownerCounter, runId: task.attempt.runId }
+  }
+
+  match(id: string, expected: Claim): Task | undefined {
+    const task = this.ctx.projects.task(id)
+    const claim = this.claim(task)
+    if (claim?.ownerNode === expected.ownerNode && claim.counter === expected.counter && claim.runId === expected.runId) return task
+  }
+
+  private file(id: string): string {
+    return join(this.directory, createHash('sha256').update(id).digest('hex') + '.json')
+  }
+
+  private history(id: string): SavedAttempt[] {
+    return readJson(this.file(id), []) as SavedAttempt[]
+  }
+
+  private latest(id: string): SavedAttempt | undefined {
+    return this.history(id).at(-1)
+  }
+
+  private save(saved: SavedAttempt): void {
+    const { record, result } = saved
+    const { taskId, counter } = record.ref
+    const history = this.history(taskId)
+    const previous = history[counter]
+    history[counter] = {
+      record: record.phase === 'submitting' ? record : { ...record, body: { text: '', acceptance: '', files: [] } },
+      result: result ?? previous?.result,
+    }
+    writeJson(this.file(taskId), history)
+  }
+
+  forgetPatch(id: string, runId: string): void {
+    const history = this.history(id)
+    const saved = history.at(-1)
+    if (saved?.record.claim.runId !== runId || saved.result === undefined) return
+    history[history.length - 1] = { record: saved.record }
+    writeJson(this.file(id), history)
+  }
+
+  async cancel(id: string): Promise<void> {
+    const record = this.latest(id)?.record
+    if (record === undefined || record.phase === 'finished') {
+      if (record !== undefined) this.forgetPatch(id, record.claim.runId)
+      this.cancelling.delete(id)
+      return
+    }
+    const grant = this.grant(borrowedSeatId(record.ref.grantId))
+    if (grant?.endedAt !== undefined) {
+      this.save({ record: { ...record, phase: 'finished', state: 'cancelled', recovered: true } })
+      this.cancelling.delete(id)
+      return
+    }
+    this.cancelling.add(id)
+    await this.attempts.recover(id)
+    this.cancelling.delete(id)
+  }
+
+  async patch(task: Task, repository: string, base: string, signal: AbortSignal): Promise<Buffer | undefined> {
+    const claim = this.claim(task)
+    if (claim === undefined) return
+    const previous = this.latest(task.id)?.record
+    const resume = previous?.claim.runId === claim.runId
+    const record = resume ? this.grant(task.agentId) : this.available(task.agentId!)
+    if (record === undefined) throw new Error('The lending grant is unavailable.')
+    const { grant } = record
+    this.calls.set(task.id, signal)
+    try {
+      let state
+      if (!resume) {
+        if (previous !== undefined && previous.phase !== 'finished') await this.cancel(task.id)
+        const scope = task.files?.length ? 'Allowed files: ' + JSON.stringify(task.files) : undefined
+        const text = [task.name, task.prompt, scope].filter(Boolean).join('\n\n')
+        const acceptance = task.acceptance?.trim() || 'Complete and verify the work described in the task.'
+        if (text.length > 32_000 || acceptance.length > 16_000 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text + acceptance)) {
+          throw new Error('The task brief exceeds the lending desk’s text limits.')
+        }
+        if (looksSecret(text + '\n' + acceptance)) throw new Error('The lending task brief contains a secret.')
+        const bundle = await createLendingBundle(repository, base, grant.limits.maxBundleBytes)
+        signal.throwIfAborted()
+        if (this.match(task.id, claim) === undefined) return
+        state = await this.attempts.start(grant.id, task.id, { text, acceptance,
+          bundleHash: bundle.bundleHash, bundleBytes: bundle.bundleBytes, bundle: bundle.bytes.toString('base64') }).catch(error => {
+          this.report(task.id, error)
+          return undefined
+        })
+      }
+      while (!signal.aborted && !this.stop.signal.aborted) {
+        const current = this.match(task.id, claim)
+        if (current === undefined) return
+        if (this.grant(task.agentId)?.endedAt !== undefined) throw new Error('The lending grant ended.')
+        const saved = this.latest(task.id)
+        if (saved?.record.claim.runId === claim.runId && saved.result !== undefined) {
+          const payload = saved.result
+          if (payload.unfinished) throw new Error('The lender returned an unfinished patch.')
+          const bytes = Buffer.from(payload.patch, 'base64')
+          if (bytes.length === 0) return bytes
+          const normalized = await normalizeLendingPatch(repository, base, bytes, grant.limits.maxPatchBytes)
+          if (normalized.state === 'held') throw new Error(normalized.reason)
+          return normalized.patch
+        }
+        if (saved?.record.phase === 'finished' && saved.record.claim.runId === claim.runId) state = saved.record.state
+        if (state === 'failed' || state === 'rejected' || state === 'cancelled') throw new Error(`The lending task was ${state}.`)
+        await delay(this.options.pollMs ?? TASK_LEASE_RENEW_MS, undefined, { signal: AbortSignal.any([signal, this.stop.signal]), ref: false })
+        const latest = this.match(task.id, claim)
+        if (latest === undefined || this.ctx.get('router')?.reclaimBorrowed(latest)) return
+        state = await this.attempts.poll(task.id).catch(error => {
+          this.report(task.id, error)
+          return undefined
+        })
+      }
+    } finally {
+      this.calls.delete(task.id)
+    }
+  }
+
+  private report(id: string, error: unknown): void {
+    if (!this.stop.signal.aborted && this.calls.get(id)?.aborted !== true) {
+      this.ctx.get('log')?.error('work.step', 'lending task poll', error, { taskId: id, expected: true })
+    }
+  }
+}
+
+export class BorrowedCheckoutChanged extends Error {}
+
+export async function applyBorrowedPatch(folder: string, base: string, patch: Buffer, files: string[] | undefined,
+  current: () => void): Promise<void> {
+  lendingCommitId(base)
+  await withLendingObjects(folder, async dir => {
+    const path = join(dir, 'borrowed.patch')
+    if (patch.length > 0) {
+      await lendingGit(dir, ['read-tree', base + '^{commit}'])
+      await writeFile(path, patch, { mode: 0o600 })
+      await lendingGit(dir, ['apply', '--cached', '--binary', path])
+      if (files?.length) {
+        const changed = (await lendingGit(dir, ['diff', '--cached', '--name-only', '--no-renames', '-z', base, '--']))
+          .toString().split('\0').filter(Boolean)
+        if (changed.some(file => !files.includes(file))) throw new Error('The lending patch changes files outside the task’s scope.')
+      }
+    }
+    if ((await lendingGit(folder, ['rev-parse', '--verify', 'HEAD^{commit}'])).toString().trim() !== base) {
+      throw new BorrowedCheckoutChanged('The lending checkout no longer has its submitted base.')
+    }
+    const status = await lendingGit(folder, ['--no-optional-locks', 'status', '--porcelain=v1', '-z', '--untracked-files=all', '--ignore-submodules=none'])
+    if (status.length !== 0) throw new BorrowedCheckoutChanged('The lending checkout has uncommitted changes.')
+    current()
+    if (patch.length > 0) await lendingGit(folder, ['apply', '--index', '--binary', path])
+  })
+}
