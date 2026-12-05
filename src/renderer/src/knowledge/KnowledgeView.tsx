@@ -33,6 +33,69 @@ type KnowledgePrivateSyncView = {
   failures: Array<{ id: string; message: string }>
 }
 
+type ScopeRecoveryStatus = { needed: boolean; needsIdentity: boolean; computers: Array<{ id: string; name: string }> }
+
+function ScopeRecovery({ scopeId, onRecovered }: { scopeId: string; onRecovered: () => void }) {
+  const [view, setView] = useState<ScopeRecoveryStatus>()
+  const [busy, setBusy] = useState(false)
+  const [notice, setNotice] = useState<string>()
+  const [error, setError] = useState<string>()
+  const recovery = window.perkos.nodes
+  const load = useCallback(() => recovery.call('', 'knowledge.recoveryStatus', [scopeId]) as Promise<ScopeRecoveryStatus>, [recovery, scopeId])
+
+  useEffect(() => {
+    let live = true
+    const refresh = () => void load().then(status => {
+      if (live) setView(status)
+    }, (failure: unknown) => {
+      if (live) setError(reason(failure))
+    })
+    refresh()
+    const off = window.perkos.onEvent(event => {
+      if (event.type === 'nodes' || event.type === 'remote') refresh()
+    })
+    return () => { live = false; off() }
+  }, [load])
+
+  const run = async (method: string, args: string[], done: string, initial?: string) => {
+    setBusy(true)
+    setError(undefined)
+    setNotice(initial)
+    try {
+      await recovery.call('', method, [scopeId, ...args])
+      if (method === 'knowledge.recoverFromCopy') onRecovered()
+      setNotice(done)
+      setView(await load())
+    } catch (failure) {
+      setNotice(undefined)
+      setError(reason(failure))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  return <details className="kn-note-meta" open={view?.needed ? true : undefined}>
+    <summary>Private key recovery</summary>
+    {view?.needed && <p>The key for this scope is missing. Choose a computer holding a recovery copy.</p>}
+    {view?.needed && view.needsIdentity && <button type="button" className="ghost" disabled={busy}
+      onClick={() => void run('knowledge.prepareRecoveryIdentity', [], 'Restart Runtime here. On the computer holding the copy, remove the old link and approve a new link.')}>
+      Replace missing link keys
+    </button>}
+    {view?.computers.length === 0 && <p>No eligible computer is online. Connect an updated computer you own.</p>}
+    {view?.computers.map(({ id, name }) => <div key={id}>
+      <button type="button" className="ghost" disabled={busy} onClick={() => void run(
+        view.needed ? 'knowledge.recoverFromCopy' : 'knowledge.saveRecoveryCopy', [id],
+        view.needed ? 'Private key restored.' : 'Encrypted recovery copy saved.',
+        'Confirm the request on the selected computer.',
+      )}>
+        {view.needed ? `Recover from ${name}` : `Save recovery copy on ${name}`}
+      </button>
+    </div>)}
+    {notice && <p role="status">{notice}</p>}
+    {error && <p className="error-line" role="alert">{error}</p>}
+  </details>
+}
+
 function ScopePrivacy({ scopeId }: { scopeId: string }) {
   const [sync, setSync] = useState<KnowledgePrivateSyncView>()
   const [saving, setSaving] = useState(false)
@@ -402,6 +465,9 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
       : privacy?.unreadable ? 'private' : privacy === undefined || (item.kind === 'project' && scopes === undefined) ? undefined : strictestLabel([assigned, inherited])
     return privacyChip({ kind: 'scope', id: item.id }, item.label, effective, assigned)
   }
+  const scopeOrg = scopes?.find(each => each.id === scope.id)?.orgId ?? scope.orgId
+  const canRecoverScope = privacy !== undefined && !privacy.unreadable
+    && strictestLabel([privacy.scopes[scope.id], scopeOrg === undefined ? undefined : privacy.scopes[businessScope(scopeOrg)]]) === 'private'
   const noteChip = (note: KnowledgeNoteView) => {
     const orgId = scopes?.find(each => each.id === note.scopeId)?.orgId
     const effective = linkedId !== undefined ? note.privacyLabel
@@ -485,6 +551,10 @@ export function KnowledgeView({ scope, lead, compact = false, onOpenProject, onB
       )}
       {choice === undefined && privacyError !== undefined && <p className="error-line kn-error" role="alert">{privacyError}</p>}
       {privacy?.unreadable && <p className="error-line kn-error" role="alert">Privacy settings could not be read. Knowledge is treated as Private.</p>}
+      {!readOnly && onBrowse === undefined && canRecoverScope && <ScopeRecovery key={scope.id} scopeId={scope.id} onRecovered={() => {
+        setError(undefined)
+        load()
+      }} />}
       {!readOnly && onBrowse === undefined && <ScopePrivacy key={scope.id} scopeId={scope.id} />}
       {error !== undefined && <p className="error-line kn-error" role="alert">{error}</p>}
 

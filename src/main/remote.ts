@@ -31,6 +31,7 @@ import { type Asking, askingOf, sayable } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler, LINKED_SEND_BACK, WORK_CALLS, WORK_PERMISSION } from './api'
 import type { NotPeer, Peer } from './core/account'
 import { PRIVATE_SCOPE_SYNC_VERSION, PRIVATE_SYNC_REQUIRES_TLS, privateSyncAccess, privateSyncUsesKey } from './core/knowledge-privacy'
+import { receiveRecoveryCall, recoveryCall, type RecoveryOperation, type RecoveryPeer } from './core/knowledge-recovery'
 import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey, renewedLinkKey, takeEncryptionKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
 import { encryptedPort, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
@@ -378,6 +379,7 @@ export class RemoteAccess {
    * the question was put off or dismissed, or the window went away.
    */
   confirmReachAtWindow?: (request: WindowReachRequest, signal: AbortSignal) => Promise<boolean | undefined>
+  confirmRecoveryAtWindow?: (operation: RecoveryOperation, scope: string, peer: RecoveryPeer, signal: AbortSignal) => Promise<boolean>
   /** Link requests waiting for the window: a linked computer waits on each one. */
   private readonly reachQueue = new QuestionQueue()
   /** Questions about commands another computer allowed. They yield the window to link requests. */
@@ -2695,6 +2697,41 @@ export class RemoteAccess {
       }
       if (permission?.error !== undefined) {
         send({ id, error: permission.error })
+        return
+      }
+      if (recoveryCall(method)) {
+        const asking = askingOf(message.as)
+        if (peer === undefined || !tls || key === undefined || reachSignal === undefined
+          || asking?.for.kind !== 'person' || asking.for.device !== undefined || asking.scope !== undefined) {
+          send({ id, error: 'Private recovery needs the window on a computer connected by encrypted link.' })
+          return
+        }
+        const identity = thumbprintOf(key)
+        const signal = AbortSignal.any([reachSignal, AbortSignal.timeout(50_000)])
+        const checkPeer = () => {
+          signal.throwIfAborted()
+          const device = this.devices().find(each => each.id === deviceId && each.nodeId === peer)
+          if (device?.key === undefined || thumbprintOf(device.key) !== identity || device.encryptionKeySigned !== true
+            || device.encryptionKey === undefined || device.permission === undefined || !ownComputerLink(device.permission)
+            || permissionEnd(device.permission) !== undefined || this.unconfirmed(device) || this.keyMismatches.has(deviceId)) {
+            throw new Error('Private recovery needs a current link to one of your computers with a signed encryption key.')
+          }
+          return { id: peer, name: sayable(device.name) || 'A linked computer', identity, fingerprint: nodeFingerprint(device.key), key: device.encryptionKey }
+        }
+        const confirm = async (operation: RecoveryOperation, scope: string, computer: RecoveryPeer): Promise<void> => {
+          const ask = this.confirmRecoveryAtWindow
+          if (ask === undefined) throw new Error('Open Runtime on the computer holding the recovery copy.')
+          if (this.reachQueue.size > 0) throw new Error('The recovery computer already has a decision waiting.')
+          await this.reachQueue.run(async () => {
+            checkPeer()
+            if (!(await ask(operation, scope, computer, signal))) throw new Error('The recovery computer did not approve.')
+            checkPeer()
+          }, signal)
+        }
+        void receiveRecoveryCall(this.ctx.secrets, this.ctx.nodes.self().id, method, values, checkPeer, confirm)
+          .then(result => send({ id, result }), (error: unknown) => {
+            send({ id, error: error instanceof Error ? error.message : 'Private recovery did not finish.' })
+          })
         return
       }
       if (peer !== undefined && !tls) {

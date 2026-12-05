@@ -169,6 +169,10 @@ export class NodeLink {
     return this.socket?.readyState === WebSocket.OPEN
   }
 
+  get encrypted(): boolean {
+    return this.open && this.socket?.url.startsWith('wss:') === true
+  }
+
   boardSnapshots(): Iterable<BoardSnapshot> {
     return this.boards.values()
   }

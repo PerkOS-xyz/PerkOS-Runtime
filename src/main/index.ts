@@ -298,6 +298,23 @@ async function main(): Promise<void> {
       return window.isDestroyed() || reading.aborted ? undefined : response
     }, signal)
   }
+  remote.confirmRecoveryAtWindow = async (operation, scope, { name, fingerprint }, signal) => {
+    if (window.isDestroyed() || signal.aborted) return false
+    if (!window.isVisible() || window.isMinimized()) showPrimary()
+    const { response } = await dialog.showMessageBox(window, {
+      type: 'question',
+      title: 'Private knowledge recovery',
+      message: operation === 'save' ? `Keep a recovery copy for ${name}?` : `Recover a Private key on ${name}?`,
+      detail: operation === 'save'
+        ? `This computer will keep an encrypted copy of the key for ${scope}. Linked computer fingerprint: ${fingerprint}.`
+        : `This computer will encrypt the saved key for ${scope} to ${name}'s current verified identity. Compare fingerprint ${fingerprint} with that computer before continuing.`,
+      buttons: ['Cancel', operation === 'save' ? 'Keep copy' : 'Recover key'],
+      defaultId: 0,
+      cancelId: 0,
+      signal,
+    })
+    return response === 1 && !signal.aborted && !window.isDestroyed()
+  }
   // Shared access changes left undecided while this window was closed wait for the person here.
   remote.askSharedAllowed()
   remote.askSharedReach()

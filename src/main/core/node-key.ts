@@ -321,6 +321,13 @@ const signingKey = keyLoader('account/node-key', privateKey => new NodeKey(priva
 /** This computer's separate key for receiving encrypted data. Only its JWK is shared with peers. */
 export const nodeEncryptionKey = (secrets: KeyStore, make: boolean) => encryptionKey(secrets, make)
 
+/** After explicit local confirmation, replace only identity keys that cannot be read. */
+export async function recoverNodeKeys(secrets: KeyStore): Promise<void> {
+  const identity = await signingKey(secrets, true, undefined, true)
+  const encryption = await encryptionKey(secrets, true, undefined, true)
+  if (identity === undefined || encryption === undefined) throw new Error('This computer could not keep new keys in its keychain.')
+}
+
 const encryptionKey = keyLoader('account/node-encryption-key', privateKey => {
   const jwk = encryptionPublicJwk(createPublicKey(privateKey).export({ format: 'jwk' }))
   if (jwk === undefined) throw new Error('This is not an X25519 key.')
@@ -332,7 +339,7 @@ type KeyStore = Pick<Secrets, 'get' | 'set'> & Partial<Pick<Secrets, 'has'>>
 function keyLoader<T>(ref: string, fromPrivateKey: (key: KeyObject) => T, generate: () => KeyObject) {
   const creating = new WeakMap<KeyStore, Promise<T | undefined>>()
 
-  async function readOrCreate(secrets: KeyStore, make: boolean, created?: (key: T) => void): Promise<T | undefined> {
+  async function readOrCreate(secrets: KeyStore, make: boolean, created?: (key: T) => void, recover = false): Promise<T | undefined> {
     const kept = await secrets.get(ref)
     if (kept !== undefined) {
       try {
@@ -341,7 +348,7 @@ function keyLoader<T>(ref: string, fromPrivateKey: (key: KeyObject) => T, genera
         // Silent: an invalid stored key is replaced when a key is requested.
       }
     }
-    if (!make || (kept === undefined && secrets.has?.(ref) === true)) return undefined
+    if (!make || (!recover && kept === undefined && secrets.has?.(ref) === true)) return undefined
     const privateKey = generate()
     try {
       await secrets.set(ref, JSON.stringify(privateKey.export({ format: 'jwk' })))
@@ -354,13 +361,13 @@ function keyLoader<T>(ref: string, fromPrivateKey: (key: KeyObject) => T, genera
     return key
   }
 
-  return async (secrets: KeyStore, make: boolean, created?: (key: T) => void): Promise<T | undefined> => {
+  return async (secrets: KeyStore, make: boolean, created?: (key: T) => void, recover = false): Promise<T | undefined> => {
     // Cordis can hand each caller a different proxy for the same keychain service.
     const store = (secrets as KeyStore & { [symbols.original]?: KeyStore })[symbols.original] ?? secrets
     const pending = creating.get(store)
     if (pending !== undefined) return pending
     if (!make) return readOrCreate(secrets, false)
-    const creation = readOrCreate(secrets, true, created)
+    const creation = readOrCreate(secrets, true, created, recover)
     creating.set(store, creation)
     try {
       return await creation

@@ -44,6 +44,12 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       message: warning === PRIVATE_EXIT_WARNING ? 'Turn off Private for this knowledge scope?' : 'Make this knowledge scope Private?',
       buttons: ['Cancel', warning === PRIVATE_EXIT_WARNING ? 'Turn Off Private' : 'Make Private'], defaultId: 0, cancelId: 0,
     })).response === 1,
+    confirmPrivateRecoveryIdentity: async () => (await dialog.showMessageBox(dialogWindow(), {
+      type: 'warning',
+      message: 'Replace this computer’s missing link keys?',
+      detail: 'The old link keys could not be read. Before replacing them, check that the keychain is unlocked. Existing links may need to be approved again. Your encrypted notes and saved recovery copies stay in place.',
+      buttons: ['Cancel', 'Replace missing keys'], defaultId: 0, cancelId: 0,
+    })).response === 1,
     saveAudit: async (name, json) => {
       const picked = await dialog.showSaveDialog(dialogWindow(), { title: 'Export audit trail', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
       if (picked.canceled || !picked.filePath) return false

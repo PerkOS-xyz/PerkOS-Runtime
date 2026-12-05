@@ -269,6 +269,7 @@ export class Knowledge extends Service {
   private fts = false
   private readonly changedPaths = new Set<string>()
   private readonly scopeKeys = new Map<string, ScopeKey>()
+  private readonly recoveryVerifiers = new Map<string, boolean>()
   private timer: NodeJS.Timeout | undefined
 
   constructor(ctx: Context, config: KnowledgeConfig) {
@@ -317,9 +318,55 @@ export class Knowledge extends Service {
     else this.scopeKeys.set(scopeId, record)
   }
 
+  assertPrivateRecoveryScope(scopeId: string): void {
+    this.assertPrivacyScope(scopeId)
+    const privacy = this.privacy()
+    if (privacy.unreadable || syncScopeLabel(privacy, scopeId, this.plan(scopeId).project?.orgId) !== 'private') {
+      throw new Error('Recovery copies are available only for Private scopes.')
+    }
+  }
+
+  async needsScopeRecovery(scopeId: string): Promise<boolean> {
+    this.assertPrivateRecoveryScope(scopeId)
+    const secrets = this.ctx.get('secrets')
+    if (secrets === undefined) throw new Error('Private recovery requires a system keychain.')
+    return await secrets.get(knowledgeScopeKeyRef(scopeId)) === undefined
+  }
+
+  private scopeRecoveryFile(scopeId: string): string {
+    return join(this.syncDir, 'key-recovery', hashOf(scopeId) + '.json')
+  }
+
+  hasScopeRecoveryVerifier(scopeId: string): boolean {
+    const seen = this.recoveryVerifiers.get(scopeId)
+    if (seen !== undefined) return seen
+    const exists = existsSync(this.scopeRecoveryFile(scopeId))
+    this.recoveryVerifiers.set(scopeId, exists)
+    return exists
+  }
+
+  /** Keep a commitment to the current random key independently of the keychain. No key material is saved here. */
+  rememberScopeRecoveryKey(scopeId: string, key: Buffer): void {
+    writeJson(this.scopeRecoveryFile(scopeId), hashOf('PerkOS Private recovery key v1\0' + key.toString('base64')))
+    this.recoveryVerifiers.set(scopeId, true)
+  }
+
+  forgetScopeRecoveryKey(scopeId: string): void {
+    if (this.hasScopeRecoveryVerifier(scopeId)) rmSync(this.scopeRecoveryFile(scopeId), { force: true })
+    this.recoveryVerifiers.delete(scopeId)
+  }
+
+  /** Also rejects an old key when all the scope's ciphertext is in trash or history. */
+  checkScopeRecoveryKey(scopeId: string, key: Buffer): void {
+    const expected = readJson(this.scopeRecoveryFile(scopeId), undefined)
+    if (expected !== hashOf('PerkOS Private recovery key v1\0' + key.toString('base64'))) {
+      throw new Error('The recovery key does not match the saved key for this Private scope.')
+    }
+  }
+
   private scopeKey(scopeId: string): ScopeKey | undefined {
     const record = this.scopeKeys.get(scopeId)
-    if (record === undefined && this.ctx.get('secrets')?.has(knowledgeScopeKeyRef(scopeId))) {
+    if (record === undefined && (this.ctx.get('secrets')?.has(knowledgeScopeKeyRef(scopeId)) || this.hasScopeRecoveryVerifier(scopeId))) {
       throw new Error('The data key for this knowledge scope could not be opened.')
     }
     return record
