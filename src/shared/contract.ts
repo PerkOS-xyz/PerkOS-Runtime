@@ -1817,7 +1817,8 @@ export type LendingSubmission = LendingTaskRef & { text: string; acceptance: str
   (LendingBundlePayload | Omit<LendingBundlePayload, 'bundle'> | { files: string[] })
 export type LendingPatchPayload = { patch: string; unfinished: boolean }
 
-export type LendingTaskState = 'queued' | 'running' | 'waiting for an answer' | 'done' | 'failed' | 'cancelled' | 'rejected'
+export const LENDING_TASK_STATES = ['queued', 'running', 'waiting for an answer', 'done', 'failed', 'cancelled', 'rejected'] as const
+export type LendingTaskState = typeof LENDING_TASK_STATES[number]
 export type LendingTaskStatus = LendingTaskRef & { state: LendingTaskState; renewedAt?: number }
 export type LendingQuestion = { id: string; text: string }
 export type LendingTaskEvent = { state: LendingTaskState; at: number }
