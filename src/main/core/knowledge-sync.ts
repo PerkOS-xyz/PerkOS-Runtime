@@ -12,7 +12,7 @@
  * with the smaller id syncs, so a conflict is never copied twice.
  */
 import { BY_ITSELF } from '../../shared/initiator'
-import { randomUUID } from 'node:crypto'
+import { randomUUID, type KeyObject } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, rmSync, type Dirent } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
@@ -20,6 +20,7 @@ import type { KnowledgePrivacyLabel, NodeUnlinkCleanup, NodeView, Project } from
 import { strictestLabel } from '../../shared/knowledge-privacy'
 import { GLOBAL_SCOPE, hashOf, secretInNote, type KnowledgeSyncEntries, type KnowledgeSyncEntry } from './knowledge'
 import { KnowledgeKeychainUnavailable, protectKnowledgeScope } from './knowledge-keys'
+import { offeredEncryptionKey, openNodeFrame, sealNodeFrame, type PublicJwk } from './node-key'
 import { canSyncScope, holdsBackSync, pendingPrivateRemovals, PRIVATE_SCOPE_KEY_SYNC, PRIVATE_SCOPE_SYNC_VERSION, PRIVATE_SYNC_REQUIRES_KEYS, PRIVATE_SYNC_REQUIRES_TLS, privateRemoval, privateSyncAccess, privateSyncFailureMessage, privateSyncUsesKey, readPrivateSyncFailure, samePrivateAccess, type PrivateRemoval, type PrivateSyncAccess, type PrivateSyncFailure } from './knowledge-privacy'
 import { conflictPath, KNOWLEDGE_LABELS_VERSION, mergeNote, planSync, readSyncLabel, type SyncChange, type SyncContent, type SyncEntry, withId } from './knowledge/sync'
 import type {} from './nodes'
@@ -37,6 +38,20 @@ declare module '@deepseek-ai/cordis' {
 const EVERY_MS = 5 * 60_000
 /** How long a burst of changes settles before a sync starts. */
 const SETTLE_MS = 1500
+
+const relayFrameInfo = Buffer.from('PerkOS knowledge relay frame v1')
+
+/** The endpoint codec for serialized sync frames. The pinned identity comes from the existing computer link. */
+export function knowledgeRelayCodec(localKey: KeyObject, pinnedPeer: PublicJwk, peerKey: unknown, signature: unknown) {
+  const offer = offeredEncryptionKey(peerKey, signature, pinnedPeer)
+  if (offer === undefined || offer.refused !== undefined || offer.unsigned === true) {
+    throw new Error('The knowledge relay needs an encryption key signed by the pinned computer.')
+  }
+  return {
+    seal: (frame: Uint8Array) => sealNodeFrame(frame, localKey, offer.key, relayFrameInfo),
+    open: (frame: Uint8Array) => openNodeFrame(frame, localKey, offer.key, relayFrameInfo),
+  }
+}
 
 /** What a sync with one node did, scope by scope. */
 export interface SyncReport {

@@ -32,7 +32,7 @@ import { type ApiHost, createApi, type Handler, LINKED_SEND_BACK, WORK_CALLS, WO
 import type { NotPeer, Peer } from './core/account'
 import { PRIVATE_SCOPE_SYNC_VERSION, PRIVATE_SYNC_REQUIRES_TLS, privateSyncAccess, privateSyncUsesKey } from './core/knowledge-privacy'
 import { receiveRecoveryCall, recoveryCall, type RecoveryOperation, type RecoveryPeer } from './core/knowledge-recovery'
-import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey, renewedLinkKey, takeEncryptionKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey, renewedLinkKey, takeEncryptionKey, publicJwk, type PublicJwk, signedBy, type SealedNodeFrame, thumbprintOf } from './core/node-key'
 import { encryptedPort, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
@@ -71,6 +71,21 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export const REMOTE_PORT = 3170
+
+/** In-process transport for exercising the sealed knowledge path with synthetic frames. */
+export class SimulatedKnowledgeRelay {
+  constructor(
+    private readonly log: (entry: { frames: number; bytes: number }) => void,
+    private readonly storeCloudCopy?: (frame: Uint8Array) => void,
+  ) {}
+
+  forward(frame: SealedNodeFrame): Uint8Array {
+    const wire = new Uint8Array(frame)
+    this.log({ frames: 1, bytes: wire.byteLength })
+    if (this.storeCloudCopy !== undefined) this.storeCloudCopy(new Uint8Array(wire))
+    return wire
+  }
+}
 
 export interface IncomingComputer {
   id: string

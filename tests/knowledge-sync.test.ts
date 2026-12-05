@@ -14,16 +14,17 @@ import { decryptNote, isEncryptedNote } from '../src/main/core/knowledge-crypto'
 import { knowledgeScopeKeyRef, restoreScopeRecoveryKey, setKnowledgeScopePrivacy } from '../src/main/core/knowledge-keys'
 import { SAVE_RECOVERY_COPY } from '../src/main/core/knowledge-recovery'
 import { PRIVATE_SCOPE_SYNC_VERSION, pendingPrivateRemovals } from '../src/main/core/knowledge-privacy'
-import { KnowledgeSync, pruneKnowledgeSyncObjects } from '../src/main/core/knowledge-sync'
-import { KNOWLEDGE_LABELS_VERSION, mergeNote, planSync, type SyncEntry } from '../src/main/core/knowledge/sync'
+import { KnowledgeSync, knowledgeRelayCodec, pruneKnowledgeSyncObjects } from '../src/main/core/knowledge-sync'
+import { KNOWLEDGE_LABELS_VERSION, mergeNote, planSync, type SyncContent, type SyncEntry } from '../src/main/core/knowledge/sync'
 import { Log } from '../src/main/core/log'
+import { nodeEncryptionKey } from '../src/main/core/node-key'
 import { Nodes } from '../src/main/core/nodes'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
 import { Secrets } from '../src/main/core/secrets'
 import { WorkFolder } from '../src/main/core/work-folder'
-import { RemoteAccess } from '../src/main/remote'
+import { RemoteAccess, SimulatedKnowledgeRelay } from '../src/main/remote'
 import { freePort } from './free-port'
 import { LINK_ACTIONS, type LinkPermission, type NodeUnlinkCleanup } from '../src/shared/contract'
 import { linkCall, linkGrants } from '../src/main/link-permission'
@@ -176,6 +177,64 @@ afterEach(async () => {
     rmSync(each.dataDir, { recursive: true, force: true })
   }
   vi.restoreAllMocks()
+})
+
+describe('knowledge frames through the simulated relay', () => {
+  async function endpoint() {
+    const { ctx } = await machine(false, false)
+    const key = (await nodeEncryptionKey(ctx.secrets, false))!
+    return { key, identity: ctx.nodes.key!.jwk, signature: ctx.nodes.encryptionKeySignature() }
+  }
+
+  it('forwards and copies only sealed frames, with counts and encrypted byte sizes in the relay log', async () => {
+    const [sender, receiver, other] = await Promise.all([endpoint(), endpoint(), endpoint()])
+    const send = knowledgeRelayCodec(sender.key.privateKey, receiver.identity, receiver.key.jwk, receiver.signature)
+    const receive = knowledgeRelayCodec(receiver.key.privateKey, sender.identity, sender.key.jwk, sender.signature)
+    const wrongRecipient = knowledgeRelayCodec(other.key.privateKey, sender.identity, sender.key.jwk, sender.signature)
+    const wrongSender = knowledgeRelayCodec(receiver.key.privateKey, other.identity, other.key.jwk, other.signature)
+    const log = vi.fn()
+    const cloud = vi.fn()
+    const relay = new SimulatedKnowledgeRelay(log, cloud)
+    const noteText = 'Texto de prueba ámbar 896'
+    const request = Buffer.from(JSON.stringify({ id: 1, method: 'knowledge.sync.read', args: ['global', ['synthetic-note']] }))
+    const result: SyncContent[] = [{ id: 'synthetic-note', path: 'Synthetic.md', content: noteText }]
+    const reply = Buffer.from(JSON.stringify({ id: 1, result }))
+    const outbound = relay.forward(await send.seal(request))
+    const inbound = relay.forward(await receive.seal(reply))
+    const saved = cloud.mock.calls[1]![0] as Uint8Array
+
+    expect(Buffer.from(await receive.open(outbound))).toEqual(request)
+    expect(Buffer.from(await send.open(inbound))).toEqual(reply)
+    expect(saved).toEqual(inbound)
+    expect(Buffer.from(await send.open(saved))).toEqual(reply)
+    await expect(send.open(outbound)).rejects.toThrow('could not be authenticated')
+    await expect(wrongRecipient.open(outbound)).rejects.toThrow('could not be authenticated')
+    await expect(wrongRecipient.open(saved)).rejects.toThrow('could not be authenticated')
+    await expect(wrongSender.open(outbound)).rejects.toThrow('could not be authenticated')
+
+    for (const [wire, marker] of [[outbound, 'knowledge.sync.read'], [saved, noteText]] as const) {
+      expect(wire.buffer.byteLength).toBe(wire.byteLength)
+      expect(Buffer.from(wire.buffer).includes(marker)).toBe(false)
+    }
+    expect(log.mock.calls).toEqual([
+      [{ frames: 1, bytes: outbound.byteLength }],
+      [{ frames: 1, bytes: inbound.byteLength }],
+    ])
+    expect(inbound.byteLength).toBeGreaterThan(reply.byteLength)
+
+    inbound[inbound.length - 1] = inbound[inbound.length - 1]! ^ 1
+    await expect(send.open(inbound)).rejects.toThrow('could not be authenticated')
+    await expect(send.open(inbound.subarray(0, 31))).rejects.toThrow('Invalid sealed node frame')
+    expect(Buffer.from(await send.open(saved))).toEqual(reply)
+  })
+
+  it('refuses an unsigned encryption key or one that differs from the signed offer', async () => {
+    const [sender, receiver, relay] = await Promise.all([endpoint(), endpoint(), endpoint()])
+    expect(() => knowledgeRelayCodec(sender.key.privateKey, receiver.identity, receiver.key.jwk, undefined))
+      .toThrow('signed by the pinned computer')
+    expect(() => knowledgeRelayCodec(sender.key.privateKey, receiver.identity, relay.key.jwk, receiver.signature))
+      .toThrow('signed by the pinned computer')
+  })
 })
 
 describe('Private key recovery over pinned links', () => {
@@ -1383,8 +1442,11 @@ describe('knowledge between two nodes', () => {
     }
   })
 
-  it('brings global notes both ways, and a shared project\'s notes only where the project is', async () => {
+  it('syncs global and shared project notes over a direct TLS link with a pinned key', async () => {
     const { laptop, home, homeId } = await pair()
+    expect(laptop.ctx.nodes.list().find(node => node.id === homeId)).toMatchObject({
+      encrypted: true, fingerprint: home.ctx.nodes.self().fingerprint,
+    })
     laptop.ctx.knowledge.write('global', { title: 'Ana', category: 'People', body: 'Runs the kitchen.' })
     home.ctx.knowledge.write('global', { title: 'Square POS', category: 'Tools', body: 'The register.' })
     const shared = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.defaultOrg().id, name: 'Cafe site' })

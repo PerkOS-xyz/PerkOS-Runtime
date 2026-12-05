@@ -20,6 +20,7 @@
 import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto'
 import { join } from 'node:path'
 import { symbols } from '@deepseek-ai/cordis'
+import { Aes256Gcm, CipherSuite, DhkemX25519HkdfSha256, HkdfSha256 } from '@hpke/core'
 import type { EncryptionPublicJwk } from '../../shared/contract'
 import { nodeFingerprint, publicKeyHash, type PublicJwk } from '../../shared/key'
 import { linkCertificate } from './link-certificate'
@@ -320,6 +321,44 @@ const signingKey = keyLoader('account/node-key', privateKey => new NodeKey(priva
 
 /** This computer's separate key for receiving encrypted data. Only its JWK is shared with peers. */
 export const nodeEncryptionKey = (secrets: KeyStore, make: boolean) => encryptionKey(secrets, make)
+
+declare const sealedNodeFrame: unique symbol
+export type SealedNodeFrame = Uint8Array & { readonly [sealedNodeFrame]: true }
+
+const nodeFrameSuite = new CipherSuite({
+  kem: new DhkemX25519HkdfSha256(),
+  kdf: new HkdfSha256(),
+  aead: new Aes256Gcm(),
+})
+
+/** A fresh HPKE authenticated context for each frame. The wire carries enc followed by the ciphertext and tag. */
+export async function sealNodeFrame(frame: Uint8Array, sender: KeyObject, recipient: EncryptionPublicJwk, info: Uint8Array): Promise<SealedNodeFrame> {
+  const [senderKey, recipientPublicKey] = await Promise.all([
+    nodeFrameSuite.kem.importKey('jwk', sender.export({ format: 'jwk' }), false),
+    nodeFrameSuite.kem.importKey('jwk', recipient, true),
+  ])
+  const { enc, ct } = await nodeFrameSuite.seal({ senderKey, recipientPublicKey, info }, frame)
+  const wire = new Uint8Array(enc.byteLength + ct.byteLength)
+  wire.set(new Uint8Array(enc))
+  wire.set(new Uint8Array(ct), enc.byteLength)
+  return wire as SealedNodeFrame
+}
+
+export async function openNodeFrame(wire: Uint8Array, recipient: KeyObject, sender: EncryptionPublicJwk, info: Uint8Array): Promise<Uint8Array> {
+  const encSize = nodeFrameSuite.kem.encSize
+  if (wire.byteLength < encSize + nodeFrameSuite.aead.tagSize) throw new Error('Invalid sealed node frame.')
+  try {
+    const [recipientKey, senderPublicKey] = await Promise.all([
+      nodeFrameSuite.kem.importKey('jwk', recipient.export({ format: 'jwk' }), false),
+      nodeFrameSuite.kem.importKey('jwk', sender, true),
+    ])
+    const enc = wire.subarray(0, encSize)
+    return new Uint8Array(await nodeFrameSuite.open({ recipientKey, senderPublicKey, enc, info }, wire.subarray(encSize)))
+  } catch {
+    // Keep the payload and crypto details out of errors that can be logged.
+    throw new Error('The sealed node frame could not be authenticated.')
+  }
+}
 
 /** After explicit local confirmation, replace only identity keys that cannot be read. */
 export async function recoverNodeKeys(secrets: KeyStore): Promise<void> {
