@@ -306,6 +306,20 @@ describe('lending over the pinned desk connection', () => {
     expect(incoming).toHaveBeenCalledOnce()
   })
 
+  it('keeps the original claim when the caller updates its task during bundle creation', async () => {
+    const draft = task()
+    const pending = submitLendingTask(link, grant, draft, borrower, base)
+    draft.counter += 1
+    await expect(pending).resolves.toMatchObject({ counter: ref.counter, state: 'queued' })
+  })
+
+  it.each([{ state: 'unknown' }, { renewedAt: -1 }, { renewedAt: 'now' }])(
+    'rejects malformed acknowledgements for the current claim (%j)', async fields => {
+      response = { ...ref, state: 'queued', renewedAt: Date.now(), ...fields }
+      await expect(submit()).rejects.toThrow('invalid task status')
+    },
+  )
+
   it('refuses a mismatched hash and a bundle over the signed byte limit', async () => {
     const { bytes, bundleBytes } = await createLendingBundle(borrower, base, cap)
     await expect(callLendingDesk(link, 'lend.submit', { ...task(), bundleBytes,

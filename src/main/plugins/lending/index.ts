@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Context } from '@deepseek-ai/cordis'
 import type { BrowserWindow, Dialog } from 'electron'
-import type { LendingDeskCalls, LendingGrant, LendingOffer } from '../../../shared/contract'
+import { LENDING_TASK_STATES, type LendingDeskCalls, type LendingGrant, type LendingOffer } from '../../../shared/contract'
 import { objectOf } from '../../core/link-exchange'
 import { verifiesLendingGrant } from '../../core/lending-grant'
 import { linkNetwork } from '../../core/link-requests'
@@ -163,6 +163,12 @@ export async function callLendingDesk<M extends keyof LendingDeskCalls>(
       if (status.grantId !== submission.grantId || status.taskId !== submission.taskId || status.counter !== submission.counter) {
         throw new Error('The lending desk answered for a different task or claim.')
       }
+      const state = LENDING_TASK_STATES.find(state => state === status.state)
+      const { renewedAt } = status
+      if (state === undefined || (renewedAt !== undefined && (typeof renewedAt !== 'number' || !Number.isSafeInteger(renewedAt) || renewedAt < 1))) {
+        throw new Error('The lending desk returned an invalid task status.')
+      }
+      return { ...submission, state, ...(renewedAt === undefined ? {} : { renewedAt }) } as LendingDeskCalls[M]['result']
     }
     if (method === 'lend.result' && message.result === 'not built yet') return null as LendingDeskCalls[M]['result']
     if (method === 'lend.result' && message.result !== null) {
@@ -183,10 +189,10 @@ export async function callLendingDesk<M extends keyof LendingDeskCalls>(
 export async function submitLendingTask(link: DeskLink, grant: LendingGrant,
   task: Pick<LendingDeskCalls['lend.submit']['args'], 'taskId' | 'counter' | 'text' | 'acceptance' | 'notes'>,
   repository: string, base: string): Promise<LendingDeskCalls['lend.submit']['result']> {
-  requireSubmissionGrant(link, grant, grant.id)
+  const submission = { ...task, grantId: grant.id }
+  requireSubmissionGrant(link, grant, submission.grantId)
   const { bytes, ...metadata } = await createLendingBundle(repository, base, grant.limits.maxBundleBytes)
-  const submission = { ...task, grantId: grant.id, ...metadata, bundle: bytes.toString('base64') }
-  return callLendingDesk(link, 'lend.submit', submission, grant)
+  return callLendingDesk(link, 'lend.submit', { ...submission, ...metadata, bundle: bytes.toString('base64') }, grant)
 }
 
 export function notifyHeldLendingPatches(ctx: Context, desk: LendingDesk, window: BrowserWindow,
