@@ -1,6 +1,8 @@
 import { generateKeyPairSync, randomBytes } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
 import type { AddressInfo } from 'node:net'
+import { connect, type ConnectionOptions } from 'node:tls'
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -478,6 +480,37 @@ describe('linking two owned computers through the one that already reaches both'
       expect(remote.status().devices[0]?.renewal).toBe('renewed')
     } finally {
       signature.mockRestore()
+    }
+  })
+
+  it('accepts a client offering TLS 1.2 and 1.3, and refuses a client limited to TLS 1.2', async () => {
+    const client = await computer()
+    const host = await computer(true)
+    await linkComputers(client.ctx.nodes, host.remote!)
+    const saved = JSON.parse(readFileSync(join(client.dataDir, 'nodes.json'), 'utf8')) as Array<{ tlsPort: number }>
+    const negotiate = (maxVersion: ConnectionOptions['maxVersion']): Promise<string | null> => new Promise((resolve, reject) => {
+      const socket = connect({ host: '127.0.0.1', port: saved[0]!.tlsPort, minVersion: 'TLSv1.2', maxVersion, rejectUnauthorized: false }, () => {
+        resolve(socket.getProtocol())
+        socket.end()
+      })
+      socket.once('error', reject)
+    })
+    await expect(negotiate('TLSv1.3')).resolves.toBe('TLSv1.3')
+    await expect(negotiate('TLSv1.2')).rejects.toThrow(/protocol version|unsupported protocol/i)
+  })
+
+  it('refuses a correctly pinned server limited to TLS 1.2', async () => {
+    const host = await computer()
+    const key = host.ctx.nodes.key!
+    const server = createHttpsServer({ ...key.certificate(), minVersion: 'TLSv1.2', maxVersion: 'TLSv1.2' })
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+    const agent = new PinnedLinkAgent(key.jwk)
+    try {
+      const { port } = server.address() as AddressInfo
+      await expect(pinnedPost(new URL(`https://127.0.0.1:${port}/ticket`), agent, {})).rejects.toThrow(/protocol version|unsupported protocol/i)
+    } finally {
+      agent.destroy()
+      await new Promise<void>(resolve => server.close(() => resolve()))
     }
   })
 
