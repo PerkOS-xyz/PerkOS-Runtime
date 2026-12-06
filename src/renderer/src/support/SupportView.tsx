@@ -199,7 +199,7 @@ function TeamInbox({ api, projects, onOpenTask }: { api: PerkosApi['support']; p
   </>
 }
 
-function SupportGuide() {
+export function SupportGuide() {
   return <>
     <dl className="support-guide">
       {supportGuide.sections.map(section => <div key={section.title}>
@@ -213,17 +213,6 @@ function SupportGuide() {
       <pre>{JSON.stringify(supportGuide.mcpExample, null, 2)}</pre>
     </details>
   </>
-}
-
-export function DocumentationView({ onOpenSupport }: { onOpenSupport: () => void }) {
-  return <div className="support-page">
-    <h1>Documentation</h1>
-    <section aria-labelledby="documentation-support">
-      <h2 id="documentation-support">{supportGuide.title}</h2>
-      <SupportGuide />
-      <button type="button" className="primary" onClick={onOpenSupport}>Open Support</button>
-    </section>
-  </div>
 }
 
 export function SupportView({ api, projects, onOpenTask, onOpenGuide, canTriage = true }: {

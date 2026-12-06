@@ -2,7 +2,8 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { DocumentationView, ExternalSupport, SupportView } from '../src/renderer/src/support/SupportView'
+import { ExternalSupport, SupportView } from '../src/renderer/src/support/SupportView'
+import { DocumentationView } from '../src/renderer/src/documentation/DocumentationView'
 
 let host, root
 beforeEach(() => {
@@ -83,8 +84,8 @@ it('shows MCP reports in the team inbox and opens the linked task after conversi
 
 it('explains self-service reporting in Documentation and only offers reporting to paired users', async () => {
   const open = vi.fn()
-  await act(async () => root.render(<DocumentationView onOpenSupport={open} />))
-  expect(host.textContent).toContain('Report a bug or suggest an improvement')
+  await act(async () => root.render(<DocumentationView initialTopic="support" onOpenSupport={open} />))
+  expect(host.querySelector('article h2')?.textContent).toBe('Support')
   expect(host.textContent).toContain('support_report')
   expect(host.textContent).toContain('support_my_reports')
   await click('Open Support')
@@ -94,4 +95,33 @@ it('explains self-service reporting in Documentation and only offers reporting t
   expect(host.textContent).not.toContain('Team inbox')
   await click('How to report')
   expect(open).toHaveBeenCalledTimes(2)
+})
+
+
+it('opens the whole Runtime manual and searches across its topics', async () => {
+  await act(async () => root.render(<DocumentationView onOpenSupport={vi.fn()} />))
+  expect(host.querySelector('article h2')?.textContent).toBe('Getting started')
+  expect([...host.querySelectorAll('nav button')].map(button => button.textContent)).toEqual([
+    'Getting started', 'Projects and boards', 'Agents and models', 'Sparky and decisions',
+    'Review and releases', 'Computers and devices', 'Knowledge and privacy', 'Routines and listeners',
+    'MCP and external agents', 'Settings and activity', 'Updates and recovery', 'System and deployment', 'Support',
+  ])
+  expect(host.querySelectorAll('article ol li')).toHaveLength(5)
+  const input = host.querySelector('input[type=search]')
+  const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set
+  const search = text => act(async () => {
+    set.call(input, text)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await search('replacement link')
+  expect(host.querySelector('article h2')?.textContent).toBe('Review and releases')
+  expect(host.querySelector('article').textContent).toContain('previous build attempt')
+  await search('headless backup')
+  expect(host.querySelector('article h2')?.textContent).toBe('System and deployment')
+  await search('not a documentation topic')
+  expect(host.querySelector('[role=status]')?.textContent).toContain('No documentation topics')
+  await search('')
+  await click('MCP and external agents')
+  expect(host.querySelector('article h2')?.textContent).toBe('MCP and external agents')
+  expect(host.querySelector('article').textContent).toContain('support_help')
 })

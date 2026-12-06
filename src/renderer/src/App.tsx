@@ -37,7 +37,8 @@ import { useOnDevice } from './remote/device'
 import { TerminalPanel } from './chat/TerminalPanel'
 import { ActivityView, isActivityTab, type ActivityTab } from './activity/ActivityView'
 import { type SettingsTab, SettingsView } from './settings/SettingsView'
-import { DocumentationView, SupportView } from './support/SupportView'
+import { DocumentationView } from './documentation/DocumentationView'
+import { SupportView } from './support/SupportView'
 import { UserMenu } from './settings/UserMenu'
 import { ThemesPage } from './ThemesPage'
 import { AppShell, TABS } from './AppShell'
@@ -136,6 +137,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
   const [dialog, setDialog] = useState<{ bot?: Bot; computer?: NodeView } | undefined>()
   const [connections, setConnections] = useState<ConnectionView[]>([])
   const [view, setView] = useState<View>('home')
+  const [documentationTopic, setDocumentationTopic] = useState<string>()
   const [tasksFilters, setTasksFilters] = useState<CrossProjectFilters>({ projectId: '', computerId: '' })
   const [agentsWorkFilters, setAgentsWorkFilters] = useState<CrossProjectFilters>({ projectId: '', computerId: '' })
   const [crossProjectWork, setCrossProjectWork] = useState<WorkState[]>([])
@@ -942,7 +944,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
       )}
       userMenu={<UserMenu profile={profile} active={view === 'settings' || view === 'themes' || view === 'support' || view === 'documentation'} onSettings={openSettings}
         onSupport={() => navigate(() => setView('support'))}
-        onDocumentation={() => navigate(() => setView('documentation'))} onRunSetup={() => navigate(() => { setEveryWay(false); setScreen('setup') })} />}
+        onDocumentation={() => navigate(() => { setDocumentationTopic(undefined); setView('documentation') })} onRunSetup={() => navigate(() => { setEveryWay(false); setScreen('setup') })} />}
       overlays={<>
         {(joinedNotice !== undefined || (linkRequests > 0 && !(view === 'settings' && settingsTab === 'devices'))) && (
           <aside className="link-notices" aria-label="Computer link notices">
@@ -1123,10 +1125,10 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
           />
         )
         : view === 'documentation'
-        ? <DocumentationView onOpenSupport={() => navigate(() => setView('support'))} />
+        ? <DocumentationView key={documentationTopic} initialTopic={documentationTopic} onOpenSupport={() => navigate(() => setView('support'))} />
         : view === 'support'
         ? <SupportView api={window.perkos.support} projects={projects} canTriage={!onDevice}
-          onOpenGuide={() => navigate(() => setView('documentation'))} onOpenTask={(projectId, taskId) => openNotice(projectId, [taskId])} />
+          onOpenGuide={() => navigate(() => { setDocumentationTopic('support'); setView('documentation') })} onOpenTask={(projectId, taskId) => openNotice(projectId, [taskId])} />
         : view === 'inbox'
         ? <InboxPage boards={boardStore} projects={projects} orgs={orgs} nodes={nodes} request={inboxRequest} updates={updateDecisions}
           onOpenTask={openNotice} onOpenConversation={openInboxConversation} />
