@@ -73,6 +73,20 @@ describe('downloadVerified', () => {
     expect(sent()).toBe(PAYLOAD.length - half)
     expect(seen.at(-1)).toBe(PAYLOAD.length)
   })
+
+  it('reuses a verified cached file and replaces one whose checksum changed', async () => {
+    const { url, sent } = await fileServer()
+    const dest = join(dir, 'cached.bin')
+    const file = { url, sha256: SHA }
+    writeFileSync(dest, PAYLOAD)
+    await downloadVerified(file, dest)
+    expect(sent()).toBe(0)
+
+    writeFileSync(dest, Buffer.alloc(PAYLOAD.length))
+    await downloadVerified(file, dest)
+    expect(readFileSync(dest)).toEqual(PAYLOAD)
+    expect(sent()).toBe(PAYLOAD.length)
+  })
 })
 
 describe('sse', () => {
