@@ -1,5 +1,5 @@
 import type { CSSProperties, ReactNode, Ref } from 'react'
-import { Activity, Globe, Inbox, LifeBuoy, LayoutGrid, MessagesSquare, MonitorSmartphone, PencilLine, Plus, Settings } from 'lucide-react'
+import { Activity, BookOpen, Globe, Inbox, LifeBuoy, LayoutGrid, MessagesSquare, MonitorSmartphone, PencilLine, Plus, Settings } from 'lucide-react'
 import type { Bot, HomeSummary, Org, Project } from '../../../shared/contract'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { EmergencyStopButton, useEmergencyStop } from './EmergencyStop'
@@ -23,7 +23,7 @@ export function BusinessTile({ org, size }: { org: Org | undefined; size: number
   )
 }
 
-export type Place = 'home' | 'inbox' | 'projects' | 'project' | 'agents' | 'chat' | 'chats' | 'settings' | 'support' | 'activity' | 'nodes' | 'node-chat'
+export type Place = 'home' | 'inbox' | 'projects' | 'project' | 'agents' | 'chat' | 'chats' | 'settings' | 'support' | 'documentation' | 'activity' | 'nodes' | 'node-chat'
 
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
 const plural = (count: number, one: string, many = `${one}s`): string => `${count} ${count === 1 ? one : many}`
@@ -95,6 +95,7 @@ export function TopBar({ place, computer, orgs, activeOrg, projects, project, ag
           <span className="crumb-global"><Globe aria-hidden="true" />All businesses<span className="crumb-global-meta">{plural(orgs.length, 'business', 'businesses')}</span></span>
         )}
         {place === 'inbox' && <span className="crumb-global" aria-current="page"><Inbox aria-hidden="true" />Inbox</span>}
+        {place === 'documentation' && <span className="crumb-global" aria-current="page"><BookOpen aria-hidden="true" />Documentation</span>}
         {place === 'support' && <span className="crumb-global" aria-current="page"><LifeBuoy aria-hidden="true" />Support</span>}
         {place === 'settings' && <span className="crumb-global"><Settings aria-hidden="true" />Settings</span>}
         {place === 'activity' && <span className="crumb-global"><Activity aria-hidden="true" />Activity</span>}

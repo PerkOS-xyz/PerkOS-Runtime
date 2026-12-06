@@ -14,6 +14,7 @@ import { overview, type CoordinatorBuild } from './overview'
 import { parseSetting, personOnlySettings, settingFields, windowConfirmedSettings } from '../shared/sparky-settings'
 import { proofImagesOf, recordedShot } from '../shared/proof'
 import { linkedTimeout } from '../shared/linked-timeout'
+import { supportGuide, supportTools } from '../shared/support'
 import type { TaskStartResult } from '../main/api'
 
 const string = { type: 'string' }
@@ -26,6 +27,7 @@ function tool(name: string, description: string, properties: Record<string, unkn
   return { name, description, inputSchema: { type: 'object', properties, required, additionalProperties: false } }
 }
 export const tools = [
+  ...supportTools,
   tool('overview', 'Start here. Read current decisions, running and stuck work, computer health and recent merges across visible projects. Use workload for charts.'),
   tool('workload', 'Read every computer’s load, builder slots and their Auto or manual setting, agent activity, and task counts with chart data. When builders are idle for lack of ready work, idleReason and waitingGroups explain why. Use a project ID to scope task counts, or omit it for all visible projects.', { project: string }),
   tool('performance', 'Summarize CPU, load, memory, agent activity, event loop lag, operation timings, and work counts from every computer’s own journal. Use ISO times. The end defaults to now and the start defaults to 15 minutes before the end.', { from: string, to: string }),
@@ -92,6 +94,9 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     if (schema.type === 'string' && typeof value !== 'string' || schema.type === 'array' && (!Array.isArray(value) || !value.every(v => typeof v === 'string')) || schema.type === 'integer' && (typeof value !== 'number' || !Number.isInteger(value) || value < (schema.minimum ?? 1) || value > maximum)) throw new Error(`Provide a valid ${key}.`)
     if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
   }
+  if (name === 'support_help') return supportGuide
+  if (name === 'support_report') return client.call('support.submit', [input])
+  if (name === 'support_my_reports') return client.call('support.mine')
   const s = (key: string): string => input[key] as string
   if (name === 'link_computers') {
     if (s('computer') === s('other')) throw new Error('Choose two different computers.')

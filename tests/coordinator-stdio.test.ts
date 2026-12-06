@@ -547,6 +547,7 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
   expect(initialized.capabilities).toEqual({ tools: {} })
   expect(initialized.instructions.split('\n\n')).toHaveLength(3)
   expect(initialized.instructions).toMatch(/^Call overview first/)
+  expect(initialized.instructions).toContain('support_help')
   expect(initialized.instructions).toMatch(/Sparky[\s\S]*Backlog[\s\S]*In progress[\s\S]*Review[\s\S]*Done/)
   expect(initialized.instructions).toContain('Never approve work, merge it, or change access or permissions.')
   expect(initialized.instructions).toContain('Use workload for charts.')
