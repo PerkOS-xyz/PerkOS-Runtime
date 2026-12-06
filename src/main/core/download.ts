@@ -51,7 +51,7 @@ async function hashExisting(path: string): Promise<Hash> {
  * @returns once `dest` holds the verified file.
  */
 export async function downloadVerified(file: PinnedFile, dest: string, onProgress: DownloadProgress = () => {}, signal?: AbortSignal): Promise<void> {
-  if (existsSync(dest)) return
+  if (existsSync(dest) && (await hashExisting(dest)).digest('hex') === file.sha256) return
   mkdirSync(dirname(dest), { recursive: true })
   const part = `${dest}.part`
   let offset = existsSync(part) ? statSync(part).size : 0
