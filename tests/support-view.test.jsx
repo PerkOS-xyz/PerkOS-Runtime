@@ -2,7 +2,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { ExternalSupport, SupportView } from '../src/renderer/src/support/SupportView'
+import { DocumentationView, ExternalSupport, SupportView } from '../src/renderer/src/support/SupportView'
 
 let host, root
 beforeEach(() => {
@@ -78,4 +78,20 @@ it('shows MCP reports in the team inbox and opens the linked task after conversi
   expect(api.convert).toHaveBeenCalledWith('report-1', 'runtime', 'Show sync state', 'Show sync state next to each node.')
   await click('Open task RT-1')
   expect(openTask).toHaveBeenCalledWith('runtime', 'task-1')
+})
+
+
+it('explains self-service reporting in Documentation and only offers reporting to paired users', async () => {
+  const open = vi.fn()
+  await act(async () => root.render(<DocumentationView onOpenSupport={open} />))
+  expect(host.textContent).toContain('Report a bug or suggest an improvement')
+  expect(host.textContent).toContain('support_report')
+  expect(host.textContent).toContain('support_my_reports')
+  await click('Open Support')
+  expect(open).toHaveBeenCalledOnce()
+  await act(async () => root.render(<SupportView api={{ mine: async () => [] }} projects={[]} canTriage={false} onOpenGuide={open} />))
+  expect(host.textContent).toContain('New report')
+  expect(host.textContent).not.toContain('Team inbox')
+  await click('How to report')
+  expect(open).toHaveBeenCalledTimes(2)
 })

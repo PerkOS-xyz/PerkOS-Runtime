@@ -5,6 +5,14 @@ user menu, choose **Support**, then **Team inbox**. Reports are stored in that
 installation's SQLite database. They stay there across restarts and are not
 copied by project sync.
 
+## Report from a paired device
+
+From the user menu, open **Support** to send a report and follow its status.
+The user menu also has **Documentation** with instructions and an MCP example.
+A paired agent can discover `support_help`, `support_report`, and `support_my_reports` in its
+existing Runtime MCP tool list. Reload the MCP tool list after updating the
+coordinator. Reports from paired devices reach the same Team inbox.
+
 ## Invite a reporter
 
 Enable device access in Runtime settings. For reporters on other computers,
@@ -20,7 +28,8 @@ from the link. A browser reporter opens the link and enters the key. An MCP
 client connects using Streamable HTTP and sends `Authorization: Bearer <key>`.
 A former reporter can be removed with **Revoke access**.
 
-The pilot accepts the MCP protocol revisions 2025-03-26, 2025-06-18 and
+Use `support_help` to read the reporting guide directly in MCP. The pilot
+accepts the MCP protocol revisions 2025-03-26, 2025-06-18 and
 2025-11-25. Its tool surface is limited to:
 
 - `support_report` with `requestId`, `kind` (`bug` or `improvement`), `title`

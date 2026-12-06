@@ -31,3 +31,9 @@
 .support-list summary { cursor: pointer; }
 .support-description { white-space: pre-wrap; }
 .support-page [aria-pressed='true'] { border-color: var(--accent-text); }
+.support-guide div { margin: 0 0 1rem; }
+.support-guide dt { font-weight: 600; }
+.support-guide dd { margin: .25rem 0 0; }
+.support-guide-example { margin: .75rem 0; }
+.support-guide-example summary { cursor: pointer; }
+.support-guide-example pre { white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -1,8 +1,11 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it } from 'vitest'
+import { Coordinator } from '../src/coordinator/client'
+import { callTool } from '../src/coordinator/tools'
+import { supportGuide } from '../src/shared/support'
 import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
@@ -71,7 +74,9 @@ it('puts app, browser and MCP submissions in the same inbox and creates one link
   const handshake = await (await rpc(token, 'initialize', { protocolVersion: '2025-11-25' })).json()
   expect(handshake).toMatchObject({ result: { protocolVersion: '2025-11-25', serverInfo: { name: 'perkos-support' } } })
   const catalog = await (await rpc(token, 'tools/list')).json()
-  expect(catalog.result.tools.map((tool: { name: string }) => tool.name)).toEqual(['support_report', 'support_my_reports'])
+  expect(catalog.result.tools.map((tool: { name: string }) => tool.name)).toEqual(['support_help', 'support_report', 'support_my_reports'])
+  const guide = (await (await rpc(token, 'tools/call', { name: 'support_help', arguments: {} })).json()).result
+  expect(JSON.parse(guide.content[0].text)).toEqual(supportGuide)
   const repeat = (await (await rpc(token, 'tools/call', { name: 'support_report', arguments: draft })).json()).result
   expect(JSON.parse(repeat.content[0].text)).toEqual(web)
   const agent = (await (await rpc(token, 'tools/call', { name: 'support_report', arguments: {
@@ -123,4 +128,38 @@ it('keeps credentials scoped and separates reporters, even for matching request 
   desktop.handlers['support.revoke']!(first.id)
   expect((await rpc(first.token, 'tools/list')).status).toBe(401)
   expect((await request('/support/api', second.token)).status).toBe(200)
+})
+
+
+it('supports existing paired coordinators and browser reporters without exposing the team inbox', async () => {
+  const port = Number(new URL(endpoint).port)
+  const coordinator = new Coordinator(port, join(directory, 'reporting-coordinator.json'))
+  const legacyCode = remote.pair().pairing!.code
+  const legacy = await (await request('/pair', '', { code: legacyCode, name: 'Existing coordinator' })).json()
+  remote.setScope(legacy.deviceId, 'coordinate')
+  writeFileSync(join(directory, 'reporting-coordinator.json'), JSON.stringify({ token: legacy.token }))
+  const browser = new Coordinator(port, join(directory, 'paired-browser.json'))
+  const browserCode = remote.pair().pairing!.code
+  const pairedBrowser = await (await request('/pair', '', { code: browserCode, name: 'Existing browser' })).json()
+  writeFileSync(join(directory, 'paired-browser.json'), JSON.stringify({ token: pairedBrowser.token }))
+  try {
+    expect(await callTool(coordinator, 'support_help', {})).toEqual(supportGuide)
+    const agentReport = await callTool(coordinator, 'support_report', { ...draft }) as SupportReceipt
+    const browserReport = await browser.call<SupportReceipt>('support.submit', [draft])
+    expect(agentReport.id).not.toBe(browserReport.id)
+    expect(await callTool(coordinator, 'support_my_reports', {})).toEqual([agentReport])
+    expect(await browser.call('support.mine')).toEqual([browserReport])
+    expect(desktop.handlers['support.inbox']!()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: agentReport.id, channel: 'mcp', reporter: 'Existing coordinator' }),
+      expect.objectContaining({ id: browserReport.id, channel: 'web', reporter: 'Existing browser' }),
+    ]))
+    for (const client of [coordinator, browser]) {
+      await expect(client.call('support.inbox')).rejects.toThrow()
+      await expect(client.call('support.invite', ['Unauthorized'])).rejects.toThrow()
+      await expect(client.call('support.convert', [agentReport.id, 'project', 'Title', 'Brief'])).rejects.toThrow()
+    }
+  } finally {
+    coordinator.close()
+    browser.close()
+  }
 })

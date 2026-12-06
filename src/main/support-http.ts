@@ -1,31 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { supportKinds, supportLimits } from '../shared/support'
+import { supportGuide, supportTools } from '../shared/support'
 import type { Support } from './core/support'
 
 export const supportApiPath = '/support/api'
 export const supportMcpPath = '/support/mcp'
 const protocols = ['2025-11-25', '2025-06-18', '2025-03-26']
-const string = (maxLength: number) => ({ type: 'string', maxLength })
-const supportTools = [
-  {
-    name: 'support_report',
-    description: 'Report a Runtime bug or improvement. Use a stable requestId when retrying the same report. Share only information intended for the support team.',
-    inputSchema: {
-      type: 'object', additionalProperties: false, required: ['requestId', 'kind', 'title', 'description'],
-      properties: {
-        requestId: { type: 'string', pattern: '^[a-zA-Z0-9_-]{8,80}$' },
-        kind: { type: 'string', enum: supportKinds },
-        title: string(supportLimits.title), description: string(supportLimits.description),
-        expected: string(supportLimits.expected), impact: string(supportLimits.impact),
-      },
-    },
-  },
-  {
-    name: 'support_my_reports',
-    description: 'List the most recent reports submitted with this support credential and their status.',
-    inputSchema: { type: 'object', additionalProperties: false },
-  },
-]
 
 function object(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
@@ -105,7 +84,8 @@ export async function serveSupport(request: IncomingMessage, response: ServerRes
   if (method !== 'tools/call') return rpcError(-32601, 'Method not found.')
   if (!supportTools.some(tool => tool.name === args.name)) return rpcError(-32602, 'Unknown support tool.')
   try {
-    const value = args.name === 'support_report' ? support.submit(args.arguments, reporter) : support.mine(reporter.id)
+    const value = args.name === 'support_help' ? supportGuide
+      : args.name === 'support_report' ? support.submit(args.arguments, reporter) : support.mine(reporter.id)
     return reply({ content: [{ type: 'text', text: JSON.stringify(value) }] })
   } catch (error) {
     return reply({ isError: true, content: [{ type: 'text', text: supportError(error) }] })

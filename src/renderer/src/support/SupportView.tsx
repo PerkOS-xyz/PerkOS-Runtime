@@ -1,6 +1,6 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react'
 import type { PerkosApi, Project } from '../../../shared/contract'
-import { supportKindLabels, supportKinds, supportLimits, type SupportAccess, type SupportDraft, type SupportKind, type SupportReceipt, type SupportReport, type SupportSubmitter } from '../../../shared/support'
+import { supportGuide, supportKindLabels, supportKinds, supportLimits, type SupportAccess, type SupportDraft, type SupportKind, type SupportReceipt, type SupportReport, type SupportSubmitter } from '../../../shared/support'
 
 const message = (error: unknown): string => error instanceof Error ? error.message : 'Could not complete the request.'
 const supportSession = 'perkos-support-key'
@@ -199,19 +199,49 @@ function TeamInbox({ api, projects, onOpenTask }: { api: PerkosApi['support']; p
   </>
 }
 
-export function SupportView({ api, projects, onOpenTask }: {
+function SupportGuide() {
+  return <>
+    <dl className="support-guide">
+      {supportGuide.sections.map(section => <div key={section.title}>
+        <dt>{section.title}</dt>
+        <dd>{section.text}</dd>
+      </div>)}
+    </dl>
+    <details className="support-guide-example">
+      <summary>MCP report example</summary>
+      <p>Call <code>support_report</code> with these fields. {supportGuide.mcpRetry}</p>
+      <pre>{JSON.stringify(supportGuide.mcpExample, null, 2)}</pre>
+    </details>
+  </>
+}
+
+export function DocumentationView({ onOpenSupport }: { onOpenSupport: () => void }) {
+  return <div className="support-page">
+    <h1>Documentation</h1>
+    <section aria-labelledby="documentation-support">
+      <h2 id="documentation-support">{supportGuide.title}</h2>
+      <SupportGuide />
+      <button type="button" className="primary" onClick={onOpenSupport}>Open Support</button>
+    </section>
+  </div>
+}
+
+export function SupportView({ api, projects, onOpenTask, onOpenGuide, canTriage = true }: {
   api: PerkosApi['support']
   projects: Project[]
   onOpenTask: (projectId: string, taskId: string) => void
+  canTriage?: boolean
+  onOpenGuide?: () => void
 }) {
   const [team, setTeam] = useState(false)
   return <div className="support-page">
     <h1>Support</h1>
-    <nav className="support-heading" aria-label="Support">
+    {canTriage && <nav className="support-heading" aria-label="Support">
       <button type="button" aria-pressed={!team} onClick={() => setTeam(false)}>Report and follow up</button>
       <button type="button" aria-pressed={team} onClick={() => setTeam(true)}>Team inbox</button>
-    </nav>
-    {team ? <TeamInbox api={api} projects={projects} onOpenTask={onOpenTask} /> : <ReportForm api={api} />}
+    </nav>}
+    {onOpenGuide && <button type="button" className="ghost" onClick={onOpenGuide}>How to report</button>}
+    {canTriage && team ? <TeamInbox api={api} projects={projects} onOpenTask={onOpenTask} /> : <ReportForm api={api} />}
   </div>
 }
 
@@ -251,6 +281,10 @@ export function ExternalSupport() {
   }, [])
   return <main className="support-page support-external">
     <h1>PerkOS Runtime Support</h1>
+    <details className="support-guide-example">
+      <summary>{supportGuide.title}</summary>
+      <SupportGuide />
+    </details>
     {api ? <>
       <button type="button" className="ghost" onClick={() => {
         try { sessionStorage.removeItem(supportSession) } catch { /* Nothing stored. */ }

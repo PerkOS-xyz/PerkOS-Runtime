@@ -522,6 +522,14 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   method: string, args: unknown[], change: LinkReachChange,
 ) => Promise<void> | void): { handlers: Record<string, Handler>; dispose(): void } {
   const support = () => new Support(ctx.db.database, (id, project) => ctx.projects.task(id, project))
+  const pairedReporter = !host.local && host.peer === undefined && host.deviceId !== undefined
+  const supportSource = (): typeof supportWindow => {
+    if (host.local) return supportWindow
+    if (!pairedReporter) throw new Error(NOT_FROM_A_DEVICE)
+    return { id: 'device:' + host.deviceId, name: host.device ?? 'Paired device',
+      channel: host.mcp === true || host.scope === 'coordinate' ? 'mcp' : 'web' }
+  }
+  const ownSupport = (name: string): boolean => pairedReporter && (name === 'support.submit' || name === 'support.mine')
   const opened = new Set<string>()
   const startsKey = ctx.root ?? ctx
   const pendingStarts = remoteStarts.get(startsKey) ?? new Map<string, PendingTaskStart>()
@@ -2192,8 +2200,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (typeof enabled !== 'boolean') throw new Error('Choose whether to restart this app automatically.')
       health.setWatchdog(enabled)
     },
-    'support.submit': value => support().submit(value, supportWindow),
-    'support.mine': () => support().mine(supportWindow.id),
+    'support.submit': value => support().submit(value, supportSource()),
+    'support.mine': () => support().mine(supportSource().id),
     'support.inbox': () => support().inbox(),
     'support.access': () => {
       const url = host.remote?.supportUrl()
@@ -2932,7 +2940,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   if (!host.local) {
     for (const name of WINDOW_ONLY) handlers[name] = refuse
     // Listener configuration, tests and results belong to the window on the owning computer.
-    for (const name of Object.keys(handlers)) if (name.startsWith('listeners.') || name.startsWith('support.')) handlers[name] = refuse
+    for (const name of Object.keys(handlers)) if (name.startsWith('listeners.') || (name.startsWith('support.') && !ownSupport(name))) handlers[name] = refuse
   }
   if (coordinate) for (const name of PERSON_APPROVALS) handlers[name] = () => { throw new Error(COORDINATOR_CANNOT_APPROVE) }
   // The person's Sparky chat says what the person did: a coordinator's presses are never written there as theirs.
@@ -2951,7 +2959,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   // Last, so that what is closed to every device keeps its own answer only where looking is allowed at all.
   if (viewOnly) {
     for (const name of Object.keys(handlers)) {
-      if (!VIEW_CALLS.has(name)) handlers[name] = () => { throw new Error(paired && WORK_CALLS.has(name) ? WORK_PERMISSION : VIEW_ONLY) }
+      if (!VIEW_CALLS.has(name) && !ownSupport(name)) handlers[name] = () => { throw new Error(paired && WORK_CALLS.has(name) ? WORK_PERMISSION : VIEW_ONLY) }
     }
   }
   return {
