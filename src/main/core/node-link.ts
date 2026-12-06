@@ -37,7 +37,7 @@ export const linkedReachProgress = new AsyncLocalStorage<(() => void) | false>()
 export const LINK_RENEW_HEADER = 'x-perkos-link-renew'
 export const LINK_RENEW_VERSION = '2'
 export const LINK_RENEW_CALL = 'link.renew'
-export type BorrowedTaskCall = 'lend.submit' | 'lend.status' | 'lend.result' | 'lend.cancel'
+export type BorrowedTaskCall = 'lend.submit' | 'lend.status' | 'lend.result' | 'lend.cancel' | 'lend.outcome'
 
 export interface LinkEvents {
   /** The link opened or closed. */

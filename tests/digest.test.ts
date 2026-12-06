@@ -98,7 +98,8 @@ it('preserves the protected call lists', () => {
     'desks.create', 'desks.pickFolder', 'desks.look', 'desks.pluginReviews', 'nodes.setBuilderLimit',
   ])
   expect([...WINDOW_ONLY]).toEqual([
-    'lend.grant', 'nodes.approveUpdateRelease', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
+    'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit',
+    'nodes.approveUpdateRelease', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
     'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes',
     'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file',
     'terminal.open', 'terminal.openProject', 'terminal.openTask',
@@ -106,6 +107,6 @@ it('preserves the protected call lists', () => {
   ])
   expect([...PERSON_APPROVALS]).toEqual([
     'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
-    'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy',
+    'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy', 'tasks.finishLinkedReplacementReview',
   ])
 })

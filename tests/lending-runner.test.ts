@@ -1,12 +1,15 @@
+import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { LendingGrants } from '../src/main/core/lending-grant'
 import { NodeKey } from '../src/main/core/node-key'
+import { createLendingBundle } from '../src/main/plugins/lending/bundle'
 import { LendingDesk } from '../src/main/plugins/lending/desk'
+import { lendingContentHash, lendingReceipts, verifiesLendingReceipt } from '../src/main/plugins/lending/journal'
 import { builtinLendingExecutor, LendingRunner, type LendingExecutionProfile, type LendingExecutor } from '../src/main/plugins/lending/runner'
 import type { GuestCommands, LendingSandbox } from '../src/main/plugins/lending/sandbox'
 import type { LendingSeats } from '../src/main/plugins/lending/seat'
@@ -25,9 +28,9 @@ function setup() {
   const borrower = key()
   const grants = new LendingGrants(join(dir, 'grants.json'), vi.fn())
   const grant = grants.issue(lender, borrower.jwk, 'Borrower', {
-    seat: { id: 'guest', modelRoute: 'fixture/approved-model' }, may: ['submit', 'status', 'events'],
+    seat: { id: 'guest', modelRoute: 'fixture/approved-model' }, may: ['submit', 'status', 'events', 'result'],
     limits: { until: Date.now() + 60_000, taskLimit: 2, tokenBudget: 100, minuteBudget: 5, concurrent: 1,
-      maxBundleBytes: 100, maxPatchBytes: 100, maxTaskMinutes: 1 },
+      maxBundleBytes: 16_000, maxPatchBytes: 100, maxTaskMinutes: 1 },
     sandbox: { cpus: 1, memoryMiB: 512, diskMiB: 256 }, network: { egress: [] },
     terms: { outputOwner: 'borrower', deletionPromise: 'Delete the workspace.' },
   })
@@ -42,8 +45,62 @@ function setup() {
   const call = (method: 'lend.submit' | 'lend.status' | 'lend.events', claim: LendingTaskRef = ref) =>
     desk.call(method, { ...claim, ...task }, borrower.thumbprint, lender.thumbprint)
   expect(call('lend.submit')).toMatchObject({ state: 'queued' })
-  return { checkout, grant, grants, guest, issuer: lender.thumbprint, call, desk, makeDesk, ref, sandboxRun }
+  return { checkout, grant, grants, guest, lender, issuer: lender.thumbprint, call, desk, makeDesk, ref, sandboxRun }
 }
+
+it.each([false, true])('signs retained patch bytes only after cleanup (teardown failed: %s)', async failed => {
+  const { ref, lender, makeDesk, grant, grants, guest, sandboxRun } = setup()
+  const source = join(dir, 'source')
+  mkdirSync(source)
+  const git = (...argv: string[]) => execFileSync('git', ['-C', source, ...argv]).toString().trim()
+  git('init', '-q')
+  writeFileSync(join(source, 'fixture.txt'), 'Synthetic fixture\n')
+  git('add', 'fixture.txt')
+  git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Base')
+  const { bytes, ...bundle } = await createLendingBundle(source, git('rev-parse', 'HEAD'), grant.limits.maxBundleBytes)
+  const claim = { ...ref, counter: ref.counter + 1 }
+  const encoded = bytes.toString('base64')
+  const desk = makeDesk()
+  desk.configureJournal(() => lender, vi.fn())
+  desk.call('lend.submit', { ...claim, text: task.text, acceptance: task.acceptance, ...bundle, bundle: encoded }, grant.holder, grant.issuer)
+  let unpacked: string | undefined
+  const patch = Buffer.from('synthetic patch')
+  sandboxRun.mockImplementationOnce(async (_grant, checkout, _deadline, work, capture) => {
+    unpacked = checkout
+    const result = await work(guest)
+    capture!.collect({ state: 'ready', patch, unfinished: false })
+    expect(lendingReceipts(grants.journal(grant.id))).toEqual([])
+    if (failed) throw new Error('sandbox teardown failed')
+    return result
+  })
+  const sign = lender.sign.bind(lender)
+  const observe = vi.spyOn(lender, 'sign').mockImplementation((...args) => {
+    if (args[0] === 'perkos-lending-receipt-v1+jwt') {
+      expect(existsSync(unpacked!)).toBe(false)
+      expect(readFileSync(join(dir, 'tasks-' + grant.id + '.json'), 'utf8')).not.toContain(encoded)
+    }
+    return sign(...args)
+  })
+  try {
+    const run = new LendingRunner(desk, profile, async ({ budget }) => { budget.spend(3) })
+      .run(claim, grant.issuer, undefined, { holder: grant.holder, issuerKey: () => lender.jwk })
+    if (failed) await expect(run).rejects.toThrow('sandbox teardown failed')
+    else await run
+    const restart = makeDesk()
+    restart.configureJournal(() => lender, vi.fn())
+    const receipts = lendingReceipts(grants.journal(grant.id))
+    const result = restart.call('lend.result', claim, grant.holder, grant.issuer)
+    if (failed) {
+      expect(result).toBeNull()
+      expect(receipts).toEqual([])
+    } else {
+      expect(verifiesLendingReceipt(receipts[0], grant)).toBe(true)
+      expect(result).toEqual({ patch: patch.toString('base64'), unfinished: false, receipt: receipts[0] })
+      expect(receipts[0]).toMatchObject({ ...claim, bundleHash: bundle.bundleHash, patchHash: lendingContentHash(patch), tokens: 3 })
+    }
+    expect(grants.list()[0]?.usage).toMatchObject({ tasks: 0, tokens: 3 })
+  } finally { observe.mockRestore() }
+})
 
 it('passes the approved profile and grant context to the model and sends its operations to the sandbox', async () => {
   const { desk, ref, issuer, checkout, grant, guest, sandboxRun, call } = setup()

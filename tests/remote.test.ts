@@ -38,6 +38,7 @@ import { NodeKey, thumbprintOf } from '../src/main/core/node-key'
 import { grantId, LINK_ENDED, tokenHash } from '../src/main/core/link-ended'
 import { LENDING_GRANTS_HEADER } from '../src/main/core/lending-grant'
 import { callLendingDesk, LENDING_NOT_SUPPORTED, LENDING_PATH } from '../src/main/plugins/lending'
+import { countersignLendingReceipt, lendingContentHash, lendingReceiptHash, signLendingReceipt } from '../src/main/plugins/lending/journal'
 import { nodeFingerprint } from '../src/shared/key'
 import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS, type LinkReachRequest } from '../src/main/remote'
 import { freePort } from './free-port'
@@ -785,7 +786,8 @@ describe('remote access', () => {
     const borrower = new Context()
     await borrower.plugin(Secrets, { dataDir: borrowerDir, box: fileBox(borrowerDir) })
     await borrower.plugin(Nodes, { dataDir: borrowerDir, link: { retryMinMs: 40, retryMaxMs: 150 } })
-    const local = createApi(ctx, { local: true, remote, pickFolder: async () => undefined, openExternal: async () => {} })
+    const saveAudit = vi.fn(async (_name: string, _json: string) => true)
+    const local = createApi(ctx, { local: true, remote, saveAudit, pickFolder: async () => undefined, openExternal: async () => {} })
     const lender = ctx.nodes.key!.jwk
     const address = () => 'https://127.0.0.1:' + (tlsServer().address() as { port: number }).port
     const terms = { outputOwner: 'borrower', deletionPromise: 'Delete the workspace at the end.' } as const
@@ -888,12 +890,39 @@ describe('remote access', () => {
       await expect(desk('lend.submit', task, grant)).resolves.toMatchObject({ ...ref, state: 'queued' })
       await expect(desk('lend.events', ref)).resolves.toEqual([{ state: 'queued', at: expect.any(Number) }])
       const question = remote.lendingDesk.ask(ref, 'Which heading?', ctx.nodes.key!.thumbprint)
-      await expect(desk('lend.status', ref)).resolves.toMatchObject({ state: 'waiting for an answer', renewedAt: expect.any(Number) })
+      await expect(desk('lend.status', ref)).resolves.toMatchObject({ state: 'waiting for an answer', renewedAt: expect.any(Number),
+        questions: [{ id: question.id, kind: 'asked' }] })
       await expect(desk('lend.ask', ref)).resolves.toEqual(question)
       const answer = { ...ref, questionId: question.id, text: 'The first one.' }
-      await expect(desk('lend.answer', answer)).resolves.toMatchObject({ state: 'queued' })
+      await expect(desk('lend.answer', answer)).resolves.toMatchObject({ state: 'queued',
+        questions: [{ id: question.id, kind: 'asked' }, { id: question.id, kind: 'answered' }] })
       await expect(desk('lend.result', ref)).resolves.toBeNull()
       await expect(desk('lend.cancel', ref)).resolves.toMatchObject({ state: 'cancelled' })
+
+      const receipt = signLendingReceipt(ctx.nodes.key!, grant, { ...ref, bundleHash: lendingContentHash('bundle'),
+        patchHash: lendingContentHash('patch'), tokens: 3, minutes: 0.2, startedAt: grant.issuedAt, endedAt: Date.now(),
+        modelRoute: grant.seat.modelRoute })
+      remote.lending.recordReceipt(ctx.nodes.key!, receipt, false)
+      const outcome = countersignLendingReceipt(linked.key, grant, receipt, 'accepted')
+      const receiptHash = lendingReceiptHash(receipt)
+      const settlement = { ...ref, receipt: outcome }
+      await expect(rawDesk('lend.outcome', settlement, stolen().borrower)).rejects.toThrow('current signature')
+      await expect(desk('lend.outcome', { ...settlement, counter: ref.counter + 1 })).rejects.toThrow('signed outcome')
+      await expect(desk('lend.outcome', settlement)).resolves.toEqual({ receiptHash })
+      await expect(desk('lend.outcome', settlement)).resolves.toEqual({ receiptHash })
+      expect(remote.lending.list()[0]?.usage.tasks).toBe(1)
+      const audit = local.handlers['remote.lendingAudit']!(grant.id)
+      expect(audit).toMatchObject({ grant, journal: { entries: expect.arrayContaining([
+        expect.objectContaining({ event: { kind: 'accepted', receipt: outcome } }),
+      ]) }, receiptHashes: [receiptHash] })
+      await expect(local.handlers['remote.exportLendingAudit']!(grant.id)).resolves.toBe(true)
+      expect(saveAudit).toHaveBeenCalledWith('lending-audit.json', JSON.stringify(audit, null, 2))
+      const phoneApi = createApi(ctx, { local: false, scope: 'act', remote, saveAudit,
+        pickFolder: async () => undefined, openExternal: async () => {} })
+      try {
+        expect(() => phoneApi.handlers['remote.lendingAudit']!(grant.id)).toThrow()
+        expect(() => phoneApi.handlers['remote.exportLendingAudit']!(grant.id)).toThrow()
+      } finally { phoneApi.dispose() }
 
       const methods = ['lend.submit', 'lend.status', 'lend.events', 'lend.ask', 'lend.answer', 'lend.result', 'lend.end'] as const
       const args = { ...task, ...answer }

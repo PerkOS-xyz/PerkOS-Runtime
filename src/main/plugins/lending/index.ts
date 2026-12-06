@@ -11,6 +11,7 @@ import { pinnedPost, PinnedLinkAgent } from '../../core/link-tls'
 import { signedBy, thumbprintOf, type NodeKey, type PublicJwk } from '../../core/node-key'
 import { DeskRefusal, type LendingDesk, type TaskMethod } from './desk'
 import { createLendingBundle, encodedArtifactBytes } from './bundle'
+import { verifiedPatchReceipt } from './journal'
 import { builtinLendingExecutor, LendingRunner, type LendingExecutorResolver } from './runner'
 import { LendingBorrower } from './borrower'
 import type { LendingSandbox } from './sandbox'
@@ -24,7 +25,7 @@ const BUNDLE_GRANT_HEADER = 'perkos-lending-bundle-grant'
 const MAX_CALL_BYTES = 128 * 1024
 
 const taskMethods: ReadonlySet<string> = new Set<TaskMethod>([
-  'lend.submit', 'lend.status', 'lend.events', 'lend.ask', 'lend.answer', 'lend.cancel', 'lend.result', 'lend.end',
+  'lend.submit', 'lend.status', 'lend.events', 'lend.ask', 'lend.answer', 'lend.cancel', 'lend.result', 'lend.outcome', 'lend.end',
 ])
 const statusMethods: ReadonlySet<keyof LendingDeskCalls> = new Set(['lend.submit', 'lend.status', 'lend.answer', 'lend.cancel'])
 
@@ -53,6 +54,9 @@ export function apply(ctx: Context, { desk, sandbox, register, resolveExecutor =
   resolveExecutor?: LendingExecutorResolver<unknown>
 }): void {
   const runner = new LendingRunner(desk, resolveExecutor)
+  desk.configureJournal(() => ctx.get('nodes')?.key, (grantId, error) => {
+    ctx.get('log')?.error('io.step', 'lending audit', error, { extra: { grantId } })
+  })
   const dispatches = new Map<string, { tail: Promise<void>; claims: Set<string> }>()
   let recovery = Promise.resolve()
   let disposed = false
@@ -200,7 +204,7 @@ export async function callLendingDesk<M extends keyof LendingDeskCalls>(
       && grant.issuer === thumbprintOf(link.lender) && grant.holder === link.borrower?.key.thumbprint
       ? grant.limits.maxPatchBytes : undefined
     const answer = await pinnedPost(url, agent, headers, body, undefined,
-      maxPatchBytes === undefined ? undefined : encodedArtifactBytes(maxPatchBytes) + 1024, signal)
+      maxPatchBytes === undefined ? undefined : encodedArtifactBytes(maxPatchBytes) + 8192, signal)
     if (answer.status === 404 || answer.status === 405) throw new Error(LENDING_NOT_SUPPORTED)
     const message = objectOf(await answer.json())
     if (!answer.ok) throw new Error(typeof message.error === 'string' ? message.error : 'The lending call failed.')
@@ -214,16 +218,32 @@ export async function callLendingDesk<M extends keyof LendingDeskCalls>(
       if (state === undefined || (renewedAt !== undefined && (typeof renewedAt !== 'number' || !Number.isSafeInteger(renewedAt) || renewedAt < 1))) {
         throw new Error('The lending desk returned an invalid task status.')
       }
-      return { ...expected, state, ...(renewedAt === undefined ? {} : { renewedAt }) } as LendingDeskCalls[M]['result']
+      const questions: { id: string; kind: 'asked' | 'answered' }[] = []
+      if (status.questions !== undefined) {
+        if (!Array.isArray(status.questions)) throw new Error('The lending desk returned invalid question events.')
+        for (const value of status.questions) {
+          const { id, kind } = objectOf(value)
+          if (typeof id !== 'string' || !/^[\w-]{1,100}$/.test(id) || (kind !== 'asked' && kind !== 'answered')) {
+            throw new Error('The lending desk returned an invalid question event.')
+          }
+          questions.push({ id, kind })
+        }
+      }
+      return { ...expected, state, ...(renewedAt === undefined ? {} : { renewedAt }),
+        ...(questions.length ? { questions } : {}) } as LendingDeskCalls[M]['result']
     }
     if (method === 'lend.result' && message.result === 'not built yet') return null as LendingDeskCalls[M]['result']
     if (method === 'lend.result' && message.result !== null) {
-      const { patch, unfinished } = objectOf(message.result)
+      const { patch, unfinished, receipt } = objectOf(message.result)
       if (typeof patch !== 'string' || typeof unfinished !== 'boolean') throw new Error('The lending patch response is invalid.')
       const bytes = Buffer.from(patch, 'base64')
       if (bytes.toString('base64') !== patch) throw new Error('The lending patch response is invalid.')
-      if (maxPatchBytes === undefined) throw new Error('A lending grant is required to download the patch.')
+      if (maxPatchBytes === undefined || grant === undefined) throw new Error('A lending grant is required to download the patch.')
       if (bytes.length > maxPatchBytes) throw new Error('The patch exceeds the grant’s patch limit.')
+      if (receipt !== undefined) {
+        const { grantId, taskId, counter } = args as LendingTaskRef
+        verifiedPatchReceipt(receipt, grant, { grantId, taskId, counter }, bytes)
+      }
     }
     return message.result as LendingDeskCalls[M]['result']
   } finally {

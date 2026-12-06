@@ -172,7 +172,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'lend.grant', 'nodes.approveUpdateRelease',
+  'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
@@ -1830,10 +1830,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       pendingStarts.get(taskId)?.cancel()
       // Stopping its run where it runs is worth a try; the task goes either way.
       await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch((error: unknown) => { ctx.get('log')?.error('work.step', 'api.ts tasks.remove', error, { expected: true }) })
-      const projectId = ctx.projects.task(taskId)?.projectId
+      const rejected = ctx.projects.task(taskId)
+      const projectId = rejected?.projectId
       const grant = host.peer === undefined ? undefined : linkGrants.get(ctx.root)?.(host.peer)
       ctx.projects.removeTask(taskId, freeWaiters === true, waiter => host.peer === undefined
         || (grant === undefined ? waiter.projectId === projectId : linkCall(ctx, grant, 'tasks.update', [waiter.id]).allowed))
+      if (rejected?.status === 'Review') ctx.work.recordBorrowedOutcome(rejected, 'rejected')
     },
     'tasks.work': () => ctx.work.states().filter(run => visibleToCaller(run.projectId)),
     // The run happens on the computer whose agent does the task.
@@ -2836,6 +2838,15 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'remote.lendingNotes': () => {
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       return ctx.knowledge.lendingNotes()
+    },
+    'remote.lendingAudit': id => {
+      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      return remoteOf(host).lending.auditTrail(text(id, 'lending grant'))
+    },
+    'remote.exportLendingAudit': id => {
+      if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
+      const trail = remoteOf(host).lending.auditTrail(text(id, 'lending grant'))
+      return host.saveAudit('lending-audit.json', JSON.stringify(trail, null, 2))
     },
     'remote.saveLendingSeat': (id, draft) => remoteOf(host).lendingSeats.save(id, draft),
     'remote.inviteForLending': (address, offer) => remoteOf(host).inviteForLending(text(address, 'address'), offer),

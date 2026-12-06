@@ -62,7 +62,7 @@ function readResult(response: unknown): LendingPatchPayload {
   if (typeof result?.patch !== 'string' || typeof result.unfinished !== 'boolean') {
     throw new Error('The lending result response is invalid.')
   }
-  return { patch: result.patch, unfinished: result.unfinished }
+  return { patch: result.patch, unfinished: result.unfinished, ...(result.receipt === undefined ? {} : { receipt: result.receipt }) }
 }
 
 /** A single caller drives polling and recovery for a store. */
