@@ -23,6 +23,7 @@ export class InvalidTaskName extends Error {
   }
 }
 export const FINISH_REVIEW = 'tasks.finishReplacedReview'
+export const FINISH_LINKED_REPLACEMENT = 'tasks.finishLinkedReplacementReview'
 const doneBrief = '{"kind":"done","task":"TASK-2","reason":"...","replacementPr":"https://github.com/owner/repo/pull/12"}. Use only when the person asks to close work in Review because its pull request was closed or its work is already in main. Include replacementPr only for an explicit replacement pull request URL supplied by the person. Runtime verifies it is merged into main before closing the task. The person must press Do it on the card.'
 export type ReplacementReviewDecision = { reason: string; replacementPr: string }
 

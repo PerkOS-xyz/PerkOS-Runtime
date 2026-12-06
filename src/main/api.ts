@@ -9,7 +9,7 @@ import { TASK_RUN_EVIDENCE, taskRunEvidence } from './core/task-run-evidence'
 import { MAIN_TEST_CALL } from './core/main-test-call'
 import { checkTestOnMain } from './core/main-test'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
-import { FINISH_REVIEW, type ReplacementReviewDecision } from '../shared/sparky-proposal'
+import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW, type ReplacementReviewDecision } from '../shared/sparky-proposal'
 import type { UpdateRelease } from '../shared/contract'
 import { readUpdateRelease } from '../shared/update-release'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
@@ -187,7 +187,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
  */
 export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
   'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
-  'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy',
+  'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy', FINISH_LINKED_REPLACEMENT,
 ])
 export const COORDINATOR_CANNOT_APPROVE = 'A coordinator cannot approve: the person approves.'
 
@@ -196,6 +196,15 @@ export const COORDINATOR_NOT_THE_PERSON = "The person's Sparky chat says only wh
 
 /** What a phone, a browser or a linked computer is told when it asks the Sparky chat to say an approval. */
 export const NOT_AT_THE_WINDOW = 'Approve in PerkOS Runtime on the computer itself, not from a browser or a phone.'
+const REPLACEMENT_REVIEW_CHANGED = 'The task changed on its owner computer. Ask Sparky for a fresh proposal.'
+
+/** Compare the review that was confirmed without sending the task's local paths or notes. */
+function replacementReviewRevision(task: Task): string {
+  const review = [task.id, task.projectId, task.ownerNode, task.agentId, task.status, task.statusAt, task.editedAt,
+    task.attempt?.attemptId, task.pr, task.mergeRequest?.pr, task.branch, task.pushRepo, task.approvedHead]
+  return createHash('sha256').update(JSON.stringify(review)).digest('hex')
+}
+
 const CHANGE_AT_THE_WINDOW = 'Change this setting in the PerkOS Runtime window.'
 const WINDOW_PROJECT_ACTIONS = new Set([
   'projects.setMergeAfterApproval', 'projects.setMergePolicy', 'projects.setMerger', 'projects.setReview', 'projects.setRouter',
@@ -832,8 +841,20 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     ? ctx.work.finishReplacedReview(id, decision, by)
     : ctx.work.finishReplacedReview(id, text(field(decision, 'reason'), 'reason'), by,
       text(field(decision, 'replacementPr'), 'replacement pull request'))
-  const finishReview = (id: string, decision: string | ReplacementReviewDecision) =>
-    onOwner(id, FINISH_REVIEW, [decision], taskId => finishReviewHere(taskId, decision))
+  const finishReview = async (id: string, decision: string | ReplacementReviewDecision): Promise<unknown> => {
+    const task = ctx.projects.task(id)
+    if (windowCaller && typeof decision !== 'string' && task?.ownerNode !== undefined && !ctx.projects.owns(task)
+      && ctx.nodes.list().some(node => node.id === task.ownerNode && node.state === 'online')) {
+      try {
+        return await ctx.nodes.call(task.ownerNode, FINISH_LINKED_REPLACEMENT,
+          [id, decision, replacementReviewRevision(task)], AT_THE_WINDOW)
+      } catch (error) {
+        // Older owners still need the original project sync and link permissions.
+        if (!(error instanceof Error) || error.message !== `Unknown call ${FINISH_LINKED_REPLACEMENT}.`) throw error
+      }
+    }
+    return onOwner(id, FINISH_REVIEW, [decision], taskId => finishReviewHere(taskId, decision))
+  }
   /** A project's folder, for git: it must have one. */
   const folderOf = (id: unknown): string => {
     const project = ctx.projects.project(text(id, 'project'))
@@ -1939,6 +1960,25 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (host.peer === undefined || behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(NOT_AT_THE_WINDOW)
       return finishReviewHere(text(taskId, 'task'), decision)
     },
+    [FINISH_LINKED_REPLACEMENT]: (taskId, decision, revision) => {
+      const peer = host.peer
+      if (peer === undefined || !desktopPeer) throw new Error(NOT_AT_THE_WINDOW)
+      const id = text(taskId, 'task')
+      const reason = text(field(decision, 'reason'), 'reason')
+      const replacementPr = text(field(decision, 'replacementPr'), 'replacement pull request')
+      const check = (): void => {
+        const grant = linkGrants.get(ctx.root)?.(peer)
+        if (grant === undefined || !linkCall(ctx, grant, FINISH_LINKED_REPLACEMENT, [id]).allowed) {
+          throw new Error('This link may not approve this task.')
+        }
+        const current = ctx.projects.task(id)
+        if (current === undefined || !ctx.projects.owns(current) || replacementReviewRevision(current) !== revision) {
+          throw new Error(REPLACEMENT_REVIEW_CHANGED)
+        }
+      }
+      check()
+      return ctx.work.finishReplacedReview(id, reason, by, replacementPr, check)
+    },
     'tasks.reviewEvidence': (id, reviewId) => {
       const task = ctx.projects.task(text(id, 'task'))
       const review = text(reviewId, 'review')
@@ -2695,7 +2735,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (typeof method === 'string' && WORK_CALLS.has(method)) throw new Error(WORK_PERMISSION)
       if (method === MAIN_TEST_CALL) throw new Error(NOT_FOR_AN_AGENT)
       if (typeof method === 'string' && method.startsWith('listeners.')) throw new Error(NOT_FROM_A_DEVICE)
-      if (method === FINISH_REVIEW) throw new Error('Use Do it on Sparky’s proposal card.')
+      if (method === FINISH_REVIEW || method === FINISH_LINKED_REPLACEMENT) throw new Error('Use Do it on Sparky’s proposal card.')
       if (method === 'nodes.acceptUpdateRelease') throw new Error('Approve the update from the decision card.')
       if (method === PR_DIAGNOSIS || method === PR_RETRY) throw new Error('Use Sparky’s pull request card in the PerkOS Runtime window.')
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
