@@ -11,12 +11,12 @@ import { projectBuilders } from '../src/main/core/runtime'
 import { WorkOrders } from '../src/main/core/work-orders'
 import { Work } from '../src/main/core/work'
 import { sharedData } from './shared-data'
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { networkInterfaces, platform, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
-import { get as httpsGet, Server as HttpsServer } from 'node:https'
+import { Agent as HttpsAgent, get as httpsGet, request as httpsRequest, Server as HttpsServer } from 'node:https'
 import { TLSSocket } from 'node:tls'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -1768,6 +1768,73 @@ describe('remote access', () => {
       socket?.terminate()
       agent.destroy()
     }
+  })
+
+  it('serves trusted HTTPS and WSS on the device port while keeping the node certificate separate', async ({ skip }) => {
+    const address = Object.values(networkInterfaces()).flat().find(entry =>
+      entry?.family === 'IPv4' && !entry.internal && nearby(entry.address))?.address
+    if (address === undefined) return skip('A private IPv4 interface is required for this bind test.')
+    const hostname = 'runtime.test'
+    const cert = join(dataDir, 'web-https-cert.pem')
+    const key = join(dataDir, 'web-https-key.pem')
+    execFileSync('openssl', ['req', '-x509', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+      '-nodes', '-days', '1', '-subj', `/CN=${hostname}`, '-addext', `subjectAltName=DNS:${hostname}`,
+      '-keyout', key, '-out', cert], { stdio: 'ignore' })
+    const ca = readFileSync(cert)
+    writeJson(join(dataDir, 'web-https.json'), { address, hostname })
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
+    mkdirSync(join(dataDir, 'web'))
+    writeFileSync(join(dataDir, 'web', 'index.html'), '<title>PerkOS</title>')
+    const status = await remote.enable()
+    expect(status.urls).toEqual([`https://${hostname}:${port}`])
+    expect(await fetch(`${base}/auth`)).toMatchObject({ status: 401 })
+
+    const agent = new HttpsAgent({ servername: hostname, ca })
+    const call = (path: string, method: string, body?: string, token?: string) =>
+      new Promise<{ status?: number; body: string }>((resolve, reject) => {
+        const headers = { 'content-type': 'application/json', ...(token === undefined ? {} : { authorization: `Bearer ${token}` }) }
+        const request = httpsRequest({ host: address, port, agent, path, method, headers }, async response => {
+          const chunks: Buffer[] = []
+          for await (const chunk of response) chunks.push(chunk)
+          resolve({ status: response.statusCode, body: Buffer.concat(chunks).toString() })
+        })
+        request.once('error', reject)
+        request.end(body)
+      })
+    const nodePort = (tlsServer().address() as { port: number }).port
+    const pin = new PinnedLinkAgent(status.fingerprint!)
+    let socket: WebSocket | undefined
+    try {
+      expect(await call('/', 'GET')).toEqual({ status: 200, body: '<title>PerkOS</title>' })
+      const pair = await call('/pair', 'POST', JSON.stringify({ code: remote.pair().pairing?.code, name: 'Phone' }))
+      expect(pair.status).toBe(200)
+      const admission = await call('/ticket', 'POST', undefined, JSON.parse(pair.body).token)
+      expect(admission.status).toBe(200)
+      const client = socket = new WebSocket(`wss://${address}:${port}/ws?ticket=${JSON.parse(admission.body).ticket}`, { agent })
+      const reply = await new Promise<unknown>((resolve, reject) => {
+        client.once('error', reject)
+        client.once('open', () => client.send(JSON.stringify({ id: 1, method: 'remote.me', args: [] })))
+        client.on('message', raw => {
+          const message = JSON.parse(String(raw))
+          if (message.id === 1) resolve(message)
+        })
+      })
+      expect(reply).toEqual({ id: 1, result: { scope: 'view' } })
+      expect((await pinnedPost(new URL(`https://127.0.0.1:${nodePort}/ticket`), pin, {})).status).toBe(401)
+      await remote.setReach('local')
+      expect(remote.status().urls).toEqual([base, `http://[::1]:${port}`])
+    } finally {
+      socket?.terminate()
+      pin.destroy()
+      agent.destroy()
+    }
+  })
+
+  it('keeps loopback available when the device HTTPS listener is misconfigured', async () => {
+    writeJson(join(dataDir, 'web-https.json'), { address: '0.0.0.0', hostname: 'runtime.test' })
+    expect(await remote.enable()).toMatchObject({ enabled: true, problem: expect.stringContaining('Could not start device HTTPS') })
+    expect((await fetch(`${base}/auth`)).status).toBe(401)
   })
 
   it('refuses a device token after 30 days without use and renews one used before then', async () => {
