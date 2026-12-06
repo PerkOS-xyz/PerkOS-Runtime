@@ -46,7 +46,7 @@ import { NOTICE_KINDS } from '../shared/notice-prefs'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
-import { Support, supportWindow } from './core/support'
+import { supportClient } from '../shared/support-client'
 import { updateOutputTail } from './core/auto-update'
 import { MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
@@ -523,15 +523,8 @@ function remoteOf(host: ApiHost): RemoteAccess {
 export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   method: string, args: unknown[], change: LinkReachChange,
 ) => Promise<void> | void): { handlers: Record<string, Handler>; dispose(): void } {
-  const support = () => new Support(ctx.db.database, (id, project) => ctx.projects.task(id, project))
-  const pairedReporter = !host.local && host.peer === undefined && host.deviceId !== undefined
-  const supportSource = (): typeof supportWindow => {
-    if (host.local) return supportWindow
-    if (!pairedReporter) throw new Error(NOT_FROM_A_DEVICE)
-    return { id: 'device:' + host.deviceId, name: host.device ?? 'Paired device',
-      channel: host.mcp === true || host.scope === 'coordinate' ? 'mcp' : 'web' }
-  }
-  const ownSupport = (name: string): boolean => pairedReporter && (name === 'support.submit' || name === 'support.mine')
+  const ownSupport = (name: string): boolean => !host.local && host.peer === undefined && host.deviceId !== undefined
+    && (name === 'support.submit' || name === 'support.mine' || (name === 'support.createTask' && host.scope === 'coordinate'))
   const opened = new Set<string>()
   const startsKey = ctx.root ?? ctx
   const pendingStarts = remoteStarts.get(startsKey) ?? new Map<string, PendingTaskStart>()
@@ -2202,26 +2195,19 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (typeof enabled !== 'boolean') throw new Error('Choose whether to restart this app automatically.')
       health.setWatchdog(enabled)
     },
-    'support.submit': value => support().submit(value, supportSource()),
-    'support.mine': () => support().mine(supportSource().id),
-    'support.inbox': () => support().inbox(),
-    'support.access': () => {
-      const url = host.remote?.supportUrl()
-      return { reporters: support().reporters(), ...(url === undefined ? {} : { url }) }
-    },
-    'support.invite': name => support().invite(name),
-    'support.revoke': id => support().revoke(text(id, 'reporter')),
-    'support.convert': (id, projectValue, titleValue, briefValue) => {
-      const projectId = text(projectValue, 'project')
-      const title = text(titleValue, 'task title').trim()
-      if (!title || title.length > 120) throw new Error('Write a task title using at most 120 characters.')
-      const brief = text(briefValue, 'task brief').trim()
-      if (!brief || brief.length > 7000) throw new Error('Write a task brief using at most 7000 characters.')
-      if (ctx.projects.project(projectId) === undefined) throw new Error('That project no longer exists.')
-      return support().convert(text(id, 'report'), projectId, report => ctx.projects.createTask({
-        projectId, name: title, status: 'Backlog',
-        prompt: brief + '\n\nSupport report ' + report.id,
-      }, by, report.id))
+    'support.submit': (draft, key) => supportClient.submit(key, draft),
+    'support.mine': key => supportClient.mine(key),
+    'support.createTask': async (value, key) => {
+      if (!ownSupport('support.createTask')) throw new Error(NOT_FROM_A_DEVICE)
+      const id = text(value, 'handoff ID')
+      const handoff = await supportClient.handoff(key, id)
+      if (host.workProjectId !== undefined && host.workProjectId !== handoff.projectId) throw new Error('This support task belongs to another project.')
+      if (handoff.taskId !== undefined) return { id: handoff.taskId, projectId: handoff.projectId }
+      const task = ctx.projects.createTask({
+        projectId: handoff.projectId, name: handoff.title, prompt: handoff.summary, status: 'Backlog',
+      }, by, id)
+      await supportClient.link(key, id, task.projectId)
+      return { id: task.id, projectId: task.projectId, code: task.code }
     },
     'health.report': () => ctx.get('health')?.report() ?? { computers: [], problems: [] },
     'health.disk': () => ctx.get('health')?.diskAlerts() ?? [],

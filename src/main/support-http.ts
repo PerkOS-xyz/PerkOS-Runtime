@@ -1,6 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { supportGuide, supportTools } from '../shared/support'
-import type { Support } from './core/support'
+import { supportClient, SupportRequestError } from '../shared/support-client'
+import { supportGuide, supportTools, supportWorkerTools } from '../shared/support'
 
 export const supportApiPath = '/support/api'
 export const supportMcpPath = '/support/mcp'
@@ -10,7 +10,7 @@ function object(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
 }
 
-export async function serveSupport(request: IncomingMessage, response: ServerResponse, path: string, support: Support, tls: boolean): Promise<void> {
+export async function serveSupport(request: IncomingMessage, response: ServerResponse, path: string, tls: boolean): Promise<void> {
   const json = (status: number, body: unknown): void => {
     response.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body))
   }
@@ -22,12 +22,16 @@ export async function serveSupport(request: IncomingMessage, response: ServerRes
     || (origin !== undefined && origin !== `${scheme}://${host}`)) {
     return json(403, { error: 'Use the support link provided by the team.' })
   }
-  const reporter = support.authenticate(request.headers.authorization, mcp ? 'mcp' : 'web')
-  if (reporter === undefined) {
-    response.setHeader('www-authenticate', 'Bearer realm="PerkOS Support"')
-    return json(401, { error: 'Enter a valid support access key.' })
+  const key = /^Bearer (\S+)$/.exec(request.headers.authorization ?? '')?.[1]
+  const fail = (error: unknown): void => {
+    const status = error instanceof SupportRequestError ? error.status : 503
+    if (status === 401) response.setHeader('www-authenticate', 'Bearer realm="PerkOS Support"')
+    json(status, { error: supportError(error) })
   }
-  if (!mcp && request.method === 'GET') return json(200, support.mine(reporter.id))
+  if (!mcp && request.method === 'GET') {
+    try { return json(200, await supportClient.mine(key)) }
+    catch (error) { return fail(error) }
+  }
   if (request.method !== 'POST') {
     response.setHeader('allow', mcp ? 'POST' : 'GET, POST')
     return json(405, { error: 'Method not allowed.' })
@@ -57,15 +61,14 @@ export async function serveSupport(request: IncomingMessage, response: ServerRes
   } catch {
     return json(400, { error: 'Send a valid JSON object.' })
   }
-  // A credential may be revoked while a request body is arriving.
-  if (support.authenticate(request.headers.authorization, reporter.channel === 'mcp' ? 'mcp' : 'web') === undefined) {
-    return json(401, { error: 'The support access key was revoked.' })
-  }
   if (!mcp) {
-    try { return json(200, support.submit(body, reporter)) }
-    catch (error) { return json(400, { error: supportError(error) }) }
+    try { return json(200, await supportClient.submit(key, body)) }
+    catch (error) { return fail(error) }
   }
 
+  let role
+  try { ({ role } = await supportClient.role(key)) }
+  catch (error) { return fail(error) }
   const { jsonrpc, id, method, params } = object(body)
   const reply = (result: unknown) => json(200, { jsonrpc: '2.0', id, result })
   const rpcError = (code: number, message: string, status = 200) => json(status, {
@@ -80,12 +83,20 @@ export async function serveSupport(request: IncomingMessage, response: ServerRes
     capabilities: { tools: {} }, serverInfo: { name: 'perkos-support', version: '1' },
   })
   if (method === 'ping') return reply({})
-  if (method === 'tools/list') return reply({ tools: supportTools })
+  const tools = role === 'worker' ? supportWorkerTools : supportTools
+  if (method === 'tools/list') return reply({ tools })
   if (method !== 'tools/call') return rpcError(-32601, 'Method not found.')
-  if (!supportTools.some(tool => tool.name === args.name)) return rpcError(-32602, 'Unknown support tool.')
+  if (!tools.some(tool => tool.name === args.name)) return rpcError(-32602, 'Unknown support tool.')
   try {
-    const value = args.name === 'support_help' ? supportGuide
-      : args.name === 'support_report' ? support.submit(args.arguments, reporter) : support.mine(reporter.id)
+    const input = object(args.arguments)
+    let value
+    switch (args.name) {
+      case 'support_help': value = supportGuide; break
+      case 'support_report': value = await supportClient.submit(key, input); break
+      case 'support_my_reports': value = await supportClient.mine(key); break
+      case 'support_pending_tasks': value = await supportClient.pending(key); break
+
+    }
     return reply({ content: [{ type: 'text', text: JSON.stringify(value) }] })
   } catch (error) {
     return reply({ isError: true, content: [{ type: 'text', text: supportError(error) }] })
@@ -93,6 +104,5 @@ export async function serveSupport(request: IncomingMessage, response: ServerRes
 }
 
 function supportError(error: unknown): string {
-  // SQLite failures can include internal schema names. Validation messages are safe for reporters.
-  return error instanceof Error && !('code' in error) ? error.message : 'Runtime could not save the report. Try again.'
+  return error instanceof SupportRequestError ? error.message : 'PerkOS Support could not complete the request.'
 }

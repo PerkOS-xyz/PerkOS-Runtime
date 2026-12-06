@@ -27,13 +27,8 @@ export function linkedKnowledge(api: PerkosApi, nodeId: string): Pick<PerkosApi[
 export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => void) => () => void): PerkosApi {
   return {
     support: {
-      submit: draft => call('support.submit', draft),
-      mine: () => call('support.mine'),
-      inbox: () => call('support.inbox'),
-      access: () => call('support.access'),
-      invite: name => call('support.invite', name),
-      revoke: id => call('support.revoke', id),
-      convert: (id, projectId, title, brief) => call('support.convert', id, projectId, title, brief),
+      submit: (draft, key) => call('support.submit', draft, key),
+      mine: key => call('support.mine', key),
     },
     inbox: {
       proposals: () => call('inbox.proposals'),

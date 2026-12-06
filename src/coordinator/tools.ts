@@ -14,7 +14,8 @@ import { overview, type CoordinatorBuild } from './overview'
 import { parseSetting, personOnlySettings, settingFields, windowConfirmedSettings } from '../shared/sparky-settings'
 import { proofImagesOf, recordedShot } from '../shared/proof'
 import { linkedTimeout } from '../shared/linked-timeout'
-import { supportGuide, supportTools } from '../shared/support'
+import { supportGuide, supportTools, supportWorkerTools } from '../shared/support'
+import { supportClient } from '../shared/support-client'
 import type { TaskStartResult } from '../main/api'
 
 const string = { type: 'string' }
@@ -28,6 +29,8 @@ function tool(name: string, description: string, properties: Record<string, unkn
 }
 export const tools = [
   ...supportTools,
+  ...supportWorkerTools,
+  tool('support_create_task', 'Create and link one approved support task in its configured Runtime project. Safe to retry with the same handoff ID. Requires a support worker key and a paired coordinator.', { id: string }, ['id']),
   tool('overview', 'Start here. Read current decisions, running and stuck work, computer health and recent merges across visible projects. Use workload for charts.'),
   tool('workload', 'Read every computer’s load, builder slots and their Auto or manual setting, agent activity, and task counts with chart data. When builders are idle for lack of ready work, idleReason and waitingGroups explain why. Use a project ID to scope task counts, or omit it for all visible projects.', { project: string }),
   tool('performance', 'Summarize CPU, load, memory, agent activity, event loop lag, operation timings, and work counts from every computer’s own journal. Use ISO times. The end defaults to now and the start defaults to 15 minutes before the end.', { from: string, to: string }),
@@ -95,9 +98,11 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
   }
   if (name === 'support_help') return supportGuide
-  if (name === 'support_report') return client.call('support.submit', [input])
-  if (name === 'support_my_reports') return client.call('support.mine')
+  if (name === 'support_report') return supportClient.submit(process.env['PERKOS_SUPPORT_KEY'], input)
+  if (name === 'support_my_reports') return supportClient.mine(process.env['PERKOS_SUPPORT_KEY'])
+  if (name === 'support_pending_tasks') return supportClient.pending(process.env['PERKOS_SUPPORT_KEY'])
   const s = (key: string): string => input[key] as string
+  if (name === 'support_create_task') return client.call('support.createTask', [s('id'), process.env['PERKOS_SUPPORT_KEY']])
   if (name === 'link_computers') {
     if (s('computer') === s('other')) throw new Error('Choose two different computers.')
     return client.call('nodes.linkOwned', [s('computer'), s('other')])

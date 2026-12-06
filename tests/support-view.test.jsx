@@ -8,7 +8,6 @@ import { DocumentationView } from '../src/renderer/src/documentation/Documentati
 let host, root
 beforeEach(() => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  window.sessionStorage.clear()
   host = document.createElement('div')
   document.body.append(host)
   root = createRoot(host)
@@ -53,34 +52,21 @@ it('uses the external form to submit and retries a network failure with the same
   expect(host.textContent).toContain('My reports')
 })
 
-it('shows MCP reports in the team inbox and opens the linked task after conversion', async () => {
-  const report = {
-    id: 'report-1', kind: 'improvement', title: 'Show sync state', description: 'Show if a node is behind.',
-    reporter: 'Independent tester', channel: 'mcp', status: 'Received', createdAt: Date.now(),
-  }
+it('opens only the personal report form and forgets the current identity', async () => {
   const api = {
-    mine: async () => [],
-    access: async () => ({ reporters: [] }),
-    inbox: async () => [report],
-    convert: vi.fn(async () => ({ ...report, status: 'Accepted', projectId: 'runtime', task: { id: 'task-1', code: 'RT-1' } })),
+    mine: vi.fn(async key => [{ id: key, kind: 'bug', title: key + ' report', status: 'Received', createdAt: 1 }]),
   }
-  const openTask = vi.fn()
-  await act(async () => root.render(<SupportView api={api} projects={[{ id: 'runtime', name: 'Runtime changes' }]} onOpenTask={openTask} />))
-  await click('Team inbox')
-  expect(host.textContent).toContain('Independent tester · MCP')
-  const form = host.querySelector('details form')
-  const brief = form.querySelector('textarea')
-  await act(async () => {
-    const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
-    set.call(brief, 'Show sync state next to each node.')
-    brief.dispatchEvent(new Event('input', { bubbles: true }))
-  })
-  await submit(form)
-  expect(api.convert).toHaveBeenCalledWith('report-1', 'runtime', 'Show sync state', 'Show sync state next to each node.')
-  await click('Open task RT-1')
-  expect(openTask).toHaveBeenCalledWith('runtime', 'task-1')
+  await act(async () => root.render(<SupportView api={api} />))
+  host.querySelector('[name=key]').value = 'First reporter'
+  await submit(host.querySelector('form'))
+  expect(host.textContent).toContain('First reporter report')
+  expect(host.textContent).not.toContain('Team inbox')
+  await click('Forget access key')
+  host.querySelector('[name=key]').value = 'Second reporter'
+  await submit(host.querySelector('form'))
+  expect(host.textContent).toContain('Second reporter report')
+  expect(host.textContent).not.toContain('First reporter report')
 })
-
 
 it('explains self-service reporting in Documentation and only offers reporting to paired users', async () => {
   const open = vi.fn()
@@ -90,8 +76,8 @@ it('explains self-service reporting in Documentation and only offers reporting t
   expect(host.textContent).toContain('support_my_reports')
   await click('Open Support')
   expect(open).toHaveBeenCalledOnce()
-  await act(async () => root.render(<SupportView api={{ mine: async () => [] }} projects={[]} canTriage={false} onOpenGuide={open} />))
-  expect(host.textContent).toContain('New report')
+  await act(async () => root.render(<SupportView api={{ mine: async () => [] }} onOpenGuide={open} />))
+  expect(host.textContent).toContain('Support access key')
   expect(host.textContent).not.toContain('Team inbox')
   await click('How to report')
   expect(open).toHaveBeenCalledTimes(2)
