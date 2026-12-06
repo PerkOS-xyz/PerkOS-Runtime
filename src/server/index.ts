@@ -14,10 +14,9 @@
  * What the start and an empty line print is decided in `console.ts`, which
  * the tests run. For those this file only reads the process's streams, the
  * data folder, the port and what the core gives, and prints what comes back.
- * Three sentences are worded here: that the app already runs for this data
- * folder, a link to open on another device, and that a session ended by
- * itself. No test runs this file, so the tests read its text: what it hands
- * over at the start and for an empty line, and each call that prints.
+ * Startup errors, the link to open on another device, and the message when a
+ * session ends by itself are worded here. Console tests check how the entry
+ * point hands over startup and empty-line input and where it prints.
  *
  *   npm run build && npm run serve
  *
@@ -27,6 +26,7 @@
  */
 import { readBuildVersion } from '../main/build-version'
 import { acquireInstanceLock } from '../main/instance-lock'
+import { generateKeyPairSync } from 'node:crypto'
 import { createInterface, emitKeypressEvents } from 'node:readline'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -43,6 +43,13 @@ import { type Printed, endSignIn, enterLines, knowledgePrivacyConsole, parseComm
 import { keyboard } from './keyboard'
 import { keyOf } from './menu'
 import { type Screen, screenOf } from './qr'
+
+try {
+  generateKeyPairSync('ml-kem-768')
+} catch {
+  console.error('PerkOS Runtime requires ML-KEM-768. Install Node.js 24.22.1 or later with ML-KEM support.')
+  process.exit(1)
+}
 
 const dataDir = resolve(process.env['PERKOS_DATA_DIR'] ?? join(homedir(), '.perkos-agent', 'data'))
 const webRoot = resolve(process.env['PERKOS_WEB_ROOT'] ?? join(import.meta.dirname, '../../out/renderer'))
