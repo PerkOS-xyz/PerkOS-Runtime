@@ -25,6 +25,8 @@ import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_REACH_PART_MS } from '../shared/linked-timeout'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/board-events'
+import { Support } from './core/support'
+import { serveSupport, supportApiPath, supportMcpPath } from './support-http'
 import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LendingOffer, type LendingRequestView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { ROUTE_CLASS_LABELS } from '../shared/model-choice'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
@@ -1458,6 +1460,11 @@ export class RemoteAccess {
       })),
       ...(this.problem === undefined ? {} : { problem: this.problem }),
     }
+  }
+
+  supportUrl(): string | undefined {
+    if (this.webDeviceUrl !== undefined) return this.webDeviceUrl
+    if (this.server !== undefined) return `http://127.0.0.1:${this.port}`
   }
 
   private changed(): void {
@@ -3111,6 +3118,18 @@ export class RemoteAccess {
       return
     }
     const url = new URL(request.url ?? '/', 'http://local')
+    if (url.pathname === supportApiPath || url.pathname === supportMcpPath) {
+      const db = this.ctx.get('db')
+      if (db === undefined) { response.writeHead(503).end(); return }
+      const support = new Support(db.database, (id, project) => this.ctx.projects.task(id, project))
+      try {
+        await serveSupport(request, response, url.pathname, support, tls)
+      } catch {
+        if (!response.headersSent) response.writeHead(500, { 'cache-control': 'no-store' })
+        response.end()
+      }
+      return
+    }
     if (!tls && request.method === 'POST' && NODE_LINK_POSTS.has(url.pathname) && !plainNodeLinksAllowed()) {
       response.writeHead(403, { 'content-type': 'application/json', 'cache-control': 'no-store' })
         .end(JSON.stringify({ error: ENCRYPTED_NODE_LINK_REQUIRED }))

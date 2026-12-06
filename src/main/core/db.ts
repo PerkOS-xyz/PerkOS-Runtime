@@ -178,6 +178,29 @@ export const MIGRATIONS: readonly Migration[] = [
             AND s.entity_id = o.entity_id AND s.field = o.field AND s.op = o.id;
     `,
   },
+  {
+    version: 7,
+    sql: `
+      CREATE TABLE support_reporters (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        token_hash TEXT NOT NULL UNIQUE,
+        revoked_at INTEGER
+      );
+      CREATE TABLE support_reports (
+        id TEXT PRIMARY KEY,
+        reporter_id TEXT NOT NULL,
+        reporter_name TEXT NOT NULL,
+        channel TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        draft TEXT NOT NULL,
+        project_id TEXT,
+        UNIQUE (reporter_id, request_id)
+      );
+      CREATE INDEX support_reports_recent ON support_reports (created_at DESC, id DESC);
+    `,
+  },
 ]
 
 const subjects = new Set([
