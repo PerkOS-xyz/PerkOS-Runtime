@@ -8,9 +8,12 @@ copied by project sync.
 ## Invite a reporter
 
 Enable device access in Runtime settings. For reporters on other computers,
-configure Device HTTPS with a hostname and certificate their clients trust.
-Use the browser link or MCP endpoint displayed in **Reporter access**. The
-loopback address works only on the intake computer.
+configure Device HTTPS in the host's Runtime data directory before restarting
+it. Set `address` (a private IPv4 address) and `hostname` in `web-https.json`.
+Place the key and a certificate trusted by reporters and valid for that
+hostname in `web-https-key.pem` and `web-https-cert.pem`. The browser link and
+MCP endpoint appear in **Reporter access**. The loopback address works only
+on the intake computer.
 
 Create a separate key per person or agent. Share the key privately, separately
 from the link. A browser reporter opens the link and enters the key. An MCP

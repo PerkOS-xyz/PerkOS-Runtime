@@ -164,7 +164,7 @@ function TeamInbox({ api, projects, onOpenTask }: { api: PerkosApi['support']; p
       {access.url === undefined
         ? <p>Enable device access in Settings to connect external reporters.</p>
         : <>
-          <p>{access.url.startsWith('https:') ? 'Share the link and a key with each reporter.' : 'This address is local. Configure Device HTTPS in Settings for other computers.'}</p>
+          <p>{access.url.startsWith('https:') ? 'Share the link and a key with each reporter.' : 'This address is local. Configure Device HTTPS on this Runtime host for other computers.'}</p>
           <label>Browser form<input readOnly value={access.url + '/?support=1'} /></label>
           <label>MCP endpoint<input readOnly value={access.url + '/support/mcp'} /></label>
           <form className="support-form" onSubmit={event => {
