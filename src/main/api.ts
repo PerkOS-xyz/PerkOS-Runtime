@@ -46,6 +46,7 @@ import { NOTICE_KINDS } from '../shared/notice-prefs'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
+import { Support, supportWindow } from './core/support'
 import { updateOutputTail } from './core/auto-update'
 import { MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
@@ -520,6 +521,7 @@ function remoteOf(host: ApiHost): RemoteAccess {
 export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   method: string, args: unknown[], change: LinkReachChange,
 ) => Promise<void> | void): { handlers: Record<string, Handler>; dispose(): void } {
+  const support = () => new Support(ctx.db.database, (id, project) => ctx.projects.task(id, project))
   const opened = new Set<string>()
   const startsKey = ctx.root ?? ctx
   const pendingStarts = remoteStarts.get(startsKey) ?? new Map<string, PendingTaskStart>()
@@ -2190,6 +2192,27 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (typeof enabled !== 'boolean') throw new Error('Choose whether to restart this app automatically.')
       health.setWatchdog(enabled)
     },
+    'support.submit': value => support().submit(value, supportWindow),
+    'support.mine': () => support().mine(supportWindow.id),
+    'support.inbox': () => support().inbox(),
+    'support.access': () => {
+      const url = host.remote?.supportUrl()
+      return { reporters: support().reporters(), ...(url === undefined ? {} : { url }) }
+    },
+    'support.invite': name => support().invite(name),
+    'support.revoke': id => support().revoke(text(id, 'reporter')),
+    'support.convert': (id, projectValue, titleValue, briefValue) => {
+      const projectId = text(projectValue, 'project')
+      const title = text(titleValue, 'task title').trim()
+      if (!title || title.length > 120) throw new Error('Write a task title using at most 120 characters.')
+      const brief = text(briefValue, 'task brief').trim()
+      if (!brief || brief.length > 7000) throw new Error('Write a task brief using at most 7000 characters.')
+      if (ctx.projects.project(projectId) === undefined) throw new Error('That project no longer exists.')
+      return support().convert(text(id, 'report'), projectId, report => ctx.projects.createTask({
+        projectId, name: title, status: 'Backlog',
+        prompt: brief + '\n\nSupport report ' + report.id,
+      }, by, report.id))
+    },
     'health.report': () => ctx.get('health')?.report() ?? { computers: [], problems: [] },
     'health.disk': () => ctx.get('health')?.diskAlerts() ?? [],
     // An error the app's own window showed or survived. Refused to any other device by WINDOW_ONLY.
@@ -2909,7 +2932,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   if (!host.local) {
     for (const name of WINDOW_ONLY) handlers[name] = refuse
     // Listener configuration, tests and results belong to the window on the owning computer.
-    for (const name of Object.keys(handlers)) if (name.startsWith('listeners.')) handlers[name] = refuse
+    for (const name of Object.keys(handlers)) if (name.startsWith('listeners.') || name.startsWith('support.')) handlers[name] = refuse
   }
   if (coordinate) for (const name of PERSON_APPROVALS) handlers[name] = () => { throw new Error(COORDINATOR_CANNOT_APPROVE) }
   // The person's Sparky chat says what the person did: a coordinator's presses are never written there as theirs.

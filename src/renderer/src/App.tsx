@@ -37,6 +37,7 @@ import { useOnDevice } from './remote/device'
 import { TerminalPanel } from './chat/TerminalPanel'
 import { ActivityView, isActivityTab, type ActivityTab } from './activity/ActivityView'
 import { type SettingsTab, SettingsView } from './settings/SettingsView'
+import { SupportView } from './support/SupportView'
 import { UserMenu } from './settings/UserMenu'
 import { ThemesPage } from './ThemesPage'
 import { AppShell, TABS } from './AppShell'
@@ -77,7 +78,7 @@ import type { RunAssignment } from '../../shared/work-assignments'
 
 const EMPTY_TASKS: Task[] = []
 
-type View = typeof TABS[number]['id'] | 'chat' | 'project' | 'settings' | 'themes' | 'node-chat' | 'remote-project-chat'
+type View = typeof TABS[number]['id'] | 'chat' | 'project' | 'settings' | 'themes' | 'support' | 'node-chat' | 'remote-project-chat'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -939,7 +940,8 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
           onSparky={item => openSparky(item.projectId, item.orgId)}
         />
       )}
-      userMenu={<UserMenu profile={profile} active={view === 'settings' || view === 'themes'} onSettings={openSettings} onRunSetup={() => navigate(() => { setEveryWay(false); setScreen('setup') })} />}
+      userMenu={<UserMenu profile={profile} active={view === 'settings' || view === 'themes' || view === 'support'} onSettings={openSettings}
+        {...(onDevice ? {} : { onSupport: () => navigate(() => setView('support')) })} onRunSetup={() => navigate(() => { setEveryWay(false); setScreen('setup') })} />}
       overlays={<>
         {(joinedNotice !== undefined || (linkRequests > 0 && !(view === 'settings' && settingsTab === 'devices'))) && (
           <aside className="link-notices" aria-label="Computer link notices">
@@ -1119,6 +1121,8 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
             onStartDesk={(deskId, seed) => setStarting(deskId === undefined ? { seed } : { deskId, seed })}
           />
         )
+        : view === 'support'
+        ? <SupportView api={window.perkos.support} projects={projects} onOpenTask={(projectId, taskId) => openNotice(projectId, [taskId])} />
         : view === 'inbox'
         ? <InboxPage boards={boardStore} projects={projects} orgs={orgs} nodes={nodes} request={inboxRequest} updates={updateDecisions}
           onOpenTask={openNotice} onOpenConversation={openInboxConversation} />

@@ -1834,6 +1834,7 @@ describe('remote access', () => {
     await ctx.plugin(Nodes, { dataDir })
     mkdirSync(join(dataDir, 'web'))
     writeFileSync(join(dataDir, 'web', 'index.html'), '<title>PerkOS</title>')
+    await sharedData(ctx, dataDir)
     const status = await remote.enable()
     expect(status.urls).toEqual([`https://${hostname}:${port}`])
     expect(await fetch(`${base}/auth`)).toMatchObject({ status: 401 })
@@ -1855,6 +1856,15 @@ describe('remote access', () => {
     let socket: WebSocket | undefined
     try {
       expect(await call('/', 'GET')).toEqual({ status: 200, body: '<title>PerkOS</title>' })
+      const desktop = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined, remote })
+      const reporter = desktop.handlers['support.invite']!('External tester') as { token: string }
+      const draft = { requestId: 'https-pilot', kind: 'bug', title: 'Blank dialog', description: 'The task dialog was blank.' }
+      expect((await call('/support/api', 'POST', JSON.stringify(draft), reporter.token)).status).toBe(200)
+      const mcp = await call('/support/mcp', 'POST', JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'support_my_reports' },
+      }), reporter.token)
+      expect(JSON.parse(JSON.parse(mcp.body).result.content[0].text)).toMatchObject([{ title: draft.title, status: 'Received' }])
+      desktop.dispose()
       const pair = await call('/pair', 'POST', JSON.stringify({ code: remote.pair().pairing?.code, name: 'Phone' }))
       expect(pair.status).toBe(200)
       const admission = await call('/ticket', 'POST', undefined, JSON.parse(pair.body).token)
