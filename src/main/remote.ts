@@ -47,6 +47,7 @@ import { timed } from './core/perf'
 import { LINK_QUEUE_CHARS, LinkQueue } from './core/link-queue'
 import { listenBoard, type BoardChange } from './core/board-queue'
 import { readJson, writeJson } from './core/store'
+import { deviceHttps } from './core/device-https'
 import { cleanComputerName } from '../shared/computer-name'
 import { networkLabel, networkRank, parseHardwarePorts } from '../shared/network-label'
 import { forOthers, forwardEvents, NOT_TO_LINKED_COMPUTERS } from './events'
@@ -339,6 +340,7 @@ export class RemoteAccess {
   private knowledgeRelayPrunedAt = 0
   private hardwarePorts?: Record<string, string>
   private tlsPort: number | undefined
+  private webDeviceUrl: string | undefined
   private readonly servers = new Set<Server>()
   private readonly tlsConnections = new Set<Socket>()
   private readonly peerLinks = new WeakMap<WebSocket, PeerLinkJournal>()
@@ -1405,7 +1407,7 @@ export class RemoteAccess {
   status(): RemoteStatus {
     const enabled = this.server !== undefined
     const reach = this.reach()
-    const addresses = enabled ? this.urls(reach) : { urls: [], ...(reach === 'network' ? { networks: [] } : {}) }
+    const addresses = enabled ? this.urls(reach, true) : { urls: [], ...(reach === 'network' ? { networks: [] } : {}) }
     const fingerprint = this.ctx.get('nodes')?.self().fingerprint
     const lendingGrants = this.lending.list()
     const devices = this.devices()
@@ -1453,8 +1455,11 @@ export class RemoteAccess {
     this.ctx.emit('remote/changed', this.status())
   }
 
-  private urls(reach: RemoteReach): Pick<RemoteStatus, 'urls' | 'networks'> {
+  private urls(reach: RemoteReach, forDevices = false): Pick<RemoteStatus, 'urls' | 'networks'> {
     if (reach === 'local') return { urls: [`http://127.0.0.1:${this.port}`, `http://[::1]:${this.port}`] }
+    if (forDevices && this.webDeviceUrl !== undefined) {
+      return { urls: [this.webDeviceUrl], networks: [{ url: this.webDeviceUrl, label: 'Device HTTPS' }] }
+    }
     const networks: { url: string; label: string; address: string }[] = []
     if (this.tlsPort === undefined) return { urls: [], networks: [] }
     for (const [name, entries] of Object.entries(networkInterfaces())) {
@@ -2111,6 +2116,23 @@ export class RemoteAccess {
       }
       this.problem = this.reach() === 'network' && this.tlsPort === undefined
         ? 'Could not start encrypted access for other devices. Local programs can still connect.' : undefined
+      if (this.reach() === 'network') {
+        try {
+          const web = deviceHttps(this.options.dataDir, this.port)
+          if (web !== undefined) {
+            const secure = createHttpsServer({ key: web.key, cert: web.cert, minVersion: 'TLSv1.3' }, handle)
+            secure.on('connection', socket => {
+              this.tlsConnections.add(socket)
+              socket.once('close', () => this.tlsConnections.delete(socket))
+            })
+            await start(secure, web.address, this.port, true)
+            this.webDeviceUrl = web.url
+          }
+        } catch (error: unknown) {
+          encryptedFailed(error)
+          this.problem = 'Could not start device HTTPS. Check its hostname, address and certificate in the Runtime data folder.'
+        }
+      }
       let tickedAt = performance.now()
       this.ticker = setInterval(() => {
         const now = performance.now()
@@ -2199,6 +2221,7 @@ export class RemoteAccess {
     }
     this.server = undefined
     this.tlsPort = undefined
+    this.webDeviceUrl = undefined
     for (const socket of this.tlsConnections) socket.destroy()
     await Promise.all([...this.servers].map(async server => {
       const closed = new Promise<void>(done => server.close(() => done()))
