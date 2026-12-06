@@ -7,7 +7,7 @@ import { scopeProject } from './core/board'
 import { NOT_TO_LINKED_COMPUTERS } from './events'
 import { MAIN_TEST_CALL } from './core/main-test-call'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
-import { FINISH_REVIEW } from '../shared/sparky-proposal'
+import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW } from '../shared/sparky-proposal'
 import { TASK_RUN_EVIDENCE } from './core/task-run-evidence'
 
 const [see, assign, talk, approve, agents, settings] = LINK_ACTIONS
@@ -462,5 +462,5 @@ const TASK_CALLS = new Set([
   'tasks.remove', 'tasks.start', 'tasks.stop', 'tasks.note', 'tasks.moveWaitingBuild', 'tasks.resolve',
   'tasks.reviewAgain', 'tasks.sendBack', 'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision',
   'tasks.writeFile', 'tasks.finishEditing', 'tasks.folder', 'tasks.file', 'tasks.diff', 'tasks.reviewEvidence',
-  'proof.image', TASK_RUN_EVIDENCE, 'router.handover',
+  'proof.image', TASK_RUN_EVIDENCE, 'router.handover', FINISH_LINKED_REPLACEMENT,
 ])

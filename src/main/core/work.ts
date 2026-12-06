@@ -5156,7 +5156,7 @@ export class Work extends Service {
   }
 
   /** A confirmed proposal can finish replaced work on the computer that owns it. */
-  async finishReplacedReview(taskId: string, reason: string, by: Initiator, replacementPr?: string): Promise<void> {
+  async finishReplacedReview(taskId: string, reason: string, by: Initiator, replacementPr?: string, confirmLinkedReview?: () => void): Promise<void> {
     const personReason = reason.trim()
     if (personReason === '' || personReason.length > 4000) throw new Error('Give a reason for moving the task to Done.')
     const currentReview = () => {
@@ -5204,6 +5204,7 @@ export class Work extends Service {
       || latest.branch !== task.branch || latest.pushRepo !== task.pushRepo || latest.worktree !== task.worktree
       || latest.editedAt !== task.editedAt || latest.attempt?.attemptId !== task.attempt?.attemptId
       || this.pullRequestFolder(latest) !== folder) throw new Error('The task changed while it was being checked.')
+    confirmLinkedReview?.()
     this.ctx.projects.finishReplacedReview(latest, evidence + ' ' + personReason, by, completion, replacementPr !== undefined)
   }
 
