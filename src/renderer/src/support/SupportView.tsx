@@ -1,9 +1,8 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react'
-import type { PerkosApi, Project } from '../../../shared/contract'
-import { supportGuide, supportKindLabels, supportKinds, supportLimits, type SupportAccess, type SupportDraft, type SupportKind, type SupportReceipt, type SupportReport, type SupportSubmitter } from '../../../shared/support'
+import type { PerkosApi } from '../../../shared/contract'
+import { supportGuide, supportKindLabels, supportKinds, supportLimits, type SupportDraft, type SupportKind, type SupportReceipt, type SupportSubmitter } from '../../../shared/support'
 
 const message = (error: unknown): string => error instanceof Error ? error.message : 'Could not complete the request.'
-const supportSession = 'perkos-support-key'
 
 function receiptLine(report: SupportReceipt) {
   return <small>{supportKindLabels[report.kind]} · {report.status} · {new Date(report.createdAt).toLocaleDateString()}</small>
@@ -42,7 +41,8 @@ function ReportForm({ api }: { api: SupportSubmitter }) {
       form.reset()
       setKind('bug')
     } catch (error) {
-      const retry = error instanceof SupportResponseError && (error.status === 0 || error.status >= 500)
+      const retry = error instanceof SupportResponseError ? error.status === 0 || error.status >= 500
+        : /PerkOS Support (?:is unavailable|could not complete)/.test(message(error))
       if (retry) pending.current = draft
       else { pending.current = request.current = undefined }
       setWaiting(retry)
@@ -82,123 +82,6 @@ function ReportForm({ api }: { api: SupportSubmitter }) {
   </>
 }
 
-function ReportDetails({ report, projects, convert, onOpenTask }: {
-  report: SupportReport
-  projects: Project[]
-  convert: (id: string, projectId: string, title: string, brief: string) => Promise<void>
-  onOpenTask: (projectId: string, id: string) => void
-}) {
-  const [project, setProject] = useState(report.projectId ?? (projects.length === 1 ? projects[0]?.id ?? '' : ''))
-  const [title, setTitle] = useState(report.title)
-  const [brief, setBrief] = useState('')
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-  return <li>
-    <details>
-      <summary><b>{report.title}</b>{receiptLine(report)}<small>{report.reporter} · {report.channel === 'mcp' ? 'MCP' : report.channel === 'web' ? 'Web' : 'App'}</small></summary>
-      <p className="support-description">{report.description}</p>
-      {report.expected && <p className="support-description"><b>Expected result</b> {report.expected}</p>}
-      {report.impact && <p className="support-description"><b>Impact</b> {report.impact}</p>}
-      <small>Reference <code>{report.id}</code></small>
-      {report.task && report.projectId
-        ? <button type="button" className="ghost" onClick={() => onOpenTask(report.projectId!, report.task!.id)}>Open task {report.task.code ?? ''}</button>
-        : <form className="support-form" onSubmit={event => {
-          event.preventDefault()
-          setBusy(true)
-          setError('')
-          void convert(report.id, project, title, brief).catch(error => setError(message(error))).finally(() => setBusy(false))
-        }}>
-          <label>Project<select required value={project} disabled={busy || report.projectId !== undefined} onChange={event => setProject(event.target.value)}>
-            <option value="">Choose a project</option>
-            {projects.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}
-          </select></label>
-          <label>Task title<input required maxLength={supportLimits.title} value={title} onChange={event => setTitle(event.target.value)} /></label>
-          <label>Task brief<textarea required rows={3} maxLength={7000} value={brief} onChange={event => setBrief(event.target.value)} /></label>
-          <button className="primary" type="submit" disabled={busy || !project || !title.trim() || !brief.trim()}>{busy ? 'Creating…' : 'Create task'}</button>
-          {error && <p className="notice error" role="alert">{error}</p>}
-        </form>}
-    </details>
-  </li>
-}
-
-function TeamInbox({ api, projects, onOpenTask }: { api: PerkosApi['support']; projects: Project[]; onOpenTask: (projectId: string, id: string) => void }) {
-  const [reports, setReports] = useState<SupportReport[]>([])
-  const [access, setAccess] = useState<SupportAccess>({ reporters: [] })
-  const [invite, setInvite] = useState<{ name: string; token: string }>()
-  const [error, setError] = useState('')
-  const [busy, setBusy] = useState(false)
-  const [all, setAll] = useState(false)
-  const load = async () => {
-    const [reports, access] = await Promise.all([api.inbox(), api.access()])
-    setReports(reports)
-    setAccess(access)
-  }
-  const shown = all ? reports : reports.filter(report => report.status === 'Received')
-
-  useEffect(() => {
-    void load().catch(error => setError(message(error)))
-    const timer = setInterval(() => void load().catch(() => undefined), 10_000)
-    return () => clearInterval(timer)
-  }, [api])
-  const run = (action: () => Promise<void>) => {
-    setBusy(true)
-    setError('')
-    void action().catch(error => setError(message(error))).finally(() => setBusy(false))
-  }
-
-  return <>
-    <section className="support-list">
-      <div className="support-heading"><h2>{all ? 'All reports' : 'To review'}</h2>
-        <button type="button" className="ghost" onClick={() => setAll(current => !current)}>{all ? 'Show to review' : 'Show all'}</button>
-        <button type="button" className="ghost" onClick={() => run(load)} disabled={busy}>Refresh</button>
-      </div>
-      {shown.length === 0 ? <p>No reports in this view.</p> : <ul>{shown.map(report => <ReportDetails key={report.id}
-        report={report} projects={projects} onOpenTask={onOpenTask} convert={async (id, projectId, title, brief) => {
-          const changed = await api.convert(id, projectId, title, brief)
-          setReports(current => current.map(item => item.id === id ? changed : item))
-          setAll(true)
-        }} />)}</ul>}
-    </section>
-    <section className="support-list">
-      <h2>Reporter access</h2>
-      {access.url === undefined
-        ? <p>Enable device access in Settings to connect external reporters.</p>
-        : <>
-          <p>{access.url.startsWith('https:') ? 'Share the link and a key with each reporter.' : 'This address is local. Configure Device HTTPS on this Runtime host for other computers.'}</p>
-          <label>Browser form<input readOnly value={access.url + '/?support=1'} /></label>
-          <label>MCP endpoint<input readOnly value={access.url + '/support/mcp'} /></label>
-          <form className="support-form" onSubmit={event => {
-            event.preventDefault()
-            const form = event.currentTarget
-            const name = String(new FormData(form).get('name') ?? '')
-            run(async () => {
-              setInvite(await api.invite(name))
-              form.reset()
-              await load()
-            })
-          }}>
-            <label>Reporter name<input name="name" required maxLength={60} /></label>
-            <button type="submit" className="primary" disabled={busy}>Create access key</button>
-          </form>
-        </>}
-      {invite && <div className="support-key">
-        <label>Access key for {invite.name}<input readOnly value={invite.token} /></label>
-        <p>Copy this key now. For MCP, send it as a bearer token.</p>
-        <button type="button" className="ghost" onClick={() => setInvite(undefined)}>Hide key</button>
-      </div>}
-      <ul>{access.reporters.map(reporter => <li key={reporter.id} className="support-heading">
-        <b>{reporter.name}</b>
-        <button type="button" className="ghost" disabled={busy} onClick={() => run(async () => {
-          await api.revoke(reporter.id)
-          setInvite(undefined)
-          await load()
-        })}>Revoke access</button>
-      </li>)}</ul>
-      {error && <p className="notice error" role="alert">{error}</p>}
-    </section>
-  </>
-}
-
 export function SupportGuide() {
   return <>
     <dl className="support-guide">
@@ -213,25 +96,6 @@ export function SupportGuide() {
       <pre>{JSON.stringify(supportGuide.mcpExample, null, 2)}</pre>
     </details>
   </>
-}
-
-export function SupportView({ api, projects, onOpenTask, onOpenGuide, canTriage = true }: {
-  api: PerkosApi['support']
-  projects: Project[]
-  onOpenTask: (projectId: string, taskId: string) => void
-  canTriage?: boolean
-  onOpenGuide?: () => void
-}) {
-  const [team, setTeam] = useState(false)
-  return <div className="support-page">
-    <h1>Support</h1>
-    {canTriage && <nav className="support-heading" aria-label="Support">
-      <button type="button" aria-pressed={!team} onClick={() => setTeam(false)}>Report and follow up</button>
-      <button type="button" aria-pressed={team} onClick={() => setTeam(true)}>Team inbox</button>
-    </nav>}
-    {onOpenGuide && <button type="button" className="ghost" onClick={onOpenGuide}>How to report</button>}
-    {canTriage && team ? <TeamInbox api={api} projects={projects} onOpenTask={onOpenTask} /> : <ReportForm api={api} />}
-  </div>
 }
 
 class SupportResponseError extends Error {
@@ -249,37 +113,34 @@ async function send<T>(token: string, draft?: SupportDraft): Promise<T> {
   return value as T
 }
 
-export function ExternalSupport() {
-  const [api, setApi] = useState<SupportSubmitter>()
+const webSupport: PerkosApi['support'] = {
+  submit: (draft, key) => send(key, draft),
+  mine: key => send(key),
+}
+
+export function SupportView({ api, onOpenGuide }: { api: PerkosApi['support']; onOpenGuide?: () => void }) {
+  const [reporter, setReporter] = useState<SupportSubmitter>()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
-  function connect(token: string) {
+  function connect(key: string) {
     setBusy(true)
-    const client: SupportSubmitter = { submit: draft => send(token, draft), mine: () => send(token) }
+    const client: SupportSubmitter = { submit: draft => api.submit(draft, key), mine: () => api.mine(key) }
     void client.mine().then(() => {
-      try { sessionStorage.setItem(supportSession, token) } catch { /* Keep access for this visit. */ }
-      setApi(client)
+      setReporter(client)
       setError('')
     }, error => setError(message(error))).finally(() => setBusy(false))
   }
-  useEffect(() => {
-    try {
-      const saved = sessionStorage.getItem(supportSession)
-      if (saved) connect(saved)
-    } catch { /* A key can still be entered manually. */ }
-  }, [])
-  return <main className="support-page support-external">
-    <h1>PerkOS Runtime Support</h1>
-    <details className="support-guide-example">
-      <summary>{supportGuide.title}</summary>
-      <SupportGuide />
-    </details>
-    {api ? <>
-      <button type="button" className="ghost" onClick={() => {
-        try { sessionStorage.removeItem(supportSession) } catch { /* Nothing stored. */ }
-        setApi(undefined)
-      }}>Forget access key</button>
-      <ReportForm api={api} />
+  return <div className="support-page">
+    <h1>Support</h1>
+    {onOpenGuide
+      ? <button type="button" className="ghost" onClick={onOpenGuide}>How to report</button>
+      : <details className="support-guide-example">
+          <summary>{supportGuide.title}</summary>
+          <SupportGuide />
+        </details>}
+    {reporter ? <>
+      <button type="button" className="ghost" onClick={() => setReporter(undefined)}>Forget access key</button>
+      <ReportForm api={reporter} />
     </> : <form className="support-form" onSubmit={event => {
       event.preventDefault()
       connect(String(new FormData(event.currentTarget).get('key') ?? '').trim())
@@ -288,5 +149,9 @@ export function ExternalSupport() {
       <button type="submit" className="primary" disabled={busy}>{busy ? 'Connecting…' : 'Open Support'}</button>
       {error && <p className="notice error" role="alert">{error}</p>}
     </form>}
-  </main>
+  </div>
+}
+
+export function ExternalSupport() {
+  return <main className="support-external"><SupportView api={webSupport} /></main>
 }

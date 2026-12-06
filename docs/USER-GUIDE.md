@@ -112,7 +112,7 @@ On the receiving Runtime computer, open **Settings → Devices → Connect local
 3. Use project, computer and agent IDs where requested. For a task, use its code or ID as allowed by the tool.
 4. Use `support_help` to learn how to send feedback, then `support_report` and `support_my_reports` to send and track it.
 
-A coordinator can act within its paired permissions. Approvals and merges stay with the person or with the project's configured workflow. An invited support-only client uses the Support MCP endpoint and a reporter key.
+A coordinator can act within its paired permissions. Approvals and merges stay with the person or with the project's configured workflow. Support credentials are issued separately in Admin. Configure a reporter key as `PERKOS_SUPPORT_KEY` for the coordinator, or as the bearer credential for the Support MCP endpoint.
 
 ## Settings and activity
 
@@ -155,6 +155,8 @@ Before moving an installation, stop Runtime and back up its data directory and a
 
 ### Send and follow a report
 
-Open **Support** from your user menu. Choose **Bug** or **Improvement** and describe what happened, what you expected and the impact. An invited browser reporter uses the link and access key shared by the team. An agent uses `support_help` and `support_report` in MCP.
+Open **Support** from your user menu and enter the access key issued to you. Choose **Bug** or **Improvement** and describe what happened, what you expected and the impact. The same reporting form is available through an invited browser link. An agent uses `support_help` and `support_report` in MCP.
 
-Keep the report reference. In **My reports** or through `support_my_reports`, check whether it is **Received**, **Accepted** or **Resolved**. The team reviews reports in **Support → Team inbox** and can turn an accepted report into a linked task.
+Keep the report reference. In **My reports** or through `support_my_reports`, check whether it is **Received** or **Accepted**. The support team reviews the original report in **PerkOS Admin → Runtime Support**. A support worker receives the approved title, summary and destination project, then creates and links the task in Runtime.
+
+In Admin, select the organization by its owner wallet and organization ID, then save the ID of its Runtime support project. Issue one Reporter key per person or reporting agent. Issue a separate Task worker key for the agent that creates board tasks. The worker's Runtime coordinator must be paired with permission to create tasks in the destination project. Set its `PERKOS_SUPPORT_KEY` in the MCP client's environment. Use `support_pending_tasks` to find approved handoffs and `support_create_task` with the handoff ID to create and link the task. Use the same handoff ID if the link needs to be retried.

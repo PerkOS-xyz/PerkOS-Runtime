@@ -10,7 +10,7 @@
 .support-page h2 { font-size: 1.15rem; }
 .support-heading { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
 .support-heading h2 { margin: 0 auto 0 0; }
-.support-form, .support-list, .support-key { margin-top: 1rem; }
+.support-form, .support-list { margin-top: 1rem; }
 .support-form fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
 .support-page label { display: grid; gap: .3rem; margin: .55rem 0; }
 .support-page label small { display: inline; }
@@ -29,7 +29,6 @@
 .support-list li { padding: .65rem 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .support-list li small { display: block; margin-top: .2rem; }
 .support-list summary { cursor: pointer; }
-.support-description { white-space: pre-wrap; }
 .support-page [aria-pressed='true'] { border-color: var(--accent-text); }
 .support-guide div { margin: 0 0 1rem; }
 .support-guide dt { font-weight: 600; }

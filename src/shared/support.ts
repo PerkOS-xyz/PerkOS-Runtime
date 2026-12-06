@@ -20,26 +20,6 @@ export interface SupportReceipt {
   status: 'Received' | 'Accepted' | 'Resolved'
 }
 
-export interface SupportReport extends SupportReceipt {
-  description: string
-  expected?: string
-  impact?: string
-  reporter: string
-  channel: 'app' | 'web' | 'mcp'
-  projectId?: string
-  task?: { id: string; code?: string }
-}
-
-export interface SupportReporter {
-  id: string
-  name: string
-}
-
-export interface SupportAccess {
-  reporters: SupportReporter[]
-  url?: string
-}
-
 export interface SupportSubmitter {
   submit(draft: SupportDraft): Promise<SupportReceipt>
   mine(): Promise<SupportReceipt[]>
@@ -49,11 +29,11 @@ const string = (maxLength: number) => ({ type: 'string', maxLength })
 export const supportGuide = {
   title: 'Report a bug or suggest an improvement',
   sections: [
-    { title: 'In Runtime', text: 'Open your user menu, choose Support, and select Bug or Improvement under New report.' },
+    { title: 'In Runtime', text: 'Open your user menu, choose Support, and enter your support key. Select Bug or Improvement under New report.' },
     { title: 'With an invitation', text: 'Open the support link provided by the team, enter your access key, and fill in the same form.' },
-    { title: 'From an agent', text: 'Use support_report in the MCP connection you already use with Runtime. For an invited connection, use the support endpoint and your access key.' },
+    { title: 'From an agent', text: 'Set PERKOS_SUPPORT_KEY for the Runtime coordinator and call support_report. With the support endpoint, configure the key as a bearer credential in the MCP client.' },
     { title: 'What to include', text: 'Give it a short title. Describe what happened or what would help. For a bug, include the steps and expected result. Add the impact if you know it. Keep passwords and private keys out of the report.' },
-    { title: 'Follow up', text: 'Keep the report reference. Check My reports or call support_my_reports. The team reviews submissions and can turn them into tasks. The receipt shows Received, Accepted, or Resolved.' },
+    { title: 'Follow up', text: 'Keep the report reference. Check My reports or call support_my_reports. Only your own receipts appear here. The support team reviews reports in Admin and can approve a separate task summary.' },
   ],
   mcpExample: {
     requestId: 'support-example-001', kind: 'bug', title: 'Blank task dialog',
@@ -89,6 +69,14 @@ export const supportTools: Array<{
   {
     name: 'support_my_reports',
     description: 'List the most recent reports submitted with this support credential and their status.',
+    inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
+  },
+]
+
+export const supportWorkerTools: typeof supportTools = [
+  {
+    name: 'support_pending_tasks',
+    description: 'List approved task summaries for the organization assigned to this support worker key.',
     inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
   },
 ]

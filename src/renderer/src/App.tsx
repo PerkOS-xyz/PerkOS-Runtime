@@ -1127,8 +1127,8 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
         : view === 'documentation'
         ? <DocumentationView key={documentationTopic} initialTopic={documentationTopic} onOpenSupport={() => navigate(() => setView('support'))} />
         : view === 'support'
-        ? <SupportView api={window.perkos.support} projects={projects} canTriage={!onDevice}
-          onOpenGuide={() => navigate(() => { setDocumentationTopic('support'); setView('documentation') })} onOpenTask={(projectId, taskId) => openNotice(projectId, [taskId])} />
+        ? <SupportView api={window.perkos.support}
+          onOpenGuide={() => navigate(() => { setDocumentationTopic('support'); setView('documentation') })} />
         : view === 'inbox'
         ? <InboxPage boards={boardStore} projects={projects} orgs={orgs} nodes={nodes} request={inboxRequest} updates={updateDecisions}
           onOpenTask={openNotice} onOpenConversation={openInboxConversation} />

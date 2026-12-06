@@ -25,7 +25,6 @@ import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_REACH_PART_MS } from '../shared/linked-timeout'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/board-events'
-import { Support } from './core/support'
 import { serveSupport, supportApiPath, supportMcpPath } from './support-http'
 import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LendingOffer, type LendingRequestView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { ROUTE_CLASS_LABELS } from '../shared/model-choice'
@@ -3119,11 +3118,8 @@ export class RemoteAccess {
     }
     const url = new URL(request.url ?? '/', 'http://local')
     if (url.pathname === supportApiPath || url.pathname === supportMcpPath) {
-      const db = this.ctx.get('db')
-      if (db === undefined) { response.writeHead(503).end(); return }
-      const support = new Support(db.database, (id, project) => this.ctx.projects.task(id, project))
       try {
-        await serveSupport(request, response, url.pathname, support, tls)
+        await serveSupport(request, response, url.pathname, tls)
       } catch {
         if (!response.headersSent) response.writeHead(500, { 'cache-control': 'no-store' })
         response.end()
