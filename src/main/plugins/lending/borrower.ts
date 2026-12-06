@@ -4,13 +4,14 @@ import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Service, type Context } from '@deepseek-ai/cordis'
-import type { LendingGrantView, LendingPatchPayload, Task } from '../../../shared/contract'
+import type { LendingGrant, LendingGrantView, LendingOutcome, LendingPatchPayload, SettledLendingReceipt, Task } from '../../../shared/contract'
 import { looksSecret } from '../../../shared/knowledge-scan'
 import { TASK_LEASE_RENEW_MS } from '../../../shared/routing'
 import { LendingGrants } from '../../core/lending-grant'
 import { readJson, writeJson } from '../../core/store'
 import { BorrowerAttempts, type BorrowerAttemptRecord, type BorrowerClaimAuthority } from './borrower-attempt'
 import { createLendingBundle, lendingCommitId, lendingGit, withLendingObjects } from './bundle'
+import { countersignLendingReceipt, lendingContentHash, lendingReceiptHash, lendingReceipts, sameLendingClaim, verifiedPatchReceipt } from './journal'
 import { normalizeLendingPatch } from './patch'
 
 const SEAT = 'lending:'
@@ -25,7 +26,7 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-type SavedAttempt = { record: BorrowerAttemptRecord; result?: LendingPatchPayload }
+type SavedAttempt = { record: BorrowerAttemptRecord; result?: LendingPatchPayload; bundleHash?: string }
 type Claim = NonNullable<ReturnType<BorrowerClaimAuthority['currentClaim']>>
 
 export class LendingBorrower extends Service {
@@ -33,10 +34,12 @@ export class LendingBorrower extends Service {
 
   private readonly attempts: BorrowerAttempts
   private readonly stop = new AbortController()
-  private readonly calls = new Map<string, AbortSignal>()
+  private readonly calls = new Map<string, { grantId: string; stop: AbortController; signal: AbortSignal }>()
   private readonly cancelling = new Set<string>()
   private readonly directory: string
   private readonly grants: LendingGrants
+  private readonly pendingOutcomes = new Map<string, { grant: LendingGrant; receipt: SettledLendingReceipt }>()
+  private readonly sendingOutcomes = new Set<string>()
 
   constructor(ctx: Context, private readonly options: {
     dataDir: string
@@ -47,15 +50,30 @@ export class LendingBorrower extends Service {
     this.grants = new LendingGrants(join(options.dataDir, 'lending-grants.json'), () => {})
     this.attempts = new BorrowerAttempts(async (method, args, signal) => {
       const grant = this.grant(borrowedSeatId(args.grantId))?.grant
-      // The fingerprint locates the link. borrowTask authenticates the full signed grant and both keys.
-      const fingerprint = grant && Buffer.from(grant.issuer, 'base64url').subarray(0, 8).toString('hex').toUpperCase().match(/.{4}/g)?.join('-')
-      const peers = this.ctx.nodes.list().filter(node => node.fingerprint === fingerprint && fingerprint !== undefined)
-      if (grant === undefined || peers.length !== 1) throw new Error('The lending computer is unavailable.')
+      if (grant === undefined) throw new Error('The lending grant is unavailable.')
       const signals = [this.stop.signal, AbortSignal.timeout(20_000)]
       if (signal !== undefined) signals.push(signal)
-      const run = method === 'lend.cancel' ? undefined : this.calls.get(args.taskId)
+      const run = method === 'lend.cancel' ? undefined : this.calls.get(args.taskId)?.signal
       if (run !== undefined) signals.push(run)
-      const response = await this.ctx.nodes.borrowTask(peers[0]!.id, grant, method, args, AbortSignal.any(signals))
+      const joined = AbortSignal.any(signals)
+      joined.throwIfAborted()
+      const { grantId, taskId, counter } = args
+      const ref = { grantId, taskId, counter }
+      const key = this.ctx.nodes.key
+      if (key !== undefined && 'text' in args && typeof args.text === 'string' && 'bundleHash' in args && typeof args.bundleHash === 'string') {
+        this.grants.recordTaskEvent(key, { kind: 'submitted', task: ref, textHash: lendingContentHash(args.text), bundleHash: args.bundleHash }, true)
+      }
+      const response = await this.ctx.nodes.borrowTask(this.lender(grant), grant, method, args, joined)
+      joined.throwIfAborted()
+      if (key !== undefined && response && 'state' in response && response.grantId === grantId
+        && response.taskId === taskId && response.counter === counter) {
+        if (response.state === 'running' || response.state === 'waiting for an answer') {
+          this.grants.recordTaskEvent(key, { kind: 'started', task: ref }, true)
+        }
+        for (const { id, kind } of response.questions ?? []) {
+          this.grants.recordTaskEvent(key, { kind, task: ref, questionId: id }, true)
+        }
+      }
       if (method === 'lend.status' && response && 'state' in response && response.state === 'done'
         && response.grantId === args.grantId && response.taskId === args.taskId && response.counter === args.counter) {
         const saved = this.latest(args.taskId)?.record
@@ -73,6 +91,20 @@ export class LendingBorrower extends Service {
         const saved = this.latest(ref.taskId)
         if (saved?.record.ref.counter !== ref.counter || saved.record.ref.grantId !== ref.grantId
           || this.match(ref.taskId, claim) === undefined) return false
+        const record = this.grant(borrowedSeatId(ref.grantId))
+        if (record === undefined || record.endedAt !== undefined) return false
+        const key = this.ctx.nodes.key
+        if (result.receipt !== undefined) {
+          const receipt = verifiedPatchReceipt(result.receipt, record.grant, ref, Buffer.from(result.patch, 'base64'))
+          if (saved.bundleHash !== undefined && saved.bundleHash !== receipt.bundleHash) {
+            throw new Error('The lending receipt does not match the submitted bundle.')
+          }
+          if (key === undefined) throw new Error('The lending journal signing key is unavailable.')
+          this.grants.recordTaskEvent(key, { kind: 'started', task: ref }, true)
+          this.grants.recordTaskEvent(key, { kind: 'finished', task: ref, tokens: receipt.tokens, minutes: receipt.minutes }, true)
+          this.grants.recordReceipt(key, receipt)
+        }
+        if (key !== undefined) this.grants.recordTaskEvent(key, { kind: 'delivered', task: ref }, true)
         this.save({ ...saved, result })
         return true
       },
@@ -85,17 +117,84 @@ export class LendingBorrower extends Service {
       const latest = (readJson(join(this.directory, file), []) as SavedAttempt[]).at(-1)?.record
       if (latest?.phase === 'cancel-pending') this.cancelling.add(latest.ref.taskId)
     }
+    for (const { direction, grant, endedAt } of this.grants.list()) {
+      if (direction !== 'borrowed' || endedAt !== undefined) continue
+      try {
+        for (const receipt of lendingReceipts(this.grants.journal(grant.id))) {
+          if ('outcome' in receipt) this.pendingOutcomes.set(lendingReceiptHash(receipt), { grant, receipt })
+        }
+      } catch (error) { this.report(grant.id, error) }
+    }
     const retry = () => {
       for (const id of this.cancelling) void this.cancel(id).catch(error => this.report(id, error))
+      for (const hash of this.pendingOutcomes.keys()) void this.sendOutcome(hash)
     }
     ctx.on('nodes/changed', retry)
+    ctx.on('lending/notice', (_seat, notice) => {
+      if (notice !== 'ended') return
+      for (const { grantId, stop } of this.calls.values()) {
+        if (this.grant(borrowedSeatId(grantId))?.endedAt !== undefined) stop.abort(new Error('The lending grant ended.'))
+      }
+    })
     ctx.effect(() => {
+      retry()
       const timer = setInterval(retry, TASK_LEASE_RENEW_MS).unref()
       return () => {
         clearInterval(timer)
         this.stop.abort()
       }
     })
+  }
+
+  private lender(grant: LendingGrant): string {
+    // The fingerprint locates the link. borrowTask authenticates the grant and both full keys.
+    const fingerprint = Buffer.from(grant.issuer, 'base64url').subarray(0, 8).toString('hex').toUpperCase().match(/.{4}/g)?.join('-')
+    const peers = this.ctx.nodes.list().filter(node => node.fingerprint === fingerprint && fingerprint !== undefined)
+    if (peers.length !== 1) throw new Error('The lending computer is unavailable.')
+    return peers[0]!.id
+  }
+
+  assertGrantActive(seatId: string | undefined): void {
+    const record = this.grant(seatId)
+    if (record === undefined || record.endedAt !== undefined) throw new Error('The lending grant ended.')
+  }
+
+  recordOutcome(task: Task, outcome: LendingOutcome): void {
+    const grantId = borrowedSeatGrant(task.agentId)
+    const saved = this.latest(task.id)?.record
+    if (grantId === undefined || saved?.ref.grantId !== grantId || saved.claim.runId !== task.attempt?.runId
+      || saved.claim.ownerNode !== task.ownerNode || saved.claim.counter !== task.ownerCounter
+      || task.ownerNode !== this.ctx.nodes.self().id) return
+    const record = this.grant(task.agentId)
+    if (record === undefined) return
+    const receipt = lendingReceipts(this.grants.journal(grantId)).find(each => sameLendingClaim(each, saved.ref))
+    if (receipt === undefined || 'outcome' in receipt) return
+    const key = this.ctx.nodes.key
+    if (key === undefined) throw new Error('The lending journal signing key is unavailable.')
+    const settled = countersignLendingReceipt(key, record.grant, receipt, outcome)
+    this.grants.recordReceipt(key, settled)
+    const hash = lendingReceiptHash(settled)
+    this.pendingOutcomes.set(hash, { grant: record.grant, receipt: settled })
+    void this.sendOutcome(hash)
+  }
+
+  private async sendOutcome(hash: string): Promise<void> {
+    const pending = this.pendingOutcomes.get(hash)
+    if (pending === undefined || this.stop.signal.aborted || this.sendingOutcomes.has(hash)) return
+    const { grant, receipt } = pending
+    if (this.grant(borrowedSeatId(grant.id))?.endedAt !== undefined) {
+      this.pendingOutcomes.delete(hash)
+      return
+    }
+    this.sendingOutcomes.add(hash)
+    try {
+      const signal = AbortSignal.any([this.stop.signal, AbortSignal.timeout(20_000)])
+      const { grantId, taskId, counter } = receipt
+      const reply = await this.ctx.nodes.borrowTask(this.lender(grant), grant, 'lend.outcome', { grantId, taskId, counter, receipt }, signal)
+      if (reply?.receiptHash !== hash) throw new Error('The lender acknowledged a different receipt.')
+      this.pendingOutcomes.delete(hash)
+    } catch (error) { this.report(receipt.taskId, error) }
+    finally { this.sendingOutcomes.delete(hash) }
   }
 
   grant(seatId: string | undefined): LendingGrantView | undefined {
@@ -147,6 +246,7 @@ export class LendingBorrower extends Service {
     history[counter] = {
       record: record.phase === 'submitting' ? record : { ...record, body: { text: '', acceptance: '', files: [] } },
       result: result ?? previous?.result,
+      bundleHash: 'bundleHash' in record.body ? record.body.bundleHash : previous?.bundleHash,
     }
     writeJson(this.file(taskId), history)
   }
@@ -155,7 +255,8 @@ export class LendingBorrower extends Service {
     const history = this.history(id)
     const saved = history.at(-1)
     if (saved?.record.claim.runId !== runId || saved.result === undefined) return
-    history[history.length - 1] = { record: saved.record }
+    const { result: _patch, ...kept } = saved
+    history[history.length - 1] = kept
     writeJson(this.file(id), history)
   }
 
@@ -183,9 +284,11 @@ export class LendingBorrower extends Service {
     const previous = this.latest(task.id)?.record
     const resume = previous?.claim.runId === claim.runId
     const record = resume ? this.grant(task.agentId) : this.available(task.agentId!)
-    if (record === undefined) throw new Error('The lending grant is unavailable.')
+    if (record === undefined || record.endedAt !== undefined) throw new Error('The lending grant is unavailable.')
     const { grant } = record
-    this.calls.set(task.id, signal)
+    const stop = new AbortController()
+    signal = AbortSignal.any([signal, stop.signal])
+    this.calls.set(task.id, { grantId: grant.id, stop, signal })
     try {
       let state
       if (!resume) {
@@ -196,11 +299,12 @@ export class LendingBorrower extends Service {
         if (text.length > 32_000 || acceptance.length > 16_000 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text + acceptance)) {
           throw new Error('The task brief exceeds the lending desk’s text limits.')
         }
-        if (looksSecret(text + '\n' + acceptance)) throw new Error('The lending task brief contains a secret.')
+        const notes = task.feedback?.slice(0, 4000)
+        if (looksSecret([text, acceptance, notes].join('\n'))) throw new Error('The lending task brief contains a secret.')
         const bundle = await createLendingBundle(repository, base, grant.limits.maxBundleBytes)
         signal.throwIfAborted()
         if (this.match(task.id, claim) === undefined) return
-        state = await this.attempts.start(grant.id, task.id, { text, acceptance,
+        state = await this.attempts.start(grant.id, task.id, { text, acceptance, ...(notes ? { notes } : {}),
           bundleHash: bundle.bundleHash, bundleBytes: bundle.bundleBytes, bundle: bundle.bytes.toString('base64') }).catch(error => {
           this.report(task.id, error)
           return undefined
@@ -215,8 +319,11 @@ export class LendingBorrower extends Service {
           const payload = saved.result
           if (payload.unfinished) throw new Error('The lender returned an unfinished patch.')
           const bytes = Buffer.from(payload.patch, 'base64')
+          if (payload.receipt !== undefined) verifiedPatchReceipt(payload.receipt, grant, saved.record.ref, bytes)
           if (bytes.length === 0) return bytes
           const normalized = await normalizeLendingPatch(repository, base, bytes, grant.limits.maxPatchBytes)
+          signal.throwIfAborted()
+          this.assertGrantActive(task.agentId)
           if (normalized.state === 'held') throw new Error(normalized.reason)
           return normalized.patch
         }
@@ -230,13 +337,14 @@ export class LendingBorrower extends Service {
           return undefined
         })
       }
+      stop.signal.throwIfAborted()
     } finally {
       this.calls.delete(task.id)
     }
   }
 
   private report(id: string, error: unknown): void {
-    if (!this.stop.signal.aborted && this.calls.get(id)?.aborted !== true) {
+    if (!this.stop.signal.aborted && this.calls.get(id)?.signal.aborted !== true) {
       this.ctx.get('log')?.error('work.step', 'lending task poll', error, { taskId: id, expected: true })
     }
   }

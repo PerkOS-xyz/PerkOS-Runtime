@@ -102,6 +102,7 @@ import { readJson, writeJson } from './store'
 import { taskSavedFileMatches, taskWriteFile } from './task-files'
 import { MAX_REVIEW_VALUE, MAX_VALUE, TASK_OWNERSHIP } from './oplog'
 import { applyBorrowedPatch, BorrowedCheckoutChanged, borrowedSeatId, isBorrowedSeat, type LendingBorrower } from '../plugins/lending/borrower'
+import type { LendingOutcome } from '../../shared/contract'
 import type { ErrorCode } from '../../shared/error-codes'
 
 export { builderCapacity }
@@ -3200,6 +3201,7 @@ export class Work extends Service {
     const borrower = this.ctx.get('lendingBorrower')
     const claim = borrower?.claim(task)
     if (!borrower || !claim || !borrower.match(task.id, claim)) return false
+    this.recordBorrowedOutcome(task, 'rejected')
     const scope = projectScope(task.projectId)
     this.ctx.oplog.transaction(() => {
       const written = this.ctx.oplog.write(scope, TASK, task.id, {
@@ -3215,6 +3217,12 @@ export class Work extends Service {
     this.stopLostTask(task.id)
     void borrower.cancel(task.id).catch(this.caught('work.step', 'cancel borrowed task', undefined, { taskId: task.id }))
     return true
+  }
+
+  recordBorrowedOutcome(task: Task, outcome: LendingOutcome): void {
+    if (!isBorrowedSeat(task.agentId)) return
+    try { this.ctx.get('lendingBorrower')?.recordOutcome(task, outcome) }
+    catch (error) { this.caught('work.step', 'record lending outcome', undefined, { taskId: task.id })(error) }
   }
 
   private logStartRefused(taskId: string, error: unknown, by?: Initiator): void {
@@ -3744,7 +3752,11 @@ export class Work extends Service {
       const editing = this.finishTaskEditing(taskId)
       if (editing) await editing
       previousNotice = this.ctx.projects.task(taskId)?.reviewNotice
-      return await this.ship(taskId, reviewer, by)
+      const shipped = await this.ship(taskId, reviewer, by)
+      if (task?.status === 'Review' && (shipped.dispatchState === 'awaiting_merge' || shipped.status === 'Done')) {
+        this.recordBorrowedOutcome(task, shipped.completion?.kind === 'closed-without-merge' ? 'rejected' : 'accepted')
+      }
+      return shipped
     } catch (error) {
       if (error instanceof PullRequestPublishError && !this.gone()) {
         const task = this.ctx.projects.task(taskId)
@@ -7388,6 +7400,7 @@ export class Work extends Service {
     if (workflow && previous.status === 'Review') {
       this.ctx.projects.recordWorkflowDecision(taskId, { ...patch, status: 'Backlog' }, from)
     } else this.ctx.projects.record(taskId, borrowedReview ? { ...patch, status: 'Backlog', agentId: null, agentName: null } : patch, from)
+    if (borrowedReview) this.recordBorrowedOutcome(previous, 'sent back')
     const task = this.ctx.projects.task(taskId)!
     if (by !== 'sparky') this.ctx.get('coordinator')?.proposeRule(task)
     // Retire the old request so a later approval can prepare a fresh card, even for the same head.
@@ -7966,6 +7979,7 @@ export class Work extends Service {
       signal.throwIfAborted()
       const latest = borrower.match(id, claim)
       if (!latest || this.ctx.projects.project(projectId)?.folder !== repository) throw new Error('The borrowed task or its project folder changed.')
+      borrower.assertGrantActive(latest.agentId)
       return latest
     }
     let checkout: Awaited<ReturnType<typeof worktreeAdd>> | undefined
@@ -8009,7 +8023,9 @@ export class Work extends Service {
       })
     } catch (error) {
       checkoutChanged = error instanceof BorrowedCheckoutChanged
-      if (!signal.aborted && borrower.match(id, claim)) {
+      const rejected = borrower.match(id, claim)
+      if (!signal.aborted && rejected) {
+        this.recordBorrowedOutcome(rejected, 'rejected')
         this.ctx.projects.recordBuild(id, { status: 'Backlog', dispatchState: 'held', diffStart: null,
           waitNotice: null, error: error instanceof Error ? error.message : String(error) })
       }

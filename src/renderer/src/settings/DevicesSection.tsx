@@ -2,12 +2,13 @@ import { NodeFingerprint } from '../nodes/NodeFingerprint'
 import { encryptionLine } from '../nodes/nodeLine'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { useEffect, useState } from 'react'
-import { LENDING_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LendingGrantDraft, type LendingGrantView, type LendingRequestView, type LendingSeatView, type RemoteStatus } from '../../../shared/contract'
+import { LENDING_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LendingAudit, type LendingGrantDraft, type LendingGrantView, type LendingRequestView, type LendingSeatView, type RemoteStatus } from '../../../shared/contract'
 import { ROUTE_CLASS_LABELS } from '../../../shared/model-choice'
 import { ConnectAgent } from './ConnectAgent'
 import { InviteComputer } from './InviteComputer'
 import { usePairingQr } from './usePairingQr'
 import { LinkPermissionRow } from './LinkPermissionRow'
+import { useOnDevice } from '../remote/device'
 
 function ago(at: number | undefined): string {
   if (at === undefined) return 'never connected'
@@ -39,6 +40,31 @@ function fingerprintWords(fingerprint: string): string {
   }).join(' · ')
 }
 
+function GrantAudit({ grantId }: { grantId: string }) {
+  const [audit, setAudit] = useState<LendingAudit>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string>()
+  const remote = window.perkos.remote
+  const run = async (action: () => Promise<unknown>) => {
+    setBusy(true)
+    setError(undefined)
+    try { await action() }
+    catch (failure) { setError(failure instanceof Error ? failure.message : String(failure)) }
+    finally { setBusy(false) }
+  }
+  const load = () => run(async () => setAudit(await remote.lendingAudit(grantId)))
+
+  return <details onToggle={event => { if (event.currentTarget.open) void load() }}>
+    <summary>Lending audit trail</summary>
+    {audit?.journal.entries.length === 0 && <p>No signed activity has been recorded.</p>}
+    {audit !== undefined && audit.journal.entries.length > 0 && <textarea aria-label="Verified lending audit trail"
+      readOnly rows={12} value={JSON.stringify(audit, null, 2)} />}
+    <button type="button" className="ghost" disabled={busy} onClick={() => { void load() }}>Refresh trail</button>
+    <button type="button" className="ghost" disabled={busy} onClick={() => { void run(() => remote.exportLendingAudit(grantId)) }}>Export trail</button>
+    {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+  </details>
+}
+
 function LendingGrants({ devices, grants, requests, origin, executionUnavailable }: {
   devices: DeviceView[]; grants: LendingGrantView[]; requests: LendingRequestView[]; origin?: string; executionUnavailable?: string
 }) {
@@ -47,6 +73,7 @@ function LendingGrants({ devices, grants, requests, origin, executionUnavailable
   const [seatId, setSeatId] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
+  const onDevice = useOnDevice()
   const remote = window.perkos.remote
   const borrowers = devices.filter(device => device.computer && device.fingerprint !== undefined
     && device.problem === undefined && device.permission?.endedAt === undefined
@@ -99,6 +126,7 @@ function LendingGrants({ devices, grants, requests, origin, executionUnavailable
               <p>{peerName} <code>{fingerprintWords(lent ? holder : issuer)}</code></p>
               <textarea aria-label="Signed lending grant JSON" readOnly rows={12} value={JSON.stringify(grant, null, 2)} />
             </details>
+            {!onDevice && <GrantAudit grantId={grant.id} />}
           </div>
           {lent && endedAt === undefined && !expired && <button type="button" className="ghost" disabled={busy}
             onClick={() => { void run(() => remote.endLendingGrant(grant.id)) }}>End grant</button>}

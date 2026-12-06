@@ -26,6 +26,7 @@ declare global {
 import type { ProposedReviewer } from './propose-reviewer'
 import type { LogQuery, LogPage, LogResults } from './logs'
 import type { BoardDelta, BoardSnapshot } from './board-events'
+import type { PublicJwk } from './key'
 import type { AgentAvatar } from './avatars'
 import type { Asking } from './initiator'
 import type { NoticePrefs } from './notice-prefs'
@@ -1815,13 +1816,46 @@ export interface LendingTaskRef {
 export type LendingBundlePayload = { bundleHash: string; bundleBytes: number; bundle: string }
 export type LendingSubmission = LendingTaskRef & { text: string; acceptance: string; notes?: string } &
   (LendingBundlePayload | Omit<LendingBundlePayload, 'bundle'> | { files: string[] })
-export type LendingPatchPayload = { patch: string; unfinished: boolean }
+export type LendingOutcome = 'accepted' | 'sent back' | 'rejected'
+export type LendingReceipt = LendingTaskRef & {
+  bundleHash: string
+  patchHash: string
+  tokens: number
+  minutes: number
+  modelRoute: string
+  startedAt: number
+  endedAt: number
+  deletion: 'sandbox and bundle deleted'
+  signature: string
+}
+export type SettledLendingReceipt = LendingReceipt & { outcome: LendingOutcome; countersignature: string }
+export type LendingPatchPayload = { patch: string; unfinished: boolean; receipt?: LendingReceipt }
+
+export type LendingTaskJournalEvent =
+  | { kind: 'submitted'; task: LendingTaskRef; textHash: string; bundleHash: string }
+  | { kind: 'started' | 'delivered'; task: LendingTaskRef }
+  | { kind: 'asked' | 'answered'; task: LendingTaskRef; questionId: string }
+  | { kind: 'finished'; task: LendingTaskRef; tokens: number; minutes: number }
+
+export type LendingJournalEvent =
+  | { kind: 'issued' | 'changed'; usage: LendingUsage }
+  | { kind: 'ended'; endedAt: number }
+  | LendingTaskJournalEvent
+  | { kind: 'receipt'; receipt: LendingReceipt }
+  | { kind: LendingOutcome; receipt: SettledLendingReceipt }
+
+export type LendingJournalEntry = {
+  grantId: string; author: string; at: number; previous: string | null; event: LendingJournalEvent; signature: string
+}
+export type LendingJournal = { entries: LendingJournalEntry[]; head: string | null }
+export type LendingAudit = { grant: LendingGrant; issuerKey: PublicJwk; journal: LendingJournal; receiptHashes: string[] }
 
 export const LENDING_TASK_STATES = ['queued', 'running', 'waiting for an answer', 'done', 'failed', 'cancelled', 'rejected'] as const
 export type LendingTaskState = typeof LENDING_TASK_STATES[number]
-export type LendingTaskStatus = LendingTaskRef & { state: LendingTaskState; renewedAt?: number }
+export type LendingQuestionEvent = { id: string; kind: 'asked' | 'answered' }
+export type LendingTaskStatus = LendingTaskRef & { state: LendingTaskState; renewedAt?: number; questions?: LendingQuestionEvent[] }
 export type LendingQuestion = { id: string; text: string }
-export type LendingTaskEvent = { state: LendingTaskState; at: number }
+export type LendingTaskEvent = { state: LendingTaskState; at: number; question?: LendingQuestionEvent }
 
 export interface LendingDeskCalls {
   'lend.offer': { args: { invitation: string }; result: LendingOffer }
@@ -1833,6 +1867,7 @@ export interface LendingDeskCalls {
   'lend.answer': { args: LendingTaskRef & { questionId: string; text: string }; result: LendingTaskStatus }
   'lend.cancel': { args: LendingTaskRef; result: LendingTaskStatus }
   'lend.result': { args: LendingTaskRef; result: LendingPatchPayload | null }
+  'lend.outcome': { args: LendingTaskRef & { receipt: SettledLendingReceipt }; result: { receiptHash: string } }
   'lend.end': { args: { grantId: string; keepMemory?: boolean }; result: { ended: true } }
 }
 
@@ -2686,6 +2721,8 @@ export interface PerkosApi {
     status(): Promise<RemoteStatus>
     lendingSeats(): Promise<LendingSeatView[]>
     lendingNotes(): Promise<LendingNoteOption[]>
+    lendingAudit(grantId: string): Promise<LendingAudit>
+    exportLendingAudit(grantId: string): Promise<boolean>
     saveLendingSeat(id: string | undefined, draft: LendingSeatDraft): Promise<void>
     inviteForLending(address: string, offer?: LendingOfferDraft): Promise<void>
     issueLendingGrant(deviceId: string, draft: LendingGrantDraft): Promise<void>
