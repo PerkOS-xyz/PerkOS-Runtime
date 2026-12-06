@@ -2096,7 +2096,7 @@ export class RemoteAccess {
       if (certificate !== undefined) {
         for (const host of secureHosts) {
           try {
-            const secure = createHttpsServer({ ...certificate, minVersion: 'TLSv1.2' }, handle)
+            const secure = createHttpsServer({ ...certificate, minVersion: 'TLSv1.3' }, handle)
             secure.on('connection', socket => {
               this.tlsConnections.add(socket)
               socket.once('close', () => this.tlsConnections.delete(socket))

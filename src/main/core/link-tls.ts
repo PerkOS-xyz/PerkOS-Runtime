@@ -35,7 +35,7 @@ export class PinnedLinkAgent extends Agent {
   override createConnection(options: Parameters<Agent['createConnection']>[0], callback?: Parameters<Agent['createConnection']>[1]): undefined {
     if (callback === undefined) throw new Error('Pinned TLS requires an asynchronous connection.')
     const socket = connect({ host: options.host ?? undefined, port: Number(options.port),
-      servername: options.servername, minVersion: 'TLSv1.2', rejectUnauthorized: false })
+      servername: options.servername, minVersion: 'TLSv1.3', rejectUnauthorized: false })
     const fail = (error: Error): void => {
       clearTimeout(timeout)
       callback(error, socket)
