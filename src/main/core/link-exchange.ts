@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, createHash, createPublicKey, diffieHellman, generateKeyPairSync, hkdfSync, randomBytes, timingSafeEqual } from 'node:crypto'
+import { X25519, X25519_JWK_CURVE, isCurveShare } from './crypto-policy'
 import { KEY_CHANGED, publicJwk, signedBy, thumbprintOf, type NodeKey } from './node-key'
 import { nodeFingerprint } from '../../shared/key'
 import { validTlsPort } from './link-tls'
@@ -16,7 +17,7 @@ export function sameSecret(expected: string, received: unknown): boolean {
 }
 
 function ephemeral() {
-  const { privateKey, publicKey } = generateKeyPairSync('x25519')
+  const { privateKey, publicKey } = generateKeyPairSync(X25519)
   return { privateKey, share: publicKey.export({ format: 'jwk' }).x! }
 }
 
@@ -26,8 +27,8 @@ export class LinkChannel {
   private readonly key: Buffer
 
   constructor(own: ReturnType<typeof ephemeral>, peer: unknown, transcript: unknown) {
-    if (typeof peer !== 'string' || !/^[\w-]{43}$/.test(peer)) throw new Error(invalid)
-    const publicKey = createPublicKey({ key: { kty: 'OKP', crv: 'X25519', x: peer }, format: 'jwk' })
+    if (!isCurveShare(peer)) throw new Error(invalid)
+    const publicKey = createPublicKey({ key: { kty: 'OKP', crv: X25519_JWK_CURVE, x: peer }, format: 'jwk' })
     const shared = diffieHellman({ privateKey: own.privateKey, publicKey })
     const material = Buffer.from(hkdfSync('sha256', shared, Buffer.from(digest(transcript)), Buffer.from(PROOF), 68))
     this.key = material.subarray(0, 32)

@@ -7,6 +7,7 @@
  * the person's Tailscale network). Managing remote access itself stays on
  * this computer.
  */
+import { LEGACY_PROOF_MAX_CHARS } from './core/crypto-policy'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
@@ -3161,7 +3162,7 @@ export class RemoteAccess {
   private receiveLinkEnd(request: IncomingMessage, response: ServerResponse): void {
     const grant = request.headers[LINK_GRANT]
     const proof = request.headers[LINK_ENDED]
-    if (typeof grant !== 'string' || !/^[0-9a-f]{64}$/.test(grant) || typeof proof !== 'string' || proof.length > 4096) {
+    if (typeof grant !== 'string' || !/^[0-9a-f]{64}$/.test(grant) || typeof proof !== 'string' || proof.length > LEGACY_PROOF_MAX_CHARS) {
       response.writeHead(400).end()
       return
     }

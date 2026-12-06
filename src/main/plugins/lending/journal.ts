@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import type { LendingGrant, LendingJournal, LendingJournalEntry, LendingJournalEvent, LendingOutcome, LendingReceipt, LendingTaskRef, SettledLendingReceipt } from '../../../shared/contract'
+import { LEGACY_PROOF_MAX_CHARS } from '../../core/crypto-policy'
 import { proofKey, signedBy, thumbprintOf, type NodeKey } from '../../core/node-key'
 
 export type { LendingJournal, LendingJournalEvent, LendingReceipt, LendingTaskJournalEvent, SettledLendingReceipt } from '../../../shared/contract'
@@ -29,7 +30,7 @@ function digest(value: object): string {
 }
 
 function verifies(value: object, proof: unknown, author: string, type: string): boolean {
-  if (typeof proof !== 'string' || proof.length > 4096
+  if (typeof proof !== 'string' || proof.length > LEGACY_PROOF_MAX_CHARS
     || proof.split('.').some(part => Buffer.from(part, 'base64url').toString('base64url') !== part)) return false
   const key = proofKey(proof)
   return key !== undefined && thumbprintOf(key) === author && signedBy(proof, key, type)?.digest === digest(value)

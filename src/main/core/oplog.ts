@@ -14,6 +14,7 @@
  * one (the later clock, then the larger node id), so nodes agree while the
  * person decides. A later write that saw the current value settles it.
  */
+import { LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { accessSync, constants, statfsSync, statSync } from 'node:fs'
@@ -1604,7 +1605,7 @@ export class OpLog {
     if (!isName(raw['entity']) || !isName(raw['entityId']) || !isName(raw['field']) || typeof raw['at'] !== 'string' || raw['at'].length > 64) return undefined
     if (raw['base'] !== null && !isName(raw['base'])) return undefined
     const signature = raw['signature']
-    if (signature !== undefined && (typeof signature !== 'string' || signature.length === 0 || signature.length > 4096)) return undefined
+    if (signature !== undefined && (typeof signature !== 'string' || signature.length === 0 || signature.length > LEGACY_PROOF_MAX_CHARS)) return undefined
     if (!('value' in raw) || raw['value'] === undefined) return undefined
     const json = JSON.stringify(raw['value']) as string | undefined
     if (json === undefined || json.length > valueLimit(raw['entity'], raw['field'])) return undefined

@@ -1,3 +1,4 @@
+import { LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
@@ -115,7 +116,7 @@ export function signLendingGrant(key: NodeKey, holder: PublicJwk, value: unknown
 
 export function verifiesLendingGrant(value: unknown, key: PublicJwk): value is LendingGrant {
   const { signature, ...body } = fields(value)
-  if (typeof signature !== 'string' || signature.length > 4096
+  if (typeof signature !== 'string' || signature.length > LEGACY_PROOF_MAX_CHARS
     || signature.split('.').some(part => Buffer.from(part, 'base64url').toString('base64url') !== part)) return false
   const { id, issuedAt, issuer, holder } = body
   if (typeof id !== 'string' || !/^[\da-f-]{36}$/.test(id) || typeof issuedAt !== 'number'
