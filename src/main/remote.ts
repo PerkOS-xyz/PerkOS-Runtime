@@ -35,7 +35,7 @@ import { PRIVATE_SCOPE_SYNC_VERSION, PRIVATE_SYNC_REQUIRES_TLS, privateSyncAcces
 import { receiveRecoveryCall, recoveryCall, type RecoveryOperation, type RecoveryPeer } from './core/knowledge-recovery'
 import { knowledgeRelayCodec, knowledgeRelayMethod, type KnowledgeRelayPeer } from './core/knowledge-sync'
 import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, encryptionPublicJwk, nodeEncryptionKey, offeredEncryptionKey, proofKey, renewedLinkKey, takeEncryptionKey, publicJwk, type PublicJwk, signedBy, type SealedNodeFrame, thumbprintOf } from './core/node-key'
-import { encryptedPort, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
+import { encryptedPort, linkTlsDetails, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
 import { LENDING_GRANTS_HEADER, lendingDraft, LendingGrants, lendingSandboxLimits } from './core/lending-grant'
@@ -2074,7 +2074,7 @@ export class RemoteAccess {
           const lendingGrants = request.headers[LENDING_GRANTS_HEADER] === '1'
           this.sockets.handleUpgrade(request, socket, head, client => {
             if (tls && key !== undefined && request.headers[LINK_RENEW_HEADER] === LINK_RENEW_VERSION) (client as WatchedSocket).renewable = true
-            this.connect(client, deviceId, key, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake, eventChunks, boardResume, lendingGrants, tls, request.socket.remoteAddress)
+            this.connect(client, deviceId, key, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake, eventChunks, boardResume, lendingGrants, tls, request.socket)
           })
         })
         await new Promise<void>((done, fail) => {
@@ -2415,7 +2415,8 @@ export class RemoteAccess {
       ...(unsigned ? { encryptionKeyUnsigned: true as const } : { encryptionKeySigned: true as const }) } : each))
   }
 
-  private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, eventChunks: boolean, boardResume: boolean, lendingGrants: boolean, tls: boolean, address?: string): void {
+  private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, eventChunks: boolean, boardResume: boolean, lendingGrants: boolean, tls: boolean, socket?: Socket): void {
+    const address = socket?.remoteAddress
     const bootstrapStarted = performance.now()
     const watched = client as WatchedSocket
     watched.deviceId = deviceId
@@ -2668,7 +2669,7 @@ export class RemoteAccess {
         startBoards(undefined, resumeTimer !== undefined)
       })
     }
-    const journal = peer === undefined ? undefined : new PeerLinkJournal(this.ctx.get('log'), peer, 'incoming')
+    const journal = peer === undefined ? undefined : new PeerLinkJournal(this.ctx.get('log'), peer, 'incoming', linkTlsDetails(socket))
     const startedAt = Date.now()
     const started = performance.now()
     let handshakeTimer: NodeJS.Timeout | undefined

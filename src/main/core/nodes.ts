@@ -1960,8 +1960,8 @@ export class Nodes extends Service {
         this.deliverTaskCalls(nodeId)
       },
       disconnected: reason => journal?.disconnect(reason),
-      state: (open, encrypted) => {
-        if (open) journal = new PeerLinkJournal(this.ctx.get('log'), nodeId, 'outgoing')
+      state: (open, encrypted, tls) => {
+        if (open) journal = new PeerLinkJournal(this.ctx.get('log'), nodeId, 'outgoing', tls)
         else {
           const share = this.shares.get(nodeId)
           if (share !== undefined) delete share.builderLimitEditable

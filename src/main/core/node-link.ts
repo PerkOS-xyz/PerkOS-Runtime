@@ -21,7 +21,7 @@ import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, type LinkEnd, typ
 import { timed } from './perf'
 import { readJson, writeJson } from './store'
 import { MAIN_TEST_CALL, MAIN_TEST_RUN_MS } from './main-test-call'
-import { discoverTls, PinnedLinkAgent, tlsAddress, WrongComputer } from './link-tls'
+import { discoverTls, linkTlsDetails, PinnedLinkAgent, tlsAddress, WrongComputer, type LinkTlsDetails } from './link-tls'
 
 /** The other computer ticks every 10 s; this long without a word means the socket died. */
 const SILENCE_MS = 25_000
@@ -41,7 +41,7 @@ export type BorrowedTaskCall = 'lend.submit' | 'lend.status' | 'lend.result' | '
 
 export interface LinkEvents {
   /** The link opened or closed. */
-  state(open: boolean, encrypted?: boolean): void
+  state(open: boolean, encrypted?: boolean, tls?: LinkTlsDetails): void
   connected?(handshake?: LinkHandshake): void
   disconnected?(reason: LinkEnd): void
   permissionEnded?(at: number | null): void
@@ -520,6 +520,8 @@ export class NodeLink {
       socket.terminate()
       end()
     }
+    let tls: LinkTlsDetails | undefined
+    socket.once('upgrade', response => { tls = linkTlsDetails(response.socket) })
     socket.on('open', () => {
       if (key !== undefined) this.options.learnKey?.(key)
       if (learnedPort !== undefined) this.options.requireTls?.(learnedPort)
@@ -527,7 +529,7 @@ export class NodeLink {
       handshakeTimer = setTimeout(() => connected(), 5_000).unref()
       this.heard = performance.now()
       this.attempt = 0
-      this.on.state(true, agent !== undefined)
+      this.on.state(true, agent !== undefined, tls)
     })
     let chunks: string[] = []
     let chunkChars = 0

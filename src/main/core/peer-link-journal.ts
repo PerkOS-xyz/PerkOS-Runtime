@@ -1,4 +1,5 @@
 import type { Log } from './log'
+import type { LinkTlsDetails } from './link-tls'
 
 export const PEER_LINK_HEADER = 'x-perkos-peer-link'
 export const BOARD_RESUME_HEADER = 'x-perkos-board-resume'
@@ -30,12 +31,13 @@ export class PeerLinkJournal {
     private readonly log: Log | undefined,
     private readonly peerNodeId: string,
     private readonly direction: 'incoming' | 'outgoing',
+    private readonly tls: LinkTlsDetails = { protocol: null, group: null },
   ) {}
 
   connect({ version, rttMs, clockOffsetMs }: LinkHandshake = { version: null, rttMs: null, clockOffsetMs: null }): void {
     if (this.connected) return
     this.connected = true
-    this.log?.write('info', 'node.online', { data: { peerNodeId: this.peerNodeId, direction: this.direction, version, rttMs, clockOffsetMs } })
+    this.log?.write('info', 'node.online', { data: { peerNodeId: this.peerNodeId, direction: this.direction, version, rttMs, clockOffsetMs, ...this.tls } })
   }
 
   disconnect(reason: LinkEnd): void {
