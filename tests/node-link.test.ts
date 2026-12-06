@@ -408,6 +408,23 @@ describe('linking two owned computers through the one that already reaches both'
     return made
   }
 
+  it('records the negotiated TLS protocol and hybrid group for an encrypted node link', async () => {
+    const client = await computer()
+    const host = await computer(true)
+    await linkComputers(client.ctx.nodes, host.remote!)
+
+    await vi.waitFor(async () => {
+      const outgoing = await client.ctx.log.query({ eventPrefix: 'node.online' })
+      expect(outgoing.entries).toContainEqual(expect.objectContaining({
+        data: expect.objectContaining({ direction: 'outgoing', protocol: 'TLSv1.3', group: 'X25519MLKEM768' }),
+      }))
+      const incoming = await host.ctx.log.query({ eventPrefix: 'node.online' })
+      expect(incoming.entries).toContainEqual(expect.objectContaining({
+        data: expect.objectContaining({ direction: 'incoming', protocol: 'TLSv1.3', group: null }),
+      }))
+    })
+  })
+
   it('renews the token and a key signed by its old key, then reconnects and refuses the old token', async () => {
     const client = await computer()
     const host = await computer(true)

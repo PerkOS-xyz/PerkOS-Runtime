@@ -1,12 +1,28 @@
 import { X509Certificate, randomBytes } from 'node:crypto'
 import { Agent, request } from 'node:https'
-import { connect } from 'node:tls'
+import type { Socket } from 'node:net'
+import { connect, TLSSocket } from 'node:tls'
 import { nodeFingerprint } from '../../shared/key'
 import { publicJwk, signedBy, thumbprintOf, type PublicJwk } from './node-key'
 
 export const TLS_DISCOVERY = '/link/tls'
 export const TLS_PROOF = 'perkos-link-tls+jwt'
 export const WRONG_COMPUTER = 'This is not the computer you linked'
+
+export interface LinkTlsDetails {
+  protocol: string | null
+  group: string | null
+}
+
+/** Node reports the negotiated group on the client socket. */
+export function linkTlsDetails(socket: Socket | undefined): LinkTlsDetails {
+  if (!(socket instanceof TLSSocket)) return { protocol: null, group: null }
+  const key = socket.getEphemeralKeyInfo()
+  return {
+    protocol: socket.getProtocol(),
+    group: key !== null && 'name' in key && typeof key.name === 'string' ? key.name : null,
+  }
+}
 
 export class WrongComputer extends Error {
   constructor(readonly shown?: PublicJwk) { super(WRONG_COMPUTER) }
