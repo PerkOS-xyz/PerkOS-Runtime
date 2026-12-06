@@ -1,12 +1,29 @@
 import { X509Certificate, randomBytes } from 'node:crypto'
 import { Agent, request } from 'node:https'
-import { connect } from 'node:tls'
+import type { Socket } from 'node:net'
+import { connect, TLSSocket } from 'node:tls'
 import { nodeFingerprint } from '../../shared/key'
+import { plainNodeLinksAllowed } from './link-retirement'
 import { publicJwk, signedBy, thumbprintOf, type PublicJwk } from './node-key'
 
 export const TLS_DISCOVERY = '/link/tls'
 export const TLS_PROOF = 'perkos-link-tls+jwt'
 export const WRONG_COMPUTER = 'This is not the computer you linked'
+
+export interface LinkTlsDetails {
+  protocol: string | null
+  group: string | null
+}
+
+/** Node reports the negotiated group on the client socket. */
+export function linkTlsDetails(socket: Socket | undefined): LinkTlsDetails {
+  if (!(socket instanceof TLSSocket)) return { protocol: null, group: null }
+  const key = socket.getEphemeralKeyInfo()
+  return {
+    protocol: socket.getProtocol(),
+    group: key !== null && 'name' in key && typeof key.name === 'string' ? key.name : null,
+  }
+}
 
 export class WrongComputer extends Error {
   constructor(readonly shown?: PublicJwk) { super(WRONG_COMPUTER) }
@@ -19,7 +36,7 @@ export class PinnedLinkAgent extends Agent {
   override createConnection(options: Parameters<Agent['createConnection']>[0], callback?: Parameters<Agent['createConnection']>[1]): undefined {
     if (callback === undefined) throw new Error('Pinned TLS requires an asynchronous connection.')
     const socket = connect({ host: options.host ?? undefined, port: Number(options.port),
-      servername: options.servername, minVersion: 'TLSv1.2', rejectUnauthorized: false })
+      servername: options.servername, minVersion: 'TLSv1.3', rejectUnauthorized: false })
     const fail = (error: Error): void => {
       clearTimeout(timeout)
       callback(error, socket)
@@ -76,7 +93,7 @@ export async function discoverTls(base: string, expected: PublicJwk): Promise<nu
   const page = new URL(TLS_DISCOVERY, base)
   page.searchParams.set('nonce', nonce)
   const secure = (): Promise<Response> => pinnedPost(new URL(page.pathname + page.search, encryptedAddress(base)), new PinnedLinkAgent(expected), {})
-  const answer = page.protocol === 'https:' ? await secure()
+  const answer = page.protocol === 'https:' || !plainNodeLinksAllowed() ? await secure()
     : await fetch(page, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15_000) }).catch(secure)
   if (answer.status === 405) return undefined
   if (!answer.ok) throw new Error('Could not discover the encrypted link port.')
@@ -90,9 +107,11 @@ export async function discoverTls(base: string, expected: PublicJwk): Promise<nu
 
 /** Send a small JSON request over a pinned connection, with no redirects. */
 export function pinnedPost(url: URL, agent: PinnedLinkAgent, headers: Record<string, string>, body?: string,
-  timeout = 15_000, maxResponseBytes = 256 * 1024): Promise<Response> {
+  timeout = 15_000, maxResponseBytes = 256 * 1024, signal?: AbortSignal): Promise<Response> {
+  const deadline = AbortSignal.timeout(timeout)
   return new Promise((resolve, reject) => {
-    const outgoing = request(url, { method: 'POST', agent, headers, signal: AbortSignal.timeout(timeout) }, incoming => {
+    const outgoing = request(url, { method: 'POST', agent, headers,
+      signal: signal === undefined ? deadline : AbortSignal.any([signal, deadline]) }, incoming => {
       const chunks: Buffer[] = []
       let length = 0
       incoming.on('error', reject)

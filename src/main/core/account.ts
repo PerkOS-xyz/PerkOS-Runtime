@@ -37,6 +37,7 @@
  * `<dataDir>/account-device.json` for another computer of the same person to
  * read later. A computer with no keychain signs in as before, tied to nothing.
  */
+import { ES256, P256, LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
 import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:crypto'
 import { existsSync, rmSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
@@ -475,7 +476,7 @@ export class Account extends Service {
     const mine = this.current
     if (mine === undefined) return { refused: 'signed-out' }
     const jwk = publicJwk(key)
-    if (typeof certificate !== 'string' || certificate.length > 4096 || jwk === undefined) return { refused: 'not-a-statement' }
+    if (typeof certificate !== 'string' || certificate.length > LEGACY_PROOF_MAX_CHARS || jwk === undefined) return { refused: 'not-a-statement' }
     let header: unknown
     let claims: unknown
     try { ({ header, claims } = await this.signed(certificate, true)) } catch { return { refused: 'not-a-statement' } }
@@ -850,7 +851,7 @@ export class Account extends Service {
       return
     }
     const certificate = field(answer, 'device_certificate')
-    const good = typeof certificate === 'string' && certificate.length <= 4096 && await this.certified(certificate, account, key, deviceId)
+    const good = typeof certificate === 'string' && certificate.length <= LEGACY_PROOF_MAX_CHARS && await this.certified(certificate, account, key, deviceId)
     writeJson(this.deviceFile, { deviceId, ...(good ? { certificate } : {}) })
   }
 
@@ -1256,9 +1257,9 @@ export class Account extends Service {
       header = JSON.parse(Buffer.from(head, 'base64url').toString('utf8'))
       claims = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'))
     } catch { throw refused }
-    if (field(header, 'alg') !== 'ES256') throw refused
+    if (field(header, 'alg') !== ES256) throw refused
     const kid = field(header, 'kid')
-    const named = (keys: unknown[]): unknown => keys.find(key => field(key, 'kid') === kid && field(key, 'kty') === 'EC' && field(key, 'crv') === 'P-256')
+    const named = (keys: unknown[]): unknown => keys.find(key => field(key, 'kid') === kid && field(key, 'kty') === 'EC' && field(key, 'crv') === P256)
     let jwk = named(await this.publicKeys(offline, false))
     // A key this computer has not seen may be a new one of the service: ask once more before refusing.
     if (jwk === undefined) jwk = named(await this.publicKeys(offline, true))

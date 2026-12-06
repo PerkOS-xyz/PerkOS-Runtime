@@ -1,35 +1,52 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
 import type {
-  LendingAction, LendingBundlePayload, LendingDeskCalls, LendingLimits, LendingOffer, LendingPatchPayload,
+  LendingAction, LendingBundlePayload, LendingDeskCalls, LendingGrant, LendingLimits, LendingOffer, LendingPatchPayload,
   LendingQuestion, LendingRequest, LinkRequest, LendingTaskEvent, LendingTaskRef, LendingTaskStatus,
 } from '../../../shared/contract'
-import { lendingLimits, lendingSandboxLimits, type LendingGrants } from '../../core/lending-grant'
+import { lendingLimits, lendingSandboxLimits, verifiesLendingGrant, type LendingGrants } from '../../core/lending-grant'
+import type { NodeKey, PublicJwk } from '../../core/node-key'
 import { readJson, writeJson } from '../../core/store'
 import { makeTemp, removeRunTemp } from '../../core/run-temp'
-import { encodedArtifactBytes, lendingGit, lendingSnapshot, unpackLendingBundle, verifyLendingBundle } from './bundle'
-import { createLendingPatch, type LendingPatch } from './patch'
+import { encodedArtifactBytes, unpackLendingBundle, verifyLendingBundle } from './bundle'
+import { lendingContentHash, lendingReceiptHash, lendingReceipts, sameLendingClaim, signLendingReceipt, verifiesLendingReceipt, type LendingReceipt, type LendingTaskJournalEvent } from './journal'
+import { normalizeLendingPatch, type LendingPatch } from './patch'
 import type { GuestCommands, LendingSandbox } from './sandbox'
 import type { LendingSeats } from './seat'
 
 export class DeskRefusal extends Error {}
+export class LendingRouteUnavailable extends Error {
+  static readonly reason = 'The approved model route does not support isolated lending execution.'
+  constructor(message = LendingRouteUnavailable.reason) { super(message) }
+}
 
 type Work = { text: string; acceptance: string; notes?: string } &
   (LendingBundlePayload | Omit<LendingBundlePayload, 'bundle'> | { files: string[] })
 type StoredPatch = LendingPatchPayload & { reason?: string }
 type HeldNotice = [ref: LendingTaskRef, issuer: string, reason: string]
 type Task = LendingTaskRef & {
-  digest: string
+  digest?: string
+  cancelledThrough?: number
   work?: Work
   events: LendingTaskEvent[]
   question?: LendingQuestion & { answer?: string }
   result?: StoredPatch
+  receiptRun?: Pick<LendingReceipt, 'startedAt' | 'endedAt' | 'bundleHash' | 'tokens' | 'minutes'>
+  reviewPending?: true
+  unsupportedRoute?: true
 }
 type SavedRequest = LendingRequest & { at: number; network: LinkRequest['network'] }
+type SeatContext = ReturnType<LendingSeats['context']>
+type TokenBudget = { remaining(): number; spend(tokens: number): void }
+type WorkHandler<T> = (guest: GuestCommands, context: SeatContext, task: Work, budget: TokenBudget) => Promise<T>
+type RunOptions = {
+  bundle?: { holder: string; issuerKey(): PublicJwk | undefined }
+  prepare?(context: SeatContext): Promise<void> | void
+}
 
 const stateOf = (task: Task) => task.events[task.events.length - 1]!.state
+const taskHistoryLimit = 1024
 const active = (task: Task) => ['queued', 'running', 'waiting for an answer'].includes(stateOf(task))
 const identifier = (value: unknown): value is string => typeof value === 'string' && /^[\w-]{1,100}$/.test(value)
 const whole = (value: unknown, minimum: number): value is number =>
@@ -80,9 +97,40 @@ export type TaskMethod = Exclude<keyof LendingDeskCalls, 'lend.offer' | 'lend.re
 
 export class LendingDesk {
   onHeld?: (...patch: HeldNotice) => void
+  private journal?: { key: () => NodeKey | undefined; report: (id: string, error: unknown) => void }
 
   constructor(private readonly dir: string, private readonly grants: LendingGrants, private readonly changed: () => void,
     private readonly seats?: LendingSeats, private readonly sandbox?: LendingSandbox) {}
+
+  configureJournal(key: () => NodeKey | undefined, report: (id: string, error: unknown) => void): void {
+    this.journal = { key, report }
+    this.grants.configureJournal(key, report)
+  }
+
+  private audit(event: LendingTaskJournalEvent): void {
+    if (this.journal === undefined) return
+    try {
+      const key = this.journal.key()
+      if (key === undefined) throw new Error('The lending journal signing key is unavailable.')
+      this.grants.recordTaskEvent(key, event, true)
+    } catch (error) { this.journal.report(event.task.grantId, error) }
+  }
+
+  private receipt(grant: LendingGrant, ref: LendingTaskRef, task: Task): LendingReceipt | undefined {
+    if (task.receiptRun === undefined || task.work !== undefined || task.result === undefined || task.result.reason !== undefined) return
+    const saved = lendingReceipts(this.grants.journal(grant.id)).find(each => sameLendingClaim(each, ref))
+    if (saved !== undefined) {
+      if (!('outcome' in saved)) return saved
+      const { outcome: _outcome, countersignature: _proof, ...receipt } = saved
+      return receipt
+    }
+    const key = this.journal?.key()
+    if (key === undefined) throw new Error('The lending receipt signing key is unavailable.')
+    const receipt = signLendingReceipt(key, grant, { ...ref, ...task.receiptRun, modelRoute: grant.seat.modelRoute,
+      patchHash: lendingContentHash(Buffer.from(task.result.patch, 'base64')) })
+    this.grants.recordReceipt(key, receipt, false)
+    return receipt
+  }
 
   /** After Docker has reaped the old containers, retire any task interrupted while running. */
   recover(): void {
@@ -105,60 +153,143 @@ export class LendingDesk {
     }
   }
 
+  queuedBundles(): Array<{ ref: LendingTaskRef; holder: string; issuer: string }> {
+    const now = Date.now()
+    return this.grants.list().flatMap(({ direction, grant, endedAt }) => {
+      if (direction !== 'lent' || endedAt !== undefined || grant.limits.until <= now) return []
+      return this.tasks(grant.id).flatMap(task => {
+        if (stateOf(task) !== 'queued' || task.work === undefined || !('bundle' in task.work)) return []
+        const { taskId, counter } = task
+        return [{ ref: { grantId: grant.id, taskId, counter }, holder: grant.holder, issuer: grant.issuer }]
+      })
+    })
+  }
+
   /** A trusted runner uses guest commands for all task code. Bundle tasks get a fresh checkout. */
-  async run<T>(ref: LendingTaskRef, issuer: string, checkout: string,
-    work: (guest: GuestCommands, context: ReturnType<LendingSeats['context']>, task: Work) => Promise<T>): Promise<T> {
-    const record = this.grants.list().find(each => each.direction === 'lent' && each.grant.id === ref.grantId)
+  async run<T>(ref: LendingTaskRef, issuer: string, checkout: string | undefined, work: WorkHandler<T>, options?: RunOptions): Promise<T> {
+    const bundleClaim = options?.bundle
+    const record = this.grants.list().find(each => each.direction === 'lent' && each.grant.id === ref.grantId
+      && each.grant.issuer === issuer && (bundleClaim === undefined || each.grant.holder === bundleClaim.holder))
     if (record === undefined) throw new DeskRefusal('This lending grant does not allow the call.')
-    const grant = this.authorize(ref.grantId, record.grant.holder, 'submit', issuer)
-    lendingSandboxLimits(grant.sandbox)
-    if (this.sandbox === undefined || this.seats === undefined) throw new Error('The lending sandbox is unavailable.')
-    if (this.sandbox.running(grant.id)) throw new DeskRefusal('The previous sandbox is still in use.')
-    const context = this.seats.context(grant.id)
+    const authorize = () => {
+      const grant = this.authorize(ref.grantId, record.grant.holder, 'submit', issuer)
+      if (bundleClaim !== undefined) {
+        const key = bundleClaim.issuerKey()
+        if (key === undefined || !verifiesLendingGrant(grant, key)) {
+          throw new DeskRefusal('The lending grant signature is no longer valid.')
+        }
+      }
+      return grant
+    }
+    const { grant } = record
+    if (this.sandbox?.running(grant.id)) throw new DeskRefusal('The previous sandbox is still in use.')
     const tasks = this.tasks(grant.id)
     const task = this.task(tasks, ref)
     const taskWork = task.work
-    if (stateOf(task) !== 'queued' || taskWork === undefined) throw new DeskRefusal('This task is not ready to run.')
+    if (stateOf(task) !== 'queued' || taskWork === undefined || (bundleClaim !== undefined && !('bundle' in taskWork))) {
+      throw new DeskRefusal('This task is not ready to run.')
+    }
     const started = Date.now()
-    const deadline = started + (grant.limits.minuteBudget - record.usage.minutes) * 60_000
+    const elapsed = performance.now()
+    const deadline = Math.min(grant.limits.until,
+      started + Math.min(grant.limits.minuteBudget - record.usage.minutes, grant.limits.maxTaskMinutes) * 60_000)
+    let tokens = 0
+    const budget: TokenBudget = {
+      remaining: () => grant.limits.tokenBudget - record.usage.tokens - tokens,
+      spend: amount => {
+        if (!whole(amount, 0) || amount > budget.remaining()) throw new Error('The lending task has no token budget left.')
+        tokens += amount
+      },
+    }
+    ref = { grantId: ref.grantId, taskId: ref.taskId, counter: ref.counter }
     let patch: LendingPatch | undefined
     let temporary: string | undefined
-    const state = (next: LendingTaskEvent['state']) => {
+    let guestSignal: AbortSignal | undefined
+    let sandboxClean = true
+    let terminal: LendingTaskEvent['state'] = 'failed'
+    let unsupportedRoute = false
+    const state = (next: LendingTaskEvent['state'], receiptRun?: Task['receiptRun']) => {
       const latest = this.tasks(grant.id)
       const current = latest.find(each => each.taskId === ref.taskId && each.counter === ref.counter)
       if (current === undefined || !active(current)) return
       current.events.push({ state: next, at: Date.now() })
+      if (unsupportedRoute) current.unsupportedRoute = true
       if (patch !== undefined) {
         const { unfinished } = patch
         current.result = patch.state === 'ready' ? { patch: patch.patch.toString('base64'), unfinished }
           : { patch: patch.localPatch.toString('base64'), unfinished, reason: patch.reason }
       }
+      current.receiptRun = receiptRun
       if (!active(current) && patch?.state !== 'held') delete current.work
       this.save(latest, current)
       if (patch?.state === 'held') this.onHeld?.(ref, issuer, patch.reason)
+      return current
     }
     state('running')
+    this.audit({ kind: 'started', task: ref })
     try {
+      authorize()
+      lendingSandboxLimits(grant.sandbox)
+      const { sandbox, seats } = this
+      if (sandbox === undefined || seats === undefined) throw new Error('The lending sandbox is unavailable.')
+      const context = seats.context(grant.id, bundleClaim !== undefined)
+      const prepared = options?.prepare?.(context)
+      if (prepared !== undefined) await prepared
+      const recheck = () => {
+        if (!active(this.task(this.tasks(grant.id), ref))) throw new DeskRefusal('The lending task was cancelled.')
+        const current = authorize()
+        if (!isDeepStrictEqual(grant, current)) throw new DeskRefusal('The lending grant changed.')
+        if (Date.now() >= deadline) throw new DeskRefusal('The lending task has no time left.')
+        const latest = seats.context(grant.id, bundleClaim !== undefined)
+        if (latest.runtime !== context.runtime || latest.model !== context.model || latest.routeClass !== context.routeClass) {
+          throw new LendingRouteUnavailable()
+        }
+        return latest
+      }
       let result: T
       if ('bundle' in taskWork) {
         const { bundle, ...details } = taskWork
+        recheck()
         temporary = await makeTemp('perkos-lending-checkout-')
         const source = join(temporary, 'checkout')
         const base = await unpackLendingBundle(Buffer.from(bundle, 'base64'), details, grant.limits.maxBundleBytes, source)
-        if (!active(this.task(this.tasks(grant.id), ref))) throw new DeskRefusal('The lending task was cancelled.')
-        this.authorize(ref.grantId, record.grant.holder, 'submit', issuer)
-        result = await this.sandbox.run(grant, source, deadline, guest => work(guest, context, details), {
+        recheck()
+        sandboxClean = false
+        result = await sandbox.run(grant, source, deadline, guest => {
+          guestSignal = guest.signal
+          return work(guest, recheck(), details, budget)
+        }, {
           base, collect: output => { patch = output },
         })
-      } else result = await this.sandbox.run(grant, checkout, deadline, guest => work(guest, context, taskWork))
-      state('done')
+        sandboxClean = true
+        if (patch === undefined) throw new Error('The lending sandbox did not produce a patch.')
+      } else {
+        if (checkout === undefined) throw new DeskRefusal('This lending task needs a bundle.')
+        result = await sandbox.run(grant, checkout, deadline, guest => work(guest, context, taskWork, budget))
+      }
+      sandboxClean = true
+      terminal = 'done'
       return result
     } catch (error) {
-      state(patch?.unfinished ? 'cancelled' : 'failed')
+      // The sandbox rethrows its deadline after cleanup. A teardown error replaces that reason.
+      sandboxClean ||= patch?.unfinished === true && guestSignal?.aborted === true && guestSignal.reason === error
+      terminal = patch?.unfinished ? 'cancelled' : 'failed'
+      unsupportedRoute = error instanceof LendingRouteUnavailable
       throw error
     } finally {
-      if (temporary !== undefined) await removeRunTemp(temporary)
-      this.grants.recordUsage(grant.id, { tasks: 0, tokens: 0, minutes: (Date.now() - started) / 60_000 })
+      const cleaned = temporary === undefined || await removeRunTemp(temporary)
+      const minutes = (performance.now() - elapsed) / 60_000
+      this.grants.recordUsage(grant.id, { tasks: 0, tokens, minutes })
+      this.audit({ kind: 'finished', task: ref, tokens, minutes })
+      const ended = this.grants.list().find(each => each.grant.id === grant.id)?.endedAt !== undefined
+      if (!cleaned || ended || (!sandboxClean && (!patch?.unfinished || guestSignal?.aborted !== false))) patch = undefined
+      const receiptRun = this.journal !== undefined && cleaned && sandboxClean && 'bundleHash' in taskWork
+        ? { startedAt: started, endedAt: Math.max(started, Date.now()), bundleHash: taskWork.bundleHash, tokens, minutes } : undefined
+      const current = state(ended ? 'cancelled' : !cleaned ? 'failed' : terminal, receiptRun)
+      if (current !== undefined) {
+        try { this.receipt(grant, ref, current) }
+        catch (error) { this.journal?.report(grant.id, error) }
+      }
     }
   }
 
@@ -205,7 +336,9 @@ export class LendingDesk {
 
   private status(task: Task): LendingTaskStatus {
     const { grantId, taskId, counter } = task
-    return { grantId, taskId, counter, state: stateOf(task), ...(active(task) ? { renewedAt: Date.now() } : {}) }
+    const questions = task.events.flatMap(event => event.question ?? [])
+    return { grantId, taskId, counter, state: stateOf(task), ...(active(task) ? { renewedAt: Date.now() } : {}),
+      ...(questions.length ? { questions } : {}) }
   }
 
   private cancelTask(tasks: Task[], task: Task): LendingTaskStatus {
@@ -217,6 +350,20 @@ export class LendingDesk {
       this.save(tasks, task)
     }
     return this.status(task)
+  }
+
+  private cancelClaim(tasks: Task[], ref: LendingTaskRef): LendingTaskStatus {
+    const current = tasks.find(task => task.taskId === ref.taskId)
+    if (current === undefined) {
+      // At the permanent history limit, submit will always refuse a new task ID.
+      if (tasks.length < taskHistoryLimit) this.save(tasks, { ...ref, events: [{ state: 'cancelled', at: Date.now() }] })
+    } else if (current.counter === ref.counter) {
+      return this.cancelTask(tasks, current)
+    } else if (ref.counter > (current.cancelledThrough ?? current.counter)) {
+      // A cancellation can reach the desk before its submission. Preserve the current claim.
+      this.save(tasks, { ...current, cancelledThrough: ref.counter })
+    }
+    return { ...ref, state: 'cancelled' }
   }
 
   /** The lender can cancel a task it currently holds. */
@@ -240,8 +387,9 @@ export class LendingDesk {
     if (!active(task) || stateOf(task) === 'waiting for an answer') throw new DeskRefusal('This task cannot take a new question.')
     const pending = { id: randomUUID(), text: text(question, 'question', 4000, true) }
     task.question = pending
-    task.events.push({ state: 'waiting for an answer', at: Date.now() })
+    task.events.push({ state: 'waiting for an answer', at: Date.now(), question: { id: pending.id, kind: 'asked' } })
     this.save(tasks, task)
+    this.audit({ kind: 'asked', task: { grantId: ref.grantId, taskId: ref.taskId, counter: ref.counter }, questionId: pending.id })
     return pending
   }
 
@@ -264,38 +412,61 @@ export class LendingDesk {
   async reviewPatch(ref: LendingTaskRef, issuer: string, replacement?: Buffer): Promise<Buffer> {
     const grant = this.grants.list().find(record => record.direction === 'lent' && record.grant.id === ref.grantId
       && record.grant.issuer === issuer && record.endedAt === undefined)?.grant
-    const task = this.task(this.tasks(ref.grantId), ref)
+    const before = this.tasks(ref.grantId)
+    const task = this.task(before, ref)
     if (grant === undefined || task.result?.reason === undefined || task.work === undefined || !('bundle' in task.work)) {
       throw new DeskRefusal('This patch is no longer held for review.')
     }
     const { result, work } = task
     if (replacement === undefined) return Buffer.from(result.patch, 'base64')
     if (replacement.length > grant.limits.maxPatchBytes) throw new DeskRefusal('The patch exceeds the grant’s patch limit.')
-    const dir = await makeTemp('perkos-lending-review-')
+    if (task.reviewPending) throw new DeskRefusal('The previous lending review checkout has not been confirmed deleted.')
+    task.reviewPending = true
+    this.save(before, task)
+    let dir: string | undefined
+    let patch: Extract<LendingPatch, { state: 'ready' }>
     try {
+      dir = await makeTemp('perkos-lending-review-')
       const checkout = join(dir, 'checkout')
       const base = await unpackLendingBundle(Buffer.from(work.bundle, 'base64'), work, grant.limits.maxBundleBytes, checkout)
-      const file = join(dir, 'edited.patch')
-      await writeFile(file, replacement)
-      await lendingGit(checkout, ['apply', '--index', file])
-      const tree = (await lendingGit(checkout, ['write-tree'])).toString().trim()
-      await lendingGit(checkout, ['update-ref', 'HEAD', await lendingSnapshot(checkout, tree, 'Reviewed lending patch', base)])
-      const patch = await createLendingPatch(checkout, base, grant.limits.maxPatchBytes, { unfinished: result.unfinished })
-      if (patch.state === 'held') throw new DeskRefusal(patch.reason)
-      this.authorize(grant.id, grant.holder, 'result', issuer, true)
-      const tasks = this.tasks(grant.id)
-      const current = this.task(tasks, ref)
-      if (current.result?.reason === undefined) throw new DeskRefusal('This patch is no longer held for review.')
-      current.result = { patch: patch.patch.toString('base64'), unfinished: patch.unfinished }
-      delete current.work
-      this.save(tasks, current)
-      return patch.patch
-    } finally { await removeRunTemp(dir) }
+      const normalized = await normalizeLendingPatch(checkout, base, replacement, grant.limits.maxPatchBytes, { unfinished: result.unfinished })
+      if (normalized.state === 'held') throw new DeskRefusal(normalized.reason)
+      patch = normalized
+    } finally {
+      if (dir !== undefined && !await removeRunTemp(dir)) throw new DeskRefusal('The lending review checkout could not be deleted.')
+      const latest = this.tasks(ref.grantId)
+      const current = this.task(latest, ref)
+      delete current.reviewPending
+      this.save(latest, current)
+    }
+    this.authorize(grant.id, grant.holder, 'result', issuer, true)
+    const tasks = this.tasks(grant.id)
+    const current = this.task(tasks, ref)
+    if (current.result?.reason === undefined) throw new DeskRefusal('This patch is no longer held for review.')
+    current.result = { patch: patch.patch.toString('base64'), unfinished: patch.unfinished }
+    delete current.work
+    this.save(tasks, current)
+    this.receipt(grant, { grantId: ref.grantId, taskId: ref.taskId, counter: ref.counter }, current)
+    return patch.patch
   }
 
+  call(method: 'lend.submit', args: Record<string, unknown>, holder: string, issuer: string): LendingTaskStatus
+  call(method: TaskMethod, args: Record<string, unknown>, holder: string, issuer: string): unknown
   call(method: TaskMethod, args: Record<string, unknown>, holder: string, issuer: string): unknown {
     const { grantId, taskId, counter } = args
     if (typeof grantId !== 'string' || !/^[a-f\d-]{36}$/.test(grantId)) throw new DeskRefusal('A lending grant is required.')
+    if (method === 'lend.outcome') {
+      const grant = this.authorize(grantId, holder, 'result', issuer, true)
+      const { receipt } = args
+      if (!verifiesLendingReceipt(receipt, grant) || !('outcome' in receipt)
+        || receipt.taskId !== taskId || receipt.counter !== counter) {
+        throw new DeskRefusal('A signed outcome for this lending grant is required.')
+      }
+      const key = this.journal?.key()
+      if (key === undefined) throw new Error('The lending journal signing key is unavailable.')
+      this.grants.recordReceipt(key, receipt)
+      return { receiptHash: lendingReceiptHash(receipt) }
+    }
     const action = method === 'lend.answer' ? 'ask' : method.slice(5) as LendingAction | 'end'
     const grant = this.authorize(grantId, holder, action, issuer, action === 'result')
     const refValid = identifier(taskId) && whole(counter, 0)
@@ -312,9 +483,11 @@ export class LendingDesk {
       return { ended: true }
     }
     if (!refValid) throw new DeskRefusal('A task ID and claim counter are required.')
-    if (method === 'lend.submit') return this.submit(tasks, { grantId, taskId, counter }, submission(args, grant.limits.maxBundleBytes))
-    const task = this.task(tasks, { grantId, taskId, counter })
-    const methods: Record<Exclude<TaskMethod, 'lend.submit' | 'lend.end'>, () => unknown> = {
+    const ref = { grantId, taskId, counter }
+    if (method === 'lend.submit') return this.submit(tasks, ref, submission(args, grant.limits.maxBundleBytes))
+    if (method === 'lend.cancel') return this.cancelClaim(tasks, ref)
+    const task = this.task(tasks, ref)
+    const methods: Record<Exclude<TaskMethod, 'lend.submit' | 'lend.cancel' | 'lend.end' | 'lend.outcome'>, () => unknown> = {
       'lend.status': () => this.status(task),
       'lend.events': () => task.events,
       'lend.ask': () => stateOf(task) === 'waiting for an answer' ? task.question : null,
@@ -323,16 +496,20 @@ export class LendingDesk {
         if (task.question === undefined || task.question.id !== args.questionId) throw new DeskRefusal('The question is no longer current.')
         if (stateOf(task) === 'waiting for an answer') {
           task.question.answer = answer
-          task.events.push({ state: task.events[task.events.length - 2]!.state, at: Date.now() })
+          task.events.push({ state: task.events[task.events.length - 2]!.state, at: Date.now(),
+            question: { id: task.question.id, kind: 'answered' } })
           this.save(tasks, task)
+          this.audit({ kind: 'answered', task: ref, questionId: task.question.id })
         } else if (task.question.answer !== answer) throw new DeskRefusal('The question is no longer current.')
         return this.status(task)
       },
-      'lend.cancel': () => this.cancelTask(tasks, task),
       'lend.result': () => {
+        if (task.unsupportedRoute === true) throw new DeskRefusal(LendingRouteUnavailable.reason)
         if (result === undefined) return null
         if (result.reason !== undefined) throw new DeskRefusal('The lender is reviewing the patch.')
-        return result
+        const receipt = this.receipt(grant, ref, task)
+        this.audit({ kind: 'delivered', task: ref })
+        return receipt === undefined ? result : { ...result, receipt }
       },
     }
     return methods[method]()
@@ -342,18 +519,21 @@ export class LendingDesk {
     const digest = createHash('sha256').update(JSON.stringify(work)).digest('base64url')
     const old = tasks.find(task => task.taskId === ref.taskId)
     if (old !== undefined && ref.counter <= old.counter) {
-      if (ref.counter === old.counter && digest === old.digest) return this.status(old)
+      if (ref.counter === old.counter && (old.digest === undefined || digest === old.digest)) return this.status(old)
       throw new DeskRefusal('The task or its claim is no longer current.')
     }
+    if (old?.cancelledThrough !== undefined && ref.counter <= old.cancelledThrough) return { ...ref, state: 'cancelled' }
     if (old !== undefined && active(old) && old.events.some(event => event.state === 'running')) {
       throw new DeskRefusal('Cancel the active task before replacing its claim.')
     }
     if (old?.result?.reason !== undefined) throw new DeskRefusal('The lender is reviewing the patch.')
     if (tasks.some(task => task.taskId !== ref.taskId && active(task))) throw new DeskRefusal('This grant already has a queued or active task.')
     // Keep cancelled task IDs so a replay cannot reopen them. Bound the retained history per grant.
-    if (old === undefined && tasks.length >= 1024) throw new DeskRefusal('This grant has reached its task history limit.')
+    if (old === undefined && tasks.length >= taskHistoryLimit) throw new DeskRefusal('This grant has reached its task history limit.')
     const task: Task = { ...ref, digest, work, events: [{ state: 'queued', at: Date.now() }] }
     this.save(tasks, task)
+    this.audit({ kind: 'submitted', task: ref, textHash: lendingContentHash(work.text),
+      bundleHash: 'bundleHash' in work ? work.bundleHash : lendingContentHash(JSON.stringify(work.files)) })
     return this.status(task)
   }
 }

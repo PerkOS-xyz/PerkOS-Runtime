@@ -2,7 +2,7 @@ import { approvePending, legacyComputer } from './link-fixture'
 import { createHash, generateKeyPairSync, randomBytes } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { applyBoardEvent, BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../src/shared/board-events'
-import { LENDING_ACTIONS, LENDING_ROUTE_NOTICE, LINK_ACTIONS, type CoreEvent, type LendingDeskCalls, type LendingGrantDraft, type RuntimeStatus } from '../src/shared/contract'
+import { LENDING_ACTIONS, LENDING_ROUTE_NOTICE, LINK_ACTIONS, type CoreEvent, type LendingDeskCalls, type LendingGrant, type LendingGrantDraft, type RuntimeStatus } from '../src/shared/contract'
 import { LINK_EVENT_CHARS, LINK_EVENT_CHUNKS } from '../src/shared/linked-timeout'
 import { LINK_QUEUE_CHARS } from '../src/main/core/link-queue'
 import { Coordinator } from '../src/coordinator/client'
@@ -11,12 +11,12 @@ import { projectBuilders } from '../src/main/core/runtime'
 import { WorkOrders } from '../src/main/core/work-orders'
 import { Work } from '../src/main/core/work'
 import { sharedData } from './shared-data'
-import { execFile } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { networkInterfaces, platform, tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { IncomingMessage, Server, ServerResponse } from 'node:http'
-import { get as httpsGet, Server as HttpsServer } from 'node:https'
+import { Agent as HttpsAgent, get as httpsGet, request as httpsRequest, Server as HttpsServer } from 'node:https'
 import { TLSSocket } from 'node:tls'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -33,11 +33,13 @@ import { readJson, writeJson } from '../src/main/core/store'
 import { Secrets } from '../src/main/core/secrets'
 import { LINK_FROM_OWNED, LINK_GUEST, Nodes } from '../src/main/core/nodes'
 import { pinnedPost, PinnedLinkAgent } from '../src/main/core/link-tls'
+import { ENCRYPTED_NODE_LINK_REQUIRED } from '../src/main/core/link-retirement'
 import { INTRODUCTION_WAITS, IntroductionWaits } from '../src/main/core/link-requests'
 import { NodeKey, thumbprintOf } from '../src/main/core/node-key'
 import { grantId, LINK_ENDED, tokenHash } from '../src/main/core/link-ended'
 import { LENDING_GRANTS_HEADER } from '../src/main/core/lending-grant'
 import { callLendingDesk, LENDING_NOT_SUPPORTED, LENDING_PATH } from '../src/main/plugins/lending'
+import { countersignLendingReceipt, lendingContentHash, lendingReceiptHash, signLendingReceipt } from '../src/main/plugins/lending/journal'
 import { nodeFingerprint } from '../src/shared/key'
 import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS, type LinkReachRequest } from '../src/main/remote'
 import { freePort } from './free-port'
@@ -641,7 +643,7 @@ describe('remote access', () => {
       const device = remote.status().devices.find(each => each.fingerprint === nodeFingerprint(borrowerCtx.nodes.key!.jwk))!
       await vi.waitFor(() => expect(remote.status().devices.find(each => each.id === device.id)).toMatchObject({ online: true, encrypted: true }))
       const draft: LendingGrantDraft = {
-        seat, may: ['submit', 'result'],
+        seat, may: ['submit', 'result', 'status'],
         limits: { until: Date.now() + 60_000, taskLimit: 5, tokenBudget: 1000, minuteBudget: 10, concurrent: 1,
           maxBundleBytes: 1000, maxPatchBytes: 2000, maxTaskMinutes: 5 },
         sandbox: { cpus: 1, memoryMiB: 512, diskMiB: 256 },
@@ -701,6 +703,17 @@ describe('remote access', () => {
       await remote.disable()
       await remote.enable()
       await vi.waitFor(() => expect(borrower.lending.list()[0]).toMatchObject({ grant, direction: 'borrowed' }))
+      const lendingTask = { grantId: grant.id, taskId: 'proof', counter: 3 }
+      const submit = { ...lendingTask, text: 'Update the fixture.', acceptance: 'The fixture changes.', files: ['fixture.txt'] }
+      await expect(borrowerCtx.nodes.borrowTask(node.id, grant, 'lend.submit', submit)).resolves.toMatchObject({ ...lendingTask, state: 'queued' })
+      await expect(borrowerCtx.nodes.borrowTask(node.id, grant, 'lend.status', lendingTask,
+        AbortSignal.abort(new Error('Stopped before sending.')))).rejects.toThrow('Stopped before sending')
+      await remote.renewLink(device.id)
+      await vi.waitFor(() => expect(remote.status().devices.find(each => each.id === device.id))
+        .toMatchObject({ renewal: 'renewed', online: true, encrypted: true }))
+      await expect(borrowerCtx.nodes.borrowTask(node.id, grant, 'lend.status', lendingTask)).resolves.toMatchObject({ ...lendingTask, state: 'queued' })
+      await expect(borrowerCtx.nodes.borrowTask(node.id, grant, 'lend.status', { ...lendingTask, grantId: crypto.randomUUID() }))
+        .rejects.toThrow('does not match this computer link')
       const reconnectedPhone = await connect(token, true)
       reconnectedPhone.socket.on('message', receivePhoneFrame)
       expect(remote.status().lendingGrants?.[0]?.grant).toEqual(grant)
@@ -774,7 +787,8 @@ describe('remote access', () => {
     const borrower = new Context()
     await borrower.plugin(Secrets, { dataDir: borrowerDir, box: fileBox(borrowerDir) })
     await borrower.plugin(Nodes, { dataDir: borrowerDir, link: { retryMinMs: 40, retryMaxMs: 150 } })
-    const local = createApi(ctx, { local: true, remote, pickFolder: async () => undefined, openExternal: async () => {} })
+    const saveAudit = vi.fn(async (_name: string, _json: string) => true)
+    const local = createApi(ctx, { local: true, remote, saveAudit, pickFolder: async () => undefined, openExternal: async () => {} })
     const lender = ctx.nodes.key!.jwk
     const address = () => 'https://127.0.0.1:' + (tlsServer().address() as { port: number }).port
     const terms = { outputOwner: 'borrower', deletionPromise: 'Delete the workspace at the end.' } as const
@@ -802,8 +816,19 @@ describe('remote access', () => {
       const node = await approvePending(borrower.nodes, remote, await borrower.nodes.link(invitation.text, ''))
       const link = borrower.nodes['links'].get(node.id)!
       const linked = { token: (await borrower.secrets.get('node/' + node.id))!, key: borrower.nodes.key! }
-      const desk = <M extends keyof LendingDeskCalls>(method: M, args: LendingDeskCalls[M]['args']) =>
-        callLendingDesk({ ...anonymous(), borrower: linked }, method, args)
+      const desk = <M extends keyof LendingDeskCalls>(method: M, args: LendingDeskCalls[M]['args'], grant?: LendingGrant) =>
+        callLendingDesk({ ...anonymous(), borrower: linked }, method, args, grant)
+      const rawDesk = async (method: keyof LendingDeskCalls, args: unknown, sender = linked): Promise<unknown> => {
+        const body = JSON.stringify({ method, args })
+        const proof = sender.key.sign('perkos-lending-call-v1+jwt', {
+          aud: thumbprintOf(lender), digest: createHash('sha256').update(body).digest('base64url'), at: Date.now(),
+        })
+        const response = await pinnedPost(new URL(LENDING_PATH, address()), agent,
+          { authorization: 'Bearer ' + sender.token, 'perkos-lending-proof': proof }, body)
+        const message = await response.json() as { result?: unknown; error?: string }
+        if (!response.ok) throw new Error(message.error)
+        return message.result
+      }
       await expect(desk('lend.offer', { invitation: invitationSecret })).rejects.toThrow('current lending invitation')
       await expect(desk('lend.request', { ...request, expectedTasks: 6 })).rejects.toThrow('offered limits')
       await expect(desk('lend.request', { ...request, limits: { ...limits, taskLimit: 1 } })).rejects.toThrow('offered limits')
@@ -860,33 +885,67 @@ describe('remote access', () => {
       remote.lendingSeats.remember(grant.id, 'Borrower memory')
       const ref = { grantId: grant.id, taskId: 'task-1', counter: 4 }
       const task = { ...ref, text: 'Update the docs.', acceptance: 'Explain the change.', files: ['docs/start.md'] }
-      await expect(desk('lend.submit', task)).resolves.toMatchObject({ ...ref, state: 'queued' })
+      await expect(desk('lend.submit', task, grant)).resolves.toMatchObject({ ...ref, state: 'queued' })
       await remote.disable()
       await remote.enable()
-      await expect(desk('lend.submit', task)).resolves.toMatchObject({ ...ref, state: 'queued' })
+      await expect(desk('lend.submit', task, grant)).resolves.toMatchObject({ ...ref, state: 'queued' })
       await expect(desk('lend.events', ref)).resolves.toEqual([{ state: 'queued', at: expect.any(Number) }])
       const question = remote.lendingDesk.ask(ref, 'Which heading?', ctx.nodes.key!.thumbprint)
-      await expect(desk('lend.status', ref)).resolves.toMatchObject({ state: 'waiting for an answer', renewedAt: expect.any(Number) })
+      await expect(desk('lend.status', ref)).resolves.toMatchObject({ state: 'waiting for an answer', renewedAt: expect.any(Number),
+        questions: [{ id: question.id, kind: 'asked' }] })
       await expect(desk('lend.ask', ref)).resolves.toEqual(question)
       const answer = { ...ref, questionId: question.id, text: 'The first one.' }
-      await expect(desk('lend.answer', answer)).resolves.toMatchObject({ state: 'queued' })
+      await expect(desk('lend.answer', answer)).resolves.toMatchObject({ state: 'queued',
+        questions: [{ id: question.id, kind: 'asked' }, { id: question.id, kind: 'answered' }] })
       await expect(desk('lend.result', ref)).resolves.toBeNull()
       await expect(desk('lend.cancel', ref)).resolves.toMatchObject({ state: 'cancelled' })
 
-      const methods = ['lend.submit', 'lend.status', 'lend.events', 'lend.ask', 'lend.answer', 'lend.cancel', 'lend.result', 'lend.end'] as const
+      const receipt = signLendingReceipt(ctx.nodes.key!, grant, { ...ref, bundleHash: lendingContentHash('bundle'),
+        patchHash: lendingContentHash('patch'), tokens: 3, minutes: 0.2, startedAt: grant.issuedAt, endedAt: Date.now(),
+        modelRoute: grant.seat.modelRoute })
+      remote.lending.recordReceipt(ctx.nodes.key!, receipt, false)
+      const outcome = countersignLendingReceipt(linked.key, grant, receipt, 'accepted')
+      const receiptHash = lendingReceiptHash(receipt)
+      const settlement = { ...ref, receipt: outcome }
+      await expect(rawDesk('lend.outcome', settlement, stolen().borrower)).rejects.toThrow('current signature')
+      await expect(desk('lend.outcome', { ...settlement, counter: ref.counter + 1 })).rejects.toThrow('signed outcome')
+      await expect(desk('lend.outcome', settlement)).resolves.toEqual({ receiptHash })
+      await expect(desk('lend.outcome', settlement)).resolves.toEqual({ receiptHash })
+      expect(remote.lending.list()[0]?.usage.tasks).toBe(1)
+      const audit = local.handlers['remote.lendingAudit']!(grant.id)
+      expect(audit).toMatchObject({ grant, journal: { entries: expect.arrayContaining([
+        expect.objectContaining({ event: { kind: 'accepted', receipt: outcome } }),
+      ]) }, receiptHashes: [receiptHash] })
+      await expect(local.handlers['remote.exportLendingAudit']!(grant.id)).resolves.toBe(true)
+      expect(saveAudit).toHaveBeenCalledWith('lending-audit.json', JSON.stringify(audit, null, 2))
+      const phoneApi = createApi(ctx, { local: false, scope: 'act', remote, saveAudit,
+        pickFolder: async () => undefined, openExternal: async () => {} })
+      try {
+        expect(() => phoneApi.handlers['remote.lendingAudit']!(grant.id)).toThrow()
+        expect(() => phoneApi.handlers['remote.exportLendingAudit']!(grant.id)).toThrow()
+      } finally { phoneApi.dispose() }
+
+      const methods = ['lend.submit', 'lend.status', 'lend.events', 'lend.ask', 'lend.answer', 'lend.result', 'lend.end'] as const
       const args = { ...task, ...answer }
       const allRefused = (check: (method: typeof methods[number]) => Promise<unknown>, reason: string) =>
         Promise.all(methods.map(method => expect(check(method), method).rejects.toThrow(reason)))
-      await allRefused(method => desk(method, { ...args, grantId: crypto.randomUUID() }), 'does not allow')
-      await allRefused(method => callLendingDesk(stolen(), method, args), 'current signature')
+      await allRefused(method => rawDesk(method, { ...args, grantId: crypto.randomUUID() }), 'does not allow')
+      await allRefused(method => rawDesk(method, args, stolen().borrower), 'current signature')
       const another = remote.lending.issue(ctx.nodes.key!, linked.key.jwk, 'Borrower', draft)
       remote.lending.recordUsage(another.id, { tasks: 0, tokens: limits.tokenBudget, minutes: 0 })
-      await allRefused(method => desk(method, { ...args, grantId: another.id }), 'used its budget')
+      await allRefused(method => rawDesk(method, { ...args, grantId: another.id }), 'used its budget')
       await expect(desk('lend.end', ref)).resolves.toEqual({ ended: true })
       expect(readJson(join(dataDir, 'lending-seat-sessions', `${grant.id}.json`), null))
         .toEqual({ memory: 'Borrower memory', keepMemory: true })
-      await allRefused(method => desk(method, args), 'does not allow')
+      await allRefused(method => rawDesk(method, args), 'does not allow')
       await vi.waitFor(() => expect(link.open).toBe(true))
+
+      // An authorized request may still cancel a claim after its grant runs out of budget.
+      const exhausted = { ...ref, grantId: another.id }
+      await expect(desk('lend.cancel', exhausted)).resolves.toMatchObject({ ...exhausted, state: 'cancelled' })
+      await expect(desk('lend.cancel', { ...ref, grantId: crypto.randomUUID() })).rejects.toThrow('does not allow')
+      await expect(callLendingDesk(stolen(), 'lend.cancel', exhausted)).rejects.toThrow('current signature')
+      await expect(desk('lend.cancel', ref)).rejects.toThrow('does not allow')
 
       // Previous versions fall through to the regular unsupported HTTP response and keep their core link.
       remote.setLinkPermission(deviceId, { agents: 'all', projects: 'all', may: [...LINK_ACTIONS] })
@@ -1662,6 +1721,53 @@ describe('remote access', () => {
     expect(await refused(`ws://127.0.0.1:${port}/ws`, { authorization: `Bearer ${token}` })).toBe(401)
   })
 
+  it('retires only plain node links at the announced UTC cutoff', async () => {
+    const cutoff = Date.parse('2027-09-01T00:00:00Z')
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(cutoff - 1)
+    const legacy = legacyComputer(dataDir, 'Old desktop', 'legacy')
+    const nodeKey = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+    const devices = join(dataDir, 'devices.json')
+    writeJson(devices, (readJson(devices, []) as Array<Record<string, unknown>>).map(device => ({ ...device, key: nodeKey.jwk })))
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
+    const status = await remote.enable()
+    const agent = new PinnedLinkAgent(status.fingerprint!)
+    const open = (url: string): Promise<WebSocket> => new Promise((resolve, reject) => {
+      const socket = new WebSocket(url)
+      socket.once('open', () => resolve(socket))
+      socket.once('error', reject)
+    })
+    const plain = `ws://127.0.0.1:${port}/ws`
+    const oldTicket = await ticketFor(legacy.token)
+    const node = await open(`${plain}?token=${legacy.token}`)
+    const phone = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+    const local = await open(`${plain}?ticket=${await ticketFor(phone.token)}`)
+    try {
+      clock.mockReturnValue(cutoff)
+      const closed = new Promise(resolve => node.once('close', resolve))
+      node.send(JSON.stringify({ id: 2, method: 'remote.me', args: [] }))
+      await closed
+      const ticket = await fetch(`${base}/ticket`, { method: 'POST', ...bearer(legacy.token) })
+      expect(ticket.status).toBe(403)
+      expect(await ticket.json()).toMatchObject({ error: ENCRYPTED_NODE_LINK_REQUIRED })
+      expect(await refused(`${plain}?ticket=${oldTicket}`)).toBe(401)
+      expect(await refused(`${plain}?token=${legacy.token}`)).toBe(401)
+      expect(await refused(plain, { authorization: `Bearer ${legacy.token}` })).toBe(401)
+      expect((await fetch(`${base}/pair/computer`, { method: 'POST' })).status).toBe(403)
+      expect((await fetch(`${base}/auth`, bearer(phone.token))).status).toBe(204)
+      expect(local.readyState).toBe(WebSocket.OPEN)
+      const securePort = (tlsServer().address() as { port: number }).port
+      const url = new URL(`https://127.0.0.1:${securePort}/ticket`)
+      const proof = nodeKey.proof({ method: 'POST', url: url.href, for: ctx.nodes.self().id, accessToken: legacy.token })
+      expect((await pinnedPost(url, agent, { authorization: `Bearer ${legacy.token}`, dpop: proof })).status).toBe(200)
+    } finally {
+      node.terminate()
+      local.terminate()
+      agent.destroy()
+      clock.mockRestore()
+    }
+  })
+
   it('serves the browser page, pairing and the paired device API over TLS', async () => {
     await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
     await ctx.plugin(Nodes, { dataDir })
@@ -1710,6 +1816,83 @@ describe('remote access', () => {
       socket?.terminate()
       agent.destroy()
     }
+  })
+
+  it('serves trusted HTTPS and WSS on the device port while keeping the node certificate separate', async ({ skip }) => {
+    const address = Object.values(networkInterfaces()).flat().find(entry =>
+      entry?.family === 'IPv4' && !entry.internal && nearby(entry.address))?.address
+    if (address === undefined) return skip('A private IPv4 interface is required for this bind test.')
+    const hostname = 'runtime.test'
+    const cert = join(dataDir, 'web-https-cert.pem')
+    const key = join(dataDir, 'web-https-key.pem')
+    execFileSync('openssl', ['req', '-x509', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+      '-nodes', '-days', '1', '-subj', `/CN=${hostname}`, '-addext', `subjectAltName=DNS:${hostname}`,
+      '-keyout', key, '-out', cert], { stdio: 'ignore' })
+    const ca = readFileSync(cert)
+    writeJson(join(dataDir, 'web-https.json'), { address, hostname })
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
+    mkdirSync(join(dataDir, 'web'))
+    writeFileSync(join(dataDir, 'web', 'index.html'), '<title>PerkOS</title>')
+    await sharedData(ctx, dataDir)
+    const status = await remote.enable()
+    expect(status.urls).toEqual([`https://${hostname}:${port}`])
+    expect(await fetch(`${base}/auth`)).toMatchObject({ status: 401 })
+
+    const agent = new HttpsAgent({ servername: hostname, ca })
+    const call = (path: string, method: string, body?: string, token?: string) =>
+      new Promise<{ status?: number; body: string }>((resolve, reject) => {
+        const headers = { 'content-type': 'application/json', ...(token === undefined ? {} : { authorization: `Bearer ${token}` }) }
+        const request = httpsRequest({ host: address, port, agent, path, method, headers }, async response => {
+          const chunks: Buffer[] = []
+          for await (const chunk of response) chunks.push(chunk)
+          resolve({ status: response.statusCode, body: Buffer.concat(chunks).toString() })
+        })
+        request.once('error', reject)
+        request.end(body)
+      })
+    const nodePort = (tlsServer().address() as { port: number }).port
+    const pin = new PinnedLinkAgent(status.fingerprint!)
+    let socket: WebSocket | undefined
+    try {
+      expect(await call('/', 'GET')).toEqual({ status: 200, body: '<title>PerkOS</title>' })
+      const desktop = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined, remote })
+      const reporter = desktop.handlers['support.invite']!('External tester') as { token: string }
+      const draft = { requestId: 'https-pilot', kind: 'bug', title: 'Blank dialog', description: 'The task dialog was blank.' }
+      expect((await call('/support/api', 'POST', JSON.stringify(draft), reporter.token)).status).toBe(200)
+      const mcp = await call('/support/mcp', 'POST', JSON.stringify({
+        jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'support_my_reports' },
+      }), reporter.token)
+      expect(JSON.parse(JSON.parse(mcp.body).result.content[0].text)).toMatchObject([{ title: draft.title, status: 'Received' }])
+      desktop.dispose()
+      const pair = await call('/pair', 'POST', JSON.stringify({ code: remote.pair().pairing?.code, name: 'Phone' }))
+      expect(pair.status).toBe(200)
+      const admission = await call('/ticket', 'POST', undefined, JSON.parse(pair.body).token)
+      expect(admission.status).toBe(200)
+      const client = socket = new WebSocket(`wss://${address}:${port}/ws?ticket=${JSON.parse(admission.body).ticket}`, { agent })
+      const reply = await new Promise<unknown>((resolve, reject) => {
+        client.once('error', reject)
+        client.once('open', () => client.send(JSON.stringify({ id: 1, method: 'remote.me', args: [] })))
+        client.on('message', raw => {
+          const message = JSON.parse(String(raw))
+          if (message.id === 1) resolve(message)
+        })
+      })
+      expect(reply).toEqual({ id: 1, result: { scope: 'view' } })
+      expect((await pinnedPost(new URL(`https://127.0.0.1:${nodePort}/ticket`), pin, {})).status).toBe(401)
+      await remote.setReach('local')
+      expect(remote.status().urls).toEqual([base, `http://[::1]:${port}`])
+    } finally {
+      socket?.terminate()
+      pin.destroy()
+      agent.destroy()
+    }
+  })
+
+  it('keeps loopback available when the device HTTPS listener is misconfigured', async () => {
+    writeJson(join(dataDir, 'web-https.json'), { address: '0.0.0.0', hostname: 'runtime.test' })
+    expect(await remote.enable()).toMatchObject({ enabled: true, problem: expect.stringContaining('Could not start device HTTPS') })
+    expect((await fetch(`${base}/auth`)).status).toBe(401)
   })
 
   it('refuses a device token after 30 days without use and renews one used before then', async () => {

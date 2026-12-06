@@ -246,6 +246,7 @@ it('reports only the CPU measurement and timestamp from the latest load sample',
 it('reports update and emergency stop state', async () => {
   await core()
   const updater = new AutoUpdate({
+    verifyRelease: async () => undefined,
     port: 0, recoveryLog: join(dataDir, 'recovery.log'), root: dataDir, version: 'old', batchMinutes: 12, enabled: true, updateWhenIdle: true,
     busy: () => true, changed: () => {}, relaunch: () => {}, verifiedTree: () => 'abcdef123',
     run: async (_cwd, _command, args) => {

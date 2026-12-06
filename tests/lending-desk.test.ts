@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from 'node:crypto'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -61,9 +61,64 @@ it('keeps a queued task and its claim across restarts and never queues a replay 
   const clock = vi.spyOn(Date, 'now').mockReturnValue(draft.limits.until)
   try {
     expect(() => call('lend.status', next)).toThrow('does not allow')
+    expect(call('lend.cancel', next)).toMatchObject({ counter: 2, state: 'cancelled' })
+    expect(call('lend.cancel', { taskId: 'another' })).toMatchObject({ state: 'cancelled' })
+    expect(() => call('lend.submit', { taskId: 'another', counter: 2 })).toThrow('does not allow')
   } finally {
     clock.mockRestore()
   }
+})
+
+it('acknowledges cancellation before submission and keeps the latest accepted claim separate', () => {
+  const lender = key()
+  const borrower = key()
+  const grants = new LendingGrants(join(dir, 'grants.json'), vi.fn())
+  const { id } = grants.issue(lender, borrower.jwk, 'Borrower', {
+    seat: { id: 'guest', modelRoute: 'builtin/local' }, may: [...LENDING_ACTIONS],
+    limits: { until: Date.now() + 60_000, taskLimit: 3, tokenBudget: 10, minuteBudget: 10, concurrent: 1,
+      maxBundleBytes: 60, maxPatchBytes: 100, maxTaskMinutes: 5 },
+    network: { egress: [] }, terms: { outputOwner: 'borrower', deletionPromise: 'Delete workspace.' },
+  })
+  const call = (method: Parameters<LendingDesk['call']>[0], counter: number, holder = borrower.thumbprint) =>
+    new LendingDesk(dir, grants, vi.fn()).call(method, {
+      grantId: id, taskId: 'task', counter, text: 'Update the docs.', acceptance: 'Explain the change.', files: ['docs.md'],
+    }, holder, lender.thumbprint)
+
+  expect(() => call('lend.cancel', 6, key().thumbprint)).toThrow('does not allow')
+  expect(call('lend.cancel', 1)).toEqual({ grantId: id, taskId: 'task', counter: 1, state: 'cancelled' })
+  expect(call('lend.status', 1)).toMatchObject({ state: 'cancelled' })
+  expect(call('lend.submit', 1)).toMatchObject({ state: 'cancelled' })
+  expect(call('lend.submit', 2)).toMatchObject({ state: 'queued' })
+  expect(call('lend.cancel', 4)).toMatchObject({ counter: 4, state: 'cancelled' })
+  expect(call('lend.submit', 2)).toMatchObject({ state: 'queued' })
+  expect(call('lend.submit', 3)).toMatchObject({ counter: 3, state: 'cancelled' })
+  expect(call('lend.submit', 4)).toMatchObject({ counter: 4, state: 'cancelled' })
+  expect(call('lend.cancel', 4)).toMatchObject({ counter: 4, state: 'cancelled' })
+  expect(call('lend.cancel', 1)).toMatchObject({ counter: 1, state: 'cancelled' })
+  expect(call('lend.status', 2)).toMatchObject({ state: 'queued' })
+  expect(call('lend.submit', 5)).toMatchObject({ counter: 5, state: 'queued' })
+  expect(() => call('lend.submit', 4)).toThrow('no longer current')
+})
+
+it('acknowledges cancellation when a full history already precludes submission', () => {
+  const lender = key()
+  const borrower = key()
+  const grants = new LendingGrants(join(dir, 'grants.json'), vi.fn())
+  const { id } = grants.issue(lender, borrower.jwk, 'Borrower', {
+    seat: { id: 'guest', modelRoute: 'builtin/local' }, may: [...LENDING_ACTIONS],
+    limits: { until: Date.now() + 60_000, taskLimit: 3, tokenBudget: 10, minuteBudget: 10, concurrent: 1,
+      maxBundleBytes: 60, maxPatchBytes: 100, maxTaskMinutes: 5 },
+    network: { egress: [] }, terms: { outputOwner: 'borrower', deletionPromise: 'Delete workspace.' },
+  })
+  const history = Array.from({ length: 1024 }, (_, index) => ({
+    grantId: id, taskId: `task-${index}`, counter: 1, events: [{ state: 'cancelled', at: Date.now() }],
+  }))
+  writeFileSync(join(dir, `tasks-${id}.json`), JSON.stringify(history))
+  const desk = new LendingDesk(dir, grants, vi.fn())
+  const ref = { grantId: id, taskId: 'new-task', counter: 1 }
+  expect(desk.call('lend.cancel', ref, borrower.thumbprint, lender.thumbprint)).toEqual({ ...ref, state: 'cancelled' })
+  expect(() => desk.call('lend.submit', { ...ref, text: 'Task', acceptance: 'Test', files: ['source'] },
+    borrower.thumbprint, lender.thumbprint)).toThrow('task history limit')
 })
 
 it('checks each task method against the specific actions in its grant', () => {
@@ -123,4 +178,61 @@ it('requires signed caps at checkout handoff and cancels the running claim witho
   await expect(running).rejects.toThrow('cancelled')
   expect(cancel).toHaveBeenCalledWith(grant.id)
   expect(call('lend.status', ref)).toMatchObject({ state: 'cancelled' })
+})
+
+it.each(['signing', 'verification', 'write'] as const)('persists revocation and stops the sandbox even if journal %s fails', async failure => {
+  const lender = key()
+  const borrower = key()
+  const file = join(dir, 'grants.json')
+  const stop = new AbortController()
+  const run = vi.fn(() => new Promise((_, reject) => {
+    stop.signal.addEventListener('abort', () => reject(stop.signal.reason), { once: true })
+  }))
+  const cancel = vi.fn((_grantId: string) => stop.abort(new Error('revoked while running')))
+  const grants = new LendingGrants(file, (record, notices) => {
+    if (notices.includes('ended')) {
+      expect(new LendingGrants(file, vi.fn()).list()[0]?.endedAt).toBe(record.endedAt)
+      cancel(record.grant.id)
+    }
+  })
+  const desk = new LendingDesk(dir, grants, vi.fn(), { context: vi.fn() } as unknown as LendingSeats,
+    { run, cancel, running: () => false } as unknown as LendingSandbox)
+  const report = vi.fn(() => expect(stop.signal.aborted).toBe(true))
+  desk.configureJournal(() => lender, report)
+  const grant = grants.issue(lender, borrower.jwk, 'Borrower', {
+    seat: { id: 'guest', modelRoute: 'test' }, may: [...LENDING_ACTIONS],
+    limits: { until: Date.now() + 60_000, taskLimit: 2, tokenBudget: 10, minuteBudget: 10, concurrent: 1,
+      maxBundleBytes: 100, maxPatchBytes: 100, maxTaskMinutes: 1 },
+    sandbox: { cpus: 1, memoryMiB: 128, diskMiB: 16 },
+    network: { egress: [] }, terms: { outputOwner: 'borrower', deletionPromise: 'Delete the workspace.' },
+  })
+  const ref = { grantId: grant.id, taskId: 'task', counter: 1 }
+  desk.call('lend.submit', { ...ref, text: 'Task', acceptance: 'Test', files: ['fixture'] }, borrower.thumbprint, lender.thumbprint)
+  const running = desk.run(ref, lender.thumbprint, dir, vi.fn())
+  const rejected = expect(running).rejects.toThrow('revoked while running')
+  const originalSign = lender.sign.bind(lender)
+  const sign = vi.spyOn(lender, 'sign').mockImplementation((...args) => {
+    if (failure === 'signing') throw new Error('journal signer unavailable')
+    // The revocation rename has completed by the time the journal entry is signed.
+    if (failure === 'write') mkdirSync(file + '.tmp')
+    return originalSign(...args)
+  })
+  try {
+    if (failure === 'verification') {
+      const stored = JSON.parse(readFileSync(file, 'utf8'))
+      stored[0].journal.head = 'corrupt'
+      writeFileSync(file, JSON.stringify(stored))
+      grants.endLink(borrower.jwk, 'lent')
+    } else if (failure === 'write') {
+      grants.end(grant.id)
+      rmSync(file + '.tmp', { recursive: true, force: true })
+    } else grants.end(grant.id)
+    expect(cancel).toHaveBeenCalledWith(grant.id)
+    expect(report).toHaveBeenCalledExactlyOnceWith(grant.id, expect.any(Error))
+    expect(() => new LendingGrants(file, vi.fn()).authorize(grant.id, borrower.thumbprint, 'submit')).toThrow('does not allow')
+  } finally {
+    sign.mockRestore()
+    cancel(grant.id)
+    await rejected
+  }
 })

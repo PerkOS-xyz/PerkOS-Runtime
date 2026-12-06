@@ -1,7 +1,11 @@
+import { LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
-import { LENDING_ACTIONS, type LendingAction, type LendingGrant, type LendingGrantDraft, type LendingGrantUpdate, type LendingGrantView, type LendingLimits, type LendingSandboxLimits, type LendingUsage } from '../../shared/contract'
+import { LENDING_ACTIONS, type LendingAction, type LendingAudit, type LendingGrant, type LendingGrantDraft, type LendingGrantUpdate, type LendingGrantView, type LendingLimits, type LendingSandboxLimits, type LendingUsage } from '../../shared/contract'
+import { appendLendingEvent, emptyLendingJournal, lendingReceiptHash, lendingReceipts, sameLendingClaim, verifiesLendingJournal,
+  verifiesLendingReceipt, type LendingJournal, type LendingJournalEvent, type LendingReceipt,
+  type LendingTaskJournalEvent, type SettledLendingReceipt } from '../plugins/lending/journal'
 import { signEnd, verifiesEnd } from './link-ended'
 import { signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
 import { readJson, writeJson } from './store'
@@ -11,7 +15,7 @@ export const LENDING_GRANTS_HEADER = 'perkos-lending-grants'
 const EMPTY_USAGE: LendingUsage = { tasks: 0, tokens: 0, minutes: 0 }
 type GrantBody = Omit<LendingGrant, 'signature'>
 type Notice = 'warning' | 'exhausted' | 'ended'
-type KeptGrant = LendingGrantView & { issuerKey: PublicJwk; endProof?: string; linkEndedAt?: number }
+type KeptGrant = LendingGrantView & { issuerKey: PublicJwk; endProof?: string; linkEndedAt?: number; journal?: LendingJournal }
 
 /** A closed device link also ends the local record, independently of its signed grant history. */
 function grantEnd(grant: KeptGrant): number | undefined {
@@ -112,7 +116,7 @@ export function signLendingGrant(key: NodeKey, holder: PublicJwk, value: unknown
 
 export function verifiesLendingGrant(value: unknown, key: PublicJwk): value is LendingGrant {
   const { signature, ...body } = fields(value)
-  if (typeof signature !== 'string' || signature.length > 4096
+  if (typeof signature !== 'string' || signature.length > LEGACY_PROOF_MAX_CHARS
     || signature.split('.').some(part => Buffer.from(part, 'base64url').toString('base64url') !== part)) return false
   const { id, issuedAt, issuer, holder } = body
   if (typeof id !== 'string' || !/^[\da-f-]{36}$/.test(id) || typeof issuedAt !== 'number'
@@ -142,13 +146,27 @@ function usageOf(value: unknown): LendingUsage | undefined {
   return { tasks, tokens, minutes }
 }
 
+function addUsage(before: LendingUsage, delta: LendingUsage): LendingUsage {
+  const usage = usageOf({ tasks: before.tasks + delta.tasks, tokens: before.tokens + delta.tokens, minutes: before.minutes + delta.minutes })
+  if (usage === undefined) throw new Error('Lending usage is out of range.')
+  return usage
+}
+
 function endClaims(grant: LendingGrant, at: number) {
   return { from: grant.issuer, to: grant.holder, grant: `lending:${grant.id}`, at }
 }
 
 export class LendingGrants {
+  private auditFailure = (id: string, error: unknown): void => { console.error('Lending journal write failed', id, error) }
+
   constructor(private readonly file: string,
-    private readonly changed: (grant: LendingGrantView, notices: Notice[]) => void) {}
+    private readonly changed: (grant: LendingGrantView, notices: Notice[]) => void,
+    private signingKey?: () => NodeKey | undefined) {}
+
+  configureJournal(key: () => NodeKey | undefined, report: (id: string, error: unknown) => void): void {
+    this.signingKey = key
+    this.auditFailure = report
+  }
 
   private stored(): KeptGrant[] { return readJson(this.file, []) as KeptGrant[] }
 
@@ -161,8 +179,12 @@ export class LendingGrants {
   }
 
   private keep(current: KeptGrant[], next: KeptGrant, before?: KeptGrant): void {
-    writeJson(this.file, [...current.filter(record => record.grant.id !== next.grant.id), next])
+    this.persist(current, next)
     this.notify(next, before)
+  }
+
+  private persist(current: KeptGrant[], next: KeptGrant): void {
+    writeJson(this.file, [...current.filter(record => record.grant.id !== next.grant.id), next])
   }
 
   private notify(next: KeptGrant, before?: KeptGrant): void {
@@ -172,13 +194,118 @@ export class LendingGrants {
     if (previousBudget < 0.8 && used >= 0.8) notices.push('warning')
     if (previousBudget < 1 && used >= 1) notices.push('exhausted')
     if ((before === undefined || grantEnd(before) === undefined) && grantEnd(next) !== undefined) notices.push('ended')
-    this.changed(next, notices)
+    const { grant, usage, direction, peerName } = next
+    const endedAt = grantEnd(next)
+    this.changed({ grant, usage, direction, peerName, ...(endedAt === undefined ? {} : { endedAt }) }, notices)
+  }
+
+  private journalFor(record: KeptGrant): LendingJournal {
+    const journal = record.journal ?? emptyLendingJournal()
+    const author = record.direction === 'lent' ? record.grant.issuer : record.grant.holder
+    if (!verifiesLendingGrant(record.grant, record.issuerKey) || !verifiesLendingJournal(journal, record.grant, author)) {
+      throw new Error('The lending journal failed verification.')
+    }
+    return journal
+  }
+
+  private append(record: KeptGrant, key: NodeKey, event: LendingJournalEvent): KeptGrant {
+    const author = record.direction === 'lent' ? record.grant.issuer : record.grant.holder
+    if (key.thumbprint !== author) throw new Error('The lending journal belongs to a different node.')
+    if (!verifiesLendingGrant(record.grant, record.issuerKey)) throw new Error('The lending journal failed verification.')
+    return { ...record, journal: appendLendingEvent(record.journal ?? emptyLendingJournal(), record.grant, key, event) }
+  }
+
+  private localAuthor(record: KeptGrant): NodeKey | undefined {
+    const key = this.signingKey?.()
+    const author = record.direction === 'lent' ? record.grant.issuer : record.grant.holder
+    return key?.thumbprint === author ? key : undefined
+  }
+
+  private audit(id: string, write: () => void): void {
+    try { write() }
+    catch (error) { this.auditFailure(id, error) }
+  }
+
+  private auditEnd(id: string, key?: NodeKey, first?: LendingJournalEvent): void {
+    this.audit(id, () => {
+      const current = this.stored()
+      const record = current.find(each => each.grant.id === id)
+      const endedAt = record && grantEnd(record)
+      if (record === undefined || endedAt === undefined) return
+      const author = key ?? this.localAuthor(record)
+      if (author === undefined && this.signingKey === undefined) return
+      if (author === undefined) throw new Error('The lending journal signing key is unavailable.')
+      const next = first === undefined ? record : this.append(record, author, first)
+      const ended = this.append(next, author, { kind: 'ended', endedAt })
+      writeJson(this.file, current.map(each => each === record ? ended : each))
+    })
+  }
+
+  journal(grantId: string): LendingJournal {
+    const record = this.stored().find(record => record.grant.id === grantId)
+    if (record === undefined) throw new Error('This computer does not have that lending grant.')
+    return this.journalFor(record)
+  }
+
+  auditTrail(grantId: string): LendingAudit {
+    const record = this.stored().find(each => each.grant.id === grantId)
+    if (record === undefined) throw new Error('This computer does not have that lending grant.')
+    const journal = this.journalFor(record)
+    return { grant: record.grant, issuerKey: record.issuerKey, journal, receiptHashes: lendingReceipts(journal).map(lendingReceiptHash) }
+  }
+
+  recordTaskEvent(key: NodeKey, event: LendingTaskJournalEvent, once = false): void {
+    const current = this.stored()
+    const before = current.find(record => record.grant.id === event.task.grantId)
+    if (before === undefined) throw new Error('This computer does not have that lending grant.')
+    if (once && this.journalFor(before).entries.some(entry => isDeepStrictEqual(entry.event, event))) return
+    const next = this.append(before, key, event)
+    writeJson(this.file, current.map(record => record === before ? next : record))
+  }
+
+  /** The first receipt meters the run on the lender. Only the borrower's acceptance meters a task. */
+  recordReceipt(key: NodeKey, receipt: LendingReceipt | SettledLendingReceipt, meterRun = true): void {
+    const current = this.stored()
+    const before = current.find(record => record.grant.id === receipt.grantId)
+    if (before === undefined) throw new Error('This computer does not have that lending grant.')
+    const { grant, direction } = before
+    const author = direction === 'lent' ? grant.issuer : grant.holder
+    if (key.thumbprint !== author || !verifiesLendingReceipt(receipt, grant)
+      || receipt.modelRoute !== grant.seat.modelRoute || receipt.startedAt < grant.issuedAt) {
+      throw new Error('Invalid lending receipt for this grant and node.')
+    }
+    const receipts = lendingReceipts(this.journalFor(before))
+    const previous = receipts.find(each => sameLendingClaim(each, receipt))
+    if (previous !== undefined && lendingReceiptHash(previous) !== lendingReceiptHash(receipt)) {
+      throw new Error('This claim already has a different lending receipt.')
+    }
+    const outcome = 'outcome' in receipt ? receipt.outcome : undefined
+    if (outcome === undefined) {
+      if (previous !== undefined) return
+    } else {
+      if (previous === undefined) throw new Error('Record the lender’s receipt before its outcome.')
+      if ('outcome' in previous) {
+        if (previous.outcome === outcome) return
+        throw new Error('This lending receipt already has a different outcome.')
+      }
+    }
+    const event: LendingJournalEvent = 'outcome' in receipt ? { kind: receipt.outcome, receipt } : { kind: 'receipt', receipt }
+    const next = this.append(before, key, event)
+    if (direction === 'lent') {
+      const accepted = outcome === 'accepted' && !receipts.some(each => each.taskId === receipt.taskId
+        && 'outcome' in each && each.outcome === 'accepted')
+      if (accepted && before.usage.tasks >= grant.limits.taskLimit) throw new Error('This lending grant has used its task limit.')
+      const meter = outcome === undefined && meterRun
+      next.usage = addUsage(before.usage, { tasks: accepted ? 1 : 0, tokens: meter ? receipt.tokens : 0, minutes: meter ? receipt.minutes : 0 })
+    }
+    this.keep(current, next, before)
   }
 
   issue(key: NodeKey, holder: PublicJwk, peerName: string, draft: LendingGrantDraft,
     session?: { prepare: (id: string) => void; discard: (id: string) => void }): LendingGrant {
     const grant = signLendingGrant(key, holder, draft)
-    const record: KeptGrant = { grant, peerName, issuerKey: key.jwk, direction: 'lent', usage: EMPTY_USAGE }
+    const record = this.append({ grant, peerName, issuerKey: key.jwk, direction: 'lent', usage: EMPTY_USAGE }, key,
+      { kind: 'issued', usage: EMPTY_USAGE })
     try {
       session?.prepare(grant.id)
       writeJson(this.file, [...this.stored(), record])
@@ -220,14 +347,28 @@ export class LendingGrants {
       }
       if (endedAt === before.endedAt && isDeepStrictEqual(usage, before.usage)) return
     }
-    this.keep(current, { grant, usage, peerName, direction: 'borrowed', issuerKey, endedAt, endProof }, before)
+    let next: KeptGrant = { ...before, grant, usage, peerName, direction: 'borrowed', issuerKey, endedAt, endProof }
+    const event = before === undefined ? { kind: 'issued', usage } as const
+      : isDeepStrictEqual(usage, before.usage) ? undefined : { kind: 'changed', usage } as const
+    if (endedAt !== undefined && before?.endedAt !== endedAt) {
+      this.persist(current, next)
+      try { this.notify(next, before) }
+      finally { this.auditEnd(grant.id, holder, event) }
+      return
+    }
+    if (event !== undefined) next = this.append(next, holder, event)
+    this.keep(current, next, before)
   }
 
   end(id: string): void {
     const current = this.stored()
     const before = current.find(record => record.direction === 'lent' && record.grant.id === id)
     if (before === undefined) throw new Error('This computer did not issue that grant.')
-    if (grantEnd(before) === undefined) this.keep(current, { ...before, endedAt: Math.max(Date.now(), before.grant.issuedAt) }, before)
+    if (grantEnd(before) !== undefined) return
+    const next = { ...before, endedAt: Math.max(Date.now(), before.grant.issuedAt) }
+    this.persist(current, next)
+    try { this.notify(next, before) }
+    finally { this.auditEnd(id) }
   }
 
   endLink(peer: PublicJwk, direction: LendingGrantView['direction'], at = Date.now()): void {
@@ -242,7 +383,15 @@ export class LendingGrants {
     })
     if (ended.length === 0) return
     writeJson(this.file, records)
-    for (const { before, next } of ended) this.notify(next, before)
+    const failures: unknown[] = []
+    for (const { before, next } of ended) {
+      try { this.notify(next, before) }
+      catch (error) { failures.push(error) }
+    }
+    for (const { before } of ended) {
+      if (grantEnd(before) === undefined) this.auditEnd(before.grant.id)
+    }
+    if (failures.length > 0) throw new AggregateError(failures, 'Could not notify all lending grants of the closed link.')
   }
 
   /** Check the lender's current record before acting on a grant. */
@@ -250,12 +399,13 @@ export class LendingGrants {
     returningPatch = false): LendingGrant {
     const record = this.stored().find(each => each.direction === 'lent' && each.grant.id === id && each.grant.holder === holder)
     const finalResult = action === 'result' && returningPatch
-    if (record === undefined || grantEnd(record) !== undefined || (!finalResult && record.grant.limits.until <= now)
+    const canSettle = finalResult || (action === 'cancel' && deskIssuer !== undefined)
+    if (record === undefined || grantEnd(record) !== undefined || (!canSettle && record.grant.limits.until <= now)
       || (deskIssuer !== undefined && record.grant.issuer !== deskIssuer)
       || (action !== 'end' && !record.grant.may.includes(action))) {
       throw new Error('This lending grant does not allow the call.')
     }
-    if (!finalResult && (deskIssuer !== undefined || action === 'submit') && budget(record) >= 1) {
+    if (!canSettle && (deskIssuer !== undefined || action === 'submit') && budget(record) >= 1) {
       throw new Error('This lending grant has used its budget.')
     }
     return record.grant
@@ -268,10 +418,14 @@ export class LendingGrants {
     if (before === undefined) throw new Error('This computer did not issue that grant.')
     const change = usageOf(delta)
     if (change === undefined) throw new Error('Lending usage must be nonnegative.')
-    const usage = usageOf({
-      tasks: before.usage.tasks + change.tasks, tokens: before.usage.tokens + change.tokens, minutes: before.usage.minutes + change.minutes,
+    const usage = addUsage(before.usage, change)
+    if (isDeepStrictEqual(usage, before.usage)) return
+    let next = { ...before, usage }
+    this.audit(id, () => {
+      const author = this.localAuthor(before)
+      if (author !== undefined) next = this.append(next, author, { kind: 'changed', usage })
+      else if (this.signingKey !== undefined) throw new Error('The lending journal signing key is unavailable.')
     })
-    if (usage === undefined) throw new Error('Lending usage is out of range.')
-    if (!isDeepStrictEqual(usage, before.usage)) this.keep(current, { ...before, usage }, before)
+    this.keep(current, next, before)
   }
 }

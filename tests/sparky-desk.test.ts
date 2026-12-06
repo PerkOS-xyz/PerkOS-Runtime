@@ -1,7 +1,7 @@
 import { linkComputers } from './link-fixture'
 import * as projectFolderClone from '../src/main/core/project-folder-clone'
 import { projectDestination } from '../src/main/core/project-folder-preview'
-import { linkGrants } from '../src/main/link-permission'
+import { linkCall, linkGrants } from '../src/main/link-permission'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
@@ -9,7 +9,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
-import { FINISH_REVIEW, homeProposalBrief, parseProposal, proposalBrief, splitProposal, proposalDecision, taskNameRule, taskScopeRules } from '../src/shared/sparky-proposal'
+import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW, homeProposalBrief, parseProposal, proposalBrief, splitProposal, proposalDecision, taskNameRule, taskScopeRules } from '../src/shared/sparky-proposal'
 import { LINK_ACTIONS, type ChatMessage, type CoreEvent, type ReviewRecord, type RuntimeStatus, type Task } from '../src/shared/contract'
 import { buildApi } from '../src/shared/client'
 import { waitingForSparky } from '../src/shared/sparky-recovery'
@@ -29,6 +29,7 @@ import { Log } from '../src/main/core/log'
 import { Coordinator } from '../src/main/core/coordinator'
 import { Knowledge } from '../src/main/core/knowledge'
 import { Orgs } from '../src/main/core/orgs'
+import { OplogSync } from '../src/main/core/oplog-sync'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
 import { Roster } from '../src/main/core/roster'
@@ -3629,7 +3630,16 @@ describe('Sparky proposals', () => {
     }
   })
 
-  it.each(['Review', 'Backlog'] as const)('closes a linked %s task with a verified replacement pull request in main', async status => {
+  it.each([
+    ['scoped link', undefined, 'Review'],
+    ['older owner', undefined, 'Review'],
+    ['read-only link', 'may not approve', 'Review'],
+    ['other agent', 'may not approve', 'Review'],
+    ['changed review on the owner', 'task changed on its owner computer', 'Review'],
+    ['approval revoked during verification', 'may not approve', 'Review'],
+    ['scoped link for held work', undefined, 'Backlog'],
+    ['held state changed on the owner', 'task changed on its owner computer', 'Backlog'],
+  ] as const)('handles a verified replacement over a linked computer with %s', async (scenario, failure, status) => {
     const replaced = 'https://github.com/example/repo/pull/12'
     const replacementPr = 'https://github.com/example/repo/pull/13'
     const commit = 'a'.repeat(40)
@@ -3641,8 +3651,10 @@ describe('Sparky proposals', () => {
       'repos/example/repo/git/ref/heads/main': { object: { sha: main } },
       [`repos/example/repo/compare/${commit}...${main}`]: { status: 'ahead', merge_base_commit: { sha: commit } },
     }
+    let canApprove = scenario !== 'read-only link'
     const github = vi.fn(async ([method, route]: string[]) => {
       if (method !== 'api' || route === undefined || !(route in routes)) throw new Error('Unexpected GitHub call')
+      if (scenario === 'approval revoked during verification') canApprove = false
       return JSON.stringify(routes[route])
     })
     const ctx = await core()
@@ -3650,19 +3662,31 @@ describe('Sparky proposals', () => {
     try {
       const owner = remote.nodes.self()
       const project = remote.projects.create({ orgId: remote.orgs.active(), name: 'Coffee shop' })
-      const task = remote.projects.createTask({ projectId: project.id, name: 'Checkout page', status, ownerNode: owner.id })
+      const builder = remote.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
+      const task = remote.projects.createTask({ projectId: project.id, name: 'Checkout page', agentId: builder.id, status, ownerNode: owner.id })
       remote.projects.record(task.id, {
         pr: replaced, pushRepo: 'example/repo', branch: 'original-attempt', approvedHead: 'c'.repeat(40),
         ...(status === 'Backlog' ? {
-          dispatchState: 'held', attempt: { attemptId: `${task.id}:1`, runId: 'run-1', runNumber: 1, agentId: 'builder' },
+          dispatchState: 'held', attempt: { attemptId: `${task.id}:1`, runId: 'run-1', runNumber: 1, agentId: builder.id },
         } : {}),
       })
+      const laptop = ctx.nodes.self().id
+      linkGrants.set(remote.root, node => node === laptop ? {
+        projects: [project.id], agents: scenario === 'other agent' ? [] : [builder.id],
+        may: canApprove ? ['see state', 'approve and merge'] : ['see state'],
+        givenAt: Date.now(), givenBy: 'person', completed: 0,
+      } : undefined)
       const scope = 'project:' + project.id
       ctx.projects.adopt(remote.projects.project(project.id)!)
       ctx.oplog.apply(scope, remote.oplog.since(scope, {}))
+      const legacy = scenario === 'older owner'
+      if (!legacy) await ctx.plugin(OplogSync)
+      const sync = legacy ? undefined : vi.spyOn(ctx.oplogSync, 'sync').mockResolvedValue([])
       vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...owner, url: 'http://peer', linkedAt: 0, queued: [], state: 'online' }])
-      const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_node, method, args, asking) =>
-        createApi(remote, { ...host, local: false, peer: ctx.nodes.self().id, asking }).handlers[method]!(...args))
+      const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (_node, method, args, asking) => {
+        if (legacy && method === FINISH_LINKED_REPLACEMENT) throw new Error(`Unknown call ${method}.`)
+        return createApi(remote, { ...host, local: false, peer: laptop, asking }).handlers[method]!(...args)
+      })
       const reason = 'The verified implementation replaced the original attempt.'
       const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'done', task: task.code, reason, replacementPr }])
       expect(proposal.reply?.card, proposal.reply?.content).toMatchObject({ kind: 'proposal', buttonOnly: true, rows: [
@@ -3670,8 +3694,25 @@ describe('Sparky proposals', () => {
       ] })
       await expect(proposal.decide(true, 'voice')).rejects.toThrow('Choose Do it')
       expect(github).not.toHaveBeenCalled()
+      if (scenario === 'changed review on the owner') remote.projects.record(task.id, { status: 'Backlog' })
+      if (scenario === 'held state changed on the owner') remote.projects.record(task.id, { dispatchState: null })
       await proposal.decide(true)
-      expect(call).toHaveBeenCalledWith(owner.id, FINISH_REVIEW, [task.id, { reason, replacementPr }], AT_THE_WINDOW)
+      expect(call).toHaveBeenCalledWith(owner.id, FINISH_LINKED_REPLACEMENT,
+        [task.id, { reason, replacementPr }, expect.stringMatching(/^[a-f0-9]{64}$/)], AT_THE_WINDOW)
+      if (legacy) expect(call).toHaveBeenCalledWith(owner.id, FINISH_REVIEW, [task.id, { reason, replacementPr }], AT_THE_WINDOW)
+      else expect(sync).not.toHaveBeenCalled()
+      if (failure !== undefined) {
+        expect(proposal.history().at(-1)?.content).toContain(failure)
+        expect(remote.projects.task(task.id)?.completion).toBeUndefined()
+        if (scenario !== 'approval revoked during verification') expect(github).not.toHaveBeenCalled()
+        return
+      }
+      if (!legacy) {
+        expect(linkCall(remote, linkGrants.get(remote.root)!(laptop)!, 'oplog.since', [scope, {}]).allowed).toBe(false)
+        const phone = createApi(remote, { ...host, local: false, peer: laptop,
+          asking: { for: { kind: 'person', device: 'phone' }, scope: 'act' } }).handlers
+        expect(() => phone[FINISH_LINKED_REPLACEMENT]!(task.id, { reason, replacementPr }, 'not confirmed')).toThrow(NOT_AT_THE_WINDOW)
+      }
       expect(github.mock.calls).toEqual(Object.keys(routes).map(route => [['api', route]]))
       const closed = remote.projects.task(task.id)!
       expect(closed).toMatchObject({
@@ -3699,6 +3740,8 @@ describe('Sparky proposals', () => {
       await expect(ctx.work.finishReplacedReview(task.id, reason, person, pr)).rejects.toThrow('after a build attempt')
       ctx.projects.record(task.id, { attempt: { attemptId: `${task.id}:1`, runId: 'run-1', runNumber: 1, agentId: 'builder' } })
       await expect(ctx.work.finishReplacedReview(task.id, reason, person)).rejects.toThrow('with a replacement pull request')
+      ctx.projects.record(task.id, { dispatchState: null })
+      await expect(ctx.work.finishReplacedReview(task.id, reason, person, pr)).rejects.toThrow('must be in Review or held')
       expect(github).not.toHaveBeenCalled()
       expect(ctx.projects.task(task.id)?.status).toBe('Backlog')
     } finally { await ctx.fiber.dispose() }

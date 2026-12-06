@@ -7,12 +7,13 @@
  * the person's Tailscale network). Managing remote access itself stays on
  * this computer.
  */
+import { LEGACY_PROOF_MAX_CHARS } from './core/crypto-policy'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { addAbortListener } from 'node:events'
 import { isDeepStrictEqual } from 'node:util'
-import { createReadStream, existsSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { TLSSocket } from 'node:tls'
@@ -24,16 +25,20 @@ import type { Context, Fiber } from '@deepseek-ai/cordis'
 import { type WebSocket, WebSocketServer } from 'ws'
 import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_REACH_PART_MS } from '../shared/linked-timeout'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/board-events'
+import { Support } from './core/support'
+import { serveSupport, supportApiPath, supportMcpPath } from './support-http'
 import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LendingOffer, type LendingRequestView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { ROUTE_CLASS_LABELS } from '../shared/model-choice'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
-import { type Asking, askingOf, sayable } from '../shared/initiator'
+import { type Asking, askingOf, BY_ITSELF, sayable } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler, LINKED_SEND_BACK, WORK_CALLS, WORK_PERMISSION } from './api'
 import type { NotPeer, Peer } from './core/account'
+import { hashOf } from './core/knowledge'
 import { PRIVATE_SCOPE_SYNC_VERSION, PRIVATE_SYNC_REQUIRES_TLS, privateSyncAccess, privateSyncUsesKey } from './core/knowledge-privacy'
 import { receiveRecoveryCall, recoveryCall, type RecoveryOperation, type RecoveryPeer } from './core/knowledge-recovery'
-import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey, renewedLinkKey, takeEncryptionKey, publicJwk, type PublicJwk, signedBy, thumbprintOf } from './core/node-key'
-import { encryptedPort, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
+import { knowledgeRelayCodec, knowledgeRelayMethod, type KnowledgeRelayPeer } from './core/knowledge-sync'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, encryptionPublicJwk, nodeEncryptionKey, offeredEncryptionKey, proofKey, renewedLinkKey, takeEncryptionKey, publicJwk, type PublicJwk, signedBy, type SealedNodeFrame, thumbprintOf } from './core/node-key'
+import { encryptedPort, linkTlsDetails, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
 import { LENDING_GRANTS_HEADER, lendingDraft, LendingGrants, lendingSandboxLimits } from './core/lending-grant'
@@ -45,6 +50,7 @@ import { timed } from './core/perf'
 import { LINK_QUEUE_CHARS, LinkQueue } from './core/link-queue'
 import { listenBoard, type BoardChange } from './core/board-queue'
 import { readJson, writeJson } from './core/store'
+import { deviceHttps } from './core/device-https'
 import { cleanComputerName } from '../shared/computer-name'
 import { networkLabel, networkRank, parseHardwarePorts } from '../shared/network-label'
 import { forOthers, forwardEvents, NOT_TO_LINKED_COMPUTERS } from './events'
@@ -60,6 +66,7 @@ import type { AllowWriter } from './core/projects'
 import { projectScope, scopeProject } from './core/board'
 import { allowsOplogPull } from './core/oplog-sync'
 import { sharedReachDelegation } from './core/oplog'
+import { ENCRYPTED_NODE_LINK_REQUIRED, plainNodeLinksAllowed } from './core/link-retirement'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -71,6 +78,41 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export const REMOTE_PORT = 3170
+
+type ReceiveKnowledgeFrame = (sender: string, frame: SealedNodeFrame) => Promise<SealedNodeFrame>
+
+/** In-process relay. Routing uses node IDs, and the log and optional cloud sink see only sizes and sealed bytes. */
+export class SimulatedKnowledgeRelay {
+  private readonly endpoints = new Map<string, ReceiveKnowledgeFrame>()
+
+  constructor(
+    private readonly log: (entry: { frames: number; bytes: number }) => void,
+    private readonly storeCloudCopy?: (frame: Uint8Array) => void,
+  ) {}
+
+  register(nodeId: string, receive: ReceiveKnowledgeFrame): () => void {
+    this.endpoints.set(nodeId, receive)
+    return () => {
+      if (this.endpoints.get(nodeId) === receive) this.endpoints.delete(nodeId)
+    }
+  }
+
+  async exchange(sender: string, recipient: string, frame: SealedNodeFrame): Promise<SealedNodeFrame> {
+    const receive = this.endpoints.get(recipient)
+    if (receive === undefined) throw new Error('The knowledge relay cannot reach the linked computer.')
+    return this.forward(await receive(sender, this.forward(frame)))
+  }
+
+  forward(frame: SealedNodeFrame): SealedNodeFrame {
+    const wire = new Uint8Array(frame) as SealedNodeFrame
+    this.log({ frames: 1, bytes: wire.byteLength })
+    if (this.storeCloudCopy !== undefined) this.storeCloudCopy(new Uint8Array(wire))
+    return wire
+  }
+}
+
+type KnowledgeRelayReceipt = { digest: string; expiresAt: number; reply?: string }
+type KnowledgeRelayOutcome = { result: unknown } | { error: string }
 
 export interface IncomingComputer {
   id: string
@@ -242,6 +284,13 @@ function loopback(address: string | undefined): boolean {
   return ip === '::1' || /^127\./.test(ip ?? '')
 }
 
+function deviceRequiresTls(device: Device): boolean {
+  return device.tlsRequired === true || (device.nodeId !== undefined && !plainNodeLinksAllowed())
+}
+
+const NODE_LINK_POSTS = new Set([TLS_DISCOVERY, LINK_END_PATH,
+  '/pair/computer', '/pair/computer/finish', '/pair/computer/status', '/pair/account', '/pair/account/finish'])
+
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -297,8 +346,12 @@ export class RemoteAccess {
   private lendingListener?: lending.DeskListener
   private lendingInvitation?: { id: string; secret: string; offer: LendingOffer }
   private server: Server | undefined
+  private disconnectKnowledgeRelay?: () => void
+  private readonly knowledgeRelayPending = new Map<string, Promise<SealedNodeFrame>>()
+  private knowledgeRelayPrunedAt = 0
   private hardwarePorts?: Record<string, string>
   private tlsPort: number | undefined
+  private webDeviceUrl: string | undefined
   private readonly servers = new Set<Server>()
   private readonly tlsConnections = new Set<Socket>()
   private readonly peerLinks = new WeakMap<WebSocket, PeerLinkJournal>()
@@ -710,6 +763,150 @@ export class RemoteAccess {
 
   private grantTo(nodeId: string): LinkPermission | undefined {
     return this.devices().find(device => device.nodeId === nodeId)?.permission
+  }
+
+  /** Attach the simulated relay and select which outgoing KnowledgeSync links use it. */
+  connectKnowledgeRelay(relay: SimulatedKnowledgeRelay, outgoing: readonly string[] = []): () => void {
+    this.disconnectKnowledgeRelay?.()
+    const self = this.ctx.nodes.self().id
+    // Silent: endpoint errors are kept from the relay, which sees only delivery failure.
+    const unregister = relay.register(self, (sender, frame) => this.receiveKnowledgeFrame(sender, frame).catch(() => {
+      throw new Error('The knowledge relay frame was refused.')
+    }))
+    const disconnect = [...new Set(outgoing)].map(peer => this.ctx.knowledgeSync.connectRelay(peer, async (method, args) => {
+      const target = this.knowledgeRelayTarget(peer)
+      const codec = await this.knowledgeRelayEndpoint(target)
+      const { id, wire } = await codec.seal(Buffer.from(JSON.stringify({ method, args })))
+      const checkTarget = () => {
+        const current = this.knowledgeRelayTarget(peer)
+        if (thumbprintOf(current.identity) !== thumbprintOf(target.identity) || current.encryption.x !== target.encryption.x) {
+          throw new Error('The linked computer changed its keys during knowledge sync.')
+        }
+      }
+      const send = () => {
+        checkTarget()
+        return relay.exchange(self, peer, wire)
+      }
+      let reply: SealedNodeFrame
+      try { reply = await send() } catch {
+        // An acknowledgement can be lost after delivery. Redeliver the same frame ID and bytes.
+        reply = await send()
+      }
+      const opened = await codec.open(reply)
+      const outcome = objectOf(JSON.parse(Buffer.from(opened.body).toString('utf8')))
+      checkTarget()
+      if (outcome.requestId !== id) throw new Error('Invalid knowledge relay acknowledgement.')
+      if (typeof outcome.error === 'string') throw new Error(outcome.error)
+      if (!Object.hasOwn(outcome, 'result')) throw new Error('Invalid knowledge relay acknowledgement.')
+      return outcome.result
+    }))
+    const close = () => {
+      unregister()
+      for (const each of disconnect) each()
+      if (this.disconnectKnowledgeRelay === close) this.disconnectKnowledgeRelay = undefined
+    }
+    this.disconnectKnowledgeRelay = close
+    return close
+  }
+
+  private knowledgeRelayTarget(id: string): KnowledgeRelayPeer {
+    const links = readJson(join(this.options.dataDir, 'nodes.json'), [])
+    const saved = Array.isArray(links) ? links.find((link): link is Record<string, unknown> =>
+      typeof link === 'object' && link !== null && link.id === id) : undefined
+    const identity = publicJwk(saved?.key)
+    const encryption = encryptionPublicJwk(saved?.encryptionKey)
+    if (identity === undefined || encryption === undefined || saved?.encryptionKeySigned !== true || saved.permissionEnded != null) {
+      throw new Error('The knowledge relay needs an active link with a signed encryption key.')
+    }
+    return { id, identity, encryption }
+  }
+
+  private knowledgeRelaySender(id: string): { device: Device; peer: KnowledgeRelayPeer } {
+    const device = this.devices().find(each => each.nodeId === id)
+    const identity = publicJwk(device?.key)
+    const encryption = encryptionPublicJwk(device?.encryptionKey)
+    if (identity === undefined || encryption === undefined || device?.encryptionKeySigned !== true || device.permission === undefined
+      || permissionEnd(device.permission) !== undefined || this.unconfirmed(device) || this.keyMismatches.has(device.id)) {
+      throw new Error('The knowledge relay needs an active link with a signed encryption key.')
+    }
+    return { device, peer: { id, identity, encryption } }
+  }
+
+  private async knowledgeRelayEndpoint(peer: KnowledgeRelayPeer) {
+    const identity = this.ctx.nodes.key
+    const encryption = await nodeEncryptionKey(this.ctx.secrets, false)
+    if (identity === undefined || encryption === undefined || encryption.jwk.x !== this.ctx.nodes.encryptionKey?.x) {
+      throw new Error('Unlock this computer’s keys before syncing through the relay.')
+    }
+    return knowledgeRelayCodec({ id: this.ctx.nodes.self().id, identity, encryption: encryption.privateKey }, peer)
+  }
+
+  private async receiveKnowledgeFrame(sender: string, frame: SealedNodeFrame): Promise<SealedNodeFrame> {
+    const { device, peer } = this.knowledgeRelaySender(sender)
+    const codec = await this.knowledgeRelayEndpoint(peer)
+    const { id, expiresAt, digest, body } = await codec.open(frame)
+    const request = objectOf(JSON.parse(Buffer.from(body).toString('utf8')))
+    if (!knowledgeRelayMethod(request.method) || !Array.isArray(request.args)) throw new Error('Invalid knowledge relay call.')
+    const { method } = request
+    const args = fromJson(request.args)
+    const authorize = () => {
+      const current = this.knowledgeRelaySender(sender)
+      if (current.device.id !== device.id || thumbprintOf(current.peer.identity) !== thumbprintOf(peer.identity)
+        || current.peer.encryption.x !== peer.encryption.x) throw new Error('The linked computer changed during knowledge sync.')
+      const permission = this.authorizeLink(device.id, sender, method, args)
+      if (permission.error !== undefined) throw new Error(permission.error)
+      return permission.filter
+    }
+    authorize()
+    const now = Date.now()
+    if (expiresAt <= now) throw new Error('The sealed node frame expired.')
+    const dir = join(this.options.dataDir, 'knowledge-relay-receipts')
+    this.pruneKnowledgeRelayReceipts(dir, now)
+    const file = join(dir, `${hashOf(JSON.stringify([sender, thumbprintOf(peer.identity), id]))}.json`)
+    const saved = readJson(file, undefined) as KnowledgeRelayReceipt | undefined
+    if (saved !== undefined && (saved.digest !== digest || saved.expiresAt !== expiresAt)) throw new Error('The knowledge relay frame ID was reused.')
+    const pending = this.knowledgeRelayPending.get(file)
+    if (pending !== undefined) return pending
+    if (saved?.reply !== undefined) return Buffer.from(saved.reply, 'base64') as unknown as SealedNodeFrame
+
+    const reply = async (outcome: KnowledgeRelayOutcome) => (await codec.seal(Buffer.from(JSON.stringify({ requestId: id, ...outcome })))).wire
+    if (saved !== undefined) return reply({ error: 'Knowledge relay delivery was interrupted. Sync again to check both copies.' })
+    // Claim before dispatch, then save the sealed reply before returning it. A restart can replay the
+    // acknowledgement, or require a fresh sync if it interrupted the handler before the reply was saved.
+    writeJson(file, { digest, expiresAt })
+    const delivery = Promise.resolve().then(async () => {
+      const session = this.session(device.id)
+      let outcome: KnowledgeRelayOutcome
+      try {
+        authorize()
+        const handler = session.said(BY_ITSELF)[method]!
+        const result = await timed(`remote.call.${method}`, () => handler(...args))
+        const filter = authorize()
+        outcome = { result: (filter === undefined ? result : filter(result)) ?? null }
+      } catch (error) {
+        outcome = { error: error instanceof Error ? error.message : 'Knowledge relay call failed.' }
+      } finally {
+        this.release(device.id, true)
+      }
+      const sealed = await reply(outcome)
+      authorize()
+      writeJson(file, { digest, expiresAt, reply: Buffer.from(sealed).toString('base64') })
+      return sealed
+    })
+    this.knowledgeRelayPending.set(file, delivery)
+    try { return await delivery } finally { this.knowledgeRelayPending.delete(file) }
+  }
+
+  private pruneKnowledgeRelayReceipts(dir: string, now: number): void {
+    if (now - this.knowledgeRelayPrunedAt < 5 * 60_000) return
+    this.knowledgeRelayPrunedAt = now
+    if (!existsSync(dir)) return
+    for (const file of readdirSync(dir, { withFileTypes: true })) {
+      if (!file.isFile() || !/^[a-f0-9]{64}\.json$/.test(file.name)) continue
+      const path = join(dir, file.name)
+      const saved = objectOf(readJson(path, {}))
+      if (typeof saved.expiresAt === 'number' && saved.expiresAt <= now && !this.knowledgeRelayPending.has(path)) rmSync(path, { force: true })
+    }
   }
 
   private lendingBorrower(device: Device | undefined): device is Device & { key: PublicJwk; nodeId: string } {
@@ -1221,7 +1418,7 @@ export class RemoteAccess {
   status(): RemoteStatus {
     const enabled = this.server !== undefined
     const reach = this.reach()
-    const addresses = enabled ? this.urls(reach) : { urls: [], ...(reach === 'network' ? { networks: [] } : {}) }
+    const addresses = enabled ? this.urls(reach, true) : { urls: [], ...(reach === 'network' ? { networks: [] } : {}) }
     const fingerprint = this.ctx.get('nodes')?.self().fingerprint
     const lendingGrants = this.lending.list()
     const devices = this.devices()
@@ -1265,12 +1462,20 @@ export class RemoteAccess {
     }
   }
 
+  supportUrl(): string | undefined {
+    if (this.webDeviceUrl !== undefined) return this.webDeviceUrl
+    if (this.server !== undefined) return `http://127.0.0.1:${this.port}`
+  }
+
   private changed(): void {
     this.ctx.emit('remote/changed', this.status())
   }
 
-  private urls(reach: RemoteReach): Pick<RemoteStatus, 'urls' | 'networks'> {
+  private urls(reach: RemoteReach, forDevices = false): Pick<RemoteStatus, 'urls' | 'networks'> {
     if (reach === 'local') return { urls: [`http://127.0.0.1:${this.port}`, `http://[::1]:${this.port}`] }
+    if (forDevices && this.webDeviceUrl !== undefined) {
+      return { urls: [this.webDeviceUrl], networks: [{ url: this.webDeviceUrl, label: 'Device HTTPS' }] }
+    }
     const networks: { url: string; label: string; address: string }[] = []
     if (this.tlsPort === undefined) return { urls: [], networks: [] }
     for (const [name, entries] of Object.entries(networkInterfaces())) {
@@ -1890,7 +2095,7 @@ export class RemoteAccess {
           const lendingGrants = request.headers[LENDING_GRANTS_HEADER] === '1'
           this.sockets.handleUpgrade(request, socket, head, client => {
             if (tls && key !== undefined && request.headers[LINK_RENEW_HEADER] === LINK_RENEW_VERSION) (client as WatchedSocket).renewable = true
-            this.connect(client, deviceId, key, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake, eventChunks, boardResume, lendingGrants, tls, request.socket.remoteAddress)
+            this.connect(client, deviceId, key, Number.isInteger(since) && since >= 0 ? since : undefined, boot, deltas, peerHandshake, eventChunks, boardResume, lendingGrants, tls, request.socket)
           })
         })
         await new Promise<void>((done, fail) => {
@@ -1911,7 +2116,7 @@ export class RemoteAccess {
       if (certificate !== undefined) {
         for (const host of secureHosts) {
           try {
-            const secure = createHttpsServer({ ...certificate, minVersion: 'TLSv1.2' }, handle)
+            const secure = createHttpsServer({ ...certificate, minVersion: 'TLSv1.3' }, handle)
             secure.on('connection', socket => {
               this.tlsConnections.add(socket)
               socket.once('close', () => this.tlsConnections.delete(socket))
@@ -1927,6 +2132,23 @@ export class RemoteAccess {
       }
       this.problem = this.reach() === 'network' && this.tlsPort === undefined
         ? 'Could not start encrypted access for other devices. Local programs can still connect.' : undefined
+      if (this.reach() === 'network') {
+        try {
+          const web = deviceHttps(this.options.dataDir, this.port)
+          if (web !== undefined) {
+            const secure = createHttpsServer({ key: web.key, cert: web.cert, minVersion: 'TLSv1.3' }, handle)
+            secure.on('connection', socket => {
+              this.tlsConnections.add(socket)
+              socket.once('close', () => this.tlsConnections.delete(socket))
+            })
+            await start(secure, web.address, this.port, true)
+            this.webDeviceUrl = web.url
+          }
+        } catch (error: unknown) {
+          encryptedFailed(error)
+          this.problem = 'Could not start device HTTPS. Check its hostname, address and certificate in the Runtime data folder.'
+        }
+      }
       let tickedAt = performance.now()
       this.ticker = setInterval(() => {
         const now = performance.now()
@@ -1955,6 +2177,7 @@ export class RemoteAccess {
 
   /** Stop serving and stop numbering core events: the app is closing. */
   async dispose(): Promise<void> {
+    this.disconnectKnowledgeRelay?.()
     ownedListeners.delete(this.ctx.root)
     sharedReachDelegation.delete(this.ctx.root)
     this.confirmReachAtWindow = undefined
@@ -1973,6 +2196,10 @@ export class RemoteAccess {
     for (const client of this.sockets.clients) {
       const watched = client as WatchedSocket
       if (watched.readyState !== watched.OPEN) continue
+      if (watched.tls === false && this.peerLinks.has(watched) && !plainNodeLinksAllowed()) {
+        this.terminate(watched, 'session-restarted')
+        continue
+      }
       const use = watched.deviceId === undefined ? undefined : this.deviceUse.get(watched.deviceId)
       if (use !== undefined && Date.now() - use.at >= DEVICE_IDLE_MS) {
         watched.close(4401, 'Pairing expired')
@@ -2014,6 +2241,7 @@ export class RemoteAccess {
     }
     this.server = undefined
     this.tlsPort = undefined
+    this.webDeviceUrl = undefined
     for (const socket of this.tlsConnections) socket.destroy()
     await Promise.all([...this.servers].map(async server => {
       const closed = new Promise<void>(done => server.close(() => done()))
@@ -2119,7 +2347,9 @@ export class RemoteAccess {
 
   private admitTicket(request: IncomingMessage, device: Device): { ticket: string; expiresAt: number; key?: PublicJwk; keyProof?: string } | { error: string; proof: true } {
     const tls = request.socket instanceof TLSSocket
-    if (!tls && device.tlsRequired === true) return { error: 'Use the encrypted link port.', proof: true }
+    if (!tls && deviceRequiresTls(device)) {
+      return { error: plainNodeLinksAllowed() ? 'Use the encrypted link port.' : ENCRYPTED_NODE_LINK_REQUIRED, proof: true }
+    }
     if (device.nodeId === undefined) {
       this.usedDevice(device.id, true)
       return this.ticket(device.id, tls)
@@ -2183,14 +2413,14 @@ export class RemoteAccess {
       if (found.expiresAt <= Date.now()) return undefined
       // The device may have been unpaired or pinned to a key since this ticket was issued.
       const device = this.devices().find(each => each.id === found.deviceId)
-      if (device === undefined || this.deviceExpired(device) || this.unconfirmed(device) || (!tls && device.tlsRequired === true)) return undefined
+      if (device === undefined || this.deviceExpired(device) || this.unconfirmed(device) || (!tls && deviceRequiresTls(device))) return undefined
       if (found.key === undefined ? this.needsProof(device) : this.refusesKey({ ...device, key: device.linkKey ?? device.key }, found.key)) return undefined
       return { deviceId: device.id, reload: false, ...(found.key === undefined ? {} : { key: device.key ?? found.key }) }
     }
     // Links that require a proof come in with a ticket only.
     const sent = this.named(request)
     if (sent !== undefined) {
-      if (this.unconfirmed(sent) || this.needsProof(sent) || (tls ? sent.nodeId !== undefined : sent.tlsRequired === true)) return undefined
+      if (this.unconfirmed(sent) || this.needsProof(sent) || (tls ? sent.nodeId !== undefined : deviceRequiresTls(sent))) return undefined
       return { deviceId: sent.id, reload: false }
     }
     if (tls) return undefined
@@ -2198,7 +2428,7 @@ export class RemoteAccess {
     // served; a page a device loaded before this version is only told to load the page again. Both can go once no
     // computer runs a version from before tickets.
     const older = this.deviceOf(params.get('token'))
-    return older === undefined || this.unconfirmed(older) || this.needsProof(older) || older.tlsRequired === true ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
+    return older === undefined || this.unconfirmed(older) || this.needsProof(older) || deviceRequiresTls(older) ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
   /**
@@ -2230,7 +2460,8 @@ export class RemoteAccess {
       ...(unsigned ? { encryptionKeyUnsigned: true as const } : { encryptionKeySigned: true as const }) } : each))
   }
 
-  private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, eventChunks: boolean, boardResume: boolean, lendingGrants: boolean, tls: boolean, address?: string): void {
+  private connect(client: WebSocket, deviceId: string, key: PublicJwk | undefined, since: number | undefined, boot: string | undefined, deltas: boolean, peerHandshake: boolean, eventChunks: boolean, boardResume: boolean, lendingGrants: boolean, tls: boolean, socket?: Socket): void {
+    const address = socket?.remoteAddress
     const bootstrapStarted = performance.now()
     const watched = client as WatchedSocket
     watched.deviceId = deviceId
@@ -2282,8 +2513,14 @@ export class RemoteAccess {
     if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: true })
     const session = this.session(deviceId)
     const { api } = session
+    const connectionOpen = (): boolean => {
+      if (client.readyState !== client.OPEN) return false
+      if (peer === undefined || tls || plainNodeLinksAllowed()) return true
+      this.terminate(client, 'session-restarted')
+      return false
+    }
     const send = (payload: unknown): void => {
-      if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
+      if (connectionOpen()) client.send(JSON.stringify(payload))
     }
     const chunkEvents = peer !== undefined && eventChunks
     type EventFrame = { text: string; offset: number; done?: () => void }
@@ -2294,7 +2531,7 @@ export class RemoteAccess {
     let sending = false
     let bootstrapping = peer !== undefined
     const sendNextEvent = (): void => {
-      if (client.readyState !== client.OPEN) return
+      if (!connectionOpen()) return
       if (frame === undefined) {
         const text = events.shift()
         if (text === undefined) {
@@ -2329,7 +2566,7 @@ export class RemoteAccess {
     }
     type EventOptions = { initial?: boolean; key?: string; done?: () => void }
     const enqueue = (encode: () => string, { initial = bootstrapping, key, done }: EventOptions = {}): void => {
-      if (client.readyState !== client.OPEN) { done?.(); return }
+      if (!connectionOpen()) { done?.(); return }
       const text = encode()
       // Count the UTF-8 JSON payload once, before WebSocket chunk framing.
       if (initial) bootstrapBytes += Buffer.byteLength(text)
@@ -2483,7 +2720,7 @@ export class RemoteAccess {
         startBoards(undefined, resumeTimer !== undefined)
       })
     }
-    const journal = peer === undefined ? undefined : new PeerLinkJournal(this.ctx.get('log'), peer, 'incoming')
+    const journal = peer === undefined ? undefined : new PeerLinkJournal(this.ctx.get('log'), peer, 'incoming', linkTlsDetails(socket))
     const startedAt = Date.now()
     const started = performance.now()
     let handshakeTimer: NodeJS.Timeout | undefined
@@ -2579,7 +2816,7 @@ export class RemoteAccess {
     else startBoards(undefined, peer !== undefined)
 
     client.on('message', raw => {
-      if (client.readyState !== client.OPEN) return
+      if (!connectionOpen()) return
       const use = this.deviceUse.get(deviceId)
       if (use !== undefined && Date.now() - use.at >= DEVICE_IDLE_MS) {
         client.close(4401, 'Pairing expired')
@@ -2881,6 +3118,23 @@ export class RemoteAccess {
       return
     }
     const url = new URL(request.url ?? '/', 'http://local')
+    if (url.pathname === supportApiPath || url.pathname === supportMcpPath) {
+      const db = this.ctx.get('db')
+      if (db === undefined) { response.writeHead(503).end(); return }
+      const support = new Support(db.database, (id, project) => this.ctx.projects.task(id, project))
+      try {
+        await serveSupport(request, response, url.pathname, support, tls)
+      } catch {
+        if (!response.headersSent) response.writeHead(500, { 'cache-control': 'no-store' })
+        response.end()
+      }
+      return
+    }
+    if (!tls && request.method === 'POST' && NODE_LINK_POSTS.has(url.pathname) && !plainNodeLinksAllowed()) {
+      response.writeHead(403, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+        .end(JSON.stringify({ error: ENCRYPTED_NODE_LINK_REQUIRED }))
+      return
+    }
     if (url.pathname === lending.LENDING_PATH) {
       if (this.lendingListener === undefined) {
         response.writeHead(404, { 'cache-control': 'no-store' }).end()
@@ -2922,7 +3176,7 @@ export class RemoteAccess {
     if (url.pathname === '/auth') {
       const device = this.named(request)
       const allowed = device !== undefined && !this.unconfirmed(device)
-        && (device.nodeId === undefined || (!tls && device.tlsRequired !== true))
+        && (device.nodeId === undefined || (!tls && !deviceRequiresTls(device)))
       if (allowed && device.nodeId === undefined) this.usedDevice(device.id, true)
       const status = allowed ? 204 : device === undefined ? 401 : 403
       response.writeHead(status, { 'cache-control': 'no-store' }).end()
@@ -2975,7 +3229,7 @@ export class RemoteAccess {
   private receiveLinkEnd(request: IncomingMessage, response: ServerResponse): void {
     const grant = request.headers[LINK_GRANT]
     const proof = request.headers[LINK_ENDED]
-    if (typeof grant !== 'string' || !/^[0-9a-f]{64}$/.test(grant) || typeof proof !== 'string' || proof.length > 4096) {
+    if (typeof grant !== 'string' || !/^[0-9a-f]{64}$/.test(grant) || typeof proof !== 'string' || proof.length > LEGACY_PROOF_MAX_CHARS) {
       response.writeHead(400).end()
       return
     }

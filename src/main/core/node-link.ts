@@ -11,16 +11,18 @@ import type { IncomingMessage } from 'node:http'
 import { request } from 'node:https'
 import { KEY_CHANGED, NodeKey, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, publicJwk, readLinkSecret, signedBy, thumbprintOf, type EncryptionKeyRefusal, type LinkCredentials, type PublicJwk } from './node-key'
 import { LINK_ENDED, LINK_GRANT, type EndDelivery } from './link-ended'
-import { LENDING_GRANTS_HEADER } from './lending-grant'
+import { LENDING_GRANTS_HEADER, verifiesLendingGrant } from './lending-grant'
+import { callLendingDesk } from '../plugins/lending'
 import { WebSocket } from 'ws'
-import type { CoreEvent, EncryptionPublicJwk, LendingGrantUpdate } from '../../shared/contract'
+import type { CoreEvent, EncryptionPublicJwk, LendingDeskCalls, LendingGrant, LendingGrantUpdate } from '../../shared/contract'
 import type { Asking } from '../../shared/initiator'
 import { heartbeatExpired, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_LAG_ALLOWANCE_MS, linkedTimeout, waitsForLinkReach } from '../../shared/linked-timeout'
 import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
 import { timed } from './perf'
+import { ENCRYPTED_NODE_LINK_REQUIRED, plainNodeLinksAllowed } from './link-retirement'
 import { readJson, writeJson } from './store'
 import { MAIN_TEST_CALL, MAIN_TEST_RUN_MS } from './main-test-call'
-import { discoverTls, PinnedLinkAgent, tlsAddress, WrongComputer } from './link-tls'
+import { discoverTls, linkTlsDetails, PinnedLinkAgent, tlsAddress, WrongComputer, type LinkTlsDetails } from './link-tls'
 
 /** The other computer ticks every 10 s; this long without a word means the socket died. */
 const SILENCE_MS = 25_000
@@ -36,10 +38,11 @@ export const linkedReachProgress = new AsyncLocalStorage<(() => void) | false>()
 export const LINK_RENEW_HEADER = 'x-perkos-link-renew'
 export const LINK_RENEW_VERSION = '2'
 export const LINK_RENEW_CALL = 'link.renew'
+export type BorrowedTaskCall = 'lend.submit' | 'lend.status' | 'lend.result' | 'lend.cancel' | 'lend.outcome'
 
 export interface LinkEvents {
   /** The link opened or closed. */
-  state(open: boolean, encrypted?: boolean): void
+  state(open: boolean, encrypted?: boolean, tls?: LinkTlsDetails): void
   connected?(handshake?: LinkHandshake): void
   disconnected?(reason: LinkEnd): void
   permissionEnded?(at: number | null): void
@@ -166,7 +169,7 @@ export class NodeLink {
 
   /** @returns whether calls can go now. */
   get open(): boolean {
-    return this.socket?.readyState === WebSocket.OPEN
+    return this.socket?.readyState === WebSocket.OPEN && (plainNodeLinksAllowed() || !this.socket.url.startsWith('ws:'))
   }
 
   get encrypted(): boolean {
@@ -183,7 +186,9 @@ export class NodeLink {
     let checkedAt = performance.now()
     this.watchdog = setInterval(() => {
       const now = performance.now()
-      if (this.open && heartbeatExpired(now - this.heard, this.options.silenceMs ?? SILENCE_MS, now - checkedAt - WATCH_MS)) {
+      if (!plainNodeLinksAllowed() && this.socket?.url.startsWith('ws:')) {
+        this.closeLink?.('session-restarted')
+      } else if (this.open && heartbeatExpired(now - this.heard, this.options.silenceMs ?? SILENCE_MS, now - checkedAt - WATCH_MS)) {
         this.closeLink?.('silence')
       }
       checkedAt = now
@@ -224,6 +229,32 @@ export class NodeLink {
    */
   async call<T>(method: string, args: unknown[], asking: Asking | undefined, requestId?: string): Promise<T> {
     return timed('NodeLink.call', async () => this.callSocket<T>(method, args, asking, requestId))
+  }
+
+  /** Use the same authenticated link for the fixed lending desk without exposing its credentials. */
+  async borrowTask<M extends BorrowedTaskCall>(grant: LendingGrant, method: M, args: LendingDeskCalls[M]['args'],
+    signal?: AbortSignal): Promise<LendingDeskCalls[M]['result']> {
+    signal?.throwIfAborted()
+    const socket = this.socket
+    const lender = this.options.pin?.().key
+    const holder = this.options.renewal?.key()
+    if (socket === undefined || !this.encrypted || this.renewing !== undefined || lender === undefined || holder === undefined) {
+      throw new LinkUnavailable('The lending desk needs an active encrypted computer link.')
+    }
+    if (!verifiesLendingGrant(grant, lender) || grant.holder !== holder.thumbprint || args.grantId !== grant.id) {
+      throw new Error('The lending grant does not match this computer link.')
+    }
+    const origin = new URL(socket.url)
+    origin.protocol = 'https:'
+    const { token } = this.credentials
+    const result = await callLendingDesk({ address: origin.origin, lender, borrower: { token, key: holder } }, method, args, grant, signal)
+    signal?.throwIfAborted()
+    const pin = this.options.pin?.().key
+    if (this.socket !== socket || !this.encrypted || this.renewing !== undefined || this.credentials.token !== token
+      || pin === undefined || thumbprintOf(pin) !== grant.issuer || this.options.renewal?.key()?.thumbprint !== grant.holder) {
+      throw new LinkUnavailable('The computer link changed during the lending call.')
+    }
+    return result
   }
 
   private async callSocket<T>(method: string, args: unknown[], asking: Asking | undefined, requestId: string | undefined): Promise<T> {
@@ -285,9 +316,10 @@ export class NodeLink {
    *   did not answer.
    */
   private async admission(base: string, agent?: PinnedLinkAgent): Promise<{ ticket: string; key?: PublicJwk } | { token: string } | { refused: string } | { ended: string } | 'unpaired' | undefined> {
+    const page = new URL('/ticket', base)
+    if (page.protocol === 'http:' && !plainNodeLinksAllowed()) return { refused: ENCRYPTED_NODE_LINK_REQUIRED }
     const { token, key: linkKey } = this.credentials
     if (linkKey !== undefined && agent === undefined) return undefined
-    const page = new URL('/ticket', base)
     const nonce = randomBytes(24).toString('base64url')
     const renewal = this.options.renewal
     // Silent: without a proof the ticket is asked for plainly, and a refusal comes back as `refused`.
@@ -402,7 +434,11 @@ export class NodeLink {
       } else if (this.options.acceptKey?.('ticket' in key ? key.key : undefined) === false) {
         this.on.refused?.(KEY_CHANGED)
         this.schedule()
-      } else this.dial(this.target(key, base), 'token' in key, 'ticket' in key ? key.key ?? expected : undefined, agent, learnedPort)
+      } else {
+        const target = this.target(key, base)
+        if (target.startsWith('ws:') && !plainNodeLinksAllowed()) return this.schedule()
+        this.dial(target, 'token' in key, 'ticket' in key ? key.key ?? expected : undefined, agent, learnedPort)
+      }
     }
     void attempt().catch((error: Error) => {
       if (!current()) return
@@ -492,6 +528,8 @@ export class NodeLink {
       socket.terminate()
       end()
     }
+    let tls: LinkTlsDetails | undefined
+    socket.once('upgrade', response => { tls = linkTlsDetails(response.socket) })
     socket.on('open', () => {
       if (key !== undefined) this.options.learnKey?.(key)
       if (learnedPort !== undefined) this.options.requireTls?.(learnedPort)
@@ -499,13 +537,14 @@ export class NodeLink {
       handshakeTimer = setTimeout(() => connected(), 5_000).unref()
       this.heard = performance.now()
       this.attempt = 0
-      this.on.state(true, agent !== undefined)
+      this.on.state(true, agent !== undefined, tls)
     })
     let chunks: string[] = []
     let chunkChars = 0
     let sentBoardPositions = false
     socket.on('message', raw => {
       if (this.socket !== socket) return
+      if (target.startsWith('ws:') && !plainNodeLinksAllowed()) return this.closeLink?.('session-restarted')
       this.heard = performance.now()
       const handshake = (data: Message): void => {
         if (renewable && typeof data.renewLink === 'string' && /^[A-Za-z0-9_-]{32}$/.test(data.renewLink)) {

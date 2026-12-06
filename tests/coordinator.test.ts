@@ -230,6 +230,7 @@ it('checks device permission and refuses a linked update when work starts during
     return ''
   })
   const updater = studio.ctx.nodes.updater = new AutoUpdate({
+    verifyRelease: async () => undefined,
     port: studio.port, recoveryLog: join(dataDir, 'recovery.log'), root: dataDir, version: head, enabled: false,
     busy: () => busy, blockingRuns: () => ['review TASK-10'], relaunch, changed: vi.fn(), run,
   })

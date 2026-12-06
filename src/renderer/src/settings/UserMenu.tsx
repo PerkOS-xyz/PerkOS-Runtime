@@ -24,11 +24,13 @@ function hue(name: string): number {
  * The person at the bottom of the left column, with the settings menu above it.
  * The menu opens Settings on a section, opens Themes or Health, or runs setup again.
  */
-export function UserMenu({ profile, active, onSettings, onRunSetup }: {
+export function UserMenu({ profile, active, onSettings, onRunSetup, onSupport, onDocumentation }: {
   profile: Profile
   active: boolean
   onSettings: (tab: SettingsTab | ActivityTab) => void
   onRunSetup: () => void
+  onSupport?: () => void
+  onDocumentation?: () => void
 }) {
   const computer = useComputer()
   const legacyCommit = buildNumber(computer.version) === undefined ? computer.version : undefined
@@ -77,6 +79,8 @@ export function UserMenu({ profile, active, onSettings, onRunSetup }: {
           <button type="button" role="menuitem" onClick={() => pick(onRunSetup)}><Sparkles aria-hidden="true" />Run setup again</button>
           <div className="user-pop-line" />
           <button type="button" role="menuitem" onClick={() => pick(() => onSettings('health'))}><Activity aria-hidden="true" />Health</button>
+          {onSupport && <button type="button" role="menuitem" onClick={() => pick(onSupport)}>Support</button>}
+          {onDocumentation && <button type="button" role="menuitem" onClick={() => pick(onDocumentation)}>Documentation</button>}
         </div>
       )}
       <button type="button" className="user-row" title={`${profile.name} · Settings`} aria-label={`${profile.name} · Settings`} aria-haspopup="menu" aria-expanded={open} aria-current={active} onClick={() => setOpen(value => !value)}>

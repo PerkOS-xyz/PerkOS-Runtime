@@ -31,6 +31,7 @@ import type {} from './work'
 import { listenBoard } from './board-queue'
 import type { Vector } from './oplog'
 import { coversVector } from './oplog-sync'
+import { isBorrowedSeat } from '../plugins/lending/borrower'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -246,6 +247,7 @@ export class Scheduler extends Service {
   }
 
   private async rebalance(task: Task, project: Project, reserved: Map<string, Set<string>>, commandRetrySignal?: AbortSignal): Promise<boolean> {
+    if (isBorrowedSeat(task.agentId)) return false
     const commandRetry = commandRetrySignal !== undefined
     if (project.rebalanceWaiting === false || this.sharedStartsHeld(project) || !this.ctx.work.canRebalance(task, commandRetry)) return false
     const self = this.ctx.nodes.self()
@@ -371,6 +373,7 @@ export class Scheduler extends Service {
     const wait = (task: Task, waitNotice: string | null) => notices.set(taskKey(task), { task, waitNotice })
     const self = this.ctx.nodes.self().id
     const started: string[] = []
+    const borrowedRuns = new Set(this.ctx.work.states().filter(run => isBorrowedSeat(run.agentId)).map(run => run.taskId))
     const capacity = this.ctx.work.builderStatus()
     let free = capacity.limit - capacity.running - capacity.queued
     const slotAvailable = (task: Task, bound = false): boolean => {
@@ -509,7 +512,7 @@ export class Scheduler extends Service {
       const eligible = board.filter(task => local(task) && task.status === 'Backlog' && (task.dispatchState === undefined
         || (task.dispatchState === 'failed' && task.error?.startsWith('Grok Ask first is unavailable:')
           && this.ctx.work.assignedAccessNotice(task) !== undefined)))
-      const ready = eligible.filter(task => (waiting.get(task.id)?.length ?? 0) === 0)
+      const ready = eligible.filter(task => !borrowedRuns.has(task.id) && (waiting.get(task.id)?.length ?? 0) === 0)
         .sort((a, b) => RANK[a.priority] - RANK[b.priority] || a.createdAt - b.createdAt)
       const findParent = (id: string) => byId.get(id)
       for (const task of eligible) {

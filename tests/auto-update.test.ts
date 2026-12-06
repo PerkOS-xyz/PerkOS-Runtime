@@ -1,11 +1,12 @@
 import { existsSync, realpathSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
 import { access, mkdtemp, mkdir, readFile, writeFile, rm, chmod, cp } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
-import { AutoUpdate, runUpdateCommand, settleMs, updateEnabled, updateEnvironment, recordUpdateLaunch, recoveryScript, VERIFIED_MAIN_MERGE, verifiedMergeTree } from '../src/main/core/auto-update'
+import { AutoUpdate, runUpdateCommand, settleMs, updateEnabled, updateEnvironment, recordUpdateLaunch, recoveryScript, VERIFIED_MAIN_MERGE, verifiedMergeTree, verifyUpdateTag } from '../src/main/core/auto-update'
 import { disks as diskProbe, releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
 import { WorkFolder } from '../src/main/core/work-folder'
 import { CheckLine, checkLine } from '../src/main/core/check-line'
@@ -108,7 +109,7 @@ async function setup(lockChanged = false, computerBusy?: () => boolean, timingOr
   })
   const log = vi.fn()
   const tree = await git('rev-parse', target + '^{tree}')
-  const restart = (override: Partial<UpdateOptions> = {}) => new AutoUpdate({ batchMinutes: 0, updateWhenIdle: true, ...timing, verifiedTree: () => tree, ...options, port: 4317, recoveryLog: join(root, '.git', 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log, backupDatabase, ...override })
+  const restart = (override: Partial<UpdateOptions> = {}) => new AutoUpdate({ verifyRelease: async () => undefined, batchMinutes: 0, updateWhenIdle: true, ...timing, verifiedTree: () => tree, ...options, port: 4317, recoveryLog: join(root, '.git', 'recovery.log'), root, version: old.slice(0, 7), enabled: true, busy: () => computerBusy?.() ?? busy, relaunch, changed: vi.fn(), run, log, backupDatabase, ...override })
   const updater = restart()
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
   return { root, old, target, git, updater, restart, run, relaunch, log, busy: () => { busy = true }, idle: () => { busy = false }, fail: () => { failBuild = true } }
@@ -124,6 +125,35 @@ async function advanceMain(f: Awaited<ReturnType<typeof setup>>) {
   await f.git('checkout', 'main')
   return newer
 }
+
+it.each(['trusted', 'unsigned', 'untrusted', 'wrong commit', 'no tag', 'no signers file'] as const)(
+  'runs the update build only after verifying the release tag (%s)', async scenario => {
+    const f = await setup(true)
+    await f.git('remote', 'set-url', 'origin', join(f.root, 'origin.git'))
+    const key = join(f.root, '.git', 'release-key')
+    const signers = join(f.root, '.git', 'release-signers')
+    execFileSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key])
+    if (scenario !== 'no signers file') {
+      const publicKey = await readFile(key + '.pub', 'utf8')
+      const line = scenario === 'untrusted' ? '' : `runtime-release namespaces="git" ${publicKey}`
+      await writeFile(signers, line)
+    }
+    if (scenario !== 'no tag') {
+      const name = 'runtime-release-' + f.target
+      const commit = scenario === 'wrong commit' ? f.old : f.target
+      const mode = scenario === 'unsigned' ? '-a' : '-s'
+      await f.git('-c', 'gpg.format=ssh', '-c', 'user.signingkey=' + key, 'tag', mode, '-m', 'Release', name, commit)
+      await f.git('push', 'origin', 'refs/tags/' + name)
+      await f.git('tag', '-d', name)
+    }
+    const updater = f.restart({ verifyRelease: commit => verifyUpdateTag(f.root, commit, signers) })
+    await updater.check(true)
+    const installed = f.run.mock.calls.some(([, command, args]) => command === 'npm' && args[0] === 'install')
+    expect(installed).toBe(scenario === 'trusted')
+    if (scenario === 'trusted') expect(f.relaunch).toHaveBeenCalledOnce()
+    else expect(updater.status.updateError).toMatch(/verify release signature/)
+  },
+)
 
 it.each(['verified', 'wrong tree', 'later commit', 'wrong author'] as const)('requires exact merge evidence before running update scripts (%s)', async scenario => {
   const f = await setup(true)
@@ -377,7 +407,7 @@ async function policySetup(current = 'old', relaunched = false, timing = { settl
   const log = vi.fn()
   const relaunch = vi.fn()
   const published = vi.fn()
-  const updater: AutoUpdate = new AutoUpdate({ root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, batchMinutes: 0, updateWhenIdle: true, ...timing, relaunched, busy, changed: () => published({ ...updater.status }), relaunch, run, log, verifiedTree: commit => commit, ...options })
+  const updater: AutoUpdate = new AutoUpdate({ verifyRelease: async () => undefined, root, port: 4317, recoveryLog: join(root, 'recovery.log'), version: current, enabled: true, batchMinutes: 0, updateWhenIdle: true, ...timing, relaunched, busy, changed: () => published({ ...updater.status }), relaunch, run, log, verifiedTree: commit => commit, ...options })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001)
   return { root, updater, run, log, relaunch, published, newer: (tip = 'newer-commit') => { target = tip; return target } }
 }

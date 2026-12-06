@@ -1308,7 +1308,7 @@ it('keeps the approval wait across a relaunch and reports it after one day', asy
   let target = 'b'.repeat(40)
   const settings = () => readJson(join(dir, 'auto-update.json'), {}) as { pendingWait?: PendingUpdateWait }
   const launch = () => {
-    const updater = new AutoUpdate({ root: dir, recoveryLog: join(dir, 'update-restart.log'), port: 4317,
+    const updater = new AutoUpdate({ verifyRelease: async () => undefined, root: dir, recoveryLog: join(dir, 'update-restart.log'), port: 4317,
       version: '0.0.1028', enabled: true, updateWhenIdle: true, busy: () => false, changed: () => {}, relaunch: vi.fn(),
       ...settings(), savePendingWait: pendingWait => ctx.nodes.saveUpdateSettings({ pendingWait }),
       run: async (_cwd, command, args) => {

@@ -20,8 +20,10 @@
 import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, randomUUID, sign, verify, type KeyObject } from 'node:crypto'
 import { join } from 'node:path'
 import { symbols } from '@deepseek-ai/cordis'
+import { Aes256Gcm, CipherSuite, DhkemX25519HkdfSha256, HkdfSha256 } from '@hpke/core'
 import type { EncryptionPublicJwk } from '../../shared/contract'
 import { nodeFingerprint, publicKeyHash, type PublicJwk } from '../../shared/key'
+import { ES256, P256, X25519, X25519_JWK_CURVE, LEGACY_PROOF_MAX_CHARS, isCurveShare } from './crypto-policy'
 import { linkCertificate } from './link-certificate'
 import type { Log } from './log'
 import type { Secrets } from './secrets'
@@ -40,7 +42,7 @@ export const LINK_RENEW_PROOF = 'perkos-link-renew+jwt'
 
 /** The key a DPoP proof claims. Verify the proof before trusting it. */
 export function proofKey(token: unknown): PublicJwk | undefined {
-  if (typeof token !== 'string' || token.length > 4096) return undefined
+  if (typeof token !== 'string' || token.length > LEGACY_PROOF_MAX_CHARS) return undefined
   try {
     const header = JSON.parse(Buffer.from(token.split('.')[0] ?? '', 'base64url').toString('utf8')) as { jwk?: unknown }
     return publicJwk(header.jwk)
@@ -54,16 +56,16 @@ export function proofKey(token: unknown): PublicJwk | undefined {
 export function publicJwk(value: unknown): PublicJwk | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const { kty, crv, x, y, d } = value as Record<string, unknown>
-  if (kty !== 'EC' || crv !== 'P-256' || typeof x !== 'string' || typeof y !== 'string' || d !== undefined) return undefined
-  if (!/^[A-Za-z0-9_-]{43}$/.test(x) || !/^[A-Za-z0-9_-]{43}$/.test(y)) return undefined
+  if (kty !== 'EC' || crv !== P256 || d !== undefined) return undefined
+  if (!isCurveShare(x) || !isCurveShare(y)) return undefined
   return { kty, crv, x, y }
 }
 
 export function encryptionPublicJwk(value: unknown): EncryptionPublicJwk | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const { kty, crv, x, d } = value as Record<string, unknown>
-  if (kty !== 'OKP' || crv !== 'X25519' || typeof x !== 'string' || d !== undefined) return undefined
-  if (!/^[A-Za-z0-9_-]{43}$/.test(x) || Buffer.from(x, 'base64url').toString('base64url') !== x) return undefined
+  if (kty !== 'OKP' || crv !== X25519_JWK_CURVE || d !== undefined) return undefined
+  if (!isCurveShare(x) || Buffer.from(x, 'base64url').toString('base64url') !== x) return undefined
   return { kty, crv, x }
 }
 
@@ -141,12 +143,12 @@ export function renewedLinkKey(offered: unknown, proof: unknown, current: Public
  * @returns what it says, or undefined when it is not that kind, or not signed by that key.
  */
 export function signedBy(token: unknown, jwk: PublicJwk, typ: string): Record<string, unknown> | undefined {
-  if (typeof token !== 'string' || token.length > 4096) return undefined
+  if (typeof token !== 'string' || token.length > LEGACY_PROOF_MAX_CHARS) return undefined
   const [head, body, signature, extra] = token.split('.')
   if (head === undefined || body === undefined || signature === undefined || extra !== undefined) return undefined
   try {
     const header = JSON.parse(Buffer.from(head, 'base64url').toString('utf8')) as Record<string, unknown>
-    if (header['alg'] !== 'ES256' || header['typ'] !== typ) return undefined
+    if (header['alg'] !== ES256 || header['typ'] !== typ) return undefined
     const good = verify('sha256', Buffer.from(`${head}.${body}`), { key: createPublicKey({ key: jwk, format: 'jwk' }), dsaEncoding: 'ieee-p1363' }, Buffer.from(signature, 'base64url'))
     if (!good) return undefined
     const claims: unknown = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'))
@@ -214,7 +216,7 @@ export class NodeKey {
   constructor(private readonly privateKey: KeyObject) {
     const { x, y } = createPublicKey(privateKey).export({ format: 'jwk' })
     if (typeof x !== 'string' || typeof y !== 'string') throw new Error('This is not a P-256 key.')
-    this.jwk = { kty: 'EC', crv: 'P-256', x, y }
+    this.jwk = { kty: 'EC', crv: P256, x, y }
     this.thumbprint = thumbprintOf(this.jwk)
   }
 
@@ -224,7 +226,7 @@ export class NodeKey {
 
   /** Make a fresh key for this link and authorize it with the current key. */
   renewLink(challenge: string, peerId: string): { key: NodeKey; proof: string } {
-    const key = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+    const key = new NodeKey(generateKeyPairSync('ec', { namedCurve: P256 }).privateKey)
     return { key, proof: this.sign(LINK_RENEW_PROOF, { challenge, aud: peerId, next: key.thumbprint }) }
   }
 
@@ -256,7 +258,7 @@ export class NodeKey {
    * @returns a compact JWT.
    */
   sign(typ: string, claims: Record<string, unknown>, includeKey = false): string {
-    const body = `${b64({ alg: 'ES256', typ, ...(includeKey ? { jwk: this.jwk } : {}) })}.${b64(claims)}`
+    const body = `${b64({ alg: ES256, typ, ...(includeKey ? { jwk: this.jwk } : {}) })}.${b64(claims)}`
     return `${body}.${sign('sha256', Buffer.from(body), { key: this.privateKey, dsaEncoding: 'ieee-p1363' }).toString('base64url')}`
   }
 
@@ -267,7 +269,7 @@ export class NodeKey {
    */
   proof(request: ProofFor): string {
     const address = new URL(request.url)
-    const body = `${b64({ alg: 'ES256', typ: 'dpop+jwt', jwk: this.jwk })}.${b64({
+    const body = `${b64({ alg: ES256, typ: 'dpop+jwt', jwk: this.jwk })}.${b64({
       htm: request.method,
       htu: `${address.origin}${address.pathname}`,
       jti: randomUUID(),
@@ -283,7 +285,7 @@ export class NodeKey {
 export function readLinkSecret(secret: string): LinkCredentials {
   if (!secret.startsWith('{')) return { token: secret }
   const readKey = (key: JsonWebKey): NodeKey => {
-    if (key?.kty !== 'EC' || key.crv !== 'P-256') throw new Error('Invalid link credentials.')
+    if (key?.kty !== 'EC' || key.crv !== P256) throw new Error('Invalid link credentials.')
     return new NodeKey(createPrivateKey({ key, format: 'jwk' }))
   }
   try {
@@ -316,10 +318,48 @@ export async function nodeKey(secrets: KeyStore, make: boolean, log?: Pick<Log, 
 }
 
 const signingKey = keyLoader('account/node-key', privateKey => new NodeKey(privateKey),
-  () => generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  () => generateKeyPairSync('ec', { namedCurve: P256 }).privateKey)
 
 /** This computer's separate key for receiving encrypted data. Only its JWK is shared with peers. */
 export const nodeEncryptionKey = (secrets: KeyStore, make: boolean) => encryptionKey(secrets, make)
+
+declare const sealedNodeFrame: unique symbol
+export type SealedNodeFrame = Uint8Array & { readonly [sealedNodeFrame]: true }
+
+const nodeFrameSuite = new CipherSuite({
+  kem: new DhkemX25519HkdfSha256(),
+  kdf: new HkdfSha256(),
+  aead: new Aes256Gcm(),
+})
+
+/** A fresh HPKE authenticated context for each frame. The wire carries enc followed by the ciphertext and tag. */
+export async function sealNodeFrame(frame: Uint8Array, sender: KeyObject, recipient: EncryptionPublicJwk, info: Uint8Array, aad: Uint8Array): Promise<SealedNodeFrame> {
+  const [senderKey, recipientPublicKey] = await Promise.all([
+    nodeFrameSuite.kem.importKey('jwk', sender.export({ format: 'jwk' }), false),
+    nodeFrameSuite.kem.importKey('jwk', recipient, true),
+  ])
+  const { enc, ct } = await nodeFrameSuite.seal({ senderKey, recipientPublicKey, info }, frame, aad)
+  const wire = new Uint8Array(enc.byteLength + ct.byteLength)
+  wire.set(new Uint8Array(enc))
+  wire.set(new Uint8Array(ct), enc.byteLength)
+  return wire as SealedNodeFrame
+}
+
+export async function openNodeFrame(wire: Uint8Array, recipient: KeyObject, sender: EncryptionPublicJwk, info: Uint8Array, aad: Uint8Array): Promise<Uint8Array> {
+  const encSize = nodeFrameSuite.kem.encSize
+  if (wire.byteLength < encSize + nodeFrameSuite.aead.tagSize) throw new Error('Invalid sealed node frame.')
+  try {
+    const [recipientKey, senderPublicKey] = await Promise.all([
+      nodeFrameSuite.kem.importKey('jwk', recipient.export({ format: 'jwk' }), false),
+      nodeFrameSuite.kem.importKey('jwk', sender, true),
+    ])
+    const enc = wire.subarray(0, encSize)
+    return new Uint8Array(await nodeFrameSuite.open({ recipientKey, senderPublicKey, enc, info }, wire.subarray(encSize), aad))
+  } catch {
+    // Keep the payload and crypto details out of errors that can be logged.
+    throw new Error('The sealed node frame could not be authenticated.')
+  }
+}
 
 /** After explicit local confirmation, replace only identity keys that cannot be read. */
 export async function recoverNodeKeys(secrets: KeyStore): Promise<void> {
@@ -332,7 +372,7 @@ const encryptionKey = keyLoader('account/node-encryption-key', privateKey => {
   const jwk = encryptionPublicJwk(createPublicKey(privateKey).export({ format: 'jwk' }))
   if (jwk === undefined) throw new Error('This is not an X25519 key.')
   return { privateKey, jwk }
-}, () => generateKeyPairSync('x25519').privateKey)
+}, () => generateKeyPairSync(X25519).privateKey)
 
 type KeyStore = Pick<Secrets, 'get' | 'set'> & Partial<Pick<Secrets, 'has'>>
 

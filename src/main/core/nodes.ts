@@ -23,6 +23,7 @@ import { isIP } from 'node:net'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type EncryptionKeyChange, type EncryptionPublicJwk, type IdleUpdateAnswer, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedLinkedCall, type QueuedMessage, type RuntimeStatus, type UpdateAnswer, type UpdateRelease } from '../../shared/contract'
+import type { LendingDeskCalls, LendingGrant } from '../../shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
 import { activityLimit, incomingActivity, isBuilderWait, type Activity } from '../../shared/activity'
@@ -34,12 +35,13 @@ import type { READ_RECOVERY_COPY, RecoveryPeer, SAVE_RECOVERY_COPY } from './kno
 import { computerName } from './computer'
 import { ENCRYPTION_KEY_PROOF, KEY_CHANGED, encryptionKeyFingerprint, nodeEncryptionKey, nodeKey, publicJwk, readLinkSecret, recoverNodeKeys, signedBy, takeEncryptionKey, thumbprintOf, type EncryptionKeyRefusal, type LinkCredentials, type NodeKey, type PublicJwk } from './node-key'
 import { discoverTls, encryptedAddress, pinnedPost, PinnedLinkAgent, tlsAddress, validTlsPort, WRONG_COMPUTER, WrongComputer } from './link-tls'
+import { plainNodeLinksAllowed } from './link-retirement'
 import { objectOf, startExchange, type LinkChannel } from './link-exchange'
 import { IntroductionDeclined, IntroductionWaits, introductionError, nearby } from './link-requests'
 import { nodeFingerprint } from '../../shared/key'
 import { grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash, verifiesEnd, verifiesEndAck, type EndDelivery } from './link-ended'
 import type {} from './lending-grant'
-import { LinkUnavailable, NodeLink, type LinkOptions } from './node-link'
+import { LinkUnavailable, NodeLink, type BorrowedTaskCall, type LinkOptions } from './node-link'
 import { linkedQueued } from '../../shared/linked-timeout'
 import { projectScope } from './board'
 import { CHECKPOINT_SYNC, cleanVector } from './oplog'
@@ -1139,7 +1141,7 @@ export class Nodes extends Service {
       const json = JSON.stringify(body)
       const secure = () => pinnedPost(new URL(path, tlsPort === undefined ? encryptedAddress(url) : tlsAddress(url, tlsPort)),
         new PinnedLinkAgent(key ?? null), headers, json)
-      if (tlsPort !== undefined || new URL(url).protocol === 'https:') return await secure()
+      if (tlsPort !== undefined || new URL(url).protocol === 'https:' || !plainNodeLinksAllowed()) return await secure()
       return await fetch(`${url}${path}`, { method: 'POST', headers, body: json, redirect: 'error', signal: AbortSignal.timeout(15_000) })
         .catch((error: unknown) => {
           if (path === '/pair/computer' || path === '/pair/account') return secure()
@@ -1473,7 +1475,9 @@ export class Nodes extends Service {
         }
         const secure = (key: PublicJwk) => pinnedPost(new URL(LINK_END_PATH, encryptedAddress(url)),
           new PinnedLinkAgent(key), headers, undefined, 3000)
-        const reply = page.protocol === 'https:' && key !== undefined ? await secure(key)
+        const allowPlain = plainNodeLinksAllowed()
+        if (!allowPlain && page.protocol === 'http:' && key === undefined) return
+        const reply = (page.protocol === 'https:' || !allowPlain) && key !== undefined ? await secure(key)
           : await fetch(page, { method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(3000) })
             .catch((error: unknown) => {
               if (key === undefined) throw error
@@ -1541,6 +1545,20 @@ export class Nodes extends Service {
     rmSync(this.folder(nodeId), { recursive: true, force: true })
     this.ctx.emit('roster/reviewCapability')
     this.changed()
+  }
+
+  /** Scope a borrowed task call to the current link to its lender. */
+  async borrowTask<M extends BorrowedTaskCall>(nodeId: string, grant: LendingGrant, method: M,
+    args: LendingDeskCalls[M]['args'], signal?: AbortSignal): Promise<LendingDeskCalls[M]['result']> {
+    const link = this.links.get(nodeId)
+    const available = () => {
+      const node = this.linked().find(each => each.id === nodeId)
+      return node?.encrypted === true && node.permissionEnded == null && this.links.get(nodeId) === link
+    }
+    if (link === undefined || !available()) throw new LinkUnavailable('The lending computer is unavailable.')
+    const result = await link.borrowTask(grant, method, args, signal)
+    if (!available()) throw new LinkUnavailable('The lending computer is unavailable.')
+    return result
   }
 
   /**
@@ -1945,8 +1963,8 @@ export class Nodes extends Service {
         this.deliverTaskCalls(nodeId)
       },
       disconnected: reason => journal?.disconnect(reason),
-      state: (open, encrypted) => {
-        if (open) journal = new PeerLinkJournal(this.ctx.get('log'), nodeId, 'outgoing')
+      state: (open, encrypted, tls) => {
+        if (open) journal = new PeerLinkJournal(this.ctx.get('log'), nodeId, 'outgoing', tls)
         else {
           const share = this.shares.get(nodeId)
           if (share !== undefined) delete share.builderLimitEditable

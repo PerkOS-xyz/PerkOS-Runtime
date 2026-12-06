@@ -4,7 +4,7 @@ import type { Bot, Project, Task } from '../../../shared/contract'
 import { agentAccessBlock } from '../../../shared/agent-access'
 import { buildAccessNotice } from '../../../shared/command-status'
 import { reviewHold } from '../../../shared/review-limit'
-import { buildAgentExclusion, buildNodeExclusion, isQueuedForRouting, neverStarted, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, routingDecisionText, ROUTING_VERSION, taskLeaseExpired, type RouterStatus } from '../../../shared/routing'
+import { buildAgentExclusion, buildNodeExclusion, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, OWNER_SILENCE_MS, pickBuilder, plainFolderReason, routingDecisionText, ROUTING_VERSION, taskLeaseExpired, type RouterStatus } from '../../../shared/routing'
 import { waitingForTask } from '../../../shared/tasks'
 import { readJson, writeJson } from '../../core/store'
 import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
@@ -12,6 +12,7 @@ import { builderTargetLimit } from '../../core/capacity'
 import { isFolderWait, type BoardPass } from '../../core/projects'
 import { localRuntimeAccess, projectBuilders } from '../../core/runtime'
 import type { RouterLook } from './look'
+import { isBorrowedSeat } from '../lending/borrower'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -181,6 +182,20 @@ export class RouterHand extends Service {
     return this.moveTask(taskId, to, why, owner)
   }
 
+  /** The lender can go quiet while the task's board owner is still online. */
+  reclaimBorrowed(task: Task): boolean {
+    const { projects, nodes, work, brakes } = this.ctx
+    const project = projects.project(task.projectId)
+    if (brakes.stopped || !project?.autoRun || project.rebalanceWaiting === false
+      || project.router?.nodeId !== nodes.self().id || project.router.moves !== true
+      || this.ctx.get('scheduler')?.sharedStartsHeld(project) || !isBorrowedSeat(task.agentId)
+      || !taskLeaseExpired(task, projects.taskLease(task), Date.now())) return false
+    const reason = 'The lending computer has been quiet for 30 minutes.'
+    const moved = work.takeBackBorrowed(task, reason)
+    if (moved) journalHandover(this.ctx, task.id, task, task.ownerNode, EXPIRED_TASK_LEASE_RULE, reason, true)
+    return moved
+  }
+
   private moveTask(taskId: string, to: HandoverTarget, why: HandoverWhy, reclaim?: ReclaimOwner, checkedQueue?: Task): HandoverResult {
     const { brakes, bots, nodes, projects, work } = this.ctx
     const self = nodes.self()
@@ -192,6 +207,7 @@ export class RouterHand extends Service {
     }
     if (brakes.stopped) return refuse('emergency stop')
     if (task === undefined) return refuse('task missing')
+    if (isBorrowedSeat(task.agentId) && reclaim === undefined) return refuse('task is assigned to a borrowed seat')
     if (project !== undefined && this.ctx.get('scheduler')?.sharedStartsHeld(project)) return refuse('waiting for shared project sync')
     const ownerless = task.ownerNode === undefined
     const expired = reclaim !== undefined && 'counter' in reclaim

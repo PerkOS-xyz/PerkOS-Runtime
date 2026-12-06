@@ -26,6 +26,15 @@ export function linkedKnowledge(api: PerkosApi, nodeId: string): Pick<PerkosApi[
  */
 export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => void) => () => void): PerkosApi {
   return {
+    support: {
+      submit: draft => call('support.submit', draft),
+      mine: () => call('support.mine'),
+      inbox: () => call('support.inbox'),
+      access: () => call('support.access'),
+      invite: name => call('support.invite', name),
+      revoke: id => call('support.revoke', id),
+      convert: (id, projectId, title, brief) => call('support.convert', id, projectId, title, brief),
+    },
     inbox: {
       proposals: () => call('inbox.proposals'),
       pullRequestState: url => call('inbox.pullRequestState', url),
@@ -281,6 +290,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       inviteForLending: (address, offer) => call('remote.inviteForLending', address, offer),
       lendingSeats: () => call('remote.lendingSeats'),
       lendingNotes: () => call('remote.lendingNotes'),
+      lendingAudit: id => call('remote.lendingAudit', id),
+      exportLendingAudit: id => call('remote.exportLendingAudit', id),
       saveLendingSeat: (id, draft) => call('remote.saveLendingSeat', id, draft),
       issueLendingGrant: (deviceId, draft) => call('lend.grant', deviceId, draft),
       endLendingGrant: grantId => call('remote.endLendingGrant', grantId),

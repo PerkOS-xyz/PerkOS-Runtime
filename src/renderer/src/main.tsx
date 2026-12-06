@@ -8,6 +8,8 @@ import { createRoot } from 'react-dom/client'
 import { captureComponent } from './capture-views'
 import { App } from './App'
 import { QuitConfirm } from './QuitConfirm'
+import './support/support.css'
+import { ExternalSupport } from './support/SupportView'
 import { RemoteGate } from './remote/RemoteGate'
 import { reportLongTasks } from './long-tasks'
 import { watchDecorativeMotion } from './decorative-motion'
@@ -36,7 +38,7 @@ if (root !== null) {
           <CrashBoundary>
             {start === 'reloaded' && <ReloadedNotice />}
             {/* The app's own window has the IPC bridge; any other device connects over the network first. */}
-            {Capture ? <Capture /> : 'perkos' in window ? <App /> : <RemoteGate><App /></RemoteGate>}
+            {Capture ? <Capture /> : 'perkos' in window ? <App /> : params.get('support') === '1' ? <ExternalSupport /> : <RemoteGate><App /></RemoteGate>}
           </CrashBoundary>
         )}
     </StrictMode>,

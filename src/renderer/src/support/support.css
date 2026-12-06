@@ -1,0 +1,39 @@
+.support-page {
+  max-width: 52rem;
+  padding: 1.5rem;
+  overflow: auto;
+  min-height: 0;
+  width: 100%;
+}
+.support-external { margin: 0 auto; max-height: 100dvh; }
+.support-page h1, .support-page h2 { margin: 0 0 .65rem; }
+.support-page h2 { font-size: 1.15rem; }
+.support-heading { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.support-heading h2 { margin: 0 auto 0 0; }
+.support-form, .support-list, .support-key { margin-top: 1rem; }
+.support-form fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+.support-page label { display: grid; gap: .3rem; margin: .55rem 0; }
+.support-page label small { display: inline; }
+.support-page :is(input, textarea, select) {
+  width: 100%;
+  min-width: 0;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: .4rem;
+  padding: .55rem;
+  font: inherit;
+}
+.support-page textarea { resize: vertical; }
+.support-list ul { padding: 0; list-style: none; }
+.support-list li { padding: .65rem 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.support-list li small { display: block; margin-top: .2rem; }
+.support-list summary { cursor: pointer; }
+.support-description { white-space: pre-wrap; }
+.support-page [aria-pressed='true'] { border-color: var(--accent-text); }
+.support-guide div { margin: 0 0 1rem; }
+.support-guide dt { font-weight: 600; }
+.support-guide dd { margin: .25rem 0 0; }
+.support-guide-example { margin: .75rem 0; }
+.support-guide-example summary { cursor: pointer; }
+.support-guide-example pre { white-space: pre-wrap; overflow-wrap: anywhere; }

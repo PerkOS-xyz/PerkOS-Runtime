@@ -12,14 +12,16 @@
  * with the smaller id syncs, so a conflict is never copied twice.
  */
 import { BY_ITSELF } from '../../shared/initiator'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID, type KeyObject } from 'node:crypto'
 import { existsSync, lstatSync, readdirSync, rmSync, type Dirent } from 'node:fs'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { KnowledgePrivacyLabel, NodeUnlinkCleanup, NodeView, Project } from '../../shared/contract'
+import type { EncryptionPublicJwk, KnowledgePrivacyLabel, NodeUnlinkCleanup, NodeView, Project } from '../../shared/contract'
 import { strictestLabel } from '../../shared/knowledge-privacy'
+import { LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
 import { GLOBAL_SCOPE, hashOf, secretInNote, type KnowledgeSyncEntries, type KnowledgeSyncEntry } from './knowledge'
 import { KnowledgeKeychainUnavailable, protectKnowledgeScope } from './knowledge-keys'
+import { openNodeFrame, sealNodeFrame, signedBy, thumbprintOf, type NodeKey, type PublicJwk, type SealedNodeFrame } from './node-key'
 import { canSyncScope, holdsBackSync, pendingPrivateRemovals, PRIVATE_SCOPE_KEY_SYNC, PRIVATE_SCOPE_SYNC_VERSION, PRIVATE_SYNC_REQUIRES_KEYS, PRIVATE_SYNC_REQUIRES_TLS, privateRemoval, privateSyncAccess, privateSyncFailureMessage, privateSyncUsesKey, readPrivateSyncFailure, samePrivateAccess, type PrivateRemoval, type PrivateSyncAccess, type PrivateSyncFailure } from './knowledge-privacy'
 import { conflictPath, KNOWLEDGE_LABELS_VERSION, mergeNote, planSync, readSyncLabel, type SyncChange, type SyncContent, type SyncEntry, withId } from './knowledge/sync'
 import type {} from './nodes'
@@ -37,6 +39,63 @@ declare module '@deepseek-ai/cordis' {
 const EVERY_MS = 5 * 60_000
 /** How long a burst of changes settles before a sync starts. */
 const SETTLE_MS = 1500
+
+const relayFrameInfo = Buffer.from('PerkOS knowledge relay frame v1')
+const RELAY_FRAME_PROOF = 'perkos-knowledge-relay+jwt'
+const RELAY_FRAME_TTL = 5 * 60_000
+const RELAY_CLOCK_SKEW = 30_000
+const FRAME_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
+const digestOf = (bytes: Uint8Array): string => createHash('sha256').update(bytes).digest('base64url')
+
+export interface KnowledgeRelayPeer {
+  id: string
+  identity: PublicJwk
+  encryption: EncryptionPublicJwk
+}
+
+/** Both peer keys come from the bootstrap of the existing computer link. */
+export function knowledgeRelayCodec(local: { id: string; identity: NodeKey; encryption: KeyObject }, peer: KnowledgeRelayPeer) {
+  const header = (id: string, expiresAt: number, sender: string, recipient: string) => Buffer.from(JSON.stringify([id, expiresAt, sender, recipient]))
+  return {
+    async seal(frame: Uint8Array): Promise<{ id: string; wire: SealedNodeFrame }> {
+      const id = randomUUID()
+      const expiresAt = Date.now() + RELAY_FRAME_TTL
+      const sealed = await sealNodeFrame(frame, local.encryption, peer.encryption, relayFrameInfo, header(id, expiresAt, local.id, peer.id))
+      const proof = Buffer.from(local.identity.sign(RELAY_FRAME_PROOF, { id, expiresAt, aud: thumbprintOf(peer.identity), digest: digestOf(sealed) }))
+      const wire = Buffer.alloc(2 + proof.length + sealed.byteLength)
+      wire.writeUInt16BE(proof.length)
+      wire.set(proof, 2)
+      wire.set(sealed, 2 + proof.length)
+      return { id, wire: wire as unknown as SealedNodeFrame }
+    },
+    async open(wire: Uint8Array): Promise<{ id: string; expiresAt: number; digest: string; body: Uint8Array }> {
+      const bytes = Buffer.from(wire.buffer, wire.byteOffset, wire.byteLength)
+      const proofEnd = bytes.length >= 2 ? 2 + bytes.readUInt16BE() : 0
+      if (proofEnd <= 2 || proofEnd > 2 + LEGACY_PROOF_MAX_CHARS || proofEnd >= bytes.length) throw new Error('Invalid sealed node frame.')
+      const proof = signedBy(bytes.toString('utf8', 2, proofEnd), peer.identity, RELAY_FRAME_PROOF)
+      const sealed = bytes.subarray(proofEnd)
+      const { id, expiresAt, aud, digest } = proof ?? {}
+      if (typeof id !== 'string' || !FRAME_ID.test(id) || aud !== local.identity.thumbprint || digest !== digestOf(sealed)) {
+        throw new Error('The sealed node frame could not be authenticated.')
+      }
+      const now = Date.now()
+      if (typeof expiresAt !== 'number' || !Number.isSafeInteger(expiresAt) || expiresAt > now + RELAY_FRAME_TTL + RELAY_CLOCK_SKEW) {
+        throw new Error('Invalid sealed node frame expiry.')
+      }
+      if (expiresAt <= now) throw new Error('The sealed node frame expired.')
+      const body = await openNodeFrame(sealed, local.encryption, peer.encryption, relayFrameInfo, header(id, expiresAt, peer.id, local.id))
+      return { id, expiresAt, digest, body }
+    },
+  }
+}
+
+const relayMethods = ['projects.list', 'knowledge.sync.hello', 'knowledge.sync.entries', 'knowledge.sync.read', 'knowledge.sync.apply'] as const
+type KnowledgeRelayMethod = typeof relayMethods[number]
+export function knowledgeRelayMethod(method: unknown): method is KnowledgeRelayMethod {
+  return relayMethods.some(allowed => allowed === method)
+}
+
+type RelayCall = (method: KnowledgeRelayMethod, args: unknown[]) => Promise<unknown>
 
 /** What a sync with one node did, scope by scope. */
 export interface SyncReport {
@@ -144,6 +203,7 @@ export class KnowledgeSync extends Service {
   private readonly privateFailures = new Map<string, Map<string, PrivateRefusal>>()
   private readonly recoveringLegacy = new Set<string>()
   private readonly timers = new Map<string, NodeJS.Timeout>()
+  private readonly relayCalls = new Map<string, RelayCall>()
   private online = new Set<string>()
 
   constructor(ctx: Context) {
@@ -156,13 +216,13 @@ export class KnowledgeSync extends Service {
       if (sharingChanged && this.online.has(nodeId)) this.schedule(nodeId, SETTLE_MS)
     })
     const scheduleOnline = () => {
-      for (const nodeId of this.online) this.schedule(nodeId, SETTLE_MS)
+      for (const nodeId of new Set([...this.online, ...this.relayCalls.keys()])) this.schedule(nodeId, SETTLE_MS)
     }
     ctx.on('knowledge/changed', scheduleOnline)
     ctx.on('knowledge/privacy', scheduleOnline)
     ctx.effect(() => {
       const timer = setInterval(() => {
-        for (const nodeId of this.online) this.schedule(nodeId, 0)
+        for (const nodeId of new Set([...this.online, ...this.relayCalls.keys()])) this.schedule(nodeId, 0)
       }, EVERY_MS)
       timer.unref()
       return () => {
@@ -199,6 +259,23 @@ export class KnowledgeSync extends Service {
    */
   sync(nodeId: string): Promise<SyncReport[]> {
     return this.queueSync(nodeId, false)
+  }
+
+  connectRelay(nodeId: string, call: RelayCall): () => void {
+    this.relayCalls.set(nodeId, call)
+    this.schedule(nodeId, SETTLE_MS)
+    return () => {
+      if (this.relayCalls.get(nodeId) !== call) return
+      this.relayCalls.delete(nodeId)
+      if (this.online.has(nodeId)) return
+      clearTimeout(this.timers.get(nodeId))
+      this.timers.delete(nodeId)
+    }
+  }
+
+  private call(nodeId: string, method: KnowledgeRelayMethod, args: unknown[]): Promise<unknown> {
+    const relay = this.relayCalls.get(nodeId)
+    return relay === undefined ? this.ctx.nodes.call(nodeId, method, args, BY_ITSELF) : relay(method, args)
   }
 
   isRecoveringLegacySync(nodeId: string): boolean {
@@ -246,7 +323,7 @@ export class KnowledgeSync extends Service {
       if (hello.id !== nodeId || hello.privacyLabels !== KNOWLEDGE_LABELS_VERSION) return []
     } else if (typeof hello.id === 'string' && links.includes(self.id) && hello.id < self.id) return []
     if (withPrivateScopes) await this.syncPrivateRemovals(nodeId, capabilities.removals)
-    const theirs = await this.ctx.nodes.call(nodeId, 'projects.list', [], BY_ITSELF) as Project[]
+    const theirs = await this.call(nodeId, 'projects.list', []) as Project[]
     const shared = new Set((Array.isArray(theirs) ? theirs : []).map(project => project.id))
     const share = this.ctx.nodes.sharingFrom?.(nodeId)
     const scopes = [GLOBAL_SCOPE, ...this.ctx.projects.list().filter(project => shared.has(project.id)).map(project => `project:${project.id}`)]
@@ -261,8 +338,8 @@ export class KnowledgeSync extends Service {
         continue
       }
       const { access } = this.ctx.knowledge.privateSyncPolicy(scopeId, nodeId, true)
-      const remote = privateSyncAccess(await this.ctx.nodes.call(nodeId, 'knowledge.sync.entries',
-        [scopeId, KNOWLEDGE_LABELS_VERSION, access, PRIVATE_SCOPE_SYNC_VERSION], BY_ITSELF))
+      const remote = privateSyncAccess(await this.call(nodeId, 'knowledge.sync.entries',
+        [scopeId, KNOWLEDGE_LABELS_VERSION, access, PRIVATE_SCOPE_SYNC_VERSION]))
       if (remote === undefined) throw new Error('The linked computer returned invalid Private scope access.')
       const current = () => this.ctx.knowledge.privateSyncPolicy(scopeId, nodeId, true, remote).access
       const initial = current()
@@ -286,8 +363,8 @@ export class KnowledgeSync extends Service {
       if (!samePrivateAccess(current(), initial) || !this.ctx.nodes.hasOutgoingLink(nodeId)) continue
       if (localFailure !== undefined) this.setPrivateSyncFailure(scopeId, nodeId, localFailure, true)
       if (!this.hasEncryptedLink(nodeId)) throw new Error(PRIVATE_SYNC_REQUIRES_TLS)
-      const readiness = await this.ctx.nodes.call(nodeId, 'knowledge.sync.entries',
-        [scopeId, KNOWLEDGE_LABELS_VERSION, initial, PRIVATE_SCOPE_SYNC_VERSION, localFailure ?? PRIVATE_SCOPE_KEY_SYNC], BY_ITSELF)
+      const readiness = await this.call(nodeId, 'knowledge.sync.entries',
+        [scopeId, KNOWLEDGE_LABELS_VERSION, initial, PRIVATE_SCOPE_SYNC_VERSION, localFailure ?? PRIVATE_SCOPE_KEY_SYNC])
       const encryption = isRecord(readiness) ? readiness.encryption : undefined
       const peerFailure = readPrivateSyncFailure(encryption)
       if (localFailure === undefined) this.setPrivateSyncFailure(scopeId, nodeId, peerFailure)
@@ -348,7 +425,7 @@ export class KnowledgeSync extends Service {
 
   private async privateHello(nodeId: string, action?: string, work?: PrivateRemoval): Promise<Record<string, unknown>> {
     const args = action === undefined ? [PRIVATE_SCOPE_SYNC_VERSION] : [PRIVATE_SCOPE_SYNC_VERSION, action, work]
-    const reply = await this.ctx.nodes.call(nodeId, 'knowledge.sync.hello', args, BY_ITSELF)
+    const reply = await this.call(nodeId, 'knowledge.sync.hello', args)
     if (!isRecord(reply)) throw new Error('The linked computer returned invalid knowledge sync status.')
     return reply
   }
@@ -399,7 +476,7 @@ export class KnowledgeSync extends Service {
   }
 
   private hasEncryptedLink(nodeId: string): boolean {
-    return this.ctx.nodes.list().some(node => node.id === nodeId && node.state === 'online' && node.encrypted === true)
+    return this.relayCalls.has(nodeId) || this.ctx.nodes.list().some(node => node.id === nodeId && node.state === 'online' && node.encrypted === true)
   }
 
   private baseFile(nodeId: string, scopeId: string): string {
@@ -502,9 +579,9 @@ export class KnowledgeSync extends Service {
 
   /** Sync one scope with one node, and keep the new base once both sides hold it. */
   private async syncScope(nodeId: string, scopeId: string, withLabels: boolean, remoteAccess?: PrivateSyncAccess): Promise<SyncReport> {
-    const call = async (method: string, args: unknown[]): Promise<unknown> => {
+    const call = async (method: KnowledgeRelayMethod, args: unknown[]): Promise<unknown> => {
       if (privateSyncUsesKey(remoteAccess) && !this.hasEncryptedLink(nodeId)) throw new Error(PRIVATE_SYNC_REQUIRES_TLS)
-      return this.ctx.nodes.call(nodeId, method, args, BY_ITSELF)
+      return this.call(nodeId, method, args)
     }
     const version = withLabels ? [KNOWLEDGE_LABELS_VERSION] : []
     const policy = () => this.ctx.knowledge.privateSyncPolicy(scopeId, nodeId, remoteAccess !== undefined, remoteAccess)

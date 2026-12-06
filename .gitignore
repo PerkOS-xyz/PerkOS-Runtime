@@ -8,6 +8,8 @@ node_modules/
 .perkos/proof/shots/*
 !.perkos/proof/shots/*.json
 out/
+# Temporary bundle created when loading the Electron Vite configuration.
+/electron.vite.config.ts.[0-9]*-[0-9a-f]*.mjs
 dist/
 release/
 coverage/

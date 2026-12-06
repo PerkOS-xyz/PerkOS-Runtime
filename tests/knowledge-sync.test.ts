@@ -14,16 +14,17 @@ import { decryptNote, isEncryptedNote } from '../src/main/core/knowledge-crypto'
 import { knowledgeScopeKeyRef, restoreScopeRecoveryKey, setKnowledgeScopePrivacy } from '../src/main/core/knowledge-keys'
 import { SAVE_RECOVERY_COPY } from '../src/main/core/knowledge-recovery'
 import { PRIVATE_SCOPE_SYNC_VERSION, pendingPrivateRemovals } from '../src/main/core/knowledge-privacy'
-import { KnowledgeSync, pruneKnowledgeSyncObjects } from '../src/main/core/knowledge-sync'
+import { KnowledgeSync, knowledgeRelayCodec, pruneKnowledgeSyncObjects } from '../src/main/core/knowledge-sync'
 import { KNOWLEDGE_LABELS_VERSION, mergeNote, planSync, type SyncEntry } from '../src/main/core/knowledge/sync'
 import { Log } from '../src/main/core/log'
+import { nodeEncryptionKey, signedBy, type SealedNodeFrame } from '../src/main/core/node-key'
 import { Nodes } from '../src/main/core/nodes'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { sharedData } from './shared-data'
 import { Secrets } from '../src/main/core/secrets'
 import { WorkFolder } from '../src/main/core/work-folder'
-import { RemoteAccess } from '../src/main/remote'
+import { RemoteAccess, SimulatedKnowledgeRelay } from '../src/main/remote'
 import { freePort } from './free-port'
 import { LINK_ACTIONS, type LinkPermission, type NodeUnlinkCleanup } from '../src/shared/contract'
 import { linkCall, linkGrants } from '../src/main/link-permission'
@@ -176,6 +177,150 @@ afterEach(async () => {
     rmSync(each.dataDir, { recursive: true, force: true })
   }
   vi.restoreAllMocks()
+})
+
+describe('knowledge frames through the simulated relay', () => {
+  async function endpoint({ ctx }: Machine) {
+    const key = (await nodeEncryptionKey(ctx.secrets, false))!
+    const id = ctx.nodes.self().id
+    const identity = ctx.nodes.key!
+    return { local: { id, identity, encryption: key.privateKey }, peer: { id, identity: identity.jwk, encryption: key.jwk } }
+  }
+
+  it('binds the ciphertext to the receiving key, sender identity, frame ID, expiry and route', async () => {
+    const newEndpoint = async () => endpoint(await machine(false, false))
+    const [sender, receiver, other] = await Promise.all([newEndpoint(), newEndpoint(), newEndpoint()])
+    const send = knowledgeRelayCodec(sender.local, receiver.peer)
+    const receive = knowledgeRelayCodec(receiver.local, sender.peer)
+    const request = Buffer.from('Texto de prueba ámbar 896')
+    const { id, wire } = await send.seal(request)
+    const opened = await receive.open(wire)
+    expect(opened.id).toBe(id)
+    expect(Buffer.from(opened.body)).toEqual(request)
+
+    const wrongRecipient = knowledgeRelayCodec({ ...receiver.local, encryption: other.local.encryption }, sender.peer)
+    const wrongIdentity = knowledgeRelayCodec(receiver.local, { ...sender.peer, identity: other.peer.identity })
+    const wrongRoute = knowledgeRelayCodec(receiver.local, { ...sender.peer, id: other.local.id })
+    for (const codec of [wrongRecipient, wrongIdentity, wrongRoute]) await expect(codec.open(wire)).rejects.toThrow('could not be authenticated')
+
+    const bytes = Buffer.from(wire)
+    const proofEnd = 2 + bytes.readUInt16BE()
+    const type = 'perkos-knowledge-relay+jwt'
+    const claims = signedBy(bytes.toString('utf8', 2, proofEnd), sender.peer.identity, type)!
+    const replaced = (proof: string) => {
+      const length = Buffer.alloc(2)
+      length.writeUInt16BE(Buffer.byteLength(proof))
+      return Buffer.concat([length, Buffer.from(proof), bytes.subarray(proofEnd)])
+    }
+    for (const changed of [{ id: 'dddddddd-dddd-4ddd-addd-dddddddddddd' }, { expiresAt: opened.expiresAt - 1 }]) {
+      // Sign the changed header so the open reaches HPKE's associated-data check.
+      await expect(receive.open(replaced(sender.local.identity.sign(type, { ...claims, ...changed })))).rejects.toThrow('could not be authenticated')
+    }
+    bytes[bytes.length - 1] = bytes[bytes.length - 1]! ^ 1
+    await expect(receive.open(bytes)).rejects.toThrow('could not be authenticated')
+    await expect(receive.open(wire.subarray(0, 31))).rejects.toThrow('Invalid sealed node frame')
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(opened.expiresAt)
+    try { await expect(receive.open(wire)).rejects.toThrow('expired') } finally { clock.mockRestore() }
+  })
+
+  it('syncs both ways without a direct socket and replays a lost apply acknowledgement after receiver restart', async () => {
+    const { laptop, home, homeId } = await pair(true)
+    const directCalls = vi.spyOn(laptop.ctx.nodes, 'call')
+    const outgoing = join(laptop.dataDir, 'nodes.json')
+    const incoming = join(home.dataDir, 'devices.json')
+    const signed = (file: string) => JSON.parse(readFileSync(file, 'utf8'))[0]?.encryptionKeySigned === true
+    await until(() => signed(outgoing) && signed(incoming))
+    await home.remote!.disable()
+    await until(() => !laptop.ctx.nodes.onlineIds().includes(homeId))
+    directCalls.mockClear()
+
+    const log = vi.fn<(entry: { frames: number; bytes: number }) => void>()
+    const cloud = vi.fn<(frame: Uint8Array) => void>()
+    const relay = new SimulatedKnowledgeRelay(log, cloud)
+    laptop.remote!.connectKnowledgeRelay(relay, [homeId])
+    home.remote!.connectKnowledgeRelay(relay)
+
+    const homeIdentity = await endpoint(home)
+    const laptopIdentity = await endpoint(laptop)
+    const unrelated = await endpoint(await machine(false, false))
+    const receive = knowledgeRelayCodec(homeIdentity.local, laptopIdentity.peer)
+    const receiveReply = knowledgeRelayCodec(laptopIdentity.local, homeIdentity.peer)
+    const wrongRecipient = knowledgeRelayCodec({ ...homeIdentity.local, encryption: unrelated.local.encryption }, laptopIdentity.peer)
+    const wrongReplyRecipient = knowledgeRelayCodec({ ...laptopIdentity.local, encryption: unrelated.local.encryption }, homeIdentity.peer)
+    const pushBody = 'Texto que sube por el relay ámbar 896'
+    const pullBody = 'Texto que baja por el relay turquesa 896'
+    const pushed = laptop.ctx.knowledge.write('global', { title: 'Pushed over relay', body: pushBody })
+    home.ctx.knowledge.write('global', { title: 'Pulled over relay', body: pullBody })
+    const apply = vi.spyOn(home.ctx.knowledge, 'syncApply')
+    const exchange = relay.exchange.bind(relay)
+    let restartedApply: typeof apply | undefined
+    let lost: { request: SealedNodeFrame; reply: SealedNodeFrame } | undefined
+    let readReply: SealedNodeFrame | undefined
+    let retried = false
+    vi.spyOn(relay, 'exchange').mockImplementation(async (sender, recipient, wire) => {
+      const response = await exchange(sender, recipient, wire)
+      const { body } = await receive.open(wire)
+      const { method } = JSON.parse(Buffer.from(body).toString('utf8'))
+      if (method === 'knowledge.sync.read') readReply = response
+      if (method !== 'knowledge.sync.apply') return response
+      if (lost !== undefined) {
+        expect(wire).toEqual(lost.request)
+        expect(response).toEqual(lost.reply)
+        retried = true
+        return response
+      }
+      expect(apply).toHaveBeenCalledOnce()
+      expect(bodyOf(home, 'global', 'Pushed over relay').trimEnd()).toBe(pushBody)
+      lost = { request: wire, reply: response }
+      await home.remote!.dispose()
+      home.remote = undefined
+      await home.ctx.fiber.dispose()
+      machines.splice(machines.indexOf(home), 1)
+      const restarted = await machine(false, false, home.dataDir)
+      restarted.remote = new RemoteAccess(restarted.ctx, { dataDir: restarted.dataDir, webRoot: join(restarted.dataDir, 'web') })
+      restarted.remote.connectKnowledgeRelay(relay)
+      restartedApply = vi.spyOn(restarted.ctx.knowledge, 'syncApply')
+      expect(restarted.ctx.knowledge.read('global', pushed.id).body.trimEnd()).toBe(pushBody)
+      throw new Error('Lost relay acknowledgement.')
+    })
+
+    await expect(laptop.ctx.knowledgeSync.sync(homeId)).resolves.toContainEqual({ scopeId: 'global', pulled: 1, pushed: 1, merged: 0, conflicts: 0 })
+    expect(retried).toBe(true)
+    expect(restartedApply).not.toHaveBeenCalled()
+    expect(bodyOf(laptop, 'global', 'Pulled over relay').trimEnd()).toBe(pullBody)
+    expect(directCalls.mock.calls.filter(([id, method]) => id === homeId && method.startsWith('knowledge.sync.'))).toEqual([])
+
+    // Capture matching observations before async assertions let another sync run.
+    const copies = cloud.mock.calls.map(([frame]) => frame)
+    const metering = log.mock.calls.slice()
+    expect(copies).toContainEqual(new Uint8Array(lost!.request))
+    expect(copies).toContainEqual(new Uint8Array(lost!.reply))
+    expect(copies).toContainEqual(new Uint8Array(readReply!))
+    await expect(wrongRecipient.open(lost!.request)).rejects.toThrow('could not be authenticated')
+    await expect(wrongReplyRecipient.open(readReply!)).rejects.toThrow('could not be authenticated')
+    const opened = await receive.open(lost!.request)
+    expect(Buffer.from(opened.body).toString('utf8')).toContain(pushBody)
+    expect(Buffer.from((await receiveReply.open(readReply!)).body).toString('utf8')).toContain(pullBody)
+    const response = await receiveReply.open(lost!.reply)
+    expect(JSON.parse(Buffer.from(response.body).toString('utf8'))).toEqual({ requestId: opened.id, result: null })
+    for (const copy of copies) {
+      expect(copy.buffer.byteLength).toBe(copy.byteLength)
+      for (const marker of [pushBody, pullBody, 'knowledge.sync.apply']) expect(Buffer.from(copy).includes(marker)).toBe(false)
+    }
+    expect(metering).toEqual(copies.map(copy => [{ frames: 1, bytes: copy.byteLength }]))
+  })
+
+  it('requires the signed encryption key learned through link bootstrap', async () => {
+    const { laptop, homeId } = await pair(true)
+    const outgoing = join(laptop.dataDir, 'nodes.json')
+    const links = JSON.parse(readFileSync(outgoing, 'utf8'))
+    delete links[0].encryptionKeySigned
+    writeFileSync(outgoing, JSON.stringify(links))
+    const log = vi.fn()
+    laptop.remote!.connectKnowledgeRelay(new SimulatedKnowledgeRelay(log), [homeId])
+    await expect(laptop.ctx.knowledgeSync.sync(homeId)).rejects.toThrow('active link with a signed encryption key')
+    expect(log).not.toHaveBeenCalled()
+  })
 })
 
 describe('Private key recovery over pinned links', () => {
@@ -1383,8 +1528,11 @@ describe('knowledge between two nodes', () => {
     }
   })
 
-  it('brings global notes both ways, and a shared project\'s notes only where the project is', async () => {
+  it('syncs global and shared project notes over a direct TLS link with a pinned key', async () => {
     const { laptop, home, homeId } = await pair()
+    expect(laptop.ctx.nodes.list().find(node => node.id === homeId)).toMatchObject({
+      encrypted: true, fingerprint: home.ctx.nodes.self().fingerprint,
+    })
     laptop.ctx.knowledge.write('global', { title: 'Ana', category: 'People', body: 'Runs the kitchen.' })
     home.ctx.knowledge.write('global', { title: 'Square POS', category: 'Tools', body: 'The register.' })
     const shared = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.defaultOrg().id, name: 'Cafe site' })

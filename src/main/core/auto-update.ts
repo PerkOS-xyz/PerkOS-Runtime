@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { writeFileSync } from 'node:fs'
-import { rm, symlink, rename, writeFile } from 'node:fs/promises'
+import { access, rm, symlink, rename, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { promisify, stripVTControlCharacters } from 'node:util'
 import { agentEnvironment } from './agent-env'
@@ -97,6 +97,29 @@ export const runUpdateCommand = async (cwd: string, command: string, args: strin
   }
 }
 
+/** Verify the exact source release against locally provisioned public keys. */
+export async function verifyUpdateTag(root: string, target: string, signers: string): Promise<void> {
+  if (!fullOid.test(target)) throw new Error('The update has no valid full commit ID.')
+  try { await access(signers) }
+  catch { throw new Error('Install the trusted update signers file before applying a release.') }
+  const name = 'runtime-release-' + target
+  const ref = 'refs/tags/' + name
+  const git = (...args: string[]): Promise<string> => runUpdateCommand(root, 'git', args)
+  try {
+    await git('fetch', '--no-tags', 'origin', `${ref}:${ref}`)
+    const tag = await git('rev-parse', '--verify', ref + '^{tag}')
+    const contents = await git('cat-file', 'tag', tag)
+    if (!contents.startsWith(`object ${target}\ntype commit\ntag ${name}\n`)) {
+      throw new Error('Wrong release commit.')
+    }
+    await git('-c', 'gpg.openpgp.program=false', '-c', 'gpg.x509.program=false',
+      '-c', 'gpg.ssh.program=ssh-keygen', '-c', `gpg.ssh.allowedSignersFile=${signers}`,
+      '-c', 'gpg.minTrustLevel=fully', 'verify-tag', tag)
+  } catch {
+    throw new Error(`Release ${target.slice(0, 12)} needs a valid tag signed by a trusted update signer.`)
+  }
+}
+
 export const settleMs = 10 * 60_000
 const sparkyWaitLimitMs = 3 * 60_000
 const settleResetLimitMs = 15 * 60_000
@@ -166,6 +189,7 @@ export class AutoUpdate {
     sparkyInUse?: () => boolean
     confirmSparkyRestart?: () => Promise<boolean>
     confirmCommit?: (commit: string) => Promise<boolean>
+    verifyRelease: (commit: string) => Promise<void>
     verifiedTree?: (commit: string) => string | undefined
     releaseRepository?: string
     verifiedExternal?: (before: string, release: UpdateRelease) => Promise<boolean>
@@ -798,6 +822,9 @@ export class AutoUpdate {
     let prepared: PreparedUpdate | undefined
     try {
       await this.discardPrepared()
+      stage = 'verify release signature'
+      await this.options.verifyRelease(target)
+      stage = 'prepare build'
       temporary = await makeTempOnDiskOf(this.options.root, 'perkos-update-')
       const checkout = join(temporary, 'checkout')
       await git('worktree', 'add', '--detach', checkout, before)

@@ -9,7 +9,7 @@ import { TASK_RUN_EVIDENCE, taskRunEvidence } from './core/task-run-evidence'
 import { MAIN_TEST_CALL } from './core/main-test-call'
 import { checkTestOnMain } from './core/main-test'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
-import { FINISH_REVIEW, type ReplacementReviewDecision } from '../shared/sparky-proposal'
+import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW, type ReplacementReviewDecision } from '../shared/sparky-proposal'
 import type { UpdateRelease } from '../shared/contract'
 import { readUpdateRelease } from '../shared/update-release'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
@@ -46,6 +46,7 @@ import { NOTICE_KINDS } from '../shared/notice-prefs'
 import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
+import { Support, supportWindow } from './core/support'
 import { updateOutputTail } from './core/auto-update'
 import { MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
@@ -172,7 +173,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'lend.grant', 'nodes.approveUpdateRelease',
+  'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
@@ -187,7 +188,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
  */
 export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
   'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
-  'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy',
+  'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy', FINISH_LINKED_REPLACEMENT,
 ])
 export const COORDINATOR_CANNOT_APPROVE = 'A coordinator cannot approve: the person approves.'
 
@@ -196,6 +197,17 @@ export const COORDINATOR_NOT_THE_PERSON = "The person's Sparky chat says only wh
 
 /** What a phone, a browser or a linked computer is told when it asks the Sparky chat to say an approval. */
 export const NOT_AT_THE_WINDOW = 'Approve in PerkOS Runtime on the computer itself, not from a browser or a phone.'
+const REPLACEMENT_REVIEW_CHANGED = 'The task changed on its owner computer. Ask Sparky for a fresh proposal.'
+
+/** Compare the task that was confirmed without sending its local paths or notes. */
+function replacementReviewRevision(task: Task): string {
+  const review = [task.id, task.projectId, task.ownerNode, task.agentId, task.status, task.statusAt, task.editedAt,
+    task.attempt?.attemptId, task.pr, task.mergeRequest?.pr, task.branch, task.pushRepo, task.approvedHead]
+  // Review keeps the existing revision for older linked computers. Backlog also binds the held state.
+  if (task.status === 'Backlog') review.push(task.dispatchState)
+  return createHash('sha256').update(JSON.stringify(review)).digest('hex')
+}
+
 const CHANGE_AT_THE_WINDOW = 'Change this setting in the PerkOS Runtime window.'
 const WINDOW_PROJECT_ACTIONS = new Set([
   'projects.setMergeAfterApproval', 'projects.setMergePolicy', 'projects.setMerger', 'projects.setReview', 'projects.setRouter',
@@ -511,6 +523,15 @@ function remoteOf(host: ApiHost): RemoteAccess {
 export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   method: string, args: unknown[], change: LinkReachChange,
 ) => Promise<void> | void): { handlers: Record<string, Handler>; dispose(): void } {
+  const support = () => new Support(ctx.db.database, (id, project) => ctx.projects.task(id, project))
+  const pairedReporter = !host.local && host.peer === undefined && host.deviceId !== undefined
+  const supportSource = (): typeof supportWindow => {
+    if (host.local) return supportWindow
+    if (!pairedReporter) throw new Error(NOT_FROM_A_DEVICE)
+    return { id: 'device:' + host.deviceId, name: host.device ?? 'Paired device',
+      channel: host.mcp === true || host.scope === 'coordinate' ? 'mcp' : 'web' }
+  }
+  const ownSupport = (name: string): boolean => pairedReporter && (name === 'support.submit' || name === 'support.mine')
   const opened = new Set<string>()
   const startsKey = ctx.root ?? ctx
   const pendingStarts = remoteStarts.get(startsKey) ?? new Map<string, PendingTaskStart>()
@@ -832,8 +853,20 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     ? ctx.work.finishReplacedReview(id, decision, by)
     : ctx.work.finishReplacedReview(id, text(field(decision, 'reason'), 'reason'), by,
       text(field(decision, 'replacementPr'), 'replacement pull request'))
-  const finishReview = (id: string, decision: string | ReplacementReviewDecision) =>
-    onOwner(id, FINISH_REVIEW, [decision], taskId => finishReviewHere(taskId, decision))
+  const finishReview = async (id: string, decision: string | ReplacementReviewDecision): Promise<unknown> => {
+    const task = ctx.projects.task(id)
+    if (windowCaller && typeof decision !== 'string' && task?.ownerNode !== undefined && !ctx.projects.owns(task)
+      && ctx.nodes.list().some(node => node.id === task.ownerNode && node.state === 'online')) {
+      try {
+        return await ctx.nodes.call(task.ownerNode, FINISH_LINKED_REPLACEMENT,
+          [id, decision, replacementReviewRevision(task)], AT_THE_WINDOW)
+      } catch (error) {
+        // Older owners still need the original project sync and link permissions.
+        if (!(error instanceof Error) || error.message !== `Unknown call ${FINISH_LINKED_REPLACEMENT}.`) throw error
+      }
+    }
+    return onOwner(id, FINISH_REVIEW, [decision], taskId => finishReviewHere(taskId, decision))
+  }
   /** A project's folder, for git: it must have one. */
   const folderOf = (id: unknown): string => {
     const project = ctx.projects.project(text(id, 'project'))
@@ -1809,10 +1842,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       pendingStarts.get(taskId)?.cancel()
       // Stopping its run where it runs is worth a try; the task goes either way.
       await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch((error: unknown) => { ctx.get('log')?.error('work.step', 'api.ts tasks.remove', error, { expected: true }) })
-      const projectId = ctx.projects.task(taskId)?.projectId
+      const rejected = ctx.projects.task(taskId)
+      const projectId = rejected?.projectId
       const grant = host.peer === undefined ? undefined : linkGrants.get(ctx.root)?.(host.peer)
       ctx.projects.removeTask(taskId, freeWaiters === true, waiter => host.peer === undefined
         || (grant === undefined ? waiter.projectId === projectId : linkCall(ctx, grant, 'tasks.update', [waiter.id]).allowed))
+      if (rejected?.status === 'Review') ctx.work.recordBorrowedOutcome(rejected, 'rejected')
     },
     'tasks.work': () => ctx.work.states().filter(run => visibleToCaller(run.projectId)),
     // The run happens on the computer whose agent does the task.
@@ -1938,6 +1973,25 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     [FINISH_REVIEW]: (taskId, decision) => {
       if (host.peer === undefined || behind?.for.kind !== 'person' || behind.for.device !== undefined) throw new Error(NOT_AT_THE_WINDOW)
       return finishReviewHere(text(taskId, 'task'), decision)
+    },
+    [FINISH_LINKED_REPLACEMENT]: (taskId, decision, revision) => {
+      const peer = host.peer
+      if (peer === undefined || !desktopPeer) throw new Error(NOT_AT_THE_WINDOW)
+      const id = text(taskId, 'task')
+      const reason = text(field(decision, 'reason'), 'reason')
+      const replacementPr = text(field(decision, 'replacementPr'), 'replacement pull request')
+      const check = (): void => {
+        const grant = linkGrants.get(ctx.root)?.(peer)
+        if (grant === undefined || !linkCall(ctx, grant, FINISH_LINKED_REPLACEMENT, [id]).allowed) {
+          throw new Error('This link may not approve this task.')
+        }
+        const current = ctx.projects.task(id)
+        if (current === undefined || !ctx.projects.owns(current) || replacementReviewRevision(current) !== revision) {
+          throw new Error(REPLACEMENT_REVIEW_CHANGED)
+        }
+      }
+      check()
+      return ctx.work.finishReplacedReview(id, reason, by, replacementPr, check)
     },
     'tasks.reviewEvidence': (id, reviewId) => {
       const task = ctx.projects.task(text(id, 'task'))
@@ -2147,6 +2201,27 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (!host.local || health === undefined) throw new Error(NOT_FROM_A_DEVICE)
       if (typeof enabled !== 'boolean') throw new Error('Choose whether to restart this app automatically.')
       health.setWatchdog(enabled)
+    },
+    'support.submit': value => support().submit(value, supportSource()),
+    'support.mine': () => support().mine(supportSource().id),
+    'support.inbox': () => support().inbox(),
+    'support.access': () => {
+      const url = host.remote?.supportUrl()
+      return { reporters: support().reporters(), ...(url === undefined ? {} : { url }) }
+    },
+    'support.invite': name => support().invite(name),
+    'support.revoke': id => support().revoke(text(id, 'reporter')),
+    'support.convert': (id, projectValue, titleValue, briefValue) => {
+      const projectId = text(projectValue, 'project')
+      const title = text(titleValue, 'task title').trim()
+      if (!title || title.length > 120) throw new Error('Write a task title using at most 120 characters.')
+      const brief = text(briefValue, 'task brief').trim()
+      if (!brief || brief.length > 7000) throw new Error('Write a task brief using at most 7000 characters.')
+      if (ctx.projects.project(projectId) === undefined) throw new Error('That project no longer exists.')
+      return support().convert(text(id, 'report'), projectId, report => ctx.projects.createTask({
+        projectId, name: title, status: 'Backlog',
+        prompt: brief + '\n\nSupport report ' + report.id,
+      }, by, report.id))
     },
     'health.report': () => ctx.get('health')?.report() ?? { computers: [], problems: [] },
     'health.disk': () => ctx.get('health')?.diskAlerts() ?? [],
@@ -2695,7 +2770,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (typeof method === 'string' && WORK_CALLS.has(method)) throw new Error(WORK_PERMISSION)
       if (method === MAIN_TEST_CALL) throw new Error(NOT_FOR_AN_AGENT)
       if (typeof method === 'string' && method.startsWith('listeners.')) throw new Error(NOT_FROM_A_DEVICE)
-      if (method === FINISH_REVIEW) throw new Error('Use Do it on Sparky’s proposal card.')
+      if (method === FINISH_REVIEW || method === FINISH_LINKED_REPLACEMENT) throw new Error('Use Do it on Sparky’s proposal card.')
       if (method === 'nodes.acceptUpdateRelease') throw new Error('Approve the update from the decision card.')
       if (method === PR_DIAGNOSIS || method === PR_RETRY) throw new Error('Use Sparky’s pull request card in the PerkOS Runtime window.')
       if (agent && READS_CLOSED_TO_AGENTS.has(text(method, 'call'))) throw new Error(NOT_FOR_AN_AGENT)
@@ -2797,6 +2872,15 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
       return ctx.knowledge.lendingNotes()
     },
+    'remote.lendingAudit': id => {
+      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      return remoteOf(host).lending.auditTrail(text(id, 'lending grant'))
+    },
+    'remote.exportLendingAudit': id => {
+      if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
+      const trail = remoteOf(host).lending.auditTrail(text(id, 'lending grant'))
+      return host.saveAudit('lending-audit.json', JSON.stringify(trail, null, 2))
+    },
     'remote.saveLendingSeat': (id, draft) => remoteOf(host).lendingSeats.save(id, draft),
     'remote.inviteForLending': (address, offer) => remoteOf(host).inviteForLending(text(address, 'address'), offer),
     'remote.issueLendingGrant': (id, draft) => remoteOf(host).issueLendingGrant(text(id, 'device'), draft),
@@ -2858,7 +2942,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   if (!host.local) {
     for (const name of WINDOW_ONLY) handlers[name] = refuse
     // Listener configuration, tests and results belong to the window on the owning computer.
-    for (const name of Object.keys(handlers)) if (name.startsWith('listeners.')) handlers[name] = refuse
+    for (const name of Object.keys(handlers)) if (name.startsWith('listeners.') || (name.startsWith('support.') && !ownSupport(name))) handlers[name] = refuse
   }
   if (coordinate) for (const name of PERSON_APPROVALS) handlers[name] = () => { throw new Error(COORDINATOR_CANNOT_APPROVE) }
   // The person's Sparky chat says what the person did: a coordinator's presses are never written there as theirs.
@@ -2877,7 +2961,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   // Last, so that what is closed to every device keeps its own answer only where looking is allowed at all.
   if (viewOnly) {
     for (const name of Object.keys(handlers)) {
-      if (!VIEW_CALLS.has(name)) handlers[name] = () => { throw new Error(paired && WORK_CALLS.has(name) ? WORK_PERMISSION : VIEW_ONLY) }
+      if (!VIEW_CALLS.has(name) && !ownSupport(name)) handlers[name] = () => { throw new Error(paired && WORK_CALLS.has(name) ? WORK_PERMISSION : VIEW_ONLY) }
     }
   }
   return {
