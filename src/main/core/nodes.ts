@@ -35,6 +35,7 @@ import type { READ_RECOVERY_COPY, RecoveryPeer, SAVE_RECOVERY_COPY } from './kno
 import { computerName } from './computer'
 import { ENCRYPTION_KEY_PROOF, KEY_CHANGED, encryptionKeyFingerprint, nodeEncryptionKey, nodeKey, publicJwk, readLinkSecret, recoverNodeKeys, signedBy, takeEncryptionKey, thumbprintOf, type EncryptionKeyRefusal, type LinkCredentials, type NodeKey, type PublicJwk } from './node-key'
 import { discoverTls, encryptedAddress, pinnedPost, PinnedLinkAgent, tlsAddress, validTlsPort, WRONG_COMPUTER, WrongComputer } from './link-tls'
+import { plainNodeLinksAllowed } from './link-retirement'
 import { objectOf, startExchange, type LinkChannel } from './link-exchange'
 import { IntroductionDeclined, IntroductionWaits, introductionError, nearby } from './link-requests'
 import { nodeFingerprint } from '../../shared/key'
@@ -1140,7 +1141,7 @@ export class Nodes extends Service {
       const json = JSON.stringify(body)
       const secure = () => pinnedPost(new URL(path, tlsPort === undefined ? encryptedAddress(url) : tlsAddress(url, tlsPort)),
         new PinnedLinkAgent(key ?? null), headers, json)
-      if (tlsPort !== undefined || new URL(url).protocol === 'https:') return await secure()
+      if (tlsPort !== undefined || new URL(url).protocol === 'https:' || !plainNodeLinksAllowed()) return await secure()
       return await fetch(`${url}${path}`, { method: 'POST', headers, body: json, redirect: 'error', signal: AbortSignal.timeout(15_000) })
         .catch((error: unknown) => {
           if (path === '/pair/computer' || path === '/pair/account') return secure()
@@ -1474,7 +1475,9 @@ export class Nodes extends Service {
         }
         const secure = (key: PublicJwk) => pinnedPost(new URL(LINK_END_PATH, encryptedAddress(url)),
           new PinnedLinkAgent(key), headers, undefined, 3000)
-        const reply = page.protocol === 'https:' && key !== undefined ? await secure(key)
+        const allowPlain = plainNodeLinksAllowed()
+        if (!allowPlain && page.protocol === 'http:' && key === undefined) return
+        const reply = (page.protocol === 'https:' || !allowPlain) && key !== undefined ? await secure(key)
           : await fetch(page, { method: 'POST', headers, redirect: 'error', signal: AbortSignal.timeout(3000) })
             .catch((error: unknown) => {
               if (key === undefined) throw error

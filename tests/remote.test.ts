@@ -33,6 +33,7 @@ import { readJson, writeJson } from '../src/main/core/store'
 import { Secrets } from '../src/main/core/secrets'
 import { LINK_FROM_OWNED, LINK_GUEST, Nodes } from '../src/main/core/nodes'
 import { pinnedPost, PinnedLinkAgent } from '../src/main/core/link-tls'
+import { ENCRYPTED_NODE_LINK_REQUIRED } from '../src/main/core/link-retirement'
 import { INTRODUCTION_WAITS, IntroductionWaits } from '../src/main/core/link-requests'
 import { NodeKey, thumbprintOf } from '../src/main/core/node-key'
 import { grantId, LINK_ENDED, tokenHash } from '../src/main/core/link-ended'
@@ -1718,6 +1719,53 @@ describe('remote access', () => {
     expect((await fetch(`${base}/auth`, bearer(token))).status).toBe(403)
     server.prependOnceListener('upgrade', fromNetwork)
     expect(await refused(`ws://127.0.0.1:${port}/ws`, { authorization: `Bearer ${token}` })).toBe(401)
+  })
+
+  it('retires only plain node links at the announced UTC cutoff', async () => {
+    const cutoff = Date.parse('2027-09-01T00:00:00Z')
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(cutoff - 1)
+    const legacy = legacyComputer(dataDir, 'Old desktop', 'legacy')
+    const nodeKey = new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+    const devices = join(dataDir, 'devices.json')
+    writeJson(devices, (readJson(devices, []) as Array<Record<string, unknown>>).map(device => ({ ...device, key: nodeKey.jwk })))
+    await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
+    await ctx.plugin(Nodes, { dataDir })
+    const status = await remote.enable()
+    const agent = new PinnedLinkAgent(status.fingerprint!)
+    const open = (url: string): Promise<WebSocket> => new Promise((resolve, reject) => {
+      const socket = new WebSocket(url)
+      socket.once('open', () => resolve(socket))
+      socket.once('error', reject)
+    })
+    const plain = `ws://127.0.0.1:${port}/ws`
+    const oldTicket = await ticketFor(legacy.token)
+    const node = await open(`${plain}?token=${legacy.token}`)
+    const phone = await (await pairWith(remote.pair().pairing?.code ?? '')).json() as { token: string }
+    const local = await open(`${plain}?ticket=${await ticketFor(phone.token)}`)
+    try {
+      clock.mockReturnValue(cutoff)
+      const closed = new Promise(resolve => node.once('close', resolve))
+      node.send(JSON.stringify({ id: 2, method: 'remote.me', args: [] }))
+      await closed
+      const ticket = await fetch(`${base}/ticket`, { method: 'POST', ...bearer(legacy.token) })
+      expect(ticket.status).toBe(403)
+      expect(await ticket.json()).toMatchObject({ error: ENCRYPTED_NODE_LINK_REQUIRED })
+      expect(await refused(`${plain}?ticket=${oldTicket}`)).toBe(401)
+      expect(await refused(`${plain}?token=${legacy.token}`)).toBe(401)
+      expect(await refused(plain, { authorization: `Bearer ${legacy.token}` })).toBe(401)
+      expect((await fetch(`${base}/pair/computer`, { method: 'POST' })).status).toBe(403)
+      expect((await fetch(`${base}/auth`, bearer(phone.token))).status).toBe(204)
+      expect(local.readyState).toBe(WebSocket.OPEN)
+      const securePort = (tlsServer().address() as { port: number }).port
+      const url = new URL(`https://127.0.0.1:${securePort}/ticket`)
+      const proof = nodeKey.proof({ method: 'POST', url: url.href, for: ctx.nodes.self().id, accessToken: legacy.token })
+      expect((await pinnedPost(url, agent, { authorization: `Bearer ${legacy.token}`, dpop: proof })).status).toBe(200)
+    } finally {
+      node.terminate()
+      local.terminate()
+      agent.destroy()
+      clock.mockRestore()
+    }
   })
 
   it('serves the browser page, pairing and the paired device API over TLS', async () => {

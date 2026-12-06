@@ -13,6 +13,7 @@ import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { LINK_RENEW_CALL, NodeLink } from '../src/main/core/node-link'
 import { NodeKey, readLinkSecret } from '../src/main/core/node-key'
 import { pinnedPost, PinnedLinkAgent } from '../src/main/core/link-tls'
+import { ENCRYPTED_NODE_LINK_REQUIRED } from '../src/main/core/link-retirement'
 import { writeJson } from '../src/main/core/store'
 import { Log } from '../src/main/core/log'
 import { fileBox } from '../src/main/core/file-box'
@@ -20,7 +21,7 @@ import { Secrets } from '../src/main/core/secrets'
 import { LINK_NOT_HERE, Nodes } from '../src/main/core/nodes'
 import { RemoteAccess } from '../src/main/remote'
 import { INTRODUCTION_WAITS } from '../src/main/core/link-requests'
-import { linkComputers } from './link-fixture'
+import { approvePending, linkComputers } from './link-fixture'
 import { freePort } from './free-port'
 
 /**
@@ -110,6 +111,25 @@ describe('the link to another computer', () => {
     expect(await linkTo(other.url, 'secret-token')).toBe('open')
     expect(other.seen.tickets).toEqual(['Bearer secret-token'])
     expect(other.seen.sockets).toEqual([`/ws?boardVersion=${BOARD_VERSION}&ticket=one-use`])
+  })
+
+  it('refuses an old HTTP peer at the cutoff before sending its bearer token', async () => {
+    const peer = await otherComputer(true, 'fixture-token')
+    closing.push(peer.close)
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2027-09-01T00:00:00Z'))
+    let refuse!: (reason: string) => void
+    const refusal = new Promise<string>(resolve => { refuse = resolve })
+    const link = new NodeLink(peer.url, 'fixture-token', {
+      state: () => undefined, event: () => undefined, reset: () => undefined, unpaired: () => undefined, refused: refuse,
+    })
+    try {
+      link.start()
+      await expect(refusal).resolves.toBe(ENCRYPTED_NODE_LINK_REQUIRED)
+      expect(peer.seen).toEqual({ tickets: [], sockets: [] })
+    } finally {
+      link.stop()
+      clock.mockRestore()
+    }
   })
 
   it('allows a late heartbeat before declaring the peer silent', async () => {
@@ -445,6 +465,24 @@ describe('linking two owned computers through the one that already reaches both'
     expect(remote.status().devices[0]).toMatchObject({ fingerprint: device.fingerprint, permission: device.permission })
     expect(await client.ctx.nodes.unlink(peerId)).toBe(true)
     await vi.waitFor(() => expect(remote.status().devices).toEqual([]))
+  })
+
+  it('pairs using the encrypted port after retirement when given a saved HTTP address', async () => {
+    const client = await computer()
+    const host = await computer(true)
+    const remote = host.remote!
+    const address = `http://127.0.0.1:${remote['tlsPort']! - 1}`
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2027-09-01T00:00:00Z'))
+    const fetches = vi.spyOn(globalThis, 'fetch')
+    try {
+      const code = remote.invite(address).code
+      await approvePending(client.ctx.nodes, remote, await client.ctx.nodes.link(address, code))
+      await vi.waitFor(() => expect(client.ctx.nodes.list()[0]).toMatchObject({ state: 'online', encrypted: true }))
+      expect(fetches.mock.calls.filter(([url]) => String(url).startsWith(address))).toEqual([])
+    } finally {
+      fetches.mockRestore()
+      clock.mockRestore()
+    }
   })
 
   it.each(['unsigned', 'signed by another computer'])('refuses a new key that is %s and leaves the link usable', async signatureKind => {
