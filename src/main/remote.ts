@@ -64,6 +64,7 @@ import type { AllowWriter } from './core/projects'
 import { projectScope, scopeProject } from './core/board'
 import { allowsOplogPull } from './core/oplog-sync'
 import { sharedReachDelegation } from './core/oplog'
+import { ENCRYPTED_NODE_LINK_REQUIRED, plainNodeLinksAllowed } from './core/link-retirement'
 
 declare module '@deepseek-ai/cordis' {
   interface Events {
@@ -280,6 +281,13 @@ function loopback(address: string | undefined): boolean {
   const ip = address?.replace(/^::ffff:/, '')
   return ip === '::1' || /^127\./.test(ip ?? '')
 }
+
+function deviceRequiresTls(device: Device): boolean {
+  return device.tlsRequired === true || (device.nodeId !== undefined && !plainNodeLinksAllowed())
+}
+
+const NODE_LINK_POSTS = new Set([TLS_DISCOVERY, LINK_END_PATH,
+  '/pair/computer', '/pair/computer/finish', '/pair/computer/status', '/pair/account', '/pair/account/finish'])
 
 const TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -2181,6 +2189,10 @@ export class RemoteAccess {
     for (const client of this.sockets.clients) {
       const watched = client as WatchedSocket
       if (watched.readyState !== watched.OPEN) continue
+      if (watched.tls === false && this.peerLinks.has(watched) && !plainNodeLinksAllowed()) {
+        this.terminate(watched, 'session-restarted')
+        continue
+      }
       const use = watched.deviceId === undefined ? undefined : this.deviceUse.get(watched.deviceId)
       if (use !== undefined && Date.now() - use.at >= DEVICE_IDLE_MS) {
         watched.close(4401, 'Pairing expired')
@@ -2328,7 +2340,9 @@ export class RemoteAccess {
 
   private admitTicket(request: IncomingMessage, device: Device): { ticket: string; expiresAt: number; key?: PublicJwk; keyProof?: string } | { error: string; proof: true } {
     const tls = request.socket instanceof TLSSocket
-    if (!tls && device.tlsRequired === true) return { error: 'Use the encrypted link port.', proof: true }
+    if (!tls && deviceRequiresTls(device)) {
+      return { error: plainNodeLinksAllowed() ? 'Use the encrypted link port.' : ENCRYPTED_NODE_LINK_REQUIRED, proof: true }
+    }
     if (device.nodeId === undefined) {
       this.usedDevice(device.id, true)
       return this.ticket(device.id, tls)
@@ -2392,14 +2406,14 @@ export class RemoteAccess {
       if (found.expiresAt <= Date.now()) return undefined
       // The device may have been unpaired or pinned to a key since this ticket was issued.
       const device = this.devices().find(each => each.id === found.deviceId)
-      if (device === undefined || this.deviceExpired(device) || this.unconfirmed(device) || (!tls && device.tlsRequired === true)) return undefined
+      if (device === undefined || this.deviceExpired(device) || this.unconfirmed(device) || (!tls && deviceRequiresTls(device))) return undefined
       if (found.key === undefined ? this.needsProof(device) : this.refusesKey({ ...device, key: device.linkKey ?? device.key }, found.key)) return undefined
       return { deviceId: device.id, reload: false, ...(found.key === undefined ? {} : { key: device.key ?? found.key }) }
     }
     // Links that require a proof come in with a ticket only.
     const sent = this.named(request)
     if (sent !== undefined) {
-      if (this.unconfirmed(sent) || this.needsProof(sent) || (tls ? sent.nodeId !== undefined : sent.tlsRequired === true)) return undefined
+      if (this.unconfirmed(sent) || this.needsProof(sent) || (tls ? sent.nodeId !== undefined : deviceRequiresTls(sent))) return undefined
       return { deviceId: sent.id, reload: false }
     }
     if (tls) return undefined
@@ -2407,7 +2421,7 @@ export class RemoteAccess {
     // served; a page a device loaded before this version is only told to load the page again. Both can go once no
     // computer runs a version from before tickets.
     const older = this.deviceOf(params.get('token'))
-    return older === undefined || this.unconfirmed(older) || this.needsProof(older) || older.tlsRequired === true ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
+    return older === undefined || this.unconfirmed(older) || this.needsProof(older) || deviceRequiresTls(older) ? undefined : { deviceId: older.id, reload: older.nodeId === undefined }
   }
 
   /**
@@ -2492,8 +2506,14 @@ export class RemoteAccess {
     if (peer !== undefined) this.ctx.emit('nodes/event', peer, { type: 'activity/link', online: true })
     const session = this.session(deviceId)
     const { api } = session
+    const connectionOpen = (): boolean => {
+      if (client.readyState !== client.OPEN) return false
+      if (peer === undefined || tls || plainNodeLinksAllowed()) return true
+      this.terminate(client, 'session-restarted')
+      return false
+    }
     const send = (payload: unknown): void => {
-      if (client.readyState === client.OPEN) client.send(JSON.stringify(payload))
+      if (connectionOpen()) client.send(JSON.stringify(payload))
     }
     const chunkEvents = peer !== undefined && eventChunks
     type EventFrame = { text: string; offset: number; done?: () => void }
@@ -2504,7 +2524,7 @@ export class RemoteAccess {
     let sending = false
     let bootstrapping = peer !== undefined
     const sendNextEvent = (): void => {
-      if (client.readyState !== client.OPEN) return
+      if (!connectionOpen()) return
       if (frame === undefined) {
         const text = events.shift()
         if (text === undefined) {
@@ -2539,7 +2559,7 @@ export class RemoteAccess {
     }
     type EventOptions = { initial?: boolean; key?: string; done?: () => void }
     const enqueue = (encode: () => string, { initial = bootstrapping, key, done }: EventOptions = {}): void => {
-      if (client.readyState !== client.OPEN) { done?.(); return }
+      if (!connectionOpen()) { done?.(); return }
       const text = encode()
       // Count the UTF-8 JSON payload once, before WebSocket chunk framing.
       if (initial) bootstrapBytes += Buffer.byteLength(text)
@@ -2789,7 +2809,7 @@ export class RemoteAccess {
     else startBoards(undefined, peer !== undefined)
 
     client.on('message', raw => {
-      if (client.readyState !== client.OPEN) return
+      if (!connectionOpen()) return
       const use = this.deviceUse.get(deviceId)
       if (use !== undefined && Date.now() - use.at >= DEVICE_IDLE_MS) {
         client.close(4401, 'Pairing expired')
@@ -3091,6 +3111,11 @@ export class RemoteAccess {
       return
     }
     const url = new URL(request.url ?? '/', 'http://local')
+    if (!tls && request.method === 'POST' && NODE_LINK_POSTS.has(url.pathname) && !plainNodeLinksAllowed()) {
+      response.writeHead(403, { 'content-type': 'application/json', 'cache-control': 'no-store' })
+        .end(JSON.stringify({ error: ENCRYPTED_NODE_LINK_REQUIRED }))
+      return
+    }
     if (url.pathname === lending.LENDING_PATH) {
       if (this.lendingListener === undefined) {
         response.writeHead(404, { 'cache-control': 'no-store' }).end()
@@ -3132,7 +3157,7 @@ export class RemoteAccess {
     if (url.pathname === '/auth') {
       const device = this.named(request)
       const allowed = device !== undefined && !this.unconfirmed(device)
-        && (device.nodeId === undefined || (!tls && device.tlsRequired !== true))
+        && (device.nodeId === undefined || (!tls && !deviceRequiresTls(device)))
       if (allowed && device.nodeId === undefined) this.usedDevice(device.id, true)
       const status = allowed ? 204 : device === undefined ? 401 : 403
       response.writeHead(status, { 'cache-control': 'no-store' }).end()

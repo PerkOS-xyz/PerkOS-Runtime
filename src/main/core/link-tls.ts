@@ -3,6 +3,7 @@ import { Agent, request } from 'node:https'
 import type { Socket } from 'node:net'
 import { connect, TLSSocket } from 'node:tls'
 import { nodeFingerprint } from '../../shared/key'
+import { plainNodeLinksAllowed } from './link-retirement'
 import { publicJwk, signedBy, thumbprintOf, type PublicJwk } from './node-key'
 
 export const TLS_DISCOVERY = '/link/tls'
@@ -92,7 +93,7 @@ export async function discoverTls(base: string, expected: PublicJwk): Promise<nu
   const page = new URL(TLS_DISCOVERY, base)
   page.searchParams.set('nonce', nonce)
   const secure = (): Promise<Response> => pinnedPost(new URL(page.pathname + page.search, encryptedAddress(base)), new PinnedLinkAgent(expected), {})
-  const answer = page.protocol === 'https:' ? await secure()
+  const answer = page.protocol === 'https:' || !plainNodeLinksAllowed() ? await secure()
     : await fetch(page, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15_000) }).catch(secure)
   if (answer.status === 405) return undefined
   if (!answer.ok) throw new Error('Could not discover the encrypted link port.')

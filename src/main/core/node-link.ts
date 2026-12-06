@@ -19,6 +19,7 @@ import type { Asking } from '../../shared/initiator'
 import { heartbeatExpired, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_LAG_ALLOWANCE_MS, linkedTimeout, waitsForLinkReach } from '../../shared/linked-timeout'
 import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
 import { timed } from './perf'
+import { ENCRYPTED_NODE_LINK_REQUIRED, plainNodeLinksAllowed } from './link-retirement'
 import { readJson, writeJson } from './store'
 import { MAIN_TEST_CALL, MAIN_TEST_RUN_MS } from './main-test-call'
 import { discoverTls, linkTlsDetails, PinnedLinkAgent, tlsAddress, WrongComputer, type LinkTlsDetails } from './link-tls'
@@ -168,7 +169,7 @@ export class NodeLink {
 
   /** @returns whether calls can go now. */
   get open(): boolean {
-    return this.socket?.readyState === WebSocket.OPEN
+    return this.socket?.readyState === WebSocket.OPEN && (plainNodeLinksAllowed() || !this.socket.url.startsWith('ws:'))
   }
 
   get encrypted(): boolean {
@@ -185,7 +186,9 @@ export class NodeLink {
     let checkedAt = performance.now()
     this.watchdog = setInterval(() => {
       const now = performance.now()
-      if (this.open && heartbeatExpired(now - this.heard, this.options.silenceMs ?? SILENCE_MS, now - checkedAt - WATCH_MS)) {
+      if (!plainNodeLinksAllowed() && this.socket?.url.startsWith('ws:')) {
+        this.closeLink?.('session-restarted')
+      } else if (this.open && heartbeatExpired(now - this.heard, this.options.silenceMs ?? SILENCE_MS, now - checkedAt - WATCH_MS)) {
         this.closeLink?.('silence')
       }
       checkedAt = now
@@ -313,9 +316,10 @@ export class NodeLink {
    *   did not answer.
    */
   private async admission(base: string, agent?: PinnedLinkAgent): Promise<{ ticket: string; key?: PublicJwk } | { token: string } | { refused: string } | { ended: string } | 'unpaired' | undefined> {
+    const page = new URL('/ticket', base)
+    if (page.protocol === 'http:' && !plainNodeLinksAllowed()) return { refused: ENCRYPTED_NODE_LINK_REQUIRED }
     const { token, key: linkKey } = this.credentials
     if (linkKey !== undefined && agent === undefined) return undefined
-    const page = new URL('/ticket', base)
     const nonce = randomBytes(24).toString('base64url')
     const renewal = this.options.renewal
     // Silent: without a proof the ticket is asked for plainly, and a refusal comes back as `refused`.
@@ -430,7 +434,11 @@ export class NodeLink {
       } else if (this.options.acceptKey?.('ticket' in key ? key.key : undefined) === false) {
         this.on.refused?.(KEY_CHANGED)
         this.schedule()
-      } else this.dial(this.target(key, base), 'token' in key, 'ticket' in key ? key.key ?? expected : undefined, agent, learnedPort)
+      } else {
+        const target = this.target(key, base)
+        if (target.startsWith('ws:') && !plainNodeLinksAllowed()) return this.schedule()
+        this.dial(target, 'token' in key, 'ticket' in key ? key.key ?? expected : undefined, agent, learnedPort)
+      }
     }
     void attempt().catch((error: Error) => {
       if (!current()) return
@@ -536,6 +544,7 @@ export class NodeLink {
     let sentBoardPositions = false
     socket.on('message', raw => {
       if (this.socket !== socket) return
+      if (target.startsWith('ws:') && !plainNodeLinksAllowed()) return this.closeLink?.('session-restarted')
       this.heard = performance.now()
       const handshake = (data: Message): void => {
         if (renewable && typeof data.renewLink === 'string' && /^[A-Za-z0-9_-]{32}$/.test(data.renewLink)) {
