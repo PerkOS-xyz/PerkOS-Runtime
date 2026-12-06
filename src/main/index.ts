@@ -3,7 +3,7 @@
  * The window is sandboxed with context isolation; it only reaches the core
  * through the preload bridge.
  */
-import { AutoUpdate, recordUpdateLaunch, runUpdateCommand, updateEnabled, verifiedMergeTree, type PendingUpdateWait } from './core/auto-update'
+import { AutoUpdate, recordUpdateLaunch, runUpdateCommand, updateEnabled, verifiedMergeTree, verifyUpdateTag, type PendingUpdateWait } from './core/auto-update'
 import { scheduledMainChecks } from './core/update-evidence'
 import { githubRepo } from './core/git'
 import { checkLine } from './core/check-line'
@@ -349,6 +349,7 @@ async function main(): Promise<void> {
           sparkyChatProject(chatId) !== undefined || chatId === sparkyOf(ctx.bots.list())?.id
         const updater = new AutoUpdate({
           port: remote.port,
+          verifyRelease: commit => verifyUpdateTag(root, commit, join(dataDir, 'update-signers')),
           recoveryLog: join(dataDir, 'update-restart.log'),
           backupDatabase: commit => backupDatabase(ctx.db.database, dataDir, commit),
           root,

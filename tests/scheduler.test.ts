@@ -465,6 +465,7 @@ describe('a board that runs on its own', () => {
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Next task', agentId: bot.id })
     ctx.projects.setAutoRun(project.id, true)
     ctx.nodes.updater = new AutoUpdate({
+      verifyRelease: async () => undefined,
       port: 0, recoveryLog: join(dataDir, 'recovery.log'), root: dataDir, version: 'old', settleMs: mode === 'draining' ? 0 : undefined, enabled: mode !== 'off', busy: () => true,
       changed: () => {}, relaunch: () => {}, verifiedTree: () => 'abcdef123',
       run: async (_cwd, _command, args) => {
