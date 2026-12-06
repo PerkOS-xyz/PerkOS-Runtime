@@ -12,7 +12,7 @@ import { execFile } from 'node:child_process'
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { addAbortListener } from 'node:events'
 import { isDeepStrictEqual } from 'node:util'
-import { createReadStream, existsSync, statSync } from 'node:fs'
+import { createReadStream, existsSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { createServer as createHttpsServer } from 'node:https'
 import { TLSSocket } from 'node:tls'
@@ -27,12 +27,14 @@ import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/bo
 import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LendingOffer, type LendingRequestView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { ROUTE_CLASS_LABELS } from '../shared/model-choice'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
-import { type Asking, askingOf, sayable } from '../shared/initiator'
+import { type Asking, askingOf, BY_ITSELF, sayable } from '../shared/initiator'
 import { type ApiHost, createApi, type Handler, LINKED_SEND_BACK, WORK_CALLS, WORK_PERMISSION } from './api'
 import type { NotPeer, Peer } from './core/account'
+import { hashOf } from './core/knowledge'
 import { PRIVATE_SCOPE_SYNC_VERSION, PRIVATE_SYNC_REQUIRES_TLS, privateSyncAccess, privateSyncUsesKey } from './core/knowledge-privacy'
 import { receiveRecoveryCall, recoveryCall, type RecoveryOperation, type RecoveryPeer } from './core/knowledge-recovery'
-import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, offeredEncryptionKey, proofKey, renewedLinkKey, takeEncryptionKey, publicJwk, type PublicJwk, signedBy, type SealedNodeFrame, thumbprintOf } from './core/node-key'
+import { knowledgeRelayCodec, knowledgeRelayMethod, type KnowledgeRelayPeer } from './core/knowledge-sync'
+import { KEY_CHANGED, TICKET_NONCE, TICKET_PROOF, encryptionPublicJwk, nodeEncryptionKey, offeredEncryptionKey, proofKey, renewedLinkKey, takeEncryptionKey, publicJwk, type PublicJwk, signedBy, type SealedNodeFrame, thumbprintOf } from './core/node-key'
 import { encryptedPort, TLS_DISCOVERY, TLS_PROOF } from './core/link-tls'
 import { answerExchange, objectOf, sameSecret } from './core/link-exchange'
 import { acknowledgeEnd, grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LINK_END_PATH, LINK_GRANT, LinkEndNotes, tokenHash as hash, verifiesEnd } from './core/link-ended'
@@ -72,20 +74,40 @@ declare module '@deepseek-ai/cordis' {
 
 export const REMOTE_PORT = 3170
 
-/** In-process transport for exercising the sealed knowledge path with synthetic frames. */
+type ReceiveKnowledgeFrame = (sender: string, frame: SealedNodeFrame) => Promise<SealedNodeFrame>
+
+/** In-process relay. Routing uses node IDs, and the log and optional cloud sink see only sizes and sealed bytes. */
 export class SimulatedKnowledgeRelay {
+  private readonly endpoints = new Map<string, ReceiveKnowledgeFrame>()
+
   constructor(
     private readonly log: (entry: { frames: number; bytes: number }) => void,
     private readonly storeCloudCopy?: (frame: Uint8Array) => void,
   ) {}
 
-  forward(frame: SealedNodeFrame): Uint8Array {
-    const wire = new Uint8Array(frame)
+  register(nodeId: string, receive: ReceiveKnowledgeFrame): () => void {
+    this.endpoints.set(nodeId, receive)
+    return () => {
+      if (this.endpoints.get(nodeId) === receive) this.endpoints.delete(nodeId)
+    }
+  }
+
+  async exchange(sender: string, recipient: string, frame: SealedNodeFrame): Promise<SealedNodeFrame> {
+    const receive = this.endpoints.get(recipient)
+    if (receive === undefined) throw new Error('The knowledge relay cannot reach the linked computer.')
+    return this.forward(await receive(sender, this.forward(frame)))
+  }
+
+  forward(frame: SealedNodeFrame): SealedNodeFrame {
+    const wire = new Uint8Array(frame) as SealedNodeFrame
     this.log({ frames: 1, bytes: wire.byteLength })
     if (this.storeCloudCopy !== undefined) this.storeCloudCopy(new Uint8Array(wire))
     return wire
   }
 }
+
+type KnowledgeRelayReceipt = { digest: string; expiresAt: number; reply?: string }
+type KnowledgeRelayOutcome = { result: unknown } | { error: string }
 
 export interface IncomingComputer {
   id: string
@@ -312,6 +334,9 @@ export class RemoteAccess {
   private lendingListener?: lending.DeskListener
   private lendingInvitation?: { id: string; secret: string; offer: LendingOffer }
   private server: Server | undefined
+  private disconnectKnowledgeRelay?: () => void
+  private readonly knowledgeRelayPending = new Map<string, Promise<SealedNodeFrame>>()
+  private knowledgeRelayPrunedAt = 0
   private hardwarePorts?: Record<string, string>
   private tlsPort: number | undefined
   private readonly servers = new Set<Server>()
@@ -725,6 +750,150 @@ export class RemoteAccess {
 
   private grantTo(nodeId: string): LinkPermission | undefined {
     return this.devices().find(device => device.nodeId === nodeId)?.permission
+  }
+
+  /** Attach the simulated relay and select which outgoing KnowledgeSync links use it. */
+  connectKnowledgeRelay(relay: SimulatedKnowledgeRelay, outgoing: readonly string[] = []): () => void {
+    this.disconnectKnowledgeRelay?.()
+    const self = this.ctx.nodes.self().id
+    // Silent: endpoint errors are kept from the relay, which sees only delivery failure.
+    const unregister = relay.register(self, (sender, frame) => this.receiveKnowledgeFrame(sender, frame).catch(() => {
+      throw new Error('The knowledge relay frame was refused.')
+    }))
+    const disconnect = [...new Set(outgoing)].map(peer => this.ctx.knowledgeSync.connectRelay(peer, async (method, args) => {
+      const target = this.knowledgeRelayTarget(peer)
+      const codec = await this.knowledgeRelayEndpoint(target)
+      const { id, wire } = await codec.seal(Buffer.from(JSON.stringify({ method, args })))
+      const checkTarget = () => {
+        const current = this.knowledgeRelayTarget(peer)
+        if (thumbprintOf(current.identity) !== thumbprintOf(target.identity) || current.encryption.x !== target.encryption.x) {
+          throw new Error('The linked computer changed its keys during knowledge sync.')
+        }
+      }
+      const send = () => {
+        checkTarget()
+        return relay.exchange(self, peer, wire)
+      }
+      let reply: SealedNodeFrame
+      try { reply = await send() } catch {
+        // An acknowledgement can be lost after delivery. Redeliver the same frame ID and bytes.
+        reply = await send()
+      }
+      const opened = await codec.open(reply)
+      const outcome = objectOf(JSON.parse(Buffer.from(opened.body).toString('utf8')))
+      checkTarget()
+      if (outcome.requestId !== id) throw new Error('Invalid knowledge relay acknowledgement.')
+      if (typeof outcome.error === 'string') throw new Error(outcome.error)
+      if (!Object.hasOwn(outcome, 'result')) throw new Error('Invalid knowledge relay acknowledgement.')
+      return outcome.result
+    }))
+    const close = () => {
+      unregister()
+      for (const each of disconnect) each()
+      if (this.disconnectKnowledgeRelay === close) this.disconnectKnowledgeRelay = undefined
+    }
+    this.disconnectKnowledgeRelay = close
+    return close
+  }
+
+  private knowledgeRelayTarget(id: string): KnowledgeRelayPeer {
+    const links = readJson(join(this.options.dataDir, 'nodes.json'), [])
+    const saved = Array.isArray(links) ? links.find((link): link is Record<string, unknown> =>
+      typeof link === 'object' && link !== null && link.id === id) : undefined
+    const identity = publicJwk(saved?.key)
+    const encryption = encryptionPublicJwk(saved?.encryptionKey)
+    if (identity === undefined || encryption === undefined || saved?.encryptionKeySigned !== true || saved.permissionEnded != null) {
+      throw new Error('The knowledge relay needs an active link with a signed encryption key.')
+    }
+    return { id, identity, encryption }
+  }
+
+  private knowledgeRelaySender(id: string): { device: Device; peer: KnowledgeRelayPeer } {
+    const device = this.devices().find(each => each.nodeId === id)
+    const identity = publicJwk(device?.key)
+    const encryption = encryptionPublicJwk(device?.encryptionKey)
+    if (identity === undefined || encryption === undefined || device?.encryptionKeySigned !== true || device.permission === undefined
+      || permissionEnd(device.permission) !== undefined || this.unconfirmed(device) || this.keyMismatches.has(device.id)) {
+      throw new Error('The knowledge relay needs an active link with a signed encryption key.')
+    }
+    return { device, peer: { id, identity, encryption } }
+  }
+
+  private async knowledgeRelayEndpoint(peer: KnowledgeRelayPeer) {
+    const identity = this.ctx.nodes.key
+    const encryption = await nodeEncryptionKey(this.ctx.secrets, false)
+    if (identity === undefined || encryption === undefined || encryption.jwk.x !== this.ctx.nodes.encryptionKey?.x) {
+      throw new Error('Unlock this computer’s keys before syncing through the relay.')
+    }
+    return knowledgeRelayCodec({ id: this.ctx.nodes.self().id, identity, encryption: encryption.privateKey }, peer)
+  }
+
+  private async receiveKnowledgeFrame(sender: string, frame: SealedNodeFrame): Promise<SealedNodeFrame> {
+    const { device, peer } = this.knowledgeRelaySender(sender)
+    const codec = await this.knowledgeRelayEndpoint(peer)
+    const { id, expiresAt, digest, body } = await codec.open(frame)
+    const request = objectOf(JSON.parse(Buffer.from(body).toString('utf8')))
+    if (!knowledgeRelayMethod(request.method) || !Array.isArray(request.args)) throw new Error('Invalid knowledge relay call.')
+    const { method } = request
+    const args = fromJson(request.args)
+    const authorize = () => {
+      const current = this.knowledgeRelaySender(sender)
+      if (current.device.id !== device.id || thumbprintOf(current.peer.identity) !== thumbprintOf(peer.identity)
+        || current.peer.encryption.x !== peer.encryption.x) throw new Error('The linked computer changed during knowledge sync.')
+      const permission = this.authorizeLink(device.id, sender, method, args)
+      if (permission.error !== undefined) throw new Error(permission.error)
+      return permission.filter
+    }
+    authorize()
+    const now = Date.now()
+    if (expiresAt <= now) throw new Error('The sealed node frame expired.')
+    const dir = join(this.options.dataDir, 'knowledge-relay-receipts')
+    this.pruneKnowledgeRelayReceipts(dir, now)
+    const file = join(dir, `${hashOf(JSON.stringify([sender, thumbprintOf(peer.identity), id]))}.json`)
+    const saved = readJson(file, undefined) as KnowledgeRelayReceipt | undefined
+    if (saved !== undefined && (saved.digest !== digest || saved.expiresAt !== expiresAt)) throw new Error('The knowledge relay frame ID was reused.')
+    const pending = this.knowledgeRelayPending.get(file)
+    if (pending !== undefined) return pending
+    if (saved?.reply !== undefined) return Buffer.from(saved.reply, 'base64') as unknown as SealedNodeFrame
+
+    const reply = async (outcome: KnowledgeRelayOutcome) => (await codec.seal(Buffer.from(JSON.stringify({ requestId: id, ...outcome })))).wire
+    if (saved !== undefined) return reply({ error: 'Knowledge relay delivery was interrupted. Sync again to check both copies.' })
+    // Claim before dispatch, then save the sealed reply before returning it. A restart can replay the
+    // acknowledgement, or require a fresh sync if it interrupted the handler before the reply was saved.
+    writeJson(file, { digest, expiresAt })
+    const delivery = Promise.resolve().then(async () => {
+      const session = this.session(device.id)
+      let outcome: KnowledgeRelayOutcome
+      try {
+        authorize()
+        const handler = session.said(BY_ITSELF)[method]!
+        const result = await timed(`remote.call.${method}`, () => handler(...args))
+        const filter = authorize()
+        outcome = { result: (filter === undefined ? result : filter(result)) ?? null }
+      } catch (error) {
+        outcome = { error: error instanceof Error ? error.message : 'Knowledge relay call failed.' }
+      } finally {
+        this.release(device.id, true)
+      }
+      const sealed = await reply(outcome)
+      authorize()
+      writeJson(file, { digest, expiresAt, reply: Buffer.from(sealed).toString('base64') })
+      return sealed
+    })
+    this.knowledgeRelayPending.set(file, delivery)
+    try { return await delivery } finally { this.knowledgeRelayPending.delete(file) }
+  }
+
+  private pruneKnowledgeRelayReceipts(dir: string, now: number): void {
+    if (now - this.knowledgeRelayPrunedAt < 5 * 60_000) return
+    this.knowledgeRelayPrunedAt = now
+    if (!existsSync(dir)) return
+    for (const file of readdirSync(dir, { withFileTypes: true })) {
+      if (!file.isFile() || !/^[a-f0-9]{64}\.json$/.test(file.name)) continue
+      const path = join(dir, file.name)
+      const saved = objectOf(readJson(path, {}))
+      if (typeof saved.expiresAt === 'number' && saved.expiresAt <= now && !this.knowledgeRelayPending.has(path)) rmSync(path, { force: true })
+    }
   }
 
   private lendingBorrower(device: Device | undefined): device is Device & { key: PublicJwk; nodeId: string } {
@@ -1970,6 +2139,7 @@ export class RemoteAccess {
 
   /** Stop serving and stop numbering core events: the app is closing. */
   async dispose(): Promise<void> {
+    this.disconnectKnowledgeRelay?.()
     ownedListeners.delete(this.ctx.root)
     sharedReachDelegation.delete(this.ctx.root)
     this.confirmReachAtWindow = undefined

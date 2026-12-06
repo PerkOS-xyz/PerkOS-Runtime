@@ -332,19 +332,19 @@ const nodeFrameSuite = new CipherSuite({
 })
 
 /** A fresh HPKE authenticated context for each frame. The wire carries enc followed by the ciphertext and tag. */
-export async function sealNodeFrame(frame: Uint8Array, sender: KeyObject, recipient: EncryptionPublicJwk, info: Uint8Array): Promise<SealedNodeFrame> {
+export async function sealNodeFrame(frame: Uint8Array, sender: KeyObject, recipient: EncryptionPublicJwk, info: Uint8Array, aad: Uint8Array): Promise<SealedNodeFrame> {
   const [senderKey, recipientPublicKey] = await Promise.all([
     nodeFrameSuite.kem.importKey('jwk', sender.export({ format: 'jwk' }), false),
     nodeFrameSuite.kem.importKey('jwk', recipient, true),
   ])
-  const { enc, ct } = await nodeFrameSuite.seal({ senderKey, recipientPublicKey, info }, frame)
+  const { enc, ct } = await nodeFrameSuite.seal({ senderKey, recipientPublicKey, info }, frame, aad)
   const wire = new Uint8Array(enc.byteLength + ct.byteLength)
   wire.set(new Uint8Array(enc))
   wire.set(new Uint8Array(ct), enc.byteLength)
   return wire as SealedNodeFrame
 }
 
-export async function openNodeFrame(wire: Uint8Array, recipient: KeyObject, sender: EncryptionPublicJwk, info: Uint8Array): Promise<Uint8Array> {
+export async function openNodeFrame(wire: Uint8Array, recipient: KeyObject, sender: EncryptionPublicJwk, info: Uint8Array, aad: Uint8Array): Promise<Uint8Array> {
   const encSize = nodeFrameSuite.kem.encSize
   if (wire.byteLength < encSize + nodeFrameSuite.aead.tagSize) throw new Error('Invalid sealed node frame.')
   try {
@@ -353,7 +353,7 @@ export async function openNodeFrame(wire: Uint8Array, recipient: KeyObject, send
       nodeFrameSuite.kem.importKey('jwk', sender, true),
     ])
     const enc = wire.subarray(0, encSize)
-    return new Uint8Array(await nodeFrameSuite.open({ recipientKey, senderPublicKey, enc, info }, wire.subarray(encSize)))
+    return new Uint8Array(await nodeFrameSuite.open({ recipientKey, senderPublicKey, enc, info }, wire.subarray(encSize), aad))
   } catch {
     // Keep the payload and crypto details out of errors that can be logged.
     throw new Error('The sealed node frame could not be authenticated.')
