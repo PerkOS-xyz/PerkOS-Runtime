@@ -14,7 +14,10 @@ import { SettingsView } from '../src/renderer/src/settings/SettingsView'
 vi.mock('../src/renderer/src/BotDialog', () => ({ BotDialog: ({ bot, onSaved }) => <button data-save-agent onClick={() => onSaved(bot ?? { id: 'new', name: 'New' })}>save</button> }))
 vi.mock('../src/renderer/src/agents/AgentsView', () => ({ AgentsView: () => null }))
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
-vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: vi.fn(({ speaker, history, live }) => <><div data-conversation={speaker.id}>{history.map(message => message.content).join(' | ')}</div><output data-live={live?.text} /></>) }))
+vi.mock('../src/renderer/src/chat/Conversation', async importOriginal => ({
+  AnswerText: (await importOriginal()).AnswerText,
+  Conversation: vi.fn(({ speaker, history, live }) => <><div data-conversation={speaker.id}>{history.map(message => message.content).join(' | ')}</div><output data-live={live?.text} /></>),
+}))
 vi.mock('../src/renderer/src/chat/FolderPath', () => ({ folderInfo: async () => ({}), chooseFolder: () => null, FolderPathField: () => null }))
 vi.mock('../src/renderer/src/chat/TerminalPanel', () => ({ TerminalPanel: () => null }))
 vi.mock('../src/renderer/src/settings/SettingsView', () => ({ SettingsView: vi.fn(({ tab }) => <i data-settings={tab} />) }))
@@ -1225,6 +1228,32 @@ it('opens the same Themes page from the settings menu and Settings list', async 
       document.documentElement.removeAttribute('style')
     }
   }))
+})
+
+it('opens the manual from the user menu and the reporting chapter from Support', async () => {
+  const { UserMenu: RealUserMenu } = await vi.importActual('../src/renderer/src/settings/UserMenu')
+  await UserMenu.withImplementation(RealUserMenu, async () => {
+    await start()
+    window.perkos.support = { mine: async () => [] }
+    const click = button => act(async () => button.click())
+    const menu = () => container.querySelector('button[aria-haspopup="menu"][aria-label$=" · Settings"]')
+    const item = name => [...container.querySelectorAll('[role="menuitem"]')].find(button => button.textContent === name)
+    const topic = () => container.querySelector('.documentation-article h2')?.textContent
+
+    await click(menu())
+    await click(item('Documentation'))
+    expect(topic()).toBe('Getting started')
+
+    await click(menu())
+    await click(item('Support'))
+    const reportingGuide = [...container.querySelectorAll('button')].find(button => button.textContent === 'How to report')
+    await click(reportingGuide)
+    expect(topic()).toBe('Support')
+
+    await click(menu())
+    await click(item('Documentation'))
+    expect(topic()).toBe('Getting started')
+  })
 })
 
 it('routes the project menu to the current project’s settings', async () => {

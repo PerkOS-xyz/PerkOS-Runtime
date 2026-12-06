@@ -1,0 +1,46 @@
+.documentation-page {
+  width: 100%;
+  min-height: 0;
+  overflow: auto;
+  padding: clamp(1rem, 3vw, 2rem);
+}
+
+.documentation-page h1 { margin: 0 0 1.25rem; }
+
+.documentation-layout {
+  display: grid;
+  grid-template-columns: minmax(10rem, 15rem) minmax(0, 49rem);
+  align-items: start;
+  gap: clamp(1rem, 4vw, 3rem);
+}
+
+.documentation-index {
+  padding: .75rem;
+  border: 1px solid var(--line-strong);
+  border-radius: .65rem;
+}
+
+.documentation-index label { display: block; margin-bottom: .35rem; }
+.documentation-index input {
+  width: 100%;
+  min-width: 0;
+  padding: .5rem;
+  border: 1px solid var(--line-strong);
+  border-radius: .4rem;
+  background: var(--bg);
+  color: var(--text);
+  font: inherit;
+}
+
+.documentation-index nav { display: grid; gap: .2rem; margin-top: .65rem; }
+.documentation-index .settings-tab { width: 100%; text-align: left; }
+.documentation-article { overflow-wrap: anywhere; line-height: 1.6; }
+.documentation-article h2 { margin: 0 0 .7rem; }
+.documentation-article h3 { margin: 1.3rem 0 .45rem; }
+.documentation-article ul, .documentation-article ol { padding-inline-start: 1.35rem; }
+.documentation-article li + li { margin-top: .4rem; }
+
+@media (max-width: 700px) {
+  .documentation-layout { grid-template-columns: minmax(0, 1fr); }
+  .documentation-index nav { max-height: 11rem; overflow: auto; }
+}
