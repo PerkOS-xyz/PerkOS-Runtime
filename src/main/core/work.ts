@@ -83,7 +83,7 @@ import { INVALID_REVIEW_VERDICT, invalidReviewerVerdict, BUILDER_STOPPED, ASKS_T
 import { BUILD_MOVE, PROJECT, projectScope, readBuildMove, readTaskFiles, readTaskPlanning, scopeProject, TASK, type BuildMove } from './board'
 import { buildReferences, missingBuildReferences, prerequisiteProducer } from './sparky-references'
 import { peerAgents } from './sparky-proposals'
-import { replacementPullRequest } from '../../shared/sparky-proposal'
+import { canFinishReplacedReview, replacementPullRequest } from '../../shared/sparky-proposal'
 import { PAUSED } from './brakes'
 import { blockedSensitivePath, CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, fetchMergeBase, GithubMergeLimited, githubMergeLimit, mergeGithubRequest, mergeTestCount, MERGE_CHECK_RETRY_STOPPED, type MainCheckResult, type MergeAttempt, type MergeOptions, type PeerMergeProof, peerMergeNotes, peerMergeProof, recheckMergeBase, requireGithubChecks, mergeReviewedTask, NOTHING_TO_MERGE, restoreGithubMergeLimit, reviewedTree, TEST_REDUCTION_NOTICE, warmChecks } from './reviewer-merge'
 import { inspectSensitivePath, readSensitiveBlob, sensitiveMergePath } from './merge-sensitive'
@@ -5171,13 +5171,13 @@ export class Work extends Service {
   async finishReplacedReview(taskId: string, reason: string, by: Initiator, replacementPr?: string, confirmLinkedReview?: () => void): Promise<void> {
     const personReason = reason.trim()
     if (personReason === '' || personReason.length > 4000) throw new Error('Give a reason for moving the task to Done.')
-    const currentReview = () => {
+    const closableTask = () => {
       const task = this.ctx.projects.task(taskId)
       if (this.gone() || !task || !this.ctx.projects.owns(task)) throw new Error('The task is unavailable on its owner computer.')
-      if (task.status !== 'Review') throw new Error('The task is not in Review.')
+      if (!canFinishReplacedReview(task, replacementPr)) throw new Error('The task must be in Review or held after a build attempt with a replacement pull request.')
       return task
     }
-    const task = currentReview()
+    const task = closableTask()
     const prUrl = task.pr ?? task.mergeRequest?.pr
     const folder = this.pullRequestFolder(task)
     let evidence: string | undefined
@@ -5211,8 +5211,9 @@ export class Work extends Service {
       if (completion === undefined) throw new Error('The task branch’s commits are not all in main.')
       evidence = 'The task branch’s commits are already in main.'
     }
-    const latest = currentReview()
-    if (latest.ownerNode !== task.ownerNode || latest.statusAt !== task.statusAt || latest.pr !== task.pr || latest.mergeRequest?.pr !== task.mergeRequest?.pr
+    const latest = closableTask()
+    if (latest.ownerNode !== task.ownerNode || latest.status !== task.status || latest.statusAt !== task.statusAt
+      || latest.dispatchState !== task.dispatchState || latest.pr !== task.pr || latest.mergeRequest?.pr !== task.mergeRequest?.pr
       || latest.branch !== task.branch || latest.pushRepo !== task.pushRepo || latest.worktree !== task.worktree
       || latest.editedAt !== task.editedAt || latest.attempt?.attemptId !== task.attempt?.attemptId
       || this.pullRequestFolder(latest) !== folder) throw new Error('The task changed while it was being checked.')

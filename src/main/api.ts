@@ -199,10 +199,12 @@ export const COORDINATOR_NOT_THE_PERSON = "The person's Sparky chat says only wh
 export const NOT_AT_THE_WINDOW = 'Approve in PerkOS Runtime on the computer itself, not from a browser or a phone.'
 const REPLACEMENT_REVIEW_CHANGED = 'The task changed on its owner computer. Ask Sparky for a fresh proposal.'
 
-/** Compare the review that was confirmed without sending the task's local paths or notes. */
+/** Compare the task that was confirmed without sending its local paths or notes. */
 function replacementReviewRevision(task: Task): string {
   const review = [task.id, task.projectId, task.ownerNode, task.agentId, task.status, task.statusAt, task.editedAt,
     task.attempt?.attemptId, task.pr, task.mergeRequest?.pr, task.branch, task.pushRepo, task.approvedHead]
+  // Review keeps the existing revision for older linked computers. Backlog also binds the held state.
+  if (task.status === 'Backlog') review.push(task.dispatchState)
   return createHash('sha256').update(JSON.stringify(review)).digest('hex')
 }
 

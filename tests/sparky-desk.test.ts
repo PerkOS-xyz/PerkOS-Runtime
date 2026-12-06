@@ -3631,13 +3631,15 @@ describe('Sparky proposals', () => {
   })
 
   it.each([
-    ['scoped link', undefined],
-    ['older owner', undefined],
-    ['read-only link', 'may not approve'],
-    ['other agent', 'may not approve'],
-    ['changed review on the owner', 'task changed on its owner computer'],
-    ['approval revoked during verification', 'may not approve'],
-  ])('handles a verified replacement over a linked computer with %s', async (scenario, failure) => {
+    ['scoped link', undefined, 'Review'],
+    ['older owner', undefined, 'Review'],
+    ['read-only link', 'may not approve', 'Review'],
+    ['other agent', 'may not approve', 'Review'],
+    ['changed review on the owner', 'task changed on its owner computer', 'Review'],
+    ['approval revoked during verification', 'may not approve', 'Review'],
+    ['scoped link for held work', undefined, 'Backlog'],
+    ['held state changed on the owner', 'task changed on its owner computer', 'Backlog'],
+  ] as const)('handles a verified replacement over a linked computer with %s', async (scenario, failure, status) => {
     const replaced = 'https://github.com/example/repo/pull/12'
     const replacementPr = 'https://github.com/example/repo/pull/13'
     const commit = 'a'.repeat(40)
@@ -3661,9 +3663,12 @@ describe('Sparky proposals', () => {
       const owner = remote.nodes.self()
       const project = remote.projects.create({ orgId: remote.orgs.active(), name: 'Coffee shop' })
       const builder = remote.bots.create({ name: 'Builder', role: 'builder', runtime: 'echo', model: '', instructions: '' })
-      const task = remote.projects.createTask({ projectId: project.id, name: 'Checkout page', agentId: builder.id, status: 'Review', ownerNode: owner.id })
+      const task = remote.projects.createTask({ projectId: project.id, name: 'Checkout page', agentId: builder.id, status, ownerNode: owner.id })
       remote.projects.record(task.id, {
         pr: replaced, pushRepo: 'example/repo', branch: 'original-attempt', approvedHead: 'c'.repeat(40),
+        ...(status === 'Backlog' ? {
+          dispatchState: 'held', attempt: { attemptId: `${task.id}:1`, runId: 'run-1', runNumber: 1, agentId: builder.id },
+        } : {}),
       })
       const laptop = ctx.nodes.self().id
       linkGrants.set(remote.root, node => node === laptop ? {
@@ -3684,12 +3689,13 @@ describe('Sparky proposals', () => {
       })
       const reason = 'The verified implementation replaced the original attempt.'
       const proposal = await offerAtHome(ctx, [{ project: project.id, kind: 'done', task: task.code, reason, replacementPr }])
-      expect(proposal.reply?.card).toMatchObject({ kind: 'proposal', buttonOnly: true, rows: [
-        { label: expect.stringContaining('from Review to Done'), details: [reason, 'Replacement pull request ' + replacementPr] },
+      expect(proposal.reply?.card, proposal.reply?.content).toMatchObject({ kind: 'proposal', buttonOnly: true, rows: [
+        { label: expect.stringContaining(`from ${status} to Done`), details: [reason, 'Replacement pull request ' + replacementPr] },
       ] })
       await expect(proposal.decide(true, 'voice')).rejects.toThrow('Choose Do it')
       expect(github).not.toHaveBeenCalled()
       if (scenario === 'changed review on the owner') remote.projects.record(task.id, { status: 'Backlog' })
+      if (scenario === 'held state changed on the owner') remote.projects.record(task.id, { dispatchState: null })
       await proposal.decide(true)
       expect(call).toHaveBeenCalledWith(owner.id, FINISH_LINKED_REPLACEMENT,
         [task.id, { reason, replacementPr }, expect.stringMatching(/^[a-f0-9]{64}$/)], AT_THE_WINDOW)
@@ -3714,10 +3720,31 @@ describe('Sparky proposals', () => {
         notes: [{ state: 'recorded', text: expect.stringContaining(commit) }],
       })
       expect(closed.approvedHead).toBeUndefined()
+      expect(closed.dispatchState).toBeUndefined()
     } finally {
       await remote.fiber.dispose()
       await ctx.fiber.dispose()
     }
+  })
+
+  it('requires both an attempt and a replacement pull request for a held Backlog task', async () => {
+    const github = vi.fn()
+    const ctx = await core(true, dataDir, undefined, false, github)
+    try {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coffee shop' })
+      const task = ctx.projects.createTask({ projectId: project.id, name: 'Checkout page', status: 'Backlog' })
+      const reason = 'This work landed separately.'
+      const pr = 'https://github.com/example/repo/pull/13'
+      const person = { kind: 'person' } as const
+      ctx.projects.record(task.id, { pushRepo: 'example/repo', dispatchState: 'held' })
+      await expect(ctx.work.finishReplacedReview(task.id, reason, person, pr)).rejects.toThrow('after a build attempt')
+      ctx.projects.record(task.id, { attempt: { attemptId: `${task.id}:1`, runId: 'run-1', runNumber: 1, agentId: 'builder' } })
+      await expect(ctx.work.finishReplacedReview(task.id, reason, person)).rejects.toThrow('with a replacement pull request')
+      ctx.projects.record(task.id, { dispatchState: null })
+      await expect(ctx.work.finishReplacedReview(task.id, reason, person, pr)).rejects.toThrow('must be in Review or held')
+      expect(github).not.toHaveBeenCalled()
+      expect(ctx.projects.task(task.id)?.status).toBe('Backlog')
+    } finally { await ctx.fiber.dispose() }
   })
 
   it.each([
