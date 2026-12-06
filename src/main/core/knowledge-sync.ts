@@ -18,6 +18,7 @@ import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { EncryptionPublicJwk, KnowledgePrivacyLabel, NodeUnlinkCleanup, NodeView, Project } from '../../shared/contract'
 import { strictestLabel } from '../../shared/knowledge-privacy'
+import { LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
 import { GLOBAL_SCOPE, hashOf, secretInNote, type KnowledgeSyncEntries, type KnowledgeSyncEntry } from './knowledge'
 import { KnowledgeKeychainUnavailable, protectKnowledgeScope } from './knowledge-keys'
 import { openNodeFrame, sealNodeFrame, signedBy, thumbprintOf, type NodeKey, type PublicJwk, type SealedNodeFrame } from './node-key'
@@ -70,7 +71,7 @@ export function knowledgeRelayCodec(local: { id: string; identity: NodeKey; encr
     async open(wire: Uint8Array): Promise<{ id: string; expiresAt: number; digest: string; body: Uint8Array }> {
       const bytes = Buffer.from(wire.buffer, wire.byteOffset, wire.byteLength)
       const proofEnd = bytes.length >= 2 ? 2 + bytes.readUInt16BE() : 0
-      if (proofEnd <= 2 || proofEnd > 4098 || proofEnd >= bytes.length) throw new Error('Invalid sealed node frame.')
+      if (proofEnd <= 2 || proofEnd > 2 + LEGACY_PROOF_MAX_CHARS || proofEnd >= bytes.length) throw new Error('Invalid sealed node frame.')
       const proof = signedBy(bytes.toString('utf8', 2, proofEnd), peer.identity, RELAY_FRAME_PROOF)
       const sealed = bytes.subarray(proofEnd)
       const { id, expiresAt, aud, digest } = proof ?? {}
