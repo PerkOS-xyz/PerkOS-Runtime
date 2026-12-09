@@ -458,14 +458,13 @@ it.each(['labeled', 'older', 'local'])('shows addresses for %s status', async ki
 
 it('copies the invitation for the selected client and project and revokes a connected agent', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  const writeText = vi.fn(async () => {})
+  const writeText = vi.fn(async () => { throw new Error('Write permission denied.') })
   Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
-  const pair = vi.fn(async () => ({ id: 'pairing', code: 'agent-invitation', expiresAt: Date.now() + 900_000 }))
+  const copyInvitation = vi.fn(async () => {})
   let agents = [{ id: 'local', name: 'Existing agent', permission: 'work', projectId: 'project', lastCallAt: Date.now() }]
   const revoke = vi.fn(async () => { agents = [] })
   window.runtimeAgentConnection = {
-    launch: async () => ({ command: '/PerkOS Bot', script: '/app/index.cjs', port: 3170 }),
-    pair,
+    copyInvitation,
     list: async () => agents,
   }
   window.perkos = {
@@ -490,10 +489,9 @@ it('copies the invitation for the selected client and project and revokes a conn
     expect(copyButton().disabled).toBe(true)
     await choose('Project or board', 'Menu board')
     await act(async () => { copyButton().click() })
-    expect(pair).toHaveBeenCalledExactlyOnceWith('work', 'project')
-    expect(writeText).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('openclaw mcp set perkos'))
-    expect(writeText.mock.calls[0][0]).toContain('agent-invitation')
-    expect(writeText.mock.calls[0][0]).toContain('work_next')
+    expect(copyInvitation).toHaveBeenCalledExactlyOnceWith('openclaw', 'work', 'project')
+    expect(writeText).not.toHaveBeenCalled()
+    expect(container.textContent).toContain('Invitation copied. Paste it into your agent session.')
     await act(async () => { container.querySelector('button[aria-label="Revoke Existing agent"]').click() })
     expect(revoke).toHaveBeenCalledExactlyOnceWith('local')
     expect(container.textContent).not.toContain('Existing agent')

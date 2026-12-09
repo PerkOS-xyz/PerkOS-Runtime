@@ -24,8 +24,7 @@ export interface ConnectedAgent {
 }
 
 export interface AgentConnection {
-  launch(): Promise<AgentLaunch | undefined>
-  pair(permission: AgentPermission, projectId?: string): Promise<AgentPairing | undefined>
+  copyInvitation(client: AgentClient, permission: AgentPermission, projectId?: string): Promise<void>
   list?(): Promise<ConnectedAgent[]>
   test?(id: string): Promise<boolean>
 }

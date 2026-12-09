@@ -31,8 +31,7 @@ contextBridge.exposeInMainWorld('runtimeThemeCatalogue', {
 } satisfies RuntimeThemeCatalogue)
 
 contextBridge.exposeInMainWorld('runtimeAgentConnection', {
-  launch: () => call('mcp.launch'),
-  pair: (permission, projectId) => call('mcp.pair', permission, projectId),
+  copyInvitation: (client, permission, projectId) => call('mcp.copyInvitation', client, permission, projectId),
   list: () => call('mcp.list'),
 } satisfies AgentConnection)
 

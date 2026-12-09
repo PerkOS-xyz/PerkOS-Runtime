@@ -6,7 +6,8 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { constants } from 'node:fs'
 import { open, writeFile } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
-import { app, type BrowserWindow, dialog, ipcMain, shell } from 'electron'
+import { app, type BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron'
+import { agentClients, agentInvitationPrompt, type AgentClient, type AgentPermission } from '../shared/agent-setup'
 import type { CoreEvent } from '../shared/contract'
 import { createApi, NOT_FROM_A_DEVICE, type Handler } from './api'
 import type { AppWindows } from './app-windows'
@@ -122,8 +123,14 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const handlers: Record<string, Handler> = {
     ...api.handlers,
     'nodes.watchLoad': load?.watch ?? (() => false),
-    'mcp.launch': () => remote && agentLaunch(process.execPath, app.getAppPath(), remote.port),
-    'mcp.pair': (permission, projectId) => remote?.pairAgent(permission, projectId),
+    'mcp.copyInvitation': (client, permission, projectId) => {
+      if (remote === undefined) throw new Error('The desktop app could not create an invitation.')
+      if (typeof client !== 'string' || !Object.hasOwn(agentClients, client)) throw new Error('Choose an MCP client.')
+      // pairAgent validates the permission and requires a real project for a work invitation.
+      const invitation = remote.pairAgent(permission, projectId)
+      const launch = agentLaunch(process.execPath, app.getAppPath(), remote.port)
+      return clipboard.writeText(agentInvitationPrompt(launch, client as AgentClient, invitation, permission as AgentPermission))
+    },
     'mcp.list': () => remote?.connectedAgents() ?? [],
   }
   const linkDecisions = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
