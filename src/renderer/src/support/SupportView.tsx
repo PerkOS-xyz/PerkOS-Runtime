@@ -1,5 +1,5 @@
 import { type FormEvent, useEffect, useRef, useState } from 'react'
-import type { PerkosApi } from '../../../shared/contract'
+import type { AccountView, PerkosApi } from '../../../shared/contract'
 import { supportGuide, supportKindLabels, supportKinds, supportLimits, type SupportDraft, type SupportKind, type SupportReceipt, type SupportSubmitter } from '../../../shared/support'
 
 const message = (error: unknown): string => error instanceof Error ? error.message : 'Could not complete the request.'
@@ -25,10 +25,12 @@ function ReportForm({ api }: { api: SupportSubmitter }) {
     event.preventDefault()
     const form = event.currentTarget
     const values = new FormData(form)
+    const expected = String(values.get('expected') ?? '').trim()
+    const impact = String(values.get('impact') ?? '').trim()
     const draft = pending.current ?? {
       requestId: request.current ??= crypto.randomUUID(), kind,
       title: String(values.get('title') ?? ''), description: String(values.get('description') ?? ''),
-      expected: String(values.get('expected') ?? ''), impact: String(values.get('impact') ?? ''),
+      ...(expected ? { expected } : {}), ...(impact ? { impact } : {}),
     }
     setBusy(true)
     setError('')
@@ -113,31 +115,60 @@ async function send<T>(token: string, draft?: SupportDraft): Promise<T> {
   return value as T
 }
 
-const webSupport: PerkosApi['support'] = {
-  submit: (draft, key) => send(key, draft),
-  mine: key => send(key),
+export function SupportView({ api, accountApi, onEvent, onSignIn, onOpenGuide }: {
+  api: SupportSubmitter
+  accountApi?: Pick<PerkosApi['account'], 'status'>
+  onEvent: PerkosApi['onEvent']
+  onSignIn: () => void
+  onOpenGuide: () => void
+}) {
+  const [account, setAccount] = useState<AccountView | null>()
+  useEffect(() => {
+    if (accountApi === undefined) return
+    let current = true
+    let changed = false
+    const off = onEvent(event => {
+      if (event.type !== 'account') return
+      changed = true
+      setAccount(event.account ?? null)
+    })
+    void accountApi.status().then(
+      status => { if (current && !changed) setAccount(status.account ?? null) },
+      () => { if (current && !changed) setAccount(null) },
+    )
+    return () => { current = false; off() }
+  }, [accountApi, onEvent])
+  return <div className="support-page">
+    <h1>Support</h1>
+    <button type="button" className="ghost" onClick={onOpenGuide}>How to report</button>
+    {accountApi === undefined ? <p>Open Support in the Runtime desktop app to use your PerkOS account.</p>
+      : account === undefined ? <p role="status">Checking your PerkOS session…</p>
+      : account === null ? <section>
+        <p>Sign in to PerkOS to send and track your reports.</p>
+        <button type="button" className="primary" onClick={onSignIn}>Sign in to PerkOS</button>
+      </section>
+      : <ReportForm key={`${account.chain}:${account.wallet}:${account.signedInAt}`} api={api} />}
+  </div>
 }
 
-export function SupportView({ api, onOpenGuide }: { api: PerkosApi['support']; onOpenGuide?: () => void }) {
+export function ExternalSupport() {
   const [reporter, setReporter] = useState<SupportSubmitter>()
   const [error, setError] = useState('')
   const [busy, setBusy] = useState(false)
   function connect(key: string) {
     setBusy(true)
-    const client: SupportSubmitter = { submit: draft => api.submit(draft, key), mine: () => api.mine(key) }
+    const client: SupportSubmitter = { submit: draft => send(key, draft), mine: () => send(key) }
     void client.mine().then(() => {
       setReporter(client)
       setError('')
     }, error => setError(message(error))).finally(() => setBusy(false))
   }
-  return <div className="support-page">
+  return <main className="support-page support-external">
     <h1>Support</h1>
-    {onOpenGuide
-      ? <button type="button" className="ghost" onClick={onOpenGuide}>How to report</button>
-      : <details className="support-guide-example">
-          <summary>{supportGuide.title}</summary>
-          <SupportGuide />
-        </details>}
+    <details className="support-guide-example">
+      <summary>{supportGuide.title}</summary>
+      <SupportGuide />
+    </details>
     {reporter ? <>
       <button type="button" className="ghost" onClick={() => setReporter(undefined)}>Forget access key</button>
       <ReportForm api={reporter} />
@@ -149,9 +180,5 @@ export function SupportView({ api, onOpenGuide }: { api: PerkosApi['support']; o
       <button type="submit" className="primary" disabled={busy}>{busy ? 'Connecting…' : 'Open Support'}</button>
       {error && <p className="notice error" role="alert">{error}</p>}
     </form>}
-  </div>
-}
-
-export function ExternalSupport() {
-  return <main className="support-external"><SupportView api={webSupport} /></main>
+  </main>
 }

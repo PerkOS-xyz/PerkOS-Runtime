@@ -80,6 +80,7 @@ export function ConnectAgent({ connection, enabled }: { connection: AgentConnect
           onChange={value => setPermission(value as AgentPermission)}
           options={Object.entries(agentPermissions).map(([value, label]) => ({ value, label }))} />
       </SettingRow>
+      {permission === 'coordinate' && <p className="hint">A coordinator paired while you are signed in can send and read your Support reports from this computer.</p>}
       {permission === 'work' && <SettingRow label="Project or board" help={null}>
         <SettingSelect label="Project or board" value={projectId} disabled={busy}
           onChange={setProjectId} options={[{ value: '', label: 'Choose a project or board' },

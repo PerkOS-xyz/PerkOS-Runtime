@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, it, vi, type Mock } from 'vitest'
 import { Coordinator } from '../src/coordinator/client'
 import { callTool } from '../src/coordinator/tools'
 import { createApi } from '../src/main/api'
+import type { Account } from '../src/main/core/account'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -46,7 +47,7 @@ beforeEach(async () => {
     const record = { id: 'report-id', title: draft.title, kind: draft.kind, status: 'Received', createdAt: 10 }
     const handoff = { projectId, title: 'Investigate blank panel', summary: 'Check the panel initialization.' }
     if (path === '/support/session') return Response.json({ role: key === worker ? 'worker' : 'reporter' })
-    if (key === reporter && path === '/support/tickets') return Response.json(input.method === 'POST' ? record : [record])
+    if ((key === reporter || key === 'runtime-session') && path === '/support/tickets') return Response.json(input.method === 'POST' ? record : [record])
     if (key === worker && path === '/support/handoffs') return Response.json([{ id: handoffId, ...handoff }])
     if (key === worker && path === '/support/handoffs/' + handoffId) {
       return Response.json({ ...handoff, ...(linked ? { taskId: handoffId } : {}) })
@@ -88,7 +89,7 @@ async function rpc(key: string, method: string, params?: unknown) {
   return await response.json()
 }
 
-it('routes app, browser and MCP reports to the same central reporter credential', async () => {
+it('keeps existing browser and MCP invitations working', async () => {
   const desktop = createApi(ctx, { ...host, local: true, remote })
   const coord = new Coordinator()
   try {
@@ -111,6 +112,40 @@ it('routes app, browser and MCP reports to the same central reporter credential'
     expect(desktop.handlers['support.invite']).toBeUndefined()
   } finally {
     coord.close()
+    desktop.dispose()
+  }
+})
+
+it('shares account reports with a same-account local coordinator and refuses account switches', async () => {
+  let account: string | undefined = 'first-account'
+  const headers = vi.fn(async method => ({ authorization: 'Bearer runtime-session', dpop: method + '-proof' }))
+  ctx.provide('account')
+  ctx.set('account', { supportAccount: () => account, supportHeaders: headers } as unknown as Account)
+  const desktop = createApi(ctx, { ...host, local: true, remote })
+  const port = Number(new URL(endpoint).port)
+  const coord = new Coordinator(port, join(directory, 'account-coordinator.json'))
+  const view = new Coordinator(port, join(directory, 'view-coordinator.json'))
+  vi.stubEnv('PERKOS_SUPPORT_KEY', '')
+  try {
+    await coord.pair(remote.pairAgent('coordinate').code, 'Signed-in coordinator')
+    await view.pair(remote.pairAgent('view').code, 'Viewer')
+    const app = await desktop.handlers['support.submitWithSession']!(draft)
+    expect(headers).toHaveBeenLastCalledWith('POST', 'first-account')
+    expect(await callTool(coord, 'support_report', { ...draft })).toEqual(app)
+    expect(await callTool(coord, 'support_my_reports', {})).toEqual([app])
+    expect(headers).toHaveBeenLastCalledWith('GET', 'first-account')
+    expect(new Headers(central.mock.lastCall?.[2].headers).get('dpop')).toBe('GET-proof')
+
+    const previous = central.mock.calls.length
+    await expect(callTool(view, 'support_my_reports', {})).rejects.toThrow()
+    account = 'different-account'
+    await expect(callTool(coord, 'support_my_reports', {})).rejects.toThrow('Pair this local coordinator again')
+    account = undefined
+    await expect(desktop.handlers['support.mineWithSession']!()).rejects.toThrow('Sign in to PerkOS')
+    expect(central.mock.calls).toHaveLength(previous)
+  } finally {
+    coord.close()
+    view.close()
     desktop.dispose()
   }
 })

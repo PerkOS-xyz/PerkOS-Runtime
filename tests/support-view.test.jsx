@@ -48,27 +48,43 @@ it('uses the external form to submit and retries a network failure with the same
   await click('Retry sending')
   expect(sent).toHaveLength(2)
   expect(sent[1]).toEqual(sent[0])
+  expect(sent[0]).not.toHaveProperty('expected')
+  expect(sent[0]).not.toHaveProperty('impact')
   expect(host.textContent).toContain('Report received. Reference support-reference')
   expect(host.textContent).toContain('My reports')
 })
 
-it('opens only the personal report form and forgets the current identity', async () => {
-  const api = {
-    mine: vi.fn(async key => [{ id: key, kind: 'bug', title: key + ' report', status: 'Received', createdAt: 1 }]),
-  }
-  await act(async () => root.render(<SupportView api={api} />))
-  host.querySelector('[name=key]').value = 'First reporter'
-  await submit(host.querySelector('form'))
+it('reports with the signed-in account and clears receipts when its identity changes', async () => {
+  let receive
+  let title = 'First reporter'
+  const account = { chain: 'evm', wallet: 'first', signedInAt: 1 }
+  const mine = vi.fn(async () => [{ id: title, kind: 'bug', title: title + ' report', status: 'Received', createdAt: 1 }])
+  const onSignIn = vi.fn()
+  const send = vi.fn(async draft => ({ id: 'test', ...draft, status: 'Received', createdAt: 1 }))
+  await act(async () => root.render(<SupportView api={{ mine, submit: send }} onSignIn={onSignIn} onOpenGuide={vi.fn()}
+    accountApi={{ status: async () => ({}) }} onEvent={fn => { receive = fn; return () => undefined }} />))
+  await click('Sign in to PerkOS')
+  expect(onSignIn).toHaveBeenCalledOnce()
+  expect(mine).not.toHaveBeenCalled()
+
+  await act(async () => receive({ type: 'account', account }))
   expect(host.textContent).toContain('First reporter report')
-  expect(host.textContent).not.toContain('Team inbox')
-  await click('Forget access key')
-  host.querySelector('[name=key]').value = 'Second reporter'
-  await submit(host.querySelector('form'))
+  expect(host.querySelector('[name=key]')).toBeNull()
+  const form = host.querySelector('form')
+  form.querySelector('[name=title]').value = 'Blank dialog'
+  form.querySelector('[name=description]').value = 'The task dialog opens blank.'
+  await submit(form)
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({ title: 'Blank dialog' }))
+
+  title = 'Second reporter'
+  await act(async () => receive({ type: 'account', account: { ...account, wallet: 'second' } }))
   expect(host.textContent).toContain('Second reporter report')
   expect(host.textContent).not.toContain('First reporter report')
+  await act(async () => receive({ type: 'account' }))
+  expect(host.textContent).not.toContain('Second reporter report')
 })
 
-it('explains self-service reporting in Documentation and only offers reporting to paired users', async () => {
+it('explains self-service reporting in Documentation and sends paired browsers to the desktop', async () => {
   const open = vi.fn()
   await act(async () => root.render(<DocumentationView initialTopic="support" onOpenSupport={open} />))
   expect(host.querySelector('article h2')?.textContent).toBe('Support')
@@ -76,8 +92,8 @@ it('explains self-service reporting in Documentation and only offers reporting t
   expect(host.textContent).toContain('support_my_reports')
   await click('Open Support')
   expect(open).toHaveBeenCalledOnce()
-  await act(async () => root.render(<SupportView api={{ mine: async () => [] }} onOpenGuide={open} />))
-  expect(host.textContent).toContain('Support access key')
+  await act(async () => root.render(<SupportView api={{ mine: async () => [] }} onOpenGuide={open} onSignIn={vi.fn()} onEvent={() => () => undefined} />))
+  expect(host.textContent).toContain('Open Support in the Runtime desktop app')
   expect(host.textContent).not.toContain('Team inbox')
   await click('How to report')
   expect(open).toHaveBeenCalledTimes(2)

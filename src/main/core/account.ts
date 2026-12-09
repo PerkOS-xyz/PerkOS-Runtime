@@ -896,6 +896,39 @@ export class Account extends Service {
     this.access = this.accessIn(body)
   }
 
+  /** Bind a locally invited coordinator to the account that invited it. */
+  supportAccount(): string | undefined {
+    const account = this.current
+    if (account === undefined) return undefined
+    const wallet = account.chain === 'evm' ? account.wallet.toLowerCase() : account.wallet
+    return createHash('sha256').update(account.chain + ':' + wallet).digest('hex')
+  }
+
+  /** A fresh proof for Support's live session check. The headers stay inside the Runtime core. */
+  async supportHeaders(method: 'GET' | 'POST', account: string): Promise<Record<string, string>> {
+    const denied = new Error('Sign in to your PerkOS account in Runtime to use Support.')
+    if (this.supportAccount() !== account) throw denied
+    if (this.access === undefined || this.access.expiresAt - Date.now() < 30_000) {
+      const renewal = await this.renew()
+      if (renewal === 'unreachable') throw new Error('PerkOS Support is unavailable. Could not renew your session. Try again shortly.')
+    }
+    const access = this.access
+    if (access === undefined || access.expiresAt <= Date.now()) throw denied
+    const key = access.tied ? await this.proving(false) : undefined
+    if (this.supportAccount() !== account || (access.tied && key === undefined)) throw denied
+    // Check that a renewal racing a different sign-in did not leave that account's token in memory.
+    let claims: unknown
+    try { claims = JSON.parse(Buffer.from(access.token.split('.')[1] ?? '', 'base64url').toString('utf8')) } catch { throw denied }
+    const chain = field(claims, 'wallet_chain') ?? 'evm'
+    const subject = field(claims, 'sub')
+    if (typeof subject !== 'string' || typeof chain !== 'string') throw denied
+    const wallet = chain === 'evm' ? subject.toLowerCase() : subject
+    if (createHash('sha256').update(chain + ':' + wallet).digest('hex') !== account) throw denied
+    const url = `${this.issuer}/oauth2/runtime-support/session`
+    return key === undefined ? { authorization: `Bearer ${access.token}` }
+      : { authorization: `DPoP ${access.token}`, dpop: key.proof({ method, url, accessToken: access.token }) }
+  }
+
   /**
    * The computers of the account this computer is signed in to, as the sign-in service lists them: the one seen
    * last first, and which one is this. Read only: taking a computer out is done by the person, on the account page.

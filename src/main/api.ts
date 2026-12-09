@@ -47,6 +47,7 @@ import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
 import { supportClient } from '../shared/support-client'
+import { accountSupportCalls } from '../shared/support'
 import { updateOutputTail } from './core/auto-update'
 import { MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
@@ -131,6 +132,8 @@ export interface ApiHost {
   manageAgents?: boolean
   /** With `scope` coordinate: the person let this paired device delete projects here. */
   removeProjects?: boolean
+  /** Account binding granted through the local coordinator invitation. */
+  supportAccount?: string
   /** For a device that coordinates: the person let it build tasks. */
   buildTasks?: boolean
   /** With `scope` coordinate: the person let this device link computers and choose the router (Settings, Devices). */
@@ -523,8 +526,21 @@ function remoteOf(host: ApiHost): RemoteAccess {
 export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   method: string, args: unknown[], change: LinkReachChange,
 ) => Promise<void> | void): { handlers: Record<string, Handler>; dispose(): void } {
+  const supportCoordinator = !host.local && host.peer === undefined && host.deviceId !== undefined
+    && host.mcp === true && host.scope === 'coordinate' && host.workProjectId === undefined
   const ownSupport = (name: string): boolean => !host.local && host.peer === undefined && host.deviceId !== undefined
-    && (name === 'support.submit' || name === 'support.mine' || (name === 'support.createTask' && host.scope === 'coordinate'))
+    && (name === 'support.submit' || name === 'support.mine' || (name === 'support.createTask' && host.scope === 'coordinate')
+      || (accountSupportCalls.has(name) && supportCoordinator))
+  const reportWithSession = async <T>(method: 'GET' | 'POST', run: (headers: Record<string, string>) => Promise<T>): Promise<T> => {
+    const account = ctx.account.supportAccount()
+    if (account === undefined) throw new Error('Sign in to PerkOS in Runtime to use Support.')
+    if (!host.local && (!supportCoordinator || host.supportAccount !== account)) {
+      throw new Error('Pair this local coordinator again from Settings → Devices while signed in, using Coordinate permission.')
+    }
+    const result = await run(await ctx.account.supportHeaders(method, account))
+    if (ctx.account.supportAccount() !== account) throw new Error('The PerkOS account changed. Open Support again.')
+    return result
+  }
   const opened = new Set<string>()
   const startsKey = ctx.root ?? ctx
   const pendingStarts = remoteStarts.get(startsKey) ?? new Map<string, PendingTaskStart>()
@@ -2197,6 +2213,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     },
     'support.submit': (draft, key) => supportClient.submit(key, draft),
     'support.mine': key => supportClient.mine(key),
+    'support.submitWithSession': draft => reportWithSession('POST', headers => supportClient.submitWithSession(headers, draft)),
+    'support.mineWithSession': () => reportWithSession('GET', headers => supportClient.mineWithSession(headers)),
     'support.createTask': async (value, key) => {
       if (!ownSupport('support.createTask')) throw new Error(NOT_FROM_A_DEVICE)
       const id = text(value, 'handoff ID')
