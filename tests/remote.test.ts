@@ -41,6 +41,7 @@ import { LENDING_GRANTS_HEADER } from '../src/main/core/lending-grant'
 import { callLendingDesk, LENDING_NOT_SUPPORTED, LENDING_PATH } from '../src/main/plugins/lending'
 import { countersignLendingReceipt, lendingContentHash, lendingReceiptHash, signLendingReceipt } from '../src/main/plugins/lending/journal'
 import { nodeFingerprint } from '../src/shared/key'
+import { PERKOS_API } from '../src/shared/perkos-addresses'
 import { fromJson, linkNetwork, nearby, RemoteAccess, snapshotKey, TICKET_TTL_MS, type LinkReachRequest } from '../src/main/remote'
 import { freePort } from './free-port'
 import { forOthers, forwardEvents } from '../src/main/events'
@@ -1854,17 +1855,27 @@ describe('remote access', () => {
     const nodePort = (tlsServer().address() as { port: number }).port
     const pin = new PinnedLinkAgent(status.fingerprint!)
     let socket: WebSocket | undefined
+    const reporterKey = `ps_${'a'.repeat(32)}_${'a'.repeat(43)}`
+    const receipt = { id: 'https-report', title: 'Blank dialog', kind: 'bug', status: 'Received', createdAt: 10 }
+    const networkFetch = globalThis.fetch
+    const support = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, options) => {
+      const path = String(input)
+      if (!path.startsWith(`${PERKOS_API}/support/`)) return networkFetch(input, options)
+      if (new Headers(options?.headers).get('authorization') !== `Bearer ${reporterKey}`) return new Response(null, { status: 401 })
+      if (path.endsWith('/session')) return Response.json({ role: 'reporter' })
+      if (path.endsWith('/tickets')) return Response.json(options?.method === 'POST' ? receipt : [receipt])
+      return new Response(null, { status: 404 })
+    })
     try {
       expect(await call('/', 'GET')).toEqual({ status: 200, body: '<title>PerkOS</title>' })
-      const desktop = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined, remote })
-      const reporter = desktop.handlers['support.invite']!('External tester') as { token: string }
       const draft = { requestId: 'https-pilot', kind: 'bug', title: 'Blank dialog', description: 'The task dialog was blank.' }
-      expect((await call('/support/api', 'POST', JSON.stringify(draft), reporter.token)).status).toBe(200)
+      const report = await call('/support/api', 'POST', JSON.stringify(draft), reporterKey)
+      expect(report.status).toBe(200)
+      expect(JSON.parse(report.body)).toEqual(receipt)
       const mcp = await call('/support/mcp', 'POST', JSON.stringify({
         jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'support_my_reports' },
-      }), reporter.token)
-      expect(JSON.parse(JSON.parse(mcp.body).result.content[0].text)).toMatchObject([{ title: draft.title, status: 'Received' }])
-      desktop.dispose()
+      }), reporterKey)
+      expect(JSON.parse(JSON.parse(mcp.body).result.content[0].text)).toEqual([receipt])
       const pair = await call('/pair', 'POST', JSON.stringify({ code: remote.pair().pairing?.code, name: 'Phone' }))
       expect(pair.status).toBe(200)
       const admission = await call('/ticket', 'POST', undefined, JSON.parse(pair.body).token)
@@ -1883,6 +1894,7 @@ describe('remote access', () => {
       await remote.setReach('local')
       expect(remote.status().urls).toEqual([base, `http://[::1]:${port}`])
     } finally {
+      support.mockRestore()
       socket?.terminate()
       pin.destroy()
       agent.destroy()

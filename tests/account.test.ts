@@ -8,6 +8,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, expect, it } from 'vitest'
 import { Account, ACCOUNT_CLIENT, CONFIRM_WALLET_MS, readCodeAnswer, shownName, type AccountView } from '../src/main/core/account'
 import { fileBox } from '../src/main/core/file-box'
+import { proofKey, signedBy } from '../src/main/core/node-key'
 import { Secrets } from '../src/main/core/secrets'
 
 const EVM = '0x52908400098527886e0f7030069857d2e4169ee7'
@@ -22,6 +23,7 @@ let key: KeyObject
 let jwk: Record<string, unknown>
 /** What the fake service puts in the identity it signs; a test changes it to try a bad one. */
 let identity: Record<string, unknown>
+let supportTokenSubject: string | undefined
 /** The key the fake service signs with; a test swaps it for one the service never published. */
 let signer: KeyObject
 /** What the fake service says about itself; a test changes it to a service with no sign-in page. */
@@ -141,12 +143,16 @@ beforeEach(async () => {
       }
       codes.delete(body['code'] ?? '')
       live.add('refresh-token-kept-in-the-keychain')
-      send(200, { id_token: idToken(identity), access_token: 'access', refresh_token: 'refresh-token-kept-in-the-keychain', expires_in: 900 })
+      const access = supportTokenSubject === undefined ? { access_token: 'access' } : {
+        access_token: idToken({ ...identity, sub: supportTokenSubject }), token_type: 'DPoP',
+      }
+      send(200, { id_token: idToken(identity), ...access, refresh_token: 'refresh-token-kept-in-the-keychain', expires_in: 900 })
     })
   })
   await new Promise<void>(resolve => service.listen(0, '127.0.0.1', () => resolve()))
   issuer = `http://127.0.0.1:${(service.address() as AddressInfo).port}`
   identity = { iss: issuer, aud: ACCOUNT_CLIENT, sub: EVM, wallet_chain: 'evm', exp: Math.floor(Date.now() / 1000) + 600 }
+  supportTokenSubject = undefined
   metadata = { issuer, authorization_endpoint: `${issuer}/authorize`, grant_types_supported: ['refresh_token', 'authorization_code'] }
   asked.length = 0
   ended.length = 0
@@ -262,6 +268,25 @@ it('keeps a Solana address exactly as it is written', async () => {
   const service = await account(signsIn)
   expect(await service.signIn()).toMatchObject({ wallet: SOLANA, chain: 'solana' })
   expect(JSON.parse(readFileSync(join(dataDir, 'account.json'), 'utf8'))).toMatchObject({ wallet: SOLANA })
+})
+
+it('binds each Support request to the live session, HTTP method, and verification URL', async () => {
+  supportTokenSubject = EVM
+  const service = await account(signsIn)
+  await service.signIn()
+  const owner = service.supportAccount()!
+  const submitted = await service.supportHeaders('POST', owner)
+  const listed = await service.supportHeaders('GET', owner)
+  expect(submitted.authorization).toMatch(/^DPoP /)
+  expect(listed.authorization).toBe(submitted.authorization)
+  const ath = createHash('sha256').update(submitted.authorization!.slice(5)).digest('base64url')
+  for (const [method, headers] of [['POST', submitted], ['GET', listed]] as const) {
+    const key = proofKey(headers.dpop)!
+    expect(signedBy(headers.dpop, key, 'dpop+jwt')).toMatchObject({ htm: method, htu: `${issuer}/oauth2/runtime-support/session`, ath })
+  }
+  expect(submitted.dpop).not.toBe(listed.dpop)
+  await service.signOut()
+  await expect(service.supportHeaders('GET', owner)).rejects.toThrow('Sign in')
 })
 
 it('only finishes with the answer to its own sign-in, reached by this computer\'s number', async () => {

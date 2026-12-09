@@ -1,3 +1,5 @@
+export const accountSupportCalls = new Set(['support.submitWithSession', 'support.mineWithSession'])
+
 export const supportKinds = ['bug', 'improvement'] as const
 export type SupportKind = typeof supportKinds[number]
 export const supportKindLabels: Record<SupportKind, string> = { bug: 'Bug', improvement: 'Improvement' }
@@ -29,9 +31,9 @@ const string = (maxLength: number) => ({ type: 'string', maxLength })
 export const supportGuide = {
   title: 'Report a bug or suggest an improvement',
   sections: [
-    { title: 'In Runtime', text: 'Open your user menu, choose Support, and enter your support key. Select Bug or Improvement under New report.' },
+    { title: 'In Runtime', text: 'Sign in to PerkOS in Runtime. Open your user menu, choose Support, and select Bug or Improvement under New report.' },
     { title: 'With an invitation', text: 'Open the support link provided by the team, enter your access key, and fill in the same form.' },
-    { title: 'From an agent', text: 'Set PERKOS_SUPPORT_KEY for the Runtime coordinator and call support_report. With the support endpoint, configure the key as a bearer credential in the MCP client.' },
+    { title: 'From an agent', text: 'Sign in to PerkOS in Runtime, then pair the local coordinator with the Coordinate permission in Settings → Devices. Call support_report and support_my_reports. If it was paired before session reporting was available, pair it again after signing in.' },
     { title: 'What to include', text: 'Give it a short title. Describe what happened or what would help. For a bug, include the steps and expected result. Add the impact if you know it. Keep passwords and private keys out of the report.' },
     { title: 'Follow up', text: 'Keep the report reference. Check My reports or call support_my_reports. Only your own receipts appear here. The support team reviews reports in Admin and can approve a separate task summary.' },
   ],
@@ -68,7 +70,7 @@ export const supportTools: Array<{
   },
   {
     name: 'support_my_reports',
-    description: 'List the most recent reports submitted with this support credential and their status.',
+    description: 'List the most recent reports for your PerkOS account and their status.',
     inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
   },
 ]

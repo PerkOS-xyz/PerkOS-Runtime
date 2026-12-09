@@ -26,6 +26,7 @@ import { type WebSocket, WebSocketServer } from 'ws'
 import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_REACH_PART_MS } from '../shared/linked-timeout'
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/board-events'
 import { serveSupport, supportApiPath, supportMcpPath } from './support-http'
+import { accountSupportCalls } from '../shared/support'
 import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LendingOffer, type LendingRequestView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { ROUTE_CLASS_LABELS } from '../shared/model-choice'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
@@ -217,6 +218,7 @@ interface Device {
   lastSeenAt?: number
   workProjectId?: string
   invitedAgent?: true
+  supportAccount?: string
   lastCallAt?: number
   /** Set for another computer with PerkOS Runtime: its node id, so linking it again replaces the old link. */
   nodeId?: string
@@ -679,6 +681,7 @@ export class RemoteAccess {
           scope: paired?.scope ?? 'act',
           ...(paired === undefined ? {} : { device: paired.name, deviceId: paired.id }),
           ...(paired?.mcp === true ? { mcp: true } : {}),
+          ...(paired?.supportAccount === undefined ? {} : { supportAccount: paired.supportAccount }),
           ...(paired?.workProjectId === undefined ? {} : { workProjectId: paired.workProjectId }),
           ...(paired?.scope === 'coordinate' && paired.manageAgents === true ? { manageAgents: true } : {}),
           ...(paired?.scope === 'coordinate' && paired.removeProjects === true ? { removeProjects: true } : {}),
@@ -2980,6 +2983,10 @@ export class RemoteAccess {
           return
         }
       }
+      if (accountSupportCalls.has(method) && (!loopback(address) || tls)) {
+        send({ id, error: 'Use the paired MCP coordinator on this computer to report with your PerkOS session.' })
+        return
+      }
       // A linked computer says who is behind each call there, and the call is kept under what that someone could do
       // here. A phone or browser says nothing of the kind: what it may do is what this computer gave it.
       let handlers = api.handlers
@@ -3389,6 +3396,10 @@ export class RemoteAccess {
     } else device.scope = invitation === undefined || invitation.permission === 'view' ? 'view' : 'coordinate'
     if (mcp) device.mcp = true
     if (invitation !== undefined) device.invitedAgent = true
+    if (mcp && invitation?.permission === 'coordinate') {
+      const account = this.ctx.get('account')?.supportAccount()
+      if (account !== undefined) device.supportAccount = account
+    }
     if (invitation?.permission === 'work') {
       device.buildTasks = true
       device.workProjectId = invitation.projectId

@@ -98,11 +98,14 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     if (schema.enum && !schema.enum.includes(String(value))) throw new Error(`Choose ${key}: ${schema.enum.join(', ')}.`)
   }
   if (name === 'support_help') return supportGuide
-  if (name === 'support_report') return supportClient.submit(process.env['PERKOS_SUPPORT_KEY'], input)
-  if (name === 'support_my_reports') return supportClient.mine(process.env['PERKOS_SUPPORT_KEY'])
-  if (name === 'support_pending_tasks') return supportClient.pending(process.env['PERKOS_SUPPORT_KEY'])
+  const supportKey = process.env['PERKOS_SUPPORT_KEY']
+  if (name === 'support_report') return supportKey
+    ? supportClient.submit(supportKey, input) : client.call('support.submitWithSession', [input])
+  if (name === 'support_my_reports') return supportKey
+    ? supportClient.mine(supportKey) : client.call('support.mineWithSession')
+  if (name === 'support_pending_tasks') return supportClient.pending(supportKey)
   const s = (key: string): string => input[key] as string
-  if (name === 'support_create_task') return client.call('support.createTask', [s('id'), process.env['PERKOS_SUPPORT_KEY']])
+  if (name === 'support_create_task') return client.call('support.createTask', [s('id'), supportKey])
   if (name === 'link_computers') {
     if (s('computer') === s('other')) throw new Error('Choose two different computers.')
     return client.call('nodes.linkOwned', [s('computer'), s('other')])

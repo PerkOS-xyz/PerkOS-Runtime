@@ -2381,10 +2381,7 @@ export type NoticeSettings = NoticePrefs & { webhookUrl?: string | null }
 
 /** The API the preload exposes as `window.perkos`. */
 export interface PerkosApi {
-  support: {
-    submit(draft: import('./support').SupportDraft, key: string): Promise<import('./support').SupportReceipt>
-    mine(key: string): Promise<import('./support').SupportReceipt[]>
-  }
+  support: import('./support').SupportSubmitter
   inbox: {
     proposals(): Promise<InboxProposal[]>
     pullRequestState(url: string): Promise<GitPullRequest['state'] | undefined>
