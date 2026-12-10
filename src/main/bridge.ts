@@ -18,6 +18,7 @@ import { showNotice } from './notify'
 import type { RemoteAccess } from './remote'
 import { agentLaunch } from './agent-launch'
 import { agentPreviewBrowsers, ArtifactPreview } from './artifact-preview'
+import { LocalInference } from './local-inference'
 
 export const EVENT_CHANNEL = 'perkos:event'
 
@@ -35,6 +36,12 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const dialogWindow = (): BrowserWindow => callerWindow.getStore() ?? window
   let preview: ArtifactPreview | undefined
   const browsers = agentPreviewBrowsers()
+  const inference = new LocalInference(async () => {
+    const runtime = ctx.runtimes.get('builtin')
+    const model = (await runtime?.status())?.defaultModel
+    if (runtime?.route === undefined || !model) throw new Error('Choose an installed local model in Settings.')
+    return { model, route: () => runtime.route!(model) }
+  })
   const engine = ctx.get('engine')
   if (engine !== undefined) engine.projectBrowser = browsers.create
   const api = createApi(ctx, {
@@ -128,6 +135,13 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const handlers: Record<string, Handler> = {
     ...api.handlers,
     'nodes.watchLoad': load?.watch ?? (() => false),
+    'inference.status': () => inference.status(),
+    'inference.start': () => inference.start(),
+    'inference.stop': () => inference.stop(),
+    'inference.test': protocol => {
+      if (protocol !== 'chat' && protocol !== 'responses' && protocol !== 'messages') throw new Error('Choose a client API.')
+      return inference.test(protocol)
+    },
     'chats.preview': async botId => {
       if (typeof botId !== 'string' || ctx.bots.get(botId) === undefined) throw new Error('Choose an agent.')
       const folder = ctx.chats.folder(botId)
@@ -173,7 +187,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
-      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('support.') || linkDecisions.has(name)) {
+      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || linkDecisions.has(name)) {
         const ownsSender = windows === undefined
           ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
           : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)
@@ -192,6 +206,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   return () => {
     preview?.close()
     browsers.dispose()
+    inference.stop()
     if (engine?.projectBrowser === browsers.create) engine.projectBrowser = undefined
     load?.dispose()
     for (const name of Object.keys(handlers)) ipcMain.removeHandler(`perkos:${name}`)

@@ -1435,6 +1435,20 @@ export interface RuntimeModel {
 export type RouteClass = 'local' | 'own-vendor' | 'paid-api' | 'free'
 
 /** What the screen shows about a runtime. Every runtime names itself. */
+export type LocalInferenceProtocol = 'chat' | 'responses' | 'messages'
+
+export interface LocalInferenceConnection {
+  origin: string
+  key: string
+}
+
+export interface LocalInferenceApi {
+  status(): Promise<LocalInferenceConnection | null>
+  start(): Promise<LocalInferenceConnection>
+  stop(): Promise<null>
+  test(protocol: LocalInferenceProtocol): Promise<string>
+}
+
 export interface RuntimeStatus {
   /** The only class the default choice can route to, including fallbacks. Omitted when unknown. */
   routeClass?: RouteClass
