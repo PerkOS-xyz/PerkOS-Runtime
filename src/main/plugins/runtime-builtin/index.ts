@@ -20,7 +20,7 @@ import { LOCAL_MODELS, MEMORY_SHARE, SMALLEST_MODEL, diskNeededGb, fitsDisk, nee
 import { ModelChoice, currentModel } from './choice'
 import { CustomModels } from './custom'
 import { ModelSections, SECTION_IDS } from './sections'
-import { BuiltinEngine, contextPlan, unsupportedReason } from './engine'
+import { BuiltinEngine, contextPlan, defaultMemoryProfile, unsupportedReason } from './engine'
 import { sse } from '../../core/sse'
 
 export const name = 'runtime-builtin'
@@ -439,7 +439,12 @@ function freeDisk(folder: string): number | undefined {
  */
 export function apply(ctx: Context, config: Config): void {
   const root = join(config.dataDir, 'local')
-  const engine = new BuiltinEngine(root)
+  const computer = config.computer ?? ((): Computer => {
+    const free = freeDisk(config.dataDir)
+    const chip = cpus()[0]?.model.trim()
+    return { platform: process.platform, arch: process.arch, memory: totalmem(), ...(free === undefined ? {} : { freeDisk: free }), ...(chip === undefined || chip === '' ? {} : { chip }) }
+  })
+  const engine = new BuiltinEngine(root, undefined, defaultMemoryProfile(computer()))
   ctx.on('node-load/sweep', done => done(engine.sweep()))
   const sweepTimer = setInterval(() => {
     try {
@@ -450,11 +455,6 @@ export function apply(ctx: Context, config: Config): void {
     }
   }, 10 * 60_000).unref()
   ctx.effect(() => () => clearInterval(sweepTimer))
-  const computer = config.computer ?? ((): Computer => {
-    const free = freeDisk(config.dataDir)
-    const chip = cpus()[0]?.model.trim()
-    return { platform: process.platform, arch: process.arch, memory: totalmem(), ...(free === undefined ? {} : { freeDisk: free }), ...(chip === undefined || chip === '' ? {} : { chip }) }
-  })
   const runtime = new BuiltinRuntime(engine, new ModelChoice(join(root, 'choice.json')), new ModelSections(join(root, 'sections.json')), config.models ?? LOCAL_MODELS, new CustomModels(join(root, 'custom-models.json')), computer, () => {
     void ctx.runtimes.refresh()
   })
