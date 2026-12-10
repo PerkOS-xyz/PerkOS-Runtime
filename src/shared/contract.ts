@@ -868,6 +868,7 @@ export interface Task {
   conflicts?: TaskConflict[]
   /** The agent's finished work from its last run, waiting in Review or kept once Done. */
   result?: string
+  supportDeliveries?: import('./support').SupportDelivery[]
   /** Why the last run stopped without a result. */
   error?: string
   /** Up to eight recent send-back notes; emptied once a rule is proposed or matched. */
@@ -2647,7 +2648,7 @@ export interface PerkosApi {
      * other work moves to Done at once.
      */
     mergeDecision(id: string, requestId: string, accept: boolean): Promise<void>
-    approve(id: string): Promise<Task>
+    approve(id: string, supportRevision?: number): Promise<Task>
     /** Read the task’s own working copy on its owner computer, including uncommitted files. */
     diff(id: string): Promise<TaskDiff>
     reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>

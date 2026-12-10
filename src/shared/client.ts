@@ -205,7 +205,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       start: id => call('tasks.start', id),
       stop: id => call('tasks.stop', id),
       mergeDecision: (id, requestId, accept) => call('tasks.mergeDecision', id, requestId, accept),
-      approve: id => call('tasks.approve', id),
+      approve: (id, supportRevision) => supportRevision === undefined ? call('tasks.approve', id) : call('tasks.approve', id, supportRevision),
       diff: id => call('tasks.diff', id),
       reviewEvidence: (id, reviewId) => call('tasks.reviewEvidence', id, reviewId),
       folder: (id, path) => call('tasks.folder', id, path),

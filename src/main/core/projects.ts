@@ -36,6 +36,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectCleanupOffer, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskCompletion, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
 import { CLOSED_WITHOUT_MERGE, taskHasMergeTarget, taskSatisfiesWait } from '../../shared/tasks'
+import { SUPPORT_DELIVERY_HISTORY, SUPPORT_DELIVERY_LIMIT, SUPPORT_TRIAGE_DESK_ID } from '../../shared/support'
 import { outsideWaitState } from './outside-waits'
 import { readRoutine } from '../../shared/routines'
 import { canMoveBeforeBuild, hasFreshRouterStatus, neverStarted, nextOwnerCounter, PLAIN_FOLDER_ELSEWHERE, plainFolderReason, reportedBuildAccessNotice, staleTaskWrite, TASK_LEASE, taskLease, type RouterStatus } from '../../shared/routing'
@@ -3006,6 +3007,13 @@ export class Projects extends Service {
     for (const key of ['result', 'error', 'feedback', 'pushRepo', 'branch', 'worktree', 'pr', 'diffStart', 'diffBase', 'approvedHead', 'mergeCheckOutput', 'mergeCheckReuse', 'approvalBy', 'startedBy'] as const) {
       const value = record[key]
       if (value !== undefined) fields[key] = value === null ? null : fit(value)
+    }
+    if (status === 'Review' && current.status !== 'Review' && current.worktree === undefined && record.result?.trim()
+      && this.project(current.projectId)?.desk?.id === SUPPORT_TRIAGE_DESK_ID) {
+      const history = current.supportDeliveries ?? []
+      const summary = record.result.trim().slice(0, SUPPORT_DELIVERY_LIMIT)
+      fields.result = summary
+      fields.supportDeliveries = [...history, { revision: (history.at(-1)?.revision ?? 0) + 1, summary }].slice(-SUPPORT_DELIVERY_HISTORY)
     }
     for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'editRetries', 'connectionRetry', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'checksWithout', 'mergeAgain', 'mergeTurnOverruns', 'mergeGroup', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]

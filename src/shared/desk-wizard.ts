@@ -7,6 +7,7 @@ import type { Desk, DeskAnswers, DeskLook, DeskQuestion, DeskSeat, PowerAnswers,
 import { DESK_CONTEXT_PREFIX } from './desks'
 import { supportsReview } from './review'
 import { sparkyOf } from './setup'
+import { SUPPORT_TRIAGE_DESK_ID } from './support'
 
 /** A question about what the team may do, in the app's own words: the same ones Project settings uses. */
 export const POWER_WORDS: Readonly<Record<PowerTarget, { label: string; hint: string }>> = {
@@ -134,6 +135,7 @@ export function stepProblem(desk: Desk, stepIndex: number, state: WizardState, b
   if (step === undefined) return undefined
   for (const question of step.questions) {
     if (question.kind === 'folder' && (question.required === true) && state.look === undefined) return 'Choose the folder first.'
+    if (question.kind === 'folder' && desk.id === SUPPORT_TRIAGE_DESK_ID && state.look?.repo) return 'Choose a support folder outside a Git repository.'
     if ((question.kind === 'text' || question.kind === 'long-text') && (question.required === true || question.fills === 'project.name') && (state.values[question.id] ?? '').trim() === '') return `Still to answer: ${question.label}`
     if (question.kind === 'seat') {
       const seat = desk.seats.find(each => each.id === question.seat)

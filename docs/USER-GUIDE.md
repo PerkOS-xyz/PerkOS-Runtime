@@ -173,6 +173,10 @@ Before moving an installation, stop Runtime and back up its data directory and a
 
 ## Support
 
+### Set up a support project
+
+Choose **Support Triage** from the Desk picker. Choose a regular folder outside any Git repository and assign a triage agent. In Admin, use this project as the destination for approved support summaries. Start a linked task when you are ready, then review the diagnosis, priority and proposed next action. The task keeps up to five submitted versions. **Accept delivery** confirms the version on screen and closes the task. Review customer communications in Admin.
+
 ### Send and follow a report
 
 Sign in to PerkOS in Runtime, then open **Support** from your user menu. Choose **Bug** or **Improvement** and describe what happened, what you expected and the impact. A paired local coordinator can use `support_help` and `support_report`. An existing support invitation still works in the invited browser form.

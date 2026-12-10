@@ -1,0 +1,38 @@
+{
+  "id": "support-triage",
+  "format": 1,
+  "version": 1,
+  "tier": "public",
+  "name": "Support Triage",
+  "description": "Turn approved support summaries into a diagnosis and a next action in a regular folder.",
+  "sparky": {
+    "greeting": "I watch support tasks created from approved Admin reports. Ask me what is waiting for your review.",
+    "groups": ["look", "decide", "rounds", "checks", "cancelled", "waiting", "running"]
+  },
+  "home": ["flow", "problems", "open-tasks"],
+  "seats": [
+    {
+      "id": "triage",
+      "role": "builder",
+      "name": "Support triage agent",
+      "instructions": "Triage the approved task summary. Hand in a short diagnosis, proposed priority and next action in Review. Explain the evidence available in the summary and mark any unknowns. Keep original tickets, contact details and credentials out of the result. Draft any proposed response for the person to review. Leave sending and publication to the person."
+    }
+  ],
+  "steps": [
+    {
+      "id": "project",
+      "title": "The support project",
+      "questions": [
+        { "id": "folder", "kind": "folder", "fills": "project.folder", "label": "Choose a regular folder for support work.", "required": true },
+        { "id": "name", "kind": "text", "fills": "project.name", "label": "What do we call this project?", "default": "Support Triage", "required": true }
+      ]
+    },
+    {
+      "id": "triage-team",
+      "title": "Who handles triage",
+      "questions": [
+        { "id": "choose-triage", "kind": "seat", "seat": "triage" }
+      ]
+    }
+  ]
+}

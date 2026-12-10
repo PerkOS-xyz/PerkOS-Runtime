@@ -326,6 +326,20 @@ const reviewTask = { ...board[0], status: 'Review', result: 'Work done' }
 const attempt = { id: 'r1', round: 1, agentName: 'Reviewer', nodeName: 'Here', state: 'failed', createdAt: 1, note: 'Review stopped.' }
 const reviewAgainButton = node => [...node.querySelectorAll('button')].find(button => button.textContent === 'Review again')
 
+it('shows support versions and accepts the displayed delivery', async () => {
+  const { node } = await mount({ ...reviewTask, supportDeliveries: [
+    { revision: 1, summary: 'Earlier diagnosis' }, { revision: 2, summary: 'Current diagnosis' },
+  ] })
+  const approve = vi.fn(async () => {})
+  window.perkos.tasks.approve = approve
+  const accept = [...node.querySelectorAll('button')].find(button => button.textContent === 'Accept delivery')
+  expect(node.querySelector('.work-box > .work-text')?.textContent).toBe('Current diagnosis')
+  expect(node.querySelector('.work-box summary')?.textContent).toBe('Delivery 1')
+  expect(node.querySelector('[aria-label="Task changes"]')).toBeNull()
+  await act(async () => accept.click())
+  expect(approve).toHaveBeenCalledWith(reviewTask.id, 2)
+})
+
 it('asks for another review when the attached attempt has ended', async () => {
   const { node } = await mount({ ...reviewTask, reviewAttempt: attempt.id, reviews: [attempt] })
   const reviewAgain = vi.fn(async () => {})

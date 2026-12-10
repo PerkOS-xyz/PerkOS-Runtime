@@ -22,6 +22,7 @@ import type { ConflictView } from './oplog'
 import { MAX_VALUE, readTaskOwnership, TASK_OWNERSHIP } from './oplog'
 import type { BlockedProof, DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskRepair, TaskStatus } from '../../shared/contract'
 import type { TaskPlanBrief, TaskPlanning, TaskReviewApproval } from '../../shared/contract'
+import { SUPPORT_DELIVERY_HISTORY, SUPPORT_DELIVERY_LIMIT, type SupportDelivery } from '../../shared/support'
 
 export function readMergeTurnOverruns(value: unknown): Task['mergeTurnOverruns'] {
   if (!value || typeof value !== 'object') return undefined
@@ -164,6 +165,18 @@ function boundedText(value: unknown, limit: number): string | undefined {
   return typeof value === 'string' && value.length <= limit && value.trim() !== '' ? value : undefined
 }
 
+function readSupportDeliveries(value: unknown): SupportDelivery[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > SUPPORT_DELIVERY_HISTORY) return undefined
+  const deliveries: SupportDelivery[] = []
+  for (const item of value) {
+    const revision = field(item, 'revision')
+    const summary = boundedText(field(item, 'summary'), SUPPORT_DELIVERY_LIMIT)
+    if (typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision <= (deliveries.at(-1)?.revision ?? 0) || summary === undefined) return undefined
+    deliveries.push({ revision, summary })
+  }
+  return deliveries
+}
+
 function readPlanBrief(value: unknown): TaskPlanBrief | undefined {
   const prompt = boundedText(field(value, 'prompt'), 8000)
   const acceptance = boundedText(field(value, 'acceptance'), 4000)
@@ -259,6 +272,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   }
   const attempt = readTaskAttempt(id, fields.attempt)
   if (attempt !== undefined) optional.attempt = attempt
+  const deliveries = readSupportDeliveries(fields.supportDeliveries)
+  if (deliveries !== undefined) optional.supportDeliveries = deliveries
   const approval = fields.mergeApproval as Task['mergeApproval'] | undefined
   if (typeof approval?.at === 'number' && Number.isFinite(approval.at)) {
     optional.mergeApproval = { at: approval.at, attempt: readTaskAttempt(id, approval.attempt) }

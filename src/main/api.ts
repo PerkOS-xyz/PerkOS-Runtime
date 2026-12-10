@@ -48,7 +48,7 @@ import { checkFolderPath, folderExample } from './core/folder-path'
 import { field } from './core/json'
 import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line'
 import { supportClient } from '../shared/support-client'
-import { accountSupportCalls } from '../shared/support'
+import { accountSupportCalls, SUPPORT_TRIAGE_ACCEPTANCE, SUPPORT_TRIAGE_DESK_ID } from '../shared/support'
 import { updateOutputTail } from './core/auto-update'
 import { MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
@@ -1912,7 +1912,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (from.approvalGranted !== true) throw new Error('This linked computer is not allowed to approve merges for this task.')
       return ctx.oplog.approveAtWindow(taskId, () => ctx.work.mergeDecision(taskId, request, accept === true, from))
     },
-    'tasks.approve': id => {
+    'tasks.approve': (id, supportRevision) => {
       const taskId = text(id, 'task')
       const task = ctx.projects.task(taskId)
       // Custom workflows stay on this computer and allow publication from a paired device with Act permission.
@@ -1922,9 +1922,18 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       requireWindowApproval()
       const from = approvalBy('tasks.approve', [taskId])
       if (desktopPeer && from.approvalGranted !== true) throw new Error('This linked computer is not allowed to approve this task.')
-      const approve = (id: string) => ctx.oplog.approveAtWindow(id, () => ctx.work.approve(id, false, from))
+      const approve = (id: string) => {
+        if (supportRevision !== undefined) {
+          const current = ctx.projects.task(id)
+          const delivery = current?.supportDeliveries?.at(-1)
+          if (delivery === undefined || delivery.revision !== supportRevision || delivery.summary !== current?.result) {
+            throw new Error('The support delivery changed. Open the current version before approving.')
+          }
+        }
+        return ctx.oplog.approveAtWindow(id, () => ctx.work.approve(id, false, from))
+      }
       if (task !== undefined && (task.worktree !== undefined || ctx.projects.project(task.projectId)?.plainFolderHost !== undefined)) {
-        return onOwner(taskId, 'tasks.approve', [], approve)
+        return onOwner(taskId, 'tasks.approve', supportRevision === undefined ? [] : [supportRevision], approve)
       }
       return approve(taskId)
     },
@@ -2236,8 +2245,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const handoff = await supportClient.handoff(key, id)
       if (host.workProjectId !== undefined && host.workProjectId !== handoff.projectId) throw new Error('This support task belongs to another project.')
       if (handoff.taskId !== undefined) return { id: handoff.taskId, projectId: handoff.projectId }
+      const triage = ctx.projects.project(handoff.projectId)?.desk?.id === SUPPORT_TRIAGE_DESK_ID
       const task = ctx.projects.createTask({
         projectId: handoff.projectId, name: handoff.title, prompt: handoff.summary, status: 'Backlog',
+        ...(triage ? { acceptance: SUPPORT_TRIAGE_ACCEPTANCE } : {}),
       }, by, id)
       await supportClient.link(key, id, task.projectId)
       return { id: task.id, projectId: task.projectId, code: task.code }
