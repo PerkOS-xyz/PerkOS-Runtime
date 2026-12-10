@@ -82,3 +82,12 @@ export const supportWorkerTools: typeof supportTools = [
     inputSchema: { type: 'object', properties: {}, required: [], additionalProperties: false },
   },
 ]
+export const SUPPORT_TRIAGE_DESK_ID = 'support-triage'
+export const SUPPORT_TRIAGE_ACCEPTANCE = 'Hand in a short diagnosis, proposed priority and next action. Cite the approved summary, flag unknowns, and leave any customer response for a person to review.'
+export const SUPPORT_DELIVERY_LIMIT = 2_000
+export const SUPPORT_DELIVERY_HISTORY = 5
+
+export interface SupportDelivery {
+  revision: number
+  summary: string
+}

@@ -22,9 +22,11 @@ import { AT_THE_COMPUTER, Desks } from '../src/main/plugins/desks'
 import { PLUGIN_CATALOGUE_SOURCE } from '../src/shared/plugin-api'
 import sdk from './fixtures/tool-plugins/sdk-required-tools.json'
 import snapshot from '../src/main/plugins/desks/public-snapshot.json'
+import supportTriage from '../docs/desks/support-triage.json'
 import { sharedData } from './shared-data'
 
 const folders: string[] = []
+const supportCard = deskCard(readDesk(supportTriage))
 afterEach(() => {
   for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
@@ -96,10 +98,51 @@ describe('the desks this computer has', () => {
     expect(ctx.desks.list()).toEqual([
       expect.objectContaining({ id: 'development', name: 'Development', tier: 'public', version: 1, seats: 3 }),
       expect.objectContaining({ id: 'theme-studio', name: 'Theme Studio', tier: 'public', version: 1, seats: 3 }),
+      supportCard,
     ])
     expect(ctx.desks.get('development').steps.map(step => step.id)).toEqual(['code', 'project', 'team', 'reach'])
     expect(() => ctx.desks.get('trading')).toThrow('This computer does not have that desk.')
     await ctx.fiber.dispose()
+  })
+
+  it('installs Support Triage in a plain folder for a person to review', async () => {
+    const dataDir = catalogueFolder()
+    const ctx = await core(dataDir)
+    const desk = ctx.desks.get(supportTriage.id)
+    const create = (folder: string) => ctx.desks.create({ deskId: supportTriage.id, orgId: ctx.orgs.active(), atTheWindow: true, answers: {
+      values: { folder, name: 'Synthetic support desk' },
+      seats: { triage: { create: { name: 'Triage agent', runtime: 'fake', instructions: desk.seats[0]?.instructions } } },
+      power: {},
+    } })
+    try {
+      const before = ctx.bots.list().length
+      await expect(create(repository())).rejects.toThrow('Choose a support folder outside a Git repository.')
+      untouched(ctx, before)
+      const { project, agents } = await create(plainFolder())
+      expect(project).toMatchObject({ review: 'person', desk: { id: supportTriage.id, version: supportTriage.version } })
+      expect(project.autoRun).not.toBe(true)
+      expect(ctx.projects.readyFolder(project.id)).toEqual({ path: project.folder })
+      expect(agents).toMatchObject([{ role: 'builder', instructions: expect.stringContaining('approved task summary') }])
+      await ctx.plugin(Chats, { dataDir })
+      await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
+      await ctx.runtimes.refresh('fake')
+      const item = ctx.projects.createTask({ projectId: project.id, name: 'Review an approved summary', agentId: agents[0]!.id,
+        prompt: 'The empty panel appeared after setup. Determine the likely next step.' })
+      await ctx.work.start(item.id)
+      await vi.waitFor(() => expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Review', supportDeliveries: [{ revision: 1, summary: 'ok' }] }), { timeout: 10_000 })
+      await ctx.work.sendBack(item.id, 'Clarify the next action.')
+      await vi.waitFor(() => expect(ctx.projects.task(item.id)).toMatchObject({
+        status: 'Review', supportDeliveries: [{ revision: 1, summary: 'ok' }, { revision: 2, summary: 'ok' }],
+      }), { timeout: 10_000 })
+      const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+      try {
+        await expect(api.handlers['tasks.approve']!(item.id, 1)).rejects.toThrow('The support delivery changed.')
+        const done = await api.handlers['tasks.approve']!(item.id, 2) as Awaited<ReturnType<typeof ctx.work.approve>>
+        expect(done.status).toBe('Done')
+        expect([done.worktree, done.branch, done.pr]).toEqual([undefined, undefined, undefined])
+        expect(existsSync(join(project.folder!, '.git'))).toBe(false)
+      } finally { api.dispose() }
+    } finally { await ctx.fiber.dispose() }
   })
 
   it('validates themes when the core serves a desk and when a client receives one', async () => {
@@ -250,7 +293,7 @@ it('runs the Social Video desk from a brief to network posts and a captioned exp
     ctx.effect(() => ctx.runtimes.add(runtime))
     await ctx.plugin(Chats, { dataDir })
     await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
-    expect((await ctx.desks.picker()).desks).toEqual([expect.objectContaining({ id: deskId, name: 'Social Video' })])
+    expect((await ctx.desks.picker()).desks).toEqual([expect.objectContaining({ id: deskId, name: 'Social Video' }), supportCard])
     const desk = await ctx.desks.chosenDesk(deskId)
     const { project } = await ctx.desks.create({ deskId, orgId: ctx.orgs.active(), atTheWindow: true,
       answers: {
@@ -372,7 +415,7 @@ describe('reading the PerkOS catalogue', () => {
     const call: Call = async <T>(name: string, ...args: unknown[]) => await windowApi.handlers[name]!(...args) as T
     const client = buildApi(call, () => () => {})
     try {
-      expect(await client.desks.picker()).toEqual({ desks: [deskCard(listing), { ...deskCard(empty), unavailable: 'No published release.' }] })
+      expect(await client.desks.picker()).toEqual({ desks: [deskCard(listing), { ...deskCard(empty), unavailable: 'No published release.' }, supportCard] })
       expect(journal).toHaveBeenCalledWith('warn', 'desks.rejected', { data: { id: invalid.id, reason: expect.stringContaining('repository') } })
       expect(fetcher.mock.calls.every(([url]) => !String(url).includes('/repos/Other/'))).toBe(true)
       await expect(client.desks.get(empty.id)).rejects.toThrow('No published release.')
@@ -473,7 +516,7 @@ esac
       ctx.effect(() => ctx.runtimes.add(runtime))
       await ctx.plugin(Chats, { dataDir })
       await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
-      expect((await ctx.desks.picker()).desks).toEqual([expect.objectContaining({ id: descriptor.id, name: descriptor.name })])
+      expect((await ctx.desks.picker()).desks).toEqual([expect.objectContaining({ id: descriptor.id, name: descriptor.name }), supportCard])
       const selector = descriptor.id
       expect(await ctx.desks.chosenDesk(selector)).toMatchObject({ release: { tag, commit }, pluginsLock: lock })
       const { project } = await ctx.desks.create({ deskId: selector, version: 1, orgId: ctx.orgs.active(), atTheWindow: true,
@@ -532,7 +575,7 @@ esac
     const ctx = await core(undefined, fetcher)
     const journal = vi.spyOn(ctx.log, 'write')
     try {
-      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(development)] })
+      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(development), supportCard] })
       expect(ctx.desks.get(development.id)).toEqual(development)
       expect(() => ctx.desks.get(invalid.id)).toThrow()
       expect(journal).toHaveBeenCalledWith('warn', 'desks.rejected', { data: { id: invalid.id, reason: expect.stringContaining('seats') } })
@@ -654,7 +697,7 @@ esac
     const ctx = await core(undefined, failedFetch)
     const journal = vi.spyOn(ctx.log, 'write')
     try {
-      expect(await ctx.desks.picker()).toEqual({ desks: snapshot.desks.map(desk => deskCard(readDesk(desk))), offlineSince: snapshot.readAt })
+      expect(await ctx.desks.picker()).toEqual({ desks: [...snapshot.desks.map(desk => deskCard(readDesk(desk))), supportCard], offlineSince: snapshot.readAt })
       expect(journal).toHaveBeenCalledWith('warn', 'desks.read_failed', { data: { reason: 'Offline' } })
       expect(journal).toHaveBeenCalledWith('info', 'desks.read', { data: { count: snapshot.desks.length, from: 'kept' } })
       expect((await make(ctx, answers(repository()))).project.desk?.descriptor).toEqual(development)
@@ -676,15 +719,15 @@ esac
     try {
       const legacy = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Existing project' })
       ctx.projects.setDesk(legacy.id, { id: development.id, name: development.name, version: development.version }, [])
-      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(first)] })
+      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(first), supportCard] })
       expect(ctx.desks.forProject(ctx.projects.project(legacy.id)?.desk)).toEqual(development)
       const { project } = await make(ctx, answers(repository()))
       active[0] = second
       clock.mockReturnValue(readAt + interval - 1)
-      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(first)] })
+      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(first), supportCard] })
       expect(fetcher).toHaveBeenCalledTimes(2)
       clock.mockReturnValue(readAt + interval)
-      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(second)] })
+      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(second), supportCard] })
       expect(ctx.projects.project(project.id)?.desk?.descriptor).toEqual(first)
       expect(ctx.desks.get(first.id, first.version)).toEqual(first)
     } finally {
@@ -694,7 +737,7 @@ esac
     const now = vi.spyOn(Date, 'now').mockReturnValue(readAt + 2 * interval)
     const restarted = await core(dataDir, failedFetch)
     try {
-      expect(await restarted.desks.picker()).toEqual({ desks: [deskCard(second)], offlineSince: readAt + interval })
+      expect(await restarted.desks.picker()).toEqual({ desks: [deskCard(second), supportCard], offlineSince: readAt + interval })
     } finally {
       await restarted.fiber.dispose()
       now.mockRestore()
@@ -723,7 +766,7 @@ esac
       clock.mockReturnValue(now + 600_000)
       await ctx.desks.picker()
       expect(fetcher).toHaveBeenCalledTimes(2)
-      await vi.waitFor(async () => expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(development)] }))
+      await vi.waitFor(async () => expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(development), supportCard] }))
     } finally {
       await ctx.fiber.dispose()
       clock.mockRestore()

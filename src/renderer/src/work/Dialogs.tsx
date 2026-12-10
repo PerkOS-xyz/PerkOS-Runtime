@@ -528,6 +528,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     )
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
+  const supportDelivery = task?.supportDeliveries?.at(-1)
   const mergeReuse = task?.mergeRequest?.mergeCheckReuse || task?.mergeCheckReuse
   const freshChecks = async () => {
     if (!task) return
@@ -611,8 +612,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {canApprove && note === undefined && (
                 <button type="button" className="primary" disabled={shipping} onClick={() => {
                   if (columns || task!.worktree !== undefined) setShipping(true)
-                  act(window.perkos.tasks.approve(task!.id).finally(() => setShipping(false)))
-                }}>{task!.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
+                  const approval = supportDelivery === undefined ? window.perkos.tasks.approve(task!.id)
+                    : window.perkos.tasks.approve(task!.id, supportDelivery.revision)
+                  act(approval.finally(() => setShipping(false)))
+                }}>{supportDelivery ? 'Accept delivery' : task!.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
               )}
               {merging !== undefined && needsGitHubMerge && note === undefined && (
                 <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>
@@ -741,7 +744,12 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {run === undefined && away === undefined && task?.result !== undefined && (
                 <div className="work-box">
                   <div className="work-head"><span>{task.status === 'Done' && !task.reviewClosed && !closedWithoutMerge ? 'The work, approved' : `${agent?.name ?? 'The agent'}'s work`}</span></div>
-                  <pre className="work-text">{task.result}</pre>
+                  {supportDelivery && <p className="field-hint">Delivery {supportDelivery.revision}</p>}
+                  <pre className="work-text">{supportDelivery?.summary ?? task.result}</pre>
+                  {task.supportDeliveries?.slice(0, -1).reverse().map(delivery => <details key={delivery.revision}>
+                    <summary>Delivery {delivery.revision}</summary>
+                    <pre className="work-text">{delivery.summary}</pre>
+                  </details>)}
                 </div>
               )}
 
@@ -815,7 +823,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 <button type="button" className="ghost" disabled={checkingFresh || shipping} onClick={() => void freshChecks()}>
                   {checkingFresh ? 'Running fresh checks…' : 'Run fresh checks'}
                 </button>}
-              {task !== undefined && <TaskChanges key={task.id} taskId={task.id} conflictFiles={task.conflictFiles} working={run !== undefined || away !== undefined || task.status === 'In progress'}
+              {task !== undefined && supportDelivery === undefined && <TaskChanges key={task.id} taskId={task.id} conflictFiles={task.conflictFiles} working={run !== undefined || away !== undefined || task.status === 'In progress'}
                 editBlocked={checkingFresh ? 'Wait for the fresh checks to finish.' : shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
                   : merging ? 'This task’s pull request is waiting to merge.'
                     : task.reviewAttempt ? 'This task is being reviewed.'

@@ -33,6 +33,7 @@ import { SeatToolScope, commandAllowed, executeSeatCommand, pluginArgv } from '.
 import type { BotRuntime } from '../../core/runtime'
 import type { Command } from '../../../shared/plugin-api'
 import type { PluginReviewAction, PluginReviews, VerifiedPluginPin } from '../../../shared/plugin-api'
+import { SUPPORT_TRIAGE_DESK_ID } from '../../../shared/support'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -295,6 +296,7 @@ export class Desks extends Service {
     if (release && desk.pluginsLock && this.plugins) await this.plugins.resolveLock(desk.pluginsLock)
     if (!this.ctx.orgs.has(input.orgId)) throw new Error('That business no longer exists.')
     const power = answers.power
+    const supportTriage = desk.id === SUPPORT_TRIAGE_DESK_ID
     if (desk.columns) {
       if (!input.atTheWindow) throw new Error('Create custom boards in PerkOS Runtime on this computer.')
       if (power['project.review'] === 'person' || power['project.mergeAfterApproval'] === true) {
@@ -309,6 +311,9 @@ export class Desks extends Service {
     // Everything that can refuse, before anything is made.
     const typed = answerFor(desk, answers, 'project.folder')
     const folder = typed === undefined ? undefined : checkFolderPath(typed)
+    if (supportTriage && folder !== undefined && (await gitStatus(folder)).repo) {
+      throw new Error('Choose a support folder outside a Git repository.')
+    }
     for (const seat of desk.seats) {
       const answer = answers.seats[seat.id]
       if (answer === undefined) continue
@@ -345,7 +350,8 @@ export class Desks extends Service {
       }
       if (power['project.access'] === 'full') this.ctx.projects.setAccess(project.id, 'full')
       if (power['project.allow'] !== undefined && power['project.allow'].length > 0) this.ctx.projects.setAllowed(project.id, power['project.allow'])
-      if (input.atTheWindow && power['project.review'] !== undefined) this.ctx.projects.setReview(project.id, power['project.review'])
+      if (supportTriage) this.ctx.projects.setReview(project.id, 'person')
+      else if (input.atTheWindow && power['project.review'] !== undefined) this.ctx.projects.setReview(project.id, power['project.review'])
       const merger = power['project.merger']
       if (merger !== undefined && merger !== null) {
         const seat = team.find(each => each.seat === merger.seat)
@@ -355,7 +361,7 @@ export class Desks extends Service {
       if (power['project.selfRepair'] === false) this.ctx.projects.setSelfRepair(project.id, false)
       this.ctx.projects.setDesk(project.id, { id: desk.id, version: desk.version, name: desk.name, descriptor: desk }, team)
       // Last: a board that runs on its own starts as soon as it has work.
-      return { project: this.ctx.projects.initializeTaskRouting(project.id, power['project.autoRun'], input.atTheWindow), agents: made }
+      return { project: this.ctx.projects.initializeTaskRouting(project.id, supportTriage ? false : power['project.autoRun'], input.atTheWindow), agents: made }
     } catch (error) {
       // Nothing is left half made: the project and the agents made for it go.
       for (const bot of made) this.ctx.bots.remove(bot.id)

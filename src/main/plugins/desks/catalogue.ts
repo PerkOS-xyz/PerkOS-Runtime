@@ -4,6 +4,7 @@ import { readJson, writeJson } from '../../core/store'
 import { CATALOGUE_INTERVAL, DeskRateLimit, readPublicCatalogue, reasonOf, record } from './catalogue-api'
 import { latestDeskRelease, readDeskRelease } from './releases'
 import snapshot from './public-snapshot.json'
+import supportTriage from '../../../../docs/desks/support-triage.json'
 
 type DeskEvent = 'desks.read' | 'desks.read_failed' | 'desks.rejected'
 
@@ -15,6 +16,7 @@ interface SavedCatalogue {
 }
 
 const NO_RELEASE = 'No published release.'
+const BUILT_IN_SUPPORT = readDesk(supportTriage)
 
 export class DeskCatalogue {
   private saved: SavedCatalogue
@@ -62,10 +64,11 @@ export class DeskCatalogue {
   }
 
   desks(): Desk[] {
-    return this.saved.desks
+    return [...this.saved.desks.filter(desk => desk.id !== BUILT_IN_SUPPORT.id), BUILT_IN_SUPPORT]
   }
 
   version(id: string, version: number): Desk | undefined {
+    if (id === BUILT_IN_SUPPORT.id) return version === BUILT_IN_SUPPORT.version ? BUILT_IN_SUPPORT : undefined
     return this.saved.desks.find(desk => desk.id === id && desk.version === version)
       ?? this.saved.previous.find(desk => desk.id === id && desk.version === version)
   }
@@ -74,7 +77,7 @@ export class DeskCatalogue {
     // Once a request has failed, retry in the background while the kept desks stay usable.
     const refresh = this.refresh()
     if (!this.failed) await refresh
-    const desks = await Promise.all(this.saved.desks.map(async desk => {
+    const desks = await Promise.all(this.desks().map(async desk => {
       const card = deskCard(desk)
       if (!desk.repository) return card
       try {

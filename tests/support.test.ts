@@ -14,7 +14,9 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { RemoteAccess } from '../src/main/remote'
 import { PERKOS_API } from '../src/shared/perkos-addresses'
-import { supportGuide, type SupportDraft } from '../src/shared/support'
+import { SUPPORT_TRIAGE_ACCEPTANCE, supportGuide, type SupportDraft } from '../src/shared/support'
+import { readDesk } from '../src/shared/desks'
+import supportTriage from '../docs/desks/support-triage.json'
 import { freePort } from './free-port'
 import { sharedData } from './shared-data'
 
@@ -214,4 +216,18 @@ it('shows workers only approved summaries and links an idempotent task on the as
     foreign.dispose()
     coordinator.dispose()
   }
+})
+
+it('gives the support desk triage criteria while keeping the handoff summary intact', async () => {
+  const descriptor = readDesk(supportTriage)
+  ctx.projects.setDesk(projectId, { id: descriptor.id, version: descriptor.version, name: descriptor.name, descriptor }, [])
+  const coordinator = createApi(ctx, { ...host, local: false, scope: 'coordinate', deviceId: 'worker', workProjectId: projectId })
+  try {
+    await expect(coordinator.handlers['support.createTask']!(handoffId, worker)).rejects.toThrow()
+    await expect(coordinator.handlers['support.createTask']!(handoffId, worker)).resolves.toMatchObject({ id: handoffId, projectId })
+    expect(ctx.projects.board(projectId)).toMatchObject([{
+      name: 'Investigate blank panel', prompt: 'Check the panel initialization.', acceptance: SUPPORT_TRIAGE_ACCEPTANCE, status: 'Backlog',
+    }])
+    expect(JSON.stringify(ctx.projects.board(projectId))).not.toContain(draft.description)
+  } finally { coordinator.dispose() }
 })
