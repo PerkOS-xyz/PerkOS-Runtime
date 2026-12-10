@@ -1285,7 +1285,7 @@ export class SparkyDesk extends Service {
         if (builders) {
           const current = await this.currentPeers(peers, asking)
           signal.throwIfAborted()
-          content = await this.liveBuilderAnswer(this.projectOf(projectId), current, asking)
+          content = await this.liveBuilderAnswer(this.projectOf(projectId), current, asking, text)
           signal.throwIfAborted()
         }
         const update = builders || aboutRuntime.test(text) ? this.localUpdate() : undefined
@@ -1694,7 +1694,7 @@ export class SparkyDesk extends Service {
     return notices.length === 0 ? '' : ' ' + notices.join(' ')
   }
 
-  private async liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>, asking: Asking | null): Promise<string> {
+  private async liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>, asking: Asking | null, question: string): Promise<string> {
     const now = Date.now()
     const capacity: BuilderIdleComputer[] = []
     const available = this.liveBuilders(project, peers, now)
@@ -1721,7 +1721,8 @@ export class SparkyDesk extends Service {
     const idle = this.builderIdle(project, capacity)
     if (idle !== undefined) lines.push(builderIdleText(idle))
     const board = this.ctx.projects.board(project.id)
-    const taskWaits = board.flatMap(task => {
+    const named = namedTasks(board, question)
+    const taskWaits = (named.length === 0 ? board : named).flatMap(task => {
       if (task.status !== 'Backlog' && task.status !== 'In progress') return []
       const routingWait = task.rebalanceNotice?.split('\n').at(-1)
       const wait = routingWait !== undefined && isRouterWait(routingWait) ? routingWait : task.waitNotice
