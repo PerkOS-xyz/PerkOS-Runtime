@@ -66,6 +66,7 @@ class BuiltinRuntime implements BotRuntime {
   /** The last download that did not finish: which model, what to say, and whether the person stopped it. */
   private failure: { model: LocalModel; text: string; paused: boolean } | undefined
   private shown = 0
+  private visionDownload: AbortController | undefined
 
   constructor(
     private readonly engine: BuiltinEngine,
@@ -164,7 +165,12 @@ class BuiltinRuntime implements BotRuntime {
         ...contextPlan(computer.memory, profile),
         pending: running !== undefined && running.profile !== profile,
       },
-      busy: this.install !== undefined,
+      busy: this.install !== undefined || this.visionDownload !== undefined,
+      ...(current !== undefined && this.engine.installed(current) && this.engine.supportsVision(current) ? {
+        vision: this.visionDownload !== undefined ? 'downloading' as const
+          : !this.engine.visionInstalled(current) ? 'missing' as const
+          : running?.model.id === current.id && running.vision !== true ? 'next-start' as const : 'ready' as const,
+      } : {}),
       sections,
       models: blocked === undefined ? models : [],
     }
@@ -257,7 +263,28 @@ class BuiltinRuntime implements BotRuntime {
       this.onChange()
       return
     }
+    if (verb === 'vision' && id === 'cancel') {
+      this.visionDownload?.abort()
+      return
+    }
+    if (verb === 'vision' && id === 'install') {
+      if (current === undefined || !this.engine.supportsVision(current)) throw new Error('This model does not support local vision.')
+      if (this.install !== undefined || this.visionDownload !== undefined) throw new Error('Wait for the active download to finish.')
+      const download = new AbortController()
+      this.visionDownload = download
+      this.onChange()
+      try {
+        await this.engine.installVision(current, download.signal)
+      } catch (error) {
+        if (!download.signal.aborted) throw error
+      } finally {
+        this.visionDownload = undefined
+        this.onChange()
+      }
+      return
+    }
     if (verb === 'install') {
+      if (this.visionDownload !== undefined) throw new Error('Wait for vision support to finish downloading.')
       const model = id === undefined ? current : runnable.find(each => each.id === id && fitsDisk(each, computer.freeDisk, computer.have?.[each.id]))
       if (model === undefined || !visible.includes(model)) throw new Error('That model is not offered for this computer.')
       return this.download(model)
@@ -337,6 +364,31 @@ class BuiltinRuntime implements BotRuntime {
     return { id: this.id, routeClass: this.routeClass, label: model.label, baseURL: server.baseURL, apiKey: server.apiKey, model: model.id, contextWindow: server.context, maxTokens: 8192 }
   }
 
+  async inspectImage(requested: string, png: Uint8Array, prompt: string, signal: AbortSignal): Promise<string> {
+    const model = this.ready(requested)
+    if (!this.engine.visionInstalled(model)) throw new Error('Download vision support in Settings → Models first.')
+    const server = await this.engine.start(model)
+    this.onChange()
+    if (server.vision !== true) throw new Error('Vision is ready for the next start. Use Free memory in Settings → Models when the model is idle.')
+    const response = await fetch(`${server.baseURL}/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${server.apiKey}` },
+      body: JSON.stringify({
+        model: model.id, messages: [{ role: 'user', content: [
+          { type: 'image_url', image_url: { url: `data:image/png;base64,${Buffer.from(png).toString('base64')}` } },
+          { type: 'text', text: prompt },
+        ] }],
+        max_tokens: 768, chat_template_kwargs: { enable_thinking: false },
+      }), signal,
+    })
+    if (!response.ok) throw new Error(`PerkOS Local could not inspect the image (HTTP ${response.status}).`)
+    const reply: unknown = await response.json()
+    const choices = field(reply, 'choices')
+    const answer = Array.isArray(choices) ? field(field(choices[0], 'message'), 'content') : undefined
+    if (typeof answer !== 'string' || answer.trim() === '') throw new Error('PerkOS Local returned an empty image description.')
+    return answer.trim()
+  }
+
   async *chat(request: RuntimeChatRequest): AsyncGenerator<RuntimeChunk> {
     const model = this.ready(request.model)
     if (this.engine.running()?.model.id !== model.id) yield { type: 'status', text: `Starting ${model.label} on this computer…` }
@@ -407,5 +459,8 @@ export function apply(ctx: Context, config: Config): void {
     void ctx.runtimes.refresh()
   })
   ctx.effect(() => ctx.runtimes.add(runtime))
-  ctx.effect(() => () => engine.close())
+  ctx.effect(() => async () => {
+    await runtime.act('vision:cancel')
+    await engine.close()
+  })
 }

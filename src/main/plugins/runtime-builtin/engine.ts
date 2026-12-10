@@ -22,7 +22,7 @@ import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { downloadVerified, type DownloadProgress } from '../../core/download'
 import { readJson, writeJson } from '../../core/store'
-import { LOCAL_MODELS, type LocalModel } from './catalog'
+import { LOCAL_MODELS, SMALLEST_MODEL, type LocalModel } from './catalog'
 import { serverProcesses, type ServerProcesses } from './server-processes'
 
 import type { LocalMemoryProfile } from '../../../shared/contract'
@@ -30,6 +30,11 @@ import type { LocalMemoryProfile } from '../../../shared/contract'
 const ENGINE_BUILD = 'b11671'
 const ENGINE_RELEASE = `https://github.com/ggml-org/llama.cpp/releases/download/${ENGINE_BUILD}`
 const SERVER_BINARY = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'
+const visionProjector = {
+  file: 'Qwen3.5-4B-mmproj-F16.gguf', bytes: 672423616,
+  url: 'https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/e87f176479d0855a907a41277aca2f8ee7a09523/mmproj-F16.gguf',
+  sha256: 'cd88edcf8d031894960bb0c9c5b9b7e1fea6ebee02b9f7ce925a00d12891f864',
+}
 const activeEngines = new Set<BuiltinEngine>()
 let shuttingDown = false
 
@@ -55,6 +60,7 @@ export interface LocalServer {
   context: number
   profile: LocalMemoryProfile
   model: LocalModel
+  vision?: boolean
 }
 
 const GIB = 1024 ** 3
@@ -111,6 +117,21 @@ export class BuiltinEngine {
 
   private modelPath(model: LocalModel): string {
     return join(this.root, 'models', model.file)
+  }
+
+  supportsVision(model: LocalModel): boolean {
+    return model.id === SMALLEST_MODEL.id && process.platform === 'darwin' && process.arch === 'arm64' && totalmem() >= 16 * GIB
+  }
+
+  private get projector(): string { return join(this.root, 'models', visionProjector.file) }
+
+  visionInstalled(model: LocalModel): boolean {
+    return this.supportsVision(model) && statSync(this.projector, { throwIfNoEntry: false })?.size === visionProjector.bytes
+  }
+
+  async installVision(model: LocalModel, signal: AbortSignal): Promise<void> {
+    if (!this.installed(model) || !this.supportsVision(model)) throw new Error('Choose an installed model that supports local vision.')
+    await downloadVerified(visionProjector, this.projector, undefined, signal)
   }
 
   private binary(): string | undefined {
@@ -239,6 +260,7 @@ export class BuiltinEngine {
     const apiKey = `local-${randomBytes(24).toString('hex')}`
     const profile = this.profile
     const { slots, context } = contextPlan(totalmem(), profile)
+    const vision = this.visionInstalled(model)
     const logFile = join(this.root, 'logs', 'llama-server.log')
     mkdirSync(dirname(logFile), { recursive: true })
     const log = openSync(logFile, 'w')
@@ -246,6 +268,7 @@ export class BuiltinEngine {
     try {
       child = launchCli('builtin', 'serve', () => spawn(binary, [
         '-m', this.modelPath(model),
+        ...(vision ? ['--mmproj', this.projector] : []),
         '--alias', model.id,
         '--host', '127.0.0.1',
         '--port', String(port),
@@ -293,6 +316,7 @@ export class BuiltinEngine {
       const health = await fetch(`http://127.0.0.1:${port}/health`).catch(() => undefined)
       if (health?.ok === true && this.child?.process === child && !child.killed) {
         this.server = { baseURL: `http://127.0.0.1:${port}/v1`, apiKey, context, profile, model }
+        if (vision) this.server.vision = true
         return this.server
       }
       await Promise.race([sleep(400), ended])
