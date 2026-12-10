@@ -151,6 +151,51 @@ function setup(ctx: Context, checkout = true): { scout: string; task: (name: str
   return { scout: scout.id, task: (name, prompt = '') => ctx.projects.createTask({ projectId: project.id, name, prompt, agentId: scout.id }) }
 }
 
+it.each([false, true])('attaches browser screenshots to Review and detects a stale fix (%s)', async changedAfterCheck => {
+  const ctx = await core()
+  try {
+    await ctx.plugin(Engine, { dataDir })
+    vi.spyOn(ctx.engine, 'serves').mockReturnValue(true)
+    const task = setup(ctx).task('Fix the greeting on the page')
+    const png = (color: number) => {
+      const data = Buffer.alloc(25)
+      Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex').copy(data)
+      data[24] = color
+      return data
+    }
+    vi.spyOn(ctx.engine, 'turn').mockImplementation(async turn => {
+      if (typeof turn.preview !== 'object') throw new Error('The build did not receive the browser evidence collector.')
+      const page = join(turn.folder, 'index.html')
+      const evidence = turn.preview
+      const check = { action: 'check', selector: '#greeting', expected: 'Hello' } as const
+      const initial = await evidence.tree()
+      expect(() => evidence.record({ ...check, phase: 'before' },
+        { path: '/index.html', tree: 'changed', matches: false, png: png(0) })).toThrow('original worktree')
+      evidence.record({ ...check, phase: 'before' }, { path: '/index.html', tree: initial, matches: false, png: png(0) })
+      writeFileSync(page, '<main id="greeting">Hello</main>')
+      const fixed = await evidence.tree()
+      expect(() => evidence.record({ ...check, expected: 'Different', phase: 'after' },
+        { path: '/index.html', tree: fixed, matches: true, png: png(1) })).toThrow('same page, selector and expected text')
+      evidence.record(evidence.afterCheck(), { path: '/index.html', tree: fixed, matches: true, png: png(1) })
+      if (changedAfterCheck) writeFileSync(page, '<main id="greeting">Goodbye</main>')
+      turn.onText('Updated the greeting.')
+      return { outcome: { kind: 'completed' }, tools: [] }
+    })
+    ctx.work.start(task.id)
+    await until(() => ctx.projects.task(task.id)?.status === 'Review')
+    const captures = ctx.projects.task(task.id)?.proof?.filter(line => line.label.startsWith('Browser')) ?? []
+    expect(captures).toHaveLength(2)
+    expect(captures[0]).toMatchObject({ label: 'Browser before fix', status: 'passed' })
+    expect(captures[1]).toMatchObject({ label: 'Browser after fix', status: changedAfterCheck ? 'failed' : 'passed' })
+    expect(captures[1]?.tree === undefined).toBe(changedAfterCheck)
+    expect(captures[0]?.image?.id).not.toBe(captures[1]?.image?.id)
+    expect(readFileSync(join(dataDir, 'proof-images', captures[0]!.image!.name))).toEqual(png(0))
+    expect(readFileSync(join(dataDir, 'proof-images', captures[1]!.image!.name))).toEqual(png(1))
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 describe('knowledge placeholder writes', () => {
   const contact = 'quasar-contact@example.test'
   const token = '[EMAIL_1]'

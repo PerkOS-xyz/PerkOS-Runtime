@@ -668,6 +668,19 @@ export async function hasShotScript(folder: string): Promise<boolean> {
   return typeof (await shotScripts(folder))?.shot === 'string'
 }
 
+export async function storeProofImage(dataDir: string, png: Buffer): Promise<NonNullable<TaskProof['image']>> {
+  if (png.length > 8 * 1024 * 1024) throw new Error('Proof PNG exceeds 8 MiB')
+  if (png.length < 24 || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' || png.toString('ascii', 12, 16) !== 'IHDR') throw new Error('Invalid proof PNG')
+  const width = png.readUInt32BE(16), height = png.readUInt32BE(20)
+  if (!width || !height || width > 8192 || height > 8192) throw new Error('Invalid proof image dimensions')
+  const id = createHash('sha256').update(png).digest('hex')
+  const name = `${id}.png`
+  await mkdir(join(dataDir, 'proof-images'), { recursive: true })
+  try { await writeFile(join(dataDir, 'proof-images', name), png, { flag: 'wx' }) }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+  return { id, name, width, height }
+}
+
 /** Freeze explicit PNGs locally. Validation is shared with the earlier attachment reader. */
 export async function readProofImages(folder: string, names: string[], dataDir: string): Promise<TaskProof[]> {
   if (names.length > 8) throw new Error('At most 8 proof images are allowed')
@@ -683,14 +696,8 @@ export async function readProofImages(folder: string, names: string[], dataDir: 
       total += (await stat(path)).size
       if (total > 8 * 1024 * 1024) throw new Error('Proof PNGs exceed 8 MiB')
       const png = await readFile(path)
-      if (png.length < 24 || png.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a' || png.toString('ascii', 12, 16) !== 'IHDR') throw new Error('Invalid proof PNG')
-      const width = png.readUInt32BE(16), height = png.readUInt32BE(20)
-      if (!width || !height || width > 8192 || height > 8192) throw new Error('Invalid proof image dimensions')
-      const id = createHash('sha256').update(png).digest('hex')
-      await mkdir(join(dataDir, 'proof-images'), { recursive: true })
-      try { await writeFile(join(dataDir, 'proof-images', `${id}.png`), png, { flag: 'wx' }) }
-      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
-      proof.push({ status: 'passed', label: name, at: Date.now(), image: { name: `${id}.png`, width, height, id } })
+      const image = await storeProofImage(dataDir, png)
+      proof.push({ status: 'passed', label: name, at: Date.now(), image })
     } catch (error) {
       proof.push({ status: 'failed', label: name, note: String(error), at: Date.now() })
     }

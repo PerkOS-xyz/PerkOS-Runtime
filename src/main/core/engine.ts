@@ -15,7 +15,7 @@ import { connectionDrop } from '../../shared/runtime-exits'
 import { type Access, PerkOSAgentEngine, type TurnOutcome } from '../engine/agent-engine'
 import { describeTool, shortOutput, toolFailed } from '../engine/tools'
 import type { BotRuntime, EngineRoute } from './runtime'
-import { projectBrowserTool, type ProjectBrowserFactory } from './project-browser'
+import { projectBrowserTool, type BrowserEvidence, type ProjectBrowserFactory } from './project-browser'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -38,7 +38,7 @@ export interface EngineTurn {
   model: string
   /** The initial route, when the chat used it to decide its prompt permissions. */
   route?: EngineRoute
-  preview?: true
+  preview?: true | BrowserEvidence
   /** Global note policy that must match before an own-chat session can continue. */
   knowledgePolicy?: string
   effort?: string
@@ -170,13 +170,18 @@ export class Engine extends Service {
       let produced = false
       const answering = route
       turn.onIdentity?.(answering.model, answering.effort)
-      const preview = browserFactory?.(turn.folder)
+      const evidence = typeof turn.preview === 'object' ? turn.preview : undefined
+      const preview = evidence === undefined ? browserFactory?.(turn.folder) : browserFactory?.(turn.folder, evidence)
+      const closePreview = (): void => preview?.close()
+      if (preview !== undefined) turn.signal.addEventListener('abort', closePreview, { once: true })
       outcome = await kernel.turn(agent, {
-        projectPreview: preview === undefined ? undefined : projectBrowserTool(preview, turn.signal),
+        projectPreview: preview === undefined ? undefined : projectBrowserTool(preview, turn.signal, evidence),
         route: answering,
         commands: turn.seatTools?.commands,
         access: turn.access,
-        persona: turn.persona,
+        persona: preview !== undefined && evidence !== undefined
+          ? turn.persona + '\n\nFor a visual fix, gather browser evidence before editing any project files. Then edit, reopen the page, and repeat the browser check.'
+          : turn.persona,
         sessionPersona: turn.sessionPersona,
         text,
         sessionText,
@@ -214,7 +219,10 @@ export class Engine extends Service {
           }
         },
         ask: async request => this.ask(request, turn),
-      }).finally(() => preview?.close())
+      }).finally(() => {
+        turn.signal.removeEventListener('abort', closePreview)
+        closePreview()
+      })
       // A provider that failed before answering rests, and the turn moves to the next one.
       if (outcome.kind !== 'error' || produced || attempt >= 2 || turn.signal.aborted || runtime.cool === undefined || !retryable(outcome)) break
       if (turn.retryConnectionDrops && connectionDrop(outcome.message) !== undefined) break
