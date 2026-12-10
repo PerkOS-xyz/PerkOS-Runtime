@@ -519,11 +519,13 @@ function remoteOf(host: ApiHost): RemoteAccess {
 }
 
 class TaskOwnerRefusal extends Error {
-  constructor(readonly reason: 'unreachable' | 'owner-required' | 'sync-required', message: string) { super(message) }
+  constructor(readonly reason: 'offline' | 'unreachable' | 'owner-required' | 'sync-required', message: string) { super(message) }
 }
 
 function remoteDiffFailure(error: unknown, computer: string): Pick<TaskDiff, 'reason' | 'message'> {
   if (error instanceof TaskOwnerRefusal) {
+    if (error.reason === 'offline') return { reason: 'unreachable',
+      message: `${computer} is offline. Refresh the changes when it reconnects.` }
     if (error.reason === 'sync-required') return { reason: error.reason,
       message: `The project board did not synchronize with ${computer} over this link. Open the changes on that computer or check what the link shares.` }
     return { reason: error.reason, message: error.message }
@@ -781,7 +783,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     if (node === undefined || host.peer !== undefined) return refuse(node === undefined ? 'unreachable' : 'owner-required',
       `${name} does this task. Do it from ${name}, or from the computer linked to it.`)
     if (method === 'tasks.sendBack') return ctx.nodes.call(node.id, method, [taskId, ...args], through(), { requestId, projectId: task.projectId })
-    if (node.state !== 'online') return refuse('unreachable', `${name} is offline. Its agent can take the task once it is back.`)
+    if (node.state !== 'online') return refuse('offline', `${name} is offline. Its agent can take the task once it is back.`)
     const sync = ctx.get('oplogSync')
     if (sync !== undefined && (await sync.sync(node.id, [projectScope(task.projectId)])).length === 0) {
       return refuse('sync-required', `${name} does not work on this project yet. Add the project there first.`)
