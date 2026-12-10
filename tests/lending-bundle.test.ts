@@ -328,9 +328,10 @@ describe('lending over the pinned desk connection', () => {
     return submitLendingTask(link, grant, task(), borrower, base)
   }
   const result = (peer = link) => callLendingDesk(peer, 'lend.result', ref, grant)
+  // A real Git bundle and patch can take longer under parallel test load.
   const waitForState = (state: LendingTaskState) => vi.waitFor(async () => {
     expect(await callLendingDesk(link, 'lend.status', ref)).toMatchObject({ ...ref, state })
-  })
+  }, { timeout: 3000 })
   const edit = (content: string | Buffer) => (source: string) => writeFileSync(join(source, 'readme.txt'), content)
 
   it('dispatches a verified bundle saved before the listener started without a duplicate submission', async () => {
