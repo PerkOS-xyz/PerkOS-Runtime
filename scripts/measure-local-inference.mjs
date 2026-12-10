@@ -71,7 +71,8 @@ async function measure(url, headers, model, prompt, expected) {
     method: 'POST', redirect: 'error', headers, signal: AbortSignal.timeout(45_000),
     body: JSON.stringify({
       model, messages: [{ role: 'user', content: prompt }], temperature: 0, max_tokens: 96,
-      stream: true, stream_options: { include_usage: true }, chat_template_kwargs: { enable_thinking: false },
+      stream: true, stream_options: { include_usage: true },
+      reasoning_effort: 'none', chat_template_kwargs: { enable_thinking: false },
     }),
   })
   if (!response.ok || !response.body) throw new Error(`The local endpoint returned HTTP ${response.status}.`)
