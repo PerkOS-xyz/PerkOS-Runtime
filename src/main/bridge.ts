@@ -17,6 +17,7 @@ import { forwardEvents } from './events'
 import { showNotice } from './notify'
 import type { RemoteAccess } from './remote'
 import { agentLaunch } from './agent-launch'
+import { ArtifactPreview } from './artifact-preview'
 
 export const EVENT_CHANNEL = 'perkos:event'
 
@@ -32,6 +33,7 @@ export const EVENT_CHANNEL = 'perkos:event'
 export function connectBridge(ctx: Context, window: BrowserWindow, remote?: RemoteAccess, windows?: AppWindows, openWindow?: (projectId: string) => void): () => void {
   const callerWindow = new AsyncLocalStorage<BrowserWindow>()
   const dialogWindow = (): BrowserWindow => callerWindow.getStore() ?? window
+  let preview: ArtifactPreview | undefined
   const api = createApi(ctx, {
     local: true,
     confirmUpdateRelease: async (release, computers) => (await dialog.showMessageBox(dialogWindow(), {
@@ -123,6 +125,13 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const handlers: Record<string, Handler> = {
     ...api.handlers,
     'nodes.watchLoad': load?.watch ?? (() => false),
+    'chats.preview': async botId => {
+      if (typeof botId !== 'string' || ctx.bots.get(botId) === undefined) throw new Error('Choose an agent.')
+      const folder = ctx.chats.folder(botId)
+      if (folder === undefined) throw new Error('Choose a work folder first.')
+      preview ??= new ArtifactPreview()
+      await preview.open(dialogWindow(), folder)
+    },
     'mcp.copyInvitation': (client, permission, projectId) => {
       if (remote === undefined) throw new Error('The desktop app could not create an invitation.')
       if (typeof client !== 'string' || !Object.hasOwn(agentClients, client)) throw new Error('Choose an MCP client.')
@@ -138,7 +147,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
-      if (name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('support.') || linkDecisions.has(name)) {
+      if (name === 'chats.preview' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('support.') || linkDecisions.has(name)) {
         const ownsSender = windows === undefined
           ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
           : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)
@@ -155,6 +164,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     window.once('closed', load.dispose)
   }
   return () => {
+    preview?.close()
     load?.dispose()
     for (const name of Object.keys(handlers)) ipcMain.removeHandler(`perkos:${name}`)
     // Terminals belong to the window that opened them.

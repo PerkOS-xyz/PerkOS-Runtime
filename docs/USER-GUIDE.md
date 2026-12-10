@@ -45,6 +45,8 @@ A seat describes the work an agent does. Builders implement changes and provide 
 
 For a chat with a working folder, **Ask first** limits work to that folder and asks you before expanding access. Give broader access only when the work requires it. Board work has its own task folder, allowed file scope and project permissions. Review an access request in context before accepting it.
 
+In the desktop agent chat, choose **Preview** after setting a work folder. Pick an HTML file inside that folder. PerkOS opens the page with its local styles and scripts in a separate window. Close the preview when you finish.
+
 When a model is unavailable, open **Settings → Models** and read the state shown by its runtime. Sign in with the runtime's own sign-in flow or choose another ready runtime.
 
 ## Sparky and decisions
