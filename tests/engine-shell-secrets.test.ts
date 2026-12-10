@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import LocalSubprocessRuntime from '@deepseek-ai/dsh-subprocess-local'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { DshKernel } from '../src/main/engine/dsh'
+import { PerkOSAgentEngine } from '../src/main/engine/agent-engine'
 import { heldEnvironment, heldSubprocess } from '../src/main/engine/held-subprocess'
 
 let dir: string
@@ -99,14 +99,14 @@ it('gives a terminal the same: the secrets are not there, not set and empty', as
 })
 
 it('is the service the engine really starts with, with an empty folder of its own for GitHub', async () => {
-  const kernel = await DshKernel.start(dir)
+  const kernel = await PerkOSAgentEngine.start(dir)
   try {
     const none = join(dir, 'engine', 'no-github')
     expect(await shown(kernel.ctx.get('subprocess') as unknown as LocalSubprocessRuntime)).toBe(`none|none|none|perkos-agent-has-no-github-access|none|${none}|vi|none|none|none`)
     expect(readdirSync(none)).toEqual([])
   } finally { await kernel.dispose() }
   // The app starts again on the same data: the folder is already there.
-  const again = await DshKernel.start(dir)
+  const again = await PerkOSAgentEngine.start(dir)
   try {
     expect(await shown(again.ctx.get('subprocess') as unknown as LocalSubprocessRuntime)).toContain('perkos-agent-has-no-github-access')
   } finally { await again.dispose() }

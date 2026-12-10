@@ -2,13 +2,13 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { DshKernel } from '../src/main/engine/dsh'
+import { PerkOSAgentEngine } from '../src/main/engine/agent-engine'
 import { Engine } from '../src/main/core/engine'
 
 describe('engine task notes', () => {
   it('sends a user message through the kernel steer entry point', () => {
     const agent = { steer: vi.fn() }
-    DshKernel.prototype.steer.call({} as DshKernel, agent as never, 'Change the title')
+    PerkOSAgentEngine.prototype.steer.call({} as PerkOSAgentEngine, agent as never, 'Change the title')
     expect(agent.steer).toHaveBeenCalledWith(expect.objectContaining({
       content: [{ type: 'text', text: 'Change the title' }],
     }))
@@ -31,7 +31,7 @@ describe('engine task notes', () => {
 
 it('reads a mid-turn note at the next real kernel step', async () => {
   const folder = mkdtempSync(join(tmpdir(), 'perkos-steer-'))
-  const kernel = await DshKernel.start(folder)
+  const kernel = await PerkOSAgentEngine.start(folder)
   const route = { id: 'notes-test', label: 'Notes test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
   let entered!: () => void
   const started = new Promise<void>(resolve => { entered = resolve })
