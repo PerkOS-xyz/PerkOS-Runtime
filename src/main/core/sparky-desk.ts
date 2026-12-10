@@ -39,7 +39,7 @@ import { activeMergeStalls, mergeStallForBoard } from '../merge-stall'
 import { builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { pullLabel, taskLabel, waitingFor } from '../../shared/tasks'
 import { reviewHoldNotice } from '../../shared/review-limit'
-import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, readyToRoute, reportedBuildAccessNotice, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterOverview, type RouterStatus } from '../../shared/routing'
+import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, isRouterWait, readyToRoute, reportedBuildAccessNotice, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterOverview, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
 import { updateOutputTail } from './auto-update'
 import { projectScope, TASK } from './board'
@@ -279,7 +279,7 @@ function taskContext(project: Project, board: readonly Task[], named: readonly T
       ...record(task), prompt: task.prompt, acceptance: task.acceptance ?? '',
       files: task.files,
       pinned: task.pin === undefined ? undefined : true,
-      error: task.error?.slice(0, 600), waitNotice: task.waitNotice?.slice(0, 600),
+      error: task.error?.slice(0, 600), waitNotice: task.waitNotice?.slice(0, 600), routingNotice: task.rebalanceNotice?.slice(0, 600),
       waits: waits(task), outsideWaits: outsideWaits(task),
     })
     if (full.length + 1 > remaining) return JSON.stringify({ ...record(task), details: '[shortened]' })
@@ -1259,6 +1259,7 @@ export class SparkyDesk extends Service {
       return message
     }
     const wantsBuilders = builderQuestion.test(text) || whyBuildsWait.test(text)
+      || /\bpor qu[eé]\s+(?=.*\b(?:tareas?|tasks?)\b).*\b(?:esperan?|detenidas?|bloqueadas?)\b/i.test(text)
     const wantsDashboard = dashboardRequested.test(text)
     const wantsGeneralStatus = generalStatus.test(text.trim())
     const wantsStatus = statusInWords.some(pattern => pattern.test(text.trim()))
@@ -1284,7 +1285,7 @@ export class SparkyDesk extends Service {
         if (builders) {
           const current = await this.currentPeers(peers, asking)
           signal.throwIfAborted()
-          content = await this.liveBuilderAnswer(this.projectOf(projectId), current, asking)
+          content = await this.liveBuilderAnswer(this.projectOf(projectId), current, asking, text)
           signal.throwIfAborted()
         }
         const update = builders || aboutRuntime.test(text) ? this.localUpdate() : undefined
@@ -1693,7 +1694,7 @@ export class SparkyDesk extends Service {
     return notices.length === 0 ? '' : ' ' + notices.join(' ')
   }
 
-  private async liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>, asking: Asking | null): Promise<string> {
+  private async liveBuilderAnswer(project: Project, peers: ReadonlyMap<string, PeerStatus>, asking: Asking | null, question: string): Promise<string> {
     const now = Date.now()
     const capacity: BuilderIdleComputer[] = []
     const available = this.liveBuilders(project, peers, now)
@@ -1720,6 +1721,14 @@ export class SparkyDesk extends Service {
     const idle = this.builderIdle(project, capacity)
     if (idle !== undefined) lines.push(builderIdleText(idle))
     const board = this.ctx.projects.board(project.id)
+    const named = namedTasks(board, question)
+    const taskWaits = (named.length === 0 ? board : named).flatMap(task => {
+      if (task.status !== 'Backlog' && task.status !== 'In progress') return []
+      const routingWait = task.rebalanceNotice?.split('\n').at(-1)
+      const wait = routingWait !== undefined && isRouterWait(routingWait) ? routingWait : task.waitNotice
+      return wait === undefined ? [] : [`${taskLabel(task)}. ${wait}`]
+    })
+    lines.push(...taskWaits.slice(0, 20))
     const waiting = readyToRoute(board).filter(task =>
       available.some(({ node, builders, freeOnTrial }) => node.id !== task.ownerNode && (builders !== undefined || freeOnTrial)))
     if (waiting.length > 0) {
@@ -1760,7 +1769,7 @@ export class SparkyDesk extends Service {
       if (reason === BUILD_NODE_EXCLUDED) return label + reason
       const notes = this.builderNotes(project, status)
       return label + (builders?.slice(0, 20)
-        .map(bot => bot.name + ' [' + bot.id + ']').join(', ') ?? (reason === 'no builder' && notes ? 'no fitting builder' : reason)) + notes
+        .map(bot => bot.name + ' [' + bot.id + ']' + (bot.model ? ' (' + bot.model + ')' : '')).join(', ') ?? (reason === 'no builder' && notes ? 'no fitting builder' : reason)) + notes
     }).join('\n')
     return [
       'Router: ' + (project.router === undefined ? 'Nobody' : project.router.name + (project.router.moves === true ? ' (moves tasks)' : ' (observes only)')),

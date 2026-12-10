@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
@@ -15,6 +15,12 @@ import { Log } from '../src/main/core/log'
 import { Nodes } from '../src/main/core/nodes'
 import { OplogSync } from '../src/main/core/oplog-sync'
 import { Orgs } from '../src/main/core/orgs'
+import { ProjectChat } from '../src/main/core/project-chat'
+import { Roster } from '../src/main/core/roster'
+import { Scheduler } from '../src/main/core/scheduler'
+import { SparkyDesk } from '../src/main/core/sparky-desk'
+import * as router from '../src/main/plugins/router'
+import { sparkyOf } from '../src/shared/setup'
 import { Projects } from '../src/main/core/projects'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -75,6 +81,94 @@ afterEach(async () => {
   }
   for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
+
+it('explains waits in Sparky chat, then routes to a linked node and syncs Review', async () => {
+  let modelReady = false
+  const received: string[] = []
+  const laptop = await machine(true)
+  const studio = await machine(true, {
+    ...fake,
+    async status() {
+      return { ...await fake.status(), models: modelReady ? ['m', 'requested-model'] : ['m'] }
+    },
+    async *chat(request) {
+      received.push(request.model)
+      yield { type: 'text', delta: 'The builder on the linked node completed the synthetic task.' }
+    },
+  })
+  const before = laptop.ctx.nodes.self()
+  const after = studio.ctx.nodes.self()
+  const portal = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  await until(() => laptop.ctx.nodes.list().some(node => node.id === after.id && node.state === 'online'))
+  const project = laptop.ctx.projects.create({ orgId: laptop.ctx.orgs.active(), name: 'Linked build fixture' })
+  studio.ctx.projects.adopt(project)
+  const repo = testCheckout(laptop.ctx.db.dataDir!)
+  const clone = join(studio.ctx.db.dataDir!, 'checkout')
+  execFileSync('git', ['clone', '-q', repo, clone])
+  laptop.ctx.projects.setFolder(project.id, repo)
+  studio.ctx.projects.setFolder(project.id, clone)
+  studio.ctx.effect(() => studio.ctx.runtimes.add({ ...fake, id: 'full-only', accessLevels: ['full'],
+    async status() { return { ...await fake.status(), id: 'full-only' } },
+  }))
+  const local = laptop.ctx.bots.create({ name: 'Local builder', role: 'builder', runtime: 'fake', model: 'requested-model', instructions: '' })
+  studio.ctx.bots.create({ name: 'Full access builder', role: 'builder', runtime: 'full-only', model: 'm', instructions: '' })
+
+  for (const { ctx } of [laptop, studio]) {
+    await ctx.plugin(Brakes)
+    await ctx.plugin(Roster)
+    await ctx.plugin(ProjectChat)
+    await ctx.plugin(router, { dataDir: ctx.db.dataDir! })
+    await ctx.plugin(Scheduler)
+    ctx.work.setBuilderLimit(4)
+    vi.spyOn(ctx.work, 'checkAgentAccess').mockImplementation(() => {})
+  }
+  await laptop.ctx.plugin(SparkyDesk, { dataDir: laptop.ctx.db.dataDir! })
+  laptop.ctx.bots.update(sparkyOf(laptop.ctx.bots.list())!.id, { runtime: 'fake' })
+  laptop.ctx.projects.setRouter(project.id, { nodeId: before.id, name: before.name, moves: true })
+  laptop.ctx.projects.setAutoRun(project.id, true)
+  const task = laptop.ctx.projects.createTask({ projectId: project.id, name: 'Synthetic linked build', agentId: local.id, ownerNode: before.id })
+  const sync = async () => {
+    await Promise.all([laptop.ctx.roster.announce(), studio.ctx.roster.announce()])
+    await laptop.ctx.oplogSync.sync(portal.id)
+  }
+  await sync()
+  const coordinator = createApi(laptop.ctx, { local: false, scope: 'coordinate', buildTasks: true, deviceId: 'routing-fixture',
+    pickFolder: async () => undefined, openExternal: async () => undefined })
+  const board = () => laptop.ctx.projects.task(task.id)
+  const waitForReason = async (reason: string) => {
+    await expect.poll(async () => {
+      await laptop.ctx.router['look']['look']()
+      return board()?.rebalanceNotice
+    }, { timeout: 12_000 }).toContain(reason)
+    expect(board()).toMatchObject({ status: 'Backlog', ownerNode: before.id })
+    const answer = await coordinator.handlers['sparky.chat']!(project.id, `¿Por qué espera la tarea ${task.code}?`, 15)
+    expect(answer).toMatchObject({ text: expect.stringContaining(reason) })
+    expect(answer).toMatchObject({ text: expect.stringContaining(task.code!) })
+  }
+  try {
+    await waitForReason('no builder has the project’s required access')
+    const builder = studio.ctx.bots.create({ name: 'Linked builder', role: 'builder', runtime: 'fake', model: 'requested-model', instructions: '' })
+    await sync()
+    await waitForReason('no eligible builder has a ready model')
+    studio.ctx.work.setBuilderLimit(0)
+    modelReady = true
+    await studio.ctx.runtimes.refresh('fake')
+    await waitForReason('Builder limit set to 0')
+
+    studio.ctx.work.setBuilderLimit(4)
+    await expect.poll(async () => {
+      await laptop.ctx.router['look']['look']()
+      await sync()
+      await studio.ctx.scheduler.look()
+      return board()?.status
+    }, { timeout: 18_000 }).toBe('Review')
+    expect(board()).toMatchObject({ status: 'Review', agentId: builder.id, ownerNode: after.id })
+    expect(studio.ctx.projects.task(task.id)).toMatchObject({ status: 'Review', ownerNode: after.id })
+    expect(board()?.rebalanceNotice).toContain('requested-model')
+    expect(board()?.rebalanceNotice).not.toContain('Waiting for an eligible builder.')
+    expect(received).toEqual(['requested-model'])
+  } finally { coordinator.dispose() }
+}, 65_000)
 
 it('round trips workflow evidence through oplog sync, snapshots and compact board deltas', async () => {
   const { ctx: source } = await machine(false)

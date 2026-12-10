@@ -6,7 +6,7 @@
 import type { AccessMode, ApprovalView, Bot, CommandOutcome, ChatMessage, Project, RouteClass, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
 import type { Context } from '@deepseek-ai/cordis'
 import { buildAgentExclusion, BUILD_AGENT_EXCLUDED } from '../../shared/routing'
-import { buildCandidates, buildersFor, NO_ACCESS_BUILDER, NO_BUILDER, runtimeAccess } from '../../shared/setup'
+import { answers, buildCandidates, buildersFor, NO_ACCESS_BUILDER, NO_BUILDER, runtimeAccess } from '../../shared/setup'
 import { buildAccessNotice } from '../../shared/command-status'
 import { concreteModel, modelEffort, readRuntimeIdentity } from '../../shared/model'
 
@@ -129,6 +129,22 @@ export function localRuntimeAccess(ctx: Context, runtime: string): readonly Acce
   return runtimeAccess(runtime, ctx.get('runtimes')?.get(runtime)?.accessLevels)
 }
 
+export function builderModel(status: RuntimeStatus | undefined, requested: string): { model?: string; modelUnavailable?: true } {
+  if (status === undefined) return { model: concreteModel(requested) }
+  const selection = (status.id === 'builtin' ? '' : requested) || status.defaultModel
+  const model = concreteModel(status.aliasModels?.[selection] ?? selection, status.id)
+  const listed = selection === status.defaultModel || status.models.includes(selection)
+    || (model !== undefined && status.models.includes(model))
+  const unavailable = !answers(status) || (model !== undefined && status.models.length > 0 && !listed)
+  return { model, ...(unavailable ? { modelUnavailable: true } : {}) }
+}
+
+export function localBuilderModel(ctx: Context, bot: Pick<Bot, 'runtime' | 'model'>) {
+  const runtimes = ctx.get('runtimes')
+  const requested = runtimes?.get(bot.runtime)?.oneModel === true ? '' : bot.model
+  return builderModel(runtimes?.known().find(status => status.id === bot.runtime), requested)
+}
+
 export function projectBuilders(ctx: Context, project: Project, includeExcluded = false) {
   const { sparky, candidates: builders } = buildersFor(ctx.get('bots')?.list() ?? [], project.orgId)
   const accessFailures = builders.flatMap(bot => {
@@ -141,17 +157,20 @@ export function projectBuilders(ctx: Context, project: Project, includeExcluded 
   const localId = includeExcluded ? undefined : ctx.get('nodes')?.self().id
   const allowed = fitting.filter(bot => buildAgentExclusion(project, localId, bot.id) === undefined)
   const load = ctx.get('nodeLoad')
-  const candidates = load?.thermalPressure ? [] : buildCandidates(allowed, load?.pressure)
+  const ready = includeExcluded ? allowed : allowed.filter(bot => !localBuilderModel(ctx, bot).modelUnavailable)
+  const candidates = load?.thermalPressure ? [] : buildCandidates(ready, load?.pressure)
   const pressureNotice = load?.thermalPressure
     ? 'This computer is too hot. Try again when it cools.'
     : 'This computer is short of memory. Try again when memory is available.'
   const accessWait = accessFailures.length === 0 ? undefined
     : 'Waiting for a builder. ' + accessFailures.map(({ name, reason }) => name + ': ' + reason).join(' ')
-  const noCandidate = allowed.length > 0 ? pressureNotice
+  const noCandidate = ready.length === 0 && allowed.length > 0 ? 'Waiting for a builder with a ready model.'
+    : allowed.length > 0 ? pressureNotice
     : fitting.length > 0 ? BUILD_AGENT_EXCLUDED
     : available.length === 0 ? NO_BUILDER : NO_ACCESS_BUILDER
   const waitNotice = candidates.length === 0 ? accessWait ?? noCandidate : undefined
-  return { sparky, candidates, accessFailures, accessWait, waitNotice }
+  const permissionsBlocked = fitting.length === 0 && (available.length > 0 || accessFailures.length > 0)
+  return { sparky, candidates, accessFailures, accessWait, waitNotice, permissionsBlocked }
 }
 
 const sourcePriority = { default: 0, expected: 1, flag: 2, reported: 3 }

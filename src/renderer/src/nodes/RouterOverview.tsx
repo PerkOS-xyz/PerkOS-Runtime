@@ -49,6 +49,8 @@ function takesLine(code: DestinationReason | null | undefined, project?: string)
     [PLAIN_FOLDER_ELSEWHERE]: PLAIN_FOLDER_ELSEWHERE,
     'held there': `${project} holds new tasks there`,
     'no builder': project === undefined ? 'no builder there' : `no builder for ${project} there`,
+    'no ready model': 'no builder has a ready model',
+    'project permissions': 'no builder has the required project access',
     'on trial': 'on trial, one moved task at a time until one is Done',
   }
   return `Takes no moved task: ${reasons[code]}`

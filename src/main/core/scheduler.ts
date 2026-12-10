@@ -14,12 +14,12 @@ import type { Log } from './log'
  */
 import { reviewHold, reviewHoldLine } from '../../shared/review-limit'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { Bot, NodeLoad, Org, Project, Task, TaskPriority, WorkState } from '../../shared/contract'
+import type { Bot, NodeLoad, RuntimeStatus, Org, Project, Task, TaskPriority, WorkState } from '../../shared/contract'
 import { BY_ITSELF } from '../../shared/initiator'
 import { buildPreference, NO_ACCESS_BUILDER, NO_BUILDER, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import type {} from '../plugins/node-load/sampler'
 import type {} from './project-chat'
-import { localRuntimeAccess, projectBuilders } from './runtime'
+import { builderModel, localBuilderModel, localRuntimeAccess, projectBuilders } from './runtime'
 import { buildAgentExclusion, buildNodeExclusion, BUILD_NODE_EXCLUDED, neverStarted, OWNER_SILENCE_MS } from '../../shared/routing'
 import { waitingFor, waitingForTask } from '../../shared/tasks'
 
@@ -267,13 +267,14 @@ export class Scheduler extends Service {
       if (!await this.ctx.projects.computerFolderReady(project.id, computer.id)) return []
       const local = computer.id === self.id
       const call = (method: string) => this.ctx.nodes.call(computer.id, method, [], BY_ITSELF)
-      const [bots, states, capacity, orgs, load] = await Promise.all([
+      const [bots, states, capacity, orgs, load, runtimes] = await Promise.all([
         local ? this.ctx.bots.list() : call('bots.list') as Promise<Bot[]>,
         local ? this.ctx.work.states() : call('tasks.work') as Promise<WorkState[]>,
         local ? this.ctx.work.builderStatus() : call('nodes.builderStatus') as Promise<{ cores: number; limit: number; running: number }>,
         local ? this.ctx.orgs.list() : (call('orgs.list') as Promise<{ orgs: Org[] }>).then(result => result.orgs),
         // Silent: an older computer without `nodes.load` is placed by its slots alone.
         local ? this.ctx.get('nodeLoad')?.read() : call('nodes.load').catch(() => undefined) as Promise<NodeLoad | undefined>,
+        local ? this.ctx.get('runtimes')?.known() : call('runtimes.list').catch(() => undefined) as Promise<RuntimeStatus[] | undefined>,
       ])
       const reservations = reserved.get(computer.id) ?? new Set<string>()
       if (capacity.running + reservations.size >= capacity.limit) return []
@@ -286,6 +287,7 @@ export class Scheduler extends Service {
         && (local ? localRuntimeAccess(this.ctx, bot.runtime).includes(access)
           : supportsRemoteAccess(project, remote, bot.runtime, remote?.agents.find(agent => agent.id === bot.id && agent.runtime === bot.runtime)?.accessLevels))
         && !(local && this.ctx.work.busy(bot.id))
+        && !(local ? localBuilderModel(this.ctx, bot) : builderModel(runtimes?.find(status => status.id === bot.runtime), bot.model)).modelUnavailable
         && (bot.orgId === undefined || orgs.find(org => org.id === bot.orgId)?.name === business)
         && !states.some(state => state.agentId === bot.id && !(state.state === 'queued' && isFolderWait(state.text)))
         && !reservations.has(bot.id))
@@ -320,11 +322,14 @@ export class Scheduler extends Service {
       || buildAgentExclusion(currentProject, self.id, current.agentId) !== undefined
       || currentProject.rebalanceWaiting === false
       || (!commandRetry && buildNodeExclusion(currentProject, self.id) === undefined
-        && this.ctx.work.diskHold === undefined && !this.ctx.work.busy(task.agentId ?? ''))) return false
+        && this.ctx.work.diskHold === undefined && !this.ctx.work.busy(task.agentId ?? '')
+        && (assigned === undefined || !localBuilderModel(this.ctx, assigned).modelUnavailable))) return false
     const from = { agentId: task.agentId, agentName, ownerNode: self.id, ownerName: self.name }
     const to = { agentId: chosen.bot.id, agentName: chosen.bot.name, ownerNode: chosen.computer.id, ownerName: chosen.computer.name }
+    const localWait = assigned !== undefined && localBuilderModel(this.ctx, assigned).modelUnavailable
+      ? `${agentName} did not have a ready model` : `${agentName} was busy`
     const why = commandRetry ? `${agentName} cannot run commands`
-      : buildNodeExclusion(currentProject, self.id) ?? this.ctx.work.diskHold ?? `${agentName} was busy`
+      : buildNodeExclusion(currentProject, self.id) ?? this.ctx.work.diskHold ?? localWait
     this.ctx.projects.reassign(task.id, { ...to, rebalanceNotice: `Moved from ${agentName} on ${self.name}: ${why}`, ...(commandRetry && (current.status !== 'Backlog' || current.dispatchState !== undefined) ? { commandRetry: true } : {}) })
     this.ctx.get('log')?.write('info', 'task.rebalanced', { projectId: project.id, taskId: task.id, taskCode: task.code, msg: why, data: { from, to, why, ...(skipped.length === 0 ? {} : { skipped }) } })
     this.ctx.get('projectChat')?.note(project.id, `${task.code ?? task.name} moved from ${agentName} on ${self.name} to ${to.agentName} on ${to.ownerName}: ${why}.`)
@@ -580,6 +585,12 @@ export class Scheduler extends Service {
           const accessWait = assigned === undefined && hasSlot && team?.accessWait !== undefined
             && !team.candidates.some(bot => !taken.has(bot.id) && !this.ctx.work.busy(bot.id)) ? team.accessWait : undefined
           const assignedBot = this.ctx.bots.get(assigned ?? '')
+          if (assignedBot !== undefined && localBuilderModel(this.ctx, assignedBot).modelUnavailable) {
+            const reason = `Waiting for a builder. ${assignedBot.name} does not have a ready model.`
+            if (notice(task) !== reason) wait(task, reason)
+            if (currentProject.router?.moves !== true) await this.rebalance(current, currentProject, reserved)
+            continue
+          }
           const blocked = buildAccessNotice(assignedBot, project.id)
           if (assignedBot !== undefined && blocked !== undefined) {
             if (hasSlot) {
