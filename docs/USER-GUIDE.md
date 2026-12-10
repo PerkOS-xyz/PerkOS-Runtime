@@ -47,6 +47,8 @@ For a chat with a working folder, **Ask first** limits work to that folder and a
 
 When a model is unavailable, open **Settings → Models** and read the state shown by its runtime. Sign in with the runtime's own sign-in flow or choose another ready runtime.
 
+For image questions, select the supported model under **Settings → Models** and choose **Download vision**. After the model starts with vision support, open the agent chat, select **Inspect image**, and choose a PNG. PerkOS analyzes it on this computer and shows the answer in the inspection panel.
+
 ## Sparky and decisions
 
 ### Choose the conversation

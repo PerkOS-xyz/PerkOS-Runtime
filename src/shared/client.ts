@@ -253,6 +253,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       clear: botId => call('chats.clear', botId),
       folder: botId => call('chats.folder', botId),
       pickFolder: botId => call('chats.pickFolder', botId),
+      inspectImage: (botId, question) => call('chats.inspectImage', botId, question),
       setFolderPath: (botId, path) => call('chats.setFolderPath', botId, path),
       clearFolder: botId => call('chats.clearFolder', botId),
       live: () => call('chats.live'),

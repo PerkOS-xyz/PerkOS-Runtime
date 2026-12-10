@@ -95,6 +95,8 @@ export interface BotRuntime {
   act?(actionId: string): Promise<void>
   /** Answer one turn. Throws with a sentence the person can act on. */
   chat(request: RuntimeChatRequest): AsyncIterable<RuntimeChunk>
+  /** Describe an image supplied by the person in this computer’s window. */
+  inspectImage?(model: string, png: Uint8Array, prompt: string, signal: AbortSignal): Promise<string>
   /** True when `chat` can work in a folder with the runtime's own agent (Claude Code, Codex), reading `workspace`. */
   readonly worksInFolders?: boolean
   readonly seatPluginCommands?: boolean

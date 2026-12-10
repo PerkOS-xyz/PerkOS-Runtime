@@ -244,6 +244,17 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
                 ? `A model may use up to about ${gb(view.computer.budgetGb)} of your memory, which is ${share}%. Your other apps keep the rest.`
                 : `Only ${smallest?.label ?? 'the small model'} is listed. Bigger models need an Apple Silicon Mac. A model may use up to about ${gb(view.computer.budgetGb)} of your memory, which is ${share}%.`}
             </p>
+            {view.vision !== undefined && <div className="bm-row">
+              <div className="bm-main">
+                <strong>Local vision</strong>
+                <p className="hint">{view.vision === 'missing' ? 'Read images with this model. The vision download is 672 MB.'
+                  : view.vision === 'downloading' ? 'Downloading vision support…'
+                    : view.vision === 'next-start' ? 'Vision applies next time the model starts.'
+                      : 'Use Inspect image in the agent chat.'}</p>
+              </div>
+              {view.vision === 'missing' && <button type="button" className="ghost" disabled={view.busy} onClick={() => void onAct('vision:install')}>Download vision</button>}
+              {view.vision === 'downloading' && <button type="button" className="ghost" onClick={() => void onAct('vision:cancel')}>Pause</button>}
+            </div>}
             {noRoom && (
               <p className="conn-detail">
                 <CircleAlert aria-hidden="true" />

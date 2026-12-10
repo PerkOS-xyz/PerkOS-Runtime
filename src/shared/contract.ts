@@ -1379,6 +1379,7 @@ export interface BuiltinView {
   sections: { id: 'heretic' | 'uncensored'; accepted: boolean; acceptedAt?: number; models: number }[]
   /** The visible catalog models, largest first. */
   models: BuiltinModelView[]
+  vision?: 'missing' | 'downloading' | 'next-start' | 'ready'
 }
 
 /** One local model as the screen lists it. */
@@ -2677,6 +2678,8 @@ export interface PerkosApi {
     folder(botId: string): Promise<string | undefined>
     /** Ask the person for a folder and let the agent work in it. Undefined when they cancel. */
     pickFolder(botId: string): Promise<string | undefined>
+    /** Choose an image and inspect it locally. Undefined when the picker is cancelled. */
+    inspectImage(botId: string, question: string): Promise<string | undefined>
     /** Set the agent's folder from its typed path, for a device with no folder picker. Refused with a sentence when it is not a folder there. */
     setFolderPath(botId: string, path: string): Promise<string>
     /** Stop working in a folder; the agent only chats again. */

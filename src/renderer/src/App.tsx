@@ -1803,7 +1803,7 @@ function Stage({ bot, updateNotice, runtime, history, notice, onEdit, onCleared,
       <Conversation
         speaker={bot}
         liveTalk={!onDevice}
-        above={updateNotice}
+        above={<>{updateNotice}{!onDevice && runtime?.builtin?.vision === 'ready' && <InspectLocalImage key={bot.id} botId={bot.id} />}</>}
         history={shown}
         live={arriving}
         notice={notice}
@@ -1827,4 +1827,30 @@ function Stage({ bot, updateNotice, runtime, history, notice, onEdit, onCleared,
       />
     </main>
   )
+}
+
+function InspectLocalImage({ botId }: { botId: string }) {
+  const [busy, setBusy] = useState(false)
+  const [question, setQuestion] = useState('')
+  const [answer, setAnswer] = useState<string>()
+  const [error, setError] = useState<string>()
+  const inspect = async (): Promise<void> => {
+    setBusy(true)
+    setError(undefined)
+    try {
+      const description = await window.perkos.chats.inspectImage(botId, question)
+      if (description !== undefined) setAnswer(description)
+    } catch (cause) {
+      setError(reason(cause))
+    } finally { setBusy(false) }
+  }
+  return <details>
+    <summary>Inspect image</summary>
+    <form onSubmit={event => { event.preventDefault(); void inspect() }}>
+      <label className="field">Question about the image<input value={question} maxLength={1200} onChange={event => setQuestion(event.target.value)} placeholder="Describe this image" /></label>
+      <button className="ghost" type="submit" disabled={busy}>{busy ? 'Inspecting…' : 'Choose image'}</button>
+      {answer !== undefined && <p role="status">{answer}</p>}
+      {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+    </form>
+  </details>
 }
