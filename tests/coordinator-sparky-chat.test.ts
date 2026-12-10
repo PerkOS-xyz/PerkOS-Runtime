@@ -98,6 +98,40 @@ describe('coordinator Sparky chat', () => {
     await expect(call('sparky_confirm', decision)).rejects.toThrow('no longer available')
   })
 
+  it('answers a named wait from the board when the model replies with generic builder availability', async () => {
+    const parent = ctx.projects.createTask({ projectId, name: 'Approve the media brief' })
+    const task = ctx.projects.createTask({ projectId, name: 'Render the clip', parents: [parent.id] })
+    answer = () => 'BUILDERS:'
+    const { call } = connect()
+
+    for (const message of [`Why is task ${task.code} waiting?`, `¿Por qué espera ${task.code}?`]) {
+      const response = await call('sparky_chat', { project: projectId, message }) as { text: string; proposal?: unknown }
+      expect(response.text).toContain(`${task.code} Render the clip`)
+      expect(response.text).toContain(`Waits for ${parent.code} Approve the media brief (Backlog)`)
+      expect(response.text).not.toContain('slots in use')
+      expect(response.proposal).toBeUndefined()
+    }
+  })
+
+  it('offers just the requested start card even if the model does not emit a valid proposal', async () => {
+    const self = ctx.nodes.self()
+    const task = ctx.projects.createTask({ projectId, name: 'Render the clip', ownerNode: self.id })
+    const other = ctx.projects.createTask({ projectId, name: 'Another clip', ownerNode: self.id })
+    const { call, transport } = connect()
+    const replies = [
+      JSON.stringify({ kind: 'start', task: task.code }),
+      'PROPOSE: ' + JSON.stringify([{ kind: 'start', task: other.code }]),
+    ]
+    for (const [index, message] of [`Start task ${task.code} now.`, `Inicia la tarea ${task.code}.`].entries()) {
+      answer = () => replies[index]!
+      const response = await call('sparky_chat', { project: projectId, message }) as { proposal: { actions: string[]; needsConfirmation: boolean } }
+      expect(response.proposal).toMatchObject({ actions: [`Start ${task.code} Render the clip`], needsConfirmation: true })
+    }
+    expect(transport.mock.calls.every(([method]) => method === 'sparky.chat')).toBe(true)
+    expect(ctx.projects.task(task.id)?.status).toBe('Backlog')
+    expect(ctx.projects.task(other.id)?.status).toBe('Backlog')
+  })
+
   it('stops waiting at the requested limit and leaves the turn to finish in chat', async () => {
     let finish!: (text: string) => void
     const reply = new Promise<string>(resolve => { finish = resolve })

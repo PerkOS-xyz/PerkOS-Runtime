@@ -18,6 +18,7 @@ import { Projects } from '../src/main/core/projects'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { SparkyDesk } from '../src/main/core/sparky-desk'
+import { buildReferences } from '../src/main/core/sparky-references'
 import { Work } from '../src/main/core/work'
 import { sparkyOf } from '../src/shared/setup'
 import { sharedData, testCheckout } from './shared-data'
@@ -32,6 +33,13 @@ it('leaves media off by default and accepts only loopback image engines', async 
     expect(() => saveMediaSettings(folder, { image: 'local', render: 'off', origin: 'http://example.test:8080', model: 'm' })).toThrow('loopback')
     expect(() => saveMediaSettings(folder, { image: 'local', render: 'off', origin: 'http://127.0.0.1:8080/private', model: 'm' })).toThrow('loopback')
   } finally { await rm(folder, { recursive: true, force: true }) }
+})
+
+it('does not treat the Runtime media tool as a project prerequisite', () => {
+  expect(buildReferences('Call project_media and use source/frame.png.')).toEqual([{ kind: 'file', name: 'source/frame.png' }])
+  expect(buildReferences('Import project_media from src/tools.ts.')).toEqual([
+    { kind: 'export', name: 'project_media' }, { kind: 'file', name: 'src/tools.ts' },
+  ])
 })
 
 it.skipIf(!ffmpeg || !ffprobe)('renders reviewable media from an agent task and reports the evidence in Sparky chat', async () => {
@@ -120,7 +128,7 @@ it.skipIf(!ffmpeg || !ffprobe)('renders reviewable media from an agent task and 
     ctx.projects.setReview(project.id, 'person')
     const bot = ctx.bots.create({ name: 'Media builder', role: 'builder', runtime: modelId, model: modelId, instructions: '' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Render a synthetic clip', agentId: bot.id,
-      prompt: 'Generate a cover and render a two-second clip with the provided WAV and a caption. Attach the result to Review.' })
+      prompt: 'Use project_media to generate a cover and render a two-second clip with the provided WAV and a caption. Attach the result to Review.' })
     const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
     const coordinator = createApi(ctx, { local: false, scope: 'coordinate', buildTasks: true, deviceId: 'fixture',
       pickFolder: async () => undefined, openExternal: async () => undefined })

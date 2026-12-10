@@ -2,6 +2,7 @@ import { lstat, opendir, realpath } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import type { Task } from '../../shared/contract'
 import type { ProposedAction } from '../../shared/sparky-proposal'
+import { PROJECT_MEDIA_TOOL } from '../../shared/proof'
 import { git } from './git'
 import { protectedPath, readText } from './task-files'
 
@@ -37,7 +38,9 @@ function references(action: TaskChange): Reference[] {
     }
     for (const match of text.matchAll(namedFile)) add('file', match[1]!.replace(/^\.\//, ''), match.index)
     for (const match of text.matchAll(conventionalFile)) add('file', match[0], match.index)
-    for (const match of text.matchAll(callable)) add('function', match[1]!, match.index)
+    for (const match of text.matchAll(callable)) {
+      if (match[1] !== PROJECT_MEDIA_TOOL) add('function', match[1]!, match.index)
+    }
     for (const match of text.matchAll(namedFunction)) {
       const name = match[1]!
       if (/[_$]|[a-z][A-Z]/.test(name) || /[\x60"']/.test(match[0]) || /\bexisting\s+$/i.test(text.slice(0, match.index))) {
@@ -45,10 +48,10 @@ function references(action: TaskChange): Reference[] {
       }
     }
     for (const match of text.matchAll(functionLabel)) {
-      if (/[_$]|[a-z][A-Z]/.test(match[1]!)) add('function', match[1]!, match.index)
+      if (match[1] !== PROJECT_MEDIA_TOOL && /[_$]|[a-z][A-Z]/.test(match[1]!)) add('function', match[1]!, match.index)
     }
     for (const match of text.matchAll(inlineName)) {
-      if (/[_$]|[a-z][A-Z]/.test(match[1]!)) add('function', match[1]!, match.index)
+      if (match[1] !== PROJECT_MEDIA_TOOL && /[_$]|[a-z][A-Z]/.test(match[1]!)) add('function', match[1]!, match.index)
     }
     for (const match of text.matchAll(namedFlow)) {
       for (const name of (match[1] ?? match[2]!).split(/\s+and\s+/i)) add('flow', name, match.index)
@@ -77,7 +80,10 @@ export function buildReferences(prompt: string): Reference[] {
       const tail = clause.slice(match.index + match[0].length)
       for (const item of tail.split(/\s*(?:,|\band\b|\bfrom\b)\s*/)) {
         const token = /^[`"']?((?:\.\/)?[a-zA-Z_$][\w$./@-]*)/.exec(item)?.[1]
-        if (token === undefined || !add(token, /^[`"'][\w$]+[`"']/.test(item) || item.startsWith(token + '('))) break
+        if (token === undefined) break
+        // This name can refer to a Runtime tool rather than an export on the project's main branch.
+        const runtimeTool = token === PROJECT_MEDIA_TOOL && !/\b(?:import|file|path|hook|function|helper|api|method|export)\b/i.test(match[0])
+        if (!runtimeTool && !add(token, /^[`"'][\w$]+[`"']/.test(item) || item.startsWith(token + '('))) break
         if (!/^[`"']?[\w$./@-]+(?:\(\))?[`"']?\s*$/.test(item)) break
       }
       const from = /\bfrom\s+[`"']?((?:\.\/)?[\w@-]+[\w./@-]*)/gi

@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { promisify } from 'node:util'
 import type { MediaSettings, TaskMedia, TaskProof } from '../../shared/contract'
-import { MEDIA_IMAGE_LIMIT, MEDIA_VIDEO_LIMIT } from '../../shared/proof'
+import { MEDIA_IMAGE_LIMIT, MEDIA_VIDEO_LIMIT, PROJECT_MEDIA_TOOL } from '../../shared/proof'
 import { findCli } from './cli'
 import { field } from './json'
 import { storeProofImage } from './proof'
@@ -169,7 +169,7 @@ export function projectMedia(folder: string, dataDir: string, node: string) {
   const settings = mediaSettings(dataDir)
   const available = [...(settings.image === 'local' ? ['generate'] : []), ...(settings.render === 'ffmpeg' ? ['render'] : [])]
   const tool: ToolDefinition | undefined = available.length === 0 ? undefined : {
-    name: 'project_media',
+    name: PROJECT_MEDIA_TOOL,
     description: 'Create media in this task worktree and attach it to Review. Generate creates a PNG from prompt. Render creates an MP4 from a project-relative PNG, optional project-relative WAV and optional timed captions. A recipe preserves the inputs. Use a new lowercase name per output.',
     parameters: { type: 'object', required: ['action', 'name'], additionalProperties: false, properties: {
       action: { type: 'string', enum: available }, name: { type: 'string', pattern: '^[a-z0-9-]{1,48}$' },
