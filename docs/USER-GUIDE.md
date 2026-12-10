@@ -51,6 +51,12 @@ When a model is unavailable, open **Settings → Models** and read the state sho
 
 For image questions, select the supported model under **Settings → Models** and choose **Download vision**. After the model starts with vision support, open the agent chat, select **Inspect image**, and choose a PNG. PerkOS analyzes it on this computer and shows the answer in the inspection panel. Choose **Inspect open preview** to inspect the HTML preview from this chat. Use **Ask agent to fix** to send the visual observations to the agent.
 
+### Connect a client to the local inference API
+
+On the desktop, choose an installed model under **Settings → Models**, then open **Local inference API** and press **Start API**. Select **Chat Completions**, **Responses**, or **Messages**. Copy the address and key into the client, enter the model ID shown in PerkOS, and choose **Test connection**. Clients using Chat Completions or Responses send the key as a bearer token. Clients using Messages can send it as `x-api-key`.
+
+The API serves text, streaming and function calls handled by the client. Send conversation history with each request. To cancel a stream, close the request in the client. **Stop API** closes the connection and invalidates its key. The endpoint is available to clients on the same computer.
+
 ## Sparky and decisions
 
 ### Choose the conversation

@@ -4,7 +4,7 @@
  */
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import { buildApi } from '../shared/client'
-import type { CoreEvent, RuntimeThemeCatalogue } from '../shared/contract'
+import type { CoreEvent, LocalInferenceApi, RuntimeThemeCatalogue } from '../shared/contract'
 import type { AgentConnection } from '../shared/agent-setup'
 
 /** Electron prefixes an error that crosses IPC with the channel name; the window only needs the core's sentence. */
@@ -25,6 +25,13 @@ const api = buildApi(call, listener => {
 })
 
 contextBridge.exposeInMainWorld('perkos', api)
+
+contextBridge.exposeInMainWorld('runtimeInference', {
+  status: () => call('inference.status'),
+  start: () => call('inference.start'),
+  stop: () => call('inference.stop'),
+  test: protocol => call('inference.test', protocol),
+} satisfies LocalInferenceApi)
 
 contextBridge.exposeInMainWorld('runtimeThemeCatalogue', {
   list: () => call('themes.list'),

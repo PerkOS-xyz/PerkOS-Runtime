@@ -1,6 +1,7 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { CircleAlert, RefreshCw } from 'lucide-react'
 import type { BuiltinModelView, BuiltinView } from '../../../shared/contract'
+import { LocalInferenceControls } from './LocalInferenceControls'
 import { ModelActionDetails } from './ModelActionDetails'
 import { RuntimeActionButton } from './RuntimeActionButton'
 
@@ -260,6 +261,7 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
                 </div>
               </div>
             )}
+            <LocalInferenceControls model={current?.id} />
             {view.vision !== undefined && <div className="bm-row">
               <div className="bm-main">
                 <strong>Local vision</strong>
