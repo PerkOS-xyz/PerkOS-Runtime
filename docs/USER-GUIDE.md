@@ -93,6 +93,8 @@ If a separate pull request replaced the work, give Sparky the affected task code
 
 Use **Nodes** to see online computers and the version each is running. Use **Nodes → Invite a computer**, then **Join a computer** on the receiving Runtime. Confirm the request and choose the link permissions and project access. To build on another node, add the project and choose that computer's folder. Review its agent and capacity settings before routing work there.
 
+A memory hold can temporarily make a linked computer show zero builder slots. **Nodes** shows when capacity returns.
+
 ### Pair a browser, phone or agent
 
 Use **Settings → Devices → Pair a device** for the browser or phone flow. For an agent on the receiving computer, use **Connect local agents**, choose a permission, and copy the invitation prompt. Access for another device depends on the reachability and permissions configured on the Runtime host.
