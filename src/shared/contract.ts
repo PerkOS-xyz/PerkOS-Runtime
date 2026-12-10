@@ -1357,7 +1357,11 @@ export interface RuntimeAction {
  * and where each model the app offers stands on it. Sizes are in GB, ready to show: a file in the GB it is sold
  * in, memory in the GB the system reports. The screen formats them and decides nothing.
  */
+export type LocalMemoryProfile = 'balanced' | 'low-memory'
+
 export interface BuiltinView {
+  /** The limits for the next model start. Older nodes may omit these. */
+  execution?: { profile: LocalMemoryProfile; slots: number; context: number; pending: boolean }
   computer: {
     /** The chip's name as the system gives it, such as "Apple M2 Max". */
     chip?: string

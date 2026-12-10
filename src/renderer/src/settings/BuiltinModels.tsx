@@ -244,6 +244,22 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
                 ? `A model may use up to about ${gb(view.computer.budgetGb)} of your memory, which is ${share}%. Your other apps keep the rest.`
                 : `Only ${smallest?.label ?? 'the small model'} is listed. Bigger models need an Apple Silicon Mac. A model may use up to about ${gb(view.computer.budgetGb)} of your memory, which is ${share}%.`}
             </p>
+            {view.execution !== undefined && (
+              <div className="bm-row">
+                <div className="bm-main">
+                  <label className="field">Memory profile
+                    <select value={view.execution.profile} onChange={event => void onAct(`profile:${event.target.value}`)}>
+                      <option value="balanced">Balanced</option>
+                      <option value="low-memory">Low memory</option>
+                    </select>
+                  </label>
+                  <p className="hint" aria-live="polite">
+                    {view.execution.slots} {view.execution.slots === 1 ? 'request' : 'concurrent requests'} · {view.execution.context.toLocaleString()} tokens per request.
+                    {view.execution.pending && ' Applies next time the model starts.'}
+                  </p>
+                </div>
+              </div>
+            )}
             {noRoom && (
               <p className="conn-detail">
                 <CircleAlert aria-hidden="true" />

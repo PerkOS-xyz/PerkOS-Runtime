@@ -39,7 +39,12 @@ describe('built-in context allocation', () => {
     expect(contextPlan(gb * 1024 ** 3)).toEqual({ slots, context })
   })
 
-  it.each(cases)('launches a pool for every slot and reports one window at $gb GiB', async ({ gb, slots, context }) => {
+  it('caps the Low memory plan on a high-memory computer', () => {
+    expect(contextPlan(96 * 1024 ** 3, 'low-memory')).toEqual({ slots: 1, context: 32768 })
+  })
+
+  it.each([...cases, { gb: 96, slots: 1, context: 32768, profile: 'low-memory' }])('launches a pool for every slot and reports one window at $gb GiB', async (scenario) => {
+    const { gb, slots, context } = scenario
     const dir = mkdtempSync(join(tmpdir(), 'perkos-context-'))
     const child = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, kill: vi.fn(() => child.emit('exit')) })
     mocks.spawn.mockReturnValue(child)
@@ -58,7 +63,14 @@ describe('built-in context allocation', () => {
         models: [SMALLEST_MODEL],
         computer: () => ({ platform: 'darwin', arch: 'arm64', memory: gb * 1024 ** 3 }),
       })
-      const route = await ctx.runtimes.get('builtin')?.route?.(SMALLEST_MODEL.id)
+      const runtime = ctx.runtimes.get('builtin')!
+      if ('profile' in scenario) await runtime.act?.(`profile:${scenario.profile}`)
+      const route = await runtime.route?.(SMALLEST_MODEL.id)
+      if ('profile' in scenario) {
+        await runtime.act?.('profile:balanced')
+        expect(mocks.spawn.mock.lastCall?.[1]).toContain('32768')
+        expect((await runtime.status()).builtin?.execution).toMatchObject({ profile: 'balanced', pending: true })
+      }
       expect(route?.contextWindow).toBe(context)
       const args = mocks.spawn.mock.lastCall?.[1] as string[]
       expect(args).toEqual(expect.arrayContaining([
