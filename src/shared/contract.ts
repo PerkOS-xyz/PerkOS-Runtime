@@ -2677,6 +2677,8 @@ export interface PerkosApi {
     folder(botId: string): Promise<string | undefined>
     /** Ask the person for a folder and let the agent work in it. Undefined when they cancel. */
     pickFolder(botId: string): Promise<string | undefined>
+    /** Open an HTML page chosen from this agent’s work folder in a local preview. */
+    preview(botId: string): Promise<void>
     /** Set the agent's folder from its typed path, for a device with no folder picker. Refused with a sentence when it is not a folder there. */
     setFolderPath(botId: string, path: string): Promise<string>
     /** Stop working in a folder; the agent only chats again. */

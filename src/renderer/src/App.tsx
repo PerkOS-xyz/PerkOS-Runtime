@@ -1792,6 +1792,7 @@ function Stage({ bot, updateNotice, runtime, history, notice, onEdit, onCleared,
           </>}
         </div>
         <div className="head-actions">
+          {!onDevice && folder !== undefined && <button type="button" className="ghost" onClick={() => void window.perkos.chats.preview(bot.id).catch((error: unknown) => onNotice(reason(error)))}>Preview</button>}
           {!onDevice && <button type="button" className="ghost terminal-toggle" aria-pressed={terminal} onClick={() => setTerminal(open => !open)} title="A terminal on this computer, in the agent's folder">
             <SquareTerminal size={14} aria-hidden="true" /> Terminal
           </button>}
