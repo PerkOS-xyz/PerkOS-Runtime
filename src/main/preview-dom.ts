@@ -13,6 +13,10 @@ function actOnPage(action: Exclude<BrowserAction, { action: 'open' | 'console' }
     return JSON.stringify({ heading: document.title.slice(0, 120), text: document.body.innerText.trim().slice(0, 3600), controls: elements }, undefined, 0)
   }
   const item = document.querySelector(action.selector)
+  if (action.action === 'check') {
+    const text = item instanceof HTMLElement && visible(item) ? item.innerText.trim() : null
+    return JSON.stringify({ matches: text === action.expected, actual: text?.slice(0, 1000) ?? null })
+  }
   if (!(item instanceof HTMLElement) || !visible(item) || item.matches(':disabled,[aria-disabled=true]') || item.closest('[inert]')) {
     throw new Error('Choose a visible, enabled element.')
   }
