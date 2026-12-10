@@ -63,6 +63,8 @@ import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './r
 import { field } from './json'
 import { agentAccessBlock } from '../../shared/agent-access'
 import { buildWorkspace, runAgentAccess } from './agent-access'
+import { browserEvidence } from './browser-evidence'
+import type { BrowserEvidence } from './project-browser'
 import { buildAccessNotice, cannotRunCommands, COMMAND_REFUSAL_MS } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins/runtime-subscriptions/vendors'
 import { PromptContextSizeError } from '../plugins/runtime-ollama'
@@ -281,7 +283,12 @@ function readBuildChecks(folder: string, projectRoot: string | undefined, base: 
     return file.code === 0 ? file.stdout : undefined
   })
 }
-type RunWorkspace = ReturnType<typeof buildWorkspace> & { knowledgeProject?: string; chatId?: string; privacyNotice?: string }
+type RunWorkspace = ReturnType<typeof buildWorkspace> & {
+  knowledgeProject?: string
+  chatId?: string
+  privacyNotice?: string
+  browserEvidence?: BrowserEvidence
+}
 type ProtectedKnowledge = { projectId: string; sanitizer: KnowledgeSanitizer }
 type BuildTimeout = 'build-silent' | 'build-deadline'
 type BuilderRetry = ConnectionDrop | BuildTimeout | 'codex-temp-cleanup'
@@ -8484,6 +8491,8 @@ export class Work extends Service {
       const limits = buildLimits(project, reviewBudget)
       // Silent: a tree that cannot be read only means the run is not compared with one; nothing is lost.
       const before = worktree === undefined ? undefined : await reviewedTree(worktree).catch(() => undefined)
+      const browser = worktree === undefined || before === undefined ? undefined : browserEvidence(worktree, this.dataDir, this.ctx.nodes.self().id, before)
+      workspace.browserEvidence = browser
       if (this.gone()) return
       run.controller.signal.throwIfAborted()
       const canSplit = worktree !== undefined && task.splitFrom === undefined && task.sizeRepair === undefined && !this.ctx.get('coordinator')?.isSplitPart(task)
@@ -8787,7 +8796,11 @@ export class Work extends Service {
         attemptId: attempt.attemptId, runNumber: attempt.runNumber, computer: this.ctx.nodes.self().id,
       }, worktree !== undefined, mainCommit)
       if (this.gone()) return
-      const proof = [...merge, ...checked]
+      run.controller.signal.throwIfAborted()
+      const visual = await browser?.proof()
+      if (this.gone()) return
+      run.controller.signal.throwIfAborted()
+      const proof = [...merge, ...checked, ...(visual ?? [])]
       if (proposal === undefined) {
         const mismatches = await resultMismatches(answer, worktree, checked)
         if (this.gone()) return
@@ -9321,7 +9334,7 @@ export class Work extends Service {
         earlier: '',
         signal,
         seatTools,
-        preview: journalRun.kind === 'build' ? true : undefined,
+        preview: journalRun.kind === 'build' ? workspace.browserEvidence ?? true : undefined,
         retryConnectionDrops: journalRun.kind === 'build',
         onIdentity: (model, appliedEffort) => observe({ model, modelSource: 'flag', effort: appliedEffort, ...(effort && !appliedEffort ? { effortUnavailable: true } : {}) }),
         onStatus: () => {

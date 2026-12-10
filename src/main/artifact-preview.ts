@@ -113,6 +113,21 @@ export class ArtifactPreview {
     return await preview.webContents.executeJavaScriptInIsolatedWorld(1001, [{ code: previewScript(action) }])
   }
 
+  async screenshot(): Promise<Buffer> {
+    const preview = this.active
+    if (preview === undefined) throw new Error('Open a local page first.')
+    const image = await preview.webContents.capturePage(undefined, { stayHidden: true })
+    if (this.active !== preview || image.isEmpty()) throw new Error('The preview closed before the screenshot.')
+    return image.toPNG()
+  }
+
+  page(): string {
+    const url = this.active?.webContents.getURL()
+    if (!url || !this.allows(url)) throw new Error('Open a local page first.')
+    const page = new URL(url)
+    return page.pathname + page.search + page.hash
+  }
+
   private async load(root: string, path: string, chatId: string, owner?: BrowserWindow): Promise<void> {
     this.close()
     const host = randomUUID()
@@ -170,8 +185,9 @@ export function agentPreviewBrowsers(): { create: ProjectBrowserFactory; dispose
   let preview: ArtifactPreview | undefined
   const lifetime = new AbortController()
   return {
-    create(folder) {
+    create(folder, evidence) {
       const lease = Symbol()
+      let loadedTree: string | undefined
       let closed = false
       const close = (): void => {
         closed = true
@@ -190,10 +206,25 @@ export function agentPreviewBrowsers(): { create: ProjectBrowserFactory; dispose
           signal.addEventListener('abort', close, { once: true })
           try {
             preview ??= new ArtifactPreview('perkos-agent-preview')
-            if (action.action === 'open') await preview.openProject(folder, action.path, signal)
+            if (action.action === 'open') {
+              loadedTree = undefined
+              const tree = await evidence?.tree()
+              await preview.openProject(folder, action.path, signal)
+              if (tree !== undefined && tree === await evidence?.tree()) loadedTree = tree
+            }
             signal.throwIfAborted()
-            const result = await preview.act(action.action === 'open' ? { action: 'inspect' } : action)
+            if (action.action !== 'check') return await preview.act(action.action === 'open' ? { action: 'inspect' } : action)
+            if (evidence === undefined) throw new Error('Check with screenshots from a task on the board.')
+            const tree = await evidence.tree()
             signal.throwIfAborted()
+            if (loadedTree !== tree) throw new Error('Reopen the page after changing the project, then repeat the interactions.')
+            const path = preview.page()
+            const result = await preview.act(action)
+            const png = await preview.screenshot()
+            if (path !== preview.page() || tree !== await evidence.tree()) throw new Error('The page or project changed during capture. Reopen and check again.')
+            signal.throwIfAborted()
+            const { matches } = JSON.parse(result) as { matches: boolean }
+            evidence.record(action, { path, tree, matches, png })
             return result
           } finally {
             signal.removeEventListener('abort', close)
