@@ -1357,7 +1357,11 @@ export interface RuntimeAction {
  * and where each model the app offers stands on it. Sizes are in GB, ready to show: a file in the GB it is sold
  * in, memory in the GB the system reports. The screen formats them and decides nothing.
  */
+export type LocalMemoryProfile = 'balanced' | 'low-memory'
+
 export interface BuiltinView {
+  /** The limits for the next model start. Older nodes may omit these. */
+  execution?: { profile: LocalMemoryProfile; slots: number; context: number; pending: boolean }
   computer: {
     /** The chip's name as the system gives it, such as "Apple M2 Max". */
     chip?: string
@@ -1379,6 +1383,7 @@ export interface BuiltinView {
   sections: { id: 'heretic' | 'uncensored'; accepted: boolean; acceptedAt?: number; models: number }[]
   /** The visible catalog models, largest first. */
   models: BuiltinModelView[]
+  vision?: 'missing' | 'downloading' | 'next-start' | 'ready'
 }
 
 /** One local model as the screen lists it. */
@@ -2677,6 +2682,10 @@ export interface PerkosApi {
     folder(botId: string): Promise<string | undefined>
     /** Ask the person for a folder and let the agent work in it. Undefined when they cancel. */
     pickFolder(botId: string): Promise<string | undefined>
+    /** Open an HTML page chosen from this agent’s work folder in a local preview. */
+    preview(botId: string): Promise<void>
+    /** Choose an image and inspect it locally. Undefined when the picker is cancelled. */
+    inspectImage(botId: string, question: string, fromPreview?: boolean): Promise<string | undefined>
     /** Set the agent's folder from its typed path, for a device with no folder picker. Refused with a sentence when it is not a folder there. */
     setFolderPath(botId: string, path: string): Promise<string>
     /** Stop working in a folder; the agent only chats again. */

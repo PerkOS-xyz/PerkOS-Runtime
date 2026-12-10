@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { constants } from 'node:fs'
 import { open, writeFile } from 'node:fs/promises'
 import type { Context } from '@deepseek-ai/cordis'
-import { app, type BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron'
+import { app, type BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
 import { agentClients, agentInvitationPrompt, type AgentClient, type AgentPermission } from '../shared/agent-setup'
 import type { CoreEvent } from '../shared/contract'
 import { createApi, NOT_FROM_A_DEVICE, type Handler } from './api'
@@ -17,6 +17,7 @@ import { forwardEvents } from './events'
 import { showNotice } from './notify'
 import type { RemoteAccess } from './remote'
 import { agentLaunch } from './agent-launch'
+import { ArtifactPreview } from './artifact-preview'
 
 export const EVENT_CHANNEL = 'perkos:event'
 
@@ -32,6 +33,7 @@ export const EVENT_CHANNEL = 'perkos:event'
 export function connectBridge(ctx: Context, window: BrowserWindow, remote?: RemoteAccess, windows?: AppWindows, openWindow?: (projectId: string) => void): () => void {
   const callerWindow = new AsyncLocalStorage<BrowserWindow>()
   const dialogWindow = (): BrowserWindow => callerWindow.getStore() ?? window
+  let preview: ArtifactPreview | undefined
   const api = createApi(ctx, {
     local: true,
     confirmUpdateRelease: async (release, computers) => (await dialog.showMessageBox(dialogWindow(), {
@@ -91,7 +93,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       await writeFile(picked.filePath, json, { mode: 0o600 })
       return true
     },
-    testNotice: () => showNotice(window, 'PerkOS Bot test notice', 'System notices are working. Click to return to PerkOS Bot.'),
+    testNotice: () => showNotice(window, 'PerkOS test notice', 'System notices are working. Click to return to PerkOS.'),
     ...(openWindow === undefined ? {} : { openWindow }),
     ...(remote === undefined ? {} : { remote }),
     pickFolder: async (current, title) => {
@@ -123,6 +125,36 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const handlers: Record<string, Handler> = {
     ...api.handlers,
     'nodes.watchLoad': load?.watch ?? (() => false),
+    'chats.preview': async botId => {
+      if (typeof botId !== 'string' || ctx.bots.get(botId) === undefined) throw new Error('Choose an agent.')
+      const folder = ctx.chats.folder(botId)
+      if (folder === undefined) throw new Error('Choose a work folder first.')
+      preview ??= new ArtifactPreview()
+      await preview.open(dialogWindow(), folder, botId)
+    },
+    'chats.inspectImage': async (botId, question, fromPreview) => {
+      if (typeof botId !== 'string') throw new Error('Choose an agent using PerkOS Local.')
+      const bot = ctx.bots.get(botId)
+      const runtime = bot?.runtime === 'builtin' ? ctx.runtimes.get(bot.runtime) : undefined
+      if (bot === undefined || runtime?.inspectImage === undefined) throw new Error('Choose an agent using PerkOS Local.')
+      if (typeof question !== 'string' || question.length > 1200) throw new Error('Ask a question up to 1,200 characters.')
+      const owner = dialogWindow()
+      const selected = fromPreview === true ? await preview?.capture(owner, botId, ctx.chats.folder(botId)) : await pickVisionImage(owner)
+      if (selected === undefined || owner.isDestroyed()) {
+        if (fromPreview === true && !owner.isDestroyed()) throw new Error('Open a preview in this agent chat first.')
+        return undefined
+      }
+      let image = selected
+      const { width, height } = image.getSize()
+      if (Math.max(width, height) > 1440) image = image.resize(width >= height ? { width: 1440 } : { height: 1440 })
+      const controller = new AbortController()
+      const stop = (): void => controller.abort()
+      if (owner.isDestroyed()) return undefined
+      owner.once('closed', stop)
+      try {
+        return await runtime.inspectImage('', image.toPNG(), question.trim() || 'Describe what is visible in this image.', AbortSignal.any([controller.signal, AbortSignal.timeout(120000)]))
+      } finally { owner.removeListener('closed', stop) }
+    },
     'mcp.copyInvitation': (client, permission, projectId) => {
       if (remote === undefined) throw new Error('The desktop app could not create an invitation.')
       if (typeof client !== 'string' || !Object.hasOwn(agentClients, client)) throw new Error('Choose an MCP client.')
@@ -138,7 +170,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
-      if (name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('support.') || linkDecisions.has(name)) {
+      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('support.') || linkDecisions.has(name)) {
         const ownsSender = windows === undefined
           ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
           : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)
@@ -155,10 +187,37 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     window.once('closed', load.dispose)
   }
   return () => {
+    preview?.close()
     load?.dispose()
     for (const name of Object.keys(handlers)) ipcMain.removeHandler(`perkos:${name}`)
     // Terminals belong to the window that opened them.
     api.dispose()
     stop()
   }
+}
+
+async function pickVisionImage(owner: BrowserWindow): Promise<Electron.NativeImage | undefined> {
+  const picked = await dialog.showOpenDialog(owner, {
+    title: 'Choose an image to inspect locally', properties: ['openFile'],
+    filters: [{ name: 'PNG images', extensions: ['png'] }],
+  })
+  const file = picked.filePaths[0]
+  if (picked.canceled || file === undefined || owner.isDestroyed()) return undefined
+  const input = await open(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+  let image: Electron.NativeImage
+  try {
+    const info = await input.stat()
+    if (!info.isFile() || info.size > 12 * 1024 * 1024) throw new Error('Choose a PNG up to 12 MB.')
+    // Reading at most the size checked above also bounds a file that grows while we read it.
+    const bytes = Buffer.alloc(info.size)
+    const { bytesRead } = await input.read(bytes, 0, bytes.length, 0)
+    if (bytesRead < 24 || !bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) || bytes.toString('ascii', 12, 16) !== 'IHDR') {
+      throw new Error('Choose a PNG image.')
+    }
+    const pixels = bytes.readUInt32BE(16) * bytes.readUInt32BE(20)
+    if (pixels < 1 || pixels > 16_000_000) throw new Error('Choose a PNG up to 16 megapixels.')
+    image = nativeImage.createFromBuffer(bytes.subarray(0, bytesRead))
+  } finally { await input.close() }
+  if (image.isEmpty()) throw new Error('PerkOS could not read that PNG.')
+  return image
 }

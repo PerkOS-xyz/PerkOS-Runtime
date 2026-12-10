@@ -1744,6 +1744,10 @@ function Stage({ bot, updateNotice, runtime, history, notice, onEdit, onCleared,
   const proposes = bot.avatar === SPARKY_AVATAR
   const shown = useMemo(() => [...withoutActions(proposes, history)], [proposes, history])
   const arriving = proposes && live !== undefined ? { ...live, text: withoutAction(live.text) } : live
+  const send = (text: string): void => {
+    onSent({ role: 'user', content: text, at: Date.now() })
+    window.perkos.chats.send(bot.id, text).catch((error: unknown) => onNotice(reason(error)))
+  }
   return (
     <main className="stage">
       <header className="stage-head">
@@ -1792,6 +1796,7 @@ function Stage({ bot, updateNotice, runtime, history, notice, onEdit, onCleared,
           </>}
         </div>
         <div className="head-actions">
+          {!onDevice && folder !== undefined && <button type="button" className="ghost" onClick={() => void window.perkos.chats.preview(bot.id).catch((error: unknown) => onNotice(reason(error)))}>Preview</button>}
           {!onDevice && <button type="button" className="ghost terminal-toggle" aria-pressed={terminal} onClick={() => setTerminal(open => !open)} title="A terminal on this computer, in the agent's folder">
             <SquareTerminal size={14} aria-hidden="true" /> Terminal
           </button>}
@@ -1803,17 +1808,16 @@ function Stage({ bot, updateNotice, runtime, history, notice, onEdit, onCleared,
       <Conversation
         speaker={bot}
         liveTalk={!onDevice}
-        above={updateNotice}
+        above={!onDevice && runtime?.builtin?.vision === 'ready'
+          ? <>{updateNotice}<InspectLocalImage key={bot.id} botId={bot.id} canPreview={working} onFix={working && live === undefined ? send : undefined} /></>
+          : updateNotice}
         history={shown}
         live={arriving}
         notice={notice}
         placeholder={working ? `Ask ${bot.name} to work on ${folderName ?? 'the folder'}` : `Message ${bot.name}`}
         {...(working && access === 'ask' && !onDevice ? { onAllowAll: async () => changeAccess('full') } : {})}
         dock={terminal ? <TerminalPanel target={{ botId: bot.id }}place={folder ?? 'Home folder'} onClose={() => setTerminal(false)} /> : undefined}
-        onSend={text => {
-          onSent({ role: 'user', content: text, at: Date.now() })
-          window.perkos.chats.send(bot.id, text).catch((error: unknown) => onNotice(reason(error)))
-        }}
+        onSend={send}
         onStop={() => void window.perkos.chats.stop(bot.id)}
         empty={(
           <div className="empty">
@@ -1827,4 +1831,34 @@ function Stage({ bot, updateNotice, runtime, history, notice, onEdit, onCleared,
       />
     </main>
   )
+}
+
+function InspectLocalImage({ botId, canPreview, onFix }: { botId: string; canPreview: boolean; onFix?: (text: string) => void }) {
+  const [busy, setBusy] = useState(false)
+  const [question, setQuestion] = useState('')
+  const [answer, setAnswer] = useState<string>()
+  const [error, setError] = useState<string>()
+  const inspect = async (fromPreview = false): Promise<void> => {
+    setBusy(true)
+    setError(undefined)
+    try {
+      const description = await window.perkos.chats.inspectImage(botId, question, fromPreview)
+      if (description !== undefined) setAnswer(description)
+    } catch (cause) {
+      setError(reason(cause))
+    } finally { setBusy(false) }
+  }
+  return <details>
+    <summary>Inspect image</summary>
+    <form onSubmit={event => { event.preventDefault(); void inspect() }}>
+      <label className="field">Question about the image<input value={question} maxLength={1200} onChange={event => setQuestion(event.target.value)} placeholder="Describe this image" /></label>
+      <button className="ghost" type="submit" disabled={busy}>{busy ? 'Inspecting…' : 'Choose image'}</button>
+      {canPreview && <button className="ghost" type="button" disabled={busy} onClick={() => void inspect(true)}>Inspect open preview</button>}
+      {answer !== undefined && <>
+        <p role="status">{answer}</p>
+        {onFix !== undefined && <button className="ghost" type="button" disabled={busy} onClick={() => onFix(`Check the project against these visual observations and fix any confirmed issues.\n\n${answer}`)}>Ask agent to fix</button>}
+      </>}
+      {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+    </form>
+  </details>
 }

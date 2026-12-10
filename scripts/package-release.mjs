@@ -74,12 +74,13 @@ export async function checkPackagedApp({ appOutDir, packager, electronPlatformNa
     const { readdirSync } = require('node:fs');
     const { join } = require('node:path');
     const { createRequire } = require('node:module');
+    const { pathToFileURL } = require('node:url');
     const { DatabaseSync } = require('node:sqlite');
     const { Worker } = require('node:worker_threads');
     const fromApp = createRequire(join(process.argv[1], 'package.json'));
     const expected = JSON.parse(process.argv[2]);
     const manifest = fromApp('./package.json');
-    assert.equal(manifest.productName, 'PerkOS Bot');
+    assert.equal(manifest.productName, 'PerkOS');
     assert.equal(manifest.version, expected.version);
     assert.deepEqual(manifest.perkosBuild, expected);
     const db = new DatabaseSync(':memory:');
@@ -107,6 +108,16 @@ export async function checkPackagedApp({ appOutDir, packager, electronPlatformNa
     assert.ok(workerFile, 'Missing packaged statistics worker');
     const worker = new Worker(join(chunks, workerFile), { workerData: { dataDir: process.cwd(), databaseFile: ':memory:' } });
     const workerTimer = setTimeout(() => { throw Error('Worker smoke timed out'); }, 5000);
+    const engineTimer = setTimeout(() => { throw Error('Packaged agent engine smoke timed out'); }, 5000);
+    Promise.all([
+      '@deepseek-ai/dsh-agent',
+      '@deepseek-ai/dsh-llm-pi-ai',
+      '@deepseek-ai/dsh-session-persistence-jsonl',
+      '@deepseek-ai/dsh-bash-sandbox',
+    ].map(id => import(pathToFileURL(fromApp.resolve(id)).href))).then(() => clearTimeout(engineTimer), error => {
+      console.error('Packaged agent engine failed to load:', error);
+      process.exit(1);
+    });
     worker.once('message', reply => {
       clearTimeout(workerTimer);
       assert.equal(reply.id, 1);

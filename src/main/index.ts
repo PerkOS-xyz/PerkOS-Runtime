@@ -17,6 +17,7 @@ import { app, BrowserWindow, crashReporter, dialog, ipcMain, Menu, nativeTheme, 
 import { CrashKeeper, guardProcess, guardWindow, recordStartFailure, reportWatchdogEvents, startCrashReporter } from './crashes'
 import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
+import { registerPreviewScheme } from './artifact-preview'
 import { Themes } from './plugins/themes'
 import { AppWindows } from './app-windows'
 import { timed } from './core/perf'
@@ -86,6 +87,7 @@ async function main(): Promise<void> {
     primaryWindow.focus()
   }
   app.on('second-instance', showPrimary)
+  registerPreviewScheme()
   await app.whenReady()
   if (process.platform === 'win32') app.setAppUserModelId('com.perkos.runtime')
   // Without this, macOS shows Electron's dock icon while the app runs from source.
@@ -144,7 +146,7 @@ async function main(): Promise<void> {
     height: Math.min(900, area.height),
     minWidth: 960,
     minHeight: 620,
-    title: 'PerkOS Runtime',
+    title: MENU_NAME,
     icon,
     backgroundColor: '#0d0a09',
     show: false,

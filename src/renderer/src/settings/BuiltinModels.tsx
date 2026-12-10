@@ -244,6 +244,33 @@ export function BuiltinModels({ view, onAct, onCheck }: { view: BuiltinView; onA
                 ? `A model may use up to about ${gb(view.computer.budgetGb)} of your memory, which is ${share}%. Your other apps keep the rest.`
                 : `Only ${smallest?.label ?? 'the small model'} is listed. Bigger models need an Apple Silicon Mac. A model may use up to about ${gb(view.computer.budgetGb)} of your memory, which is ${share}%.`}
             </p>
+            {view.execution !== undefined && (
+              <div className="bm-row">
+                <div className="bm-main">
+                  <label className="field">Memory profile
+                    <select value={view.execution.profile} onChange={event => void onAct(`profile:${event.target.value}`)}>
+                      <option value="balanced">Balanced</option>
+                      <option value="low-memory">Low memory</option>
+                    </select>
+                  </label>
+                  <p className="hint" aria-live="polite">
+                    {view.execution.slots} {view.execution.slots === 1 ? 'request' : 'concurrent requests'} · {view.execution.context.toLocaleString()} tokens per request.
+                    {view.execution.pending && ' Applies next time the model starts.'}
+                  </p>
+                </div>
+              </div>
+            )}
+            {view.vision !== undefined && <div className="bm-row">
+              <div className="bm-main">
+                <strong>Local vision</strong>
+                <p className="hint">{view.vision === 'missing' ? 'Read images with this model. The vision download is 672 MB.'
+                  : view.vision === 'downloading' ? 'Downloading vision support…'
+                    : view.vision === 'next-start' ? 'Vision applies next time the model starts.'
+                      : 'Use Inspect image in the agent chat.'}</p>
+              </div>
+              {view.vision === 'missing' && <button type="button" className="ghost" disabled={view.busy} onClick={() => void onAct('vision:install')}>Download vision</button>}
+              {view.vision === 'downloading' && <button type="button" className="ghost" onClick={() => void onAct('vision:cancel')}>Pause</button>}
+            </div>}
             {noRoom && (
               <p className="conn-detail">
                 <CircleAlert aria-hidden="true" />

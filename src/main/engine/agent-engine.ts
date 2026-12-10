@@ -1,7 +1,7 @@
 /**
- * DeepSeek Harness's agent kernel, running inside PerkOS Runtime.
+ * The PerkOS agent engine.
  *
- * Mounts dsh's loop, sessions, tools, sandbox, approvals, compaction and
+ * Mounts the upstream loop, sessions, tools, sandbox, approvals, compaction and
  * model layer in a Cordis context of its own, with no dsh launcher, profile
  * or telemetry. One kernel serves every conversation: each one is a dsh
  * session whose folder is its fixed working directory and writable root.
@@ -187,7 +187,7 @@ class SessionLog {
   }
 }
 
-export class DshKernel {
+export class PerkOSAgentEngine {
   private readonly routes = new Map<string, EngineRoute>()
   private readonly personas = new Map<Agent, { text: string; dispose: () => void }>()
   private readonly askers = new Map<Agent, ApprovalAsker>()
@@ -213,7 +213,7 @@ export class DshKernel {
    * @param dataDir - the folder that holds `engine/` (sessions, spilled output).
    * @returns the running kernel.
    */
-  static async start(dataDir: string): Promise<DshKernel> {
+  static async start(dataDir: string): Promise<PerkOSAgentEngine> {
     const home = join(dataDir, 'engine')
     const scratch = agentWorkspaceBesideData(dataDir, 'scratch')
     const ctx = new Context()
@@ -240,7 +240,7 @@ export class DshKernel {
     const compaction = fibers.get('@deepseek-ai/dsh-compaction-basic')
     const spill = fibers.get('@deepseek-ai/dsh-spill-policy')
     if (llm === undefined || compaction === undefined || spill === undefined) throw new Error('The agent engine is missing its model layer or spill policy.')
-    return new DshKernel(ctx, credentials, llm, compaction, spill, sessionLog)
+    return new PerkOSAgentEngine(ctx, credentials, llm, compaction, spill, sessionLog)
   }
 
   /** Register or refresh a route before a turn uses it. */

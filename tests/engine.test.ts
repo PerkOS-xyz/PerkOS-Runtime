@@ -8,7 +8,7 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Engine, type EngineTurn } from '../src/main/core/engine'
 import { Knowledge } from '../src/main/core/knowledge'
-import { DshKernel } from '../src/main/engine/dsh'
+import { PerkOSAgentEngine } from '../src/main/engine/agent-engine'
 import { Orgs } from '../src/main/core/orgs'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -122,7 +122,7 @@ describe('chats on the agent engine', () => {
   it('resumes folder sessions only when their Global note policy still matches', async () => {
     const opens: Array<string | undefined> = []
     const closed: string[] = []
-    const requests: Array<Parameters<DshKernel['turn']>[1]> = []
+    const requests: Array<Parameters<PerkOSAgentEngine['turn']>[1]> = []
     let routeClass: RouteClass = 'local'
     const runtime: BotRuntime = {
       ...toolRuntime,
@@ -134,7 +134,7 @@ describe('chats on the agent engine', () => {
         opens.push(known)
         return { session: { id: known ?? `session-${opens.length}` }, status: 'idle' }
       },
-      turn: async (_agent: unknown, request: Parameters<DshKernel['turn']>[1]) => {
+      turn: async (_agent: unknown, request: Parameters<PerkOSAgentEngine['turn']>[1]) => {
         requests.push(request)
         const delta = request.persona.includes('violet cabinet') ? 'Folder answer derived from the note.' : 'Folder answer.'
         request.onEvent({ type: 'text', delta })
@@ -143,7 +143,7 @@ describe('chats on the agent engine', () => {
       close: async (agent: { session: { id: string } }) => { closed.push(agent.session.id) },
       dispose: async () => undefined,
     }
-    const start = vi.spyOn(DshKernel, 'start').mockResolvedValue(kernel as never)
+    const start = vi.spyOn(PerkOSAgentEngine, 'start').mockResolvedValue(kernel as never)
     const boot = async () => {
       const root = new Context()
       await root.plugin(Orgs, { dataDir })
@@ -328,7 +328,7 @@ describe('engine turns while this computer updates', () => {
       close: async () => undefined,
       dispose: async () => undefined,
     }
-    vi.spyOn(DshKernel, 'start').mockResolvedValue(kernel as never)
+    vi.spyOn(PerkOSAgentEngine, 'start').mockResolvedValue(kernel as never)
     const each = new Context()
     engines.push(each)
     each.provide('nodes')
@@ -359,7 +359,7 @@ describe('engine turns while this computer updates', () => {
     const route = await toolRuntime.route!('echo-1')
     const routed = { ...toolRuntime, route: async () => ({ ...route, effortLevels: ['low', 'high'] }) }
     await running.turn(turn('Warm up'))
-    const kernel = await vi.mocked(DshKernel.start).mock.results.at(-1)!.value
+    const kernel = await vi.mocked(PerkOSAgentEngine.start).mock.results.at(-1)!.value
     const capture = vi.spyOn(kernel, 'turn')
     await running.turn({ ...turn('Think'), runtime: routed, effort: 'ultra', onIdentity: observed })
     expect(capture.mock.calls[0]![1]).toMatchObject({ route: { effort: 'high' } })
