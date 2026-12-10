@@ -191,6 +191,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       release: reason => call('work.release', reason),
     },
     proof: { image: (taskId, id) => call('proof.image', taskId, id) },
+    media: { settings: () => call('media.settings'), save: settings => call('media.save', settings) },
     tasks: {
       buildWaits: projectId => call('tasks.buildWaits', projectId),
       moveWaitingBuild: (taskId, ownerNode, agentId) => call('tasks.moveWaitingBuild', taskId, ownerNode, agentId),
@@ -209,6 +210,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       reviewEvidence: (id, reviewId) => call('tasks.reviewEvidence', id, reviewId),
       folder: (id, path) => call('tasks.folder', id, path),
       file: (id, path) => call('tasks.file', id, path),
+      media: (id, path, hash) => call('tasks.media', id, path, hash),
       writeFile: (id, path, hash, contents) => call('tasks.writeFile', id, path, hash, contents),
       finishEditing: id => call('tasks.finishEditing', id),
       runFreshChecks: id => call('tasks.runFreshChecks', id),

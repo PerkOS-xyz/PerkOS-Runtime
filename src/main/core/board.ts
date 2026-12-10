@@ -1,5 +1,5 @@
 import { readTaskAttempt } from './attempt-journal'
-import { readProofShot, validProofImage } from '../../shared/proof'
+import { readProofMedia, readProofShot, validProofImage } from '../../shared/proof'
 import { MERGE_TURN_OVERRUN_LIMIT } from '../../shared/review-exits'
 import { isCheckMinutes } from '../../shared/review'
 import { readRuntimeIdentity } from '../../shared/model'
@@ -115,9 +115,10 @@ function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
       if (Array.isArray(raw[key]) && raw[key].every(file => typeof file === 'string')) failedFiles[key] = raw[key]
     }
     const tree = typeof raw['tree'] === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(raw['tree']) ? raw['tree'] : undefined
+    const media = raw.status === 'passed' ? readProofMedia(raw.media) : undefined
     const capture = readCapture(taskId, raw.capture)
     const captureToolFailure = capture && raw.status === 'skipped' ? text(raw.captureToolFailure)?.slice(0, 300) : undefined
-    return [{ ...failedFiles, ...(computer === undefined ? {} : { computer }), ...(reusedFrom === undefined ? {} : { reusedFrom }), ...(captureToolFailure ? { captureToolFailure } : {}), ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(capture === undefined ? {} : { capture }), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+    return [{ ...failedFiles, ...(computer === undefined ? {} : { computer }), ...(reusedFrom === undefined ? {} : { reusedFrom }), ...(captureToolFailure ? { captureToolFailure } : {}), ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(media === undefined ? {} : { media }), ...(capture === undefined ? {} : { capture }), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof
 }

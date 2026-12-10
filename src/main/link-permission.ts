@@ -461,6 +461,6 @@ function filterLocalResult(ctx: Context, method: string, result: unknown): unkno
 const TASK_CALLS = new Set([
   'tasks.remove', 'tasks.start', 'tasks.stop', 'tasks.note', 'tasks.moveWaitingBuild', 'tasks.resolve',
   'tasks.reviewAgain', 'tasks.sendBack', 'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision',
-  'tasks.writeFile', 'tasks.finishEditing', 'tasks.folder', 'tasks.file', 'tasks.diff', 'tasks.reviewEvidence',
+  'tasks.writeFile', 'tasks.finishEditing', 'tasks.folder', 'tasks.file', 'tasks.media', 'tasks.diff', 'tasks.reviewEvidence',
   'proof.image', TASK_RUN_EVIDENCE, 'router.handover', FINISH_LINKED_REPLACEMENT,
 ])
