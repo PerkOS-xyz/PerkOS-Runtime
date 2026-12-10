@@ -6,6 +6,7 @@ import { expect, it, vi } from 'vitest'
 import { RailProjects } from '../src/renderer/src/work/RailProjects'
 import { AppShell } from '../src/renderer/src/AppShell'
 import { UserMenu } from '../src/renderer/src/settings/UserMenu'
+import { MENU_NAME } from '../src/main/menu'
 
 const css = readFileSync('src/renderer/src/styles.css', 'utf8')
 const app = readFileSync('src/renderer/src/App.tsx', 'utf8')
@@ -75,10 +76,11 @@ it('renders the shared shell and delegates sidebar and navigation changes', asyn
     expect(host.querySelector('.frame > main').textContent).toBe('Board')
     // The PerkOS mark is the first thing in the sidebar, so it sits at the top left; the rail of icons keeps it.
     expect(host.querySelector('.rail').firstElementChild.firstElementChild.className).toBe('wordmark')
-    // The logo alone, with no word beside it; the window's own title says PerkOS Runtime.
+    // The rail uses the logo and the window title uses the application name.
     expect(host.querySelector('.wordmark').textContent).toBe('')
     expect(host.querySelector('.wordmark img').alt).toBe('PerkOS')
-    expect(readFileSync('src/main/index.ts', 'utf8')).toContain("title: 'PerkOS Runtime'")
+    expect(MENU_NAME).toBe('PerkOS')
+    expect(readFileSync('src/main/index.ts', 'utf8')).toContain('title: MENU_NAME')
     expect(readFileSync('src/renderer/src/styles.css', 'utf8')).not.toMatch(/data-rail-expanded='false'\] \.rail :is\(\.wordmark/)
     await act(async () => host.querySelector('.rail-toggle').click())
     expect(onRailExpanded).toHaveBeenLastCalledWith(true)

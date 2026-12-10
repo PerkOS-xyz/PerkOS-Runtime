@@ -2,9 +2,8 @@ import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { constants } from 'node:fs'
-import { mkdir, mkdtemp, open, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, open, realpath, rm, writeFile } from 'node:fs/promises'
 import { request, type IncomingMessage } from 'node:http'
-import { tmpdir } from 'node:os'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { promisify } from 'node:util'
 import type { MediaSettings, TaskMedia, TaskProof } from '../../shared/contract'
@@ -13,6 +12,7 @@ import { findCli } from './cli'
 import { field } from './json'
 import { storeProofImage } from './proof'
 import { reviewedTree } from './reviewer-merge'
+import { makeTemp, removeRunTemp } from './run-temp'
 import { readJson, writeJson } from './store'
 
 const run = promisify(execFile)
@@ -136,7 +136,7 @@ async function renderVideo(still: Buffer, sound: Buffer | undefined, cues: Cue[]
   const ffmpeg = findCli('ffmpeg')
   const ffprobe = findCli('ffprobe')
   if (!ffmpeg || !ffprobe) throw new Error('Install FFmpeg and ffprobe on this computer.')
-  const scratch = await mkdtemp(join(tmpdir(), 'perkos-media-'))
+  const scratch = await makeTemp('perkos-media-')
   const vtt = cues.length ? 'WEBVTT\n\n' + cues.map(cue => `${timestamp(cue.start)} --> ${timestamp(cue.end)}\n${cue.text}\n`).join('\n') : undefined
   const options = { cwd: scratch, signal, timeout: 90_000, maxBuffer: 64 * 1024, env: { PATH: '/usr/bin:/bin', LANG: 'C' } }
   try {
@@ -159,7 +159,7 @@ async function renderVideo(still: Buffer, sound: Buffer | undefined, cues: Cue[]
     const streams = new Set(stdout.trim().split(/\s+/))
     if (!streams.has('video') || (sound && !streams.has('audio')) || (vtt && !streams.has('subtitle'))) throw new Error('The render is missing a requested stream.')
     return { bytes: await localFile(scratch, output, MEDIA_VIDEO_LIMIT), vtt }
-  } finally { await rm(scratch, { recursive: true, force: true }) }
+  } finally { await removeRunTemp(scratch) }
 }
 
 export function projectMedia(folder: string, dataDir: string, node: string) {
@@ -243,6 +243,7 @@ export function projectMedia(folder: string, dataDir: string, node: string) {
     tool,
     async proof(): Promise<TaskProof[]> {
       if (recorded.length === 0) return [...failures.values()]
+      // Silent: The attachment can still be checked by its hashes if the Git tree cannot be read.
       const tree = await reviewedTree(folder).catch(() => undefined)
       const checked = await Promise.all(recorded.map(async (line): Promise<TaskProof> => {
         try {

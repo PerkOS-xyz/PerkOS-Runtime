@@ -34,6 +34,7 @@ export function browserEvidence(folder: string, dataDir: string, computer: strin
     },
     async proof() {
       if (before === undefined) return []
+      // Silent: If the current tree cannot be read, mark the after capture as stale.
       const current = after === undefined ? undefined : await tree().catch(() => undefined)
       const lines: TaskProof[] = []
       for (const capture of after === undefined ? [before] : [before, after]) {
