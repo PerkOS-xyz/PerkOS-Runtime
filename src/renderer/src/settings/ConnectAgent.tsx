@@ -1,7 +1,7 @@
 import { SettingRow, SettingSelect } from './SettingControls'
 import { useEffect, useState } from 'react'
 import {
-  agentClients, agentInvitationPrompt, agentPermissions,
+  agentClients, agentPermissions,
   type AgentClient, type AgentConnection, type AgentPermission, type ConnectedAgent,
 } from '../../../shared/agent-setup'
 import type { Project } from '../../../shared/contract'
@@ -63,10 +63,7 @@ export function ConnectAgent({ connection, enabled }: { connection: AgentConnect
         </div>
         <button type="button" className="primary" disabled={!enabled || busy || (permission === 'work' && !projects.some(project => project.id === projectId))}
           onClick={() => void run(async () => {
-            const launch = await connection.launch()
-            const invitation = launch && await connection.pair(permission, permission === 'work' ? projectId : undefined)
-            if (!launch || !invitation) throw new Error('The desktop app could not create an invitation.')
-            await navigator.clipboard.writeText(agentInvitationPrompt(launch, client, invitation, permission))
+            await connection.copyInvitation(client, permission, permission === 'work' ? projectId : undefined)
             setFeedback('Invitation copied. Paste it into your agent session.')
           })}>Copy invitation prompt</button>
       </div>

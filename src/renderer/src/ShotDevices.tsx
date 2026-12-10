@@ -4,12 +4,7 @@ import { DevicesSection } from './settings/DevicesSection'
 import { SettingsShell } from './settings/SettingsShell'
 
 const connection: AgentConnection = {
-  launch: async () => ({
-    command: '/Applications/PerkOS Bot.app/Contents/MacOS/PerkOS Bot',
-    script: '/Applications/PerkOS Bot.app/Contents/Resources/app.asar.unpacked/out/coordinator/index.cjs',
-    port: 3170,
-  }),
-  pair: async () => ({ id: 'example', code: '123456', expiresAt: Date.now() + 120_000 }),
+  copyInvitation: async () => {},
   test: async () => false,
 }
 

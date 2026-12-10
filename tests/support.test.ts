@@ -2,10 +2,12 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
+import type { BrowserWindow, IpcMainInvokeEvent } from 'electron'
 import { afterEach, beforeEach, expect, it, vi, type Mock } from 'vitest'
 import { Coordinator } from '../src/coordinator/client'
 import { callTool } from '../src/coordinator/tools'
 import { createApi } from '../src/main/api'
+import { connectBridge } from '../src/main/bridge'
 import type { Account } from '../src/main/core/account'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
@@ -15,6 +17,20 @@ import { PERKOS_API } from '../src/shared/perkos-addresses'
 import { supportGuide, type SupportDraft } from '../src/shared/support'
 import { freePort } from './free-port'
 import { sharedData } from './shared-data'
+
+type DesktopHandler = (event: IpcMainInvokeEvent, ...args: unknown[]) => Promise<unknown>
+
+const desktopIpc = vi.hoisted(() => ({
+  handlers: new Map<string, DesktopHandler>(),
+  writeText: vi.fn<(text: string) => Promise<void>>(async () => {}),
+}))
+vi.mock('electron', () => ({
+  app: { getAppPath: () => '/runtime' }, clipboard: { writeText: desktopIpc.writeText }, dialog: {}, shell: {},
+  ipcMain: {
+    handle: (channel: string, handler: DesktopHandler) => desktopIpc.handlers.set(channel, handler),
+    removeHandler: (channel: string) => desktopIpc.handlers.delete(channel),
+  },
+}))
 
 const reporter = 'ps_' + 'a'.repeat(32) + '_' + 'a'.repeat(43)
 const worker = 'ps_' + 'b'.repeat(32) + '_' + 'b'.repeat(43)
@@ -116,18 +132,35 @@ it('keeps existing browser and MCP invitations working', async () => {
   }
 })
 
-it('shares account reports with a same-account local coordinator and refuses account switches', async () => {
+it('pairs from an invitation copied by the desktop and shares account reports without a Support key', async () => {
   let account: string | undefined = 'first-account'
   const headers = vi.fn(async method => ({ authorization: 'Bearer runtime-session', dpop: method + '-proof' }))
   ctx.provide('account')
   ctx.set('account', { supportAccount: () => account, supportHeaders: headers } as unknown as Account)
   const desktop = createApi(ctx, { ...host, local: true, remote })
+  const window = { isDestroyed: () => false, webContents: { mainFrame: {}, send: vi.fn() } }
+  const stopBridge = connectBridge(ctx, window as unknown as BrowserWindow, remote)
   const port = Number(new URL(endpoint).port)
   const coord = new Coordinator(port, join(directory, 'account-coordinator.json'))
   const view = new Coordinator(port, join(directory, 'view-coordinator.json'))
   vi.stubEnv('PERKOS_SUPPORT_KEY', '')
   try {
-    await coord.pair(remote.pairAgent('coordinate').code, 'Signed-in coordinator')
+    desktopIpc.writeText.mockClear()
+    const copy = desktopIpc.handlers.get('perkos:mcp.copyInvitation')!
+    const desktopEvent = { sender: window.webContents, senderFrame: window.webContents.mainFrame } as unknown as IpcMainInvokeEvent
+    await expect(copy({ ...desktopEvent, senderFrame: {} } as IpcMainInvokeEvent, 'codex', 'coordinate')).rejects.toThrow()
+    await expect(copy(desktopEvent, 'invalid', 'coordinate')).rejects.toThrow('Choose an MCP client.')
+    await expect(copy(desktopEvent, 'codex', 'work')).rejects.toThrow('Choose the project the agent may work on.')
+    expect(desktopIpc.writeText).not.toHaveBeenCalled()
+    desktopIpc.writeText.mockRejectedValueOnce(new Error('Could not write to the system clipboard.'))
+    await expect(copy(desktopEvent, 'codex', 'coordinate')).rejects.toThrow('Could not write to the system clipboard.')
+    desktopIpc.writeText.mockClear()
+    await expect(copy(desktopEvent, 'codex', 'coordinate')).resolves.toBeUndefined()
+    expect(desktopIpc.writeText).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('codex mcp add'))
+    const prompt = desktopIpc.writeText.mock.lastCall![0]
+    const code = /"code":"(agent-[A-Za-z0-9_-]{43})"/.exec(prompt)?.[1]
+    expect(code).toBeDefined()
+    await coord.pair(code!, 'Signed-in coordinator')
     await view.pair(remote.pairAgent('view').code, 'Viewer')
     const app = await desktop.handlers['support.submitWithSession']!(draft)
     expect(headers).toHaveBeenLastCalledWith('POST', 'first-account')
@@ -146,6 +179,7 @@ it('shares account reports with a same-account local coordinator and refuses acc
   } finally {
     coord.close()
     view.close()
+    stopBridge()
     desktop.dispose()
   }
 })
