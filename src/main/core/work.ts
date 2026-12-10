@@ -9321,6 +9321,7 @@ export class Work extends Service {
         earlier: '',
         signal,
         seatTools,
+        preview: journalRun.kind === 'build' ? true : undefined,
         retryConnectionDrops: journalRun.kind === 'build',
         onIdentity: (model, appliedEffort) => observe({ model, modelSource: 'flag', effort: appliedEffort, ...(effort && !appliedEffort ? { effortUnavailable: true } : {}) }),
         onStatus: () => {

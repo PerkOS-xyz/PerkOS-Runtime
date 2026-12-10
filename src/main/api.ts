@@ -2138,7 +2138,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
           return ctx.sparkyDesk.requestProjectFolder(sparky, id, project, words, requestId)
         }
       }
-      return ctx.chats.send(id, words, requestId)
+      return ctx.chats.send(id, words, requestId, host.local && host.peer === undefined ? { preview: true } : undefined)
     },
     'chats.stop': botId => ctx.chats.stop(text(botId, 'agent')),
     'chats.clear': botId => {

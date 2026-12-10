@@ -15,6 +15,7 @@ import { connectionDrop } from '../../shared/runtime-exits'
 import { type Access, PerkOSAgentEngine, type TurnOutcome } from '../engine/agent-engine'
 import { describeTool, shortOutput, toolFailed } from '../engine/tools'
 import type { BotRuntime, EngineRoute } from './runtime'
+import { projectBrowserTool, type ProjectBrowserFactory } from './project-browser'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -37,6 +38,7 @@ export interface EngineTurn {
   model: string
   /** The initial route, when the chat used it to decide its prompt permissions. */
   route?: EngineRoute
+  preview?: true
   /** Global note policy that must match before an own-chat session can continue. */
   knowledgePolicy?: string
   effort?: string
@@ -78,6 +80,7 @@ interface Stored {
 }
 
 export class Engine extends Service {
+  projectBrowser?: ProjectBrowserFactory
   private kernel: Promise<PerkOSAgentEngine> | undefined
   private readonly file: string
   private readonly live = new Map<string, Omit<Stored, 'sessionId'> & { agent: Agent }>()
@@ -137,17 +140,20 @@ export class Engine extends Service {
     }
     let route = withEffort(turn.route ?? await runtime.route(turn.model))
     const kernel = await this.start(turn.onStatus)
+    // Local preview results may contain project data. Never resume this session on another route class.
+    const browserFactory = route.routeClass === 'local' && turn.preview ? this.projectBrowser : undefined
+    const knowledgePolicy = browserFactory === undefined ? turn.knowledgePolicy : JSON.stringify([turn.knowledgePolicy ?? null, 'local-preview'])
 
     const stored = this.stored()[turn.chatId]
     let current = this.live.get(turn.chatId)
-    if (current !== undefined && (current.folder !== turn.folder || current.knowledgePolicy !== turn.knowledgePolicy)) {
+    if (current !== undefined && (current.folder !== turn.folder || current.knowledgePolicy !== knowledgePolicy)) {
       this.live.delete(turn.chatId)
       await kernel.close(current.agent)
       current = undefined
     }
-    const known = stored?.folder === turn.folder && stored.knowledgePolicy === turn.knowledgePolicy ? stored.sessionId : undefined
+    const known = stored?.folder === turn.folder && stored.knowledgePolicy === knowledgePolicy ? stored.sessionId : undefined
     const agent = current?.agent ?? await kernel.open(known, turn.folder, route)
-    const continuation = { folder: turn.folder, knowledgePolicy: turn.knowledgePolicy }
+    const continuation = { folder: turn.folder, knowledgePolicy }
     this.live.set(turn.chatId, { agent, ...continuation })
     const sessionId = String(agent.session.id)
     const fresh = sessionId !== known
@@ -164,7 +170,9 @@ export class Engine extends Service {
       let produced = false
       const answering = route
       turn.onIdentity?.(answering.model, answering.effort)
+      const preview = browserFactory?.(turn.folder)
       outcome = await kernel.turn(agent, {
+        projectPreview: preview === undefined ? undefined : projectBrowserTool(preview, turn.signal),
         route: answering,
         commands: turn.seatTools?.commands,
         access: turn.access,
@@ -206,7 +214,7 @@ export class Engine extends Service {
           }
         },
         ask: async request => this.ask(request, turn),
-      })
+      }).finally(() => preview?.close())
       // A provider that failed before answering rests, and the turn moves to the next one.
       if (outcome.kind !== 'error' || produced || attempt >= 2 || turn.signal.aborted || runtime.cool === undefined || !retryable(outcome)) break
       if (turn.retryConnectionDrops && connectionDrop(outcome.message) !== undefined) break
@@ -220,7 +228,7 @@ export class Engine extends Service {
         // No other provider is connected: the error stands.
         break
       }
-      if (next.id === answering.id) break
+      if (next.id === answering.id || (browserFactory !== undefined && next.routeClass !== 'local')) break
       turn.onStatus(`${answering.label} ${busy ? 'is busy' : 'did not answer'}. Trying ${next.label}…`)
       route = next
       // The person's message is already in the conversation.
