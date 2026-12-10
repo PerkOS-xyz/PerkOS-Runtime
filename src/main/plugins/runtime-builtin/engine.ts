@@ -22,7 +22,7 @@ import { dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { downloadVerified, type DownloadProgress } from '../../core/download'
 import { readJson, writeJson } from '../../core/store'
-import { LOCAL_MODELS, SMALLEST_MODEL, type LocalModel } from './catalog'
+import { LOCAL_MODELS, SMALLEST_MODEL, type Computer, type LocalModel } from './catalog'
 import { serverProcesses, type ServerProcesses } from './server-processes'
 
 import type { LocalMemoryProfile } from '../../../shared/contract'
@@ -65,6 +65,11 @@ export interface LocalServer {
 
 const GIB = 1024 ** 3
 
+/** Default to one smaller context on Apple Silicon computers up to the tested memory tier. */
+export function defaultMemoryProfile({ platform, arch, memory }: Pick<Computer, 'platform' | 'arch' | 'memory'>): LocalMemoryProfile {
+  return platform === 'darwin' && arch === 'arm64' && memory <= 36 * GIB ? 'low-memory' : 'balanced'
+}
+
 /** Reserve a full context per slot; smaller machines queue requests in one slot. */
 export function contextPlan(memory: number, profile: LocalMemoryProfile = 'balanced'): { slots: number; context: number } {
   if (profile === 'low-memory') return { slots: 1, context: 32768 }
@@ -91,16 +96,22 @@ export class BuiltinEngine {
   private closed = false
   private readonly stopOnExit = (): void => this.stop()
 
-  constructor(private readonly root: string, private readonly processes: ServerProcesses = serverProcesses) {
+  constructor(
+    private readonly root: string,
+    private readonly processes: ServerProcesses = serverProcesses,
+    private readonly defaultProfile: LocalMemoryProfile = 'balanced',
+  ) {
     this.sweep()
   }
 
   get profile(): LocalMemoryProfile {
     try {
-      return readJson(join(this.root, 'memory-profile.json'), undefined) === 'low-memory' ? 'low-memory' : 'balanced'
+      const saved = readJson(join(this.root, 'memory-profile.json'), undefined)
+      if (saved === 'low-memory' || saved === 'balanced') return saved
     } catch {
-      return 'balanced'
+      // A missing or unreadable preference uses the computer's default.
     }
+    return this.defaultProfile
   }
 
   setProfile(profile: LocalMemoryProfile): void {
