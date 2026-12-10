@@ -67,7 +67,7 @@ it.each([['win', 'darwin', 'x64'], ['win', 'linux', 'x64'], ['win', 'win32', 'ar
 
 it('verifies that the packaged application is a Windows x64 executable', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'perkos Windows package '))
-  const exe = join(dir, 'PerkOS Bot.exe')
+  const exe = join(dir, 'PerkOS.exe')
   try {
     const header = Buffer.alloc(70)
     header.write('MZ')

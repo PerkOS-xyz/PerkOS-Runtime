@@ -93,7 +93,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       await writeFile(picked.filePath, json, { mode: 0o600 })
       return true
     },
-    testNotice: () => showNotice(window, 'PerkOS Bot test notice', 'System notices are working. Click to return to PerkOS Bot.'),
+    testNotice: () => showNotice(window, 'PerkOS test notice', 'System notices are working. Click to return to PerkOS.'),
     ...(openWindow === undefined ? {} : { openWindow }),
     ...(remote === undefined ? {} : { remote }),
     pickFolder: async (current, title) => {

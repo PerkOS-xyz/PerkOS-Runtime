@@ -2,7 +2,7 @@
 
 PerkOS Runtime is the PerkOS desktop app: local-first, where a person creates agents (bots) and works with them. A bot runs on a runtime: a local model, the person's own agent CLI signed in with their own subscription, or their own Hermes or OpenClaw agent on this machine or another one. With a PerkOS subscription, bots can also run in PerkOS Cloud.
 
-The repository was PerkOS-Bot until 2026-11-08; the earlier PerkOS Runtime is now PerkOS-Runtime-V1. The app keeps `productName: "PerkOS Bot"` in `package.json` because Electron names the data folder after it (`~/Library/Application Support/PerkOS Bot` on macOS); `PerkOS Runtime` is V1's data folder, so the two apps never share data.
+The packaged app is named PerkOS. Existing desktop data remains under `PerkOS Bot/data` in the platform app data directory. `PERKOS_DATA_DIR` selects a different store. The earlier PerkOS Runtime is now PerkOS-Runtime-V1.
 
 How PerkOS Runtime becomes a full agent harness (the loop, tools, permissions, sandbox, sessions, compaction and the person's own agents as delegates) is in [HARNESS.md](HARNESS.md).
 

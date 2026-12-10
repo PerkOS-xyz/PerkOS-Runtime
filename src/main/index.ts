@@ -146,7 +146,7 @@ async function main(): Promise<void> {
     height: Math.min(900, area.height),
     minWidth: 960,
     minHeight: 620,
-    title: 'PerkOS Runtime',
+    title: MENU_NAME,
     icon,
     backgroundColor: '#0d0a09',
     show: false,

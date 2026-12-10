@@ -9,8 +9,8 @@ import { agentLaunch } from '../src/main/agent-launch'
 import { agentInvitationPrompt, agentSetup } from '../src/shared/agent-setup'
 
 const launch = {
-  command: '/Applications/PerkOS Bot.app/Contents/MacOS/PerkOS Bot',
-  script: '/Applications/PerkOS Bot.app/Contents/Resources/app.asar.unpacked/out/coordinator/index.cjs',
+  command: '/Applications/PerkOS.app/Contents/MacOS/PerkOS',
+  script: '/Applications/PerkOS.app/Contents/Resources/app.asar.unpacked/out/coordinator/index.cjs',
   port: 4812,
 }
 const stdio = (profile: string) => ({
@@ -20,17 +20,17 @@ const stdio = (profile: string) => ({
 })
 
 it('maps the installed app and its unpacked entry to an executable and arguments', () => {
-  expect(agentLaunch(launch.command, '/Applications/PerkOS Bot.app/Contents/Resources/app.asar', 4812)).toEqual({
+  expect(agentLaunch(launch.command, '/Applications/PerkOS.app/Contents/Resources/app.asar', 4812)).toEqual({
     ...launch,
-    script: join('/Applications/PerkOS Bot.app/Contents/Resources/app.asar.unpacked', 'out', 'coordinator', 'index.cjs'),
+    script: join('/Applications/PerkOS.app/Contents/Resources/app.asar.unpacked', 'out', 'coordinator', 'index.cjs'),
   })
   expect(agentLaunch(launch.command, 'checkout', 3170).script).toBe(join('checkout', 'out', 'coordinator', 'index.cjs'))
 })
 
 it.each([String.raw`C:\Users\O'Brien`, String.raw`\\qa-host\O'Brien`])('quotes Windows paths under %s for PowerShell', root => {
   const launch = {
-    command: root + String.raw`\PerkOS Bot\PerkOS Bot.exe`,
-    script: root + String.raw`\PerkOS Bot\resources\app.asar.unpacked\out\coordinator\index.cjs`,
+    command: root + String.raw`\PerkOS\PerkOS.exe`,
+    script: root + String.raw`\PerkOS\resources\app.asar.unpacked\out\coordinator\index.cjs`,
     port: 4812,
   }
   const prompt = agentInvitationPrompt(launch, 'codex', { id: 'example', code: 'example', expiresAt: 0 }, 'view')
@@ -41,7 +41,7 @@ it.each([String.raw`C:\Users\O'Brien`, String.raw`\\qa-host\O'Brien`])('quotes W
 it('launches the AppImage coordinator through a stable executable and resolves its new mount', async () => {
   const folder = await mkdtemp(join(tmpdir(), 'perkos AppImage '))
   try {
-    const image = join(folder, 'PerkOS Bot.AppImage')
+    const image = join(folder, 'PerkOS.AppImage')
     const mount = join(folder, 'new-mount')
     const resources = join(mount, 'resources')
     const executable = join(mount, 'perkos-runtime')
@@ -71,11 +71,11 @@ it('formats Claude Code user JSON, Codex TOML, OpenClaw JSON and generic stdio',
   expect(claude.file).toBe('~/.claude.json')
   expect(JSON.parse(claude.config)).toEqual({ mcpServers: { perkos: { type: 'stdio', ...stdio('claude') } } })
 
-  const codex = agentSetup({ ...launch, command: 'C:\\Program Files\\PerkOS Bot.exe' }, 'codex')
+  const codex = agentSetup({ ...launch, command: 'C:\\Program Files\\PerkOS.exe' }, 'codex')
   expect(codex.file).toBe('~/.codex/config.toml')
   expect(codex.config.split('\n')).toEqual([
     '[mcp_servers.perkos]',
-    'command = ' + JSON.stringify('C:\\Program Files\\PerkOS Bot.exe'),
+    'command = ' + JSON.stringify('C:\\Program Files\\PerkOS.exe'),
     'args = ' + JSON.stringify(stdio('codex').args),
     'tool_timeout_sec = 620',
     '[mcp_servers.perkos.env]',
