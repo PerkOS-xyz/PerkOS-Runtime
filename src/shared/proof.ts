@@ -54,6 +54,8 @@ export function validProofImage(value: unknown): value is import('./contract').P
 }
 
 /** Bounds for media attached to a review, shared by the recorder and board reader. */
+export const PROJECT_MEDIA_TOOL = 'project_media'
+
 export const MEDIA_IMAGE_LIMIT = 8 * 1024 * 1024
 export const MEDIA_VIDEO_LIMIT = 6 * 1024 * 1024
 

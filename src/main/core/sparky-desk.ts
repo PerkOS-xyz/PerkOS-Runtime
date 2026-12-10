@@ -37,7 +37,7 @@ import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
 import { activeMergeStalls, mergeStallForBoard } from '../merge-stall'
 import { builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
-import { pullLabel, taskLabel, waitingFor } from '../../shared/tasks'
+import { CLOSED_WITHOUT_MERGE, pullLabel, taskLabel, waitingFor, type TaskBlocker } from '../../shared/tasks'
 import { reviewHoldNotice } from '../../shared/review-limit'
 import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, isRouterWait, readyToRoute, reportedBuildAccessNotice, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterOverview, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
@@ -210,6 +210,28 @@ function namedTasks(board: readonly Task[], text: string): Task[] {
       return name !== '' && !byReference(task) && phrase.includes(' ' + name + ' ')
     }),
   ]
+}
+
+const taskWaitQuestion = /(?:^|[\s¿])(?:why|what(?:['’]s)?|which|por qu[eé]|qu[eé]|cu[aá]l(?:es)?)(?=\s).*\b(?:wait(?:ing|s)?|block(?:ed|ing|s)?|stuck|prerequisites?|depend(?:s on|enc(?:y|ies))|backlog|not start\w*|won['’]t start|hasn['’]t started|on hold|espera\w*|bloquea\w*|detenid[oa]s?|depende\w*|dependencias?|prerrequisitos?|no (?:arranca|inicia|empieza)|cola)\b/iu
+const taskStartRequest = /^\s*(?:sparky[, ]+)?(?:(?:please|por favor)[, ]+)?(?:(?:can|could|would) you (?:start|run)|(?:puedes|podr[ií]as) (?:iniciar|arrancar|ejecutar)|start|run|inicia|arranca|ejecuta)\s+(?:(?:the task|task|la tarea|tarea|la)\s+)?([\p{L}\p{N}_-]+)(?:\s+(?:now|ahora))?(?:,?\s+(?:please|por favor))?[.!?]*\s*$/iu
+
+function requestedStart(board: readonly Task[], text: string): Task | undefined {
+  const reference = taskStartRequest.exec(text)?.[1]?.toLowerCase()
+  if (reference === undefined) return undefined
+  const tasks = board.filter(task => task.code?.toLowerCase() === reference || task.id.toLowerCase() === reference)
+  return tasks.length === 1 ? tasks[0] : undefined
+}
+
+function taskWaitingReason(task: Task, blockers: readonly TaskBlocker[]): string | undefined {
+  if (task.status === 'Review') return task.reviewNotice
+  if (task.status !== 'Backlog' && task.status !== 'In progress') return undefined
+  if (blockers.length > 0) return 'Waits for ' + blockers.map(blocker => {
+    const state = blocker.deleted ? 'unavailable' : blocker.completion?.kind === 'closed-without-merge' ? CLOSED_WITHOUT_MERGE : blocker.status
+    const name = blocker.code === blocker.name ? blocker.name : taskLabel(blocker)
+    return `${name} (${state})`
+  }).join(', ') + '.'
+  const routingWait = task.rebalanceNotice?.split('\n').at(-1)
+  return routingWait !== undefined && isRouterWait(routingWait) ? routingWait : task.waitNotice
 }
 
 const sendRequest = /^\s*(?:Sparky(?: Admin)?[, ]+)?(?:(?:can|could|would|will) you\s+)?(?:please[ ,]+)?send\s+/i
@@ -1258,8 +1280,11 @@ export class SparkyDesk extends Service {
       this.closeAnsweredProposal(projectId, previous)
       return message
     }
-    const wantsBuilders = builderQuestion.test(text) || whyBuildsWait.test(text)
-      || /\bpor qu[eé]\s+(?=.*\b(?:tareas?|tasks?)\b).*\b(?:esperan?|detenidas?|bloqueadas?)\b/i.test(text)
+    const board = this.ctx.projects.board(projectId)
+    const named = taskWaitQuestion.test(text) ? namedTasks(board, text).map(task => task.id) : []
+    const start = canPropose ? requestedStart(board, text) : undefined
+    const wantsBuilders = named.length === 0 && (builderQuestion.test(text) || whyBuildsWait.test(text)
+      || /\bpor qu[eé]\s+(?=.*\b(?:tareas?|tasks?)\b).*\b(?:esperan?|detenidas?|bloqueadas?)\b/i.test(text))
     const wantsDashboard = dashboardRequested.test(text)
     const wantsGeneralStatus = generalStatus.test(text.trim())
     const wantsStatus = statusInWords.some(pattern => pattern.test(text.trim()))
@@ -1277,6 +1302,26 @@ export class SparkyDesk extends Service {
       knowledgeScopes: () => [projectScope(projectId), 'global'],
       coordinatorKnowledge: asking?.for.kind === 'coordinator',
       finish: async (message, id, signal, followUp) => {
+        if (message.partial !== true && start !== undefined) {
+          const content = 'PROPOSE: ' + JSON.stringify([{ kind: 'start', task: start.id }])
+          return answered(await this.propose(projectId, { ...message, content }, id, canPropose, peers, text, signal, followUp, false, asking, window?.fix))
+        }
+        if (message.partial !== true && named.length > 0) {
+          const project = this.projectOf(projectId)
+          const board = this.ctx.projects.board(projectId)
+          const waiting = waitingFor(board)
+          const related = board.filter(task => named.includes(task.id))
+          const content = related.length === 0 ? 'Those tasks are no longer on this board.' : related.map(task => {
+            const reason = taskWaitingReason(task, waiting.get(task.id) ?? [])
+              ?? (task.status === 'Backlog' && task.dispatchState === undefined && task.ownerNode === undefined
+                ? 'A builder or computer has not been assigned.'
+                : task.status === 'Backlog' && task.dispatchState === undefined && !project.autoRun
+                  ? 'Automatic building is off for this project.'
+                  : 'No wait reason is recorded.')
+            return `${taskLabel(task)} · ${task.status}. ${reason}`
+          }).join('\n')
+          return answered({ ...message, content })
+        }
         const reply = splitWorkload(message.content)
         const builders = message.partial !== true && (wantsBuilders || reply.builders)
         const idle = snapshot?.idleReason === undefined || snapshot.waitingGroups === undefined
@@ -1735,10 +1780,9 @@ export class SparkyDesk extends Service {
     if (idle !== undefined) lines.push(builderIdleText(idle))
     const board = this.ctx.projects.board(project.id)
     const named = namedTasks(board, question)
+    const waitingByTask = waitingFor(board)
     const taskWaits = (named.length === 0 ? board : named).flatMap(task => {
-      if (task.status !== 'Backlog' && task.status !== 'In progress') return []
-      const routingWait = task.rebalanceNotice?.split('\n').at(-1)
-      const wait = routingWait !== undefined && isRouterWait(routingWait) ? routingWait : task.waitNotice
+      const wait = taskWaitingReason(task, waitingByTask.get(task.id) ?? [])
       return wait === undefined ? [] : [`${taskLabel(task)}. ${wait}`]
     })
     lines.push(...taskWaits.slice(0, 20))
