@@ -15,7 +15,7 @@ describe('PerkOS Local image inspection', () => {
     vi.spyOn(BuiltinEngine.prototype, 'installed').mockReturnValue(true)
     vi.spyOn(BuiltinEngine.prototype, 'visionInstalled').mockReturnValue(true)
     vi.spyOn(BuiltinEngine.prototype, 'start').mockResolvedValue({
-      baseURL: 'http://127.0.0.1:4021/v1', apiKey: 'test', model: SMALLEST_MODEL, context: 32768, vision,
+      baseURL: 'http://127.0.0.1:4021/v1', apiKey: 'test', model: SMALLEST_MODEL, context: 32768, profile: 'balanced', vision,
     })
     const fetcher = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ choices: [{ message: { content: 'Blue' } }] }))
     try {

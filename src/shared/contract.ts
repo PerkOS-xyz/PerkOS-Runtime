@@ -2685,7 +2685,7 @@ export interface PerkosApi {
     /** Open an HTML page chosen from this agent’s work folder in a local preview. */
     preview(botId: string): Promise<void>
     /** Choose an image and inspect it locally. Undefined when the picker is cancelled. */
-    inspectImage(botId: string, question: string): Promise<string | undefined>
+    inspectImage(botId: string, question: string, fromPreview?: boolean): Promise<string | undefined>
     /** Set the agent's folder from its typed path, for a device with no folder picker. Refused with a sentence when it is not a folder there. */
     setFolderPath(botId: string, path: string): Promise<string>
     /** Stop working in a folder; the agent only chats again. */

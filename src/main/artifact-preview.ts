@@ -54,7 +54,7 @@ async function previewFile(folder: string, url: URL): Promise<Response> {
 
 /** One unprivileged, local preview. Assets resolve inside the selected work folder. */
 export class ArtifactPreview {
-  private root: { host: string; folder: string } | undefined
+  private root: { host: string; folder: string; chatId: string } | undefined
   private active: BrowserWindow | undefined
   private readonly isolated = session.fromPartition('perkos-artifact-preview', { cache: false })
 
@@ -76,7 +76,7 @@ export class ArtifactPreview {
     return destination?.protocol === `${scheme}:` && destination.host === this.root?.host
   }
 
-  async open(owner: BrowserWindow, folder: string): Promise<void> {
+  async open(owner: BrowserWindow, folder: string, chatId: string): Promise<void> {
     const root = await realpath(folder)
     const picked = await dialog.showOpenDialog(owner, {
       title: 'Preview a page from this folder', defaultPath: root, properties: ['openFile'],
@@ -89,7 +89,7 @@ export class ArtifactPreview {
     if (path === undefined || !/\.html?$/i.test(path)) throw new Error('Choose an HTML page inside the agent’s work folder.')
     this.close()
     const host = randomUUID()
-    this.root = { host, folder: root }
+    this.root = { host, folder: root, chatId }
     const preview = new BrowserWindow({
       parent: owner, title: 'PerkOS Preview', width: 1080, height: 760,
       webPreferences: { session: this.isolated, sandbox: true, nodeIntegration: false, contextIsolation: true, spellcheck: false },
@@ -109,6 +109,18 @@ export class ArtifactPreview {
       this.close()
       throw error
     }
+  }
+
+  async capture(owner: BrowserWindow, chatId: string, folder: string | undefined): Promise<Electron.NativeImage> {
+    const preview = this.active
+    const root = this.root
+    if (preview === undefined || root === undefined || folder === undefined || preview.getParentWindow() !== owner || root.chatId !== chatId || root.folder !== await realpath(folder)) {
+      throw new Error('Open a preview in this agent chat first.')
+    }
+    if (this.active !== preview) throw new Error('The preview closed before it could be captured.')
+    const image = await preview.webContents.capturePage()
+    if (this.active !== preview || image.isEmpty()) throw new Error('The preview closed before it could be captured.')
+    return image
   }
 
   close(): void {

@@ -130,36 +130,21 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       const folder = ctx.chats.folder(botId)
       if (folder === undefined) throw new Error('Choose a work folder first.')
       preview ??= new ArtifactPreview()
-      await preview.open(dialogWindow(), folder)
+      await preview.open(dialogWindow(), folder, botId)
     },
-    'chats.inspectImage': async (botId, question) => {
-      const bot = typeof botId === 'string' ? ctx.bots.get(botId) : undefined
+    'chats.inspectImage': async (botId, question, fromPreview) => {
+      if (typeof botId !== 'string') throw new Error('Choose an agent using PerkOS Local.')
+      const bot = ctx.bots.get(botId)
       const runtime = bot?.runtime === 'builtin' ? ctx.runtimes.get(bot.runtime) : undefined
       if (bot === undefined || runtime?.inspectImage === undefined) throw new Error('Choose an agent using PerkOS Local.')
       if (typeof question !== 'string' || question.length > 1200) throw new Error('Ask a question up to 1,200 characters.')
       const owner = dialogWindow()
-      const picked = await dialog.showOpenDialog(owner, {
-        title: 'Choose an image to inspect locally', properties: ['openFile'],
-        filters: [{ name: 'PNG images', extensions: ['png'] }],
-      })
-      const file = picked.filePaths[0]
-      if (picked.canceled || file === undefined || owner.isDestroyed()) return undefined
-      const input = await open(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
-      let image: Electron.NativeImage
-      try {
-        const info = await input.stat()
-        if (!info.isFile() || info.size > 12 * 1024 * 1024) throw new Error('Choose a PNG up to 12 MB.')
-        // Reading at most the size checked above also bounds a file that grows while we read it.
-        const bytes = Buffer.alloc(info.size)
-        const { bytesRead } = await input.read(bytes, 0, bytes.length, 0)
-        if (bytesRead < 24 || !bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) || bytes.toString('ascii', 12, 16) !== 'IHDR') {
-          throw new Error('Choose a PNG image.')
-        }
-        const pixels = bytes.readUInt32BE(16) * bytes.readUInt32BE(20)
-        if (pixels < 1 || pixels > 16_000_000) throw new Error('Choose a PNG up to 16 megapixels.')
-        image = nativeImage.createFromBuffer(bytes.subarray(0, bytesRead))
-      } finally { await input.close() }
-      if (image.isEmpty()) throw new Error('PerkOS could not read that PNG.')
+      const selected = fromPreview === true ? await preview?.capture(owner, botId, ctx.chats.folder(botId)) : await pickVisionImage(owner)
+      if (selected === undefined || owner.isDestroyed()) {
+        if (fromPreview === true && !owner.isDestroyed()) throw new Error('Open a preview in this agent chat first.')
+        return undefined
+      }
+      let image = selected
       const { width, height } = image.getSize()
       if (Math.max(width, height) > 1440) image = image.resize(width >= height ? { width: 1440 } : { height: 1440 })
       const controller = new AbortController()
@@ -209,4 +194,30 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     api.dispose()
     stop()
   }
+}
+
+async function pickVisionImage(owner: BrowserWindow): Promise<Electron.NativeImage | undefined> {
+  const picked = await dialog.showOpenDialog(owner, {
+    title: 'Choose an image to inspect locally', properties: ['openFile'],
+    filters: [{ name: 'PNG images', extensions: ['png'] }],
+  })
+  const file = picked.filePaths[0]
+  if (picked.canceled || file === undefined || owner.isDestroyed()) return undefined
+  const input = await open(file, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+  let image: Electron.NativeImage
+  try {
+    const info = await input.stat()
+    if (!info.isFile() || info.size > 12 * 1024 * 1024) throw new Error('Choose a PNG up to 12 MB.')
+    // Reading at most the size checked above also bounds a file that grows while we read it.
+    const bytes = Buffer.alloc(info.size)
+    const { bytesRead } = await input.read(bytes, 0, bytes.length, 0)
+    if (bytesRead < 24 || !bytes.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) || bytes.toString('ascii', 12, 16) !== 'IHDR') {
+      throw new Error('Choose a PNG image.')
+    }
+    const pixels = bytes.readUInt32BE(16) * bytes.readUInt32BE(20)
+    if (pixels < 1 || pixels > 16_000_000) throw new Error('Choose a PNG up to 16 megapixels.')
+    image = nativeImage.createFromBuffer(bytes.subarray(0, bytesRead))
+  } finally { await input.close() }
+  if (image.isEmpty()) throw new Error('PerkOS could not read that PNG.')
+  return image
 }

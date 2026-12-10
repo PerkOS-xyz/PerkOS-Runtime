@@ -49,7 +49,7 @@ In the desktop agent chat, choose **Preview** after setting a work folder. Pick 
 
 When a model is unavailable, open **Settings → Models** and read the state shown by its runtime. Sign in with the runtime's own sign-in flow or choose another ready runtime.
 
-For image questions, select the supported model under **Settings → Models** and choose **Download vision**. After the model starts with vision support, open the agent chat, select **Inspect image**, and choose a PNG. PerkOS analyzes it on this computer and shows the answer in the inspection panel.
+For image questions, select the supported model under **Settings → Models** and choose **Download vision**. After the model starts with vision support, open the agent chat, select **Inspect image**, and choose a PNG. PerkOS analyzes it on this computer and shows the answer in the inspection panel. Choose **Inspect open preview** to inspect the HTML preview from this chat. Use **Ask agent to fix** to send the visual observations to the agent.
 
 ## Sparky and decisions
 
