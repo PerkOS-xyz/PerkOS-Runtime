@@ -20,7 +20,7 @@ import { LOCAL_MODELS, MEMORY_SHARE, SMALLEST_MODEL, diskNeededGb, fitsDisk, nee
 import { ModelChoice, currentModel } from './choice'
 import { CustomModels } from './custom'
 import { ModelSections, SECTION_IDS } from './sections'
-import { BuiltinEngine, unsupportedReason } from './engine'
+import { BuiltinEngine, contextPlan, unsupportedReason } from './engine'
 import { sse } from '../../core/sse'
 
 export const name = 'runtime-builtin'
@@ -107,6 +107,7 @@ class BuiltinRuntime implements BotRuntime {
    */
   private view({ offer, current, runnable, computer, sections, visible }: Look, blocked?: string): BuiltinView {
     const appleSilicon = computer.platform === 'darwin' && computer.arch === 'arm64'
+    const profile = this.engine.profile
     const memoryGb = computer.memory / GIB
     const running = this.engine.running()
     const inUse = current !== undefined && this.engine.installed(current) ? current.id : undefined
@@ -158,6 +159,11 @@ class BuiltinRuntime implements BotRuntime {
         ...(computer.freeDisk === undefined ? {} : { freeDiskGb: Math.round(computer.freeDisk / GB) }),
         ...(blocked === undefined ? {} : { blocked }),
       },
+      execution: {
+        profile,
+        ...contextPlan(computer.memory, profile),
+        pending: running !== undefined && running.profile !== profile,
+      },
       busy: this.install !== undefined,
       sections,
       models: blocked === undefined ? models : [],
@@ -165,7 +171,7 @@ class BuiltinRuntime implements BotRuntime {
   }
 
   async status(): Promise<RuntimeStatus> {
-    const base = { id: this.id, label: 'Built-in model', where: 'On this computer', local: true, routeClass: this.routeClass, models: [] as string[], defaultModel: '' }
+    const base = { id: this.id, label: 'PerkOS Local', where: 'On this computer', local: true, routeClass: this.routeClass, models: [] as string[], defaultModel: '' }
     const { platform, arch, memory } = this.computer()
     const reason = unsupportedReason(platform, arch, memory)
     const seen = this.look()
@@ -246,6 +252,11 @@ class BuiltinRuntime implements BotRuntime {
       return
     }
     const { current, onDisk, runnable, computer, visible } = this.look()
+    if (verb === 'profile' && (id === 'balanced' || id === 'low-memory')) {
+      this.engine.setProfile(id)
+      this.onChange()
+      return
+    }
     if (verb === 'install') {
       const model = id === undefined ? current : runnable.find(each => each.id === id && fitsDisk(each, computer.freeDisk, computer.have?.[each.id]))
       if (model === undefined || !visible.includes(model)) throw new Error('That model is not offered for this computer.')

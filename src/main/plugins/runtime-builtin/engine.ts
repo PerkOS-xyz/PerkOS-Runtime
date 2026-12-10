@@ -25,6 +25,8 @@ import { readJson, writeJson } from '../../core/store'
 import { LOCAL_MODELS, type LocalModel } from './catalog'
 import { serverProcesses, type ServerProcesses } from './server-processes'
 
+import type { LocalMemoryProfile } from '../../../shared/contract'
+
 const ENGINE_BUILD = 'b11671'
 const ENGINE_RELEASE = `https://github.com/ggml-org/llama.cpp/releases/download/${ENGINE_BUILD}`
 const SERVER_BINARY = process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'
@@ -51,13 +53,15 @@ export interface LocalServer {
   baseURL: string
   apiKey: string
   context: number
+  profile: LocalMemoryProfile
   model: LocalModel
 }
 
 const GIB = 1024 ** 3
 
 /** Reserve a full context per slot; smaller machines queue requests in one slot. */
-export function contextPlan(memory: number): { slots: number; context: number } {
+export function contextPlan(memory: number, profile: LocalMemoryProfile = 'balanced'): { slots: number; context: number } {
+  if (profile === 'low-memory') return { slots: 1, context: 32768 }
   return {
     slots: memory >= 64 * GIB ? 4 : memory >= 32 * GIB ? 2 : 1,
     context: memory >= 16 * GIB ? 65536 : 32768,
@@ -83,6 +87,18 @@ export class BuiltinEngine {
 
   constructor(private readonly root: string, private readonly processes: ServerProcesses = serverProcesses) {
     this.sweep()
+  }
+
+  get profile(): LocalMemoryProfile {
+    try {
+      return readJson(join(this.root, 'memory-profile.json'), undefined) === 'low-memory' ? 'low-memory' : 'balanced'
+    } catch {
+      return 'balanced'
+    }
+  }
+
+  setProfile(profile: LocalMemoryProfile): void {
+    writeJson(join(this.root, 'memory-profile.json'), profile)
   }
 
   private get engineDir(): string {
@@ -221,7 +237,8 @@ export class BuiltinEngine {
     if (this.closed) throw new Error('The built-in model engine is shutting down.')
     this.sweep()
     const apiKey = `local-${randomBytes(24).toString('hex')}`
-    const { slots, context } = contextPlan(totalmem())
+    const profile = this.profile
+    const { slots, context } = contextPlan(totalmem(), profile)
     const logFile = join(this.root, 'logs', 'llama-server.log')
     mkdirSync(dirname(logFile), { recursive: true })
     const log = openSync(logFile, 'w')
@@ -275,7 +292,7 @@ export class BuiltinEngine {
       // Silent: a refused connection means the server is still loading the model; the deadline below says when it never answers.
       const health = await fetch(`http://127.0.0.1:${port}/health`).catch(() => undefined)
       if (health?.ok === true && this.child?.process === child && !child.killed) {
-        this.server = { baseURL: `http://127.0.0.1:${port}/v1`, apiKey, context, model }
+        this.server = { baseURL: `http://127.0.0.1:${port}/v1`, apiKey, context, profile, model }
         return this.server
       }
       await Promise.race([sleep(400), ended])

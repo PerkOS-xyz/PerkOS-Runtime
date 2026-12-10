@@ -2570,7 +2570,7 @@ it('recovers a built-in review when free-text formatting fails twice', async () 
   const ctx = await machine(false, false, true)
   vi.spyOn(BuiltinEngine.prototype, 'installed').mockReturnValue(true)
   vi.spyOn(BuiltinEngine.prototype, 'start').mockResolvedValue({
-    baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', context: 60_000, model: SMALLEST_MODEL,
+    baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', context: 60_000, profile: 'balanced', model: SMALLEST_MODEL,
   })
   const note = 'Checked the diff and tests.'
   const malformed = note + '\n**Verdict:** **Approve**'
