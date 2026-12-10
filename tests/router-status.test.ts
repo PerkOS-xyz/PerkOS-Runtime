@@ -161,9 +161,9 @@ it('reports the builder slots, queue, availability and last finish across busine
   const self = ctx.nodes.self()
   expect(status).toMatchObject({ version: ROUTING_VERSION, nodeId: self.id, name: self.name, takes: true, limit: 1, working: 1, queued: 1 })
   expect(status.builders).toEqual([
-    { id: first.id, name: first.name, runtime: 'fake', role: 'developer', accessLevels: ['ask', 'full'], free: false },
-    { id: second.id, name: second.name, runtime: 'fake', role: 'developer', accessLevels: ['ask', 'full'], free: false },
-    { id: free.id, name: free.name, runtime: 'fake', role: 'developer', accessLevels: ['ask', 'full'], free: true },
+    { id: first.id, name: first.name, runtime: 'fake', model: 'm', role: 'developer', accessLevels: ['ask', 'full'], free: false },
+    { id: second.id, name: second.name, runtime: 'fake', model: 'm', role: 'developer', accessLevels: ['ask', 'full'], free: false },
+    { id: free.id, name: free.name, runtime: 'fake', model: 'm', role: 'developer', accessLevels: ['ask', 'full'], free: true },
   ])
   expect(status.projects).toEqual({
     [project.id]: { folder: true, held: false, builders: [first.id, free.id] },

@@ -139,6 +139,25 @@ it.each(['editing files', 'running the project check'])('skips a destination who
   expect(routeMoves(plan).moves).toEqual([])
 })
 
+it('keeps a task visible when the destination has slots but no builder with a ready model', () => {
+  const owner = status('owner', { working: 3 })
+  const dest = status('dest')
+  dest.builders[0]!.modelUnavailable = true
+  const plan = input({ statuses: { owner, dest } })
+  expect(whyNot('dest', plan)).toBe('no ready model')
+  expect(routeMoves(plan)).toMatchObject({ moves: [], kept: [{ notice: expect.stringContaining('dest: no eligible builder has a ready model') }] })
+})
+
+it('prefers a ready builder with the suggested model when more than one node has room', () => {
+  const owner = status('owner', { working: 3, builders: [{ id: 'original', name: 'Original', runtime: 'local', model: 'm', free: false }] })
+  const moreRoom = status('other', { limit: 4 })
+  const match = status('match', { limit: 1 })
+  match.builders[0]!.model = 'm'
+  expect(routeMoves(input({ statuses: { owner, other: moreRoom, match } })).moves).toMatchObject([
+    { to: { nodeId: 'match' }, rule: 'model', text: expect.stringContaining('can use m') },
+  ])
+})
+
 it('places behind the first parent even when its computer is full and its builder is busy', () => {
   const pending = task('new', { agentId: undefined, placement: { at: now }, parents: ['first', 'second'] })
   const parent = status('dest', { working: 3, builders: [{ ...status('dest').builders[0]!, free: false }] })
@@ -307,7 +326,7 @@ it.each<[Partial<RouterStatus> | undefined, Partial<RouteInput>, string]>([
   const snapshot = input()
   const args = input({ ...overrides, statuses: { ...snapshot.statuses, dest: patch && status('dest', patch) } })
   expect(whyNot('dest', args)).toBe(reason)
-  expect(routeMoves(args)).toEqual({ moves: [], kept: [{ taskId: 'ready', reason: 'no computer can take it' }] })
+  expect(routeMoves(args)).toEqual({ moves: [], kept: [{ taskId: 'ready', reason: 'no computer can take it', notice: expect.stringContaining('Waiting for an eligible builder.') }] })
 })
 
 it('prefers the most available capacity and uses the original runtime when capacity is tied', () => {
@@ -516,7 +535,7 @@ it.each<[string, Partial<RouterStatus>, string, string]>([
     .toEqual([{ taskId: 'queued', reason: 'owner can start it' }])
   expect(routeMoves(input({ board, statuses: { owner, dest: status('dest') } })).moves)
     .toMatchObject([{ taskId: 'queued', to: { nodeId: 'dest' }, rule }])
-  expect(routeMoves(input({ board, statuses: { owner } })).kept).toEqual([{ taskId: 'queued', reason: kept }])
+  expect(routeMoves(input({ board, statuses: { owner } })).kept).toEqual([{ taskId: 'queued', reason: kept, notice: expect.stringContaining('Waiting for an eligible builder.') }])
 })
 
 it('sends the task with five distinct direct and transitive waiters to the strongest computer first', () => {

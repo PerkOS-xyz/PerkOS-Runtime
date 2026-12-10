@@ -5,7 +5,7 @@ import type { JournalEvent } from '../../../shared/journal-events'
 import { LINK_LAG_ALLOWANCE_MS, linkedTimeout } from '../../../shared/linked-timeout'
 import type { LogFields } from '../../../shared/logs'
 import { reviewHold, reviewHoldLine } from '../../../shared/review-limit'
-import { buildNodeExclusion, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, placeNew, readyToRoute, routeMoves, routingDecisionText, silentOwner, silentOwnerNotice, skippedBuilders, taskLeaseExpired, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouteInput, type RouterOverview, type RouterStatus } from '../../../shared/routing'
+import { buildNodeExclusion, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, placeNew, readyToRoute, routeMoves, routingDecisionText, isRouterWait, silentOwner, silentOwnerNotice, skippedBuilders, taskLeaseExpired, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouteInput, type RouterOverview, type RouterStatus } from '../../../shared/routing'
 import { projectScope, TASK } from '../../core/board'
 import { listenBoard } from '../../core/board-queue'
 import type { BoardPass, PassWrite } from '../../core/projects'
@@ -420,12 +420,12 @@ export class RouterLook {
     if (this.disposed || this.ctx.brakes.stopped || router?.nodeId !== this.ctx.nodes.self().id) return
     for (const before of board) {
       const wait = router.moves === true ? waits.get(before.id) : undefined
-      if (wait === undefined && !before.rebalanceNotice?.includes('Waiting for ')) continue
+      if (wait === undefined && !isRouterWait(before.rebalanceNotice?.split('\n').at(-1) ?? '')) continue
       const task = this.ctx.projects.currentBoardTask(project.id, before.id)
       if (task === undefined || task.ownerNode !== before.ownerNode || task.status !== before.status) continue
       // Keep an earlier move explanation on the card when adding or clearing the wait.
       const lines = (task.rebalanceNotice ?? '').split('\n')
-      if (/^Waiting for .+ to answer\./.test(lines.at(-1) ?? '')) lines.pop()
+      if (isRouterWait(lines.at(-1) ?? '')) lines.pop()
       if (wait !== undefined) lines.push(wait)
       const notice = lines.filter(Boolean).join('\n') || undefined
       if (notice !== task.rebalanceNotice) {

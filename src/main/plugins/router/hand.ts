@@ -10,7 +10,7 @@ import { readJson, writeJson } from '../../core/store'
 import { buildCandidates, buildersFor, supportsRemoteAccess } from '../../../shared/setup'
 import { builderTargetLimit } from '../../core/capacity'
 import { isFolderWait, type BoardPass } from '../../core/projects'
-import { localRuntimeAccess, projectBuilders } from '../../core/runtime'
+import { localBuilderModel, localRuntimeAccess, projectBuilders } from '../../core/runtime'
 import type { RouterLook } from './look'
 import { isBorrowedSeat } from '../lending/borrower'
 
@@ -144,8 +144,9 @@ export class RouterHand extends Service {
     const { id, name, runtime, role } = bot
     const notice = agentAccessBlock(bot.accessCheck)
     const idleSince = this.lastEnded.get(id)
+    const model = localBuilderModel(this.ctx, bot)
     return {
-      id, name, runtime, role, accessLevels: localRuntimeAccess(this.ctx, runtime),
+      id, name, runtime, role, ...model, accessLevels: localRuntimeAccess(this.ctx, runtime),
       free: notice === undefined && this.ctx.get('runtimes')?.connectionRestUntil(runtime) === undefined && !this.ctx.work.busy(id),
       ...(notice === undefined ? {} : { buildAccessNotice: notice }),
       ...(idleSince === undefined ? {} : { idleSince }),
@@ -361,10 +362,11 @@ export class RouterHand extends Service {
       workAhead: [...workAhead].filter(id => builderIds.has(id)),
       builders,
       projects: Object.fromEntries(Array.from(snapshot.values(), ({ project, tasks }) => {
-        const { candidates, accessFailures } = projectBuilders(this.ctx, project, true)
+        const { candidates, accessFailures, permissionsBlocked } = projectBuilders(this.ctx, project, true)
         return [project.id, {
           folder: this.folders.get(project.id)?.ready === true,
           held: this.isHeld(project, tasks),
+          ...(permissionsBlocked ? { permissionsBlocked: true as const } : {}),
           ...(work.githubAccessBlocked(project.id) ? { githubAccessBlocked: true as const } : {}),
           // The router applies its copy of the shared project exclusions, even to status from older peers.
           builders: candidates.map(bot => bot.id),
