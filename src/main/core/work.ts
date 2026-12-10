@@ -64,6 +64,7 @@ import { field } from './json'
 import { agentAccessBlock } from '../../shared/agent-access'
 import { buildWorkspace, runAgentAccess } from './agent-access'
 import { browserEvidence } from './browser-evidence'
+import { projectMedia } from './project-media'
 import type { BrowserEvidence } from './project-browser'
 import { buildAccessNotice, cannotRunCommands, COMMAND_REFUSAL_MS } from '../../shared/command-status'
 import { allowList, matchesAllow, supportsReview, unwrapShell } from '../plugins/runtime-subscriptions/vendors'
@@ -288,6 +289,7 @@ type RunWorkspace = ReturnType<typeof buildWorkspace> & {
   chatId?: string
   privacyNotice?: string
   browserEvidence?: BrowserEvidence
+  media?: ReturnType<typeof projectMedia>
 }
 type ProtectedKnowledge = { projectId: string; sanitizer: KnowledgeSanitizer }
 type BuildTimeout = 'build-silent' | 'build-deadline'
@@ -8493,6 +8495,8 @@ export class Work extends Service {
       const before = worktree === undefined ? undefined : await reviewedTree(worktree).catch(() => undefined)
       const browser = worktree === undefined || before === undefined ? undefined : browserEvidence(worktree, this.dataDir, this.ctx.nodes.self().id, before)
       workspace.browserEvidence = browser
+      const media = worktree === undefined ? undefined : projectMedia(worktree, this.dataDir, this.ctx.nodes.self().id)
+      workspace.media = media
       if (this.gone()) return
       run.controller.signal.throwIfAborted()
       const canSplit = worktree !== undefined && task.splitFrom === undefined && task.sizeRepair === undefined && !this.ctx.get('coordinator')?.isSplitPart(task)
@@ -8800,7 +8804,9 @@ export class Work extends Service {
       const visual = await browser?.proof()
       if (this.gone()) return
       run.controller.signal.throwIfAborted()
-      const proof = [...merge, ...checked, ...(visual ?? [])]
+      const mediaProof = await media?.proof()
+      run.controller.signal.throwIfAborted()
+      const proof = [...merge, ...checked, ...(visual ?? []), ...(mediaProof ?? [])]
       if (proposal === undefined) {
         const mismatches = await resultMismatches(answer, worktree, checked)
         if (this.gone()) return
@@ -9335,6 +9341,7 @@ export class Work extends Service {
         signal,
         seatTools,
         preview: journalRun.kind === 'build' ? workspace.browserEvidence ?? true : undefined,
+        mediaTool: journalRun.kind === 'build' ? workspace.media?.tool : undefined,
         retryConnectionDrops: journalRun.kind === 'build',
         onIdentity: (model, appliedEffort) => observe({ model, modelSource: 'flag', effort: appliedEffort, ...(effort && !appliedEffort ? { effortUnavailable: true } : {}) }),
         onStatus: () => {

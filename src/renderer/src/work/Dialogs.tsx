@@ -1,3 +1,4 @@
+import { ReviewMedia } from './ReviewMedia'
 import { resolveBoardColumn, type BoardColumn } from '../../../shared/board-columns'
 import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
 import { beyondAnAgent } from '../../../shared/auto-run-check'
@@ -201,6 +202,7 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
               {link !== undefined && <button type="button" className="ghost icon-label proof-link" onClick={() => void window.perkos.openExternal(link)}><ExternalLink aria-hidden="true" />Open on GitHub</button>}
             </div>
             {line.image && <ProofThumbnail key={line.image.id} taskId={taskId} image={line.image} />}
+            {line.media && <ReviewMedia key={line.media.hash} taskId={taskId} media={line.media} />}
             {line.note !== undefined && link === undefined && (line.status === 'passed'
               ? <p className="proof-note">{line.note.split('\n').at(-1)}</p>
               : <pre className="proof-output">{line.note}</pre>)}

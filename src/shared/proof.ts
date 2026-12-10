@@ -3,7 +3,7 @@
  * what shipping it did (its pull request, the commit, the merge). Shipping
  * lines are written again on each approval.
  */
-import type { ProofShot, TaskProof } from './contract'
+import type { ProofShot, TaskMedia, TaskProof } from './contract'
 
 const SHIPPING = /^(Pull request|Committed|Merged|Work kept)\b/
 
@@ -51,4 +51,22 @@ export function validProofImage(value: unknown): value is import('./contract').P
   if (!value || typeof value !== 'object') return false
   const v = value as Record<string, unknown>
   return typeof v.name === 'string' && v.name.length < 1024 && typeof v.id === 'string' && /^[a-f0-9]{64}$/.test(v.id) && [v.width, v.height].every(n => typeof n === 'number' && Number.isInteger(n) && n > 0 && n <= 8192)
+}
+
+/** Bounds for media attached to a review, shared by the recorder and board reader. */
+export const MEDIA_IMAGE_LIMIT = 8 * 1024 * 1024
+export const MEDIA_VIDEO_LIMIT = 6 * 1024 * 1024
+
+export function readProofMedia(value: unknown): TaskMedia | undefined {
+  if (!value || typeof value !== 'object') return undefined
+  const { path, recipe, recipeHash, mime, hash, bytes, engine, captionsHash } = value as Record<string, unknown>
+  const validHash = (each: unknown): each is string => typeof each === 'string' && /^[a-f0-9]{64}$/.test(each)
+  const output = mime === 'image/png' ? 'image.png' : mime === 'video/mp4' ? 'video.mp4' : undefined
+  const match = typeof path === 'string' ? /^(media\/[a-z0-9-]{1,48})\/(image\.png|video\.mp4)$/.exec(path) : null
+  if (match === null || typeof path !== 'string' || match[2] !== output || recipe !== `${match[1]}/recipe.json`
+    || (mime !== 'image/png' && mime !== 'video/mp4') || !validHash(hash) || !validHash(recipeHash)
+    || typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 1 || bytes > (mime === 'image/png' ? MEDIA_IMAGE_LIMIT : MEDIA_VIDEO_LIMIT)
+    || typeof engine !== 'string' || engine.length < 1 || engine.length > 120
+    || (captionsHash !== undefined && (mime !== 'video/mp4' || !validHash(captionsHash)))) return undefined
+  return { path, recipe, recipeHash, mime, hash, bytes, engine, ...(captionsHash === undefined ? {} : { captionsHash }) }
 }

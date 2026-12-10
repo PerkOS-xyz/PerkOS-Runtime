@@ -1288,6 +1288,19 @@ export class SparkyDesk extends Service {
           content = await this.liveBuilderAnswer(this.projectOf(projectId), current, asking, text)
           signal.throwIfAborted()
         }
+        if (message.partial !== true && /(?:^|\s|¿)(?:what|which|show|list|qué|cu[aá]les?|muestra|ver)(?![\p{L}\p{N}_])/iu.test(text)
+          && /\b(?:media|multimedia|render|video|vídeo|imagen|image)\b/i.test(text)
+          && /\b(?:review|evidence|evidencia|resultado|resultados|archivos|files)\b/i.test(text)) {
+          const named = namedTasks(this.ctx.projects.board(projectId), text)
+          if (named.length > 0) {
+            content = named.map(task => {
+              const items = (task.proof ?? []).flatMap(line => line.status === 'passed' && line.media !== undefined
+                ? [`- ${line.media.path} · ${line.media.engine} · Recipe ${line.media.recipe}`] : [])
+              const evidence = items.length ? items : ['No media evidence has been recorded.']
+              return [`${taskLabel(task)} · ${task.status}`, ...evidence].join('\n')
+            }).join('\n\n')
+          }
+        }
         const update = builders || aboutRuntime.test(text) ? this.localUpdate() : undefined
         const showWorkload = builders ? wantsDashboard || (!wantsBuilders && reply.selected) : reply.selected
         if (readWorkload !== undefined && showWorkload && message.partial !== true) {

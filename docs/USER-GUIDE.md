@@ -57,6 +57,14 @@ On the desktop, choose an installed model under **Settings → Models**, then op
 
 The API serves text, streaming and function calls handled by the client. Send conversation history with each request. To cancel a stream, close the request in the client. **Stop API** closes the connection and invalidates its key. The endpoint is available to clients on the same computer.
 
+### Create images and video from a task
+
+Open **Settings → Models → Task media** on the computer that will build. To generate PNGs, select **Local image service** and enter the loopback address and model name of a running service that supports `POST /v1/images/generations` and returns `b64_json`. To render video, install `ffmpeg` and `ffprobe` on that computer, select **FFmpeg**, and save. Both engines are off until you enable them.
+
+Use a builder that runs PerkOS task tools in a Git worktree. In the task prompt, describe the image or name an existing PNG. For video, specify a duration of 1 to 30 seconds, an optional WAV path, and timed captions. Give the task access to its inputs and the `media/` output paths. The builder writes the output and `recipe.json` under `media/` on the task branch. To repeat a render, use the recipe's inputs, duration and captions with a new output name.
+
+Open the task in **Review** and select the media file to preview or download it and its recipe. For a linked computer, the task owner must be online and the link must allow reading that task. In the project chat, ask Sparky which media files are in Review for the task code.
+
 ## Sparky and decisions
 
 ### Choose the conversation

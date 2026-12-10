@@ -10,6 +10,7 @@ import { AccountSection } from './AccountSection'
 import { DevicesSection } from './DevicesSection'
 import { FreeProviders } from './FreeProviders'
 import { RuntimeSection, type CliComparison } from './RuntimeSection'
+import { MediaControls } from './MediaControls'
 import { ThemesPage } from '../ThemesPage'
 import { GlobalThemeSetting } from './ThemesSection'
 import { MicrophoneTest, VoiceSample, type VoiceTestShot } from './VoiceTests'
@@ -115,6 +116,7 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
       setSendingNotice(false)
     }
   }
+  const onDevice = useOnDevice()
   const ready = runtimes.filter(runtime => runtime.state === 'ready').length
   useEffect(() => {
     if (tab === 'models') void window.perkos.runtimes.refresh().catch(console.error)
@@ -199,7 +201,10 @@ export function SettingsView({ tab, onTab, runtimes, cliComparison, connections,
             <FreeProviders connections={connections} />
           </div>
         </div>,
-      }],
+      }, ...(!onDevice && window.perkos.media !== undefined ? [{
+        names: ['Task media', 'Image generation', 'Video render', 'Captions'],
+        content: <MediaControls />,
+      }] : [])],
       voice: [
         { names: ['Voice model'], content: <SpeechSetting /> },
         { names: ['Microphone', 'Test the microphone'], content: <MicrophoneTest shot={voiceShot} /> },

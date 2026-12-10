@@ -59,6 +59,7 @@ export type ApprovalAsker = (request: { tool: string; reason: string; signal: Ab
 
 export interface TurnRequest {
   projectPreview?: ToolDefinition
+  projectMedia?: ToolDefinition
   commands?: import('../plugins/tool-plugins/seat').SeatTools['commands']
   route: EngineRoute
   access: Access
@@ -365,6 +366,7 @@ export class PerkOSAgentEngine {
     const message = createUserMessage({ content: [{ type: 'text', text: request.text }], source: { kind: 'user' } })
     try {
       if (request.projectPreview !== undefined) unregister.push(agent.ctx.tools.register(request.projectPreview))
+      if (request.projectMedia !== undefined) unregister.push(agent.ctx.tools.register(request.projectMedia))
       for (const [name, execute] of Object.entries(request.commands ?? {})) {
         unregister.push(agent.ctx.tools.register({
           name, description: `Run desk plugin command ${name}.`, parameters: {},

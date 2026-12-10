@@ -421,7 +421,26 @@ export interface ProofCaptureRun {
   computer: string
 }
 
+export interface MediaSettings {
+  image: 'off' | 'local'
+  render: 'off' | 'ffmpeg'
+  origin: string
+  model: string
+}
+
+export interface TaskMedia {
+  path: string
+  recipe: string
+  recipeHash: string
+  mime: 'image/png' | 'video/mp4'
+  hash: string
+  bytes: number
+  engine: string
+  captionsHash?: string
+}
+
 export interface TaskProof {
+  media?: TaskMedia
   /** Computer that executed this suite. */
   computer?: string
   timedOut?: true
@@ -2607,6 +2626,7 @@ export interface PerkosApi {
     release(reason: string): Promise<void>
   }
   proof: { image(taskId: string, id: string): Promise<string> }
+  media: { settings(): Promise<MediaSettings>; save(settings: MediaSettings): Promise<MediaSettings> }
   tasks: {
     buildWaits(projectId: string): Promise<Record<string, BuildWait>>
     moveWaitingBuild(taskId: string, ownerNode: string, agentId: string): Promise<void>
@@ -2633,6 +2653,7 @@ export interface PerkosApi {
     reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
+    media(id: string, path: string, hash: string): Promise<{ base64: string; recipe: string; captions?: string }>
     writeFile(id: string, path: string, hash: string, contents: string): Promise<TaskFileRead>
     finishEditing(id: string): Promise<void>
     runFreshChecks(id: string): Promise<void>

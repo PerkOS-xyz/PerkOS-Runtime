@@ -39,6 +39,7 @@ export interface EngineTurn {
   /** The initial route, when the chat used it to decide its prompt permissions. */
   route?: EngineRoute
   preview?: true | BrowserEvidence
+  mediaTool?: import('@deepseek-ai/dsh-tools').ToolDefinition
   /** Global note policy that must match before an own-chat session can continue. */
   knowledgePolicy?: string
   effort?: string
@@ -176,6 +177,7 @@ export class Engine extends Service {
       if (preview !== undefined) turn.signal.addEventListener('abort', closePreview, { once: true })
       outcome = await kernel.turn(agent, {
         projectPreview: preview === undefined ? undefined : projectBrowserTool(preview, turn.signal, evidence),
+        projectMedia: turn.mediaTool,
         route: answering,
         commands: turn.seatTools?.commands,
         access: turn.access,
