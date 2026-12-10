@@ -61,6 +61,11 @@ declare const __PERKOS_DATE__: string
 let startKeeper: CrashKeeper | undefined
 
 async function main(): Promise<void> {
+  if (process.platform === 'darwin') {
+    // Electron chooses the Keychain service from its internal name during startup.
+    // Keep the service used by existing profiles when the bundle is named PerkOS.
+    app.setName('PerkOS Bot')
+  }
   const { dataDir, electronDir } = runtimeDataPaths(app.getPath('appData'), process.env['PERKOS_DATA_DIR'])
   mkdirSync(electronDir, { recursive: true })
   app.setPath('userData', electronDir)
