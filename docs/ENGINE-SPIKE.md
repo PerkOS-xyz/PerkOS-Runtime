@@ -17,7 +17,7 @@ Date: 2026-11-08, macOS (Apple silicon), Electron 45.0.0 with Node 24.22.0.
 
 ## How it is mounted
 
-`src/main/engine/dsh.ts` mounts 35 dsh plugins in a Cordis context of its own: the model layer (pi-ai with retries), sessions (JSONL log, projections, checkpoints, resume), the agent and its loop, the system prompt, the tool runtime, working directory, subprocess, the macOS, Linux and Windows sandbox with its policy, approvals and permission presets, shell, file and search tools, project instructions (AGENTS.md and CLAUDE.md), token meter, compaction with the tool-result pruner, spill to files, tool timeouts and the repeated-call reminder.
+`src/main/engine/agent-engine.ts` mounts 35 dsh plugins in a Cordis context of its own: the model layer (pi-ai with retries), sessions (JSONL log, projections, checkpoints, resume), the agent and its loop, the system prompt, the tool runtime, working directory, subprocess, the macOS, Linux and Windows sandbox with its policy, approvals and permission presets, shell, file and search tools, project instructions (AGENTS.md and CLAUDE.md), token meter, compaction with the tool-result pruner, spill to files, tool timeouts and the repeated-call reminder.
 
 - Nothing comes from dsh's launcher, profiles or settings. Every row's configuration is in code.
 - Its home folder is `<data>/engine` (sessions in `<data>/engine/sessions`).

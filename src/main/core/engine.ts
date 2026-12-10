@@ -1,6 +1,6 @@
 /**
  * The `engine` service: agents that work in a folder with tools. A turn runs
- * on DeepSeek Harness's agent kernel (`../engine/dsh`) when the agent's
+ * on the PerkOS agent engine (`../engine/agent-engine`) when the agent's
  * runtime can serve it; every conversation with a folder is one kernel
  * session, kept across restarts in `<dataDir>/engine/conversations.json`.
  * Approvals go to the window and wait for the person.
@@ -12,7 +12,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { modelEffort } from '../../shared/model'
 import type { ApprovalView, CommandOutcome, ToolView } from '../../shared/contract'
 import { connectionDrop } from '../../shared/runtime-exits'
-import { type Access, DshKernel, type TurnOutcome } from '../engine/dsh'
+import { type Access, PerkOSAgentEngine, type TurnOutcome } from '../engine/agent-engine'
 import { describeTool, shortOutput, toolFailed } from '../engine/tools'
 import type { BotRuntime, EngineRoute } from './runtime'
 import { readJson, writeJson } from './store'
@@ -78,7 +78,7 @@ interface Stored {
 }
 
 export class Engine extends Service {
-  private kernel: Promise<DshKernel> | undefined
+  private kernel: Promise<PerkOSAgentEngine> | undefined
   private readonly file: string
   private readonly live = new Map<string, Omit<Stored, 'sessionId'> & { agent: Agent }>()
   private readonly waiting = new Map<string, (allow: boolean) => void>()
@@ -109,10 +109,10 @@ export class Engine extends Service {
     return typeof value === 'object' && value !== null ? value as Record<string, Stored> : {}
   }
 
-  private async start(onStatus: (text: string) => void): Promise<DshKernel> {
+  private async start(onStatus: (text: string) => void): Promise<PerkOSAgentEngine> {
     if (this.kernel === undefined) {
       onStatus('Starting the agent engine…')
-      this.kernel = DshKernel.start(this.config.dataDir)
+      this.kernel = PerkOSAgentEngine.start(this.config.dataDir)
       // Silent: the caller awaiting the kernel gets the error; this only lets the next run start it again.
       this.kernel.catch(() => {
         this.kernel = undefined

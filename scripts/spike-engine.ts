@@ -11,7 +11,7 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { SMALLEST_MODEL } from '../src/main/plugins/runtime-builtin/catalog'
 import { BuiltinEngine } from '../src/main/plugins/runtime-builtin/engine'
-import { DshKernel, type EngineRoute, type KernelEvent } from '../src/main/engine/dsh'
+import { PerkOSAgentEngine, type EngineRoute, type KernelEvent } from '../src/main/engine/agent-engine'
 
 const [routeId = 'local', scratch = join(process.cwd(), '.spike')] = process.argv.slice(2)
 const root = join(scratch, routeId)
@@ -60,7 +60,7 @@ async function main(): Promise<void> {
   }
   const outside = join(root, 'outside.txt')
   try {
-    let kernel = await DshKernel.start(join(root, 'data'))
+    let kernel = await PerkOSAgentEngine.start(join(root, 'data'))
     const a = project('a')
     const b = project('b')
     const agentA = await kernel.open(undefined, a, model)
@@ -77,7 +77,7 @@ async function main(): Promise<void> {
     results['full access writes outside'] = existsSync(outside) ? `pass (${full.kind})` : 'fail: not written'
     const sessionId = String(agentA.session.id)
     await kernel.dispose()
-    kernel = await DshKernel.start(join(root, 'data'))
+    kernel = await PerkOSAgentEngine.start(join(root, 'data'))
     const resumed = await kernel.open(sessionId, a, model)
     let answer = ''
     await kernel.turn(resumed, { route: model, access: 'ask', persona, text: 'Which file did you fix? Answer in one sentence without tools.', signal, onEvent: event => { if (event.type === 'text') answer += event.delta }, ask })

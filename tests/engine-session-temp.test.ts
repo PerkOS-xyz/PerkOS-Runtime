@@ -2,13 +2,13 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpath
 import { tmpdir } from 'node:os'
 import { dirname, join, sep } from 'node:path'
 import { expect, it, vi } from 'vitest'
-import { DshKernel } from '../src/main/engine/dsh'
+import { PerkOSAgentEngine } from '../src/main/engine/agent-engine'
 import { withTaskStep } from '../src/main/core/run-temp'
 import { WorkFolder } from '../src/main/core/work-folder'
 
 it('keeps note text out of the session files while the model still gets it', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-session-knowledge-'))
-  const kernel = await DshKernel.start(dir)
+  const kernel = await PerkOSAgentEngine.start(dir)
   try {
     const marker = 'quasarnotefixture'
     const ruleMarker = 'nebulanotefixture'
@@ -57,7 +57,7 @@ it('keeps note text out of the session files while the model still gets it', asy
 
 it('gives each session its own temporary environment and grants only its folder; Full access stays unchanged', async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-session-temp-')))
-  const kernel = await DshKernel.start(join(dir, 'data'))
+  const kernel = await PerkOSAgentEngine.start(join(dir, 'data'))
   try {
     const route = { id: 'test', label: 'Test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
     const folder = join(dir, 'work')
@@ -102,7 +102,7 @@ it('gives each session its own temporary environment and grants only its folder;
 
 it('registers provider effort levels with the engine adapter', async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-effort-profile-')))
-  const kernel = await DshKernel.start(dir)
+  const kernel = await PerkOSAgentEngine.start(dir)
   try {
     const route = { id: 'free-openrouter', label: 'OpenRouter', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'thinking', contextWindow: 32768, maxTokens: 4096, effortLevels: ['none', 'low', 'high'] }
     await expect(kernel.open(undefined, dir, route)).resolves.toBeDefined()
@@ -114,7 +114,7 @@ it('registers provider effort levels with the engine adapter', async () => {
 
 it('reports execution from a process exit even when the sandbox flags its stderr', async () => {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'perkos-command-result-')))
-  const kernel = await DshKernel.start(dir)
+  const kernel = await PerkOSAgentEngine.start(dir)
   try {
     const route = { id: 'test', label: 'Test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
     const agent = await kernel.open(undefined, dir, route)
@@ -134,7 +134,7 @@ it('reports execution from a process exit even when the sandbox flags its stderr
 
 it('registers a command only in its engine seat for one turn', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-engine-seat-'))
-  const kernel = await DshKernel.start(dir)
+  const kernel = await PerkOSAgentEngine.start(dir)
   try {
     const route = { id: 'test', label: 'Test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
     const first = await kernel.open(undefined, dir, route)
@@ -166,7 +166,7 @@ it('keeps the engine starting when the scratch root beside the data folder canno
   const data = join(dir, 'data')
   mkdirSync(data)
   writeFileSync(join(dir, 'data-worktrees'), 'not a folder')
-  const kernel = await DshKernel.start(data)
+  const kernel = await PerkOSAgentEngine.start(data)
   let temp: string | undefined
   try {
     const route = { id: 'test', label: 'Test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
@@ -190,7 +190,7 @@ it('gives a confined command in a task step that step\'s folder on the work disk
   const dir = realpathSync(mkdtempSync(join('/tmp', 'pk-')))
   const data = join(dir, 'data')
   mkdirSync(data)
-  const kernel = await DshKernel.start(data)
+  const kernel = await PerkOSAgentEngine.start(data)
   try {
     const route = { id: 'test', label: 'Test', baseURL: 'http://127.0.0.1:1/v1', apiKey: 'test', model: 'test', contextWindow: 32768, maxTokens: 4096 }
     const folder = join(dir, 'work')
