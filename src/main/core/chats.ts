@@ -56,6 +56,7 @@ export interface ChatThread {
   id: string
   projectId?: string
   projectOnlyKnowledge?: boolean
+  preview?: true
   /** Scopes whose notes or earlier model replies can appear in this conversation. */
   knowledgeScopes?: () => string[]
   /** The reply goes to a coordinator device, which has no model route. */
@@ -481,7 +482,7 @@ export class Chats extends Service {
    * @param messageId - the sender's id for the message, from another computer that may send it again after a dropped link.
    * @returns the turn id, or `duplicate` when the chat already has a message with that id.
    */
-  send(botId: string, text: string, messageId?: string, options?: Pick<ChatThread, 'readOnly' | 'finish' | 'brief' | 'sparky' | 'knowledgeScopes' | 'coordinatorKnowledge'>): { turnId: string; duplicate?: boolean } {
+  send(botId: string, text: string, messageId?: string, options?: Pick<ChatThread, 'readOnly' | 'finish' | 'brief' | 'sparky' | 'knowledgeScopes' | 'coordinatorKnowledge' | 'preview'>): { turnId: string; duplicate?: boolean } {
     return this.converse({ id: botId, botId, ...options, ownChat: text }, text, messageId)
   }
 
@@ -1047,6 +1048,7 @@ export class Chats extends Service {
         model: turn.model,
         route,
         knowledgePolicy,
+        preview: turn.thread.preview,
         effort: bot.effort,
         persona,
         sessionPersona,

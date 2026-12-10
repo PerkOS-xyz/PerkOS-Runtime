@@ -369,6 +369,30 @@ describe('engine turns while this computer updates', () => {
     expect(observed).toHaveBeenLastCalledWith('echo-1', undefined)
   })
 
+  it('scopes preview access to a local turn and keeps its history off another model route', async () => {
+    const { engine: running } = await engine({ updating: false, applying: false })
+    const close = vi.fn()
+    const browser = vi.fn(() => ({ act: async () => 'preview', close }))
+    running.projectBrowser = browser
+    const route = await toolRuntime.route!('echo-1')
+    const local = { ...route, id: 'local', routeClass: 'local' as const }
+    const cloud = { ...route, id: 'cloud', routeClass: 'paid-api' as const }
+    const runtime = { ...toolRuntime, cool: vi.fn(), route: async () => cloud }
+    await running.turn({ ...turn('Warm up'), route: cloud })
+    const kernel = await vi.mocked(PerkOSAgentEngine.start).mock.results.at(-1)!.value
+    const open = vi.spyOn(kernel, 'open')
+    const capture = vi.spyOn(kernel, 'turn').mockResolvedValueOnce({ kind: 'error', message: 'Network unavailable' })
+    await expect(running.turn({ ...turn('Open the local page'), route: local, runtime, preview: true }))
+      .resolves.toMatchObject({ outcome: { kind: 'error' } })
+    expect(capture).toHaveBeenCalledTimes(1)
+    expect(capture.mock.calls[0]![1]).toMatchObject({ projectPreview: { name: 'project_preview' } })
+    expect(browser).toHaveBeenCalledWith(dataDir)
+    expect(close).toHaveBeenCalledOnce()
+    await running.turn({ ...turn('Continue on cloud'), route: cloud, preview: true })
+    expect(capture.mock.calls[1]![1]).toMatchObject({ projectPreview: undefined })
+    expect(open.mock.calls.map(([id]) => id)).toEqual([undefined, undefined])
+  })
+
   it('an engine turn is refused while the update is being applied', async () => {
     const { engine: applying, turns } = await engine({ updating: true, applying: true })
     await expect(applying.turn(turn('Fix the test'))).rejects.toThrow('This computer is updating. Try again after it restarts.')

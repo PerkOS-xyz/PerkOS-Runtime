@@ -20,7 +20,7 @@ import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type {} from '@deepseek-ai/dsh-permission-presets'
-import type {} from '@deepseek-ai/dsh-tools'
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools'
 import type { CommandOutcome } from '../../shared/contract'
 import { field } from '../core/json'
 import { agentWorkspaceBesideData } from '../core/git'
@@ -58,6 +58,7 @@ const PRESET: Record<Access, string> = { ask: 'workspace-write', confined: 'work
 export type ApprovalAsker = (request: { tool: string; reason: string; signal: AbortSignal | undefined }) => Promise<boolean>
 
 export interface TurnRequest {
+  projectPreview?: ToolDefinition
   commands?: import('../plugins/tool-plugins/seat').SeatTools['commands']
   route: EngineRoute
   access: Access
@@ -363,6 +364,7 @@ export class PerkOSAgentEngine {
     const unregister: (() => void)[] = []
     const message = createUserMessage({ content: [{ type: 'text', text: request.text }], source: { kind: 'user' } })
     try {
+      if (request.projectPreview !== undefined) unregister.push(agent.ctx.tools.register(request.projectPreview))
       for (const [name, execute] of Object.entries(request.commands ?? {})) {
         unregister.push(agent.ctx.tools.register({
           name, description: `Run desk plugin command ${name}.`, parameters: {},

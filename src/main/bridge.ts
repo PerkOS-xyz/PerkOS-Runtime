@@ -17,7 +17,7 @@ import { forwardEvents } from './events'
 import { showNotice } from './notify'
 import type { RemoteAccess } from './remote'
 import { agentLaunch } from './agent-launch'
-import { ArtifactPreview } from './artifact-preview'
+import { agentPreviewBrowsers, ArtifactPreview } from './artifact-preview'
 
 export const EVENT_CHANNEL = 'perkos:event'
 
@@ -34,6 +34,9 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const callerWindow = new AsyncLocalStorage<BrowserWindow>()
   const dialogWindow = (): BrowserWindow => callerWindow.getStore() ?? window
   let preview: ArtifactPreview | undefined
+  const browsers = agentPreviewBrowsers()
+  const engine = ctx.get('engine')
+  if (engine !== undefined) engine.projectBrowser = browsers.create
   const api = createApi(ctx, {
     local: true,
     confirmUpdateRelease: async (release, computers) => (await dialog.showMessageBox(dialogWindow(), {
@@ -188,6 +191,8 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   }
   return () => {
     preview?.close()
+    browsers.dispose()
+    if (engine?.projectBrowser === browsers.create) engine.projectBrowser = undefined
     load?.dispose()
     for (const name of Object.keys(handlers)) ipcMain.removeHandler(`perkos:${name}`)
     // Terminals belong to the window that opened them.

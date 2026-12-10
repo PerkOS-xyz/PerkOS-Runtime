@@ -3,6 +3,8 @@ import { constants } from 'node:fs'
 import { open, realpath } from 'node:fs/promises'
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { BrowserWindow, dialog, protocol, session } from 'electron'
+import type { BrowserAction, ProjectBrowserFactory } from './core/project-browser'
+import { previewScript } from './preview-dom'
 
 const scheme = 'perkos-preview'
 const maxBytes = 16 * 1024 * 1024
@@ -56,9 +58,11 @@ async function previewFile(folder: string, url: URL): Promise<Response> {
 export class ArtifactPreview {
   private root: { host: string; folder: string; chatId: string } | undefined
   private active: BrowserWindow | undefined
-  private readonly isolated = session.fromPartition('perkos-artifact-preview', { cache: false })
+  private readonly isolated: Electron.Session
+  private readonly consoleMessages: string[] = []
 
-  constructor() {
+  constructor(partition = 'perkos-artifact-preview') {
+    this.isolated = session.fromPartition(partition, { cache: false })
     this.isolated.setPermissionRequestHandler((_contents, _permission, done) => done(false))
     this.isolated.setPermissionCheckHandler(() => false)
     this.isolated.on('will-download', event => event.preventDefault())
@@ -87,14 +91,42 @@ export class ArtifactPreview {
     const file = await realpath(selected)
     const path = within(root, file)
     if (path === undefined || !/\.html?$/i.test(path)) throw new Error('Choose an HTML page inside the agent’s work folder.')
+    await this.load(root, path, chatId, owner)
+  }
+
+  async openProject(folder: string, path: string, signal: AbortSignal): Promise<void> {
+    if (isAbsolute(path) || /[:\\\0]/.test(path) || within(resolve(folder), resolve(folder, path)) === undefined) {
+      throw new Error('Open an HTML page inside this work folder.')
+    }
+    const root = await realpath(folder)
+    const file = await realpath(resolve(root, path))
+    const relativePath = within(root, file)
+    if (relativePath === undefined || !/\.html?$/i.test(relativePath)) throw new Error('Open an HTML page inside this work folder.')
+    signal.throwIfAborted()
+    await this.load(root, relativePath, '')
+  }
+
+  async act(action: Exclude<BrowserAction, { action: 'open' }>): Promise<string> {
+    const preview = this.active
+    if (preview === undefined) throw new Error('Open a local page first.')
+    if (action.action === 'console') return this.consoleMessages.join('\n') || 'The browser console is empty.'
+    return await preview.webContents.executeJavaScriptInIsolatedWorld(1001, [{ code: previewScript(action) }])
+  }
+
+  private async load(root: string, path: string, chatId: string, owner?: BrowserWindow): Promise<void> {
     this.close()
     const host = randomUUID()
     this.root = { host, folder: root, chatId }
     const preview = new BrowserWindow({
-      parent: owner, title: 'PerkOS Preview', width: 1080, height: 760,
-      webPreferences: { session: this.isolated, sandbox: true, nodeIntegration: false, contextIsolation: true, spellcheck: false },
+      parent: owner, show: owner !== undefined, title: 'PerkOS Preview', width: 1080, height: 760,
+      webPreferences: { session: this.isolated, sandbox: true, nodeIntegration: false, contextIsolation: true, disableDialogs: owner === undefined, spellcheck: false },
     })
     this.active = preview
+    if (owner === undefined) preview.webContents.on('console-message', event => {
+      if (this.active !== preview) return
+      this.consoleMessages.push(`[${event.level}] ${event.message.slice(0, 250)}`)
+      if (this.consoleMessages.length > 20) this.consoleMessages.shift()
+    })
     preview.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
     preview.webContents.on('will-frame-navigate', event => { if (!this.allows(event.url)) event.preventDefault() })
     preview.webContents.on('will-redirect', event => event.preventDefault())
@@ -127,6 +159,51 @@ export class ArtifactPreview {
     const preview = this.active
     this.active = undefined
     this.root = undefined
+    this.consoleMessages.length = 0
     if (preview !== undefined && !preview.isDestroyed()) preview.destroy()
+  }
+}
+
+
+export function agentPreviewBrowsers(): { create: ProjectBrowserFactory; dispose(): void } {
+  let owner: symbol | undefined
+  let preview: ArtifactPreview | undefined
+  const lifetime = new AbortController()
+  return {
+    create(folder) {
+      const lease = Symbol()
+      let closed = false
+      const close = (): void => {
+        closed = true
+        if (owner !== lease) return
+        owner = undefined
+        preview?.close()
+      }
+      return {
+        close,
+        async act(action, turnSignal) {
+          const signal = AbortSignal.any([turnSignal, lifetime.signal])
+          signal.throwIfAborted()
+          if (closed) throw new Error('This preview has closed.')
+          if (owner !== undefined && owner !== lease) throw new Error('Another agent is using the browser preview. Try again when it finishes.')
+          owner = lease
+          signal.addEventListener('abort', close, { once: true })
+          try {
+            preview ??= new ArtifactPreview('perkos-agent-preview')
+            if (action.action === 'open') await preview.openProject(folder, action.path, signal)
+            signal.throwIfAborted()
+            const result = await preview.act(action.action === 'open' ? { action: 'inspect' } : action)
+            signal.throwIfAborted()
+            return result
+          } finally {
+            signal.removeEventListener('abort', close)
+          }
+        },
+      }
+    },
+    dispose() {
+      lifetime.abort()
+      preview?.close()
+    },
   }
 }
