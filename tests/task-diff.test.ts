@@ -13,6 +13,8 @@ import { Log } from '../src/main/core/log'
 import { projectAudit } from '../src/main/core/project-audit'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work, workPrompt } from '../src/main/core/work'
+import { LinkUnavailable } from '../src/main/core/node-link'
+import { OplogSync } from '../src/main/core/oplog-sync'
 import { Bots } from '../src/main/core/bots'
 import { Projects } from '../src/main/core/projects'
 import { Orgs } from '../src/main/core/orgs'
@@ -423,8 +425,45 @@ it('forwards the read to the owner and returns its answer unchanged to a paired 
   const call = vi.spyOn(ctx.nodes, 'call').mockResolvedValue(answer)
   expect(await read(value.id, false)).toBe(answer)
   expect(call).toHaveBeenCalledWith('away', 'tasks.diff', [value.id], expect.objectContaining({ scope: 'view' }))
-  call.mockRejectedValueOnce(new Error('connection lost'))
+  call.mockRejectedValueOnce(new LinkUnavailable('connection lost'))
   expect(await read(value.id)).toMatchObject({ reason: 'unreachable' })
+})
+
+it('reports remote review restrictions without presenting unavailable versions', async () => {
+  const value = { ...task(), ownerNode: 'away' }
+  const node = { id: 'away', name: 'Other Mac', state: 'online' } as ReturnType<typeof ctx.nodes.list>[number]
+  vi.spyOn(ctx.projects, 'task').mockReturnValue(value)
+  const nodes = vi.spyOn(ctx.nodes, 'list').mockReturnValue([node])
+  const call = vi.spyOn(ctx.nodes, 'call').mockRejectedValue(new Error('This computer is not allowed to see state here.'))
+  expect(await read(value.id)).toMatchObject({ reason: 'access-denied', files: [] })
+  call.mockRejectedValueOnce(new Error('a private path on the other computer'))
+  const failed = await read(value.id)
+  expect(failed).toMatchObject({ reason: 'failed', files: [] })
+  expect(JSON.stringify(failed)).not.toContain('a private path')
+  await ctx.plugin(OplogSync)
+  const sync = vi.spyOn(ctx.oplogSync, 'sync').mockResolvedValue([])
+  call.mockClear()
+  const waiting = await read(value.id)
+  expect(waiting).toMatchObject({ reason: 'sync-required', message: expect.stringContaining('did not synchronize') })
+  expect(waiting).not.toHaveProperty('versions')
+  expect(call).not.toHaveBeenCalled()
+
+  nodes.mockReturnValue([{ ...node, state: 'offline' }])
+  sync.mockClear()
+  expect(await read(value.id)).toMatchObject({ reason: 'unreachable', message: expect.stringContaining('offline') })
+  expect(sync).not.toHaveBeenCalled()
+})
+
+it('discards a remote diff when the task attempt changes during the read', async () => {
+  const attempt = { attemptId: 'attempt', runId: 'first-run', runNumber: 1, agentId: 'builder' }
+  const current = { ...task(), ownerNode: 'away', attempt }
+  const lookup = vi.spyOn(ctx.projects, 'task').mockReturnValue(current)
+  vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ id: 'away', name: 'Other Mac', state: 'online' } as ReturnType<typeof ctx.nodes.list>[number]])
+  vi.spyOn(ctx.nodes, 'call').mockImplementation(async () => {
+    lookup.mockReturnValue({ ...current, attempt: { ...attempt, runId: 'second-run', runNumber: 2 } })
+    return { files: [{ path: 'old-result' }] }
+  })
+  expect(await read(current.id)).toMatchObject({ reason: 'review-changed', files: [] })
 })
 
 it('marks conflicts and returns comparison and task context', async () => {

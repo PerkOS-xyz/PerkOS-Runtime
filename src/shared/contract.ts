@@ -520,6 +520,7 @@ export interface TaskDiff {
   pr?: string
   files: TaskDiffFile[]
   reason?: 'empty' | 'no-folder' | 'missing-folder' | 'unreachable' | 'failed' | 'size-limit'
+    | 'access-denied' | 'owner-required' | 'sync-required' | 'review-changed'
   message?: string
   omitted: string[]
 }

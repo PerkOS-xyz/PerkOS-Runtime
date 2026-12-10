@@ -50,9 +50,10 @@ import { checkLine, isCheckSlotSetting, saveCheckSlots } from './core/check-line
 import { supportClient } from '../shared/support-client'
 import { accountSupportCalls } from '../shared/support'
 import { updateOutputTail } from './core/auto-update'
-import { MAX_BUILDER_LIMIT } from '../shared/contract'
+import { LINK_ACTIONS, MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
+import { LinkUnavailable } from './core/node-link'
 import type {} from './core/account'
 import type {} from './core/listeners'
 import type {} from './core/listener-webhook'
@@ -517,6 +518,27 @@ function remoteOf(host: ApiHost): RemoteAccess {
   return host.remote
 }
 
+class TaskOwnerRefusal extends Error {
+  constructor(readonly reason: 'offline' | 'unreachable' | 'owner-required' | 'sync-required', message: string) { super(message) }
+}
+
+function remoteDiffFailure(error: unknown, computer: string): Pick<TaskDiff, 'reason' | 'message'> {
+  if (error instanceof TaskOwnerRefusal) {
+    if (error.reason === 'offline') return { reason: 'unreachable',
+      message: `${computer} is offline. Refresh the changes when it reconnects.` }
+    if (error.reason === 'sync-required') return { reason: error.reason,
+      message: `The project board did not synchronize with ${computer} over this link. Open the changes on that computer or check what the link shares.` }
+    return { reason: error.reason, message: error.message }
+  }
+  if (error instanceof LinkUnavailable) return { reason: 'unreachable', message: `The connection to ${computer} was interrupted. Try again when it reconnects.` }
+  // Supported older peers return these denials as text in their link replies.
+  if (error instanceof Error && (error.message === `This computer is not allowed to ${LINK_ACTIONS[0]} here.`
+    || error.message === 'That computer is no longer linked.' || error.message.startsWith("This link's permission ended on "))) {
+    return { reason: 'access-denied', message: `This link does not allow reading the task’s changes on ${computer}.` }
+  }
+  return { reason: 'failed', message: `The changes could not be read from ${computer}. Refresh or open them on that computer.` }
+}
+
 /**
  * The handlers for one client.
  * @param ctx - the core context.
@@ -754,16 +776,17 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     if (task === undefined || task.ownerNode === undefined || ctx.projects.owns(task)) return here(taskId)
     const node = ctx.nodes.list().find(each => each.id === task.ownerNode)
     const name = node?.name ?? task.ownerName ?? 'Another computer'
-    const refuse = (reason: string): TaskStartResult => {
+    const refuse = (kind: TaskOwnerRefusal['reason'], reason: string): TaskStartResult => {
       if (method === 'tasks.start') return startRefused(reason)
-      throw new Error(reason)
+      throw new TaskOwnerRefusal(kind, reason)
     }
-    if (node === undefined || host.peer !== undefined) return refuse(`${name} does this task. Do it from ${name}, or from the computer linked to it.`)
+    if (node === undefined || host.peer !== undefined) return refuse(node === undefined ? 'unreachable' : 'owner-required',
+      `${name} does this task. Do it from ${name}, or from the computer linked to it.`)
     if (method === 'tasks.sendBack') return ctx.nodes.call(node.id, method, [taskId, ...args], through(), { requestId, projectId: task.projectId })
-    if (node.state !== 'online') return refuse(`${name} is offline. Its agent can take the task once it is back.`)
+    if (node.state !== 'online') return refuse('offline', `${name} is offline. Its agent can take the task once it is back.`)
     const sync = ctx.get('oplogSync')
     if (sync !== undefined && (await sync.sync(node.id, [projectScope(task.projectId)])).length === 0) {
-      return refuse(`${name} does not work on this project yet. Add the project there first.`)
+      return refuse('sync-required', `${name} does not work on this project yet. Add the project there first.`)
     }
     if (stillStarting?.() === false) return startRefused(cancelledStart)
     return ctx.nodes.call(node.id, method, [taskId, ...args], through())
@@ -2030,19 +2053,22 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const task = ctx.projects.task(taskId)
       if (!task) throw new Error('That task no longer exists.')
       const remote = task.ownerNode !== undefined && !ctx.projects.owns(task)
+      const owner = remote ? ctx.nodes.list().find(node => node.id === task.ownerNode) : undefined
       const computer = remote
-        ? { id: task.ownerNode!, name: ctx.nodes.list().find(node => node.id === task.ownerNode)?.name ?? task.ownerName ?? task.ownerNode! }
+        ? { id: task.ownerNode!, name: owner?.name ?? task.ownerName ?? task.ownerNode! }
         : ctx.nodes.self()
       const agent = task.agentId === undefined ? undefined : { id: task.agentId, name: task.agentName ?? (!remote ? ctx.bots.get(task.agentId)?.name : undefined) ?? task.agentId }
       const context: TaskDiff = { computer, agent, branch: task.branch, pr: task.pr, readAt: Date.now(), files: [], omitted: [] }
       if (remote) {
-        try { return await onOwner(taskId, 'tasks.diff', [], () => { throw new Error('Task owner changed.') }) }
-        catch (error) {
-          const message = 'The task’s computer cannot be reached. ' + (error instanceof Error ? error.message : String(error))
-          return { ...context, reason: 'unreachable', message, versions: ['What the reviewer saw', 'What was approved', 'What was merged', 'Now in the folder'].map(name => ({
-            name, comparedWith: 'Unavailable while the computer cannot be reached', reason: message, files: [], omitted: [],
-          })) } satisfies TaskDiff
-        }
+        if (owner?.permissionEnded !== undefined) return { ...context, reason: 'access-denied',
+          message: `The link’s permission from ${computer.name} ended. Open the changes on that computer.` } satisfies TaskDiff
+        const changed = { ...context, reason: 'review-changed', message: 'The task changed while reading its changes. Refresh to see the current version.' } satisfies TaskDiff
+        try {
+          const diff = await onOwner(taskId, 'tasks.diff', [], () => changed)
+          const current = ctx.projects.task(taskId)
+          if (current?.ownerNode !== task.ownerNode || current?.attempt?.runId !== task.attempt?.runId || current?.reviewTree !== task.reviewTree) return changed
+          return diff
+        } catch (error) { return { ...context, ...remoteDiffFailure(error, computer.name) } satisfies TaskDiff }
       }
       const versions = await gitTaskVersions(task, ctx.projects.project(task.projectId)?.folder, ctx.work?.github)
       const { current, ...saved } = versions
