@@ -99,6 +99,7 @@ export function actionBrief(desks: readonly DeskCard[]): string {
     desks.length === 0 ? '' : 'A Desk is a template. If they ask to open its setup, use ACTION: start. ACTION: open is for an existing project.',
     desks.length === 0 ? '' : 'Explain why the recommended desk fits using its description above. When the first outcome could fit several desks, ask which outcome to start with. Leave the desk field blank so the person can choose in the picker.',
     both ? 'Operations Routine fits an internal process or data anomaly that needs a research memo and an escalation draft based on accepted findings. Support Triage fits an incoming customer report or support ticket.' : '',
+    desks.length === 0 ? '' : 'Leave the Desk’s seats, review and permissions to the setup card.',
     desks.length === 0 ? '' : 'Copy the folder path exactly and use the desk’s seat names and the agents the person chose. Keep all the field separators, leave any unknown field blank, and use {} when no seats were specified. Never guess a value or assignment. The card will show what still needs an answer.',
     'Use only projects and desks named above, at most one such line, as the very last line, and only when the person asked for it. Never show that line as a suggestion to type.',
   ].filter(line => line !== '').join('\n')

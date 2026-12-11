@@ -68,10 +68,13 @@ it('shows the checked project and creates it once after an explicit click', asyn
 
   const [recommendation, ...details] = card().querySelectorAll('li')
   expect(recommendation.textContent).toContain('Desk: Development')
-  expect(recommendation.textContent).toContain(desk.description)
+  expect(card().previousElementSibling?.textContent).toBe(desk.description)
   expect(details.map(row => row.textContent)).toEqual([
     'Business: Cafe', 'Project: Booking site', 'Goal: Take bookings.',
-    `Folder: ${folder}`, 'Repository: example/cafe-site', 'Builder: River', 'Reviewer: Ash', 'Second builder: Scout',
+    `Folder: ${folder}`, 'Repository: example/cafe-site',
+    'Builder · builder: River', 'Reviewer · reviewer: Ash', 'Second builder · builder: Scout',
+    'Access: Ask first', 'Review: Reviewer agent', 'Board: Start automatically when a builder is eligible',
+    'Optional first task: waits for you to start it.',
   ])
   expect(buttons()).toEqual(['Create', 'Open in wizard'])
   expect(window.perkos.desks.look).toHaveBeenCalledExactlyOnceWith(folder)

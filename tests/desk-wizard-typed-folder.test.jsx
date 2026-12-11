@@ -7,7 +7,9 @@ import { deskCard, readDesk } from '../src/shared/desks'
 import { DeskWizard } from '../src/renderer/src/desks/DeskWizard'
 import { HomeView } from '../src/renderer/src/home/HomeView'
 
-vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ above, foot }) => <>{above}{foot}</> }))
+vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ above, foot, history, card }) => <>
+  {history.map((message, index) => <React.Fragment key={index}>{card?.(message)}</React.Fragment>)}{above}{foot}
+</> }))
 vi.mock('../src/renderer/src/home/KnowledgeGraph', () => ({ KnowledgeGraph: () => null }))
 
 const desk = readDesk(snapshot.desks.find(item => item.id === 'development'))
@@ -101,9 +103,9 @@ it('opens Sparky’s proposed folder and looks it up before Next', async () => {
     )
   }
   await act(async () => root.render(<HomeWithWizard />))
-  await act(async () => container.querySelector('.home-start[data-opens="talk"]').click())
+  expect(container.querySelector('.sparky-card').textContent).toContain('Desk: Development')
   expect(window.perkos.desks.look).not.toHaveBeenCalled()
-  await click('Start Booking site on a Development desk')
+  await click('Open in wizard')
   expect(input().value).toBe(folder)
   expect(window.perkos.desks.look).toHaveBeenCalledExactlyOnceWith(folder)
   expect(container.querySelector('.desk-commands code').textContent).toBe('npm test')
