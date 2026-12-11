@@ -24,7 +24,7 @@ import { resolveRuntimeIdentity, type BotRuntime } from './runtime'
 import { lastRunModel } from '../../shared/model'
 import { modelRouteClass } from '../../shared/model-choice'
 import type { PrivacyNote } from '../../shared/knowledge-privacy'
-import { fittedSources, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
+import { fittedSources, type ChatSourceReceipt, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
 import { sparkyChatProject } from '../../shared/chats'
 import type { KnowledgeEvidenceSource } from '../../shared/knowledge-evidence'
 import { readJson, writeJson } from './store'
@@ -95,7 +95,13 @@ export interface ChatThread {
 }
 
 type ChatContextPart = ContextPart & { spans?: KnowledgeSourceSpan[] }
-type ChatBrief = string | { text: string; required: string; extra?: ChatContextPart[]; spans?: KnowledgeSourceSpan[] }
+type ChatBrief = string | {
+  text: string
+  required: string
+  extra?: ChatContextPart[]
+  spans?: KnowledgeSourceSpan[]
+  projectsInContext?: readonly string[]
+}
 
 type ChatKnowledge = {
   canRead?: (note: PrivacyNote) => boolean
@@ -108,13 +114,6 @@ type ProtectedTurn = { sanitizer?: KnowledgeSanitizer; revision: string; project
 const HOME_PLACEHOLDER_START = 1_000_000
 /** The turn's optional privacy notice follows the reply to the window and linked computers. */
 type ChatReply = ChatMessage & { privacyNotice?: string }
-type ChatSourceReceipt = {
-  route?: RouteClass
-  projectId?: string
-  projectOnly?: boolean
-  folder?: true
-  sources: KnowledgeSource[]
-}
 type StoredChatMessage = ChatReply & { knowledgePolicy?: string; restoredKnowledge?: true; knowledgeReceipt?: ChatSourceReceipt }
 type TurnCheckpoint = SparkyCheckpoint & { knowledgePolicy?: string; privacyNotice?: string }
 
@@ -166,7 +165,8 @@ function briefParts(brief: ChatBrief): ChatContextPart[] {
   ]
 }
 
-function chatReceipt(thread: ChatThread, briefs: ReturnType<typeof briefParts>, fitted: string[], route: RouteClass | undefined, folder?: string): ChatSourceReceipt | undefined {
+function chatReceipt(thread: ChatThread, context: ChatBrief, briefs: ChatContextPart[], fitted: string[],
+  route: RouteClass | undefined, folder?: string): ChatSourceReceipt | undefined {
   if (thread.internal || thread.coordinatorKnowledge) return
   // A rule or lesson can cross paragraph boundaries. Every fragment has to survive fitting.
   const complete = new Map<KnowledgeSource, boolean>()
@@ -175,8 +175,15 @@ function chatReceipt(thread: ChatThread, briefs: ReturnType<typeof briefParts>, 
     const kept = new Set(fittedSources(text, fitted[index + 1]!, spans))
     for (const { source } of spans) complete.set(source, complete.get(source) !== false && kept.has(source))
   })
-  const sources = [...complete].flatMap(([source, keep]) => keep ? [source] : [])
-  if (sources.length) return { route, projectId: thread.projectId, projectOnly: thread.projectOnlyKnowledge, ...(folder ? { folder: true } : {}), sources }
+  const sources = new Map<string, KnowledgeSource>()
+  for (const [source, keep] of complete) {
+    if (keep) sources.set(JSON.stringify([source.scopeId, source.id, source.revision, source.kind]), source)
+  }
+  if (sources.size) return {
+    route, projectId: thread.projectId, projectOnly: thread.projectOnlyKnowledge,
+    projectsInContext: typeof context === 'string' ? undefined : context.projectsInContext,
+    ...(folder ? { folder: true } : {}), sources: [...sources.values()],
+  }
 }
 
 function timeoutReply(failure: SparkyFailure, checkpoint: SparkyCheckpoint): string {
@@ -884,7 +891,7 @@ export class Chats extends Service {
       const render = (texts: string[]): string => [texts.slice(0, offset).filter(Boolean).join('\n\n'), ...messagesOf(texts.slice(offset)).map(m => m.content)].join('\n\n')
       const fitted = buildContext(parts, window, render, journalTrim(this.ctx.get('log'), journalFields, chatId))
       const fittedBrief = fitted.slice(1, offset).join('\n\n')
-      const delivered = chatReceipt(thread, briefs, fitted, answeringRoute, folder)
+      const delivered = chatReceipt(thread, context.brief, briefs, fitted, answeringRoute, folder)
       this.ctx.get('knowledge')?.journal(fittedBrief, journalFields, knowledgeProject, delivered?.sources.length)
       const count = sanitizer?.retain(fittedBrief)
       const instructions = fitted.slice(0, offset).filter(Boolean).join('\n\n')
@@ -1100,7 +1107,7 @@ export class Chats extends Service {
       ], window, undefined, journalTrim(this.ctx.get('log'), journalFields, chatId))
       const knowledge = this.ctx.get('knowledge')
       const fittedBrief = fitted.slice(1, offset).join('\n\n')
-      const delivered = chatReceipt(turn.thread, briefs, fitted, answeringRoute, turn.folder)
+      const delivered = chatReceipt(turn.thread, context.brief, briefs, fitted, answeringRoute, turn.folder)
       knowledge?.journal(fittedBrief, journalFields, turn.knowledgeProject, delivered?.sources.length)
       const count = sanitizer?.retain(fittedBrief)
       persona = fitted.slice(0, offset).filter(Boolean).join('\n\n')
