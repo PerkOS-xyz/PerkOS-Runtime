@@ -631,7 +631,7 @@ it('changes only the reviewed delivery on its owner even if the laptop still sho
   }))
   try {
     await expect(call(windowHost, SEND_BACK_REVIEW, task.id, 'Add prices.', revision)).rejects.toThrow('This delivery changed')
-    expect(forward).toHaveBeenCalledWith(owner.id, SEND_BACK_REVIEW, [task.id, 'Add prices.', revision], expect.anything())
+    expect(forward).toHaveBeenCalledWith(owner.id, SEND_BACK_REVIEW, [task.id, 'Add prices.', revision], expect.anything(), { projectId: task.projectId })
     const current = ctx.projects.task(task.id)!
     expect(current).toMatchObject({ status: 'Review', reviewTree: 'second' })
     expect(current.notes).toBeUndefined()

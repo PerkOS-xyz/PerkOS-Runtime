@@ -2730,7 +2730,7 @@ export class RemoteAccess {
       this.peerLinks.set(client, journal)
       if (peerHandshake) {
         const nodes = this.ctx.get('nodes')
-        enqueuePayload({ peerLink: { at: startedAt, version: nodes?.version?.version, queuedCalls: true,
+        enqueuePayload({ peerLink: { at: startedAt, version: nodes?.version?.version, queuedCalls: true, exactReviewSendBack: true,
           encryptionKey: tls && key !== undefined ? nodes?.encryptionKey : undefined,
           encryptionKeySignature: tls && key !== undefined ? nodes?.encryptionKeySignature() : undefined } })
         handshakeTimer = setTimeout(() => journal.connect(), 5_000).unref()
