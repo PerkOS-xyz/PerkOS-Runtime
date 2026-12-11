@@ -1,11 +1,15 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { EventEmitter } from 'node:events'
+import { createHash } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import type { BrowserWindow } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE } from '../src/main/api'
+import { Db } from '../src/main/core/db'
+import { Runtimes } from '../src/main/core/runtimes'
+import type { LocalInferenceReceiptExport } from '../src/shared/contract'
 import { AppWindows } from '../src/main/app-windows'
 import { connectBridge, EVENT_CHANNEL } from '../src/main/bridge'
 import { forwardEvents } from '../src/main/events'
@@ -35,8 +39,7 @@ function makeWindow() {
 }
 
 let cleanup: () => Promise<void>
-function setup(registered: boolean) {
-  const ctx = new Context()
+function setup(registered: boolean, ctx = new Context()) {
   const first = makeWindow()
   const second = makeWindow()
   const windows = registered ? new AppWindows() : undefined
@@ -237,4 +240,93 @@ it('refuses a paired device before reading project data or saving a desk', () =>
   const { handlers } = createApi({} as Context, { local: false, pickFolder: async () => undefined, openExternal: async () => {}, saveDesk })
   expect(() => handlers['projects.exportDesk']!('p')).toThrow(NOT_FROM_A_DEVICE)
   expect(saveDesk).not.toHaveBeenCalled()
+})
+
+it('exports the exact local reservation receipt reproducibly and leaves the selected file alone on cancel', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'perkos-inference-export-'))
+  const ctx = new Context()
+  try {
+    await ctx.plugin(Db, { dataDir: dir, file: ':memory:' })
+    const usage = {
+      id: 'd7e3b4ea-be9f-426b-a9ea-4d21395a28b8', model: 'fixture-model', state: 'restarted',
+      admitted: 2, completed: 1, failed: 0, cancelled: 0, upstreamRequests: 2, upstreamElapsedMs: 31,
+      tokenUsage: { counted: 1, unreported: 0, input: 7, output: 4 },
+      key: 'fixture-secret', prompt: 'fixture-prompt', response: 'fixture-response', account: 'fixture-account',
+    }
+    await writeFile(join(dir, 'inference-receipt.json'), JSON.stringify({ version: 1, usage }))
+    const { second } = setup(true, ctx)
+    const preview = handlers.get('perkos:inference.reservationUsage')!
+    const saveReceipt = handlers.get('perkos:inference.exportReservationUsage')!
+    const display = await preview(second.event) as LocalInferenceReceiptExport
+    const selectedPath = join(dir, 'receipt.json')
+    await writeFile(selectedPath, 'Original contents', { mode: 0o644 })
+
+    save.mockResolvedValueOnce({ canceled: true, filePath: selectedPath })
+    await expect(saveReceipt(second.event, display.sha256)).resolves.toBe(false)
+    expect(await readFile(selectedPath, 'utf8')).toBe('Original contents')
+    await expect(saveReceipt(makeWindow().event, display.sha256)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(saveReceipt({ ...second.event, senderFrame: {} }, display.sha256)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    expect(save).toHaveBeenCalledTimes(1)
+
+    save.mockResolvedValueOnce({ canceled: false, filePath: selectedPath })
+    await expect(saveReceipt(second.event, display.sha256)).resolves.toBe(true)
+    expect(save).toHaveBeenLastCalledWith(second.window, expect.objectContaining({
+      title: 'Export reservation receipt', defaultPath: `perkos-inference-${usage.id}.json`,
+    }))
+    const json = await readFile(selectedPath, 'utf8')
+    const exported = JSON.parse(json) as LocalInferenceReceiptExport
+    expect(exported).toEqual(display)
+    expect(exported.receipt).toMatchObject({ version: 1, pendingRequests: 1, usage: { id: usage.id, state: 'restarted' } })
+    expect(exported.sha256).toBe(createHash('sha256').update(JSON.stringify(exported.receipt), 'utf8').digest('hex'))
+    for (const value of [usage.key, usage.prompt, usage.response, usage.account]) expect(json).not.toContain(value)
+    expect((await stat(selectedPath)).mode & 0o777).toBe(0o600)
+
+    const secondPath = join(dir, 'copy.json')
+    save.mockResolvedValueOnce({ canceled: false, filePath: secondPath })
+    await expect(saveReceipt(second.event, display.sha256)).resolves.toBe(true)
+    expect(await readFile(secondPath, 'utf8')).toBe(json)
+    save.mockResolvedValueOnce({ canceled: false, filePath: dir })
+    await expect(saveReceipt(second.event, display.sha256)).rejects.toThrow()
+    expect(await readFile(selectedPath, 'utf8')).toBe(json)
+    expect((await readdir(join(dir, '..'))).some(name => name.startsWith('.perkos-inference-'))).toBe(false)
+    expect(createApi(ctx, { local: false, pickFolder: async () => undefined, openExternal: async () => {} }).handlers['inference.exportReservationUsage']).toBeUndefined()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+it('refuses a receipt that changed while the native save dialog was open', async () => {
+  const { ctx, first, second } = setup(true)
+  await ctx.plugin(Runtimes)
+  ctx.effect(() => ctx.runtimes.add({
+    id: 'builtin',
+    status: async () => ({ id: 'builtin', label: 'Fixture', where: 'This computer', local: true, state: 'ready', detail: '', models: ['fixture'], defaultModel: 'fixture', actions: [] }),
+    chat: async function* () {},
+    route: async () => { throw new Error('Export must not dispatch to an inference engine') },
+  }))
+  await handlers.get('perkos:inference.start')!(first.event)
+  const reserve = handlers.get('perkos:inference.reserve')!
+  const revoke = handlers.get('perkos:inference.revokeReservation')!
+  const firstReservation = await reserve(first.event) as { id: string }
+  const preview = handlers.get('perkos:inference.reservationUsage')!
+  const visible = await preview(second.event) as LocalInferenceReceiptExport
+  const exportReceipt = handlers.get('perkos:inference.exportReservationUsage')!
+  const dir = await mkdtemp(join(tmpdir(), 'perkos-inference-change-'))
+  try {
+    const filePath = join(dir, 'selected.json')
+    await writeFile(filePath, 'Original contents')
+    save.mockImplementationOnce(async () => {
+      expect(await revoke(first.event, firstReservation.id)).toBe(true)
+      await reserve(first.event)
+      return { canceled: false, filePath }
+    })
+    await expect(exportReceipt(second.event, visible.sha256)).rejects.toThrow('Refresh reservation usage')
+    expect(await readFile(filePath, 'utf8')).toBe('Original contents')
+    const latest = await preview(second.event) as LocalInferenceReceiptExport
+    expect(latest.receipt.usage.id).not.toBe(firstReservation.id)
+    await expect(exportReceipt(second.event, visible.sha256)).rejects.toThrow('Refresh reservation usage')
+    expect(save).toHaveBeenCalledTimes(1)
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

@@ -1497,13 +1497,24 @@ export interface LocalInferenceReservationUsage {
   tokenUsage?: { counted: number; unreported: number; input: number; output: number }
 }
 
+/** The hash covers the UTF-8 bytes of JSON.stringify(receipt) as exported. */
+export interface LocalInferenceReceiptExport {
+  receipt: {
+    version: 1
+    usage: LocalInferenceReservationUsage
+    pendingRequests: number
+  }
+  sha256: string
+}
+
 export interface LocalInferenceApi {
   status(): Promise<LocalInferenceConnection | null>
   start(): Promise<LocalInferenceConnection>
   stop(): Promise<null>
   test(protocol: LocalInferenceProtocol): Promise<string>
   reservation(): Promise<LocalInferenceReservation | null>
-  reservationUsage(): Promise<LocalInferenceReservationUsage | null>
+  reservationUsage(): Promise<LocalInferenceReceiptExport | null>
+  exportReservationUsage(sha256: string): Promise<boolean>
   reserve(): Promise<LocalInferenceReservedConnection>
   revokeReservation(id: string): Promise<boolean>
 }

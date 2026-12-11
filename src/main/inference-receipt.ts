@@ -1,4 +1,5 @@
-import type { LocalInferenceReservationUsage } from '../shared/contract'
+import { createHash } from 'node:crypto'
+import type { LocalInferenceReceiptExport, LocalInferenceReservationUsage } from '../shared/contract'
 import { field } from './core/json'
 import { readJson, writeJson } from './core/store'
 
@@ -32,11 +33,20 @@ export function readInferenceReceipt(file: string): LocalInferenceReservationUsa
   return usage
 }
 
-/** This explicit projection only writes the most recent reservation's aggregate observations. */
-export function writeInferenceReceipt(file: string, usage: LocalInferenceReservationUsage): void {
+/** The saved receipt and exported copy use the same projection of observed usage. */
+function observedUsage(usage: LocalInferenceReservationUsage): LocalInferenceReservationUsage {
   const { id, model, state, admitted, completed, failed, cancelled, upstreamRequests, upstreamElapsedMs, tokenUsage } = usage
   const tokens = tokenUsage && { counted: tokenUsage.counted, unreported: tokenUsage.unreported, input: tokenUsage.input, output: tokenUsage.output }
-  writeJson(file, { version: 1, usage: {
-    id, model, state, admitted, completed, failed, cancelled, upstreamRequests, upstreamElapsedMs: Math.round(upstreamElapsedMs), tokenUsage: tokens,
-  } })
+  return { id, model, state, admitted, completed, failed, cancelled, upstreamRequests, upstreamElapsedMs: Math.round(upstreamElapsedMs), tokenUsage: tokens }
+}
+
+export function writeInferenceReceipt(file: string, usage: LocalInferenceReservationUsage): void {
+  writeJson(file, { version: 1, usage: observedUsage(usage) })
+}
+
+export function inferenceReceiptExport(usage: LocalInferenceReservationUsage): LocalInferenceReceiptExport {
+  const pendingRequests = usage.admitted - usage.completed - usage.failed - usage.cancelled
+  const receipt = { version: 1 as const, usage: observedUsage(usage), pendingRequests }
+  const sha256 = createHash('sha256').update(JSON.stringify(receipt), 'utf8').digest('hex')
+  return { receipt, sha256 }
 }
