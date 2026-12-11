@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { App } from '../src/renderer/src/App'
 import { HomeDecisions } from '../src/renderer/src/home/HomeDecisions'
 import { projectChatId, sparkyChatId } from '../src/shared/chats'
+import { REVIEW_CRITERION_CAPTURE } from '../src/shared/review-criterion-evidence'
 
 vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
 vi.mock('../src/renderer/src/welcome/Embers', () => ({ Embers: () => null }))
@@ -268,4 +269,28 @@ it('applies 200 changes to Inbox and Home without rereading task lists or snapsh
   expect(readLocal).not.toHaveBeenCalled()
   expect(readRemote).not.toHaveBeenCalled()
   expect(call.mock.calls.some(([, method]) => method === 'tasks.list' || method === 'projects.list')).toBe(false)
+})
+
+it('opens a linked criterion screenshot from its recorded computer', async () => {
+  const captureRef = { runId: 'old-run', revision: 'old-review', line: 1, criterionHash: 'a'.repeat(64), sha256: 'b'.repeat(64) }
+  const image = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB'
+  const evidence = [{
+    runId: captureRef.runId, revision: captureRef.revision, attempt: 1, links: [
+      { line: captureRef.line, criterionHash: captureRef.criterionHash, criterion: 'Confirm prices', label: 'Browser after fix',
+        captureComputer: other.id, artifact: { kind: 'capture', sha256: captureRef.sha256 } },
+    ],
+  }]
+  await click(button('Open task', row('Remote review')))
+  await act(async () => emit({ type: 'node/event', nodeId: peer.id, event: {
+    type: 'tasks/delta', version: 1, projectId: remote.id, revision: 2,
+    added: [], removed: [], changed: [{ id: remoteTask.id, fields: { reviewCriterionEvidence: evidence }, unset: [] }],
+  } }))
+  call.mockResolvedValueOnce(image)
+  const screenshot = host.querySelector('[aria-label="Checks and artifact evidence"]')
+  await click(button('Open screenshot', screenshot))
+  expect(call).toHaveBeenCalledWith(other.id, REVIEW_CRITERION_CAPTURE, [remoteTask.id, remote.id, captureRef])
+  expect(screenshot.querySelector('img')?.getAttribute('src')).toBe('data:image/png;base64,' + image)
+
+  await act(async () => emit({ type: 'node/reset', nodeId: peer.id, sharingChanged: true }))
+  expect(host.querySelector('[aria-label="Checks and artifact evidence"]')).toBeNull()
 })

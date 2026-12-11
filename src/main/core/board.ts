@@ -224,9 +224,10 @@ function readReviewCriterionEvidence(value: unknown): ReviewCriterionEvidence[] 
       const label = boundedText(field(entry, 'label'), 260)
       const criterionHash = field(entry, 'criterionHash')
       const artifact = readReviewArtifact(field(entry, 'artifact'))
+      const captureComputer = artifact?.kind === 'capture' ? boundedText(field(entry, 'captureComputer'), 128) : undefined
       return typeof line === 'number' && Number.isSafeInteger(line) && line > 0 && criterion && label && artifact
         && typeof criterionHash === 'string' && /^[a-f0-9]{64}$/.test(criterionHash)
-        ? [{ line, criterion, criterionHash, label, artifact }] : []
+        ? [{ line, criterion, criterionHash, label, artifact, ...(captureComputer === undefined ? {} : { captureComputer }) }] : []
     })
     return links.length === 0 ? [] : [{ runId, revision, attempt, links }]
   })

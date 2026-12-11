@@ -7,6 +7,7 @@ import { expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import { reviewPrompt } from '../src/main/core/work'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
+import { REVIEW_CRITERION_CAPTURE } from '../src/shared/review-criterion-evidence'
 import { threeShotTask } from './fixtures/three-shot-task'
 
 it('validates ids and task membership, fetches from the owner, verifies and caches bytes', async () => {
@@ -75,4 +76,36 @@ it('lists all three dialog shots with pixel dimensions and no image payloads in 
   }
   expect(prompt).not.toContain('SECRET_IMAGE_DATA')
   expect(prompt).not.toContain('data:image')
+})
+
+it('opens old origin-less criterion links only from a desktop with retained, valid bytes', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'criterion-capture-'))
+  try {
+    const folder = join(dataDir, 'proof-images')
+    await mkdir(folder)
+    const png = Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex')
+    const invalid = Buffer.alloc(png.length)
+    const sha = (data: Buffer) => createHash('sha256').update(data).digest('hex')
+    const ref = { runId: 'old-run', revision: 'old-review', line: 1, criterionHash: 'a'.repeat(64), sha256: sha(png) }
+    const task = {
+      id: 'task', projectId: 'project', ownerNode: 'new-owner', proof: [],
+      reviewCriterionEvidence: [{ runId: ref.runId, revision: ref.revision, links: [png, invalid].map(data =>
+        ({ line: ref.line, criterionHash: ref.criterionHash, artifact: { kind: 'capture', sha256: sha(data) } })) }],
+    }
+    await writeFile(join(folder, ref.sha256 + '.png'), png)
+    await writeFile(join(folder, sha(invalid) + '.png'), invalid)
+    const call = vi.fn(async () => png.toString('base64'))
+    const ctx = { db: { dataDir }, projects: { task: () => task }, nodes: { call } } as unknown as Context
+    const host = { local: true, pickFolder: async () => undefined, openExternal: async () => undefined }
+    const handlers = createApi(ctx, host).handlers
+    expect(await handlers[REVIEW_CRITERION_CAPTURE]!(task.id, task.projectId, ref)).toBe(png.toString('base64'))
+    await expect(handlers[REVIEW_CRITERION_CAPTURE]!(task.id, task.projectId, { ...ref, sha256: sha(invalid) })).rejects.toThrow('unavailable')
+    await expect(handlers['proof.image']!(task.id, ref.sha256, task.projectId)).rejects.toThrow('not proof')
+    for (const device of [{ scope: 'act', device: 'phone' }, { scope: 'coordinate', mcp: true, device: 'agent' }] as const) {
+      const deviceApi = createApi(ctx, { ...host, ...device, local: false }).handlers
+      await expect(deviceApi[REVIEW_CRITERION_CAPTURE]!(task.id, task.projectId, ref)).rejects.toThrow('unavailable')
+      expect(() => deviceApi['nodes.call']!('new-owner', REVIEW_CRITERION_CAPTURE, [task.id, task.projectId, ref])).toThrow()
+    }
+    expect(call).not.toHaveBeenCalled()
+  } finally { await rm(dataDir, { recursive: true, force: true }) }
 })

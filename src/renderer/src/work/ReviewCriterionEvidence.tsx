@@ -1,18 +1,50 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import type { Task } from '../../../shared/contract'
-import { currentCapture, currentCheck, type ReviewArtifact, type ReviewCheckState } from '../../../shared/review-criterion-evidence'
+import { currentCapture, currentCheck, REVIEW_CRITERION_CAPTURE, type ReviewArtifact, type ReviewCaptureRef, type ReviewCheckState } from '../../../shared/review-criterion-evidence'
 import { reviewDeliveryRevision } from '../../../shared/review'
 import { reviewCriteria } from '../../../shared/review-feedback'
+import { useOnDevice } from '../remote/device'
 
-export function ReviewCriterionEvidence({ task, editable, diff, checks }: {
-  task: Task; editable: boolean; diff?: Extract<ReviewArtifact, { kind: 'diff' }>; checks?: Array<ReviewCheckState | null>
+function SavedScreenshot({ taskId, projectId, capture, origin, label }: {
+  taskId: string; projectId: string; capture: ReviewCaptureRef; origin: string | undefined; label: string
 }) {
+  const [open, setOpen] = useState(false)
+  const [src, setSrc] = useState<string>()
+  const [failed, setFailed] = useState(false)
+  const { runId, revision, line, criterionHash, sha256 } = capture
+  useEffect(() => {
+    if (!open) return
+    let active = true
+    const ref = { runId, revision, line, criterionHash, sha256 }
+    const request = origin === undefined ? window.perkos.tasks.reviewCriterionCapture(taskId, projectId, ref)
+      : window.perkos.nodes.call<string>(origin, REVIEW_CRITERION_CAPTURE, [taskId, projectId, ref])
+    void request.then(data => {
+      if (active) setSrc('data:image/png;base64,' + data)
+    }).catch(() => { if (active) setFailed(true) })
+    return () => { active = false }
+  }, [open, taskId, projectId, runId, revision, line, criterionHash, sha256, origin])
+
+  if (!open) return <button type="button" className="ghost" onClick={() => setOpen(true)}>Open screenshot</button>
+  return <div className="proof-shot">
+    <button type="button" className="ghost" onClick={() => { setOpen(false); setSrc(undefined); setFailed(false) }}>Close screenshot</button>
+    {failed ? <p role="alert">This saved screenshot is unavailable.</p>
+      : src === undefined ? <p role="status">Opening saved screenshot…</p>
+      : <img className="proof-thumbnail" src={src} alt={label} onError={() => setFailed(true)} />}
+  </div>
+}
+
+export function ReviewCriterionEvidence({ task, editable, diff, checks, linked = false }: {
+  task: Task; editable: boolean; linked?: boolean; diff?: Extract<ReviewArtifact, { kind: 'diff' }>; checks?: Array<ReviewCheckState | null>
+}) {
+  const onDevice = useOnDevice()
   const [line, setLine] = useState('')
   const [choice, setChoice] = useState(diff === undefined ? '' : JSON.stringify(diff))
   const [saving, setSaving] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState(false)
-  const history = task.reviewCriterionEvidence ?? []
+  const history = (task.reviewCriterionEvidence ?? []).flatMap(group => group.links
+    .filter(item => !linked || item.artifact.kind === 'capture')
+    .map(item => ({ group, item })))
   const criteria = reviewCriteria(task.acceptance)
   const artifacts: Array<{ artifact: ReviewArtifact; label: string }> = []
   for (const [index, proof] of (task.proof ?? []).entries()) {
@@ -47,8 +79,13 @@ export function ReviewCriterionEvidence({ task, editable, diff, checks }: {
 
   return <section aria-label="Checks and artifact evidence">
     <h4>Checks and artifact evidence</h4>
-    {history.length > 0 && <ul>{history.flatMap(group => group.links.map((item, index) =>
-      <li key={group.revision + ':' + index}>Attempt {group.attempt} · {item.criterion} · {item.label}</li>))}</ul>}
+    {history.length > 0 && <ul>{history.map(({ group, item }) => <li
+      key={JSON.stringify([task.projectId, task.id, group.runId, group.revision, item.line, item.criterionHash, item.label, item.artifact, item.captureComputer])}>
+      Attempt {group.attempt} · {item.criterion} · {item.label}
+      {!onDevice && item.artifact.kind === 'capture' && <SavedScreenshot taskId={task.id} projectId={task.projectId}
+        label={item.label} origin={linked ? item.captureComputer : undefined}
+        capture={{ runId: group.runId, revision: group.revision, line: item.line, criterionHash: item.criterionHash, sha256: item.artifact.sha256 }} />}
+    </li>)}</ul>}
     {canLink && <div className="review-actions">
       <label>Acceptance criterion
         <select value={line} disabled={saving} onChange={event => setLine(event.target.value)}>

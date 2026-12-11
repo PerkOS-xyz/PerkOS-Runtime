@@ -25,7 +25,7 @@ import { taskJournal } from '../src/main/core/attempt-journal'
 import { captureDeliveryFiles } from '../src/main/core/task-files'
 import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../src/shared/folder-delivery'
 import { linkGrants } from '../src/main/link-permission'
-import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, reviewChecksRevision, type ReviewArtifact } from '../src/shared/review-criterion-evidence'
+import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, REVIEW_CRITERION_CAPTURE, reviewChecksRevision, type ReviewArtifact } from '../src/shared/review-criterion-evidence'
 import { criterionEvidenceRevision, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../src/shared/review-feedback'
 import { REVIEW_SEND_BACK_RECEIPT, reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import type { BotRuntime } from '../src/main/core/runtime'
@@ -1080,6 +1080,41 @@ it('links only the owner-verified check, capture and diff of the current deliver
     expect((await call(windowHost, REVIEW_CHECKS, task.id, reviewChecksRevision(next)) as string[])[2]).toBe('historical')
     await expect(link(browserCapture, reviewDeliveryRevision(next))).rejects.toThrow('could not verify this evidence')
     expect(ctx.projects.task(task.id)?.reviewCriterionEvidence).toEqual(historical)
+
+    const savedScreenshot = historical![0]!.links.find(entry => entry.label === 'Browser after fix')!
+    expect(savedScreenshot.captureComputer).toBe(owner.id)
+    self.mockReturnValue(owner)
+    ctx.projects.record(task.id, { proof: [past] })
+    self.mockReturnValue(source)
+    const ref = { runId, revision, line: savedScreenshot.line, criterionHash: savedScreenshot.criterionHash, sha256: browserImage.id }
+    const read = (target = ref, projectId = project.id) => call(windowHost, REVIEW_CRITERION_CAPTURE, task.id, projectId, target)
+    permission = { ...permission, may: ['see state'] }
+    const exactPng = Buffer.concat([png, Buffer.from([1])])
+    await expect(read()).resolves.toBe(exactPng.toString('base64'))
+    expect(forward).toHaveBeenLastCalledWith(owner.id, REVIEW_CRITERION_CAPTURE, [task.id, project.id, ref], { for: { kind: 'person' } })
+    await expect(read({ ...ref, runId: next.attempt!.runId })).rejects.toThrow('unavailable')
+    await expect(read({ ...ref, revision: reviewDeliveryRevision(next) })).rejects.toThrow('unavailable')
+    await expect(read({ ...ref, line: 2 })).rejects.toThrow('unavailable')
+    await expect(read({ ...ref, sha256: 'e'.repeat(64) })).rejects.toThrow('unavailable')
+    await expect(read(ref, 'another-project')).rejects.toThrow('unavailable')
+    permission = { ...permission, projects: [] }
+    await expect(read()).rejects.toThrow('unavailable')
+    permission = { ...permission, projects: [project.id] }
+    forward.mockImplementationOnce(async (_node, method, args, asking) => {
+      self.mockReturnValue(owner)
+      const pending = call({ ...studio, asking }, method, ...args)
+      permission = { ...permission, projects: [] }
+      try { return await pending } finally { self.mockReturnValue(source) }
+    })
+    await expect(read()).rejects.toThrow('unavailable')
+    permission = { ...permission, projects: [project.id] }
+    forward.mockResolvedValueOnce(png.toString('base64'))
+    await expect(read()).rejects.toThrow('unavailable')
+    const remoteFile = join(dataDir, 'proof-images', browserImage.name)
+    writeFileSync(remoteFile, png)
+    await expect(read()).rejects.toThrow('unavailable')
+    rmSync(remoteFile)
+    await expect(read()).rejects.toThrow('unavailable')
   } finally {
     forward.mockRestore()
     list.mockRestore()
