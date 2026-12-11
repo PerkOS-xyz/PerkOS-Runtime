@@ -10,7 +10,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work, REVIEW_INSTRUCTIONS, reviewPrompt, reviewSource, promptContext } from '../src/main/core/work'
+import { Work, REVIEW_INSTRUCTIONS, reviewPrompt, reviewSource, promptContext, type WorkConfig } from '../src/main/core/work'
 import { Log } from '../src/main/core/log'
 import { Knowledge } from '../src/main/core/knowledge'
 import { fittedSources, readKnowledgeReceipts, readReviewerReceipts, writeKnowledgeReceipt, type KnowledgeSourceSpan } from '../src/main/core/knowledge/receipts'
@@ -61,13 +61,13 @@ async function plugBoard(ctx: Context, dataDir: string) {
   await ctx.plugin(Projects, { dataDir })
 }
 
-async function machine() {
+async function machine(options: Pick<WorkConfig, 'connectionRetryMs'> = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), 'perkos-context-'))
   const ctx = new Context()
   cleanup.push(async () => { await ctx.fiber.dispose(); rmSync(dataDir, { recursive: true, force: true }) })
   await plugBoard(ctx, dataDir)
   await ctx.plugin(ProjectChat)
-  await ctx.plugin(Work, { dataDir, builderSpacingMs: 0, reviewSpacingMs: 0 })
+  await ctx.plugin(Work, { dataDir, builderSpacingMs: 0, reviewSpacingMs: 0, ...options })
   await ctx.plugin(Log, { dataDir })
   const requests: RuntimeChatRequest[] = []
   const runtime: BotRuntime = {
@@ -198,6 +198,43 @@ it('shows current and earlier builder sources after restart, rechecking privacy,
     local.dispose()
     paired.dispose()
   }
+})
+
+it.each(['no activity', 'approval', 'command'] as const)('rechecks Knowledge on a connection retry after %s', async activity => {
+  const { ctx, bot, project, requests, runtime, dataDir } = await machine({ connectionRetryMs: [25, 25, 25] })
+  runtime.contextWindow = () => 131072
+  await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+  const scope = 'project:' + project.id
+  const oldBody = 'Quasar recovery uses the first safe checkpoint.'
+  const original = ctx.knowledge.write(scope, { title: 'Original recovery guide', body: oldBody })
+  const task = ctx.projects.createTask({ projectId: project.id, agentId: bot.id, name: 'Quasar recovery' })
+  let firstRunId: string | undefined
+  runtime.chat = async function* (request) {
+    requests.push(request)
+    if (requests.length === 1) {
+      firstRunId = ctx.projects.task(task.id, project.id)?.attempt?.runId
+      yield { type: 'status', text: 'Connecting.' }
+      if (activity === 'approval') yield { type: 'approval', approval: { id: 'tool-approval', tool: 'bash', reason: 'Run a check', state: 'asking' } }
+      if (activity === 'command') yield { type: 'command', outcome: 'ran' }
+      ctx.knowledge.setPrivacy({ kind: 'note', id: original.id }, 'private')
+      ctx.knowledge.write(scope, { title: 'Current recovery guide', body: 'Quasar recovery now uses the new checkpoint.' })
+      throw new Error('stream disconnected before completion')
+    }
+    yield { type: 'text', delta: 'Finished.' }
+  }
+  ctx.work.start(task.id, { kind: 'person' })
+  await expect.poll(() => [requests.length, ctx.projects.task(task.id, project.id)?.status], { timeout: 8_000 }).toEqual([2, 'Review'])
+  const rebuilt = ctx.projects.task(task.id, project.id)!
+  expect(firstRunId).toEqual(expect.any(String))
+  expect(rebuilt.attempt?.runNumber).toBe(1)
+  expect(rebuilt.attempt?.runId).not.toBe(firstRunId)
+  expect(requests[0]?.messages.at(-1)?.content).toContain(oldBody)
+  expect(requests[1]?.messages.at(-1)?.content).toContain('Current recovery guide')
+  expect(requests[1]?.messages.at(-1)?.content).not.toContain(oldBody)
+  expect(ctx.knowledge.dispatchSources(project.id, task.id)).toEqual({
+    attempt: 1, sources: [{ kind: 'match', title: 'Current recovery guide', state: 'available' }],
+    ...(activity === 'no activity' ? {} : { previous: [{ runId: firstRunId, attempt: 1, sources: [{ kind: 'match', state: 'restricted' }] }] }),
+  })
 })
 
 it('reads a legacy Knowledge receipt, keeps it through the next run and bounds the history', async () => {
