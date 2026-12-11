@@ -187,6 +187,19 @@ describe('Inbox decisions', () => {
     expect(browser.api.tasks.mergeDecision).not.toHaveBeenCalled()
   })
 
+  it('requires opening Review for a saved delivery instead of approving from an Inbox shortcut', async () => {
+    const { api, setTasks, submit } = setup()
+    const saved = {
+      ...task, attempt: { runId: 'run', attemptId: 'attempt', runNumber: 1 },
+      folderDeliveries: [{ runId: 'run', attempt: 1, copiedOn: 'local', omitted: 0,
+        files: [{ path: 'result.txt', size: 2, sha256: 'a'.repeat(64), stored: true as const }] }],
+    } as Task
+    setTasks([saved])
+    await expect(submit(taskAction(saved))).rejects.toThrow('Open Review')
+    expect(api.tasks.approve).not.toHaveBeenCalled()
+    expect(api.nodes.call).not.toHaveBeenCalled()
+  })
+
   it('approves a sensitive merge only for the current approved head and exact path', async () => {
     const { api, submit, setTasks } = setup()
     const pr = 'https://github.com/a/b/pull/1'

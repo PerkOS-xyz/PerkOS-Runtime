@@ -99,14 +99,16 @@ it('preserves the protected call lists', () => {
   ])
   expect([...WINDOW_ONLY]).toEqual([
     'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit',
-    'nodes.approveUpdateRelease', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
+    'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
+    'desks.importFile',
     'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes',
     'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file',
     'terminal.open', 'terminal.openProject', 'terminal.openTask',
     'terminal.write', 'terminal.resize', 'terminal.close',
+    'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile',
   ])
   expect([...PERSON_APPROVALS]).toEqual([
-    'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
+    'tasks.approve', 'tasks.approveFolderDelivery', 'tasks.linkFolderCriterionEvidence', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
     'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy', 'tasks.finishLinkedReplacementReview',
   ])
 })

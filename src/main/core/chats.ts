@@ -671,6 +671,7 @@ export class Chats extends Service {
     }
     const journalFields = { agentId: botId, runId: turnId, projectId: thread.projectId }
     const journalRun = new RunJournal(this.ctx, 'chat', journalFields, chatId)
+    journalRun.agentProfileVersion = bot.profileVersion
     journalRun.runtime = bot.runtime
     journalRun.watch(controller.signal)
     const picked = await this.pick(bot, thread.sparky?.choice === undefined).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))

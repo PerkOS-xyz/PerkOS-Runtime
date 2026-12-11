@@ -5,6 +5,17 @@ import type { Bot, Org, Project, ReviewRecord, Task, TaskNote, TaskReview } from
 import { missingCaptureSummary } from './proof'
 
 export const SEND_BACK_REVIEW = 'tasks.sendBackReview'
+export const APPROVE_FOLDER_DELIVERY = 'tasks.approveFolderDelivery'
+
+export function savedFolderDelivery(task: Task | undefined): import('./folder-delivery').FolderDelivery | undefined {
+  const latest = task?.folderDeliveries?.at(-1)
+  return task?.status === 'Review' && latest?.copiedOn !== undefined && latest.runId === task.attempt?.runId ? latest : undefined
+}
+
+export function folderDeliveryApprovalRevision(task: Task | undefined): string | undefined {
+  const latest = savedFolderDelivery(task)
+  return task !== undefined && latest !== undefined ? JSON.stringify([reviewDeliveryRevision(task), latest.files]) : undefined
+}
 
 /** Identifies the delivery on both computers using only shared board fields. */
 export function reviewDeliveryRevision(task: Task): string {
