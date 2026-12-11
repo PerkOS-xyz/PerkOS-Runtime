@@ -188,12 +188,14 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     },
     'mcp.list': () => remote?.connectedAgents() ?? [],
   }
-  const linkDecisions = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
+  const protectedWindowCalls = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
     'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat',
-    'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant'])
+    'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant',
+    'tasks.deskHandoffs', 'tasks.offerDeskHandoff', 'tasks.decideDeskHandoff',
+    'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile', 'tasks.knowledgeEvidence', 'desks.activationSummary'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
-      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || linkDecisions.has(name)) {
+      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || protectedWindowCalls.has(name)) {
         const ownsSender = windows === undefined
           ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
           : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)

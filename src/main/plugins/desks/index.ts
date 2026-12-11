@@ -19,6 +19,7 @@ import { field } from '../../core/json'
 import { DESK_CONTEXT_PREFIX, type Desk, type DeskActivationSummary, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, type DeskRelease, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
 import { projectChatId } from '../../../shared/chats'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
+import { seatAcceptsProfile } from '../../../shared/desk-wizard'
 import { sparkyOf } from '../../../shared/setup'
 import { checkFolderPath } from '../../core/folder-path'
 import { gitStatus } from '../../core/git'
@@ -28,6 +29,7 @@ import type {} from '../../core/bots'
 import type {} from '../../core/chats'
 import type {} from '../../core/nodes'
 import type {} from '../../core/orgs'
+import { DeskHandoffs } from './handoffs'
 import type {} from '../../core/projects'
 import type {} from '../../core/runtimes'
 import type {} from '../../core/log'
@@ -42,6 +44,8 @@ import { SeatToolScope, commandAllowed, executeSeatCommand, pluginArgv } from '.
 import type { BotRuntime } from '../../core/runtime'
 import type { Command } from '../../../shared/plugin-api'
 import type { PluginReviewAction, PluginReviews, VerifiedPluginPin } from '../../../shared/plugin-api'
+import type { DeskProfileOption, DeskProfilePreview, DeskProfileSeat } from '../../../shared/desks'
+import { runtimeAccess as profileRuntimeAccess } from '../../../shared/setup'
 import { SUPPORT_TRIAGE_DESK_ID } from '../../../shared/support'
 
 declare module '@deepseek-ai/cordis' {
@@ -75,6 +79,7 @@ export class Desks extends Service {
   private readonly creating = new Map<string, { fingerprint: string; result: Promise<DeskCreation> }>()
   static readonly inject = ['projects', 'bots', 'orgs', 'runtimes', 'nodes', 'db']
 
+  readonly handoffs: DeskHandoffs | undefined
   private readonly fetcher: typeof fetch
   private readonly catalogue: DeskCatalogue
   private readonly portable = new PortableDesks()
@@ -85,6 +90,7 @@ export class Desks extends Service {
   constructor(ctx: Context, config: { dataDir?: string; fetcher?: typeof fetch } = {}) {
     super(ctx, 'desks')
     this.fetcher = config.fetcher ?? fetch
+    this.handoffs = config.dataDir === undefined ? undefined : new DeskHandoffs(ctx, config.dataDir)
     this.activations = new PluginActivations(ctx)
     this.metrics = new DeskActivationMetrics(ctx)
     ctx.effect(() => () => this.activations.dispose())
@@ -260,6 +266,61 @@ export class Desks extends Service {
           commands: runtime?.seatPluginCommands === true || (runtime?.route !== undefined && runtime.chatOnly !== true) }
       }),
     }
+  }
+
+  private profileReuseScope(projectId: string) {
+    const project = this.ctx.projects.project(projectId)
+    const desk = project?.desk?.descriptor
+    if (!project || !desk || !this.ctx.projects.projectMadeHere(projectId)) {
+      throw new Error('Choose a desk project created on this computer.')
+    }
+    const nodeId = this.ctx.nodes.self().id
+    const access = project.access ?? 'ask'
+    const team = project.team ?? []
+    const bots = this.ctx.bots.list()
+    const sparky = sparkyOf(bots)
+    const available = bots.filter(bot => {
+      if (bot.orgId !== project.orgId || bot.id === sparky?.id || bot.runtime === 'session'
+        || team.some(seat => seat.agentId === bot.id && seat.nodeId === nodeId)) return false
+      const runtime = this.ctx.runtimes.get(bot.runtime)
+      return runtime !== undefined && profileRuntimeAccess(runtime.id, runtime.accessLevels).includes(access)
+    })
+    const seats = desk.seats.filter(seat => !team.some(assignment => assignment.seat === seat.id))
+      .map(seat => ({ seat, profiles: available.filter(bot => seatAcceptsProfile(seat, bot)) }))
+    return { project, desk, nodeId, access, seats }
+  }
+
+  reusableProfiles(projectId: string): DeskProfileSeat[] {
+    return this.profileReuseScope(projectId).seats.map(({ seat, profiles }) => ({
+      id: seat.id, name: seat.name, profiles: profiles.map(profileOption),
+    }))
+  }
+
+  profilePreview(projectId: string, seatId: string, agentId: string): DeskProfilePreview {
+    const { project, desk, nodeId, access, seats } = this.profileReuseScope(projectId)
+    const selection = seats.find(each => each.seat.id === seatId)
+    const bot = selection?.profiles.find(each => each.id === agentId)
+    if (!selection || !bot) throw new Error('This profile is unavailable for the selected seat.')
+    const seat = selection.seat
+    const assignment = { seat: seat.id, role: seat.role, agentId, agentName: bot.name, nodeId }
+    const preview = {
+      seat: assignment, profile: profileOption(bot), runtime: bot.runtime, model: bot.model || undefined,
+      dailyTokens: bot.dailyTokens, access, workspaceConfigured: project.folder !== undefined, sanitizeKnowledge: project.sanitizeKnowledge === true,
+      reviewSeat: seat.role.trim().toLowerCase() === 'reviewer', allowedCommands: project.allow?.length ?? 0,
+      integrations: seat.uses ?? [],
+    }
+    const revision = createHash('sha256').update(JSON.stringify([
+      project.id, project.orgId, desk.id, desk.version, project.folder, project.allow,
+      desk.pluginsLock, preview,
+    ])).digest('hex')
+    return { ...preview, revision }
+  }
+
+  assignProfile(projectId: string, seatId: string, agentId: string, revision: string): ProjectSeat {
+    const preview = this.profilePreview(projectId, seatId, agentId)
+    if (revision !== preview.revision) throw new Error('The project permissions or agent profile changed. Preview access again.')
+    this.ctx.projects.addTeamAgents(projectId, [preview.seat])
+    return preview.seat
   }
 
   chosenDesk(id: string, version?: number, refreshRelease = true): Desk | Promise<Desk> {
@@ -563,4 +624,8 @@ export class Desks extends Service {
       throw error
     }
   }
+}
+
+function profileOption(bot: Bot): DeskProfileOption {
+  return { id: bot.id, name: bot.name, version: bot.profileVersion }
 }

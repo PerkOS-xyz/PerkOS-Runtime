@@ -95,6 +95,77 @@ const untouched = (ctx: Context, agents: number): void => {
   expect(ctx.bots.list()).toHaveLength(agents)
 }
 
+it('previews destination permissions and reuses a profile without copying project settings or private fields', async () => {
+  const ctx = await core()
+  try {
+    const orgId = ctx.orgs.active()
+    const bot = ctx.bots.create({ name: 'Researcher', role: 'researcher', runtime: 'fake', model: 'm', instructions: 'Private source instructions' })
+    const desk = ctx.desks.get('development')
+    const origin = { id: desk.id, name: desk.name, version: desk.version, descriptor: desk }
+    const source = ctx.projects.create({ orgId, name: 'Source desk' })
+    ctx.projects.setDesk(source.id, origin, [{ seat: 'builder', role: 'builder', agentId: bot.id, agentName: bot.name, nodeId: ctx.nodes.self().id }])
+    ctx.projects.setAccess(source.id, 'full')
+    const destination = ctx.projects.create({ orgId, name: 'Destination desk' })
+    const occupied = ctx.bots.create({ name: 'Existing builder', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+    ctx.projects.setDesk(destination.id, origin, [{ seat: 'builder', role: 'builder', agentId: occupied.id, agentName: occupied.name, nodeId: ctx.nodes.self().id }])
+    const seat = desk.seats.find(seat => seat.optional && seat.role !== 'reviewer')!
+    expect(seat).toBeDefined()
+    ctx.projects.setFolder(destination.id, plainFolder())
+    ctx.projects.setAllowed(destination.id, ['npm test'])
+    const externalOrgId = ctx.orgs.create('Other business').id
+    const external = ctx.bots.create({ name: 'External', role: 'builder', orgId: externalOrgId, runtime: 'fake', model: '', instructions: '' })
+    const count = ctx.bots.list().length
+
+    expect(ctx.desks.reusableProfiles(destination.id)).toContainEqual({
+      id: seat.id, name: seat.name, profiles: [{ id: bot.id, name: bot.name, version: 1 }],
+    })
+    expect(() => ctx.desks.profilePreview(destination.id, seat.id, external.id)).toThrow('unavailable')
+    expect(() => ctx.desks.profilePreview(destination.id, 'builder', bot.id)).toThrow('unavailable')
+    const preview = ctx.desks.profilePreview(destination.id, seat.id, bot.id)
+    expect(preview).toMatchObject({ profile: { id: bot.id, version: 1 }, access: 'ask', allowedCommands: 1, workspaceConfigured: true })
+    expect(JSON.stringify(preview)).not.toMatch(/Private source instructions|npm test|perkos-desk-plain/)
+    expect(ctx.projects.project(destination.id)?.team).toHaveLength(1)
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, 'made-up')).toThrow('Preview access again')
+    ctx.projects.setAllowed(destination.id, ['npm run check'])
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, preview.revision)).toThrow('Preview access again')
+    const revised = ctx.desks.profilePreview(destination.id, seat.id, bot.id)
+    ctx.bots.update(bot.id, { instructions: 'Private revised instructions' })
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, revised.revision)).toThrow('Preview access again')
+
+    const final = ctx.desks.profilePreview(destination.id, seat.id, bot.id)
+    const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+    const assignment = await api.handlers['desks.assignProfile']!(destination.id, seat.id, bot.id, final.revision)
+    expect(assignment).toMatchObject({ seat: seat.id, agentId: bot.id, nodeId: ctx.nodes.self().id })
+    expect(ctx.projects.project(destination.id)).toMatchObject({ allow: ['npm run check'], team: [expect.anything(), assignment] })
+    expect(ctx.projects.project(destination.id)?.access ?? 'ask').toBe('ask')
+    expect(ctx.projects.project(source.id)).toMatchObject({ access: 'full', team: [expect.objectContaining({ agentId: bot.id })] })
+    expect(ctx.bots.list()).toHaveLength(count)
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, final.revision)).toThrow('unavailable')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('keeps profile reuse in the local window', async () => {
+  const ctx = await core()
+  try {
+    const host: ApiHost = { local: false, scope: 'act', pickFolder: async () => undefined, openExternal: async () => undefined }
+    const linked: ApiHost = { ...host, peer: 'linked-window', asking: { for: { kind: 'person' }, scope: 'act' } }
+    const desk = ctx.desks.get('development')
+    const imported = ctx.projects.adopt({ id: 'other-desk', name: 'Copied project' })
+    ctx.projects.setDesk(imported.id, { id: desk.id, name: desk.name, version: desk.version, descriptor: desk }, [])
+    expect(() => ctx.desks.reusableProfiles(imported.id)).toThrow('created on this computer')
+    for (const caller of [host, linked]) {
+      const api = createApi(ctx, caller)
+      for (const method of ['desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile']) {
+        await expect(async () => api.handlers[method]!('project', 'seat', 'agent', 'revision')).rejects.toThrow()
+      }
+    }
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 describe('the desks this computer has', () => {
   it('lists the Development desk shipped with the app and hands it over whole', async () => {
     const ctx = await core()
@@ -346,6 +417,89 @@ describe('the desks this computer has', () => {
       const retained = ctx.desks.activationSummary()
       expect(retained).toEqual([{ ...summary, activated: 1, repeated: 1 }])
       expect(JSON.stringify(retained)).not.toMatch(/Private|Follow up|projectId|taskId/)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  async function handedWork(ctx: Context) {
+    const { project, agents } = await make(ctx, answers(repository(), { seats: {
+      builder: { create: { name: 'Primary builder', runtime: 'fake' } },
+      'second-builder': { create: { name: 'Other builder', runtime: 'fake', dailyTokens: 50_000 } },
+    } }))
+    const builder = agents[0]!
+    const card = ctx.projects.createTask({
+      projectId: project.id, name: 'Review bookings', agentId: builder.id, ownerNode: ctx.nodes.self().id,
+    })
+    const task = ctx.projects.recordBuild(card.id, { status: 'Review', attempt: {
+      attemptId: `${card.id}:1`, runId: 'run-1', runNumber: 1, agentId: builder.id,
+    }, result: 'Booking findings.' })
+    const draft = { requestId: 'd3cc123a-69c4-428a-b381-4dede15d59a3', runId: 'run-1', fromSeat: 'builder',
+      toSeat: 'second-builder', brief: 'Check the booking findings.', acceptance: 'Explain why bookings are duplicated.', tokenBudget: 5000 }
+    return { project, task, draft }
+  }
+
+  it('records a bounded Desk handoff decision for the same task without dispatching or assigning it', async () => {
+    const dataDir = catalogueFolder()
+    let ctx = await core(dataDir)
+    const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+    const local = createApi(ctx, { ...host, local: true })
+    const paired = createApi(ctx, { ...host, local: false, scope: 'view' })
+    try {
+      const { project, task, draft } = await handedWork(ctx)
+      const unrelated = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Unrelated project' })
+      expect(() => paired.handlers['tasks.deskHandoffs']!(project.id, task.id)).toThrow()
+      expect(() => paired.handlers['tasks.offerDeskHandoff']!(project.id, task.id, draft)).toThrow()
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(unrelated.id, task.id, draft)).toThrow('task in this project')
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, { ...draft, fromSeat: 'second-builder' })).toThrow('eligible seats')
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, { ...draft, toSeat: 'another-project' })).toThrow('eligible seats')
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, { ...draft, tokenBudget: 50_001 })).toThrow('daily limit')
+
+      const offered = local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, draft)
+      expect(offered).toMatchObject({ projectId: project.id, taskId: task.id, runId: 'run-1', runNumber: 1, state: 'pending',
+        from: { id: 'builder', agentId: task.agentId }, to: { id: 'second-builder' }, tokenBudget: 5000 })
+      expect(local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, draft)).toEqual(offered)
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, { ...draft, brief: 'Different request.' })).toThrow('different details')
+      expect(() => paired.handlers['tasks.decideDeskHandoff']!(project.id, task.id, draft.requestId, 'accepted')).toThrow()
+      const accepted = local.handlers['tasks.decideDeskHandoff']!(project.id, task.id, draft.requestId, 'accepted')
+      expect(accepted).toMatchObject({ state: 'accepted', decidedBy: 'person' })
+      expect(local.handlers['tasks.decideDeskHandoff']!(project.id, task.id, draft.requestId, 'accepted')).toEqual(accepted)
+      expect(ctx.projects.task(task.id, project.id)).toEqual(task)
+
+      local.dispose()
+      paired.dispose()
+      await ctx.fiber.dispose()
+      ctx = await core(dataDir)
+      expect(ctx.desks.handoffs?.view(project.id, task.id).handoffs).toEqual([accepted])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('expires pending handoffs when the attempt changes or the deadline passes', async () => {
+    const ctx = await core()
+    try {
+      const { project, task, draft } = await handedWork(ctx)
+      const handoffs = ctx.desks.handoffs!
+      const offer = handoffs.offer(project.id, task.id, draft)
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(offer.expiresAt)
+      try { expect(handoffs.view(project.id, task.id).handoffs).toEqual([{ ...offer, state: 'expired' }]) }
+      finally { clock.mockRestore() }
+      expect(() => handoffs.decide(project.id, task.id, offer.requestId, 'accepted')).toThrow('expired')
+
+      const second = handoffs.offer(project.id, task.id, { ...draft, requestId: 'f85fb230-56b3-439b-b1c8-63acabbda0c3' })
+      ctx.projects.recordBuild(task.id, { status: 'Review', attempt: {
+        attemptId: `${task.id}:2`, runId: 'run-2', runNumber: 2, agentId: task.agentId!,
+      } })
+      expect(handoffs.view(project.id, task.id).handoffs).toContainEqual({ ...second, state: 'expired' })
+      expect(() => handoffs.decide(project.id, task.id, second.requestId, 'accepted')).toThrow('expired')
+      expect(() => handoffs.offer(project.id, task.id, { ...draft, requestId: 'e754acc3-9863-48c4-90d9-dfb2dc385cce' })).toThrow('attempt changed')
+
+      const current = { ...draft, runId: 'run-2', requestId: 'ae7d8d18-a82b-444d-a577-783a1275b40f' }
+      handoffs.offer(project.id, task.id, current)
+      expect(handoffs.decide(project.id, task.id, current.requestId, 'refused')).toMatchObject({ state: 'refused', decidedBy: 'person' })
+      const final = handoffs.offer(project.id, task.id, { ...current, requestId: '84082901-d9a9-42fa-81a6-885642dea1db' })
+      expect(handoffs.decide(project.id, task.id, final.requestId, 'cancelled')).toMatchObject({ state: 'cancelled', decidedBy: 'person' })
+      const pinned = handoffs.offer(project.id, task.id, { ...current, requestId: '49c36712-5873-4c70-9ccb-939fba5bfb5f' })
+      ctx.projects.setAllowed(project.id, ['npm test'])
+      expect(handoffs.view(project.id, task.id).handoffs).toContainEqual({ ...pinned, state: 'expired' })
+      expect(() => handoffs.decide(project.id, task.id, pinned.requestId, 'accepted')).toThrow('expired')
     } finally { await ctx.fiber.dispose() }
   })
 

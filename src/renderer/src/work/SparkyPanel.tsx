@@ -55,9 +55,11 @@ function proposalReadFor(projectId: string): ProposalRead {
 
 const StatusTasks = createContext<readonly Task[]>([])
 
-function LiveStatusCard({ status, groups, onAsk }: { status: SparkyStatus; groups: SparkyGroup[]; onAsk: (asked: Asked) => void }) {
+function LiveStatusCard({ status, groups, onAsk, onOpenReview }: {
+  status: SparkyStatus; groups: SparkyGroup[]; onAsk: (asked: Asked) => void; onOpenReview?: (task: Task) => void
+}) {
   const tasks = useContext(StatusTasks)
-  return <StatusCard status={status} tasks={tasks} groups={groups} onAsk={onAsk} />
+  return <StatusCard status={status} tasks={tasks} groups={groups} onAsk={onAsk} onOpenReview={onOpenReview} />
 }
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value)).replace(/^Error: /, '')
@@ -110,7 +112,7 @@ function activityLine(live: LiveTurn | undefined, acting: string | undefined, ne
   return 'Watching the board'
 }
 
-export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyRecovery, updateNotice, tasks, mergeStall, computers, live, completed, notice, onNotice, onRead, onCollapse }: {
+export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyRecovery, updateNotice, tasks, mergeStall, computers, live, completed, notice, onNotice, onRead, onCollapse, onOpenReview }: {
   project: Project
   sparky: Bot | undefined
   /** What Sparky's turns run on, on this computer. */
@@ -129,6 +131,7 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
   /** The person saw the latest messages. */
   onRead: () => void
   onCollapse?: () => void
+  onOpenReview?: (task: Task) => void
 }) {
   const [history, setHistory] = useSparkyThread(project.id)
   const [messages, setMessages] = useState<CoordinationMessage[]>([])
@@ -265,12 +268,12 @@ export function SparkyPanel({ project, sparky, runtime, modelProblem, sparkyReco
   }, [project.id, blockedReason, activeProposals, setHistory])
   const drawCard = useCallback((message: ChatMessage) => {
     if (message.card?.kind === 'workload') return <SparkyWorkloadCard projectId={project.id} initialCharts={message.card.charts} summary={message.content} />
-    if (message.card?.kind === 'status') return <LiveStatusCard status={message.card.status} groups={desk.groups} onAsk={setAsked} />
+    if (message.card?.kind === 'status') return <LiveStatusCard status={message.card.status} groups={desk.groups} onAsk={setAsked} onOpenReview={onOpenReview} />
     if (message.card?.kind !== 'proposal') return sparkyCard(message, { tasks: [], onAsk: setAsked })
     const id = message.id
     return <ProposalCard proposal={message.card} at={message.at} active={id !== undefined && activeProposals.has(id)}
       blockedReason={blockedReason} onDecision={accept => { if (id !== undefined) decide(id, accept) }} />
-  }, [project.id, desk.groups, activeProposals, blockedReason, decide])
+  }, [project.id, desk.groups, activeProposals, blockedReason, decide, onOpenReview])
   const pinnedCard = useMemo(() => pinnedId !== undefined && pinned?.card?.kind === 'proposal'
     ? <ProposalCard key={pinnedId} pinned proposal={pinned.card} at={pinned.at} active
       blockedReason={blockedReason} onDecision={accept => { decide(pinnedId, accept) }} />

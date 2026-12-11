@@ -47,6 +47,33 @@ it('discloses file and note access under the Full access selection', async () =>
   expectNoWrites()
 })
 
+it('shows project permissions before assigning a reusable local profile', async () => {
+  const assignment = { seat: 'support', role: 'builder', agentId: 'worker', agentName: 'Assistant', nodeId: 'local' }
+  window.perkos.desks = {
+    reusableProfiles: vi.fn().mockResolvedValue([{ id: 'support', name: 'Support', profiles: [{ id: 'worker', name: 'Assistant', version: 2 }] }]),
+    profilePreview: vi.fn().mockResolvedValue({
+      revision: 'reviewed', seat: assignment, profile: { id: 'worker', name: 'Assistant', version: 2 },
+      runtime: 'local', access: 'full', workspaceConfigured: true, allowedCommands: 2, integrations: ['ticket-read'],
+    }),
+    assignProfile: vi.fn().mockResolvedValue(assignment),
+  }
+  await render({ project: { ...project, desk: { descriptor: {} } } })
+  await change(field('Access'), 'full')
+  expect(buttons('Reuse an agent profile')[0].disabled).toBe(true)
+  await change(field('Access'), 'ask')
+  await click('Reuse an agent profile')
+  await change(field('Vacant desk seat'), 'support')
+  await change(field('Agent profile'), 'worker')
+  expect(buttons('Assign profile')).toHaveLength(0)
+  await click('Preview access')
+  expect(container.querySelector('[aria-label="Project permission preview"]').textContent).toContain('Any command on this computer')
+  expect(container.textContent).toContain('Integrations require their own review: ticket-read')
+  expect(window.perkos.desks.assignProfile).not.toHaveBeenCalled()
+  await click('Assign profile')
+  expect(window.perkos.desks.assignProfile).toHaveBeenCalledExactlyOnceWith('p', 'support', 'worker', 'reviewed')
+  expect(container.querySelector('[role="status"]').textContent).toBe('Assistant assigned to Support.')
+})
+
 it('defaults to cleaning up finished tasks after 24 hours and saves both settings', async () => {
   await render()
   const cleanup = field('Clean up finished tasks')
