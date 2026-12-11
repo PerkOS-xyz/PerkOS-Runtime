@@ -95,8 +95,11 @@ export function saveChatHidden(hidden: boolean): void {
 
 type CardRow = Omit<TaskCardProps, 'index'>
 
-function BorrowedBuilders({ tasks, localId, now, onError }: { tasks: Task[]; localId: string; now: number; onError: (error: string) => void }) {
+function BorrowedBuilders({ projectId, tasks, localId, now, onError }: {
+  projectId: string; tasks: Task[]; localId: string; now: number; onError: (error: string) => void
+}) {
   const [grants, setGrants] = useState<LendingGrantView[]>([])
+  const [returns, setReturns] = useState<Record<string, string>>({})
   const [selection, setSelection] = useState<{ grant: string; task: string }>()
   const [busy, setBusy] = useState(false)
   useEffect(() => {
@@ -113,6 +116,18 @@ function BorrowedBuilders({ tasks, localId, now, onError }: { tasks: Task[]; loc
     }, () => undefined)
     return () => { current = false; off() }
   }, [])
+  useEffect(() => {
+    setReturns({})
+    const hasReturned = tasks.some(task => task.status === 'Backlog' && task.ownerNode === localId
+      && task.agentId === undefined && task.branch !== undefined && task.worktree !== undefined)
+    if (!hasReturned || !grants.some(record => record.direction === 'borrowed' && record.endedAt === undefined)) return
+    let current = true
+    // Silent: on a failed lookup, the normal unstarted choices remain available.
+    void window.perkos.tasks.returnedLendingChoices(projectId).then(choices => {
+      if (current) setReturns(choices)
+    }, () => undefined)
+    return () => { current = false }
+  }, [grants, localId, projectId, tasks])
   const borrowed = grants.flatMap(({ grant, direction, peerName, endedAt, usage }) => {
     if (direction !== 'borrowed' || !grant.may.includes('submit')) return []
     const assigned = tasks.filter(task => task.agentId === 'lending:' + grant.id && task.ownerNode === localId)
@@ -123,35 +138,41 @@ function BorrowedBuilders({ tasks, localId, now, onError }: { tasks: Task[]; loc
     const duration = hours < 24 ? hours : Math.ceil(hours / 24)
     const unit = hours < 24 ? 'hour' : 'day'
     const { taskLimit } = grant.limits
-    return [{ id: grant.id, running, label: `${assigned[0]?.agentName ?? grant.seat.modelRoute}, lent by ${peerName}, ${duration} ${unit}${duration === 1 ? '' : 's'} or ${taskLimit} task${taskLimit === 1 ? '' : 's'}` }]
+    const retries = assigned.filter(task => task.status === 'Backlog' && task.branch !== undefined && task.worktree !== undefined)
+    return [{ id: grant.id, running, retries, label: `${assigned[0]?.agentName ?? grant.seat.modelRoute}, lent by ${peerName}, ${duration} ${unit}${duration === 1 ? '' : 's'} or ${taskLimit} task${taskLimit === 1 ? '' : 's'}` }]
   })
   if (borrowed.length === 0) return null
-  const eligible = tasks.filter(task => task.status === 'Backlog' && task.ownerNode === localId
-    && task.branch === undefined && task.worktree === undefined)
+  const backlog = tasks.filter(task => task.status === 'Backlog' && task.ownerNode === localId)
   const act = (operation: Promise<unknown>, done?: () => void) => {
     setBusy(true)
     void operation.then(done, error => onError(error instanceof Error ? error.message : String(error)))
       .finally(() => setBusy(false))
   }
   return <ul className="board-builder-idle" aria-label="Borrowed builder seats">
-    {borrowed.map(({ id, label, running }) => <li key={id}>
-      {label}
-      {running !== undefined
-        ? <> <button type="button" className="link-button" disabled={busy}
-          onClick={() => act(window.perkos.tasks.stop(running.id))}>Stop using this seat</button></>
-        : eligible.length > 0 && <> <select aria-label={`Choose a task for ${label}`}
-          value={selection?.grant === id ? selection.task : ''} disabled={busy}
-          onChange={event => setSelection({ grant: id, task: event.target.value })}>
-          <option value="">Choose a task</option>
-          {eligible.map(task => <option key={task.id} value={task.id}>{[task.code, task.name].filter(Boolean).join(' · ')}</option>)}
-        </select> <button type="button" className="link-button"
-          disabled={busy || selection?.grant !== id || !eligible.some(task => task.id === selection.task)}
-          onClick={() => {
-            if (selection?.grant === id) act(window.perkos.tasks.update(selection.task, {
-              agentId: 'lending:' + id, ownerNode: localId,
-            }), () => setSelection(undefined))
-          }}>Assign</button></>}
-    </li>)}
+    {borrowed.map(({ id, label, running, retries }) => {
+      const eligible = backlog.filter(task => (task.branch === undefined && task.worktree === undefined)
+        || (task.agentId === undefined && returns[task.id] === id))
+      return <li key={id}>
+        {label}
+        {running !== undefined
+          ? <> <button type="button" className="link-button" disabled={busy}
+            onClick={() => act(window.perkos.tasks.stop(running.id))}>Stop using this seat</button></>
+          : eligible.length > 0 && <> <select aria-label={`Choose a task for ${label}`}
+            value={selection?.grant === id ? selection.task : ''} disabled={busy}
+            onChange={event => setSelection({ grant: id, task: event.target.value })}>
+            <option value="">Choose a task</option>
+            {eligible.map(task => <option key={task.id} value={task.id}>{[task.code, task.name].filter(Boolean).join(' · ')}</option>)}
+          </select> <button type="button" className="link-button"
+            disabled={busy || selection?.grant !== id || !eligible.some(task => task.id === selection.task)}
+            onClick={() => {
+              if (selection?.grant === id) act(window.perkos.tasks.update(selection.task, {
+                agentId: 'lending:' + id, ownerNode: localId,
+              }), () => setSelection(undefined))
+            }}>Assign</button></>}
+        {running === undefined && retries.map(task => <button key={task.id} type="button" className="link-button"
+          disabled={busy} onClick={() => act(window.perkos.tasks.start(task.id))}>Start {task.code ?? task.name}</button>)}
+      </li>
+    })}
   </ul>
 }
 
@@ -930,7 +951,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
             </p>}
           {showGit && <GitPanel project={project} onChanged={setGit} />}
           {drawColumns && !columns && !readOnly && !onDevice && project.folder !== undefined &&
-            <BorrowedBuilders tasks={tasks} localId={localId} now={now} onError={setError} />}
+            <BorrowedBuilders key={project.id} projectId={project.id} tasks={tasks} localId={localId} now={now} onError={setError} />}
           {drawColumns && (
           <BoardMotion key={`${project.id}:${shown}`} readOnly={readOnly}>
           <div className="board-columns" data-compact={compact} style={columns && { '--board-tracks': columns.length } as CSSProperties} inert={maximized && knowledge}>

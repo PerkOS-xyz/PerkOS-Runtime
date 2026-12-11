@@ -2846,6 +2846,8 @@ export interface PerkosApi {
   tasks: {
     knowledgeEvidence(projectId: string, taskId: string): Promise<import('./knowledge-evidence').KnowledgeEvidence | undefined>
     buildWaits(projectId: string): Promise<Record<string, BuildWait>>
+    /** The exact returned task and borrowed grant pairs available to the desktop picker. */
+    returnedLendingChoices(projectId: string): Promise<Record<string, string>>
     moveWaitingBuild(taskId: string, ownerNode: string, agentId: string): Promise<void>
     list(projectId: string): Promise<Task[]>
     snapshot(projectId: string): Promise<BoardSnapshot>

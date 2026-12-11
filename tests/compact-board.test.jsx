@@ -65,6 +65,52 @@ it('shows a queued linked change on the full and compact card until the owner an
   expect(card().querySelector('[role="alert"]').textContent).toBe('Send-back refused by Mac Studio. Finish editing first.')
 })
 
+it('assigns and starts the exact signed returned card from its borrowed seat', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const returned = { ...task, ownerNode: 'local', branch: 'perkos/borrowed-first', worktree: '/fixture/first' }
+  const unrelated = { ...returned, id: 'other', code: 'TASK-43', branch: 'perkos/other', worktree: '/fixture/other' }
+  const unstarted = { ...task, id: 'fresh', ownerNode: 'local', code: 'TASK-44' }
+  const grant = (id, route) => ({
+    direction: 'borrowed', peerName: 'Peer', usage: { tasks: 0, tokens: 0, minutes: 0 },
+    grant: { id, seat: { modelRoute: route }, may: ['submit'], issuedAt: 0,
+      limits: { until: Date.now() + 3_600_000, taskLimit: 4, tokenBudget: 100, minuteBudget: 60 } },
+  })
+  const returnedLendingChoices = vi.fn(async () => ({ [returned.id]: 'exact-grant' }))
+  const update = vi.fn(async () => ({}))
+  const start = vi.fn(async () => {})
+  window.perkos = {
+    coordination: { get: async () => ({ messages: [] }) },
+    onEvent: () => () => {},
+    remote: { status: async () => ({ lendingGrants: [grant('exact-grant', 'Exact seat'), grant('other-grant', 'Other seat')] }) },
+    tasks: { returnedLendingChoices, update, start },
+    projects: { git: { status: async () => ({ repo: true, files: [] }) } },
+  }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const render = async first => act(async () => {
+    root.render(<ProjectBoard project={{ ...project, folder: '/fixture' }} localId="local" tasks={[first, unrelated, unstarted]}
+      crews={crews} agents={[]} work={[]} onEdit={() => {}} />)
+  })
+  await render(returned)
+  expect(returnedLendingChoices).toHaveBeenCalledWith(project.id)
+  const rows = [...host.querySelectorAll('[aria-label="Borrowed builder seats"] > li')]
+  const [exact, other] = rows.map(row => row.querySelector('select'))
+  expect([...exact.options].map(option => option.value)).toEqual(['', returned.id, unstarted.id])
+  expect([...other.options].map(option => option.value)).toEqual(['', unstarted.id])
+  await act(async () => {
+    exact.value = returned.id
+    exact.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await act(async () => rows[0].querySelector('button').click())
+  expect(update).toHaveBeenCalledExactlyOnceWith(returned.id, { agentId: 'lending:exact-grant', ownerNode: 'local' })
+  expect(start).not.toHaveBeenCalled()
+  await render({ ...returned, agentId: 'lending:exact-grant' })
+  const startButton = [...rows[0].querySelectorAll('button')].find(button => button.textContent === 'Start TASK-42')
+  expect(startButton).toBeDefined()
+  await act(async () => startButton.click())
+  expect(start).toHaveBeenCalledExactlyOnceWith(returned.id)
+  expect(update).toHaveBeenCalledTimes(1)
+})
+
 it('offers bulk merge review in the actual Review column without approving on open', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const mergeDecision = vi.fn()

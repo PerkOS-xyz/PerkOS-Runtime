@@ -3288,6 +3288,22 @@ export class Work extends Service {
     this.start(taskId, { kind: 'person' })
   }
 
+  /** The returned cards that the desktop can present without selecting a new attempt. */
+  returnedLendingChoices(projectId: string): Record<string, string> {
+    const project = this.ctx.projects.project(projectId)
+    const borrower = this.ctx.get('lendingBorrower')
+    const self = this.ctx.nodes.self().id
+    if (!project || !borrower || this.ctx.projects.boardColumns(projectId) || !this.ctx.projects.readyFolder(projectId)?.common
+      || buildNodeExclusion(project, self) !== undefined) return {}
+    return Object.fromEntries(this.ctx.projects.board(projectId).flatMap(task => {
+      if (task.status !== 'Backlog' || task.agentId !== undefined || task.branch === undefined || task.worktree === undefined
+        || !this.ctx.projects.owns(task) || this.runs.has(task.id) || this.editingTask(task.id)) return []
+      const grant = borrower.returnedRetryGrant(task)
+      return grant !== undefined && buildAgentExclusion(project, self, borrowedSeatId(grant.id)) === undefined
+        ? [[task.id, grant.id]] : []
+    }))
+  }
+
   /** The desktop assignment handler supplies a grant selected by the person at this window. */
   assignBorrowed(taskId: string, grantId: string): Task {
     const task = this.ctx.projects.task(taskId)

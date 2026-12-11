@@ -2036,6 +2036,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (!host.local || agent || coordinate || viewOnly || host.peer !== undefined) throw new Error(NOT_FROM_A_DEVICE)
       return ctx.projects.confirmTaskSplit(text(id, 'task'), text(attemptId, 'planning attempt'), text(revision, 'planning revision'), by)
     },
+    'tasks.returnedLendingChoices': id => {
+      requireWindowSetting()
+      return ctx.work.returnedLendingChoices(text(id, 'project'))
+    },
     'tasks.buildWaits': async id => {
       const project = ctx.projects.project(text(id, 'project'))
       if (project === undefined) return {}

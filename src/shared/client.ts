@@ -222,6 +222,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     tasks: {
       knowledgeEvidence: (projectId, taskId) => call('tasks.knowledgeEvidence', projectId, taskId),
       buildWaits: projectId => call('tasks.buildWaits', projectId),
+      returnedLendingChoices: projectId => call('tasks.returnedLendingChoices', projectId),
       moveWaitingBuild: (taskId, ownerNode, agentId) => call('tasks.moveWaitingBuild', taskId, ownerNode, agentId),
       list: projectId => call('tasks.list', projectId),
       snapshot: projectId => call('tasks.snapshot', projectId),
