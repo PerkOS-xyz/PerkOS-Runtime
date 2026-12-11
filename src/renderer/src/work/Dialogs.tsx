@@ -1,5 +1,6 @@
 import { useMemo } from 'react'
 import { ReviewMedia } from './ReviewMedia'
+import { KernelCloudTaskAction } from './KernelCloudTaskAction'
 import { resolveBoardColumn, type BoardColumn } from '../../../shared/board-columns'
 import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
 import { beyondAnAgent } from '../../../shared/auto-run-check'
@@ -582,7 +583,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     catch (failure) { setError(reason(failure)) }
     finally { setWorkflowBusy(false) }
   }
-  const canRunStage = columns && task && !run && !away && !merging && waits.length === 0
+  const canRunStage = columns && task && !task.cloudRunIntent && !run && !away && !merging && waits.length === 0
     && (stage?.kind === 'build' || (stage?.kind === 'plan' && planning?.state !== 'running' && planning?.state !== 'split'))
   const runStage = () => {
     if (!task) return
@@ -660,7 +661,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     : [mergeProgress === undefined ? summary?.line : undefined, pace].filter(Boolean).join(' · ')
   // While its pull request waits for the merge, changes go through Send back, with a note.
   const canApprove = !closedWithoutMerge && inReview && (columns === undefined || stage?.kind === 'approve')
-  const canStart = !closedWithoutMerge && !columns && run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
+  const canStart = !task?.cloudRunIntent && !closedWithoutMerge && !columns && run === undefined && away === undefined && merging === undefined && (agentName !== undefined || sparkyPicks) && crew?.offline !== true && column !== 'Done' && !inReview
   const heading = task === undefined ? 'New task' : task.code !== undefined ? `${task.code} · ${task.name}` : 'Edit task'
   const startLabel = waits.some(wait => wait.deleted || wait.completion?.kind === 'closed-without-merge')
     ? `${task === undefined ? 'Add' : 'Save'}, start when its waits are cleared`
@@ -720,6 +721,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.mergeDecision(task!.id, retryMerge, true))}>Try the merge again</button>
               )}
               {planningRunning && task && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop planning</button>}
+              {!onDevice && task && <KernelCloudTaskAction key={task.id} projectId={task.projectId} taskId={task.id} held={!!task.cloudRunIntent} />}
               {canRunStage && <button type="button" className="primary" disabled={workflowBusy || name.trim() === ''} onClick={runStage}>
                 {stage?.kind === 'plan' ? planning?.state === 'failed' ? 'Retry planning' : planning?.state === 'clarification' ? 'Save and retry planning' : 'Start planning' : task.dispatchState === 'failed' ? 'Retry build' : 'Start build'}
               </button>}
@@ -748,7 +750,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               )}
               {run !== undefined && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(run.taskId))}>Stop</button>}
               {away !== undefined && task !== undefined && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop</button>}
-              {!hasButton && note === undefined && (
+              {!hasButton && !task?.cloudRunIntent && note === undefined && (
                 <p className="task-dialog-actions-empty">{!columns && agentName === undefined && !sparkyPicks && column !== 'Done' ? 'Choose an agent below to start this task.' : 'Nothing waits for you on this task.'}</p>
               )}
             </section>

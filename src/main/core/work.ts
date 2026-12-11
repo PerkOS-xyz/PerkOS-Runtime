@@ -3450,8 +3450,10 @@ export class Work extends Service {
     if (!resumed) this.requireDiskSpace()
     if (this.freshChecks.has(taskId)) throw new Error('Wait for the fresh checks to finish.')
     if (this.editingTask(taskId)) throw new Error('Finish editing before starting this task.')
-    let task = snapshot ?? this.ctx.projects.task(taskId)
+    const current = this.ctx.projects.task(taskId, snapshot?.projectId)
+    let task = snapshot ?? current
     if (task === undefined) throw new Error('That task no longer exists.')
+    if (current?.cloudRunIntent !== undefined || task.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
     if (!this.ctx.projects.owns(task)) throw new Error(`${task.ownerName ?? 'Another computer'} does this task. Start it there.`)
     const checkout = this.ctx.projects.readyFolder(task.projectId)
     if (checkout === undefined) {
@@ -3934,6 +3936,7 @@ export class Work extends Service {
   private async ship(taskId: string, reviewer: boolean, by?: Initiator, expectedDelivery?: string): Promise<Task> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
+    if (task.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
     if (task.dispatchState === 'after_update') throw new Error('This task starts after the update. Wait for it to finish, or stop it.')
     const workflow = this.ctx.projects.boardColumns(task.projectId) !== undefined
     if (workflow && task.dispatchState === 'awaiting_merge') throw new Error('This task is already waiting to merge.')
@@ -5881,6 +5884,7 @@ export class Work extends Service {
       this.requireDiskSpace()
       const current = this.ctx.projects.task(taskId)
       if (current === undefined) throw new Error('That task no longer exists.')
+      if (current.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
       task = current
       if (this.githubAccessBlocked(task.projectId)) throw new Error(GITHUB_READ_WAIT)
       if (!this.ctx.projects.boardColumns(task.projectId) && task.ownerNode !== undefined && !this.runs.has(taskId)

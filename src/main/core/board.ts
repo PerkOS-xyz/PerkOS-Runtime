@@ -526,6 +526,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     ...(outsideWaits.length === 0 ? {} : { outsideWaits }),
     ...(splitInto.length === 0 ? {} : { splitInto }),
     ...(proof === undefined ? {} : { proof }),
+    ...(typeof fields.cloudRunIntent === 'string' && /^[a-f0-9]{64}$/.test(fields.cloudRunIntent) ? { cloudRunIntent: fields.cloudRunIntent } : {}),
     ...(DISPATCH.includes(fields['dispatchState'] as DispatchState) ? { dispatchState: fields['dispatchState'] as DispatchState } : {}),
     ...(typeof fields['failures'] === 'number' && fields['failures'] > 0 ? { failures: fields['failures'] } : {}),
     ...(mine.length === 0 ? {} : { conflicts: mine }),

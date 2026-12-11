@@ -326,6 +326,15 @@ export class Db extends Service {
     })
   }
 
+  /** Flush a fence that must survive power loss before the caller sends externally. */
+  withFullSync<T>(write: () => T): T {
+    const mode = Number((this.database.prepare('PRAGMA synchronous').get() as { synchronous: number }).synchronous)
+    if (mode >= 2) return write()
+    this.database.exec('PRAGMA synchronous = FULL')
+    try { return write() }
+    finally { this.database.exec('PRAGMA synchronous = ' + mode) }
+  }
+
   loadMetrics(now: number) {
     const size = (file: string): number => this.file === ':memory:' ? 0 : (statSync(file, { throwIfNoEntry: false })?.size ?? 0)
     const total = this.database.prepare('SELECT COUNT(*) AS count FROM ops').get() as { count: number }

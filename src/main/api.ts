@@ -198,6 +198,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow',
+  'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard',
   'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
   'kernelExecution.cancelCloudTransferApproval',
   'kernelExecution.provisionCloudReservationKey',
@@ -1601,9 +1602,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         if (!paired) throw new Error(COORDINATOR_NO_LINKED_PROJECT_REMOVAL)
         if (host.removeProjects !== true) throw new Error(COORDINATOR_NO_PROJECT_REMOVAL)
       }
-      for (const task of ctx.projects.board(text(id, 'project'))) ctx.work.stop(task.id)
-      ctx.projectChat.remove(text(id, 'project'))
-      ctx.projects.remove(text(id, 'project'))
+      const projectId = text(id, 'project')
+      ctx.projects.assertProjectRemovable(projectId)
+      for (const task of ctx.projects.board(projectId)) ctx.work.stop(task.id)
+      ctx.projectChat.remove(projectId)
+      ctx.projects.remove(projectId)
     },
     'projects.plan': id => ctx.work.plan(text(id, 'project')),
     'projects.overview': () => Promise.all(ctx.home.projects().map(async project => ({
@@ -1760,6 +1763,15 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       requireWindowSetting()
       if (typeof revision !== 'number' || !ctx.get('kernelExecution')) throw new Error('Configure Kernel before starting a run.')
       return ctx.kernelExecution.start(text(id, 'project'), text(taskId, 'Kernel task'), revision)
+    },
+    'kernelExecution.cloudBoard': (id, taskId) => {
+      requireWindowSetting()
+      return ctx.get('kernelExecution')?.cloudBoardView(text(id, 'project'), text(taskId, 'task'))
+    },
+    'kernelExecution.startCloudBoard': (id, taskId, revision) => {
+      requireWindowSetting()
+      if (!ctx.get('kernelExecution')) throw new Error('Configure a Cloud execution for this card.')
+      return ctx.kernelExecution.startCloudBoard(text(id, 'project'), text(taskId, 'task'), text(revision, 'binding revision'))
     },
     'kernelExecution.follow': (id, runId, replay) => {
       requireWindowSetting()
@@ -2108,7 +2120,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       }
       if (freeWaiters !== undefined && typeof freeWaiters !== 'boolean') throw new Error('Choose whether waiting tasks keep their waits.')
       const taskId = text(id, 'task')
-      if (hasPendingMergeSubmission(ctx.projects.task(taskId))) throw new Error(MERGE_RESULT_UNCONFIRMED)
+      const task = ctx.projects.task(taskId)
+      if (task?.cloudRunIntent !== undefined) throw new Error('This task holds a Cloud execution receipt.')
+      if (hasPendingMergeSubmission(task)) throw new Error(MERGE_RESULT_UNCONFIRMED)
       pendingStarts.get(taskId)?.cancel()
       // Stopping its run where it runs is worth a try; the task goes either way.
       await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch((error: unknown) => { ctx.get('log')?.error('work.step', 'api.ts tasks.remove', error, { expected: true }) })

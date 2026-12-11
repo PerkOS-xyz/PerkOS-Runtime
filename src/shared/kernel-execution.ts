@@ -56,6 +56,14 @@ export interface KernelAdmissionView {
   taskRevision: number
   state: 'pending' | 'committed' | 'rejected'
   runId?: string
+  receiptId?: string
+}
+
+export interface KernelCloudBoardView {
+  revision?: string
+  state: 'ready' | 'pending' | 'committed' | 'rejected' | 'unavailable'
+  receiptId?: string
+  run?: KernelRunView
 }
 
 export interface KernelExecutionView {

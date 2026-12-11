@@ -400,7 +400,7 @@ function personApprovalField(entity: string, field: string, json: string): boole
  */
 const FIELD_WRITERS = {
   taskOwner: new Set([
-    'attempt', 'blockedProof', 'branch', 'changeSummary', 'commandAttempt', 'diffBase', 'diffStart', 'editedAt',
+    'attempt', 'blockedProof', 'branch', 'changeSummary', 'cloudRunIntent', 'commandAttempt', 'diffBase', 'diffStart', 'editedAt',
     'editedFiles', 'error', 'mergeChecks', 'observedRuntime', 'ownerMergeSubmission', 'pr', 'proof', 'pushRepo', 'repairReviewOwners',
     'result', 'supportDeliveries', 'folderDeliveries', 'folderCriterionEvidence', 'reviewCriterionEvidence', 'reviewComments', 'worktree', TASK_LEASE,
   ]),
@@ -2328,7 +2328,8 @@ export class Oplog extends Service {
   write(scope: string, entity: string, entityId: string, fields: Record<string, unknown>, origin?: ProjectWriteOrigin): Op[] {
     const writer = origin ?? this.approvalOrigin(entity, entityId)
     const touched: ChangedField[] = []
-    const write = () => this.log.write(scope, entity, entityId, fields, writer, false, touched)
+    const commit = () => this.log.write(scope, entity, entityId, fields, writer, false, touched)
+    const write = entity === 'task' && typeof fields.cloudRunIntent === 'string' ? () => this.ctx.db.withFullSync(commit) : commit
     const projectId = scope.startsWith('project:') ? scope.slice('project:'.length) : undefined
     const boardEntity = entity === 'task' || entity === 'project' || entity === 'cycle' || entity === 'review' || entity === 'merge-request'
     const taskCode = typeof fields['code'] === 'string' && entity === 'task' ? fields['code'] : undefined
