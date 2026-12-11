@@ -23,6 +23,22 @@ export interface KernelCloudTransferReceipt {
   recordedAt: string
 }
 
+export interface KernelCloudReservationConfirmation {
+  account: KernelCloudTransferPreview['account']
+  projectName: string
+  intent: { intentKey: string; source: KernelProjectTarget; destination: KernelProjectTarget }
+  sourceOrigin: string
+  destinationOrigin: string
+}
+
+export interface KernelCloudReservationReceipt {
+  state: 'pending-import'
+  intentKey: string
+  receiptId: string
+  sourceReceiptId: string
+  recordedAt: string
+}
+
 /** The desktop receives only the identifiers needed to follow a Kernel execution. */
 export interface KernelRunView {
   runId: string
@@ -41,6 +57,7 @@ export interface KernelAdmissionView {
 export interface KernelExecutionView {
   available: boolean
   cloudTransferPreview?: true
+  cloudTransferReservation?: true
   runs: KernelRunView[]
   admissions: KernelAdmissionView[]
 }

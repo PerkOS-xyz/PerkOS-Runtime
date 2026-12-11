@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from 'react'
-import type { KernelCloudTransferPreview, KernelExecutionView } from '../../../shared/kernel-execution'
+import type { KernelCloudReservationReceipt, KernelCloudTransferPreview, KernelExecutionView } from '../../../shared/kernel-execution'
 
 export function KernelProject({ projectId }: { projectId: string }) {
   const id = useId()
@@ -59,12 +59,14 @@ export function KernelProject({ projectId }: { projectId: string }) {
     </ul>}
     <button type="button" className="ghost" disabled={busy} onClick={() => run(async () => {})}>Refresh Kernel status</button>
     {message && <p role="status">{message}</p>}
-    {view.cloudTransferPreview && <CloudTransferPreview key={projectId} projectId={projectId} />}
+    {view.cloudTransferPreview && <CloudTransferPreview key={projectId} projectId={projectId}
+      reservationAvailable={view.cloudTransferReservation === true} />}
   </section>
 }
 
-function CloudTransferPreview({ projectId }: { projectId: string }) {
+function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: string; reservationAvailable: boolean }) {
   const [preview, setPreview] = useState<KernelCloudTransferPreview>()
+  const [reservation, setReservation] = useState<KernelCloudReservationReceipt>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const kernel = window.perkos.kernelExecution
@@ -73,8 +75,19 @@ function CloudTransferPreview({ projectId }: { projectId: string }) {
     setBusy(true)
     setError('')
     setPreview(undefined)
+    setReservation(undefined)
     try { setPreview(await kernel.previewCloudTransfer(projectId)) }
     catch (error) { setError(error instanceof Error ? error.message : String(error)) }
+    finally { setBusy(false) }
+  }
+
+  async function reserve(revision: string): Promise<void> {
+    setBusy(true)
+    setError('')
+    try {
+      const receipt = await kernel.reserveCloudTransfer(projectId, revision)
+      if (receipt) setReservation(receipt)
+    } catch (error) { setError(error instanceof Error ? error.message : String(error)) }
     finally { setBusy(false) }
   }
 
@@ -104,6 +117,10 @@ function CloudTransferPreview({ projectId }: { projectId: string }) {
           Cloud transfer requires a separate flow.</p>
         : <button type="button" className="ghost" disabled={busy}
           onClick={() => void confirm(preview.revision)}>Record transfer intent</button>}
+      {preview.receipt && reservationAvailable && (reservation
+        ? <p role="status">Cloud destination reserved. Import pending. Receipt <code>{reservation.receiptId}</code></p>
+        : <button type="button" className="ghost" disabled={busy}
+          onClick={() => void reserve(preview.revision)}>Reserve Cloud destination</button>)}
     </>}
     {error && <p role="alert">{error}</p>}
   </section>

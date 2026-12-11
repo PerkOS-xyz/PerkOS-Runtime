@@ -90,6 +90,17 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       ].join('\n\n'),
       buttons: ['Cancel', 'Record intent'], defaultId: 0, cancelId: 0,
     })).response === 1,
+    confirmCloudTransferReservation: async details => (await dialog.showMessageBox(dialogWindow(), {
+      type: 'warning',
+      message: 'Close the source to new work and reserve the Cloud destination?',
+      detail: [
+        JSON.stringify(details.projectName) + ' · ' + details.account.chain + ' · ' + details.account.wallet,
+        'Source ' + details.sourceOrigin + '\nDestination ' + details.destinationOrigin,
+        JSON.stringify(details.intent, null, 2),
+        'The destination will stay pending import. The source may stop accepting work even if the connection drops.',
+      ].join('\n\n'),
+      buttons: ['Cancel', 'Reserve destination'], defaultId: 0, cancelId: 0,
+    })).response === 1,
     confirmPrivateKnowledge: async warning => (await dialog.showMessageBox(dialogWindow(), {
       type: 'warning', detail: warning,
       message: warning === PRIVATE_EXIT_WARNING ? 'Turn off Private for this knowledge scope?' : 'Make this knowledge scope Private?',
@@ -246,7 +257,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile', 'tasks.knowledgeEvidence', 'chats.knowledgeEvidence', 'desks.activationSummary', 'desks.updateFromFile',
     'projects.previewDeskExport', 'projects.saveDeskExport',
     'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow', 'tasks.linkReviewCriterionEvidence', 'tasks.commentOnReview',
-    'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'windows.visible'])
+    'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer', 'windows.visible'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
       if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || protectedWindowCalls.has(name)) {

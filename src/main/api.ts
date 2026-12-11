@@ -16,7 +16,7 @@ import { checkTestOnMain } from './core/main-test'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW, type ReplacementReviewDecision } from '../shared/sparky-proposal'
 import type { UpdateRelease } from '../shared/contract'
-import type { KernelCloudTransferPreview } from '../shared/kernel-execution'
+import type { KernelCloudReservationConfirmation, KernelCloudTransferPreview } from '../shared/kernel-execution'
 import { readUpdateRelease } from '../shared/update-release'
 import { projectFile, projectFolder, taskFolder, taskFile, readDeliveryCopy, verifiedDeliveryCopy, protectedPath } from './core/task-files'
 import { FOLDER_CRITERION_EVIDENCE_LIMIT, FOLDER_CRITERION_LABEL_LIMIT, FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../shared/folder-delivery'
@@ -128,6 +128,7 @@ export interface ApiHost {
   confirmPrivateRecoveryIdentity?(): Promise<boolean>
   confirmUpdateRelease?(release: UpdateRelease, computers: string[]): Promise<boolean>
   confirmCloudTransferPreview?(preview: KernelCloudTransferPreview): Promise<boolean>
+  confirmCloudTransferReservation?(details: KernelCloudReservationConfirmation): Promise<boolean>
   /** Send a system notice on the desktop host. */
   testNotice?(): void
   openWindow?(projectId: string): void
@@ -196,7 +197,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow',
-  'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview',
+  'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
   'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult',
   'chats.knowledgeEvidence', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'desks.importFile', 'desks.updateFromFile', 'projects.previewDeskExport', 'projects.saveDeskExport',
@@ -1735,6 +1736,13 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       requireWindowSetting()
       if (!host.confirmCloudTransferPreview || !ctx.get('kernelExecution')) throw new Error('Confirm the Cloud preview from the desktop window.')
       return ctx.kernelExecution.confirmCloudTransferPreview(text(id, 'project'), text(revision, 'preview revision'), host.confirmCloudTransferPreview)
+    },
+    'kernelExecution.reserveCloudTransfer': (id, revision) => {
+      requireWindowSetting()
+      if (!host.confirmCloudTransferReservation || !ctx.get('kernelExecution')) {
+        throw new Error('Confirm the Cloud reservation from the desktop window.')
+      }
+      return ctx.kernelExecution.reserveCloudTransfer(text(id, 'project'), text(revision, 'preview revision'), host.confirmCloudTransferReservation)
     },
     'kernelExecution.start': (id, taskId, revision) => {
       requireWindowSetting()

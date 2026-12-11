@@ -76,6 +76,29 @@ it('records a Cloud transfer intent from Workspace and displays the recovered lo
   await click('Refresh Cloud preview')
   expect(container.querySelector('time').dateTime).toBe(receipt.recordedAt)
   expect(buttons('Record transfer intent')).toHaveLength(0)
+  expect(buttons('Reserve Cloud destination')).toHaveLength(0)
+})
+
+it('reserves Cloud only from an enrolled Workspace and displays the pending import receipt', async () => {
+  const view = vi.fn().mockResolvedValue({ available: true, cloudTransferPreview: true, cloudTransferReservation: true,
+    admissions: [], runs: [] })
+  const recordedAt = '2026-12-10T12:00:00.000Z'
+  const receipt = { intentKey: 'cloud-intent', state: 'recorded-locally', recordedAt }
+  const previewCloudTransfer = vi.fn().mockResolvedValue({ metadata: {}, projectName: 'Support',
+    account: { chain: 'evm', wallet: 'fixture' }, key: receipt.intentKey, revision: 'current', receipt })
+  const reserveCloudTransfer = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({
+    intentKey: receipt.intentKey, state: 'pending-import', receiptId: 'cloud-receipt', sourceReceiptId: 'source', recordedAt,
+  })
+  window.perkos.kernelExecution = { view, previewCloudTransfer, reserveCloudTransfer }
+  await render()
+  await click('Preview Cloud transfer')
+  expect(reserveCloudTransfer).not.toHaveBeenCalled()
+  await click('Reserve Cloud destination')
+  expect(container.textContent).not.toContain('Import pending')
+  await click('Reserve Cloud destination')
+  expect(reserveCloudTransfer.mock.calls).toEqual([['p', 'current'], ['p', 'current']])
+  expect(container.textContent).toContain('Cloud destination reserved. Import pending. Receipt cloud-receipt')
+  expect(buttons('Reserve Cloud destination')).toHaveLength(0)
 })
 
 it('discloses file and note access under the Full access selection', async () => {
