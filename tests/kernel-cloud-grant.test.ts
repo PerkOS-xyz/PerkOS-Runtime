@@ -219,3 +219,90 @@ it('enables the enrolled grant client through desktop core and keeps headless an
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+it('reserves with one exact approval handle and no identity headers or legacy fallback', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-reservation-handle-'))
+  try {
+    const serverIdentity = tlsIdentity(dir, 'private-issuer', 'serverAuth')
+    const enrolled = tlsIdentity(dir, 'runtime-host', 'clientAuth')
+    const handle = 'pcra_' + randomBytes(32).toString('base64url')
+    const grantId = randomBytes(16).toString('hex')
+    const token = 'pt_' + grantId + '_' + randomBytes(32).toString('base64url')
+    const grant = { grantId, token, intent: plan.intent, expiresAt: new Date(Date.now() + 100_000).toISOString() }
+    const observed: object[] = []
+    let reply: object = grant
+    let issuerStatus = 201
+    let drop = false
+    const server = createServer({ ...serverIdentity, ca: enrolled.cert, minVersion: 'TLSv1.3', requestCert: true,
+      rejectUnauthorized: true }, (req, res) => {
+      const socket = req.socket as TLSSocket
+      const chunks: Buffer[] = []
+      req.on('data', chunk => chunks.push(chunk)).on('end', () => {
+        observed.push({ path: req.url, method: req.method, tls: socket.getProtocol(),
+          peer: socket.getPeerCertificate().fingerprint256, headers: Object.keys(req.headers).filter(key => key !== 'host' &&
+            key !== 'connection' && key !== 'content-length' && key !== 'transfer-encoding').sort(),
+          body: JSON.parse(Buffer.concat(chunks).toString('utf8')) })
+        if (drop) req.socket.destroy()
+        else res.writeHead(issuerStatus, { 'content-type': 'application/json', Location: '/v1alpha1/grants' }).end(JSON.stringify(reply))
+      })
+    })
+    try {
+      server.listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      const address = server.address()
+      if (!address || typeof address === 'string') throw new Error('Missing TLS listener.')
+      const resolveApprovalHandle = vi.fn<(plan: CloudReservationRequest, signal: AbortSignal) => Promise<string | undefined>>(async () => handle)
+      const resolveHumanConsent = vi.fn(async () => humanToken())
+      const enrollment = { bindingId: 'registered-binding', accountId: plan.accountId, principalId: plan.principalId,
+        sourceOrigin: plan.sourceOrigin, destinationOrigin: plan.destinationOrigin, source: plan.intent.source, destination: plan.intent.destination }
+      const config = { origin: 'https://127.0.0.1:' + address.port, ca: serverIdentity.cert,
+        ...enrolled, enrollment, mode: 'approval-handle' as const, resolveApprovalHandle }
+      type Config = Parameters<typeof createCloudReservationGrantClient>[0]
+      expect(() => createCloudReservationGrantClient({ ...config, resolveHumanConsent } as unknown as Config)).toThrow('enrollment')
+      expect(() => createCloudReservationGrantClient({ ...config, mode: undefined } as unknown as Config)).toThrow('enrollment')
+      expect(() => createCloudReservationGrantClient({ ...config, resolveApprovalHandle: undefined, resolveHumanConsent } as unknown as Config))
+        .toThrow('enrollment')
+
+      const requestGrant = createCloudReservationGrantClient(config)
+      const signal = new AbortController().signal
+      await expect(requestGrant({ ...plan, principalId: 'other-principal' }, signal)).rejects.toThrow('enrollment')
+      expect(resolveApprovalHandle).not.toHaveBeenCalled()
+      for (const invalid of [undefined, humanToken(), 'pcra_short', handle + '=']) {
+        resolveApprovalHandle.mockResolvedValueOnce(invalid)
+        await expect(requestGrant(plan, signal)).rejects.toThrow('valid approval reference')
+      }
+      resolveApprovalHandle.mockImplementationOnce(() => { throw new Error(handle) })
+      await expect(requestGrant(plan, signal)).rejects.toThrow('valid approval reference')
+      expect(observed).toEqual([])
+
+      expect(await requestGrant(plan, signal)).toEqual({ token, expiresAt: grant.expiresAt, intent: plan.intent })
+      expect(resolveApprovalHandle).toHaveBeenLastCalledWith(plan, signal)
+      expect(observed).toEqual([{ path: '/v1alpha1/grants/reserve', method: 'POST', tls: 'TLSv1.3',
+        peer: new X509Certificate(enrolled.cert).fingerprint256, headers: ['accept', 'content-type'],
+        body: { bindingId: enrollment.bindingId, intent: plan.intent, handle } }])
+      for (const status of [403, 503, 307]) {
+        issuerStatus = status
+        const sent = observed.length
+        await expect(requestGrant(plan, signal)).rejects.toThrow('did not confirm')
+        expect(observed).toHaveLength(sent + 1)
+      }
+      issuerStatus = 201
+      for (const invalid of [{ ...grant, grantId: 'f'.repeat(32) }, { ...grant, intent: { ...plan.intent, intentKey: 'other' } },
+        { ...grant, expiresAt: new Date(Date.now() + 121_000).toISOString() }]) {
+        reply = invalid
+        await expect(requestGrant(plan, signal)).rejects.toThrow('did not confirm')
+      }
+      drop = true
+      const sent = observed.length
+      await expect(requestGrant(plan, signal)).rejects.toThrow('did not confirm')
+      expect(observed).toHaveLength(sent + 1)
+      expect(observed.every(entry => 'path' in entry && entry.path === '/v1alpha1/grants/reserve')).toBe(true)
+      expect(resolveHumanConsent).not.toHaveBeenCalled()
+    } finally {
+      server.closeAllConnections()
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

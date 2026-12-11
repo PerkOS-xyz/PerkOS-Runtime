@@ -15,21 +15,33 @@ interface Enrollment extends Omit<CloudReservationRequest, 'intent'> {
   destination: KernelProjectTarget
 }
 
-interface Issuer {
+interface IssuerTransport {
   origin: string
   ca: string | Buffer
   cert: string | Buffer
   key: string | Buffer
   enrollment: Enrollment
-  /** Obtain the human API session for this approved plan from a trusted host, outside the Runtime device session. */
-  resolveHumanConsent(plan: CloudReservationRequest, signal: AbortSignal): Promise<string | undefined>
 }
 
+type ResolveApproval = (plan: CloudReservationRequest, signal: AbortSignal) => Promise<string | undefined>
+type Issuer = IssuerTransport & (
+  | { mode?: 'human-consent'
+    /** Obtain the human API session from a trusted host, outside the Runtime device session. */
+    resolveHumanConsent: ResolveApproval
+    resolveApprovalHandle?: never }
+  | { mode: 'approval-handle'
+    /** Obtain the short-lived reservation approval for this exact plan from a trusted host. */
+    resolveApprovalHandle: ResolveApproval
+    resolveHumanConsent?: never }
+)
+
 const issuePath = '/v1alpha1/grants'
+const reservePath = '/v1alpha1/grants/reserve'
 const grantLifetimeMs = 120_000
 const maxReplyBytes = 8 * 1024
 const unavailable = () => new Error('The private Cloud reservation issuer did not confirm a grant.')
 const consentRequired = () => new Error('Cloud reservation requires the separate human approval session.')
+const approvalHandleRequired = () => new Error('Cloud reservation requires a valid approval reference.')
 const invalidEnrollment = () => new Error('The private Cloud reservation enrollment is invalid.')
 
 function identifier(value: unknown): value is string {
@@ -62,12 +74,13 @@ function humanExpiry(token: string | undefined, accountId: string): number | und
   } catch { return }
 }
 
-function issue(endpoint: URL, tls: Pick<Issuer, 'ca' | 'key' | 'cert'>, owner: string, body: object, signal: AbortSignal) {
+function issue(endpoint: URL, tls: Pick<IssuerTransport, 'ca' | 'key' | 'cert'>, owner: string | undefined, body: object, signal: AbortSignal) {
   return new Promise<unknown>((resolve, reject) => {
     const outgoing = request(endpoint, {
       ...tls, agent: false, rejectUnauthorized: true, minVersion: 'TLSv1.3', method: 'POST',
       signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
-      headers: { authorization: 'Bearer ' + owner, 'content-type': 'application/json', accept: 'application/json' },
+      headers: { 'content-type': 'application/json', accept: 'application/json',
+        ...(owner === undefined ? {} : { authorization: 'Bearer ' + owner }) },
     }, response => {
       void (async () => {
         if (response.statusCode !== 201 || Number(response.headers['content-length']) > maxReplyBytes ||
@@ -92,14 +105,21 @@ function issue(endpoint: URL, tls: Pick<Issuer, 'ca' | 'key' | 'cert'>, owner: s
 
 /** Private issuer client for an explicitly enrolled host. The issuer establishes live device identity through
  * its authenticated host integration; the transport certificate only establishes the peer.
- * Keys and human consent stay in the calling process. This function does not start login or read Account tokens. */
-export function createCloudReservationGrantClient({ origin, enrollment, ca, cert, key, resolveHumanConsent }: Issuer) {
+ * This function does not start login or read Account tokens. The chosen mode sends a single request. */
+export function createCloudReservationGrantClient({ origin, enrollment, ca, cert, key, mode,
+  resolveHumanConsent, resolveApprovalHandle }: Issuer) {
   const { bindingId, accountId, principalId, sourceOrigin, destinationOrigin, source, destination } = structuredClone(enrollment)
   if (!httpsOrigin(origin) || !httpsOrigin(sourceOrigin) || !httpsOrigin(destinationOrigin) || sourceOrigin === destinationOrigin ||
     !ca.length || !cert.length || !key.length || !identifier(bindingId) || !identifier(principalId) ||
     !/^0x[a-f0-9]{40}$/.test(accountId) || !validTarget(source) || !validTarget(destination) ||
     !isDeepStrictEqual(source.scope, destination.scope) || isDeepStrictEqual(source, destination)) throw invalidEnrollment()
-  const endpoint = new URL(issuePath, origin)
+  const usesHandle = mode === 'approval-handle'
+  const resolveApproval = usesHandle ? resolveApprovalHandle : resolveHumanConsent
+  if (typeof resolveApproval !== 'function' || (usesHandle
+    ? resolveHumanConsent !== undefined
+    : (mode !== undefined && mode !== 'human-consent') || resolveApprovalHandle !== undefined)) throw invalidEnrollment()
+  const approvalRequired = usesHandle ? approvalHandleRequired : consentRequired
+  const endpoint = new URL(usesHandle ? reservePath : issuePath, origin)
   const copy = (value: string | Buffer) => typeof value === 'string' ? value : Buffer.from(value)
   const tls = { ca: copy(ca), cert: copy(cert), key: copy(key) }
 
@@ -110,16 +130,24 @@ export function createCloudReservationGrantClient({ origin, enrollment, ca, cert
     if (!identifier(intent.intentKey) || approved.accountId !== accountId || approved.principalId !== principalId ||
       approved.sourceOrigin !== sourceOrigin || approved.destinationOrigin !== destinationOrigin ||
       !isDeepStrictEqual(intent.source, source) || !isDeepStrictEqual(intent.destination, destination)) throw invalidEnrollment()
-    // Silent: the consent provider can include human session details in its error; report that approval is required.
-    const owner = await resolveHumanConsent(structuredClone(approved), signal).catch(() => {
+    let credential: string | undefined
+    try {
+      credential = await resolveApproval(structuredClone(approved), signal)
+    } catch {
+      // A provider may include a private session or reference in its error. Report only what the selected mode needs.
       signal.throwIfAborted()
-      throw consentRequired()
-    })
+      throw approvalRequired()
+    }
     signal.throwIfAborted()
-    const ownerExpiry = humanExpiry(owner, accountId)
-    if (!owner || ownerExpiry === undefined) throw consentRequired()
+    if (typeof credential !== 'string') throw approvalRequired()
+    const owner = usesHandle ? undefined : credential
+    const credentialExpiry = usesHandle
+      ? (/^pcra_[A-Za-z0-9_-]{43}$/.test(credential) ? Infinity : undefined)
+      : humanExpiry(owner, accountId)
+    if (credentialExpiry === undefined) throw approvalRequired()
+    const body = usesHandle ? { bindingId, intent, handle: credential } : { bindingId, intent }
     // Silent: transport or response errors can contain credentials or private issuer details; expose only the stable failure.
-    const value = await issue(endpoint, tls, owner, { bindingId, intent }, signal).catch(() => {
+    const value = await issue(endpoint, tls, owner, body, signal).catch(() => {
       signal.throwIfAborted()
       throw unavailable()
     })
@@ -135,7 +163,7 @@ export function createCloudReservationGrantClient({ origin, enrollment, ca, cert
       Object.keys(value).sort().join(',') !== 'expiresAt,grantId,intent,token' ||
       typeof token !== 'string' || tokenId === undefined || tokenId !== grantId || !isDeepStrictEqual(field(value, 'intent'), intent) ||
       typeof expiresAt !== 'string' || !Number.isFinite(expiry) || new Date(expiry).toISOString() !== expiresAt ||
-      expiry <= now || expiry > Math.min(now + grantLifetimeMs, ownerExpiry)) throw unavailable()
+      expiry <= now || expiry > Math.min(now + grantLifetimeMs, credentialExpiry)) throw unavailable()
     return { token, expiresAt, intent }
   }
 }
