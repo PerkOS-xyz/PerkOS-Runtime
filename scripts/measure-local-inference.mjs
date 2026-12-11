@@ -4,21 +4,43 @@ import { performance } from 'node:perf_hooks'
 import { parseArgs, promisify } from 'node:util'
 
 const run = promisify(execFile)
+const greeting = {
+  id: 'development-edit',
+  prompt: "A greeting button sets output.textContent = 'Goodbye'. The requested result is Hello. Reply with the exact replacement text alone.",
+  expected: 'Hello',
+}
+const workloads = {
+  'local-greeting-v1': [greeting],
+  'perkos-desk-v2': [
+    greeting,
+    {
+      id: 'support-triage',
+      prompt: 'A customer reports a locked account. It affects only this customer. Route account access to ACCESS, billing to BILLING, and outages to OUTAGE. Return only the queue name.',
+      expected: 'ACCESS',
+    },
+    {
+      id: 'operations-order',
+      prompt: 'Three changes are waiting. Revoke the old key after verifying the new key, and verify the new key after publishing it. Use the event IDs PUBLISH, VERIFY and REVOKE. Return one line of space-separated IDs in execution order.',
+      expected: 'PUBLISH VERIFY REVOKE',
+    },
+  ],
+}
 const { values } = parseArgs({ options: {
   endpoint: { type: 'string' },
   model: { type: 'string' },
   engine: { type: 'string' },
   pid: { type: 'string' },
+  workload: { type: 'string', default: 'local-greeting-v1' },
   help: { type: 'boolean' },
 } })
-if (values.help || !values.endpoint || !values.model || !values.engine) {
-  console.log('Usage: node scripts/measure-local-inference.mjs --endpoint http://127.0.0.1:PORT/v1 --model MODEL --engine LABEL [--pid PID]')
+if (values.help || !values.endpoint || !values.model || !values.engine || !Object.hasOwn(workloads, values.workload)) {
+  console.log('Usage: node scripts/measure-local-inference.mjs --endpoint http://127.0.0.1:PORT/v1 --model MODEL --engine LABEL [--pid PID] [--workload local-greeting-v1|perkos-desk-v2]')
   process.exitCode = values.help ? 0 : 1
 } else {
   await compareReadyEndpoint(values)
 }
 
-async function compareReadyEndpoint({ endpoint, model, engine, pid }) {
+async function compareReadyEndpoint({ endpoint, model, engine, pid, workload }) {
   const base = new URL(endpoint)
   if (base.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(base.hostname) ||
       base.username || base.password || base.search || base.hash || !/^\/v1\/?$/.test(base.pathname)) {
@@ -38,22 +60,25 @@ async function compareReadyEndpoint({ endpoint, model, engine, pid }) {
       if (value !== null) peakRss = Math.max(peakRss ?? 0, value)
     }).finally(() => { pending = undefined })
   }, 200)
-  let sample
+  const results = []
   try {
-    sample = await measure(url, headers, model,
-      "A greeting button sets output.textContent = 'Goodbye'. The requested result is Hello. Reply with the exact replacement text alone.",
-      'Hello')
+    for (const item of workloads[workload]) {
+      results.push(await measure(url, headers, model, item.prompt, item.expected))
+    }
   } finally {
     clearInterval(sampler)
     await pending
     const finalRss = await rss(pid)
     if (finalRss !== null) peakRss = Math.max(peakRss ?? 0, finalRss)
   }
+  const measurements = workload === 'local-greeting-v1' ? { sample: results[0] } : {
+    samples: workloads[workload].map((item, index) => ({ id: item.id, ...results[index] })),
+  }
   console.log(JSON.stringify({
-    workload: 'local-greeting-v1', model, engine, system: { platform: process.platform, arch: process.arch, memoryBytes: totalmem() },
-    warmup, sample, ...(pid === undefined ? {} : { processRssKiB: { before: baselineRss, peakObserved: peakRss } }),
+    workload, model, engine, system: { platform: process.platform, arch: process.arch, memoryBytes: totalmem() },
+    warmup, ...measurements, ...(pid === undefined ? {} : { processRssKiB: { before: baselineRss, peakObserved: peakRss } }),
   }, null, 2))
-  if (!sample.expectedResult) process.exitCode = 1
+  if (results.some(result => !result.expectedResult)) process.exitCode = 1
 }
 
 async function rss(pid) {
