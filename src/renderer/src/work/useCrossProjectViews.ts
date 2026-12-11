@@ -307,18 +307,17 @@ export function useCrossProjectViews(input: Inputs) {
         else loadBoard(id, read)
       }
     }
-    const tick = () => setReads(current => ({ ...current, now: Date.now() }))
     let refreshOnShow = document.visibilityState !== 'visible'
     const stopPolling = watchVisiblePolling(() => {
       if (refreshOnShow) {
         refreshDecisions()
         refreshPeers()
-        tick()
+        setReads(current => ({ ...current, now: Date.now() }))
       }
       refreshOnShow = true
       const decisionTimer = setInterval(refreshDecisions, DECISIONS_MS)
       const workTimer = setInterval(refreshPeers, BOARD_POLL_MS)
-      const clock = setInterval(tick, 1_000)
+      const clock = setInterval(() => setReads(current => ({ ...current, now: Date.now() })), 1_000)
       return () => {
         clearInterval(decisionTimer)
         clearInterval(workTimer)
