@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { NodeView } from '../../../shared/contract'
 import type { BoardStore } from '../work/activity-store'
+import { FolderCriterionEvidence } from '../work/FolderCriterionEvidence'
 import { FolderDeliveryCopy } from '../work/FolderDeliveryCopy'
 import { ReviewCriterionEvidence } from '../work/ReviewCriterionEvidence'
 
@@ -49,6 +50,7 @@ export function InboxTaskDetails({ boards, target, node, onBack }: {
                 <FolderDeliveryCopy taskId={task.id} runId={delivery.runId} file={file} origin={delivery.copiedOn} />
               )}
             </li>)}</ul>
+            <FolderCriterionEvidence task={task} delivery={delivery} editable={false} linked />
           </details>)}
         </article>}
       <p>Open PerkOS Runtime on {node?.name ?? computer} for the full project board.</p>
