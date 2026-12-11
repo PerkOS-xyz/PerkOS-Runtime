@@ -16,6 +16,7 @@ export interface KernelCloudTransferPreview {
   revision: string
   receipt?: KernelCloudTransferReceipt
   reservation?: KernelCloudReservationStatus
+  approvalPending?: true
 }
 
 export interface KernelCloudTransferReceipt {

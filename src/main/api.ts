@@ -184,6 +184,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow',
   'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
+  'kernelExecution.cancelCloudTransferApproval',
   'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
@@ -1582,6 +1583,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         throw new Error('Confirm the Cloud reservation from the desktop window.')
       }
       return ctx.kernelExecution.reserveCloudTransfer(text(id, 'project'), text(revision, 'preview revision'), host.confirmCloudTransferReservation)
+    },
+    'kernelExecution.cancelCloudTransferApproval': (id, revision) => {
+      requireWindowSetting()
+      return ctx.get('kernelExecution')?.cancelCloudTransferApproval(text(id, 'project'), text(revision, 'preview revision')) ?? false
     },
     'kernelExecution.start': (id, taskId, revision) => {
       requireWindowSetting()

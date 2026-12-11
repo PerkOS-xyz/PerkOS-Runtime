@@ -323,6 +323,82 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
   }
 })
 
+it('cancels a pending Cloud approval before the Kernel request starts', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-cloud-cancel-'))
+  const ctx = await boot(dir)
+  const certificate = disposableCertificate(dir).certificate
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cloud approval fixture' })
+  const account: AccountView = { chain: 'evm', wallet: '0x' + '2'.repeat(40), signedInAt: 1 }
+  type Plan = Parameters<typeof CloudReservation.reserveKernelCloudTransfer>[0]
+  let approve!: (grant: Plan['grant']) => void
+  const pending = new Promise<Plan['grant']>(resolve => { approve = resolve })
+  type Receipt = Awaited<ReturnType<typeof CloudReservation.reserveKernelCloudTransfer>>
+  let receive!: (receipt: Receipt) => void
+  const received = new Promise<Receipt>(resolve => { receive = resolve })
+  const requestGrant = vi.fn((_details: Pick<Plan, 'intent'>, _signal: AbortSignal) => pending)
+  const send = vi.spyOn(CloudReservation, 'reserveKernelCloudTransfer').mockReturnValue(received)
+  const host = { pickFolder: async () => undefined, openExternal: async () => undefined,
+    confirmCloudTransferReservation: async () => true }
+  try {
+    writeJson(join(dir, 'kernel-execution.json'), {
+      ...target, runtimeProjectId: project.id, runtimeOrgId: project.orgId, principalId: actor.principalId,
+      configurationRef: 'fixture', origin: 'https://127.0.0.1:1', certificate, token,
+      cloudTransferPreview: { ...target, authority: { authorityId: 'cloud_kernel', authorityEpoch: 2 }, account },
+    })
+    ctx.provide('account')
+    ctx.set('account', { get: () => account } as unknown as Account)
+    await ctx.plugin(Knowledge, { dir: join(dir, 'knowledge') })
+    await ctx.plugin(KernelExecution, { dataDir: dir, cloudReservation: {
+      destination: { origin: 'https://127.0.0.1:2', certificate }, requestGrant,
+    } })
+    const display = () => ctx.kernelExecution.previewCloudTransfer(project.id)
+    const { key, revision } = display()
+    const path = join(dir, 'kernel-cloud-reservations', key + '.json')
+    await ctx.kernelExecution.confirmCloudTransferPreview(project.id, revision, async () => true)
+    const desktop = createApi(ctx, { ...host, local: true })
+    const agent = createApi(ctx, { ...host, local: false, scope: 'coordinate', mcp: true })
+    const cancel = 'kernelExecution.cancelCloudTransferApproval'
+    const start = () => desktop.handlers['kernelExecution.reserveCloudTransfer']!(project.id, revision)
+    try {
+      const first = start()
+      await vi.waitFor(() => expect(requestGrant).toHaveBeenCalledTimes(1))
+      expect(display().approvalPending).toBe(true)
+      expect(() => agent.handlers[cancel]!(project.id, revision)).toThrow()
+      expect(desktop.handlers[cancel]!('another-project', revision)).toBe(false)
+      expect(desktop.handlers[cancel]!(project.id, 'earlier-revision')).toBe(false)
+      expect(desktop.handlers[cancel]!(project.id, revision)).toBe(true)
+      expect(desktop.handlers[cancel]!(project.id, revision)).toBe(false)
+      const [{ intent }, approvalSignal] = requestGrant.mock.lastCall!
+      expect(approvalSignal.aborted).toBe(true)
+      approve({ intent,
+        token: 'synthetic-permit', expiresAt: new Date(Date.now() + 60_000).toISOString() })
+      await expect(first).resolves.toBeNull()
+      expect(send).not.toHaveBeenCalled()
+      expect(existsSync(path)).toBe(false)
+      expect(display().approvalPending).toBeUndefined()
+
+      const retry = start()
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1))
+      expect(display()).toMatchObject({ reservation: { state: 'request-started' } })
+      expect(display().approvalPending).toBeUndefined()
+      expect(desktop.handlers[cancel]!(project.id, revision)).toBe(false)
+      expect(send.mock.lastCall?.[1]?.aborted).toBe(false)
+      const receipt = { state: 'pending-import' as const, intentKey: key,
+        sourceReceiptId: 'source', receiptId: 'destination', recordedAt: new Date().toISOString() }
+      receive(receipt)
+      await expect(retry).resolves.toEqual(receipt)
+      expect(display().reservation).toEqual(receipt)
+    } finally {
+      agent.dispose()
+      desktop.dispose()
+    }
+  } finally {
+    send.mockRestore()
+    await ctx.fiber.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 it.skipIf(kernelModule === undefined)('reserves the exact destination across two TLS Kernel hosts and safely replays the receipt', async () => {
   const { reserveKernelCloudTransfer } = CloudReservation
   const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-kernel-reserve-'))
