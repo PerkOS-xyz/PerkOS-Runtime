@@ -2472,6 +2472,9 @@ export interface PerkosApi {
   desks: {
     list(): Promise<import('./desks').DeskCard[]>
     picker(): Promise<import('./desks').DeskPickerCatalogue>
+    reusableProfiles(projectId: string): Promise<import('./desks').DeskProfileSeat[]>
+    profilePreview(projectId: string, seatId: string, agentId: string): Promise<import('./desks').DeskProfilePreview>
+    assignProfile(projectId: string, seatId: string, agentId: string, revision: string): Promise<import('./desks').ProjectSeat>
     pluginReviews(projectId: string, lock: string, action?: import('./plugin-api').PluginReviewAction): Promise<import('./plugin-api').PluginReviews>
     get(id: string, version?: number): Promise<import('./desks').Desk>
     /** Choose a standalone Desk file on this computer and return its preview ID. */

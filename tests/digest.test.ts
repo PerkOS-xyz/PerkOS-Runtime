@@ -105,6 +105,7 @@ it('preserves the protected call lists', () => {
     'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file',
     'terminal.open', 'terminal.openProject', 'terminal.openTask',
     'terminal.write', 'terminal.resize', 'terminal.close',
+    'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile',
   ])
   expect([...PERSON_APPROVALS]).toEqual([
     'tasks.approve', 'tasks.approveFolderDelivery', 'tasks.linkFolderCriterionEvidence', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',

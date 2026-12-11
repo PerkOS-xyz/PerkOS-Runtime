@@ -239,6 +239,25 @@ it('refuses a paired device before reading project data or saving a desk', () =>
   expect(saveDesk).not.toHaveBeenCalled()
 })
 
+it('limits Desk profile commands to registered desktop main frames', async () => {
+  const { ctx, second } = setup(true)
+  const desks = {
+    reusableProfiles: vi.fn(() => []),
+    profilePreview: vi.fn(() => ({ revision: 'preview' })),
+    assignProfile: vi.fn(() => ({ agentId: 'agent' })),
+  }
+  Object.assign(ctx, { desks })
+  for (const [name, run] of Object.entries(desks)) {
+    const call = handlers.get('perkos:desks.' + name)!
+    const args = ['project', 'seat', 'agent', 'preview']
+    await expect(call(makeWindow().event, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(call({ ...second.event, senderFrame: {} }, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    expect(run).not.toHaveBeenCalled()
+    await call(second.event, ...args)
+    expect(run).toHaveBeenCalledTimes(1)
+  }
+})
+
 it('opens the Desk file picker only in its registered desktop window and ignores caller paths', async () => {
   const { ctx, second } = setup(true)
   const importFile = vi.fn(async () => 'local-preview')

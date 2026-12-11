@@ -188,6 +188,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'desks.importFile',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
+  'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile',
 ])
 
 /**
@@ -1321,6 +1322,18 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'orgs.setActive': id => ctx.orgs.setActive(text(id, 'business')),
     'desks.list': async () => (await ctx.desks.picker()).desks,
     'desks.picker': () => ctx.desks.picker(),
+    'desks.reusableProfiles': id => {
+      requireWindowSetting()
+      return ctx.desks.reusableProfiles(text(id, 'project'))
+    },
+    'desks.profilePreview': (id, seatId, agentId) => {
+      requireWindowSetting()
+      return ctx.desks.profilePreview(text(id, 'project'), text(seatId, 'seat'), text(agentId, 'agent'))
+    },
+    'desks.assignProfile': (id, seatId, agentId, revision) => {
+      requireWindowSetting()
+      return ctx.desks.assignProfile(text(id, 'project'), text(seatId, 'seat'), text(agentId, 'agent'), text(revision, 'permission preview'))
+    },
     'desks.pluginReviews': (id, lock, action) => {
       if (!host.local && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_AT_THE_WINDOW)
       const projectId = text(id, 'project')
