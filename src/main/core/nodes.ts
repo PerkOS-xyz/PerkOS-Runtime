@@ -43,7 +43,7 @@ import { grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LIN
 import type {} from './lending-grant'
 import { LinkUnavailable, NodeLink, type BorrowedTaskCall, type LinkOptions } from './node-link'
 import { linkedQueued } from '../../shared/linked-timeout'
-import { LINKED_INFERENCE_CANCEL, LINKED_INFERENCE_CHUNK_BYTES, LINKED_INFERENCE_MODELS, LINKED_INFERENCE_PULL,
+import { LINKED_INFERENCE_ACTIVE, LINKED_INFERENCE_CANCEL, LINKED_INFERENCE_CHUNK_BYTES, LINKED_INFERENCE_MODELS, LINKED_INFERENCE_PULL,
   LINKED_INFERENCE_RELEASE, LINKED_INFERENCE_REQUEST, LINKED_INFERENCE_RESPONSE_BYTES, LINKED_INFERENCE_START,
   readLinkedInferenceGrant, readLinkedInferenceModels, type LinkedInferenceBinding, type LinkedInferenceGrant, type LinkedInferenceModels } from '../../shared/linked-inference'
 import { SEND_BACK_REVIEW, type ReviewSendBackReceipt } from '../../shared/review'
@@ -1583,12 +1583,21 @@ export class Nodes extends Service {
     return result
   }
 
-  private async liveInference(nodeId: string, method: string, args: unknown[]): Promise<unknown> {
+  linkedInferenceIdentity(nodeId: string): string | undefined {
+    const node = this.linked().find(each => each.id === nodeId)
+    const link = this.links.get(nodeId)
+    if (node?.encrypted === true && node.key !== undefined && node.permissionEnded == null && link?.open && link.encrypted) {
+      return thumbprintOf(node.key)
+    }
+  }
+
+  private async liveInference(nodeId: string, method: string, args: unknown[], identity?: string): Promise<unknown> {
     const link = this.links.get(nodeId)
     const revision = this.sharingRevisions.get(nodeId)
     const available = () => {
       const node = this.linked().find(each => each.id === nodeId)
       return node?.encrypted === true && node.key !== undefined && node.permissionEnded == null
+        && (identity === undefined || thumbprintOf(node.key) === identity)
         && this.links.get(nodeId) === link && this.sharingRevisions.get(nodeId) === revision && link?.open === true
     }
     if (link === undefined || !available()) throw new LinkUnavailable('The inference provider is unavailable.')
@@ -1597,24 +1606,29 @@ export class Nodes extends Service {
     return result
   }
 
-  async requestLinkedInference(nodeId: string, binding: LinkedInferenceBinding): Promise<LinkedInferenceGrant> {
-    const result = readLinkedInferenceGrant(await this.liveInference(nodeId, LINKED_INFERENCE_REQUEST, [binding]))
+  async requestLinkedInference(nodeId: string, binding: LinkedInferenceBinding, identity?: string): Promise<LinkedInferenceGrant> {
+    const result = readLinkedInferenceGrant(await this.liveInference(nodeId, LINKED_INFERENCE_REQUEST, [binding], identity))
     if (result === undefined) throw new Error('The inference provider returned an invalid reservation.')
     return result
   }
 
-  async linkedInferenceModels(nodeId: string, grant: string, binding: LinkedInferenceBinding): Promise<LinkedInferenceModels> {
-    const result = readLinkedInferenceModels(await this.liveInference(nodeId, LINKED_INFERENCE_MODELS, [grant, binding]))
+  async linkedInferenceModels(nodeId: string, grant: string, binding: LinkedInferenceBinding, identity?: string): Promise<LinkedInferenceModels> {
+    const result = readLinkedInferenceModels(await this.liveInference(nodeId, LINKED_INFERENCE_MODELS, [grant, binding], identity))
     if (result === undefined) throw new Error('The inference provider returned invalid model information.')
     return result
   }
 
-  async releaseLinkedInference(nodeId: string, grant: string, binding: LinkedInferenceBinding): Promise<boolean> {
-    return await this.liveInference(nodeId, LINKED_INFERENCE_RELEASE, [grant, binding]) === true
+  async releaseLinkedInference(nodeId: string, grant: string, binding: LinkedInferenceBinding, identity?: string): Promise<boolean> {
+    return await this.liveInference(nodeId, LINKED_INFERENCE_RELEASE, [grant, binding], identity) === true
+  }
+
+  async linkedInferenceActive(nodeId: string, grant: string, binding: LinkedInferenceBinding, identity: string): Promise<boolean> {
+    return await this.liveInference(nodeId, LINKED_INFERENCE_ACTIVE, [grant, binding], identity) === true
   }
 
   /** Stream one reserved generation without retrying Start or queuing requests. */
-  async linkedInferenceChat(nodeId: string, grant: string, binding: LinkedInferenceBinding, body: string, signal: AbortSignal): Promise<Response> {
+  async linkedInferenceChat(nodeId: string, grant: string, binding: LinkedInferenceBinding, body: string,
+    signal: AbortSignal, scope?: { identity: string; onUnavailable(): void }): Promise<Response> {
     const unavailable = () => new Error('The linked inference response is unavailable.')
     const cancelled = () => new DOMException('The linked inference request was cancelled.', 'AbortError')
     if (signal.aborted) throw cancelled()
@@ -1625,7 +1639,7 @@ export class Nodes extends Service {
     let stream: ReadableStreamDefaultController<Uint8Array> | undefined
     let finished = false
     let cancellation: Promise<boolean> | undefined
-    const sendCancel = () => this.liveInference(nodeId, LINKED_INFERENCE_CANCEL, args).then(value => value === true, () => false)
+    const sendCancel = () => this.liveInference(nodeId, LINKED_INFERENCE_CANCEL, args, scope?.identity).then(value => value === true, () => false)
     const cancelUpstream = () => cancellation ??= sendCancel()
     const finish = () => {
       if (finished) return false
@@ -1641,7 +1655,7 @@ export class Nodes extends Service {
       void cancelUpstream()
     }
     signal.addEventListener('abort', onAbort, { once: true })
-    const pending = this.liveInference(nodeId, LINKED_INFERENCE_START, [...args, body])
+    const pending = this.liveInference(nodeId, LINKED_INFERENCE_START, [...args, body], scope?.identity)
     try {
       const result = objectOf(await Promise.race([pending, abortStart]))
       if (signal.aborted) throw cancelled()
@@ -1660,7 +1674,7 @@ export class Nodes extends Service {
         start(controller) { stream = controller },
         pull: async controller => {
           try {
-            const message = objectOf(await this.liveInference(nodeId, LINKED_INFERENCE_PULL, args))
+            const message = objectOf(await this.liveInference(nodeId, LINKED_INFERENCE_PULL, args, scope?.identity))
             if (finished) return
             if (Object.keys(message).length !== 1) throw unavailable()
             if (message.done === true) {
@@ -1681,6 +1695,7 @@ export class Nodes extends Service {
             if (!finish()) return
             controller.error(unavailable())
             void cancelUpstream()
+            scope?.onUnavailable()
           }
         },
         cancel() {
@@ -1697,6 +1712,7 @@ export class Nodes extends Service {
         }).catch(() => {}) // Silent: A rejected Start has no confirmed turn for the follow-up cancel.
         throw cancelled()
       }
+      scope?.onUnavailable()
       throw unavailable()
     }
   }

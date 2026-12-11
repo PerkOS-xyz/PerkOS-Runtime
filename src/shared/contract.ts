@@ -781,6 +781,8 @@ export type OwnerMergeSubmission = Pick<MergeSubmission, 'receiptId' | 'pr' | 'h
 }
 
 export interface Task {
+  /** This build requires its explicitly approved linked inference reservation. */
+  linkedInference?: true
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
   /** Automatic retries after a refused shell edit in the current build. */
@@ -1589,7 +1591,8 @@ export interface LinkedInferenceDeskView {
   enabled: boolean
   seats: Array<{ id: string; name: string; agentName: string }>
   providers: Array<{ id: string; name: string }>
-  reservation?: { nodeId: string; seatId: string; model: string; expiresAt: number; requestsLeft: number; contextWindow: number; releasePending?: true }
+  tasks?: Array<{ id: string; name: string; code?: string; selection: string }>
+  reservation?: { nodeId: string; seatId: string; model: string; expiresAt: number; requestsLeft: number; contextWindow: number; releasePending?: true; inUse?: true }
 }
 
 export interface LocalInferenceApi {
@@ -1606,6 +1609,7 @@ export interface LocalInferenceApi {
   requestLinkedDesk(projectId: string, seatId: string, nodeId: string): Promise<LinkedInferenceDeskView>
   checkLinkedDesk(projectId: string): Promise<LinkedInferenceDeskView>
   releaseLinkedDesk(projectId: string): Promise<LinkedInferenceDeskView>
+  startLinkedDeskTask(projectId: string, taskId: string, selection: string): Promise<LinkedInferenceDeskView>
 }
 
 export interface RuntimeStatus {

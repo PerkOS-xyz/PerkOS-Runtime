@@ -437,7 +437,7 @@ export function neverStarted(task: Task): boolean {
 }
 
 export function canMoveBeforeBuild(task: Task): boolean {
-  if (task.attempt !== undefined || task.worktree !== undefined || task.branch !== undefined
+  if (task.linkedInference || task.attempt !== undefined || task.worktree !== undefined || task.branch !== undefined
     || task.diffStart !== undefined || task.diffBase !== undefined || task.changeSize !== undefined
     || task.editedAt !== undefined || task.editedFiles?.length || task.pr !== undefined
     || task.result !== undefined || task.failures !== undefined) return false
@@ -496,6 +496,7 @@ export function placeNew(input: RouteInput): Array<{
 }
 
 function immovable(task: Task, input: RouteInput, owner: RouterStatus | undefined): KeptReason | undefined {
+  if (task.linkedInference) return 'pinned'
   if (!input.expiredLeases?.has(task.id)) {
     if (task.pin !== undefined) return 'pinned'
     if (isQueuedForRouting(task) ? owner === undefined || queuedWorkRecorded(task) : !neverStarted(task)) return 'started before'
@@ -532,7 +533,7 @@ function compare(left: Candidate, right: Candidate): [number, Rule] {
 }
 
 export function readyToRoute(board: readonly Task[], waiting = waitingFor(board)): Task[] {
-  return board.filter(task => (task.status === 'Backlog' && task.dispatchState === undefined || isQueuedForRouting(task)) && task.placement === undefined
+  return board.filter(task => !task.linkedInference && (task.status === 'Backlog' && task.dispatchState === undefined || isQueuedForRouting(task)) && task.placement === undefined
     && waiting.get(task.id)?.length === 0)
 }
 

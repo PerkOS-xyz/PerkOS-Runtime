@@ -6,15 +6,17 @@ export const LINKED_INFERENCE_RELEASE = 'inference.link.releaseV1'
 export const LINKED_INFERENCE_START = 'inference.link.chatStartV1'
 export const LINKED_INFERENCE_PULL = 'inference.link.chatPullV1'
 export const LINKED_INFERENCE_CANCEL = 'inference.link.chatCancelV1'
+export const LINKED_INFERENCE_ACTIVE = 'inference.link.activeV1'
 export const LINKED_INFERENCE_CHUNK_BYTES = 16 * 1024
 export const LINKED_INFERENCE_RESPONSE_BYTES = 1024 * 1024
 
 export type LinkedInferenceMethod = typeof LINKED_INFERENCE_REQUEST | typeof LINKED_INFERENCE_MODELS
   | typeof LINKED_INFERENCE_RELEASE | typeof LINKED_INFERENCE_START | typeof LINKED_INFERENCE_PULL | typeof LINKED_INFERENCE_CANCEL
+  | typeof LINKED_INFERENCE_ACTIVE
 
 export function linkedInferenceMethod(method: unknown): method is LinkedInferenceMethod {
   return method === LINKED_INFERENCE_REQUEST || method === LINKED_INFERENCE_MODELS || method === LINKED_INFERENCE_RELEASE
-    || method === LINKED_INFERENCE_START || method === LINKED_INFERENCE_PULL || method === LINKED_INFERENCE_CANCEL
+    || method === LINKED_INFERENCE_START || method === LINKED_INFERENCE_PULL || method === LINKED_INFERENCE_CANCEL || method === LINKED_INFERENCE_ACTIVE
 }
 
 export interface LinkedInferenceStart {
