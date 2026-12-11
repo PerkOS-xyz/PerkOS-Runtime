@@ -84,6 +84,24 @@ it('reports builder capability failures and only picks builders that can edit an
   expect(ctx.router.pick(task)?.builder.id).toBe(builder.id)
 })
 
+it('keeps a failed folder check on the project it measured', async () => {
+  await core()
+  const builder = ctx.bots.create({ ...agent, name: 'Builder' })
+  const orgId = ctx.orgs.active()
+  const denied = projectWithCheckout(ctx, dataDir, { orgId, name: 'Failed check' })
+  const other = projectWithCheckout(ctx, dataDir, { orgId, name: 'Other folder' })
+  ctx.bots.saveAccessCheck(builder.id, { at: Date.now(), projectId: denied.id, folderReady: true,
+    passed: { read: true, edit: false, run: false, commit: false, github: true } })
+  const status = ctx.router.status()
+  expect(status.builders).toMatchObject([{ id: builder.id, free: true }])
+  expect(status.projects[denied.id]).toMatchObject({ builders: [], accessFailures: {
+    [builder.id]: 'Access check failed for editing files and running the project check.',
+  } })
+  expect(status.projects[other.id]).toMatchObject({ builders: [builder.id] })
+  const task = ctx.projects.createTask({ projectId: other.id, name: 'Work in the other folder', ownerNode: ctx.nodes.self().id })
+  expect(ctx.router.pick(task)?.builder).toMatchObject({ id: builder.id, free: true })
+})
+
 it('reports a refusal only on the affected project while keeping the builder free elsewhere', async () => {
   await core()
   const builder = ctx.bots.create({ ...agent, name: 'Builder' })

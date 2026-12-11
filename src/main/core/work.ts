@@ -61,7 +61,7 @@ import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, Build
 import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, nextOwnerCounter, queuedWorkRecorded, TASK_LEASE_RENEW_MS } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
-import { agentAccessBlock } from '../../shared/agent-access'
+import { accessCheckForProject, agentAccessBlock } from '../../shared/agent-access'
 import { buildWorkspace, runAgentAccess } from './agent-access'
 import { browserEvidence } from './browser-evidence'
 import { projectMedia } from './project-media'
@@ -8341,7 +8341,8 @@ export class Work extends Service {
       const reason = agentAccessBlock(result)
       if (!result || !reason || this.accessChecks.has(agent.id)) continue
       const needsCheck = ({ project, tasks, byId }: ProjectBoard): boolean => {
-        if ((agent.orgId !== undefined && agent.orgId !== project.orgId) || this.githubAccessBlocked(project.id)
+        if (accessCheckForProject(result, project.id) === undefined
+          || (agent.orgId !== undefined && agent.orgId !== project.orgId) || this.githubAccessBlocked(project.id)
           || buildAgentExclusion(project, self, agent.id) !== undefined || buildNodeExclusion(project, self) !== undefined
           || !localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')) return false
         let couldPick: boolean | undefined
@@ -8933,7 +8934,8 @@ export class Work extends Service {
 
   /** Names the block a replacement search answers: a failed access check by its time, else the project's refusal by its time. */
   private replacementBlock(agent: Bot, projectId: string, now = Date.now()): string | undefined {
-    if (agent.accessCheck !== undefined && agentAccessBlock(agent.accessCheck) !== undefined) return `access:${agent.accessCheck.at}`
+    const check = accessCheckForProject(agent.accessCheck, projectId)
+    if (check !== undefined && agentAccessBlock(check) !== undefined) return `access:${check.at}`
     const refusedAt = agent.commandDeniedUntil?.[projectId]
     return refusedAt !== undefined && refusedAt + COMMAND_REFUSAL_MS > now ? `command:${refusedAt}` : undefined
   }

@@ -1046,14 +1046,14 @@ it('names the excluded builders and starts the waiting build when its project re
     const other = projectWithCheckout(ctx, dataDir, { orgId, name: 'Other project' })
     const ownerNode = ctx.nodes.self().id
     const waiting = ctx.projects.createTask({ projectId: project.id, name: 'Waiting for access', ownerNode })
-    const elsewhere = ctx.projects.createTask({ projectId: other.id, name: 'Can build elsewhere', ownerNode })
+    const elsewhere = ctx.projects.createTask({ projectId: other.id, name: 'Can build elsewhere', ownerNode, agentId: blocked.id })
     const passed = { read: true, edit: false, run: true, commit: true, github: true }
     ctx.bots.saveAccessCheck(blocked.id, { at: Date.now(), folderReady: true, projectId: project.id, passed })
     ctx.bots.observeCommand(refused.id, 'denied', project.id)
     ctx.projects.setAutoRun(project.id, true)
     expect(await ctx.scheduler.look()).toEqual([])
     expect(ctx.projects.task(waiting.id)?.waitNotice).toBe('Waiting for a builder. Edit blocked: Access check failed for editing files. Command refused: Permission to run commands was denied.')
-    expect((await ctx.work.pickAgent(elsewhere.id)).agentId).toBe(refused.id)
+    expect((await ctx.work.pickAgent(elsewhere.id)).agentId).toBe(blocked.id)
 
     await vi.advanceTimersByTimeAsync(COMMAND_REFUSAL_MS - 1)
     expect(ctx.projects.task(waiting.id)?.status).toBe('Backlog')
