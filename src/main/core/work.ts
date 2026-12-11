@@ -27,7 +27,7 @@ import { postReviewEscalation, readRethink } from './coordinator'
 import { recordSizeRepair } from './repair'
 import { checkLine, type CheckSlot } from './check-line'
 import { isMergeTurnDeferred, MERGE_CHECK_LINE_NOTICE, MERGE_COOLING_NOTICE, MERGE_DISK_NOTICE, MERGE_MEMORY_NOTICE, MERGE_TURN_POLL_MS, MERGE_TURN_WAIT_MS, mergeTurnWaiting, MergeTurnDeferred, MergeTurnOverrun, MergeTurnWaitExpired, withMergeTurn, type MergeTurn, type MergeTurnHolder, type MergeTurnNotice, type MergeTurnStore, type RunReservedMergeCheck } from './merge-turn'
-import { canRetryMergeCard, canRetryOwnerMerge, mergeTurnCardNotice, ownerMergeLine } from '../../shared/merges'
+import { canRetryMergeCard, canRetryOwnerMerge, hasPendingMergeRequest, hasPendingMergeSubmission, mergeTurnCardNotice, ownerMergeLine } from '../../shared/merges'
 import { followersInLine } from '../../shared/merge-group-line'
 import { taskHasMergeTarget, waitingForTask } from '../../shared/tasks'
 import { runAssignments, sameAssignments, type RunAssignment } from '../../shared/work-assignments'
@@ -4209,6 +4209,7 @@ export class Work extends Service {
   async mergeDecision(taskId: string, requestId: string, accept: boolean, by?: ApprovalInitiator): Promise<void> {
     if (accept) this.requireDiskSpace()
     const task = this.ctx.projects.task(taskId)
+    if (!accept && task?.mergeRequest?.id === requestId && hasPendingMergeRequest(task.mergeRequest)) throw new MergeSubmissionUnconfirmed()
     if (accept && requestId === taskId && task && canRetryOwnerMerge(task)) {
       await this.mergeAgain(taskId)
       return
@@ -5313,8 +5314,7 @@ export class Work extends Service {
     if (!taskHasMergeTarget(task)) return undefined
     if (task.completion && task.completion.kind !== 'closed-without-merge') return task.completion
     const url = task.pr ?? task.mergeRequest?.pr
-    const card = task.mergeRequest
-    if (card?.submission?.resumedManual && card.pr === url && card.state !== 'merged') throw new MergeSubmissionUnconfirmed()
+    if (hasPendingMergeRequest(task.mergeRequest)) throw new MergeSubmissionUnconfirmed()
     const submission = pendingOwnerSubmission(task)
     if (submission) {
       if (await this.readOwnerMergeResult(task, submission)) return { kind: 'pull-request', pr: submission.pr }
@@ -5374,6 +5374,7 @@ export class Work extends Service {
       const task = this.ctx.projects.task(taskId)
       if (this.gone() || !task || !this.ctx.projects.owns(task)) throw new Error('The task is unavailable on its owner computer.')
       if (!canFinishReplacedReview(task, replacementPr)) throw new Error('The task must be in Review or held after a build attempt with a replacement pull request.')
+      if (hasPendingMergeSubmission(task)) throw new MergeSubmissionUnconfirmed()
       return task
     }
     const task = closableTask()
@@ -5597,9 +5598,7 @@ export class Work extends Service {
     } else if (pr?.state === 'CLOSED' && task.dispatchState === 'awaiting_merge') {
       const current = this.ctx.projects.currentBoardTask(task.projectId, task.id)
       if (current?.pr === url && current.dispatchState === 'awaiting_merge' && this.ctx.projects.owns(current)) {
-        const receipt = current.mergeRequest?.submission
-        if (pendingOwnerSubmission(current) || (receipt?.train !== undefined || receipt?.automatic !== undefined || receipt?.resumedManual !== undefined) && receipt.pr === url
-          && current.mergeRequest?.state !== 'merged') return undefined
+        if (pendingOwnerSubmission(current) || hasPendingMergeRequest(current.mergeRequest) && current.mergeRequest.pr === url) return undefined
         this.ctx.projects.record(task.id, { dispatchState: null, error: `Pull request #${pr.number} was closed without merging. Approve again to open a new one, or send it back.` })
       }
     }
@@ -7620,6 +7619,7 @@ export class Work extends Service {
     }
     // A person sending work back or a conflict on a person-approved card gives the reviewer fresh rounds.
     const previous = this.ctx.projects.task(taskId)
+    if (hasPendingMergeSubmission(previous)) throw new MergeSubmissionUnconfirmed()
     const workflow = previous && this.ctx.projects.boardColumns(previous.projectId)
     if (workflow && (this.shipping.has(taskId) || this.mergeBusy.has(taskId))) throw new Error('Wait for publication or merge to finish.')
     if (workflow && previous.status === 'Done') {

@@ -641,6 +641,35 @@ it('changes only the reviewed delivery on its owner even if the laptop still sho
   }
 })
 
+it('holds an exact linked send-back on the owner until its merge receipt is resolved', async () => {
+  const owner = ctx.nodes.self()
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe' })
+  ctx.projects.setMerger(project.id, { nodeId: owner.id, name: owner.name, agentId: cook.id })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: cook.id })
+  const pr = 'https://github.com/test/cafe/pull/1', head = 'a'.repeat(40)
+  const reviewing = ctx.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', pr, approvedHead: head })
+  const card = { id: 'merge', state: 'merging', pr, head, summary: '', reason: '' }
+  ctx.projects.recordMerge(reviewing, card)
+  ctx.projects.recordMergeSubmission(reviewing, card, {
+    receiptId: 'b'.repeat(64), requestId: card.id, pr, head, baseRef: 'main', actor: 'person:window', at: Date.now(),
+  })
+  linkGrants.set(ctx.root, () => ({
+    agents: 'all', projects: 'all', may: ['see state', 'approve and merge'], givenAt: 0, givenBy: owner.id, completed: 0,
+  }))
+  const host: ApiHost = { ...studio, asking: { for: { kind: 'person' } } }
+  const pending = ctx.projects.task(task.id)!
+  await expect(call(host, SEND_BACK_REVIEW, task.id, 'Add prices.', reviewDeliveryRevision(pending)))
+    .rejects.toThrow('merge outcome is unconfirmed')
+  expect(ctx.projects.task(task.id)).toEqual(pending)
+
+  ctx.projects.recordMerge(pending, { ...card, state: 'merged' })
+  const verified = reviewDeliveryRevision(ctx.projects.task(task.id)!)
+  await call(host, SEND_BACK_REVIEW, task.id, 'Add prices.', verified)
+  expect(ctx.projects.task(task.id)?.notes).toEqual([expect.objectContaining({ text: 'Add prices.', reviewRevision: verified })])
+  await inReview(task)
+})
+
 it('journals the applied high effort beside the runtime-reported model', async () => {
   const cook = await call(windowHost, 'bots.create', { name: 'Cook', role: '', runtime: 'thinking', model: 'configured', effort: 'high', instructions: '' }) as import('../src/shared/contract').Bot
   expect(ctx.bots.get(cook.id)?.effort).toBe('high')

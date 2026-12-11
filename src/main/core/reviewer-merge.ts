@@ -28,6 +28,7 @@ import { redact } from './log'
 import { looksSecret } from './knowledge/note'
 import { planAffectedTests } from './affected-tests'
 import { checkConfiguration, checkJournal, isSafeCheck, readChecks, reuseChecks, runChecks, type Check, type CheckFinished, type CheckRetried, type OutsideTestError } from './proof'
+import { MERGE_RESULT_UNCONFIRMED } from '../../shared/merges'
 import { WarmCheckWorktrees, warmSetupIdentity, type CheckWorktreeLease } from './warm-check-worktree'
 import { isSafeSetup, readSetup, readSetupCommand, runWorktreeSetup } from './worktree-setup'
 
@@ -604,7 +605,7 @@ export interface PullRequestMergeResult {
   message?: string
 }
 
-export const MERGE_RESULT_UNCONFIRMED = 'The merge outcome is unconfirmed. PerkOS will keep this merge on hold while it checks the pull request.'
+export { MERGE_RESULT_UNCONFIRMED }
 
 export class MergeSubmissionUnconfirmed extends Error {
   constructor(cause?: unknown) { super(MERGE_RESULT_UNCONFIRMED, { cause }) }

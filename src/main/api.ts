@@ -18,7 +18,7 @@ import { scopePath } from './core/task-scope'
 import type { DeskAction } from '../shared/sparky-status'
 import { deskFromProject } from '../shared/desk-export'
 import { answerFor, checkAnswers, serializeDeskForPublish } from '../shared/desks'
-import { canRetryOwnerMerge } from '../shared/merges'
+import { canRetryOwnerMerge, hasPendingMergeSubmission, MERGE_RESULT_UNCONFIRMED } from '../shared/merges'
 import { modelRouteClass } from '../shared/model-choice'
 import { businessScope, noteLabel, strictestLabel, type PrivacyNote } from '../shared/knowledge-privacy'
 import { setTrustedRoute, trustedRoutes } from './core/runtimes'
@@ -1159,13 +1159,20 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (task !== undefined && ctx.projects.owns(task)) throw new Error('This request ID does not belong to a linked send-back.')
     }
     const cancelReview = (task: Task | undefined) => {
-      if (task?.reviewAttempt !== undefined && task.status === 'Review' && task.dispatchState !== 'awaiting_merge') {
+      if (task?.reviewAttempt !== undefined && task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && !hasPendingMergeSubmission(task)) {
         ctx.projects.decide(task.id, {}, from)
       }
     }
     const requireDelivery = (current: Task | undefined): void => {
       if (revision !== undefined && (current?.status !== 'Review' || reviewDeliveryRevision(current) !== revision)) {
         throw new Error(SEND_BACK_REVIEW_CHANGED)
+      }
+    }
+    const requireLink = () => {
+      if (revision === undefined || host.peer === undefined) return
+      const grant = linkGrants.get(ctx.root)?.(host.peer)
+      if (grant === undefined || !linkCall(ctx, grant, SEND_BACK_REVIEW, [taskId]).allowed) {
+        throw new Error('This link may not send this review back.')
       }
     }
     if (task === undefined) throw new Error('That task no longer exists.')
@@ -1176,16 +1183,18 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     return onOwner(taskId, method, args, async taskId => {
       const applied = () => delivery !== undefined && ctx.projects.task(taskId)?.notes?.some(note => note.id === delivery.noteId)
       if (applied()) return
+      const initial = ctx.projects.task(taskId)
+      if (hasPendingMergeSubmission(initial)) {
+        requireDelivery(initial)
+        requireLink()
+        throw new Error(MERGE_RESULT_UNCONFIRMED)
+      }
       const editing = ctx.work.finishTaskEditing(taskId)
       if (editing) await editing
       const current = ctx.projects.task(taskId)
       requireDelivery(current)
-      if (revision !== undefined && host.peer !== undefined) {
-        const grant = linkGrants.get(ctx.root)?.(host.peer)
-        if (grant === undefined || !linkCall(ctx, grant, SEND_BACK_REVIEW, [taskId]).allowed) {
-          throw new Error('This link may not send this review back.')
-        }
-      }
+      requireLink()
+      if (hasPendingMergeSubmission(current)) throw new Error(MERGE_RESULT_UNCONFIRMED)
       cancelReview(current)
       try {
         // Use fresh review rounds, as when the person sends a task back.
@@ -1893,6 +1902,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       }
       if (freeWaiters !== undefined && typeof freeWaiters !== 'boolean') throw new Error('Choose whether waiting tasks keep their waits.')
       const taskId = text(id, 'task')
+      if (hasPendingMergeSubmission(ctx.projects.task(taskId))) throw new Error(MERGE_RESULT_UNCONFIRMED)
       pendingStarts.get(taskId)?.cancel()
       // Stopping its run where it runs is worth a try; the task goes either way.
       await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch((error: unknown) => { ctx.get('log')?.error('work.step', 'api.ts tasks.remove', error, { expected: true }) })

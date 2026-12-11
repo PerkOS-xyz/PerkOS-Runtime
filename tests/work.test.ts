@@ -3669,12 +3669,11 @@ it.each(['with SHA', 'without SHA', 'refused', 'lost', 'train lost', 'automatic 
       else await decide(task.id, 'merge')
       expect([writes, guardedWrites]).toEqual(submissions)
       expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked' } })
-      if (train) {
-        closedWithoutMerge = true
-        await ctx.work.checkMerges()
-        expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', mergeRequest: { state: 'blocked' } })
-        closedWithoutMerge = false
-      }
+      closedWithoutMerge = true
+      await ctx.work.checkMerges()
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', mergeRequest: { state: 'blocked', submission } })
+      await expect(ctx.work.taskCompletion(ctx.projects.task(task.id)!)).rejects.toThrow('merge outcome is unconfirmed')
+      closedWithoutMerge = false
       reported = true
       observedHead = base
       await ctx.work.checkMerges()
