@@ -211,6 +211,33 @@ describe('desktop local inference API', () => {
     controller.abort()
   })
 
+  it.each([
+    { context: 32768, engineSlots: 1 },
+    { context: null, engineSlots: undefined },
+  ])('reports reservation limits to its credential with effective context $context', async ({ context, engineSlots }) => {
+    const server = await fixture(false, undefined, undefined, true, engineSlots)
+    const entry = { object: 'model', id: model, created: 0, owned_by: 'perkos' }
+    const ordinaryModels = { object: 'list', data: [entry] }
+    const reservation = await server.api.reserve()
+    const headers = { authorization: `Bearer ${reservation.key}` }
+    expect(await (await server.request('/v1/models')).json()).toEqual(ordinaryModels)
+    const models = await server.request('/v1/models', undefined, headers)
+    expect(models.headers.get('cache-control')).toBe('no-store')
+    expect(await models.json()).toEqual({ object: 'list', data: [{ ...entry, perkos_reservation: {
+      maxOutputTokens: LOCAL_INFERENCE_RESERVATION.maxOutputTokens,
+      maxBodyBytes: LOCAL_INFERENCE_RESERVATION.maxBodyBytes,
+      contextWindow: context,
+    } }] })
+    expect(server.api.reservation()?.requestsLeft).toBe(reservation.requestsLeft)
+    expect(server.slotChecks).toEqual([`Bearer ${nativeKey}`])
+    expect(server.forwarded()).toBe(0)
+    expect(server.api.revokeReservation(reservation.id)).toBe(true)
+    const revoked = await server.request('/v1/models', undefined, headers)
+    expect(revoked.status).toBe(401)
+    expect(await revoked.text()).not.toContain('perkos_reservation')
+    expect(await (await server.request('/v1/models')).json()).toEqual(ordinaryModels)
+  })
+
   it('reserves the slot for a second client and frees it when that client uses its bounded allowance', async () => {
     const server = await fixture(false, undefined, undefined, false, 1)
     const lease = await server.api.reserve()
