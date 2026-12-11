@@ -1,3 +1,4 @@
+import { readReviewArtifact, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT, type ReviewCriterionEvidence } from '../../shared/review-criterion-evidence'
 import { readReviewComments } from '../../shared/review-comments'
 import { readReviewFeedbackAnchor } from '../../shared/review-feedback'
 import { readTaskAttempt } from './attempt-journal'
@@ -96,10 +97,11 @@ function readCapture(taskId: string, value: unknown): TaskProof['capture'] {
   const { attemptId, runNumber } = raw
   const computer = text(raw.computer)
   const taskCode = text(raw.taskCode)
+  const runId = boundedText(raw.runId, 100)
   const shot = readProofShot(raw.shot)
   if (raw.taskId !== taskId || typeof runNumber !== 'number' || !Number.isSafeInteger(runNumber) || runNumber < 1
     || attemptId !== `${taskId}:${runNumber}` || computer === undefined || shot === undefined) return undefined
-  return { taskId, ...(taskCode === undefined ? {} : { taskCode }), attemptId, runNumber, computer, shot }
+  return { taskId, ...(taskCode === undefined ? {} : { taskCode }), ...(runId === undefined ? {} : { runId }), attemptId, runNumber, computer, shot }
 }
 
 function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
@@ -110,6 +112,7 @@ function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
     const label = text(raw['label'])
     const at = raw['at']
     if (label === undefined || typeof at !== 'number' || !PROOF.includes(raw['status'] as TaskProof['status'])) return []
+    const execution = readReviewArtifact({ kind: 'check', receipt: raw.executionReceipt })
     const command = text(raw['command'])
     const note = text(raw['note'])
     const computer = text(raw.computer)?.slice(0, 120)
@@ -122,7 +125,7 @@ function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
     const media = raw.status === 'passed' ? readProofMedia(raw.media) : undefined
     const capture = readCapture(taskId, raw.capture)
     const captureToolFailure = capture && raw.status === 'skipped' ? text(raw.captureToolFailure)?.slice(0, 300) : undefined
-    return [{ ...failedFiles, ...(computer === undefined ? {} : { computer }), ...(reusedFrom === undefined ? {} : { reusedFrom }), ...(captureToolFailure ? { captureToolFailure } : {}), ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(media === undefined ? {} : { media }), ...(capture === undefined ? {} : { capture }), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+    return [{ ...failedFiles, ...(execution?.kind === 'check' ? { executionReceipt: execution.receipt } : {}), ...(computer === undefined ? {} : { computer }), ...(reusedFrom === undefined ? {} : { reusedFrom }), ...(captureToolFailure ? { captureToolFailure } : {}), ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(media === undefined ? {} : { media }), ...(capture === undefined ? {} : { capture }), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof
 }
@@ -197,6 +200,29 @@ function readFolderCriterionEvidence(value: unknown, files: FolderDelivery['file
     evidence.push({ line, criterion, criterionHash, path, sha256 })
   }
   return evidence
+}
+
+function readReviewCriterionEvidence(value: unknown): ReviewCriterionEvidence[] {
+  if (!Array.isArray(value) || value.length > REVIEW_EVIDENCE_HISTORY) return []
+  return value.flatMap(item => {
+    const runId = boundedText(field(item, 'runId'), 100)
+    const revision = boundedText(field(item, 'revision'), 4096)
+    const attempt = field(item, 'attempt')
+    const entries = field(item, 'links')
+    if (runId === undefined || revision === undefined || typeof attempt !== 'number' || !Number.isSafeInteger(attempt)
+      || attempt < 1 || !Array.isArray(entries) || entries.length > REVIEW_EVIDENCE_LIMIT) return []
+    const links = entries.flatMap(entry => {
+      const line = field(entry, 'line')
+      const criterion = boundedText(field(entry, 'criterion'), FOLDER_CRITERION_LABEL_LIMIT)
+      const label = boundedText(field(entry, 'label'), 260)
+      const criterionHash = field(entry, 'criterionHash')
+      const artifact = readReviewArtifact(field(entry, 'artifact'))
+      return typeof line === 'number' && Number.isSafeInteger(line) && line > 0 && criterion && label && artifact
+        && typeof criterionHash === 'string' && /^[a-f0-9]{64}$/.test(criterionHash)
+        ? [{ line, criterion, criterionHash, label, artifact }] : []
+    })
+    return links.length === 0 ? [] : [{ runId, revision, attempt, links }]
+  })
 }
 
 function readFolderDeliveries(value: unknown): FolderDelivery[] | undefined {
@@ -338,6 +364,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     }
     if (evidence.length) optional.folderCriterionEvidence = evidence
   }
+  const reviewEvidence = readReviewCriterionEvidence(fields.reviewCriterionEvidence)
+  if (reviewEvidence.length) optional.reviewCriterionEvidence = reviewEvidence
   const reviewComments = readReviewComments(fields.reviewComments)
   if (reviewComments.length) optional.reviewComments = reviewComments
   const approval = fields.mergeApproval as Task['mergeApproval'] | undefined

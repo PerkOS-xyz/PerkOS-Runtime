@@ -31,7 +31,7 @@ export const journalEvents = {
   'board.read.callers': ['callers'],
   'build.no_commands': [],
   'check.abandoned': [...checkWaitFields, 'waitMs'],
-  'check.finished': ['label', 'command', 'status', 'phase', 'kind', 'startLoad', 'tree', 'reused', 'proofAt', 'savedMs', 'durationMs', 'loadavg', 'processors', 'timedOut', 'note', 'failingNames', 'ownFailedFiles', 'untouchedFailedFiles', 'captureToolFailure', 'setupMode', 'workerCap', 'effectiveWorkers', 'proofSource', 'proofProducer', 'scope', 'diagnosticMs', 'diagnosticStatus'],
+  'check.finished': ['label', 'command', 'status', 'phase', 'kind', 'startLoad', 'tree', 'reused', 'proofAt', 'savedMs', 'durationMs', 'loadavg', 'processors', 'timedOut', 'note', 'failingNames', 'ownFailedFiles', 'untouchedFailedFiles', 'captureToolFailure', 'setupMode', 'workerCap', 'effectiveWorkers', 'proofSource', 'proofProducer', 'scope', 'diagnosticMs', 'diagnosticStatus', 'executionReceipt', 'evidenceDigest'],
   'capture.retried': ['label', 'reason', 'loadavg', 'processors', 'waitMs', 'status', 'attemptId'],
   'check.started': [...checkWaitFields, 'waitMs', 'durationMs', 'waited', 'startLoad', 'workerCap', 'slots', 'processors'],
   'check.waiting': [...checkWaitFields, 'runningTaskCode'],

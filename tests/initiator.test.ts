@@ -18,9 +18,14 @@ import { Log } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { RemoteAccess } from '../src/main/remote'
+import { checkJournal, runChecks, storeProofImage } from '../src/main/core/proof'
+import { CheckCache } from '../src/main/core/check-cache'
+import { reviewedTree } from '../src/main/core/reviewer-merge'
+import { taskJournal } from '../src/main/core/attempt-journal'
 import { captureDeliveryFiles } from '../src/main/core/task-files'
 import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../src/shared/folder-delivery'
 import { linkGrants } from '../src/main/link-permission'
+import { LINK_REVIEW_CRITERION_EVIDENCE, type ReviewArtifact } from '../src/shared/review-criterion-evidence'
 import { criterionEvidenceRevision, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../src/shared/review-feedback'
 import { REVIEW_SEND_BACK_RECEIPT, reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import type { BotRuntime } from '../src/main/core/runtime'
@@ -632,7 +637,7 @@ it('changes only the reviewed delivery on its owner even if the laptop still sho
   }))
   try {
     await expect(call(windowHost, SEND_BACK_REVIEW, task.id, 'Add prices.', revision)).rejects.toThrow('This delivery changed')
-    expect(forward).toHaveBeenCalledWith(owner.id, SEND_BACK_REVIEW, [task.id, 'Add prices.', revision], expect.anything())
+    expect(forward).toHaveBeenCalledWith(owner.id, SEND_BACK_REVIEW, [task.id, 'Add prices.', revision], expect.anything(), { projectId: task.projectId })
     const current = ctx.projects.task(task.id)!
     expect(current).toMatchObject({ status: 'Review', reviewTree: 'second' })
     expect(current.notes).toBeUndefined()
@@ -939,6 +944,89 @@ it('records criterion evidence on the authorized owner and rejects stale deliver
     self.mockReturnValue(source)
     await expect(call(windowHost, LINK_FOLDER_CRITERION_EVIDENCE, task.id, recordedRevision, criterion, artifact)).rejects.toThrow('This review changed')
     expect(ctx.projects.task(task.id)?.folderCriterionEvidence).toEqual([{ runId, links: [expect.objectContaining({ line: 2 })] }])
+  } finally {
+    forward.mockRestore()
+    list.mockRestore()
+    self.mockRestore()
+    linkGrants.delete(ctx.root)
+  }
+})
+
+it('links only the owner-verified check, capture and diff of the current delivery', async () => {
+  const owner = ctx.nodes.self()
+  const source = { id: 'node-studio', name: 'Laptop' }
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: cook.id, acceptance: 'Include tax' })
+  const folder = testCheckout(dataDir, join(dataDir, 'criterion-git-source'))
+  writeFileSync(join(folder, 'menu.md'), 'Total includes tax')
+  const runId = 'check-evidence-run'
+  const attempt = { runId, attemptId: task.id + ':1', runNumber: 1, agentId: cook.id }
+  const tree = await reviewedTree(folder)
+  const working = ctx.projects.record(task.id, { attempt, status: 'In progress', worktree: folder })
+  const proof = (await runChecks({ folder, full: true, recordExecution: true, expectedTree: tree, cache: new CheckCache(dataDir, owner.id), checks: [
+    { label: 'Smoke check', command: 'node -e "process.exit(0)"' },
+  ], onFinished: checkJournal(ctx.log, taskJournal(working)) }))[0]!
+  const png = Buffer.from('89504e470d0a1a0a0000000d494844520000000100000001', 'hex')
+  const image = await storeProofImage(dataDir, png)
+  const screenshot = { status: 'passed' as const, at: Date.now(), label: 'Screenshot 1', image, tree,
+    capture: { taskId: task.id, attemptId: attempt.attemptId, runId, runNumber: 1, computer: owner.id, shot: { size: '1x1', view: 'home' } } }
+  const counterfeit = { ...proof, executionReceipt: '12345678-1234-1234-1234-123456789012', tree }
+  const seen = ctx.projects.record(task.id, {
+    status: 'Review', reviewTree: tree, result: 'Checks complete', proof: [{ ...proof, tree }, counterfeit, screenshot],
+  })
+  const revision = reviewDeliveryRevision(seen)
+  const criterion = { kind: 'criterion', line: 1, text: 'Include tax' }
+  const self = vi.spyOn(ctx.nodes, 'self').mockReturnValue(source)
+  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...owner, state: 'online', url: 'http://studio.test', linkedAt: 0, queued: [] }])
+  let permission: LinkPermission = { agents: [cook.id], projects: [project.id], may: ['see state'], givenAt: 0, givenBy: owner.id, completed: 0 }
+  linkGrants.set(ctx.root, () => permission)
+  const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args, asking) => {
+    expect(nodeId).toBe(owner.id)
+    self.mockReturnValue(owner)
+    try { return await call({ ...studio, asking }, method, ...args) }
+    finally { self.mockReturnValue(source) }
+  })
+  const link = (artifact: ReviewArtifact, exact = revision) => call(windowHost, LINK_REVIEW_CRITERION_EVIDENCE, task.id, exact, criterion, artifact)
+  try {
+    const check = { kind: 'check', receipt: proof.executionReceipt! } as const
+    expect(proof.status).toBe('passed')
+    await expect(link(check)).rejects.toThrow('may not link review evidence')
+    permission = { ...permission, may: ['see state', 'approve and merge'] }
+    await expect(link({ kind: 'check', receipt: counterfeit.executionReceipt })).rejects.toThrow('could not verify this evidence')
+    await expect(link(check)).resolves.toMatchObject({ reviewCriterionEvidence: [{ runId, attempt: 1,
+      links: [{ line: 1, criterion: 'Include tax', artifact: check, label: 'Smoke check (passed)' }],
+    }] })
+    await link(check)
+    expect(ctx.projects.task(task.id)?.reviewCriterionEvidence?.[0]?.links).toHaveLength(1)
+
+    const file = join(dataDir, 'proof-images', image.name)
+    const capture = { kind: 'capture', sha256: image.id } as const
+    writeFileSync(file, Buffer.concat([png, Buffer.from('modified')]))
+    await expect(link(capture)).rejects.toThrow('could not verify this evidence')
+    writeFileSync(file, png)
+    await expect(link(capture)).resolves.toMatchObject({ status: 'Review' })
+
+    const changes = await call(windowHost, 'tasks.diff', task.id) as TaskDiff
+    const snapshot = changes.versions?.find(version => version.reviewPatch !== undefined)
+    const diff = { kind: 'diff', path: 'menu.md', sha256: snapshot!.reviewPatch!.id } as const
+    writeFileSync(join(folder, 'menu.md'), 'Changed after Review opened')
+    await expect(link(diff)).rejects.toThrow('could not verify this evidence')
+    writeFileSync(join(folder, 'menu.md'), 'Total includes tax')
+    await expect(link(diff)).resolves.toMatchObject({ status: 'Review' })
+    const historical = ctx.projects.task(task.id)?.reviewCriterionEvidence
+    expect(historical?.[0]?.links.map(link => link.artifact)).toEqual([check, capture, diff])
+
+    self.mockReturnValue(owner)
+    const edited = ctx.projects.record(task.id, { editedAt: proof.at + 1 })
+    self.mockReturnValue(source)
+    await expect(link(check, reviewDeliveryRevision(edited))).rejects.toThrow('could not verify this evidence')
+    self.mockReturnValue(owner)
+    const next = ctx.projects.record(task.id, { editedAt: proof.at, attempt: { ...attempt, attemptId: task.id + ':2', runId: 'next-run', runNumber: 2 } })
+    self.mockReturnValue(source)
+    await expect(link(check)).rejects.toThrow('This review changed')
+    await expect(link(check, reviewDeliveryRevision(next))).rejects.toThrow('could not verify this evidence')
+    expect(ctx.projects.task(task.id)?.reviewCriterionEvidence).toEqual(historical)
   } finally {
     forward.mockRestore()
     list.mockRestore()

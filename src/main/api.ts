@@ -56,6 +56,8 @@ import { updateOutputTail } from './core/auto-update'
 import { LINK_ACTIONS, MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
+import { artifactProof, verifiedReviewArtifact } from './core/review-criterion-evidence'
+import { LINK_REVIEW_CRITERION_EVIDENCE, readReviewArtifact, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT } from '../shared/review-criterion-evidence'
 import { gitReviewLineMatches, gitReviewPatch } from './core/git-review-feedback'
 import { LinkUnavailable } from './core/node-link'
 import type {} from './core/account'
@@ -197,7 +199,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
  * Any future coordination method that approves or merges belongs in this list.
  */
 export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
-  'tasks.approve', APPROVE_FOLDER_DELIVERY, LINK_FOLDER_CRITERION_EVIDENCE, COMMENT_ON_REVIEW, 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
+  'tasks.approve', APPROVE_FOLDER_DELIVERY, LINK_FOLDER_CRITERION_EVIDENCE, LINK_REVIEW_CRITERION_EVIDENCE, COMMENT_ON_REVIEW, 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
   'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy', FINISH_LINKED_REPLACEMENT,
 ])
 export const COORDINATOR_CANNOT_APPROVE = 'A coordinator cannot approve: the person approves.'
@@ -741,7 +743,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   // A linked person's Knowledge view gets only the effective labels on the rows its grant lets it read.
   const includeKnowledgePrivacy = (asked: unknown): boolean => asked === true && host.peer !== undefined && behind?.for.kind === 'person'
   // The caller's statement restricts a linked call. Only a grant stored here gives it approval authority.
-  const approvalBy = (method: 'tasks.approve' | typeof APPROVE_FOLDER_DELIVERY | typeof LINK_FOLDER_CRITERION_EVIDENCE | typeof COMMENT_ON_REVIEW | 'tasks.windowMergeDecision', args: unknown[]): ApprovalInitiator => {
+  const approvalBy = (method: 'tasks.approve' | typeof APPROVE_FOLDER_DELIVERY | typeof LINK_FOLDER_CRITERION_EVIDENCE | typeof LINK_REVIEW_CRITERION_EVIDENCE | typeof COMMENT_ON_REVIEW | 'tasks.windowMergeDecision', args: unknown[]): ApprovalInitiator => {
     if (!desktopPeer || host.peer === undefined) return by
     const grant = linkGrants.get(ctx.root)?.(host.peer)
     return grant !== undefined && linkCall(ctx, grant, method, args).allowed ? { ...by, approvalGranted: true } : by
@@ -788,11 +790,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     }
     if (node === undefined || host.peer !== undefined) return refuse(node === undefined ? 'unreachable' : 'owner-required',
       `${name} does this task. Do it from ${name}, or from the computer linked to it.`)
-    if (method === 'tasks.sendBack') return ctx.nodes.call(node.id, method, [taskId, ...args], through(), { requestId, projectId: task.projectId })
+    if (method === 'tasks.sendBack' || method === SEND_BACK_REVIEW || method === SEND_BACK_REVIEW_ANCHOR) {
+      return ctx.nodes.call(node.id, method, [taskId, ...args], through(), { requestId, projectId: task.projectId })
+    }
     if (node.state !== 'online' && method === REVIEW_SEND_BACK_RECEIPT) return refuse('offline', `${name} is offline. Reconnect to check whether the review note was recorded.`)
-    if (node.state !== 'online') return refuse('offline', (method === SEND_BACK_REVIEW || method === SEND_BACK_REVIEW_ANCHOR)
-      ? `${name} is offline. Reconnect before sending this review note.`
-      : `${name} is offline. Its agent can take the task once it is back.`)
+    if (node.state !== 'online') return refuse('offline', `${name} is offline. Its agent can take the task once it is back.`)
     const sync = ctx.get('oplogSync')
     if (sync !== undefined && (await sync.sync(node.id, [projectScope(task.projectId)])).length === 0) {
       return refuse('sync-required', `${name} does not work on this project yet. Add the project there first.`)
@@ -2197,6 +2199,52 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         ctx.get('log')?.write('info', 'task.criterion_evidence', {
           taskId: currentId, taskCode: task.code, projectId: task.projectId, by: from,
           data: { runId: delivery.runId, criterionLine: next.line },
+        })
+        return recorded
+      })
+    },
+    [LINK_REVIEW_CRITERION_EVIDENCE]: (id, value, criterionValue, artifactValue) => {
+      requireWindowApproval()
+      const revision = text(value, 'review revision')
+      const criterion = readReviewFeedbackAnchor(criterionValue)
+      const artifact = readReviewArtifact(artifactValue)
+      if (criterion?.kind !== 'criterion' || artifact === undefined || (artifact.kind === 'diff' && protectedPath(artifact.path))) {
+        throw new Error('Choose an acceptance criterion and verified evidence from this delivery.')
+      }
+      const args = [revision, criterion, artifact]
+      return onOwner(id, LINK_REVIEW_CRITERION_EVIDENCE, args, async taskId => {
+        const lookup = () => {
+          const task = ctx.projects.task(taskId)
+          if (task?.status !== 'Review' || task.attempt === undefined || task.dispatchState === 'awaiting_merge' || !ctx.projects.owns(task)
+            || reviewDeliveryRevision(task) !== revision || !reviewFeedbackAnchorMatches(task, criterion)) {
+            throw new Error('This review changed. Open the current delivery before linking evidence.')
+          }
+          const from = approvalBy(LINK_REVIEW_CRITERION_EVIDENCE, [taskId, ...args])
+          if (desktopPeer && from.approvalGranted !== true) throw new Error('This linked computer may not link review evidence.')
+          return { task, attempt: task.attempt, from }
+        }
+        const before = lookup()
+        // Silent: unreadable or changed artifacts cannot be linked as evidence.
+      const label = await verifiedReviewArtifact(ctx, before.task, artifact).catch(() => undefined)
+        const { task, attempt, from } = lookup()
+        if (!label || task.worktree !== before.task.worktree
+          || !isDeepStrictEqual(artifactProof(task, artifact), artifactProof(before.task, artifact))) {
+          throw new Error('The owner could not verify this evidence for the current delivery.')
+        }
+        const history = task.reviewCriterionEvidence ?? []
+        const same = history.find(item => item.runId === attempt.runId && item.revision === revision)
+        const links = same?.links ?? []
+        const next = {
+          line: criterion.line, criterion: criterion.text.slice(0, FOLDER_CRITERION_LABEL_LIMIT),
+          criterionHash: createHash('sha256').update(criterion.text).digest('hex'), label: label.slice(0, 260), artifact,
+        }
+        if (links.some(link => isDeepStrictEqual(link, next))) return task
+        if (links.length >= REVIEW_EVIDENCE_LIMIT) throw new Error('This review already has ten evidence links.')
+        const recorded = ctx.projects.record(taskId, { reviewCriterionEvidence: [...history.filter(item => item !== same),
+          { runId: attempt.runId, revision, attempt: attempt.runNumber, links: [...links, next] },
+        ].slice(-REVIEW_EVIDENCE_HISTORY) }, from)
+        ctx.get('log')?.write('info', 'task.criterion_evidence', {
+          projectId: task.projectId, taskId, taskCode: task.code, by: from, data: { runId: attempt.runId, criterionLine: criterion.line },
         })
         return recorded
       })

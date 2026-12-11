@@ -416,6 +416,7 @@ export interface ProofShot {
 
 export interface ProofCaptureRun {
   taskId: string
+  runId?: string
   taskCode?: string
   attemptId: string
   runNumber: number
@@ -441,6 +442,8 @@ export interface TaskMedia {
 }
 
 export interface TaskProof {
+  /** The owner journal's receipt for a completed local command. */
+  executionReceipt?: string
   media?: TaskMedia
   /** Computer that executed this suite. */
   computer?: string
@@ -877,6 +880,7 @@ export interface Task {
   folderDeliveries?: import('./folder-delivery').FolderDelivery[]
   /** Acceptance evidence recorded by the reviewer against saved deliveries. */
   folderCriterionEvidence?: import('./folder-delivery').FolderDeliveryEvidence[]
+  reviewCriterionEvidence?: import('./review-criterion-evidence').ReviewCriterionEvidence[]
   /** Comments are tied to a delivery and are never instructions for the agent. */
   reviewComments?: import('./review-comments').ReviewComment[]
   /** Why the last run stopped without a result. */
@@ -2665,6 +2669,8 @@ export interface PerkosApi {
     folderDeliveryFile(id: string, runId: string, path: string): Promise<string>
     linkFolderCriterionEvidence(id: string, revision: string, criterion: import('./review-feedback').ReviewFeedbackAnchor,
       file: import('./review-feedback').ReviewFeedbackAnchor): Promise<Task>
+    linkReviewCriterionEvidence(id: string, revision: string, criterion: import('./review-feedback').ReviewFeedbackAnchor,
+      artifact: import('./review-criterion-evidence').ReviewArtifact): Promise<Task>
     reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
@@ -2676,8 +2682,8 @@ export interface PerkosApi {
     note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string, requestId?: string): Promise<void | QueuedLinkedCall>
     commentOnReview(id: string, text: string, revision: string, anchor?: import('./review-feedback').ReviewFeedbackAnchor): Promise<import('./review').ReviewNoteReceipt>
-    sendBackReview(id: string, note: string, revision: string): Promise<import('./review').ReviewSendBackReceipt | void>
-    sendBackReviewAnchor(id: string, note: string, revision: string, anchor: import('./review-feedback').ReviewFeedbackAnchor): Promise<import('./review').ReviewSendBackReceipt | void>
+    sendBackReview(id: string, note: string, revision: string): Promise<import('./review').ReviewSendBackReceipt | QueuedLinkedCall | void>
+    sendBackReviewAnchor(id: string, note: string, revision: string, anchor: import('./review-feedback').ReviewFeedbackAnchor): Promise<import('./review').ReviewSendBackReceipt | QueuedLinkedCall | void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */
     reviewAgain(id: string): Promise<void>
     /** Settle a field changed on two computers at once: `kept` for the value shown, `other` for the one it was chosen over. */
