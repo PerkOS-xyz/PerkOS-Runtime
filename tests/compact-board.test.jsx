@@ -363,6 +363,39 @@ it('marks only active local and connected remote builds in both board views', as
   expect(markedTitles()).toEqual(['TASK-42'])
 })
 
+it('keeps Done cards free of stale build activity and waits', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  host = document.createElement('div'); document.body.append(host); root = createRoot(host)
+  const computers = [...crews, { nodeId: 'mini', short: 'Mac mini', agents: [], offline: false }]
+  const done = { ...task, status: 'Done', ownerNode: 'mini', agentName: 'Builder' }
+  const tasks = [
+    { ...done, id: 'working', code: 'TASK-41', dispatchState: 'working' },
+    { ...done, id: 'queued', code: 'TASK-42', dispatchState: 'queued', waitNotice: 'Waiting for a stale slot.' },
+    { ...done, id: 'stopped', code: 'TASK-43', dispatchState: 'failed', error: 'An earlier run failed.' },
+    { ...done, id: 'live', code: 'TASK-44', ownerNode: 'local' },
+  ]
+  const work = [{ taskId: 'live', projectId: project.id, agentId: 'a', state: 'working', text: 'Stale running text.' }]
+  await act(async () => root.render(<ProjectBoard project={project} tasks={tasks} crews={computers} agents={[]} work={work} onEdit={() => {}} />))
+
+  const cards = () => [...host.querySelectorAll('.board-card')]
+  expect(cards()).toHaveLength(4)
+  for (const card of cards()) {
+    expect(card.querySelector('.board-state-pill')?.textContent).toBe('Done')
+    expect(card.dataset.working).toBe('false')
+  }
+  const assertNoActivity = () => {
+    for (const card of cards()) {
+      expect(card.querySelector('[aria-label="Running now"]')).toBeNull()
+      expect(card.textContent).not.toMatch(/is working|Waiting for|earlier run failed|Stale running text/i)
+    }
+  }
+  assertNoActivity()
+  await act(async () => host.querySelector('[aria-label="Compact view"]').click())
+  expect(cards()).toHaveLength(4)
+  assertNoActivity()
+})
+
 it('shows the merge checks on a Done card and labels earlier checks when merge proof is missing', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
