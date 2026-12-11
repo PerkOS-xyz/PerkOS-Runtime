@@ -10,6 +10,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { app, type BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
 import { agentClients, agentInvitationPrompt, type AgentClient, type AgentPermission } from '../shared/agent-setup'
 import type { CoreEvent } from '../shared/contract'
+import { REVIEW_CRITERION_CAPTURE } from '../shared/review-criterion-evidence'
 import { createApi, NOT_FROM_A_DEVICE, type Handler } from './api'
 import { nativeWindowVisible, type AppWindows } from './app-windows'
 import { provisionCloudReservationKey } from './core/kernel-cloud-profile'
@@ -22,6 +23,7 @@ import { agentLaunch } from './agent-launch'
 import { agentPreviewBrowsers, ArtifactPreview } from './artifact-preview'
 import { LocalInference } from './local-inference'
 import { inferenceReceiptExport } from './inference-receipt'
+import { LinkedInferenceClient } from './core/linked-inference-client'
 
 async function writePrivateExport(path: string, contents: string | AsyncIterable<string>): Promise<void> {
   const file = await open(path, constants.O_WRONLY | constants.O_CREAT, 0o600)
@@ -59,6 +61,35 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     return { model, route: () => runtime.route!(model),
       reservationRoute: runtime.reservationRoute === undefined ? undefined : () => runtime.reservationRoute!(model) }
   }, inferenceReceipt, error => ctx.get('log')?.error('io.step', 'Could not save local inference usage', error, { expected: true }))
+  const linkedInference = new LinkedInferenceClient(ctx)
+  const stopLinkedWork = ctx.get('work')?.bindLinkedInference?.(linkedInference)
+  const stopLinkedProvider = remote?.configureLinkedInference(inference, async (peer, binding, offer, signal) => {
+    signal.throwIfAborted()
+    const owner = windows?.all().find(candidate => candidate.isFocused()) ?? windows?.all()[0] ?? window
+    if (owner.isDestroyed()) return false
+    const { response } = await dialog.showMessageBox(owner, {
+      type: 'question',
+      message: 'Reserve this model for a linked Desk?',
+      detail: [
+        `Computer ${peer.name} · ${peer.fingerprint}`,
+        `Model ${JSON.stringify(offer.model)}`,
+        `Desk ${binding.projectId} · Build seat ${binding.seatId} · Agent ${binding.agentId}`,
+        `${offer.requestsLeft} requests, up to ${offer.maxOutputTokens} output tokens per request.`,
+        `Ends by ${new Date(offer.expiresAt).toLocaleTimeString()}.`,
+      ].join('\n'),
+      buttons: ['Cancel', 'Reserve capacity'], defaultId: 0, cancelId: 0, signal,
+    })
+    return response === 1 && !signal.aborted && !owner.isDestroyed()
+  })
+  const refreshLinkedInference = () => linkedInference.revalidate()
+  const stopLinkedWatch = [
+    ctx.on('projects/changed', refreshLinkedInference), ctx.on('bots/changed', refreshLinkedInference),
+    ctx.on('nodes/changed', refreshLinkedInference), ctx.on('board/changed', refreshLinkedInference),
+  ]
+  const linkedDeskId = (value: unknown): string => {
+    if (typeof value !== 'string' || !value || value.length > 128) throw new Error('Choose a Desk.')
+    return value
+  }
   const currentInferenceReceipt = () => {
     const usage = inference.reservationUsage()
     return usage === null ? null : inferenceReceiptExport(usage)
@@ -233,6 +264,22 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       if (typeof id !== 'string') throw new Error('Choose a reservation.')
       return inference.revokeReservation(id)
     },
+    'inference.linkedDesk': id => linkedInference.view(linkedDeskId(id)),
+    'inference.requestLinkedDesk': (id, seat, node) => {
+      if (typeof seat !== 'string' || typeof node !== 'string') throw new Error('Choose a builder seat and a linked computer.')
+      return linkedInference.request(linkedDeskId(id), seat, node)
+    },
+    'inference.checkLinkedDesk': id => linkedInference.check(linkedDeskId(id)),
+    'inference.releaseLinkedDesk': id => linkedInference.release(linkedDeskId(id)),
+    'inference.startLinkedDeskTask': async (id, taskId, selection) => {
+      const projectId = linkedDeskId(id)
+      if (typeof taskId !== 'string' || !taskId || taskId.length > 128) throw new Error('Choose a task.')
+      if (typeof selection !== 'string' || !/^[a-f0-9]{64}$/.test(selection)) throw new Error('Select the task again for this reservation.')
+      const work = ctx.get('work')
+      if (typeof work?.startWithLinkedInference !== 'function') throw new Error('Task execution is unavailable.')
+      await work.startWithLinkedInference(taskId, projectId, selection)
+      return linkedInference.view(projectId)
+    },
     'inference.test': protocol => {
       if (protocol !== 'chat' && protocol !== 'responses' && protocol !== 'messages') throw new Error('Choose a client API.')
       return inference.test(protocol)
@@ -285,11 +332,11 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile', 'tasks.knowledgeEvidence', 'chats.knowledgeEvidence', 'desks.activationSummary', 'desks.updateFromFile',
     'projects.previewDeskExport', 'projects.saveDeskExport',
     'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard',
-    'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow', 'tasks.linkReviewCriterionEvidence', 'tasks.commentOnReview',
+    'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow', 'tasks.linkReviewCriterionEvidence', 'tasks.commentOnReview', REVIEW_CRITERION_CAPTURE,
     'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer', 'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.provisionCloudReservationKey', 'windows.visible'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
-      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || protectedWindowCalls.has(name)) {
+      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || protectedWindowCalls.has(name) || (name === 'nodes.call' && args[1] === REVIEW_CRITERION_CAPTURE)) {
         const ownsSender = windows === undefined
           ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
           : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)
@@ -300,6 +347,15 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     }))
   }
   const stop = forwardEvents(ctx, send, { gatherForWindow: true })
+  const stopKernelView = ctx.on('kernel-execution/view-changed', projectId => {
+    const notice: CoreEvent = { type: 'kernel-execution/view-changed', projectId }
+    for (const target of windows?.all() ?? [window]) {
+      try {
+        if (!target.isDestroyed() && !target.webContents.isDestroyed()) target.webContents.send(EVENT_CHANNEL, notice)
+      } catch { /* A desktop window can close before an already saved change reaches it. */ }
+    }
+    countWindowEvent(notice)
+  })
   if (load !== undefined) {
     window.webContents.on('did-start-loading', load.dispose)
     window.webContents.on('render-process-gone', load.dispose)
@@ -308,6 +364,10 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   return () => {
     preview?.close()
     browsers.dispose()
+    for (const stopWatch of stopLinkedWatch) stopWatch()
+    stopLinkedWork?.()
+    linkedInference.dispose()
+    stopLinkedProvider?.()
     inference.stop()
     if (engine?.projectBrowser === browsers.create) engine.projectBrowser = undefined
     load?.dispose()
@@ -315,6 +375,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     // Terminals belong to the window that opened them.
     api.dispose()
     stop()
+    stopKernelView()
   }
 }
 

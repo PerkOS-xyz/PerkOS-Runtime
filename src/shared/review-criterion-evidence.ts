@@ -2,6 +2,7 @@ import type { Task, TaskProof } from './contract'
 import { isDeliveryPath } from './folder-delivery'
 import { reviewDeliveryRevision } from './review'
 
+export const REVIEW_CRITERION_CAPTURE = 'tasks.reviewCriterionCapture'
 export const LINK_REVIEW_CRITERION_EVIDENCE = 'tasks.linkReviewCriterionEvidence'
 export const REVIEW_EVIDENCE_HISTORY = 5
 export const REVIEW_EVIDENCE_LIMIT = 10
@@ -17,6 +18,7 @@ export interface ReviewCriterionEvidenceLink {
   criterionHash: string
   label: string
   artifact: ReviewArtifact
+  captureComputer?: string
 }
 
 export interface ReviewCriterionEvidence {
@@ -27,6 +29,25 @@ export interface ReviewCriterionEvidence {
 }
 
 const sha256 = /^[a-f0-9]{64}$/
+
+export interface ReviewCaptureRef {
+  runId: string
+  revision: string
+  line: number
+  criterionHash: string
+  sha256: string
+}
+
+export function readReviewCaptureRef(value: unknown): ReviewCaptureRef | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const { runId, revision, line, criterionHash, sha256: hash } = value as Partial<ReviewCaptureRef>
+  if (typeof runId !== 'string' || runId.length === 0 || runId.length > 100
+    || typeof revision !== 'string' || revision.length === 0 || revision.length > 4096
+    || typeof line !== 'number' || !Number.isSafeInteger(line) || line <= 0
+    || typeof criterionHash !== 'string' || !sha256.test(criterionHash)
+    || typeof hash !== 'string' || !sha256.test(hash)) return undefined
+  return { runId, revision, line, criterionHash, sha256: hash }
+}
 export function readReviewArtifact(value: unknown): ReviewArtifact | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const input = value as Partial<ReviewArtifact>

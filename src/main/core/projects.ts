@@ -305,6 +305,7 @@ export type WorkRecord = Partial<{
   sendBackNotes: string[]
   notes: Task['notes']
   observedRuntime: Task['observedRuntime'] | null
+  linkedInference: true
   healthCause: string | null
   checksWithout: Task['checksWithout'] | null
   mergeAgain: Task['mergeAgain'] | null
@@ -1873,9 +1874,11 @@ export class Projects extends Service {
     const self = this.ctx.nodes.self().id
     const host = this.plainFolderHost(id)
     if (plainFolderReason(host, self) !== undefined) return
-    const origin = folderRepository(folder)?.origin
-    if (origin !== undefined) this.ctx.oplog.write(projectScope(id), PROJECT, id, { folderOrigin: origin })
-    else if (host === undefined && plainFolderPath(folder) !== undefined) this.ctx.oplog.write(projectScope(id), PROJECT, id, { plainFolderHost: self })
+    const repository = folderRepository(folder, true)
+    if (repository?.origin !== undefined) this.ctx.oplog.write(projectScope(id), PROJECT, id, { folderOrigin: repository.origin })
+    else if (host === undefined && (repository !== undefined || plainFolderPath(folder) !== undefined)) {
+      this.ctx.oplog.write(projectScope(id), PROJECT, id, { plainFolderHost: self })
+    }
   }
 
   readyFolder(id: string, expected?: string): { path: string; common?: string } | undefined {
@@ -1887,6 +1890,8 @@ export class Projects extends Service {
       if (this.plainFolderHost(id) !== this.ctx.nodes.self().id) return
       const local = plainFolderPath(path)
       if (local !== undefined) return { path: local }
+      const checkout = folderRepository(path, true)
+      if (checkout !== undefined && checkout.origin === undefined) return { path: checkout.path, common: checkout.common }
       return
     }
     const repository = folderRepository(path)
@@ -3134,7 +3139,7 @@ export class Projects extends Service {
       fields.result = summary
       fields.supportDeliveries = [...history, { revision: (history.at(-1)?.revision ?? 0) + 1, summary }].slice(-SUPPORT_DELIVERY_HISTORY)
     }
-    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'editRetries', 'connectionRetry', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'folderDeliveries', 'folderCriterionEvidence', 'reviewCriterionEvidence', 'reviewComments', 'checksWithout', 'mergeAgain', 'ownerMergeSubmission', 'mergeTurnOverruns', 'mergeGroup', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'editRetries', 'connectionRetry', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'linkedInference', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'folderDeliveries', 'folderCriterionEvidence', 'reviewCriterionEvidence', 'reviewComments', 'checksWithout', 'mergeAgain', 'ownerMergeSubmission', 'mergeTurnOverruns', 'mergeGroup', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     if (record.reviewRounds === null) {
@@ -3223,7 +3228,7 @@ export class Projects extends Service {
    * @param to - the computer and the agent.
    * @returns the task.
    */
-  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null; placement?: null; commandRetry?: true; recoverStarted?: true }): Task {
+  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null; placement?: null | { receipt: string }; commandRetry?: true; recoverStarted?: true }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     if (current.cloudRunIntent !== undefined) throw new Error('Resolve the Cloud execution before moving this task.')

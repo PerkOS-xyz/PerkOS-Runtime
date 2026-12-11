@@ -920,7 +920,13 @@ describe('remote access', () => {
         acceptedTasks: 1, signedReceipts: 1, countersignedReceipts: 1, reconciliation: 'difference',
       } })
       await expect(local.handlers['remote.exportLendingAudit']!(grant.id)).resolves.toBe(true)
-      expect(saveAudit).toHaveBeenCalledWith('lending-audit.json', JSON.stringify(audit, null, 2))
+      expect(saveAudit).toHaveBeenCalledExactlyOnceWith('lending-audit.json', expect.any(String))
+      const { meteringProof: exportedProof, ...exported } = JSON.parse(saveAudit.mock.calls[0]![1])
+      const { meteringProof: viewedProof, ...viewed } = JSON.parse(JSON.stringify(audit))
+      expect(exported).toEqual(viewed)
+      expect(exportedProof).toEqual(expect.any(String))
+      // Separate reads sign the same claims with fresh signatures.
+      expect(exportedProof.split('.').slice(0, 2)).toEqual(viewedProof.split('.').slice(0, 2))
       const auditHost = { remote, saveAudit, pickFolder: async () => undefined, openExternal: async () => {} }
       for (const caller of [
         { ...auditHost, local: false, scope: 'act' as const },

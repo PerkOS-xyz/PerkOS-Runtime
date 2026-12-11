@@ -61,8 +61,8 @@ import { updateOutputTail } from './core/auto-update'
 import { LINK_ACTIONS, MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
-import { artifactProof, reviewCheckStates, verifiedReviewArtifact } from './core/review-criterion-evidence'
-import { LINK_REVIEW_CRITERION_EVIDENCE, readReviewArtifact, REVIEW_CHECKS, reviewChecksRevision, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT } from '../shared/review-criterion-evidence'
+import { artifactProof, CAPTURE_UNAVAILABLE, readVerifiedCapture, reviewCheckStates, verifiedCaptureData, verifiedReviewArtifact } from './core/review-criterion-evidence'
+import { LINK_REVIEW_CRITERION_EVIDENCE, readReviewArtifact, readReviewCaptureRef, REVIEW_CHECKS, reviewChecksRevision, REVIEW_CRITERION_CAPTURE, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT, type ReviewCaptureRef } from '../shared/review-criterion-evidence'
 import { gitReviewLineMatches, gitReviewPatch } from './core/git-review-feedback'
 import { LinkUnavailable } from './core/node-link'
 import type {} from './core/account'
@@ -70,6 +70,7 @@ import type {} from './core/listeners'
 import type {} from './core/listener-webhook'
 import type {} from './core/knowledge-sync'
 import { recoverFromCopy, recoveryCall, saveRecoveryCopy } from './core/knowledge-recovery'
+import { linkedInferenceMethod } from '../shared/linked-inference'
 import { canSyncScope, isPrivateProject, pendingPrivateRemovals, PRIVATE_SCOPE_KEY_SYNC, PRIVATE_SCOPE_SYNC_VERSION, PRIVATE_SYNC_REQUIRES_KEYS, privateRemoval, privateSyncAccess, privateSyncFailureMessage, readPrivateSyncFailure, samePrivateAccess, type KnowledgePrivateSyncView } from './core/knowledge-privacy'
 import { KNOWLEDGE_LABELS_VERSION, readSyncLabel } from './core/knowledge/sync'
 import type {} from './core/coordinator'
@@ -93,7 +94,7 @@ import type {} from './plugins/runtime-session'
 import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, initiatorText, sayable } from '../shared/initiator'
 import { EXPIRED_TASK_LEASE_RULE, plainFolderReason, type RouterStatus } from '../shared/routing'
-import { handoverOperationId, validHandoverCounter, type HandoverOperation } from './plugins/router/handover-receipt'
+import { handoverOperationId, validHandoverCounter, validPlacementGeneration, type HandoverOperation } from './plugins/router/handover-receipt'
 import { AT_THE_COMPUTER } from './plugins/desks'
 import { isDeskImport } from './plugins/desks/portable'
 import { isLinkedRequestId } from '../shared/linked-timeout'
@@ -279,7 +280,7 @@ const PROJECT_DECISIONS = 'projects.sparky.decisions'
 const DECISIONS_DESKTOP_ONLY = 'Open project decisions in a PerkOS Runtime desktop window.'
 
 /** Agent runs may not read this evidence or the person's decisions. */
-const READS_CLOSED_TO_AGENTS: ReadonlySet<string> = new Set(['logs.query', 'logs.queryAll', TASK_RUN_EVIDENCE, PROJECT_DECISIONS, FOLDER_DELIVERY_FILE])
+const READS_CLOSED_TO_AGENTS: ReadonlySet<string> = new Set(['logs.query', 'logs.queryAll', TASK_RUN_EVIDENCE, PROJECT_DECISIONS, FOLDER_DELIVERY_FILE, REVIEW_CRITERION_CAPTURE])
 /** The calls of `VIEW_CALLS` that change something small for a person who is looking: not for an agent's run. */
 const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh', 'projects.sparky.read', 'recap.seen', 'recap.markSeen'])
 
@@ -306,7 +307,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'routines.list',
   'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.folderReady', 'projects.folderReadiness', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', PROJECT_DECISIONS, 'plans.get', 'coordination.get', 'brakes.get',
-  'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', REVIEW_CHECKS, TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'proof.image', 'checks.list', 'checks.slots',
+  'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', REVIEW_CHECKS, TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'proof.image', REVIEW_CRITERION_CAPTURE, 'checks.list', 'checks.slots',
   'inbox.proposals', 'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.search', 'knowledge.overview', 'knowledge.export', 'knowledge.privacy', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.cleanupStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
@@ -698,6 +699,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     if (device) throw new Error('Only linked computers sync knowledge.')
   }
   const visibleToCaller = (id: string): boolean => host.peer === undefined || !ctx.projects.isLocalOnly?.(id)
+  const linkedReviewCapture = async (computer: string, id: string, projectId: string, ref: ReviewCaptureRef): Promise<string> => {
+    try {
+      const data = await ctx.nodes.call(computer, REVIEW_CRITERION_CAPTURE, [id, projectId, ref], through())
+      return verifiedCaptureData(data, ref.sha256)
+    } catch { throw new Error(CAPTURE_UNAVAILABLE) }
+  }
   const desktopPeer = host.peer !== undefined && behind?.for.kind === 'person' && behind.for.device === undefined && !device
   const windowCaller = host.local && host.peer === undefined
   const requireWindowSetting = (): void => {
@@ -2414,6 +2421,39 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       await writeFile(path, png)
       return png.toString('base64')
     },
+    [REVIEW_CRITERION_CAPTURE]: async (taskId, projectId, value) => {
+      if (!windowCaller && !desktopPeer) throw new Error(CAPTURE_UNAVAILABLE)
+      const ref = readReviewCaptureRef(value)
+      if (typeof taskId !== 'string' || !taskId || typeof projectId !== 'string' || !projectId || ref === undefined) {
+        throw new Error(CAPTURE_UNAVAILABLE)
+      }
+      const lookup = () => {
+        const task = ctx.projects.task(taskId, projectId)
+        if (task?.id !== taskId || task.projectId !== projectId || !visibleToCaller(projectId)) throw new Error(CAPTURE_UNAVAILABLE)
+        if (host.peer !== undefined) {
+          const grant = linkGrants.get(ctx.root)?.(host.peer)
+          if (grant === undefined || !linkCall(ctx, grant, REVIEW_CRITERION_CAPTURE, [taskId, projectId, ref]).allowed) {
+            throw new Error(CAPTURE_UNAVAILABLE)
+          }
+        }
+        const entry = task.reviewCriterionEvidence?.find(group => group.runId === ref.runId && group.revision === ref.revision)
+        const link = entry?.links.find(item => item.line === ref.line && item.criterionHash === ref.criterionHash
+          && item.artifact.kind === 'capture' && item.artifact.sha256 === ref.sha256)
+        if (!link) throw new Error(CAPTURE_UNAVAILABLE)
+        return link
+      }
+      const link = lookup()
+      const origin = link.captureComputer
+      const here = origin !== undefined && origin === ctx.nodes.self().id
+      if (host.peer !== undefined && !here) throw new Error(CAPTURE_UNAVAILABLE)
+      try {
+        const image = origin === undefined || here
+          ? (await readVerifiedCapture(ctx.db.dataDir, ref.sha256)).toString('base64')
+          : await linkedReviewCapture(origin, taskId, projectId, ref)
+        if (!isDeepStrictEqual(lookup(), link)) throw new Error(CAPTURE_UNAVAILABLE)
+        return image
+      } catch { throw new Error(CAPTURE_UNAVAILABLE) }
+    },
     [LINK_FOLDER_CRITERION_EVIDENCE]: (id, value, criterionValue, fileValue) => {
       requireWindowApproval()
       const taskId = text(id, 'task')
@@ -2496,10 +2536,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
           line: criterion.line, criterion: criterion.text.slice(0, FOLDER_CRITERION_LABEL_LIMIT),
           criterionHash: createHash('sha256').update(criterion.text).digest('hex'), label: label.slice(0, 260), artifact,
         }
-        if (links.some(link => isDeepStrictEqual(link, next))) return task
+        if (links.some(({ captureComputer: _, ...link }) => isDeepStrictEqual(link, next))) return task
         if (links.length >= REVIEW_EVIDENCE_LIMIT) throw new Error('This review already has ten evidence links.')
+        const captureComputer = artifact.kind === 'capture' ? artifactProof(before.task, artifact)?.capture?.computer : undefined
+        const linked = captureComputer === undefined ? next : { ...next, captureComputer }
         const recorded = ctx.projects.record(taskId, { reviewCriterionEvidence: [...history.filter(item => item !== same),
-          { runId: attempt.runId, revision, attempt: attempt.runNumber, links: [...links, next] },
+          { runId: attempt.runId, revision, attempt: attempt.runNumber, links: [...links, linked] },
         ].slice(-REVIEW_EVIDENCE_HISTORY) }, from)
         ctx.get('log')?.write('info', 'task.criterion_evidence', {
           projectId: task.projectId, taskId, taskCode: task.code, by: from, data: { runId: attempt.runId, criterionLine: criterion.line },
@@ -3337,27 +3379,39 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       }
       const requested = explanation.operation as Partial<HandoverOperation> | null | undefined
       const routerId = host.peer
+      const legacy = explanation.expectedLegacyPlacementId
+      if (legacy !== undefined && (typeof legacy !== 'string' || !/^[a-f0-9-]{36}$/.test(legacy)
+        || requested !== undefined || reason.rule !== 'placed' || !Number.isSafeInteger(reason.expectedPlacementAt))) {
+        return refuse('invalid placement identity')
+      }
+      const allowed = () => {
+        const grant = linkGrants.get(ctx.root)?.(routerId)
+        const choice = ctx.projects.router(task.projectId)
+        return choice?.nodeId === routerId && choice.moves === true && grant !== undefined
+          && linkCall(ctx, grant, 'router.handover', [taskId, destination, explanation]).allowed
+      }
       let operation: Parameters<typeof router.handover>[2]['operation']
       if (requested !== undefined) {
         if (requested === null || !validHandoverCounter(requested.counter) || requested.projectId !== task.projectId
-          || explanation.rule === 'placed' || explanation.rule === EXPIRED_TASK_LEASE_RULE || reason.expectedPlacementAt !== undefined
-          || (requested.receiptOnly !== undefined && requested.receiptOnly !== true)
-          || requested.id !== handoverOperationId(task.projectId, taskId, ctx.nodes.self().id, requested.counter, routerId, destination)) {
+          || (requested.receiptOnly !== undefined && requested.receiptOnly !== true)) return refuse('invalid handover identity')
+        const generation = requested.placementGeneration
+        const placement = requested.receiptOnly === true
+          ? reason.rule === 'handover receipt' && reason.deadline === 0 && reason.expectedPlacementAt === undefined
+          : reason.rule === 'placed' && Number.isSafeInteger(reason.expectedPlacementAt)
+        if ((generation === undefined
+          ? reason.rule === 'placed' || reason.rule === EXPIRED_TASK_LEASE_RULE || reason.expectedPlacementAt !== undefined
+          : !validPlacementGeneration(generation) || !placement || destination.agentId !== undefined)
+          || requested.id !== handoverOperationId(task.projectId, taskId, ctx.nodes.self().id, requested.counter, routerId, destination, generation)) {
           return refuse('invalid handover identity')
         }
-        const allowed = () => {
-          const grant = linkGrants.get(ctx.root)?.(routerId)
-          const choice = ctx.projects.router(task.projectId)
-          return choice?.nodeId === routerId && choice.moves === true && grant !== undefined
-            && linkCall(ctx, grant, 'router.handover', [taskId, destination, explanation]).allowed
-        }
-        operation = { id: requested.id, projectId: task.projectId, counter: requested.counter, receiptOnly: requested.receiptOnly, allowed }
+        operation = { id: requested.id, projectId: task.projectId, counter: requested.counter, receiptOnly: requested.receiptOnly, placementGeneration: generation, allowed }
         const known = router.checkHandoverReceipt(taskId, destination, operation)
         if (known !== undefined) return known
       }
       return ctx.projects.computerFolderReady(task.projectId, destination.ownerNode).then(ready => {
         if (ctx.projects.router(task.projectId)?.nodeId !== host.peer) return refuse('only the project router may ask by itself')
-        return ready ? router.handover(taskId, destination, { ...reason, operation })
+        if (legacy !== undefined && !allowed()) return refuse('router handover is no longer authorized')
+        return ready ? router.handover(taskId, destination, { ...reason, operation, expectedLegacyPlacementId: legacy })
           : refuse(plainFolderReason(ctx.projects.project(task.projectId)?.plainFolderHost, destination.ownerNode) ?? 'no folder')
       })
     },
@@ -3397,6 +3451,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     },
     'nodes.call': (nodeId, method, args) => {
       if (recoveryCall(method)) throw new Error('Start Private recovery from the local Knowledge window.')
+      if (linkedInferenceMethod(method)) throw new Error('Request linked inference from the local Desk settings.')
       if (nodeId === '' && (method === 'knowledge.recoveryStatus' || method === 'knowledge.saveRecoveryCopy'
         || method === 'knowledge.recoverFromCopy' || method === 'knowledge.prepareRecoveryIdentity')) {
         requireWindowSetting()
@@ -3428,6 +3483,15 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         if (typeof id === 'string' && ctx.projects.isLocalOnly?.(id)) throw new Error('Custom boards stay on this computer.')
       }
       if (typeof method === 'string' && WORK_CALLS.has(method)) throw new Error(WORK_PERMISSION)
+      if (method === REVIEW_CRITERION_CAPTURE) {
+        requireWindowSetting()
+        const [taskId, projectId, value] = Array.isArray(args) ? args : []
+        const ref = readReviewCaptureRef(value)
+        if (typeof taskId !== 'string' || !taskId || typeof projectId !== 'string' || !projectId || ref === undefined) {
+          throw new Error(CAPTURE_UNAVAILABLE)
+        }
+        return linkedReviewCapture(text(nodeId, 'computer'), taskId, projectId, ref)
+      }
       if (method === MAIN_TEST_CALL) throw new Error(NOT_FOR_AN_AGENT)
       if (typeof method === 'string' && method.startsWith('listeners.')) throw new Error(NOT_FROM_A_DEVICE)
       if (method === FINISH_REVIEW || method === FINISH_LINKED_REPLACEMENT) throw new Error('Use Do it on Sparky’s proposal card.')

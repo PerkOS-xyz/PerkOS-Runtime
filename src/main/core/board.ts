@@ -224,9 +224,10 @@ function readReviewCriterionEvidence(value: unknown): ReviewCriterionEvidence[] 
       const label = boundedText(field(entry, 'label'), 260)
       const criterionHash = field(entry, 'criterionHash')
       const artifact = readReviewArtifact(field(entry, 'artifact'))
+      const captureComputer = artifact?.kind === 'capture' ? boundedText(field(entry, 'captureComputer'), 128) : undefined
       return typeof line === 'number' && Number.isSafeInteger(line) && line > 0 && criterion && label && artifact
         && typeof criterionHash === 'string' && /^[a-f0-9]{64}$/.test(criterionHash)
-        ? [{ line, criterion, criterionHash, label, artifact }] : []
+        ? [{ line, criterion, criterionHash, label, artifact, ...(captureComputer === undefined ? {} : { captureComputer }) }] : []
     })
     return links.length === 0 ? [] : [{ runId, revision, attempt, links }]
   })
@@ -332,6 +333,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   })
   if (deletedParents.length > 0) optional.deletedParents = deletedParents
   if (fields.projectOnlyKnowledge === true) optional.projectOnlyKnowledge = true
+  if (fields.linkedInference === true) optional.linkedInference = true
   const planning = readTaskPlanning(fields.planning)
   if (planning !== undefined) optional.planning = planning
   const reviewApproval = readTaskReviewApproval(fields.reviewApproval)
@@ -403,7 +405,11 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     optional.route = {
       moves: route.moves, at: route.at, last: route.last.filter(move => move && Number.isFinite(move.at)
         && [move.from, move.fromName, move.to, move.toName, move.rule, move.text].every(value => typeof value === 'string')
-        && (move.agentName === undefined || typeof move.agentName === 'string')).slice(-3),
+        && (move.agentName === undefined || typeof move.agentName === 'string')).slice(-3).map(move => {
+        // The receipt digest can be shown on the card. Its lease and seat evidence stay in the log.
+        const { reclaim: _reclaim, ...visible } = move as typeof move & { reclaim?: unknown }
+        return visible
+      }),
       ...(typeof route.runtime === 'string' ? { runtime: route.runtime } : {}),
     }
   }

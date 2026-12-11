@@ -92,7 +92,8 @@ export class RouterLook {
   private decisions: number[] = []
   private promises: Array<{ nodeId: string; agentId: string; until: number }> = []
   private readonly refused = new Map<string, { until: number; reason: string }>()
-  private readonly placed = new Map<string, number>()
+  private readonly placed = new Map<string, number | string>()
+  private readonly pendingPlacementProofs = new Set<string>()
   private readonly handoverQueries: HandoverQueries
 
   constructor(private readonly ctx: Context, private readonly localStatus: (snapshot?: BoardPass) => RouterStatus, dataDir: string) {
@@ -242,10 +243,12 @@ export class RouterLook {
     }
     const recoverable: HandoverQuery[] = []
     const discarded = new Set<string>()
+    const pendingPlacements = new Set<string>()
     for (const query of this.handoverQueries.read()) {
       const state = this.handoverQueryState(query, self, at)
       if (state === 'ready') recoverable.push(query)
       if (state === 'discard') discarded.add(query.operation.id)
+      else if (query.operation.placementGeneration !== undefined) pendingPlacements.add(query.taskId)
     }
     this.handoverQueries.remove(discarded)
     if (this.ctx.brakes.stopped || boards.length === 0) return
@@ -254,6 +257,7 @@ export class RouterLook {
     const placing = boards.filter(({ project, board }) => project.router?.moves === true && board.some(task => task.placement !== undefined))
     const pending = new Set(placing.flatMap(({ board }) => board.filter(task => task.placement !== undefined).map(task => task.id)))
     for (const id of this.placed.keys()) if (!pending.has(id)) this.placed.delete(id)
+    for (const id of this.pendingPlacementProofs) if (!pending.has(id)) this.pendingPlacementProofs.delete(id)
     const eligible = boards.filter(({ project }) => project.autoRun === true && project.rebalanceWaiting !== false)
       .map(({ project, board }) => ({ project, board, hold: reviewHold(project, board) }))
     const active = eligible.filter(({ hold }) => !hold.held)
@@ -361,10 +365,24 @@ export class RouterLook {
         const task = this.ctx.projects.currentBoardTask(project.id, placement.taskId)
         const asked = task?.placement?.at
         if (task === undefined || asked === undefined || asked !== byId.get(task.id)?.placement?.at
-          || task.ownerNode !== placement.from || this.placed.get(task.id) === asked || statuses[placement.from] === undefined) continue
-        const reason = await this.handover(project.id, { ...placement, rule: 'placed', text: placement.reason }, self, task, asked)
+          || task.ownerNode !== placement.from || pendingPlacements.has(task.id) || statuses[placement.from] === undefined) continue
+        const validatesPlacement = placement.from !== self && statuses[placement.from]?.placementReceipts === true
+        const request = validatesPlacement
+          ? this.ctx.oplog.routerPlacementRequest(projectScope(project.id), task.id, placement.from, task.ownerCounter) : undefined
+        if (validatesPlacement && request === undefined) {
+          if (!this.pendingPlacementProofs.has(task.id)) {
+            this.pendingPlacementProofs.add(task.id)
+            this.write('router.placement_waiting', { projectId: project.id, taskId: task.id, taskCode: task.code,
+              msg: 'Waiting to verify the owner’s placement request before assigning this task.' })
+          }
+          continue
+        }
+        this.pendingPlacementProofs.delete(task.id)
+        if (this.placed.get(task.id) === (request?.generation ?? asked)) continue
+        const reason = await this.handover(project.id, { ...placement, rule: 'placed', text: placement.reason },
+          self, task, { at: asked, request }, request?.signed === true)
         if (reason !== undefined) continue
-        this.placed.set(task.id, asked)
+        this.placed.set(task.id, request?.generation ?? asked)
         this.write('router.placed', { projectId: project.id, taskId: task.id, taskCode: task.code,
           data: { task: task.id, computer: placement.to.nodeId, reason: placement.reason } })
       }
@@ -453,7 +471,8 @@ export class RouterLook {
   private handoverQueryState(query: HandoverQuery, self: string, now: number): 'ready' | 'wait' | 'discard' {
     const { operation, taskId, from, to, deadline } = query
     const { projectId, counter } = operation
-    if (deadline + REFUSAL_MS <= now || operation.id !== handoverOperationId(projectId, taskId, from, counter, self, to)) return 'discard'
+    if (deadline + REFUSAL_MS <= now
+      || operation.id !== handoverOperationId(projectId, taskId, from, counter, self, to, operation.placementGeneration)) return 'discard'
     const router = this.ctx.projects.router(projectId)
     if (router !== undefined && (router.nodeId !== self || router.moves !== true)) return 'discard'
     const task = this.ctx.projects.currentBoardTask(projectId, taskId)
@@ -466,7 +485,8 @@ export class RouterLook {
   private async recoverHandovers(queries: HandoverQuery[], statuses: Record<string, RouterStatus>, self: string): Promise<void> {
     const eligible = queries.filter(query => {
       const status = statuses[query.from]
-      return hasFreshRouterStatus(status, query.from, Date.now()) && status.handoverReceipts === true
+      return hasFreshRouterStatus(status, query.from, Date.now())
+        && (query.operation.placementGeneration === undefined ? status.handoverReceipts === true : status.placementReceipts === true)
         && this.handoverQueryState(query, self, Date.now()) === 'ready'
     })
     // Use the same per-look budget as ordinary moves.
@@ -474,6 +494,8 @@ export class RouterLook {
       const result = await this.readHandoverReceipt(query)
       if (this.disposed || this.handoverQueryState(query, self, Date.now()) !== 'ready') return
       if (result?.moved !== true && result?.moved !== false) return
+      const generation = query.operation.placementGeneration
+      if (result.moved && generation !== undefined && result.placementReceipt !== query.operation.id) return
       const revoked = !result.moved && (result.reason === 'router handover is no longer authorized'
         || result.reason === 'only the project router may ask by itself')
       // An unobserved receipt may still arrive. Older peers can also refuse the deliberately expired read.
@@ -482,8 +504,10 @@ export class RouterLook {
       this.handoverQueries.remove(new Set([query.operation.id]))
       if (result.moved) {
         this.refused.set(query.taskId, { until: query.deadline + REFUSAL_MS, reason: 'Waiting for the confirmed handover to sync.' })
+        if (generation !== undefined) this.placed.set(query.taskId, generation)
         this.write('router.handover_confirmed', {
-          projectId: query.operation.projectId, taskId: query.taskId, msg: 'The owner confirmed the handover.',
+          projectId: query.operation.projectId, taskId: query.taskId,
+          msg: generation === undefined ? 'The owner confirmed the handover.' : 'The owner confirmed the first placement.',
           data: { from: query.from, to: query.to.ownerNode, counter: query.operation.counter },
         })
       }
@@ -516,10 +540,14 @@ export class RouterLook {
   private async handover(projectId: string, move: {
     taskId: string; from: string; to: { nodeId: string; name: string; agentId?: string; agentName?: string }; rule: string; text: string
     silentOwner?: { name: string; at: number }
-  }, self: string, task: Task, expectedPlacementAt?: number, supportsReceipts = false): Promise<string | undefined> {
+  }, self: string, task: Task, placement?: { at: number; request?: { generation: string; signed: boolean } },
+  supportsReceipts = false): Promise<string | undefined> {
     const to = { ownerNode: move.to.nodeId, ownerName: move.to.name, agentId: move.to.agentId, agentName: move.to.agentName }
-    const why = { rule: move.rule, text: move.text, expectedAgentId: expectedPlacementAt === undefined ? task.agentId ?? null : null,
-      ...(expectedPlacementAt === undefined ? {} : { expectedPlacementAt }), deadline: Date.now() + HANDOVER_MS }
+    const request = placement?.request
+    const why = { rule: move.rule, text: move.text, expectedAgentId: placement === undefined ? task.agentId ?? null : null,
+      ...(placement === undefined ? {} : { expectedPlacementAt: placement.at }),
+      ...(request?.signed === false ? { expectedLegacyPlacementId: request.generation } : {}), deadline: Date.now() + HANDOVER_MS }
+    const placementGeneration = request?.signed ? request.generation : undefined
     try {
       const expired = move.rule === EXPIRED_TASK_LEASE_RULE
       if ((move.from === self || move.silentOwner !== undefined || expired)
@@ -539,9 +567,9 @@ export class RouterLook {
         return result.moved ? undefined : result.reason
       }
       const counter = task.ownerCounter
-      const operation: HandoverOperation | undefined = supportsReceipts && expectedPlacementAt === undefined
-        && task.ownerNode === move.from && validHandoverCounter(counter)
-        ? { id: handoverOperationId(projectId, move.taskId, move.from, counter, self, to), projectId, counter } : undefined
+      const operation: HandoverOperation | undefined = supportsReceipts && task.ownerNode === move.from && validHandoverCounter(counter)
+        ? { id: handoverOperationId(projectId, move.taskId, move.from, counter, self, to, placementGeneration), projectId, counter,
+            ...(placementGeneration === undefined ? {} : { placementGeneration }) } : undefined
       const query = operation === undefined ? undefined : {
         taskId: move.taskId, from: move.from, to: { ownerNode: to.ownerNode, agentId: to.agentId }, operation, deadline: why.deadline,
       }
@@ -554,13 +582,15 @@ export class RouterLook {
         failure = error instanceof Error ? error.message : String(error)
       }
       if (this.disposed) return 'router stopped'
-      if (result !== undefined) {
+      if (result?.moved === false || (result?.moved === true
+        && (placementGeneration === undefined || result.placementReceipt === operation?.id))) {
         if (query !== undefined) this.handoverQueries.remove(new Set([query.operation.id]))
-        return result?.moved === true ? undefined : result?.reason ?? 'The owner declined the handover.'
+        return result.moved ? undefined : result.reason
       }
       if (query !== undefined && this.handoverQueryState(query, self, Date.now()) === 'ready') {
         const receipt = await this.readHandoverReceipt(query)
-        if (receipt?.moved === true && !this.disposed && this.handoverQueryState(query, self, Date.now()) === 'ready') {
+        if (receipt?.moved === true && (placementGeneration === undefined || receipt.placementReceipt === query.operation.id)
+          && !this.disposed && this.handoverQueryState(query, self, Date.now()) === 'ready') {
           this.handoverQueries.remove(new Set([query.operation.id]))
           return undefined
         }

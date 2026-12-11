@@ -22,7 +22,7 @@ import { lookup } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import { LINK_ACTIONS, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type EncryptionKeyChange, type EncryptionPublicJwk, type IdleUpdateAnswer, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedLinkedCall, type QueuedMessage, type RuntimeStatus, type UpdateAnswer, type UpdateRelease } from '../../shared/contract'
+import { LINK_ACTIONS, LOCAL_INFERENCE_RESERVATION, type ComputerUpdateAnswer, type ComputerVersion, type Bot, type ChatMessage, type CoreEvent, type EncryptionKeyChange, type EncryptionPublicJwk, type IdleUpdateAnswer, type LinkPermission, type LinkShare, type LinkWaiting, type RosterNode, type NodeView, type ProjectOverview, type QueuedLinkedCall, type QueuedMessage, type RuntimeStatus, type UpdateAnswer, type UpdateRelease } from '../../shared/contract'
 import type { LendingDeskCalls, LendingGrant } from '../../shared/contract'
 import { type Asking, AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
 import { cleanComputerName, namesInReach, sameComputer } from '../../shared/computer-name'
@@ -43,6 +43,9 @@ import { grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LIN
 import type {} from './lending-grant'
 import { LinkUnavailable, NodeLink, type BorrowedTaskCall, type LinkOptions } from './node-link'
 import { linkedQueued } from '../../shared/linked-timeout'
+import { LINKED_INFERENCE_ACTIVE, LINKED_INFERENCE_CANCEL, LINKED_INFERENCE_CHUNK_BYTES, LINKED_INFERENCE_MODELS, LINKED_INFERENCE_PULL,
+  LINKED_INFERENCE_RELEASE, LINKED_INFERENCE_REQUEST, LINKED_INFERENCE_RESPONSE_BYTES, LINKED_INFERENCE_START,
+  readLinkedInferenceGrant, readLinkedInferenceModels, type LinkedInferenceBinding, type LinkedInferenceGrant, type LinkedInferenceModels } from '../../shared/linked-inference'
 import { SEND_BACK_REVIEW, type ReviewSendBackReceipt } from '../../shared/review'
 import { readReviewFeedbackAnchor, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../../shared/review-feedback'
 import { projectScope } from './board'
@@ -1578,6 +1581,140 @@ export class Nodes extends Service {
     const result = await link.borrowTask(grant, method, args, signal)
     if (!available()) throw new LinkUnavailable('The lending computer is unavailable.')
     return result
+  }
+
+  linkedInferenceIdentity(nodeId: string): string | undefined {
+    const node = this.linked().find(each => each.id === nodeId)
+    const link = this.links.get(nodeId)
+    if (node?.encrypted === true && node.key !== undefined && node.permissionEnded == null && link?.open && link.encrypted) {
+      return thumbprintOf(node.key)
+    }
+  }
+
+  private async liveInference(nodeId: string, method: string, args: unknown[], identity?: string): Promise<unknown> {
+    const link = this.links.get(nodeId)
+    const revision = this.sharingRevisions.get(nodeId)
+    const available = () => {
+      const node = this.linked().find(each => each.id === nodeId)
+      return node?.encrypted === true && node.key !== undefined && node.permissionEnded == null
+        && (identity === undefined || thumbprintOf(node.key) === identity)
+        && this.links.get(nodeId) === link && this.sharingRevisions.get(nodeId) === revision && link?.open === true
+    }
+    if (link === undefined || !available()) throw new LinkUnavailable('The inference provider is unavailable.')
+    const result = await link.callLinkedInference(method, args)
+    if (!available()) throw new LinkUnavailable('The inference provider changed during the request.')
+    return result
+  }
+
+  async requestLinkedInference(nodeId: string, binding: LinkedInferenceBinding, identity?: string): Promise<LinkedInferenceGrant> {
+    const result = readLinkedInferenceGrant(await this.liveInference(nodeId, LINKED_INFERENCE_REQUEST, [binding], identity))
+    if (result === undefined) throw new Error('The inference provider returned an invalid reservation.')
+    return result
+  }
+
+  async linkedInferenceModels(nodeId: string, grant: string, binding: LinkedInferenceBinding, identity?: string): Promise<LinkedInferenceModels> {
+    const result = readLinkedInferenceModels(await this.liveInference(nodeId, LINKED_INFERENCE_MODELS, [grant, binding], identity))
+    if (result === undefined) throw new Error('The inference provider returned invalid model information.')
+    return result
+  }
+
+  async releaseLinkedInference(nodeId: string, grant: string, binding: LinkedInferenceBinding, identity?: string): Promise<boolean> {
+    return await this.liveInference(nodeId, LINKED_INFERENCE_RELEASE, [grant, binding], identity) === true
+  }
+
+  async linkedInferenceActive(nodeId: string, grant: string, binding: LinkedInferenceBinding, identity: string): Promise<boolean> {
+    return await this.liveInference(nodeId, LINKED_INFERENCE_ACTIVE, [grant, binding], identity) === true
+  }
+
+  /** Stream one reserved generation without retrying Start or queuing requests. */
+  async linkedInferenceChat(nodeId: string, grant: string, binding: LinkedInferenceBinding, body: string,
+    signal: AbortSignal, scope?: { identity: string; onUnavailable(): void }): Promise<Response> {
+    const unavailable = () => new Error('The linked inference response is unavailable.')
+    const cancelled = () => new DOMException('The linked inference request was cancelled.', 'AbortError')
+    if (signal.aborted) throw cancelled()
+    if (typeof body !== 'string' || Buffer.byteLength(body, 'utf8') > LOCAL_INFERENCE_RESERVATION.maxBodyBytes) throw unavailable()
+    const args = [grant, binding, randomUUID()]
+    let rejectOpening!: (error: Error) => void
+    const abortStart = new Promise<never>((_resolve, reject) => { rejectOpening = reject })
+    let stream: ReadableStreamDefaultController<Uint8Array> | undefined
+    let finished = false
+    let cancellation: Promise<boolean> | undefined
+    const sendCancel = () => this.liveInference(nodeId, LINKED_INFERENCE_CANCEL, args, scope?.identity).then(value => value === true, () => false)
+    const cancelUpstream = () => cancellation ??= sendCancel()
+    const finish = () => {
+      if (finished) return false
+      finished = true
+      signal.removeEventListener('abort', onAbort)
+      return true
+    }
+    const onAbort = () => {
+      if (!finish()) return
+      const failure = cancelled()
+      rejectOpening(failure)
+      stream?.error(failure)
+      void cancelUpstream()
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    const pending = this.liveInference(nodeId, LINKED_INFERENCE_START, [...args, body], scope?.identity)
+    try {
+      const result = objectOf(await Promise.race([pending, abortStart]))
+      if (signal.aborted) throw cancelled()
+      const { status, contentType } = result
+      const fields = Object.keys(result).length
+      if (status !== 200) {
+        if (fields !== 1 || typeof status !== 'number' || !Number.isInteger(status)
+          || !(status >= 400 && status <= 499 || status === 502)) throw unavailable()
+        finish()
+        return new Response(null, { status })
+      }
+      if (fields !== 2 || (contentType !== 'application/json' && contentType !== 'text/event-stream')) throw unavailable()
+
+      let received = 0
+      const responseBody = new ReadableStream<Uint8Array>({
+        start(controller) { stream = controller },
+        pull: async controller => {
+          try {
+            const message = objectOf(await this.liveInference(nodeId, LINKED_INFERENCE_PULL, args, scope?.identity))
+            if (finished) return
+            if (Object.keys(message).length !== 1) throw unavailable()
+            if (message.done === true) {
+              finish()
+              controller.close()
+              return
+            }
+            const { chunk } = message
+            if (typeof chunk !== 'string' || chunk.length === 0 || chunk.length > Math.ceil(LINKED_INFERENCE_CHUNK_BYTES / 3) * 4) {
+              throw unavailable()
+            }
+            const bytes = Buffer.from(chunk, 'base64')
+            received += bytes.length
+            if (bytes.length > LINKED_INFERENCE_CHUNK_BYTES || received > LINKED_INFERENCE_RESPONSE_BYTES
+              || bytes.toString('base64') !== chunk) throw unavailable()
+            controller.enqueue(bytes)
+          } catch {
+            if (!finish()) return
+            controller.error(unavailable())
+            void cancelUpstream()
+            scope?.onUnavailable()
+          }
+        },
+        cancel() {
+          if (finish()) void cancelUpstream()
+        },
+      }, { highWaterMark: 0 })
+      return new Response(responseBody, { status, headers: { 'Content-Type': contentType } })
+    } catch {
+      if (finish()) void cancelUpstream()
+      if (signal.aborted) {
+        // A failed Cancel can be retried if Start subsequently confirms the same turn.
+        void pending.then(async value => {
+          if (objectOf(value).status === 200 && !(await cancelUpstream())) await sendCancel()
+        }).catch(() => {}) // Silent: A rejected Start has no confirmed turn for the follow-up cancel.
+        throw cancelled()
+      }
+      scope?.onUnavailable()
+      throw unavailable()
+    }
   }
 
   /**

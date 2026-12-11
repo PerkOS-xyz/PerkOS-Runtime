@@ -7,13 +7,19 @@ export interface HandoverOperation {
   projectId: string
   counter: number
   receiptOnly?: true
+  placementGeneration?: string
 }
 
 export function handoverOperationId(projectId: string, taskId: string, owner: string, counter: number,
-  router: string, to: { ownerNode: string; agentId?: string }): string {
-  return createHash('sha256').update(JSON.stringify([
-    'router-handover-v1', projectId, taskId, owner, counter, router, to.ownerNode, to.agentId ?? null,
-  ])).digest('hex')
+  router: string, to: { ownerNode: string; agentId?: string }, placementGeneration?: string): string {
+  const identity = [projectId, taskId, owner, counter, router, to.ownerNode, to.agentId ?? null]
+  const data = placementGeneration === undefined ? ['router-handover-v1', ...identity]
+    : ['router-placement-v1', ...identity, placementGeneration]
+  return createHash('sha256').update(JSON.stringify(data)).digest('hex')
+}
+
+export function validPlacementGeneration(generation: unknown): generation is string {
+  return typeof generation === 'string' && /^task:[1-9]\d{0,15}:[\da-f-]{36}:[\da-f-]{36}$/.test(generation)
 }
 
 export function validHandoverCounter(counter: unknown): counter is number {
@@ -43,7 +49,8 @@ export class HandoverQueries {
       return typeof row?.taskId === 'string' && typeof row.from === 'string' && typeof row.to?.ownerNode === 'string'
         && (row.to.agentId === undefined || typeof row.to.agentId === 'string') && Number.isSafeInteger(row.deadline)
         && typeof row.operation?.id === 'string' && typeof row.operation.projectId === 'string'
-        && validHandoverCounter(row.operation.counter)
+        && validHandoverCounter(row.operation.counter) && (row.operation.placementGeneration === undefined
+          || validPlacementGeneration(row.operation.placementGeneration))
     })
   }
 

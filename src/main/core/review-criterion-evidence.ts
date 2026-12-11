@@ -11,11 +11,29 @@ import { field } from './json'
 import { checkEvidenceDigest } from './proof'
 import type { LogEntry } from '../../shared/logs'
 
-async function verifyPng(dataDir: string, sha: string): Promise<boolean> {
+const MAX_CAPTURE_BYTES = 8 * 1024 * 1024
+export const CAPTURE_UNAVAILABLE = 'This saved screenshot is unavailable.'
+
+function validCapture(bytes: Buffer, sha: string): boolean {
+  return bytes.length >= 24 && bytes.length <= MAX_CAPTURE_BYTES
+    && bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
+    && bytes.readUInt32BE(8) === 13 && bytes.readUInt32BE(12) === 0x49484452 // PNG's IHDR chunk.
+    && createHash('sha256').update(bytes).digest('hex') === sha
+}
+
+export function verifiedCaptureData(data: unknown, sha: string): string {
+  if (typeof data !== 'string' || data.length > Math.ceil(MAX_CAPTURE_BYTES / 3) * 4) throw new Error(CAPTURE_UNAVAILABLE)
+  const bytes = Buffer.from(data, 'base64')
+  if (!validCapture(bytes, sha)) throw new Error(CAPTURE_UNAVAILABLE)
+  return bytes.toString('base64')
+}
+
+export async function readVerifiedCapture(dataDir: string, sha: string): Promise<Buffer> {
+  if (!/^[a-f0-9]{64}$/.test(sha)) throw new Error(CAPTURE_UNAVAILABLE)
   const file = await open(join(dataDir, 'proof-images', sha + '.png'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
   try {
     const stat = await file.stat()
-    if (!stat.isFile() || stat.size < 24 || stat.size > 8 * 1024 * 1024) return false
+    if (!stat.isFile() || stat.size < 24 || stat.size > MAX_CAPTURE_BYTES) throw new Error(CAPTURE_UNAVAILABLE)
     const bytes = Buffer.alloc(stat.size + 1)
     let size = 0
     while (size < bytes.length) {
@@ -23,8 +41,9 @@ async function verifyPng(dataDir: string, sha: string): Promise<boolean> {
       if (bytesRead === 0) break
       size += bytesRead
     }
-    return size === stat.size && bytes.subarray(0, 8).toString('hex') === '89504e470d0a1a0a'
-      && createHash('sha256').update(bytes.subarray(0, size)).digest('hex') === sha
+    const png = bytes.subarray(0, size)
+    if (size !== stat.size || !validCapture(png, sha)) throw new Error(CAPTURE_UNAVAILABLE)
+    return png
   } finally { await file.close() }
 }
 
@@ -85,8 +104,9 @@ export async function verifiedReviewArtifact(ctx: Context, task: Task, artifact:
   if (task.worktree && (proof.tree === undefined || (task.reviewTree !== undefined && proof.tree !== task.reviewTree)
     || await reviewedTree(task.worktree) !== proof.tree)) return undefined
   if (artifact.kind === 'capture') {
-    if (proof.capture?.computer === owner && await verifyPng(ctx.db.dataDir, artifact.sha256)) return proof.label
-    return undefined
+    if (proof.capture?.computer !== owner) return undefined
+    await readVerifiedCapture(ctx.db.dataDir, artifact.sha256)
+    return proof.label
   }
   const journal = await ctx.get('log')?.query({
     eventPrefix: 'check.finished', projectId: task.projectId, taskId: task.id, attemptId: attempt.attemptId, limit: 200,

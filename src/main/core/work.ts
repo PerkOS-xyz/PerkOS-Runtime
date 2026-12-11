@@ -111,6 +111,7 @@ import { MAX_REVIEW_VALUE, MAX_VALUE, TASK_OWNERSHIP } from './oplog'
 import { applyBorrowedPatch, BorrowedCheckoutChanged, borrowedSeatId, isBorrowedSeat, type LendingBorrower } from '../plugins/lending/borrower'
 import type { LendingOutcome } from '../../shared/contract'
 import type { ErrorCode } from '../../shared/error-codes'
+import { LINKED_BUILD_ENDED, LINKED_BUILD_WAIT, type LinkedInferenceClient, type LinkedInferenceRun } from './linked-inference-client'
 
 export { builderCapacity }
 
@@ -666,6 +667,7 @@ export class Work extends Service {
   private publishedAssignments: RunAssignment[] = []
   private readonly loggedTrims = new Map<string, Promise<Set<string>>>()
   private readonly runs = new Map<string, Run>()
+  private linkedInference?: LinkedInferenceClient
   private readonly taskLeaseTimers = new Map<string, NodeJS.Timeout>()
   private readonly planning = new Map<string, { attempt: PlanningAttempt; agentId: string; controller: AbortController }>()
   private readonly deferred = new Set<string>()
@@ -3142,7 +3144,7 @@ export class Work extends Service {
       const canonical = realpathSync(folder)
       const projectCheckout = this.ctx.projects.readyFolder(task.projectId)
       if (!paths.slice(0, 2).includes(canonical) || projectCheckout?.common === undefined
-        || folderRepository(canonical)?.common !== projectCheckout.common) return false
+        || folderRepository(canonical, true)?.common !== projectCheckout.common) return false
       const [root, status] = await Promise.all([
         gitFresh(canonical, ['rev-parse', '--show-toplevel'], 3_000),
         gitFresh(canonical, ['status', '--porcelain=v2', '--branch', '--untracked-files=all', '--ignore-submodules=none'], 3_000),
@@ -3250,6 +3252,27 @@ export class Work extends Service {
       this.logStartRefused(taskId, error, by)
       throw error
     }
+  }
+
+  bindLinkedInference(client: LinkedInferenceClient): () => void {
+    this.linkedInference = client
+    return () => {
+      if (this.linkedInference === client) this.linkedInference = undefined
+    }
+  }
+
+  /** Start the task selected by the person on the desktop with its approved build reservation. */
+  startWithLinkedInference(taskId: string, projectId: string, selection: string): void {
+    const task = this.ctx.projects.task(taskId, projectId)
+    const client = this.linkedInference
+    if (task === undefined || task.projectId !== projectId
+      || this.runs.has(taskId) || client === undefined || this.ctx.get('engine') === undefined) {
+      throw new Error('Choose an available build task in this Desk.')
+    }
+    if (task.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
+    client.selectTask(task, selection)
+    if (task.linkedInference !== true) this.ctx.projects.record(taskId, { linkedInference: true })
+    this.start(taskId, { kind: 'person' })
   }
 
   /** The desktop assignment handler supplies a grant selected by the person at this window. */
@@ -3455,6 +3478,7 @@ export class Work extends Service {
     if (task === undefined) throw new Error('That task no longer exists.')
     if (current?.cloudRunIntent !== undefined || task.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
     if (!this.ctx.projects.owns(task)) throw new Error(`${task.ownerName ?? 'Another computer'} does this task. Start it there.`)
+    if (task.linkedInference && !this.linkedInference?.canRun(task)) throw new Error(LINKED_BUILD_WAIT)
     const checkout = this.ctx.projects.readyFolder(task.projectId)
     if (checkout === undefined) {
       const reason = this.ctx.projects.folderWait(task.projectId)
@@ -3527,6 +3551,7 @@ export class Work extends Service {
       const project = this.ctx.projects.project(task.projectId)
       const accessNotice = project && this.ctx.projects.localAssigneeAccessNotice(project, agent.runtime)
       if (project !== undefined && accessNotice !== undefined) {
+        if (task.linkedInference) throw new Error(accessNotice)
         const replacement = this.replaceIncompatibleBuilder(task, project, accessNotice, false)
         if (replacement === undefined) throw new Error(this.waitForAssignedAccess(task, accessNotice).waitNotice)
         task = replacement
@@ -8009,6 +8034,15 @@ export class Work extends Service {
         this.push(true)
       }
       if (githubBlocked) continue
+      if (task.linkedInference && !this.linkedInference?.canRun(task)) {
+        this.removeRun(id)
+        this.slotWaits.delete(id)
+        this.activity.forget(id)
+        this.ctx.projects.recordBuild(id, { status: 'Backlog', dispatchState: 'held', waitNotice: LINKED_BUILD_WAIT })
+        this.note()
+        this.push(true)
+        continue
+      }
       if (stage && stage.kind !== 'legacy') {
         try {
           const retryQueued = run.manual !== true && this.ctx.projects.project(task.projectId)?.autoRun === true
@@ -8031,7 +8065,8 @@ export class Work extends Service {
         continue
       }
       if (run.resumedAfterUpdate) nextHeld ??= run
-      const retryAt = Math.max(task.connectionRetry?.at ?? 0, (agent && this.ctx.get('runtimes')?.connectionRestUntil(agent.runtime)) ?? 0)
+      const retryAt = task.linkedInference ? 0
+        : Math.max(task.connectionRetry?.at ?? 0, (agent && this.ctx.get('runtimes')?.connectionRestUntil(agent.runtime)) ?? 0)
       if (retryAt > Date.now()) {
         nextConnectionTry = Math.min(nextConnectionTry, retryAt)
         continue
@@ -8042,7 +8077,7 @@ export class Work extends Service {
         this.slotWaits.delete(id)
         this.activity.forget(id)
         const project = this.ctx.projects.project(task.projectId)
-        const replacement = project && this.replaceIncompatibleBuilder(task, project, accessNotice, false)
+        const replacement = task.linkedInference || project === undefined ? undefined : this.replaceIncompatibleBuilder(task, project, accessNotice, false)
         if (replacement === undefined) this.waitForAssignedAccess(task, accessNotice)
         else {
           queueMicrotask(() => {
@@ -8203,6 +8238,8 @@ export class Work extends Service {
     let began = false
     let runtime: string | undefined
     let identity: RuntimeIdentity = { model: '' }
+    let linked: LinkedInferenceRun | undefined
+    const stopLinked = () => run.controller.abort(new Error(LINKED_BUILD_ENDED))
     const start = async (): Promise<void> => {
       run.state.state = 'working'
       this.refreshKeepAwake?.()
@@ -8280,7 +8317,28 @@ export class Work extends Service {
         return
       }
       journalRun.runtime = agent?.runtime ?? 'unknown'
-      const picked: PickedRuntime | undefined = agent === undefined ? undefined : await this.ctx.chats.pick(agent).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
+      let picked: PickedRuntime | undefined
+      if (task?.linkedInference) {
+        try {
+          if (agent === undefined || this.linkedInference === undefined) throw new Error(LINKED_BUILD_WAIT)
+          linked = await this.linkedInference.openForTask(task, agent.id, run.controller.signal)
+          linked.signal.addEventListener('abort', stopLinked, { once: true })
+          if (linked.signal.aborted) stopLinked()
+          linked.validate()
+          const status = await linked.runtime.status()
+          if (status.state !== 'ready') throw new Error(LINKED_BUILD_ENDED)
+          picked = { runtime: linked.runtime, status, model: linked.model }
+        } catch {
+          failed = true
+          const current = this.ctx.projects.task(task.id)
+          if (!run.lostOwnership && !this.gone() && current?.status === 'In progress' && current.attempt?.runId === attempt?.runId && this.ctx.projects.owns(current)) {
+            this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'held', waitNotice: LINKED_BUILD_WAIT })
+          }
+          return
+        }
+      } else if (agent !== undefined) {
+        picked = await this.ctx.chats.pick(agent).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
+      }
       if (this.gone() || run.lostOwnership || run.restart !== undefined) return
       const ready = picked !== undefined && !('error' in picked) ? picked : undefined
       if (agent && task && attempt && ready?.runtime.id === 'codex' && usesAutomaticCodexEffort(agent)) {
@@ -8303,7 +8361,7 @@ export class Work extends Service {
       if (agent !== undefined && picked !== undefined && attempt !== undefined && buildFolder !== undefined) {
         const prepared = buildFolder
         await this.inTaskStep(run.state.taskId, 'build', () =>
-          this.work(run, attempt, agent, picked, prepared, journalRun, update => { identity = update }, () => { failed = true }))
+          this.work(run, attempt, agent, picked, prepared, journalRun, update => { identity = update }, () => { failed = true }, linked))
       } else { failed = true }
     }
     void start().catch(error => {
@@ -8311,6 +8369,8 @@ export class Work extends Service {
       this.ctx.get('log')?.error('work.step', 'work.ts startRun', error, logFields)
     }).finally(() => {
       clearInterval(orderTimer)
+      linked?.signal.removeEventListener('abort', stopLinked)
+      linked?.close()
       if (review === undefined && began) {
         journalRun.finish(run.controller.signal, failed)
         if (task && this.ctx.get('log')) this.ctx.projects.recordWorkDuration(task.id, Math.round(performance.now() - runStarted))
@@ -8457,14 +8517,15 @@ export class Work extends Service {
   private async prepareBuild(task: Task, run: Run): Promise<BuildFolder | undefined> {
     const { id, projectId } = task
     const { signal } = run.controller
-    const folder = this.ctx.projects.project(projectId)?.folder
+    const selectedFolder = this.ctx.projects.project(projectId)?.folder
     const projectCheckout = this.ctx.projects.readyFolder(projectId)
+    const folder = projectCheckout?.path
     const current = (): Task | undefined => {
       const latest = this.ctx.projects.task(id)
       if (!this.gone() && run.restart === undefined && this.runs.get(id) === run && latest && this.ctx.projects.owns(latest)
         && (this.ctx.projects.taskStage(latest).seat?.agentId ?? latest.agentId) === run.state.agentId
         && latest.status === task.status && latest.dispatchState === task.dispatchState
-        && this.ctx.projects.project(projectId)?.folder === folder) return latest
+        && this.ctx.projects.project(projectId)?.folder === selectedFolder) return latest
     }
     const refuse = (reason: string): undefined => {
       if (!current() || signal.aborted) return
@@ -8834,7 +8895,7 @@ export class Work extends Service {
     })
   }
 
-  private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, { path, worktree, mainCommit, commitSecretLocations }: BuildFolder, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void): Promise<void> {
+  private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, { path, worktree, mainCommit, commitSecretLocations }: BuildFolder, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void, linked?: LinkedInferenceRun): Promise<void> {
     const { taskId } = run.state
     const task = this.ctx.projects.task(taskId)
     const project = task === undefined ? undefined : this.ctx.projects.project(task.projectId)
@@ -8850,10 +8911,11 @@ export class Work extends Service {
     const sanitizer = knowledgeSanitizer(routeClass, project.sanitizeKnowledge)
     let seatTools: SeatTools | undefined
     try {
+      linked?.validate()
       const projectOnlyKnowledge = task.projectOnlyKnowledge
       const checkout = this.ctx.projects.readyFolder(project.id)
       if (checkout === undefined || (worktree === undefined ? checkout.path !== path || checkout.common !== undefined
-        : folderRepository(worktree)?.common !== checkout.common || checkout.common === undefined)) {
+        : folderRepository(worktree, true)?.common !== checkout.common || checkout.common === undefined)) {
         this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: null, waitNotice: this.ctx.projects.folderWait(project.id) })
         return
       }
@@ -8907,10 +8969,10 @@ export class Work extends Service {
       workspace.media = media
       if (this.gone()) return
       run.controller.signal.throwIfAborted()
-      const canSplit = worktree !== undefined && task.splitFrom === undefined && task.sizeRepair === undefined && !this.ctx.get('coordinator')?.isSplitPart(task)
+      const canSplit = linked === undefined && worktree !== undefined && task.splitFrom === undefined && task.sizeRepair === undefined && !this.ctx.get('coordinator')?.isSplitPart(task)
       const latestCheckout = this.ctx.projects.readyFolder(project.id)
       if (latestCheckout?.path !== checkout.path || latestCheckout.common !== checkout.common
-        || (worktree !== undefined && folderRepository(worktree)?.common !== checkout.common)) {
+        || (worktree !== undefined && folderRepository(worktree, true)?.common !== checkout.common)) {
         this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: null, waitNotice: this.ctx.projects.folderWait(project.id) })
         return
       }
@@ -8923,13 +8985,14 @@ export class Work extends Service {
       const privacyKey = policy?.sessionKey
       const omissions = privacyOmissions(routeClass, folder)
       const canRead = privacyKey === undefined ? undefined : omissions.track(policy)
-      run.chatId = workspace.chatId = buildChatId(taskId, projectOnlyKnowledge, privacyKey === undefined ? undefined : `${project.orgId}-${privacyKey}`)
+      const sessionScope = linked === undefined ? (privacyKey === undefined ? undefined : `${project.orgId}-${privacyKey}`) : `linked-${attempt.runId}`
+      run.chatId = workspace.chatId = buildChatId(taskId, projectOnlyKnowledge, sessionScope)
       const sources: NonNullable<RunWorkspace['knowledgeSources']>['sections'] = { Knowledge: [], 'Project rules': [] }
       workspace.knowledgeSources = { runId: attempt.runId, sections: sources }
       const knowledge = vault?.relevant(`${task.name}\n${task.prompt}`, project.id, undefined, projectOnlyKnowledge, canRead, sanitizer, sources.Knowledge)
       const rules = vault?.rules(project.id, canRead, sanitizer, sources['Project rules'])
       // A last attempt can quote knowledge from a turn that ran before the opt-in.
-      const contextTask = sanitizer === undefined ? promptTask : { ...promptTask, result: undefined }
+      const contextTask = sanitizer === undefined && linked === undefined ? promptTask : { ...promptTask, result: undefined }
       const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: contextTask, agent, reviewBudget, knowledge, rules, shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
       workspace.privacyNotice = omissions.notice()
       const fileInstruction = sanitizer?.fileInstruction()
@@ -8999,6 +9062,7 @@ export class Work extends Service {
         if ('error' in outcome) throw outcome.error
         answer = outcome.answer
       } catch (error) {
+        if (linked !== undefined) throw error
         if (deadline.kind !== undefined && !stop.aborted) {
           const timeout: Error = deadline.signal.reason
           this.retryBuildAfterFailure(run, attempt, agent, picked, deadline.kind, timeout.message)
@@ -9044,6 +9108,7 @@ export class Work extends Service {
       if (this.gone() || run.restart !== undefined) return
       if (refusedEdit) {
         run.controller.signal.throwIfAborted()
+        if (linked !== undefined) throw new Error('The linked builder could not edit the files with its current permissions.')
         const current = this.ctx.projects.task(taskId)
         if (current?.status !== 'In progress' || current.attempt?.runId !== attempt.runId || current.agentId !== agent.id || !this.ctx.projects.owns(current)) return
         const retries = current.editRetries ?? 0
@@ -9080,6 +9145,7 @@ export class Work extends Service {
       }
       if (denied && !ran && neededProof.length === 0) {
         if (run.controller.signal.aborted) throw new Error('Stopped.')
+        if (linked !== undefined) throw new Error('Review the command permissions before restarting the linked build.')
         const current = this.ctx.projects.task(taskId)
         if (current?.status === 'In progress' && current.attempt?.runId === attempt.runId && this.ctx.projects.owns(current)) {
           await this.retryWithoutCommands(current, agent, project, run.controller.signal, attempt.runId)
@@ -9125,7 +9191,8 @@ export class Work extends Service {
           } else {
             const { added } = request
             const decision = tests ? { needed: true, reason: 'Each test imports a file in scope or changed by the task.' }
-              : await this.checkBuilderScope(scopeTask, worktree, added, answer, run.controller.signal)
+              : linked !== undefined ? { needed: false, reason: 'Review and approve the allowed files before restarting the linked build.' }
+                : await this.checkBuilderScope(scopeTask, worktree, added, answer, run.controller.signal)
             if (this.gone()) return
             run.controller.signal.throwIfAborted()
             tree = await reviewedTree(worktree)
@@ -9256,6 +9323,7 @@ export class Work extends Service {
       const declaredFiles = submitting.files
       const delivery = worktree === undefined && declaredFiles?.length
         ? await captureDeliveryFiles(folder, declaredFiles, run.controller.signal, { dataDir: this.dataDir, taskId, runId: attempt.runId }) : undefined
+      if (linked !== undefined) await linked.confirm()
       if (this.gone() || run.restart !== undefined) return
       run.controller.signal.throwIfAborted()
       const ready = this.ctx.projects.task(taskId)
@@ -9272,6 +9340,7 @@ export class Work extends Service {
       }))
       const personNotice = project.review !== 'reviewer' ? blockedProofNotice(blockedProof) : undefined
       const notice = sizeNotice ?? personNotice
+      linked?.validate()
       const reviewed = this.ctx.projects.recordBuild(taskId, {
         status: 'Review', result: answer.trim(), mergeCheckReuse: null, editRetries: null, blockedProof: blockedProof.length ? blockedProof : null, error: null, dispatchState: null, failures: null,
         ...(ready.feedbackBy === 'sparky' && ready.feedback?.startsWith(RESULT_MISMATCH) ? { feedback: null, feedbackBy: null } : {}),
@@ -9303,8 +9372,16 @@ export class Work extends Service {
         return
       }
       if (run.connectionFailure !== undefined && !stopped) return
+      if (stopped && run.pausedForUpdate) return
+      if (linked !== undefined) {
+        if (now.status === 'In progress' && now.attempt?.runId === attempt.runId) {
+          const reason = stopped && !linked.signal.aborted ? this.braking ?? 'Stopped before it was done.'
+            : linked.signal.aborted ? LINKED_BUILD_ENDED : error instanceof Error ? error.message : String(error)
+          this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'held', error: reason, waitNotice: LINKED_BUILD_WAIT })
+        }
+        return
+      }
       if (stopped) {
-        if (run.pausedForUpdate) return
         this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'held', error: this.braking ?? 'Stopped before it was done.' })
         return
       }
@@ -9798,9 +9875,16 @@ export class Work extends Service {
         onTool: tool => { recordSources(); showTool(tool) },
         onCommand: outcome => {
           deadline?.output()
-          if (outcome === 'ran') command(outcome)
+          if (outcome === 'ran') {
+            recordSources()
+            command(outcome)
+          }
         },
-        onApproval: approval => { if (!signal.aborted) deadline?.approval(approval) },
+        onApproval: approval => {
+          if (signal.aborted) return
+          if (approval.state === 'asking') recordSources()
+          deadline?.approval(approval)
+        },
         onUsage: (route, promptTokens, output, cached) => {
           if (signal.aborted) return
           recordSources()
@@ -9824,10 +9908,14 @@ export class Work extends Service {
           throw new Error('The planner attempted to use a tool. Start planning again.')
         }
       }
-      if (chunk.type === 'approval') deadline?.approval(chunk.approval)
+      if (chunk.type === 'approval') {
+        if (chunk.approval.state === 'asking') recordSources()
+        deadline?.approval(chunk.approval)
+      }
       if (chunk.type === 'status' && chunk.text !== '') deadline?.output()
       if (chunk.type === 'identity') observe(chunk.identity)
       if (chunk.type === 'command') {
+        if (chunk.outcome === 'ran') recordSources()
         deadline?.output()
         if (chunk.outcome === 'denied' && picked.runtime.reportsCommandDenials) {
           const command = field(chunk.input, 'command')

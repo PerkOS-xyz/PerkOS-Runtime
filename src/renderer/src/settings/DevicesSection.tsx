@@ -1,7 +1,7 @@
 import { NodeFingerprint } from '../nodes/NodeFingerprint'
 import { encryptionLine } from '../nodes/nodeLine'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { LENDING_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LendingAudit, type LendingGrantDraft, type LendingGrantView, type LendingReconciliation, type LendingRequestView, type LendingSeatView, type RemoteStatus } from '../../../shared/contract'
 import { ROUTE_CLASS_LABELS } from '../../../shared/model-choice'
 import { ConnectAgent } from './ConnectAgent'
@@ -9,6 +9,8 @@ import { InviteComputer } from './InviteComputer'
 import { usePairingQr } from './usePairingQr'
 import { LinkPermissionRow } from './LinkPermissionRow'
 import { useOnDevice } from '../remote/device'
+import { MAX_RATE_LENGTH } from './inference-estimate'
+import { estimateLendingCost } from './lending-estimate'
 
 function ago(at: number | undefined): string {
   if (at === undefined) return 'never connected'
@@ -84,6 +86,37 @@ const COPY_COMPARISON_LABEL: Record<LendingReconciliation['state'], string> = {
   invalid: 'The file could not be verified for this lending grant.',
 }
 
+function LendingCostEstimate({ result }: { result: LendingReconciliation }) {
+  const [currency, setCurrency] = useState('')
+  const [tokenRate, setTokenRate] = useState('')
+  const [minuteRate, setMinuteRate] = useState('')
+  const [otherCosts, setOtherCosts] = useState('')
+  const estimate = estimateLendingCost(result, currency, tokenRate, minuteRate, otherCosts)
+  const entered = [currency, tokenRate, minuteRate].every(value => value.trim() !== '')
+
+  return <fieldset className="field">
+    <legend>Estimated operating cost</legend>
+    <label className="field">Currency code
+      <input value={currency} onChange={event => setCurrency(event.target.value)} maxLength={3} spellCheck={false} />
+    </label>
+    <label className="field">Cost per million total tokens
+      <input inputMode="decimal" value={tokenRate} onChange={event => setTokenRate(event.target.value)} maxLength={MAX_RATE_LENGTH} />
+    </label>
+    <label className="field">Cost per minute of execution
+      <input inputMode="decimal" value={minuteRate} onChange={event => setMinuteRate(event.target.value)} maxLength={MAX_RATE_LENGTH} />
+    </label>
+    <label className="field">Other measured costs (optional)
+      <input inputMode="decimal" value={otherCosts} onChange={event => setOtherCosts(event.target.value)} maxLength={MAX_RATE_LENGTH} />
+    </label>
+    <p className="hint">Include supervision, incidents or waiting when you have measured those costs.</p>
+    {estimate === undefined && entered && <p className="hint">Enter a supported currency code and nonnegative amounts. Use a decimal point and up to six decimal places.</p>}
+    {estimate !== undefined && <dl aria-live="polite">
+      <dt>Total estimated cost</dt><dd>{estimate.total}</dd>
+      {estimate.perAcceptedTask !== undefined && <><dt>Estimated cost per accepted delivery</dt><dd>{estimate.perAcceptedTask}</dd></>}
+    </dl>}
+  </fieldset>
+}
+
 function LendingCopyComparison({ result }: { result: LendingReconciliation }) {
   return <section aria-label="Lending audit comparison">
     <p role="status">{COPY_COMPARISON_LABEL[result.state]}</p>
@@ -93,12 +126,15 @@ function LendingCopyComparison({ result }: { result: LendingReconciliation }) {
       <dt>Divergent claims</dt><dd>{result.divergentClaims}</dd>
       <dt>Agreed usage</dt><dd>{result.observedUsage.tasks} accepted tasks · {formatLendingCount(result.observedUsage.tokens)} tokens · {formatLendingCount(result.observedUsage.minutes)} min</dd>
     </dl>}
+    {result.state === 'matched' && (result.metering === 'agreed' ? <LendingCostEstimate result={result} />
+      : <p className="hint">{result.metering === 'different' ? 'The signed meters and receipt totals disagree.' : 'The signed metered totals could not be verified.'} Cost estimate unavailable.</p>)}
   </section>
 }
 
 function GrantAudit({ grantId }: { grantId: string }) {
   const [audit, setAudit] = useState<LendingAudit>()
-  const [comparison, setComparison] = useState<LendingReconciliation>()
+  const [comparison, setComparison] = useState<{ revision: number; result: LendingReconciliation }>()
+  const comparisonRevision = useRef(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
   const remote = window.perkos.remote
@@ -120,10 +156,12 @@ function GrantAudit({ grantId }: { grantId: string }) {
     <button type="button" className="ghost" disabled={busy} onClick={() => { void load() }}>Refresh trail</button>
     <button type="button" className="ghost" disabled={busy} onClick={() => { void run(() => remote.exportLendingAudit(grantId)) }}>Export trail</button>
     <button type="button" className="ghost" disabled={busy} onClick={() => { void run(async () => {
+      const revision = ++comparisonRevision.current
+      setComparison(undefined)
       const result = await remote.reconcileLendingAudit(grantId)
-      if (result !== null) setComparison(result)
+      if (result !== null && revision === comparisonRevision.current) setComparison({ revision, result })
     }) }}>Compare audit file</button>
-    {comparison && <LendingCopyComparison result={comparison} />}
+    {comparison && <LendingCopyComparison key={comparison.revision} result={comparison.result} />}
     {error !== undefined && <p className="error-line" role="alert">{error}</p>}
   </details>
 }

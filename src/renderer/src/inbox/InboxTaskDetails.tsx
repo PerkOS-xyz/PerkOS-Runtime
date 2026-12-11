@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSy
 import type { NodeView } from '../../../shared/contract'
 import type { BoardStore } from '../work/activity-store'
 import { FolderDeliveryCopy } from '../work/FolderDeliveryCopy'
+import { ReviewCriterionEvidence } from '../work/ReviewCriterionEvidence'
 
 export function InboxTaskDetails({ boards, target, node, onBack }: {
   boards: BoardStore
@@ -39,6 +40,7 @@ export function InboxTaskDetails({ boards, target, node, onBack }: {
           <p className="inbox-copy">{task.prompt}</p>
           {task.acceptance && <><h3>Acceptance criteria</h3><p className="inbox-copy">{task.acceptance}</p></>}
           {task.result && <><h3>Result</h3><p className="inbox-copy">{task.result}</p></>}
+          <ReviewCriterionEvidence task={task} editable={false} linked />
           {task.folderDeliveries?.slice().reverse().map(delivery => <details key={delivery.runId}>
             <summary>Files at hand-in · Attempt {delivery.attempt}</summary>
             <ul>{delivery.files.map(file => <li key={file.path}>
