@@ -3142,7 +3142,7 @@ export class Work extends Service {
       const canonical = realpathSync(folder)
       const projectCheckout = this.ctx.projects.readyFolder(task.projectId)
       if (!paths.slice(0, 2).includes(canonical) || projectCheckout?.common === undefined
-        || folderRepository(canonical)?.common !== projectCheckout.common) return false
+        || folderRepository(canonical, true)?.common !== projectCheckout.common) return false
       const [root, status] = await Promise.all([
         gitFresh(canonical, ['rev-parse', '--show-toplevel'], 3_000),
         gitFresh(canonical, ['status', '--porcelain=v2', '--branch', '--untracked-files=all', '--ignore-submodules=none'], 3_000),
@@ -8453,14 +8453,15 @@ export class Work extends Service {
   private async prepareBuild(task: Task, run: Run): Promise<BuildFolder | undefined> {
     const { id, projectId } = task
     const { signal } = run.controller
-    const folder = this.ctx.projects.project(projectId)?.folder
+    const selectedFolder = this.ctx.projects.project(projectId)?.folder
     const projectCheckout = this.ctx.projects.readyFolder(projectId)
+    const folder = projectCheckout?.path
     const current = (): Task | undefined => {
       const latest = this.ctx.projects.task(id)
       if (!this.gone() && run.restart === undefined && this.runs.get(id) === run && latest && this.ctx.projects.owns(latest)
         && (this.ctx.projects.taskStage(latest).seat?.agentId ?? latest.agentId) === run.state.agentId
         && latest.status === task.status && latest.dispatchState === task.dispatchState
-        && this.ctx.projects.project(projectId)?.folder === folder) return latest
+        && this.ctx.projects.project(projectId)?.folder === selectedFolder) return latest
     }
     const refuse = (reason: string): undefined => {
       if (!current() || signal.aborted) return
@@ -8849,7 +8850,7 @@ export class Work extends Service {
       const projectOnlyKnowledge = task.projectOnlyKnowledge
       const checkout = this.ctx.projects.readyFolder(project.id)
       if (checkout === undefined || (worktree === undefined ? checkout.path !== path || checkout.common !== undefined
-        : folderRepository(worktree)?.common !== checkout.common || checkout.common === undefined)) {
+        : folderRepository(worktree, true)?.common !== checkout.common || checkout.common === undefined)) {
         this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: null, waitNotice: this.ctx.projects.folderWait(project.id) })
         return
       }
@@ -8906,7 +8907,7 @@ export class Work extends Service {
       const canSplit = worktree !== undefined && task.splitFrom === undefined && task.sizeRepair === undefined && !this.ctx.get('coordinator')?.isSplitPart(task)
       const latestCheckout = this.ctx.projects.readyFolder(project.id)
       if (latestCheckout?.path !== checkout.path || latestCheckout.common !== checkout.common
-        || (worktree !== undefined && folderRepository(worktree)?.common !== checkout.common)) {
+        || (worktree !== undefined && folderRepository(worktree, true)?.common !== checkout.common)) {
         this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: null, waitNotice: this.ctx.projects.folderWait(project.id) })
         return
       }

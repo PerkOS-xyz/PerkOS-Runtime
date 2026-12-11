@@ -1867,9 +1867,11 @@ export class Projects extends Service {
     const self = this.ctx.nodes.self().id
     const host = this.plainFolderHost(id)
     if (plainFolderReason(host, self) !== undefined) return
-    const origin = folderRepository(folder)?.origin
-    if (origin !== undefined) this.ctx.oplog.write(projectScope(id), PROJECT, id, { folderOrigin: origin })
-    else if (host === undefined && plainFolderPath(folder) !== undefined) this.ctx.oplog.write(projectScope(id), PROJECT, id, { plainFolderHost: self })
+    const repository = folderRepository(folder, true)
+    if (repository?.origin !== undefined) this.ctx.oplog.write(projectScope(id), PROJECT, id, { folderOrigin: repository.origin })
+    else if (host === undefined && (repository !== undefined || plainFolderPath(folder) !== undefined)) {
+      this.ctx.oplog.write(projectScope(id), PROJECT, id, { plainFolderHost: self })
+    }
   }
 
   readyFolder(id: string, expected?: string): { path: string; common?: string } | undefined {
@@ -1881,6 +1883,8 @@ export class Projects extends Service {
       if (this.plainFolderHost(id) !== this.ctx.nodes.self().id) return
       const local = plainFolderPath(path)
       if (local !== undefined) return { path: local }
+      const checkout = folderRepository(path, true)
+      if (checkout !== undefined && checkout.origin === undefined) return { path: checkout.path, common: checkout.common }
       return
     }
     const repository = folderRepository(path)
