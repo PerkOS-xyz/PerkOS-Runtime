@@ -13,13 +13,13 @@ import { businessScope } from '../src/shared/knowledge-privacy'
 import { createApi } from '../src/main/api'
 import type { Account } from '../src/main/core/account'
 import { Bots } from '../src/main/core/bots'
-import { reserveKernelCloudTransfer } from '../src/main/core/kernel-cloud-reservation'
+import * as CloudReservation from '../src/main/core/kernel-cloud-reservation'
 import { KernelExecution } from '../src/main/core/kernel-execution'
 import { Knowledge } from '../src/main/core/knowledge'
 import { KNOWLEDGE_PRIVACY_FILE, saveKnowledgePrivacy } from '../src/main/core/knowledge-privacy'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
-import { writeJson } from '../src/main/core/store'
+import { readJson, writeJson } from '../src/main/core/store'
 import { sharedData } from './shared-data'
 
 const kernelModule = process.env.PERKOS_TEST_KERNEL_MODULE
@@ -219,7 +219,77 @@ it('records an explicit local Cloud intent and revalidates its scope and authori
   }
 })
 
+it('records separate Cloud consent and reconciles an uncertain reservation without saving the permit', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-cloud-journal-'))
+  let ctx = await boot(dir)
+  const certificate = disposableCertificate(dir).certificate
+  const account: AccountView = { chain: 'evm', wallet: '0x' + '2'.repeat(40), signedInAt: 1 }
+  type Plan = Parameters<typeof CloudReservation.reserveKernelCloudTransfer>[0]
+  const permit = 'pt_' + randomBytes(16).toString('hex') + '_' + randomBytes(32).toString('base64url')
+  const endpoint = { origin: 'https://127.0.0.1:2', certificate }
+  const connector = { destination: endpoint, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
+    ({ intent, token: permit, expiresAt: new Date(Date.now() + 60_000).toISOString() })) }
+  const reserve = vi.spyOn(CloudReservation, 'reserveKernelCloudTransfer')
+    .mockRejectedValueOnce(new Error('The Kernel did not confirm transfers.destination.receive.'))
+    .mockImplementation(async ({ intent }) => ({ state: 'pending-import', intentKey: intent.intentKey,
+      sourceReceiptId: 'source_receipt', receiptId: 'destination_receipt', recordedAt: new Date().toISOString() }))
+  const confirm = vi.fn(async () => true)
+  async function load() {
+    ctx.provide('account')
+    ctx.set('account', { get: () => account } as unknown as Account)
+    await ctx.plugin(Knowledge, { dir: join(dir, 'knowledge') })
+    await ctx.plugin(KernelExecution, { dataDir: dir, cloudReservation: connector })
+  }
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cloud journal fixture' })
+    writeJson(join(dir, 'kernel-execution.json'), {
+      ...target, runtimeProjectId: project.id, runtimeOrgId: project.orgId, principalId: actor.principalId,
+      configurationRef: 'fixture', origin: 'https://127.0.0.1:1', certificate, token,
+      cloudTransferPreview: { ...target, authority: { authorityId: 'cloud_kernel', authorityEpoch: 2 }, account },
+    })
+    await load()
+    const preview = ctx.kernelExecution.previewCloudTransfer(project.id)
+    const path = join(dir, 'kernel-cloud-reservations', preview.key + '.json')
+    const start = () => ctx.kernelExecution.reserveCloudTransfer(project.id, preview.revision, confirm)
+    await expect(start()).rejects.toThrow('Record the Cloud transfer intent')
+    await ctx.kernelExecution.confirmCloudTransferPreview(project.id, preview.revision, async () => true)
+    expect(connector.requestGrant).not.toHaveBeenCalled()
+    expect(reserve).not.toHaveBeenCalled()
+    confirm.mockResolvedValueOnce(false)
+    await expect(start()).resolves.toBeNull()
+    expect(existsSync(path)).toBe(false)
+    expect(connector.requestGrant).not.toHaveBeenCalled()
+    const first = start()
+    const duplicate = start()
+    for (const outcome of await Promise.allSettled([first, duplicate])) {
+      expect(outcome).toMatchObject({ status: 'rejected', reason: { message: expect.stringContaining('did not confirm') } })
+    }
+    expect(connector.requestGrant).toHaveBeenCalledTimes(1)
+    expect(reserve).toHaveBeenCalledTimes(1)
+    expect(readFileSync(path, 'utf8')).not.toContain(permit)
+    expect(readJson(path, null)).toMatchObject({ intentKey: preview.key, state: 'request-started' })
+    expect(ctx.kernelExecution.previewCloudTransfer(project.id).receipt?.state).toBe('recorded-locally')
+    await ctx.fiber.dispose()
+    ctx = await boot(dir)
+    await load()
+    endpoint.origin = 'https://127.0.0.1:3'
+    await expect(start()).rejects.toThrow('different binding')
+    endpoint.origin = 'https://127.0.0.1:2'
+    const recovered = await start()
+    expect(recovered).toMatchObject({ intentKey: preview.key, state: 'pending-import', receiptId: 'destination_receipt' })
+    await expect(start()).resolves.toEqual(recovered)
+    expect(reserve).toHaveBeenCalledTimes(2)
+    expect(connector.requestGrant).toHaveBeenCalledTimes(2)
+    expect(readFileSync(path, 'utf8')).not.toContain(permit)
+  } finally {
+    reserve.mockRestore()
+    await ctx.fiber.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 it.skipIf(kernelModule === undefined)('reserves the exact destination across two TLS Kernel hosts and safely replays the receipt', async () => {
+  const { reserveKernelCloudTransfer } = CloudReservation
   const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-kernel-reserve-'))
   const { startKernelServer } = await import(pathToFileURL(kernelModule!).href) as {
     startKernelServer(config: unknown): Promise<{ address: { port: number }; close(): Promise<void> }>
