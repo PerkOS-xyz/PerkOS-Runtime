@@ -1,0 +1,37 @@
+name: Lending on Linux
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/lending-linux.yml'
+      - 'src/main/core/lending-grant.ts'
+      - 'src/main/core/work.ts'
+      - 'src/main/plugins/lending/**'
+      - 'src/main/remote.ts'
+      - 'tests/lending*.test.ts'
+
+permissions:
+  contents: read
+
+jobs:
+  lending-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - run: npm ci --include=dev --no-audit --no-fund
+      - name: Check Docker resource support
+        run: |
+          docker --host unix:///var/run/docker.sock info --format '{{json .}}' |
+            jq -e '.OSType == "linux" and .MemoryLimit and .SwapLimit and .CpuCfsPeriod and .CpuCfsQuota and .PidsLimit'
+      - name: Verify sandbox isolation and cleanup
+        run: npm test -- --reporter=verbose tests/lending-sandbox.test.ts
+      - name: Revoke an active Lending contract
+        env:
+          PERKOS_LENDING_REAL_DOCKER: '1'
+        run: npm test -- --reporter=verbose tests/lending-live-audit-pilot.test.ts
