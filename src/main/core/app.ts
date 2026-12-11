@@ -59,6 +59,7 @@ import { Stats, type StatsWorker } from './stats'
 import { Plans } from './plan'
 import { Roster } from './roster'
 import { Account } from './account'
+import { createCloudBrowserApproval, type CloudBrowserApproval } from './kernel-cloud-browser-approval'
 import { Log } from './log'
 import { journalPerformance } from './perf'
 import type { ListenerMailProvider } from './listener-mail'
@@ -69,15 +70,18 @@ import { watchOutsideWaits } from './outside-waits'
 import { recoverUpdate } from './update-restore'
 import { BEAT_MS, beatRun, endRun, startRun } from './run-marker'
 
+type CloudGrantIssuer = Parameters<typeof createCloudReservationGrantClient>[0]
+
 export interface CoreOptions {
   statsWorker?: StatsWorker
   /** Supplied by a compatible provider with pre-provisioned inbox credentials. */
   mailProvider?: ListenerMailProvider
   /** A desktop host supplies its enrolled transport and its separate source of human approval. */
-  cloudReservationEnrollment?: {
-    issuer: Parameters<typeof createCloudReservationGrantClient>[0]
-    destinationCertificate: string
-  }
+  cloudReservationEnrollment?: { destinationCertificate: string } & (
+    | { issuer: CloudGrantIssuer; browserApproval?: never }
+    | { issuer: Omit<Extract<CloudGrantIssuer, { mode: 'approval-handle' }>, 'mode' | 'resolveApprovalHandle'>
+      browserApproval: CloudBrowserApproval }
+  )
   /** Folder for bots, chats and settings. */
   dataDir: string
   /** The standalone server has no local window for desktop-only decisions. */
@@ -188,7 +192,15 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   const enrollment = options.headless ? undefined : options.cloudReservationEnrollment
   if (enrollment) {
     try {
-      const { issuer, destinationCertificate } = enrollment
+      const { destinationCertificate } = enrollment
+      let issuer: CloudGrantIssuer
+      if (enrollment.browserApproval === undefined) {
+        issuer = enrollment.issuer
+      } else {
+        if (!options.openUrl) throw new Error('Cloud browser approval requires a desktop browser.')
+        issuer = { ...enrollment.issuer, mode: 'approval-handle',
+          resolveApprovalHandle: createCloudBrowserApproval(enrollment.browserApproval, enrollment.issuer.enrollment.bindingId, options.openUrl) }
+      }
       cloudReservation = {
         destination: { origin: issuer.enrollment.destinationOrigin, certificate: new X509Certificate(destinationCertificate).toString() },
         requestGrant: createCloudReservationGrantClient(issuer),
