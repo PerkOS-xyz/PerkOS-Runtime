@@ -94,6 +94,7 @@ export function findOllama(env: NodeJS.ProcessEnv = process.env, platform: NodeJ
 }
 
 class OllamaRuntime implements BotRuntime {
+  readonly boundedChat = true
   readonly id = 'ollama'
   readonly chatOnly = true
   private pull: { percent?: number; label: string } | undefined
@@ -285,18 +286,22 @@ class OllamaRuntime implements BotRuntime {
       ...request.messages.map(message => ({ role: message.role, content: message.content })),
     ]
     const { window: numCtx } = await this.detailsOf(request.model).result
+    if (request.maxOutputTokens !== undefined && this.modelClass(request.model) !== 'local') {
+      throw new Error('A bounded reply requires an on-device model.')
+    }
     // UTF-8 bytes are a conservative token bound for byte-fallback tokenizers.
     // Include message framing, template overhead and room for the answer.
     // Never discard history to make a request fit.
     const promptBound = messages.reduce((total, message) => total + Buffer.byteLength(message.content, 'utf8') + 32, 256)
-    if (promptBound + 1024 > numCtx) {
+    if (promptBound + (request.maxOutputTokens ?? 1024) > numCtx) {
       throw new PromptContextSizeError(request.model, numCtx)
     }
     this.log(`Ollama chat model=${request.model} num_ctx=${numCtx}`)
     const response = await fetch(`${this.baseUrl}/api/chat`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ model: request.model, messages, stream: true, think: false, options: { num_ctx: numCtx } }),
+      body: JSON.stringify({ model: request.model, messages, stream: true, think: false,
+        options: { num_ctx: numCtx, ...(request.maxOutputTokens === undefined ? {} : { num_predict: request.maxOutputTokens }) } }),
       redirect: this.loopback ? 'error' : 'follow',
       signal: request.signal,
     }).catch((error: unknown) => {

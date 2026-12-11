@@ -292,7 +292,7 @@ it('pins the wrapping Actions first in the narrow body and keeps its buttons in 
   expect(actions.className).toBe('task-dialog-actions')
   expect(actions.querySelector('#' + actions.getAttribute('aria-labelledby')).textContent).toBe('Actions')
   const buttons = [...actions.querySelectorAll('button')]
-  expect(buttons.map(button => button.textContent)).toEqual(['Approve', 'Review again', 'Send back'])
+  expect(buttons.map(button => button.textContent)).toEqual(['Approve', 'Review again', 'Add review comment', 'Send back'])
   for (const button of buttons) {
     expect(button.tabIndex).toBe(0)
     expect(button.disabled).toBe(false)

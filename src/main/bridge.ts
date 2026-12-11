@@ -4,13 +4,14 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { constants } from 'node:fs'
-import { open, writeFile } from 'node:fs/promises'
+import { mkdtemp, open, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { app, type BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
 import { agentClients, agentInvitationPrompt, type AgentClient, type AgentPermission } from '../shared/agent-setup'
 import type { CoreEvent } from '../shared/contract'
 import { createApi, NOT_FROM_A_DEVICE, type Handler } from './api'
-import type { AppWindows } from './app-windows'
+import { nativeWindowVisible, type AppWindows } from './app-windows'
 import { PRIVATE_EXIT_WARNING } from './core/knowledge-keys'
 import { countWindowEvent, timed } from './core/perf'
 import { forwardEvents } from './events'
@@ -19,6 +20,18 @@ import type { RemoteAccess } from './remote'
 import { agentLaunch } from './agent-launch'
 import { agentPreviewBrowsers, ArtifactPreview } from './artifact-preview'
 import { LocalInference } from './local-inference'
+import { inferenceReceiptExport } from './inference-receipt'
+
+async function writePrivateExport(path: string, contents: string | AsyncIterable<string>): Promise<void> {
+  const file = await open(path, constants.O_WRONLY | constants.O_CREAT, 0o600)
+  try {
+    await file.chmod(0o600)
+    await file.truncate()
+    await file.writeFile(contents)
+  } finally {
+    await file.close()
+  }
+}
 
 export const EVENT_CHANNEL = 'perkos:event'
 
@@ -36,12 +49,25 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const dialogWindow = (): BrowserWindow => callerWindow.getStore() ?? window
   let preview: ArtifactPreview | undefined
   const browsers = agentPreviewBrowsers()
+  const dataDir = ctx.get('db')?.dataDir
+  const inferenceReceipt = dataDir === undefined ? undefined : join(dataDir, 'inference-receipt.json')
   const inference = new LocalInference(async () => {
     const runtime = ctx.runtimes.get('builtin')
     const model = (await runtime?.status())?.defaultModel
     if (runtime?.route === undefined || !model) throw new Error('Choose an installed local model in Settings.')
     return { model, route: () => runtime.route!(model) }
-  })
+  }, inferenceReceipt, error => ctx.get('log')?.error('io.step', 'Could not save local inference usage', error, { expected: true }))
+  const currentInferenceReceipt = () => {
+    const usage = inference.reservationUsage()
+    return usage === null ? null : inferenceReceiptExport(usage)
+  }
+  const requireInferenceReceipt = (sha256: unknown) => {
+    const current = currentInferenceReceipt()
+    if (current === null || current.sha256 !== sha256) {
+      throw new Error('The receipt changed. Refresh reservation usage before exporting.')
+    }
+    return current
+  }
   const engine = ctx.get('engine')
   if (engine !== undefined) engine.projectBrowser = browsers.create
   const api = createApi(ctx, {
@@ -51,6 +77,17 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       message: 'Approve this Runtime update?',
       detail: `Repository ${release.repository}\nCommit ${release.commit}\nComputers ${computers.join(', ')}\n\nThe selected computers will build this exact commit, which can run dependency install scripts. Each restarts when its work is finished.`,
       buttons: ['Cancel', 'Approve update'], defaultId: 0, cancelId: 0,
+    })).response === 1,
+    confirmCloudTransferPreview: async preview => (await dialog.showMessageBox(dialogWindow(), {
+      type: 'question',
+      message: 'Confirm this Cloud transfer preview?',
+      detail: [
+        JSON.stringify(preview.projectName) + ' · ' + preview.account.chain + ' · ' + preview.account.wallet,
+        JSON.stringify(preview.metadata, null, 2),
+        'Intent key ' + preview.key,
+        'This confirms the preview on this computer only.',
+      ].join('\n\n'),
+      buttons: ['Cancel', 'Confirm preview'], defaultId: 0, cancelId: 0,
     })).response === 1,
     confirmPrivateKnowledge: async warning => (await dialog.showMessageBox(dialogWindow(), {
       type: 'warning', detail: warning,
@@ -70,17 +107,16 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       return true
     },
     openLendingAudit: () => pickLendingAudit(dialogWindow()),
+    pickDesk: async () => {
+      const picked = await dialog.showOpenDialog(dialogWindow(), {
+        title: 'Import a Desk', filters: [{ name: 'Desk JSON', extensions: ['json'] }], properties: ['openFile'],
+      })
+      return picked.canceled ? undefined : picked.filePaths[0]
+    },
     saveDesk: async (name, json) => {
       const picked = await dialog.showSaveDialog(dialogWindow(), { title: 'Export as desk', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
       if (picked.canceled || !picked.filePath) return false
-      const file = await open(picked.filePath, constants.O_WRONLY | constants.O_CREAT, 0o600)
-      try {
-        await file.chmod(0o600)
-        await file.truncate()
-        await file.writeFile(json)
-      } finally {
-        await file.close()
-      }
+      await writePrivateExport(picked.filePath, json)
       return true
     },
     saveLogs: async jsonl => {
@@ -88,14 +124,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
         title: 'Export logs', defaultPath: 'perkos-logs.jsonl', filters: [{ name: 'JSON Lines', extensions: ['jsonl'] }],
       })
       if (picked.canceled || !picked.filePath) return false
-      const file = await open(picked.filePath, constants.O_WRONLY | constants.O_CREAT, 0o600)
-      try {
-        await file.chmod(0o600)
-        await file.truncate()
-        await file.writeFile(jsonl)
-      } finally {
-        await file.close()
-      }
+      await writePrivateExport(picked.filePath, jsonl)
       return true
     },
     saveReport: async (name, json) => {
@@ -139,6 +168,31 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'inference.status': () => inference.status(),
     'inference.start': () => inference.start(),
     'inference.stop': () => inference.stop(),
+    'inference.reservation': () => inference.reservation(),
+    'inference.reservationUsage': currentInferenceReceipt,
+    'inference.exportReservationUsage': async sha256 => {
+      const snapshot = requireInferenceReceipt(sha256)
+      const owner = dialogWindow()
+      const picked = await dialog.showSaveDialog(owner, {
+        title: 'Export reservation receipt',
+        defaultPath: `perkos-inference-${snapshot.receipt.usage.id}.json`,
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      })
+      if (picked.canceled || !picked.filePath || owner.isDestroyed()) return false
+      requireInferenceReceipt(sha256)
+      const staging = await mkdtemp(join(dirname(picked.filePath), '.perkos-inference-'))
+      try {
+        const file = join(staging, 'receipt.json')
+        await writeFile(file, JSON.stringify(snapshot, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
+        await rename(file, picked.filePath)
+      } finally { await rm(staging, { recursive: true, force: true }) }
+      return true
+    },
+    'inference.reserve': () => inference.reserve(),
+    'inference.revokeReservation': id => {
+      if (typeof id !== 'string') throw new Error('Choose a reservation.')
+      return inference.revokeReservation(id)
+    },
     'inference.test': protocol => {
       if (protocol !== 'chat' && protocol !== 'responses' && protocol !== 'messages') throw new Error('Choose a client API.')
       return inference.test(protocol)
@@ -182,13 +236,19 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       return clipboard.writeText(agentInvitationPrompt(launch, client as AgentClient, invitation, permission as AgentPermission))
     },
     'mcp.list': () => remote?.connectedAgents() ?? [],
+    'windows.visible': () => nativeWindowVisible(dialogWindow()),
   }
-  const linkDecisions = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
-    'remote.lendingSeats', 'remote.lendingNotes', 'remote.reconcileLendingAudit', 'remote.saveLendingSeat',
-    'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant'])
+  const protectedWindowCalls = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
+    'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit',
+    'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant',
+    'tasks.deskHandoffs', 'tasks.offerDeskHandoff', 'tasks.decideDeskHandoff', 'tasks.createDeskHandoffFollowUp', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff',
+    'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile', 'tasks.knowledgeEvidence', 'chats.knowledgeEvidence', 'desks.activationSummary', 'desks.updateFromFile',
+    'projects.previewDeskExport', 'projects.saveDeskExport',
+    'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow', 'tasks.linkReviewCriterionEvidence', 'tasks.commentOnReview',
+    'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'windows.visible'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
-      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || linkDecisions.has(name)) {
+      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || protectedWindowCalls.has(name)) {
         const ownsSender = windows === undefined
           ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
           : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)

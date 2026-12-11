@@ -13,6 +13,11 @@ export function projectChatId(projectId: string, botId?: string): string {
   return botId === undefined ? `project-${projectId}` : `project-${projectId}-${botId}`
 }
 
+/** The conversation for an agent assigned to a specific task. */
+export function taskChatId(taskId: string): string {
+  return `task-${taskId}`
+}
+
 /**
  * The person's own chat with Sparky about one project, apart from the team's: it never starts with `project-`, so
  * it is never listed among the project's threads and never mixes with the team's conversation.
