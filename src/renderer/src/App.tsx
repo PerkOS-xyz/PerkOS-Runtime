@@ -79,6 +79,9 @@ import type { RunAssignment } from '../../shared/work-assignments'
 
 const EMPTY_TASKS: Task[] = []
 
+type InboxTaskTarget = ComponentProps<typeof InboxTaskDetails>['target']
+type InboxRequest = { rowId?: string; task?: InboxTaskTarget }
+
 type View = typeof TABS[number]['id'] | 'chat' | 'project' | 'settings' | 'themes' | 'support' | 'documentation' | 'node-chat' | 'remote-project-chat'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
@@ -117,7 +120,8 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
   const [nodeFocus, setNodeFocus] = useState<{ nodeId: string }>()
   const [settingFocus, setSettingFocus] = useState<{ projectId: string; field: 'reviewLimit' | 'workspace' }>()
   const [openRequest, setOpenRequest] = useState<{ projectId: string; taskIds: string[]; questionId?: string; notifications?: true; version: number } | undefined>()
-  const [inboxRequest, setInboxRequest] = useState<{ rowId?: string }>()
+  const [inboxRequest, setInboxRequest] = useState<InboxRequest>()
+  const inboxSource = useContext(InboxContext)!
   const leaveProjectSettings = useRef<((after?: () => void) => void) | undefined>(undefined)
   const navigate = useCallback((action: () => void): void => {
     if (leaveProjectSettings.current) leaveProjectSettings.current(action)
@@ -211,7 +215,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
   const [businessDialog, setBusinessDialog] = useState<{ org?: Org } | undefined>()
   const [projectDialog, setProjectDialog] = useState<{ project?: Project } | undefined>()
   /** Starting a project: choosing a desk, then answering the one chosen. A name and a goal may come already talked through. */
-  const [starting, setStarting] = useState<{ deskId?: string; seed?: { name?: string; goal?: string; folder?: string } } | undefined>()
+  const [starting, setStarting] = useState<{ deskId?: string; confirmInChat?: true; seed?: { name?: string; goal?: string; folder?: string } } | undefined>()
   const confirmedProjects = useRef(new Set<string>())
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
   const [activityTab, setActivityTab] = useState<ActivityTab>('usage')
@@ -560,6 +564,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
       name: chip.name,
       local: false,
       offline: chip.offline,
+      lastSeenAt: nodes.find(node => node.id === chip.nodeId)?.lastSeenAt,
       updateForcedUntil: nodes.find(node => node.id === chip.nodeId)?.updateForcedUntil,
       updatingTo: nodes.find(node => node.id === chip.nodeId && !node.updatePending)?.updatingTo,
       runtimes: teams[chip.nodeId]?.runtimes,
@@ -962,6 +967,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
 
         {starting !== undefined && starting.deskId === undefined && (
           <DeskPicker
+            usageOrgId={onDevice ? undefined : activeOrg?.id}
             onPick={deskId => setStarting(current => ({ ...current, deskId }))}
             onBlank={() => { setStarting(undefined); setProjectDialog({}) }}
             onClose={() => setStarting(undefined)}
@@ -974,10 +980,12 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
             bots={bots}
             runtimes={runtimes}
             seed={starting.seed}
+            {...(starting.confirmInChat ? { onStageConfirmation: () => { setStarting(undefined); setView('home') } } : {})}
             onClose={() => setStarting(undefined)}
-            onCreated={made => {
+            onCreated={(made, firstTask) => {
               setStarting(undefined)
               setProjectId(made.id)
+              if (firstTask !== undefined) setOpenRequest({ projectId: made.id, taskIds: [firstTask.id], version: ++openRequestVersion.current })
               setView('project')
             }}
           />
@@ -1092,10 +1100,27 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
             notice={sparky !== undefined && notice?.chatId === sparky.id ? notice.text : undefined}
             onOpenChat={openChat}
             onOpenProject={openProject}
-            onOpenInbox={rowId => navigate(() => {
-              setInboxRequest(rowId === undefined ? {} : { rowId })
-              setView('inbox')
-            })}
+            onOpenInbox={(rowId, openTask) => {
+              if (openTask && rowId !== undefined) {
+                const row = inboxSource.get().rows.find(item => item.id === rowId)
+                if ((row?.kind === 'task' || row?.kind === 'question') && row.task !== undefined) {
+                  if (projects.some(item => item.id === row.project.id)) {
+                    openNotice(row.project.id, [row.task.id])
+                    return
+                  }
+                  const task = {
+                    nodeId: row.sourceNode, projectId: row.project.id, taskId: row.task.id,
+                    computer: row.sourceName ?? nodes.find(node => node.id === row.sourceNode)?.name ?? 'the linked computer',
+                  }
+                  navigate(() => { setInboxRequest({ rowId, task }); setView('inbox') })
+                  return
+                }
+              }
+              navigate(() => {
+                setInboxRequest(rowId === undefined ? {} : { rowId })
+                setView('inbox')
+              })
+            }}
             onOpenNeedsYou={({ projectId, orgId, taskId, questionId, mergeStall }) => {
               if (taskId !== undefined || questionId !== undefined || mergeStall) {
                 setOpenRequest({
@@ -1121,7 +1146,11 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
             }}
             onNewProject={startProject}
             onNewAgent={() => setDialog({})}
-            onStartDesk={(deskId, seed) => setStarting(deskId === undefined ? { seed } : { deskId, seed })}
+            onStartDesk={(deskId, seed) => setStarting({ ...(deskId === undefined ? {} : { deskId }), seed, confirmInChat: true })}
+            onOpenFirstDeskTask={({ projectId, orgId, taskId }) => {
+              setOpenRequest({ projectId, taskIds: [taskId], version: ++openRequestVersion.current })
+              openProject(projectId, orgId)
+            }}
           />
         )
         : view === 'documentation'
@@ -1395,7 +1424,7 @@ function InboxPage({ boards, projects, orgs, nodes, request, updates, onOpenTask
   projects: Project[]
   orgs: Org[]
   nodes: NodeView[]
-  request?: { rowId?: string } | undefined
+  request?: InboxRequest | undefined
   updates: UpdateDecision[]
   onOpenTask: (projectId: string, taskIds: string[]) => void
   onOpenConversation: (row: Extract<InboxRow, { kind: 'approval' | 'proposal' }>, here: boolean) => void
@@ -1403,7 +1432,7 @@ function InboxPage({ boards, projects, orgs, nodes, request, updates, onOpenTask
   const source = useContext(InboxContext)!
   const inbox = useSyncExternalStore(source.subscribe, source.get)
   const onDevice = useOnDevice()
-  const [taskDetails, setTaskDetails] = useState<ComponentProps<typeof InboxTaskDetails>['target']>()
+  const [taskDetails, setTaskDetails] = useState<InboxTaskTarget | undefined>(request?.task)
   const [showAll, setShowAll] = useState(false)
   const approvalsOnly = request !== undefined && !showAll
   if (taskDetails !== undefined) {
@@ -1593,21 +1622,28 @@ function CrossProjectPage({ tasksPage, input, filters, onFiltersChange, onNaviga
 }
 
 function homeDecision(row: InboxRow): HomeDecision {
-  const base = { id: row.id, project: row.project?.name, waitingTasks: row.waitingTasks }
+  const task = row.kind === 'task' || row.kind === 'question' ? row.task : undefined
+  const base = {
+    id: row.id, project: row.project?.name, waitingTasks: row.waitingTasks,
+    computer: task?.ownerName ?? row.sourceName,
+    task: task !== undefined, highPriority: task?.priority === 'High',
+  }
   if (row.kind === 'task') {
     const action = row.actions.find(action => action.kind === 'approve' || action.kind === 'merge')
     const title = [row.task.code, row.task.name].filter(Boolean).join(' · ')
-    const label = action?.kind === 'approve' ? action.label
-      : action?.kind === 'merge' ? action.label ?? 'Merge pull request' : 'Review pull request'
-    return { ...base, title, action: label }
+    const label = action?.kind === 'approve' ? action.label : action?.kind === 'merge' ? action.label ?? 'Merge pull request'
+      : row.manualMergePr !== undefined ? 'Review pull request' : 'Review decision'
+    const impact = row.waitingTasks === undefined ? '' : ' · ' + waitingTasksLine(row.waitingTasks)
+    const reason = impact && row.reason.endsWith(impact) ? row.reason.slice(0, -impact.length) : row.reason
+    return { ...base, title, action: label, reason }
   }
   if (row.kind === 'question') {
     const title = row.task === undefined ? row.message.text : [row.task.code, row.task.name].filter(Boolean).join(' · ')
-    return { ...base, title, action: row.message.action?.label ?? 'Review decision' }
+    return { ...base, title, action: row.message.action?.label ?? 'Review decision', reason: row.message.text }
   }
   if (row.kind === 'plan') return { ...base, title: row.project.name, action: 'Approve plan' }
-  if (row.kind === 'approval') return { ...base, title: row.approval.tool, action: 'Review permission' }
-  return { ...base, title: row.label ?? 'Sparky proposal', action: 'Review proposal' }
+  if (row.kind === 'approval') return { ...base, title: row.approval.tool, action: 'Review permission', reason: row.approval.reason }
+  return { ...base, title: row.label ?? 'Sparky proposal', action: 'Review proposal', reason: row.proposal?.intro }
 }
 
 function LiveHome({ updateDecisions, ...props }: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed' | 'approvalCount' | 'approvalStatus' | 'approvalItems'>

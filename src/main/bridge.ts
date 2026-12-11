@@ -69,6 +69,12 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       await writeFile(picked.filePath, json, { mode: 0o600 })
       return true
     },
+    pickDesk: async () => {
+      const picked = await dialog.showOpenDialog(dialogWindow(), {
+        title: 'Import a Desk', filters: [{ name: 'Desk JSON', extensions: ['json'] }], properties: ['openFile'],
+      })
+      return picked.canceled ? undefined : picked.filePaths[0]
+    },
     saveDesk: async (name, json) => {
       const picked = await dialog.showSaveDialog(dialogWindow(), { title: 'Export as desk', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
       if (picked.canceled || !picked.filePath) return false
@@ -138,6 +144,13 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'inference.status': () => inference.status(),
     'inference.start': () => inference.start(),
     'inference.stop': () => inference.stop(),
+    'inference.reservation': () => inference.reservation(),
+    'inference.reservationUsage': () => inference.reservationUsage(),
+    'inference.reserve': () => inference.reserve(),
+    'inference.revokeReservation': id => {
+      if (typeof id !== 'string') throw new Error('Choose a reservation.')
+      return inference.revokeReservation(id)
+    },
     'inference.test': protocol => {
       if (protocol !== 'chat' && protocol !== 'responses' && protocol !== 'messages') throw new Error('Choose a client API.')
       return inference.test(protocol)
@@ -182,12 +195,16 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     },
     'mcp.list': () => remote?.connectedAgents() ?? [],
   }
-  const linkDecisions = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
-    'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat',
-    'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant'])
+  const protectedWindowCalls = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
+    'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat', 'remote.lendingAudit', 'remote.exportLendingAudit',
+    'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant',
+    'tasks.deskHandoffs', 'tasks.offerDeskHandoff', 'tasks.decideDeskHandoff', 'tasks.createDeskHandoffFollowUp',
+    'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile', 'tasks.knowledgeEvidence', 'desks.activationSummary', 'desks.updateFromFile',
+    'projects.previewDeskExport', 'projects.saveDeskExport',
+    'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow', 'tasks.linkReviewCriterionEvidence'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
-      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || linkDecisions.has(name)) {
+      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || protectedWindowCalls.has(name)) {
         const ownsSender = windows === undefined
           ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
           : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)

@@ -129,6 +129,8 @@ it.each([
 ])('journals the run identity ($runtime, $source, failure $fail, unavailable $unavailable)', async ({ runtime = 'codex', catalog, configured, expected, source, reported, fail, unavailable, remember }) => {
   const cliVersion = runtime === 'codex' ? '1.2.3' : undefined
   const cook = ctx.bots.create({ name: 'Cook', role: '', runtime, model: configured, instructions: '' })
+  if (remember) ctx.bots.update(cook.id, { instructions: 'Write a menu.' })
+  const agentProfileVersion = remember ? 2 : 1
   const sent = runtime === 'builtin' ? catalog : configured || (runtime === 'codex' ? '' : catalog)
   const backend: BotRuntime = {
     ...fake,
@@ -159,10 +161,12 @@ it.each([
   })
   expect((await data('task.started'))).toEqual({
     runtime, ...((sent || catalog) ? { model: sent || catalog } : {}), ...(cliVersion ? { cliVersion } : {}),
-    modelSource: sent && configured ? 'flag' : catalog ? 'expected' : 'default',
+    modelSource: sent && configured ? 'flag' : catalog ? 'expected' : 'default', agentProfileVersion,
     queuedMs: expect.any(Number), readySince: expect.any(Number), heldBy: null,
   })
-  expect(await data('run.finished')).toMatchObject({ modelSource: source, ...(expected ? { model: expected } : {}) })
+  expect(await data('run.finished')).toMatchObject({ agentProfileVersion, modelSource: source, ...(expected ? { model: expected } : {}) })
+  expect(ctx.projects.task(task.id)?.attempt).toMatchObject({ agentId: cook.id, agentProfileVersion })
+  if (!unavailable && !remember) expect(ctx.bots.get(cook.id)?.profileVersion).toBe(2)
   if (!expected) expect(await data('run.finished')).not.toHaveProperty('model')
   if (remember) {
     const next = await call(windowHost, 'tasks.create', { projectId: project.id, name: 'Write the specials', agentId: cook.id }) as Task

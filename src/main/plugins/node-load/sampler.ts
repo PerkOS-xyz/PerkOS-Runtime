@@ -32,10 +32,12 @@ const DISK_USAGE_INTERVAL = 5 * MINUTE_MS
 export type AppLoad = NonNullable<NodeLoadSample['app']>
 /** Electron process metrics, with CPU expressed as a percentage of one core. */
 export type ElectronMetrics = Record<'window' | 'gpu', { cpuPct: number; memoryMb: number }>
+export type RuntimeWindowState = 'visible' | 'minimized' | 'hidden' | 'no-window'
 export interface SamplerOptions {
   dataDir?: string
   appLoad: ((cores: number) => AppLoad) | undefined
   electronMetrics?: (() => ElectronMetrics) | undefined
+  windowState?: (() => RuntimeWindowState) | undefined
   sysRoot?: string
 }
 
@@ -293,7 +295,7 @@ export class NodeLoadSampler extends Service {
         ...(swap?.usedPercent === undefined ? {} : { swapUsedPercent: swap.usedPercent }),
         ...this.temperature,
         ...this.disk,
-        memoryUsedBytes: total * (100 - memoryFreePercent) / 100, memoryFreePercent,
+        memoryUsedBytes: total * (100 - memoryFreePercent) / 100, memoryFreePercent, memoryFreeBytes: free,
         ...(options.appLoad === undefined ? {} : { app: options.appLoad(current.length) }),
         work: work?.load() ?? { agents: 0, checks: checkLine.running, reviews: 0, merges: 0, queued: 0 },
       }
@@ -314,7 +316,7 @@ export class NodeLoadSampler extends Service {
     this.journalLoad(options)
   }
 
-  private journalLoad({ electronMetrics, sysRoot }: SamplerOptions): void {
+  private journalLoad({ electronMetrics, windowState, sysRoot }: SamplerOptions): void {
     const log = this.ctx.get('log')
     const linux = process.platform === 'linux'
     if (log === undefined && !linux) return
@@ -340,6 +342,7 @@ export class NodeLoadSampler extends Service {
       const cores = sample?.cores ?? cpus().length
       const work = this.ctx.get('work')?.load()
       const metrics = electronMetrics?.()
+      const windowMode = windowState?.()
       let db: ReturnType<Context['db']['loadMetrics']> | undefined
       if (now - lastDbAt >= 60 * MINUTE_MS) {
         lastDbAt = now
@@ -355,6 +358,7 @@ export class NodeLoadSampler extends Service {
         ...this.disk,
         main: { cpuPct, rssMb: toMb(rss), heapUsedMb: toMb(heapUsed) },
         processCpuUnit: NODE_LOAD_CPU_UNIT,
+        ...(windowMode === undefined ? {} : { windowState: windowMode }),
         window: metrics?.window ?? null,
         gpu: metrics?.gpu ?? null,
         eventLoopLagMs,

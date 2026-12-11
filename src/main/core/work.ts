@@ -103,6 +103,7 @@ import type {} from './knowledge'
 import { knowledgeRouteClass, privacyOmissions } from './knowledge-privacy'
 import { knowledgeSanitizer, maskedKnowledgeNotice, type KnowledgeSanitizer } from './knowledge-sanitize'
 import { looksSecret } from './knowledge/note'
+import { fittedSources, type KnowledgeSourceSpan } from './knowledge/receipts'
 import { redact } from './log'
 import { readJson, writeJson } from './store'
 import { taskSavedFileMatches, taskWriteFile } from './task-files'
@@ -289,6 +290,10 @@ function readBuildChecks(folder: string, projectRoot: string | undefined, base: 
 }
 type RunWorkspace = ReturnType<typeof buildWorkspace> & {
   knowledgeProject?: string
+  knowledgeSources?: {
+    runId: string
+    sections: Record<'Knowledge' | 'Project rules', KnowledgeSourceSpan[]>
+  }
   chatId?: string
   privacyNotice?: string
   browserEvidence?: BrowserEvidence
@@ -5853,6 +5858,7 @@ export class Work extends Service {
     if (agent === undefined || (!summaryOnly && agent.role.trim().toLowerCase() !== 'reviewer')) throw new Error('Reviewer unavailable.')
     if (!supportsReview(agent.runtime)) throw new Error(`${agent.runtime} cannot guarantee a review without commands or writes.`)
     const journalRun = new RunJournal(this.ctx, 'review', { ...subject, agentId })
+    journalRun.agentProfileVersion = agent.profileVersion
     journalRun.runtime = agent.runtime
     journalRun.watch(stop)
     const deadline = new AbortController()
@@ -7802,18 +7808,18 @@ export class Work extends Service {
     let orderTimer: NodeJS.Timeout | undefined
     const previous = task?.connectionRetry === undefined ? undefined : task.attempt
     const runNumber = previous?.runNumber ?? (task?.attempt?.runNumber ?? 0) + 1
-    const attempt = review === undefined && task !== undefined ? {
+    const pendingAttempt = review === undefined && task !== undefined ? {
       runNumber,
       attemptId: previous?.attemptId ?? `${task.id}:${runNumber}`,
       runId: randomUUID(),
       agentId,
     } : review?.attempt
     const subject = review === undefined
-      ? { ...taskJournal(task), attemptId: attempt?.attemptId, runId: attempt?.runId, agentId }
+      ? { ...taskJournal(task), attemptId: pendingAttempt?.attemptId, runId: pendingAttempt?.runId, agentId }
       : reviewJournal(review, task)
     const logFields = { ...subject, by: run.by }
-    run.state.attemptId = attempt?.attemptId
-    run.state.runId = attempt?.runId
+    run.state.attemptId = pendingAttempt?.attemptId
+    run.state.runId = pendingAttempt?.runId
     const runStarted = performance.now()
     const readySince = run.wait?.readySince ?? Date.now()
     const queuedMs = Math.max(0, Date.now() - readySince)
@@ -7826,8 +7832,8 @@ export class Work extends Service {
     const start = async (): Promise<void> => {
       run.state.state = 'working'
       this.refreshKeepAwake?.()
-      if (review === undefined && task && attempt && isBorrowedSeat(agentId)) {
-        await this.runBorrowed(task, run, task.attempt ?? attempt)
+      if (review === undefined && task && pendingAttempt && isBorrowedSeat(agentId)) {
+        await this.runBorrowed(task, run, task.attempt ?? pendingAttempt)
         return
       }
       let buildFolder: BuildFolder | undefined
@@ -7838,6 +7844,12 @@ export class Work extends Service {
           this.recordQueuedBuild(this.ctx.projects.task(task.id)!, run.by)
         }
       }
+      const bot = review === undefined ? this.ctx.bots.get(agentId) : undefined
+      const agent = bot === undefined ? undefined : { ...bot }
+      const agentProfileVersion = agent?.profileVersion
+      const attempt = pendingAttempt === undefined || agentProfileVersion === undefined ? pendingAttempt
+        : { ...pendingAttempt, agentProfileVersion }
+      journalRun.agentProfileVersion = agentProfileVersion
       began = true
       if (review === undefined) journalRun.watch(run.controller.signal)
       run.started = { name: task?.name ?? run.state.taskLabel ?? run.state.taskId, at: Date.now() }
@@ -7893,8 +7905,6 @@ export class Work extends Service {
         await this.inTaskStep(review.taskId, 'review', () => this.runReview(run, review))
         return
       }
-      const bot = this.ctx.bots.get(agentId)
-      const agent = bot === undefined ? undefined : { ...bot }
       journalRun.runtime = agent?.runtime ?? 'unknown'
       const picked: PickedRuntime | undefined = agent === undefined ? undefined : await this.ctx.chats.pick(agent).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
       if (this.gone() || run.lostOwnership || run.restart !== undefined) return
@@ -7915,7 +7925,7 @@ export class Work extends Service {
       }
       journalRun.runtime = runtime ?? 'unknown'
       journalRun.identity = identity
-      this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime: journalRun.runtime, ...journalIdentity(identity, runtime, true), ...(ready?.effortOverride ? { effortPolicy: 'automatic', effortReason: ready.effortOverride === 'medium' ? 'small-documentation-task' : 'standard-build' } : {}), queuedMs, readySince, heldBy: run.wait?.heldBy ?? null } })
+      this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime: journalRun.runtime, ...journalIdentity(identity, runtime, true), ...(agentProfileVersion === undefined ? {} : { agentProfileVersion }), ...(ready?.effortOverride ? { effortPolicy: 'automatic', effortReason: ready.effortOverride === 'medium' ? 'small-documentation-task' : 'standard-build' } : {}), queuedMs, readySince, heldBy: run.wait?.heldBy ?? null } })
       if (agent !== undefined && picked !== undefined && attempt !== undefined && buildFolder !== undefined) {
         const prepared = buildFolder
         await this.inTaskStep(run.state.taskId, 'build', () =>
@@ -7946,7 +7956,7 @@ export class Work extends Service {
       }
       if (waiting !== undefined) {
         const current = this.ctx.projects.task(run.state.taskId)
-        if (current !== undefined && current.attempt?.runId === attempt?.runId
+        if (current !== undefined && current.attempt?.runId === pendingAttempt?.runId
             && (current.waitNotice === waiting || current.waitNotice === working) && this.ctx.projects.owns(current)) {
           this.ctx.projects.record(current.id, { waitNotice: null })
         }
@@ -8540,10 +8550,13 @@ export class Work extends Service {
       const omissions = privacyOmissions(routeClass, folder)
       const canRead = privacyKey === undefined ? undefined : omissions.track(policy)
       run.chatId = workspace.chatId = buildChatId(taskId, projectOnlyKnowledge, privacyKey === undefined ? undefined : `${project.orgId}-${privacyKey}`)
-      const knowledge = vault?.relevant(`${task.name}\n${task.prompt}`, project.id, undefined, projectOnlyKnowledge, canRead, sanitizer)
+      const sources: NonNullable<RunWorkspace['knowledgeSources']>['sections'] = { Knowledge: [], 'Project rules': [] }
+      workspace.knowledgeSources = { runId: attempt.runId, sections: sources }
+      const knowledge = vault?.relevant(`${task.name}\n${task.prompt}`, project.id, undefined, projectOnlyKnowledge, canRead, sanitizer, sources.Knowledge)
+      const rules = vault?.rules(project.id, canRead, sanitizer, sources['Project rules'])
       // A last attempt can quote knowledge from a turn that ran before the opt-in.
       const contextTask = sanitizer === undefined ? promptTask : { ...promptTask, result: undefined }
-      const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: contextTask, agent, reviewBudget, knowledge, rules: vault?.rules(project.id, canRead, sanitizer), shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
+      const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: contextTask, agent, reviewBudget, knowledge, rules, shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
       workspace.privacyNotice = omissions.notice()
       const fileInstruction = sanitizer?.fileInstruction()
       if (fileInstruction) context.push({ name: 'Knowledge placeholder instructions', priority: 0, required: true, text: fileInstruction })
@@ -9251,7 +9264,10 @@ export class Work extends Service {
     const subjectId = taskId ?? workspace?.taskId
     const journalRun = buildRun ?? new RunJournal(this.ctx, kind === 'planning' ? 'coordinator' : kind, { ...taskJournal(subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)), agentId: agent.id })
     journalRun.runtime = agent.runtime
-    if (buildRun === undefined) journalRun.watch(signal)
+    if (buildRun === undefined) {
+      journalRun.agentProfileVersion = agent.profileVersion
+      journalRun.watch(signal)
+    }
     let failed = true
     try {
       const answerIn = () => this.askRuntime(agent, prompt, signal, journalRun, onText, workspace, onActivity, onIdentity, context, subjectId, pickedRuntime, onCommand, onProofIssue, kind === 'planning', seatTools, undefined, deadline, protectedKnowledge)
@@ -9342,7 +9358,8 @@ export class Work extends Service {
       ? [`You are ${agent.name}, an agent in PerkOS Runtime, working on a task in the project's folder ${workspace.folder}.`, agent.instructions].filter(part => part.trim() !== '').join('\n\n')
       : agent.instructions
     const separator = context === undefined ? '' : '\n\n'
-    const journalFields = { ...taskJournal(subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)), agentId: agent.id }
+    const subject = subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)
+    const journalFields = { ...taskJournal(subject), agentId: agent.id }
     const window = await modelWindow(picked.runtime, picked.model)
     if (this.gone() || signal.aborted) throw new Error('Stopped.')
     const trims: ContextTrim[] = []
@@ -9358,7 +9375,16 @@ export class Work extends Service {
     }
     const knowledge = this.ctx.get('knowledge')
     const fittedNotes = fitted.slice(1).filter((_text, index) => isKnowledge(index)).join(separator)
-    knowledge?.journal(fittedNotes, journalFields, workspace?.knowledgeProject)
+    const provenance = workspace?.knowledgeSources
+    const sources = provenance === undefined ? undefined : context?.flatMap(({ name, text }, index) =>
+      name === 'Knowledge' || name === 'Project rules' ? fittedSources(text, fitted[index + 1]!, provenance.sections[name]) : [])
+    knowledge?.journal(fittedNotes, journalFields, workspace?.knowledgeProject, sources?.length)
+    let recorded = false
+    const recordSources = () => {
+      if (recorded || signal.aborted || subject?.attempt === undefined || provenance?.runId !== subject.attempt.runId || !sources?.length) return
+      recorded = true
+      knowledge?.recordDispatchSources(subject, knowledgeRouteClass(picked.status, picked.model), sources)
+    }
     prompt = fitted.slice(1).join(separator)
     if (protectedKnowledge !== undefined) {
       const count = protectedKnowledge.sanitizer.retain(context === undefined ? prompt : fittedNotes)
@@ -9393,8 +9419,8 @@ export class Work extends Service {
           deadline?.output()
           onActivity?.(THINKING)
         },
-        onText: add,
-        onTool: showTool,
+        onText: delta => { if (delta !== '') recordSources(); add(delta) },
+        onTool: tool => { recordSources(); showTool(tool) },
         onCommand: outcome => {
           deadline?.output()
           if (outcome === 'ran') command(outcome)
@@ -9402,6 +9428,7 @@ export class Work extends Service {
         onApproval: approval => { if (!signal.aborted) deadline?.approval(approval) },
         onUsage: (route, promptTokens, output, cached) => {
           if (signal.aborted) return
+          recordSources()
           deadline?.output()
           journalRun.count({ type: 'usage', route: route.id, prompt: promptTokens, output, cached, turns: 1 }, route.model)
         },
@@ -9416,6 +9443,7 @@ export class Work extends Service {
     for await (const chunk of chunks) {
       if (this.gone()) throw new Error('Stopped.')
       signal.throwIfAborted()
+      if (chunk.type === 'usage' || chunk.type === 'tool' || chunk.type === 'text' && chunk.delta !== '') recordSources()
       if (planning) {
         if (chunk.type === 'tool' || chunk.type === 'command' || chunk.type === 'approval') {
           throw new Error('The planner attempted to use a tool. Start planning again.')
