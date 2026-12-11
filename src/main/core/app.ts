@@ -7,6 +7,7 @@ import { RemoteAccess, type RemoteOptions } from '../remote'
  * built-in plugins in a fixed order. Person-installed plugins and settings
  * will load after the built-ins so they win.
  */
+import { X509Certificate } from 'node:crypto'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import * as runtimeBuiltin from '../plugins/runtime-builtin'
@@ -34,6 +35,7 @@ import { SparkyDesk } from './sparky-desk'
 import { watchRequests } from './sparky-requests'
 import { Projects } from './projects'
 import { KernelExecution } from './kernel-execution'
+import { createCloudReservationGrantClient } from './kernel-cloud-grant'
 import { Work } from './work'
 import { Runtimes } from './runtimes'
 import { type SecretBox, Secrets } from './secrets'
@@ -71,6 +73,11 @@ export interface CoreOptions {
   statsWorker?: StatsWorker
   /** Supplied by a compatible provider with pre-provisioned inbox credentials. */
   mailProvider?: ListenerMailProvider
+  /** A desktop host supplies its enrolled transport and its separate source of human approval. */
+  cloudReservationEnrollment?: {
+    issuer: Parameters<typeof createCloudReservationGrantClient>[0]
+    destinationCertificate: string
+  }
   /** Folder for bots, chats and settings. */
   dataDir: string
   /** The standalone server has no local window for desktop-only decisions. */
@@ -176,7 +183,20 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(LiveTurns)
   await ctx.plugin(Chats, { dataDir: options.dataDir })
   await ctx.plugin(Projects, { dataDir: options.dataDir })
-  await ctx.plugin(KernelExecution, { dataDir: options.dataDir })
+  let cloudReservation: ConstructorParameters<typeof KernelExecution>[1]['cloudReservation']
+  const enrollment = options.headless ? undefined : options.cloudReservationEnrollment
+  if (enrollment) {
+    try {
+      const { issuer, destinationCertificate } = enrollment
+      cloudReservation = {
+        destination: { origin: issuer.enrollment.destinationOrigin, certificate: new X509Certificate(destinationCertificate).toString() },
+        requestGrant: createCloudReservationGrantClient(issuer),
+      }
+    } catch { // Silent: Invalid enrollment must not stop the local app or disclose its keys in the log.
+      ctx.log.write('warn', 'kernel.cloud_enrollment_invalid')
+    }
+  }
+  await ctx.plugin(KernelExecution, { dataDir: options.dataDir, cloudReservation })
   // Work can begin reconciling queued reviews while the other services load.
   if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics })
   await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
