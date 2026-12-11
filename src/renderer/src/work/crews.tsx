@@ -13,6 +13,7 @@ export interface Crew {
   /** This computer. */
   local: boolean
   offline: boolean
+  permissionEnded?: number | undefined
   lastSeenAt?: number
   updatingTo?: string
   updateForcedUntil?: number

@@ -1924,16 +1924,27 @@ export class Projects extends Service {
 
   /** Only an explicit reply or a known folder restriction can rule out the folder. */
   async computerFolderReadiness(id: string, nodeId: string): Promise<boolean | undefined> {
-    if (nodeId === this.ctx.nodes.self().id) return this.readyFolder(id) !== undefined
-    if (plainFolderReason(this.plainFolderHost(id), nodeId) !== undefined) return false
-    const args = [id, this.folderOrigin(id) ?? null]
+    return (await this.computerFolderConfirmation(id, nodeId))?.ready
+  }
+
+  async computerFolderConfirmation(id: string, nodeId: string, checkTasks: readonly string[] = []):
+      Promise<{ ready: boolean; checks?: unknown[] } | undefined> {
+    if (nodeId === this.ctx.nodes.self().id) return { ready: this.readyFolder(id) !== undefined }
+    if (plainFolderReason(this.plainFolderHost(id), nodeId) !== undefined) return { ready: false }
+    const args = [id, this.folderOrigin(id) ?? null, ...(checkTasks.length ? [checkTasks] : [])]
     for (const timeout of [5_000, 15_000]) {
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
         const response = this.ctx.nodes.call(nodeId, 'projects.folderReady', args, BY_ITSELF)
         const deadline = new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), timeout) })
         const ready = await Promise.race([response, deadline])
-        if (typeof ready === 'boolean') return ready
+        if (typeof ready === 'boolean') return { ready }
+        if (checkTasks.length && ready !== undefined) {
+          const checks = field(ready, 'checks')
+          if (field(ready, 'ready') === true && field(ready, 'projectId') === id && field(ready, 'ownerNode') === nodeId
+            && Array.isArray(checks) && checks.length <= checkTasks.length) return { ready: true, checks }
+          return
+        }
       } catch { // Silent: retry a folder check when the link could not supply an answer.
       } finally {
         clearTimeout(timer)

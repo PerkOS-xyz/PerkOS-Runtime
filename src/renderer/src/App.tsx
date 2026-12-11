@@ -564,6 +564,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
       name: chip.name,
       local: false,
       offline: chip.offline,
+      permissionEnded: nodes.find(node => node.id === chip.nodeId)?.permissionEnded,
       lastSeenAt: nodes.find(node => node.id === chip.nodeId)?.lastSeenAt,
       updateForcedUntil: nodes.find(node => node.id === chip.nodeId)?.updateForcedUntil,
       updatingTo: nodes.find(node => node.id === chip.nodeId && !node.updatePending)?.updatingTo,

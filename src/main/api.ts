@@ -77,6 +77,7 @@ import type {} from './core/coordinator'
 import type {} from './core/plan'
 import { SparkyDesk } from './core/sparky-desk'
 import { grantedTaskChat, guestGrant, linkCall, linkGrants, sharesScope, type LinkReachChange } from './link-permission'
+import { FOLDER_READY_ACCESS_CHECK_LIMIT, type FolderReadyAccessChecks } from '../shared/contract'
 import { sparkyOf } from '../shared/setup'
 import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type CheckedAction, type SettingCall } from './core/sparky-proposals'
 import { CHECKPOINT_SYNC, cleanVector, MAX_VALUE, type MarkerSource } from './core/oplog'
@@ -1622,10 +1623,24 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         ? (await ctx.projects.folderReadiness(project.projectId))?.status === 'ready'
         : ctx.projects.readyFolder(project.projectId) !== undefined,
     }))),
-    'projects.folderReady': (id, origin) => {
+    'projects.folderReady': (id, origin, checkTasks) => {
       const projectId = text(id, 'project')
       const expected = origin == null ? undefined : text(origin, 'repository identity')
-      return !ctx.get('work')?.githubAccessBlocked(projectId) && ctx.projects.readyFolder(projectId, expected) !== undefined
+      const work = ctx.get('work')
+      const ready = !work?.githubAccessBlocked(projectId) && ctx.projects.readyFolder(projectId, expected) !== undefined
+      if (!ready || !work || host.peer === undefined || behind?.for.kind !== 'sparky' || !Array.isArray(checkTasks)
+        || !checkTasks.length || checkTasks.length > FOLDER_READY_ACCESS_CHECK_LIMIT) return ready
+      const grant = linkGrants.get(ctx.root)?.(host.peer)
+      if (grant?.agents !== 'all' || !linkCall(ctx, grant, 'projects.folderReady', [projectId, origin]).allowed) return ready
+      const ownerNode = ctx.nodes.self().id
+      const checks = [...new Set(checkTasks)].flatMap(taskId => {
+        if (typeof taskId !== 'string' || taskId.length > 128) return []
+        const task = ctx.projects.task(taskId, projectId)
+        if (task?.projectId !== projectId || task.ownerNode !== ownerNode || task.waitNotice === undefined) return []
+        const retryAt = work.accessCheckRetryAt(task)
+        return retryAt === undefined ? [] : [{ taskId, ownerCounter: task.ownerCounter ?? 0, notice: task.waitNotice, retryAt }]
+      })
+      return { ready: true, ownerNode, projectId, checks } satisfies FolderReadyAccessChecks
     },
     'projects.adopt': value => {
       const plainFolderHost = field(value, 'plainFolderHost')
@@ -2053,8 +2068,28 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
           return false
         })
         if (unconfirmed.length === 0) return
-        const ready = await ctx.projects.computerFolderReadiness(project.id, node.id)
-        if (ready === true) return
+        const checkTasks = windowCaller && node.permissionEnded === undefined ? unconfirmed.filter(task => task.status === 'Backlog'
+          && task.dispatchState === undefined && task.waitNotice?.includes('Access check failed'))
+          .slice(0, FOLDER_READY_ACCESS_CHECK_LIMIT).map(task => task.id) : []
+        const confirmation = await ctx.projects.computerFolderConfirmation(project.id, node.id, checkTasks)
+        const ready = confirmation?.ready
+        if (ready === true) {
+          const checks = confirmation?.checks
+          if (!checks?.length || !ctx.nodes.list().some(peer => peer.id === node.id && peer.state === 'online'
+            && peer.permissionEnded === undefined)) return
+          for (const check of checks) {
+            const taskId = field(check, 'taskId')
+            const retryAt = field(check, 'retryAt')
+            if (typeof taskId !== 'string' || !checkTasks.includes(taskId) || typeof retryAt !== 'number'
+              || !Number.isSafeInteger(retryAt) || retryAt <= Date.now() || !Number.isFinite(new Date(retryAt).getTime())) continue
+            const task = ctx.projects.task(taskId, project.id)
+            if (task?.projectId !== project.id || task.ownerNode !== node.id || task.status !== 'Backlog' || task.dispatchState !== undefined
+              || task.waitNotice === undefined || task.waitNotice !== field(check, 'notice')
+              || (task.ownerCounter ?? 0) !== field(check, 'ownerCounter') || waits[task.id] !== undefined) continue
+            waits[task.id] = { ownerNode: node.id, notice: task.waitNotice, accessCheckRetryAt: retryAt }
+          }
+          return
+        }
         for (const task of unconfirmed) {
           const notice = ready === undefined ? ctx.projects.computerFolderBusy(node.id)
             : plainFolderReason(project.plainFolderHost, node.id)

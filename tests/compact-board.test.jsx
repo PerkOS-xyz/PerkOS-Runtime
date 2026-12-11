@@ -284,7 +284,7 @@ it('shows scheduler capacity, model, and access waits as Waiting in both card vi
   expect(state({ ...tasks[0], dispatchState: 'held' }).kind).toBe('ready')
   expect(compactTaskState(project, tasks[0], crews, undefined, [], true).kind).toBe('attention')
   await act(async () => root.render(<ProjectBoard project={project} tasks={[...tasks, ...staleDates, active, done, stale]}
-    crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
+    crews={crews.map(crew => ({ ...crew, offline: false }))} agents={[]} work={[]} onEdit={() => {}} />))
 
   const card = name => [...host.querySelectorAll('.board-card')].find(item => item.querySelector('.board-card-name')?.textContent.startsWith(name))
   const pill = name => card(name).querySelector('.board-state-pill')
@@ -308,6 +308,13 @@ it('shows scheduler capacity, model, and access waits as Waiting in both card vi
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   expectWaiting()
   expectStaleDatesAbsent()
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[...tasks, ...staleDates, active, done, stale]}
+    crews={crews.map(crew => ({ ...crew, offline: false, permissionEnded: Date.now() }))} agents={[]} work={[]} onEdit={() => {}} />))
+  expect(card('TASK-2').textContent).toContain(notices[2])
+  expect(card('TASK-2').querySelector('time')).toBeNull()
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[...tasks, ...staleDates, active, done, stale]}
+    crews={crews.map(crew => ({ ...crew, offline: true }))} agents={[]} work={[]} onEdit={() => {}} />))
+  expect(card('TASK-2').querySelector('time')).toBeNull()
 })
 
 it('keeps the status line above the board as builders go from busy to idle and filters cards', async () => {

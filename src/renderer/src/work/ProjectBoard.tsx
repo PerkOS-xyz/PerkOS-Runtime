@@ -1303,7 +1303,8 @@ const TaskCard = memo(function TaskCard({
       ? <span className="board-card-live" role="status">{task.waitNotice}</span> : undefined
   const activeBuild = working && !connectionWait
   const running = task.status === 'In progress' && activeBuild
-  const accessCheckAt = !offline && buildWait?.ownerNode === task.ownerNode && buildWait?.notice === task.waitNotice
+  const accessCheckAt = owner?.offline === false && owner.permissionEnded === undefined
+    && buildWait?.ownerNode === task.ownerNode && buildWait?.notice === task.waitNotice
     ? buildWait?.accessCheckRetryAt : undefined
   const nextAccessCheck = accessCheckAt === undefined ? undefined : new Date(accessCheckAt)
   const backlogWait = task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">
