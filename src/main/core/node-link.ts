@@ -93,7 +93,7 @@ export interface LinkOptions {
 interface Message {
   seq?: number
   event?: CoreEvent
-  peerLink?: { version?: string; at?: number; queuedCalls?: boolean; encryptionKey?: unknown; encryptionKeySignature?: unknown }
+  peerLink?: { version?: string; at?: number; queuedCalls?: boolean; exactReviewSendBack?: boolean; encryptionKey?: unknown; encryptionKeySignature?: unknown }
   eventChunk?: string
   lastChunk?: boolean
   permissionEnded?: number | null
@@ -130,11 +130,16 @@ export class NodeLink {
   private round = 0
   private closeLink?: (reason: LinkEnd) => void
   private callQueueSupported?: boolean
+  private exactReviewSupported = false
   private credentials: LinkCredentials
   private renewing?: Promise<void>
 
   get supportsQueuedCalls(): boolean | undefined {
     return this.open ? this.callQueueSupported : undefined
+  }
+
+  get supportsExactReviewSendBack(): boolean {
+    return this.open && this.exactReviewSupported
   }
 
   /**
@@ -514,6 +519,7 @@ export class NodeLink {
         this.socket = undefined
         this.closeLink = undefined
         this.callQueueSupported = undefined
+        this.exactReviewSupported = false
       }
       if (opened) {
         connected()
@@ -563,6 +569,7 @@ export class NodeLink {
         const peer = data.peerLink
         if (peer != null && typeof peer === 'object') {
           this.callQueueSupported = peer.queuedCalls === true
+          this.exactReviewSupported = peer.exactReviewSendBack === true
           const at = Date.now()
           // The socket is pinned to the other computer's identity key, which also signs its encryption key.
           const encryptionKey = agent === undefined ? undefined : this.options.encryptionKey?.()
@@ -662,6 +669,7 @@ export class NodeLink {
         const { share } = event
         const selection = (value: unknown) => value === 'all' || (Array.isArray(value) && value.every(id => typeof id === 'string'))
         if (share == null || !selection(share.agents) || !selection(share.projects) || typeof share.syncWrites !== 'boolean') return
+        if (!encrypted) delete share.deskDecisionReadUntil
         if (this.on.share?.(share)) {
           this.boards.clear()
           this.on.reset(true)

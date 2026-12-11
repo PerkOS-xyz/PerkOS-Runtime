@@ -54,7 +54,7 @@ import { deviceHttps } from './core/device-https'
 import { cleanComputerName } from '../shared/computer-name'
 import { networkLabel, networkRank, parseHardwarePorts } from '../shared/network-label'
 import { forOthers, forwardEvents, NOT_TO_LINKED_COMPUTERS } from './events'
-import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, REACH_NEEDS_WINDOW, taskInPermission, versionForLink, type LinkReachChange } from './link-permission'
+import { deskHandoffLinkAllowed, endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, REACH_NEEDS_WINDOW, taskInPermission, versionForLink, type LinkReachChange } from './link-permission'
 import type {} from './plugins/node-load'
 import * as lending from './plugins/lending'
 import { fitsLimits, LendingDesk } from './plugins/lending/desk'
@@ -2608,6 +2608,8 @@ export class RemoteAccess {
       if (peer !== undefined && NOT_TO_LINKED_COMPUTERS.has(event.type)) return undefined
       if (event.type === 'link/joined') return peer !== undefined && event.recipients?.includes(deviceId)
         ? { type: event.type, id: event.id, name: event.name } : undefined
+      if ((event.type === 'turn/done' || event.type === 'turn/revised')
+        && event.message.card?.kind === 'proposal' && event.message.card.deskSetup === true) return undefined
       if (peer === undefined && event.type === 'turn/done' && (event.message.sparkyFolderJob !== undefined
         || event.message.card?.kind === 'proposal' && event.message.card.folderProjectId !== undefined)) return undefined
       return peer === undefined ? event : grant === undefined ? undefined : linkEvent(this.ctx, grant, event)
@@ -2625,7 +2627,8 @@ export class RemoteAccess {
       const self = this.ctx.get('nodes')?.self()
       const syncWrites = fullShare(permission) && LINK_ACTIONS.every(action => permission.may.includes(action))
       const builderLimitEditable = linkCall(this.ctx, permission, 'nodes.setBuilderLimit', []).allowed
-      const payload = JSON.stringify({ event: { type: 'link/share', share: { agents, projects, syncWrites, builderLimitEditable,
+      const deskDecisionReadUntil = deskHandoffLinkAllowed(permission) ? permission.until ?? null : false
+      const payload = JSON.stringify({ event: { type: 'link/share', share: { agents, projects, syncWrites, builderLimitEditable, deskDecisionReadUntil,
         roster: roster ?? (!fullShare(permission) && self !== undefined
           ? { nodeId: self.id, name: self.name, version: self.version, busy: 0, agents: [] } : undefined) } } })
       if (payload === lastShare || client.readyState !== client.OPEN) return false
@@ -2730,7 +2733,7 @@ export class RemoteAccess {
       this.peerLinks.set(client, journal)
       if (peerHandshake) {
         const nodes = this.ctx.get('nodes')
-        enqueuePayload({ peerLink: { at: startedAt, version: nodes?.version?.version, queuedCalls: true,
+        enqueuePayload({ peerLink: { at: startedAt, version: nodes?.version?.version, queuedCalls: true, exactReviewSendBack: true,
           encryptionKey: tls && key !== undefined ? nodes?.encryptionKey : undefined,
           encryptionKeySignature: tls && key !== undefined ? nodes?.encryptionKeySignature() : undefined } })
         handshakeTimer = setTimeout(() => journal.connect(), 5_000).unref()

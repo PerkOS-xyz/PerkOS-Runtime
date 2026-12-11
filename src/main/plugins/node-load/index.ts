@@ -1,7 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { NodeLoadSampler, type SamplerOptions } from './sampler'
 
-export type { AppLoad, ElectronMetrics } from './sampler'
+export type { AppLoad, ElectronMetrics, RuntimeWindowState } from './sampler'
 
 export const name = 'node-load'
 export const inject = ['nodes']

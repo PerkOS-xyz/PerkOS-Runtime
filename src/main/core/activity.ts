@@ -2,6 +2,12 @@ import type { ToolView } from '../../shared/contract'
 import { cutMiddle, THINKING } from '../../shared/activity'
 import { looksSecret } from './knowledge/note'
 
+const FILE_EDIT_TOOLS = ['apply_patch', 'patch', 'edit', 'write', 'write_file', 'edit_file', 'multiedit', 'notebookedit']
+
+export function isFileEditTool(name: string): boolean {
+  return FILE_EDIT_TOOLS.includes(name.toLowerCase())
+}
+
 /** The single boundary before tool details reach a card or another computer. */
 export function describeActivity(tool: Pick<ToolView, 'name' | 'title' | 'state'>): string {
   if (tool.state !== 'running') return THINKING
@@ -20,7 +26,7 @@ export function describeActivity(tool: Pick<ToolView, 'name' | 'title' | 'state'
   const groups: Array<[string, string[]]> = [
     ['Checking:', ['check', 'typecheck']],
     ['Running', ['bash', 'shell', 'exec', 'exec_command', 'command', 'terminal', 'write_stdin']],
-    ['Editing', ['apply_patch', 'patch', 'edit', 'write', 'write_file', 'edit_file', 'multiedit', 'notebookedit']],
+    ['Editing', FILE_EDIT_TOOLS],
     ['Fetching', ['webfetch', 'fetch', 'browse', 'open_url']],
     ['Searching for', ['websearch', 'search', 'grep', 'glob', 'find', 'rg', 'ls', 'list']],
     ['Reading', ['read', 'read_file', 'view', 'cat', 'view_image', 'notebookread']],

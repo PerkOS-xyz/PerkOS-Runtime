@@ -5,16 +5,18 @@ import type { JournalEvent } from '../../../shared/journal-events'
 import { LINK_LAG_ALLOWANCE_MS, linkedTimeout } from '../../../shared/linked-timeout'
 import type { LogFields } from '../../../shared/logs'
 import { reviewHold, reviewHoldLine } from '../../../shared/review-limit'
-import { buildNodeExclusion, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, placeNew, readyToRoute, routeMoves, routingDecisionText, isRouterWait, silentOwner, silentOwnerNotice, skippedBuilders, taskLeaseExpired, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouteInput, type RouterOverview, type RouterStatus } from '../../../shared/routing'
+import { buildNodeExclusion, EXPIRED_TASK_LEASE_RULE, hasFreshRouterStatus, isQueuedForRouting, neverStarted, placeNew, readyToRoute, routeMoves, routingDecisionText, isRouterWait, silentOwner, silentOwnerNotice, skippedBuilders, taskLeaseExpired, whyNot, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, type RouteInput, type RouterOverview, type RouterStatus } from '../../../shared/routing'
 import { projectScope, TASK } from '../../core/board'
 import { listenBoard } from '../../core/board-queue'
 import type { BoardPass, PassWrite } from '../../core/projects'
 import type {} from '../../core/roster'
+import { HandoverQueries, handoverOperationId, validHandoverCounter, type HandoverOperation, type HandoverQuery } from './handover-receipt'
 
 const SETTLE_MS = 300
 const EVERY_MS = 15_000
 const STATUS_MS = 3_000 + LINK_LAG_ALLOWANCE_MS
 const HANDOVER_MS = 3_000 + LINK_LAG_ALLOWANCE_MS
+const MOVES_PER_LOOK = 3
 const PROMISE_MS = 60_000
 const REFUSAL_MS = 300_000
 const BETWEEN_MS = 3_000
@@ -91,8 +93,10 @@ export class RouterLook {
   private promises: Array<{ nodeId: string; agentId: string; until: number }> = []
   private readonly refused = new Map<string, { until: number; reason: string }>()
   private readonly placed = new Map<string, number>()
+  private readonly handoverQueries: HandoverQueries
 
-  constructor(private readonly ctx: Context, private readonly localStatus: (snapshot?: BoardPass) => RouterStatus) {
+  constructor(private readonly ctx: Context, private readonly localStatus: (snapshot?: BoardPass) => RouterStatus, dataDir: string) {
+    this.handoverQueries = new HandoverQueries(dataDir)
     listenBoard(ctx, 'router-look', { tasks: true, 'merge-requests': true, computers: true }, BETWEEN_MS, () => {
       if (this.disposed) return
       return new Promise<void>(resolve => {
@@ -236,6 +240,14 @@ export class RouterLook {
       this.lastStatuses.clear()
       this.ownerAnswers = new Map()
     }
+    const recoverable: HandoverQuery[] = []
+    const discarded = new Set<string>()
+    for (const query of this.handoverQueries.read()) {
+      const state = this.handoverQueryState(query, self, at)
+      if (state === 'ready') recoverable.push(query)
+      if (state === 'discard') discarded.add(query.operation.id)
+    }
+    this.handoverQueries.remove(discarded)
     if (this.ctx.brakes.stopped || boards.length === 0) return
     this.lastStart = at
 
@@ -245,7 +257,7 @@ export class RouterLook {
     const eligible = boards.filter(({ project }) => project.autoRun === true && project.rebalanceWaiting !== false)
       .map(({ project, board }) => ({ project, board, hold: reviewHold(project, board) }))
     const active = eligible.filter(({ hold }) => !hold.held)
-    const needsStatus = eligible.length > 0 || placing.length > 0
+    const needsStatus = eligible.length > 0 || placing.length > 0 || recoverable.length > 0
     const ids = needsStatus ? this.ctx.nodes.list().filter(node => node.state === 'online' && node.id !== self).map(node => node.id) : []
     const statuses: Record<string, RouterStatus> = Object.create(null)
     const unanswered: string[] = []
@@ -280,7 +292,8 @@ export class RouterLook {
     for (const [taskId, { until }] of this.refused) {
       if (until <= now) this.refused.delete(taskId)
     }
-    const refused = new Set(this.refused.keys())
+    const pendingHandover = new Set(recoverable.map(query => query.taskId))
+    const refused = new Set([...this.refused.keys(), ...pendingHandover])
     const usedDestinations = new Set<string>()
     const plans = active.map(({ project, board }) => {
       const moving = project.router?.moves === true
@@ -289,7 +302,7 @@ export class RouterLook {
         && taskLeaseExpired(task, this.ctx.projects.taskLease(task), now)).map(task => task.id))
       const plan = routeMoves({
         ...ownerStatus, project, board: claimed.board, statuses: claimed.statuses, agents, settings: project.router?.settings, expiredLeases,
-        ...(moving ? { promised, refused, usedDestinations, moveLimit: 3 - usedDestinations.size }
+        ...(moving ? { promised, refused, usedDestinations, moveLimit: MOVES_PER_LOOK - usedDestinations.size }
           : { promised: {}, refused: new Set<string>() }),
       })
       const moves = plan.moves.map(move => move.from === NO_COMPUTER ? { ...move, from: self, text: NO_COMPUTER_TEXT } : move)
@@ -305,7 +318,8 @@ export class RouterLook {
     const readyCount = plans.reduce((count, plan) => count + plan.moves.length + plan.kept.length, 0)
       + eligible.reduce((count, { board, hold }) => count + (hold.held ? readyToRoute(board).length : 0), 0)
     const waiting = new Map(plans.map(({ project, kept }) => [project.id, new Map(kept.map(({ taskId, reason, notice }) =>
-      [taskId, (reason === 'refused lately' ? this.refused.get(taskId)?.reason : notice) ?? reason]))]))
+      [taskId, (reason === 'refused lately' ? this.refused.get(taskId)?.reason
+        ?? (pendingHandover.has(taskId) ? 'Waiting for confirmation from the previous owner.' : undefined) : notice) ?? reason]))]))
     this.lastLook = { at, durationMs, ready: readyCount, statuses, unanswered, waiting }
     for (const id of this.lastStatuses.keys()) if (!this.ownerAnswers.has(id)) this.lastStatuses.delete(id)
     for (const id of ids) {
@@ -382,11 +396,11 @@ export class RouterLook {
         if (move.to.nodeId === self && !this.ctx.router.takes) continue
         const before = byId.get(move.taskId)!
         const task = this.ctx.projects.currentBoardTask(project.id, move.taskId)
-        if (task === undefined || task.ownerNode !== before.ownerNode || task.agentId !== before.agentId
+        if (task === undefined || task.ownerNode !== before.ownerNode || task.agentId !== before.agentId || task.ownerCounter !== before.ownerCounter
           || task.status !== before.status || task.pin?.nodeId !== before.pin?.nodeId
           || task.pin?.agentId !== before.pin?.agentId || task.dispatchState !== before.dispatchState) continue
 
-        const reason = await this.handover(project.id, move, self, before)
+        const reason = await this.handover(project.id, move, self, before, undefined, statuses[move.from]?.handoverReceipts === true)
         if (reason === 'task lease is no longer expired') continue
         const fields = { projectId: project.id, taskId: task.id, taskCode: task.code }
         // The winner also appears in candidates. Keep both in the journal.
@@ -413,6 +427,7 @@ export class RouterLook {
       this.showOwnerWaits(project, board, waits, writes)
     }
     this.ctx.projects.writePass(writes)
+    if (!this.disposed && !this.ctx.brakes.stopped) await this.recoverHandovers(recoverable, statuses, self)
   }
 
   private showOwnerWaits(project: Project, board: Task[], waits: ReadonlyMap<string, string>, writes: PassWrite[]): void {
@@ -435,14 +450,76 @@ export class RouterLook {
     }
   }
 
+  private handoverQueryState(query: HandoverQuery, self: string, now: number): 'ready' | 'wait' | 'discard' {
+    const { operation, taskId, from, to, deadline } = query
+    const { projectId, counter } = operation
+    if (deadline + REFUSAL_MS <= now || operation.id !== handoverOperationId(projectId, taskId, from, counter, self, to)) return 'discard'
+    const router = this.ctx.projects.router(projectId)
+    if (router !== undefined && (router.nodeId !== self || router.moves !== true)) return 'discard'
+    const task = this.ctx.projects.currentBoardTask(projectId, taskId)
+    // A shared board can still be missing this task while its local projection catches up.
+    if (router === undefined || task?.ownerCounter === undefined || task.ownerCounter < counter) return 'wait'
+    if (task.ownerCounter === counter && task.ownerNode !== from) return 'discard'
+    return 'ready'
+  }
+
+  private async recoverHandovers(queries: HandoverQuery[], statuses: Record<string, RouterStatus>, self: string): Promise<void> {
+    const eligible = queries.filter(query => {
+      const status = statuses[query.from]
+      return hasFreshRouterStatus(status, query.from, Date.now()) && status.handoverReceipts === true
+        && this.handoverQueryState(query, self, Date.now()) === 'ready'
+    })
+    // Use the same per-look budget as ordinary moves.
+    await Promise.all(eligible.slice(0, MOVES_PER_LOOK).map(async query => {
+      const result = await this.readHandoverReceipt(query)
+      if (this.disposed || this.handoverQueryState(query, self, Date.now()) !== 'ready') return
+      if (result?.moved !== true && result?.moved !== false) return
+      const revoked = !result.moved && (result.reason === 'router handover is no longer authorized'
+        || result.reason === 'only the project router may ask by itself')
+      // An unobserved receipt may still arrive. Older peers can also refuse the deliberately expired read.
+      const absent = !result.moved && result.reason === 'handover receipt unavailable' && statuses[query.from]!.at >= query.deadline
+      if (!result.moved && !revoked && !absent) return
+      this.handoverQueries.remove(new Set([query.operation.id]))
+      if (result.moved) {
+        this.refused.set(query.taskId, { until: query.deadline + REFUSAL_MS, reason: 'Waiting for the confirmed handover to sync.' })
+        this.write('router.handover_confirmed', {
+          projectId: query.operation.projectId, taskId: query.taskId, msg: 'The owner confirmed the handover.',
+          data: { from: query.from, to: query.to.ownerNode, counter: query.operation.counter },
+        })
+      }
+    }))
+  }
+
+  private async callHandover(from: string, taskId: string, to: HandoverQuery['to'] & { ownerName: string }, why: object) {
+    let timer: NodeJS.Timeout | undefined
+    try {
+      return await Promise.race([
+        this.ctx.nodes.call(from, 'router.handover', [taskId, to, why], BY_ITSELF) as
+          Promise<Awaited<ReturnType<Context['router']['handover']>>>,
+        new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), HANDOVER_MS) }),
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
+  private readHandoverReceipt(query: HandoverQuery) {
+    // A peer rolled back after its status report may ignore receiptOnly. Its deadline still forbids a move.
+    return this.callHandover(query.from, query.taskId, { ...query.to, ownerName: '' }, {
+      rule: 'handover receipt', text: '', deadline: 0, operation: { ...query.operation, receiptOnly: true },
+    }).catch(error => {
+      this.ctx.get('log')?.error('router.look', 'look.ts handover receipt', error, { expected: true })
+      return undefined
+    })
+  }
+
   private async handover(projectId: string, move: {
     taskId: string; from: string; to: { nodeId: string; name: string; agentId?: string; agentName?: string }; rule: string; text: string
     silentOwner?: { name: string; at: number }
-  }, self: string, task: Task, expectedPlacementAt?: number): Promise<string | undefined> {
+  }, self: string, task: Task, expectedPlacementAt?: number, supportsReceipts = false): Promise<string | undefined> {
     const to = { ownerNode: move.to.nodeId, ownerName: move.to.name, agentId: move.to.agentId, agentName: move.to.agentName }
     const why = { rule: move.rule, text: move.text, expectedAgentId: expectedPlacementAt === undefined ? task.agentId ?? null : null,
       ...(expectedPlacementAt === undefined ? {} : { expectedPlacementAt }), deadline: Date.now() + HANDOVER_MS }
-    let timer: NodeJS.Timeout | undefined
     try {
       const expired = move.rule === EXPIRED_TASK_LEASE_RULE
       if ((move.from === self || move.silentOwner !== undefined || expired)
@@ -457,21 +534,40 @@ export class RouterLook {
         const result = this.ctx.router.reclaim(move.taskId, to, why, { nodeId: move.from, ...move.silentOwner })
         return result.moved ? undefined : result.reason
       }
-      const result = await (move.from === self
-        ? this.ctx.router.handover(move.taskId, to, why)
-        : Promise.race([
-          this.ctx.nodes.call(move.from, 'router.handover', [move.taskId, to, why], BY_ITSELF) as Promise<Awaited<ReturnType<Context['router']['handover']>>>,
-          new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), HANDOVER_MS) }),
-        ]))
-      if (move.from !== self && result === undefined) {
-        return linkedTimeout(this.ctx.nodes.list().find(node => node.id === move.from)?.name ?? move.from)
+      if (move.from === self) {
+        const result = await this.ctx.router.handover(move.taskId, to, why)
+        return result.moved ? undefined : result.reason
       }
-      if (result?.moved === true) return undefined
-      return result?.reason ?? 'The owner declined the handover.'
+      const counter = task.ownerCounter
+      const operation: HandoverOperation | undefined = supportsReceipts && expectedPlacementAt === undefined
+        && task.ownerNode === move.from && validHandoverCounter(counter)
+        ? { id: handoverOperationId(projectId, move.taskId, move.from, counter, self, to), projectId, counter } : undefined
+      const query = operation === undefined ? undefined : {
+        taskId: move.taskId, from: move.from, to: { ownerNode: to.ownerNode, agentId: to.agentId }, operation, deadline: why.deadline,
+      }
+      if (query !== undefined) this.handoverQueries.save(query)
+      let failure = linkedTimeout(this.ctx.nodes.list().find(node => node.id === move.from)?.name ?? move.from)
+      let result
+      try {
+        result = await this.callHandover(move.from, move.taskId, to, operation === undefined ? why : { ...why, operation })
+      } catch (error) {
+        failure = error instanceof Error ? error.message : String(error)
+      }
+      if (this.disposed) return 'router stopped'
+      if (result !== undefined) {
+        if (query !== undefined) this.handoverQueries.remove(new Set([query.operation.id]))
+        return result?.moved === true ? undefined : result?.reason ?? 'The owner declined the handover.'
+      }
+      if (query !== undefined && this.handoverQueryState(query, self, Date.now()) === 'ready') {
+        const receipt = await this.readHandoverReceipt(query)
+        if (receipt?.moved === true && !this.disposed && this.handoverQueryState(query, self, Date.now()) === 'ready') {
+          this.handoverQueries.remove(new Set([query.operation.id]))
+          return undefined
+        }
+      }
+      return failure
     } catch (error) {
       return error instanceof Error ? error.message : String(error)
-    } finally {
-      clearTimeout(timer)
     }
   }
 
