@@ -103,6 +103,7 @@ import type {} from './knowledge'
 import { knowledgeRouteClass, privacyOmissions } from './knowledge-privacy'
 import { knowledgeSanitizer, maskedKnowledgeNotice, type KnowledgeSanitizer } from './knowledge-sanitize'
 import { looksSecret } from './knowledge/note'
+import { fittedSources, type KnowledgeSourceSpan } from './knowledge/receipts'
 import { redact } from './log'
 import { readJson, writeJson } from './store'
 import { taskSavedFileMatches, taskWriteFile } from './task-files'
@@ -289,6 +290,10 @@ function readBuildChecks(folder: string, projectRoot: string | undefined, base: 
 }
 type RunWorkspace = ReturnType<typeof buildWorkspace> & {
   knowledgeProject?: string
+  knowledgeSources?: {
+    runId: string
+    sections: Record<'Knowledge' | 'Project rules', KnowledgeSourceSpan[]>
+  }
   chatId?: string
   privacyNotice?: string
   browserEvidence?: BrowserEvidence
@@ -8545,10 +8550,13 @@ export class Work extends Service {
       const omissions = privacyOmissions(routeClass, folder)
       const canRead = privacyKey === undefined ? undefined : omissions.track(policy)
       run.chatId = workspace.chatId = buildChatId(taskId, projectOnlyKnowledge, privacyKey === undefined ? undefined : `${project.orgId}-${privacyKey}`)
-      const knowledge = vault?.relevant(`${task.name}\n${task.prompt}`, project.id, undefined, projectOnlyKnowledge, canRead, sanitizer)
+      const sources: NonNullable<RunWorkspace['knowledgeSources']>['sections'] = { Knowledge: [], 'Project rules': [] }
+      workspace.knowledgeSources = { runId: attempt.runId, sections: sources }
+      const knowledge = vault?.relevant(`${task.name}\n${task.prompt}`, project.id, undefined, projectOnlyKnowledge, canRead, sanitizer, sources.Knowledge)
+      const rules = vault?.rules(project.id, canRead, sanitizer, sources['Project rules'])
       // A last attempt can quote knowledge from a turn that ran before the opt-in.
       const contextTask = sanitizer === undefined ? promptTask : { ...promptTask, result: undefined }
-      const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: contextTask, agent, reviewBudget, knowledge, rules: vault?.rules(project.id, canRead, sanitizer), shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
+      const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: contextTask, agent, reviewBudget, knowledge, rules, shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
       workspace.privacyNotice = omissions.notice()
       const fileInstruction = sanitizer?.fileInstruction()
       if (fileInstruction) context.push({ name: 'Knowledge placeholder instructions', priority: 0, required: true, text: fileInstruction })
@@ -9345,7 +9353,8 @@ export class Work extends Service {
       ? [`You are ${agent.name}, an agent in PerkOS Runtime, working on a task in the project's folder ${workspace.folder}.`, agent.instructions].filter(part => part.trim() !== '').join('\n\n')
       : agent.instructions
     const separator = context === undefined ? '' : '\n\n'
-    const journalFields = { ...taskJournal(subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)), agentId: agent.id }
+    const subject = subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)
+    const journalFields = { ...taskJournal(subject), agentId: agent.id }
     const window = await modelWindow(picked.runtime, picked.model)
     if (this.gone() || signal.aborted) throw new Error('Stopped.')
     const trims: ContextTrim[] = []
@@ -9361,7 +9370,16 @@ export class Work extends Service {
     }
     const knowledge = this.ctx.get('knowledge')
     const fittedNotes = fitted.slice(1).filter((_text, index) => isKnowledge(index)).join(separator)
-    knowledge?.journal(fittedNotes, journalFields, workspace?.knowledgeProject)
+    const provenance = workspace?.knowledgeSources
+    const sources = provenance === undefined ? undefined : context?.flatMap(({ name, text }, index) =>
+      name === 'Knowledge' || name === 'Project rules' ? fittedSources(text, fitted[index + 1]!, provenance.sections[name]) : [])
+    knowledge?.journal(fittedNotes, journalFields, workspace?.knowledgeProject, sources?.length)
+    let recorded = false
+    const recordSources = () => {
+      if (recorded || signal.aborted || subject?.attempt === undefined || provenance?.runId !== subject.attempt.runId || !sources?.length) return
+      recorded = true
+      knowledge?.recordDispatchSources(subject, knowledgeRouteClass(picked.status, picked.model), sources)
+    }
     prompt = fitted.slice(1).join(separator)
     if (protectedKnowledge !== undefined) {
       const count = protectedKnowledge.sanitizer.retain(context === undefined ? prompt : fittedNotes)
@@ -9396,8 +9414,8 @@ export class Work extends Service {
           deadline?.output()
           onActivity?.(THINKING)
         },
-        onText: add,
-        onTool: showTool,
+        onText: delta => { if (delta !== '') recordSources(); add(delta) },
+        onTool: tool => { recordSources(); showTool(tool) },
         onCommand: outcome => {
           deadline?.output()
           if (outcome === 'ran') command(outcome)
@@ -9405,6 +9423,7 @@ export class Work extends Service {
         onApproval: approval => { if (!signal.aborted) deadline?.approval(approval) },
         onUsage: (route, promptTokens, output, cached) => {
           if (signal.aborted) return
+          recordSources()
           deadline?.output()
           journalRun.count({ type: 'usage', route: route.id, prompt: promptTokens, output, cached, turns: 1 }, route.model)
         },
@@ -9419,6 +9438,7 @@ export class Work extends Service {
     for await (const chunk of chunks) {
       if (this.gone()) throw new Error('Stopped.')
       signal.throwIfAborted()
+      if (chunk.type === 'usage' || chunk.type === 'tool' || chunk.type === 'text' && chunk.delta !== '') recordSources()
       if (planning) {
         if (chunk.type === 'tool' || chunk.type === 'command' || chunk.type === 'approval') {
           throw new Error('The planner attempted to use a tool. Start planning again.')

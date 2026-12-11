@@ -200,6 +200,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     proof: { image: (taskId, id) => call('proof.image', taskId, id) },
     media: { settings: () => call('media.settings'), save: settings => call('media.save', settings) },
     tasks: {
+      knowledgeEvidence: (projectId, taskId) => call('tasks.knowledgeEvidence', projectId, taskId),
       buildWaits: projectId => call('tasks.buildWaits', projectId),
       moveWaitingBuild: (taskId, ownerNode, agentId) => call('tasks.moveWaitingBuild', taskId, ownerNode, agentId),
       list: projectId => call('tasks.list', projectId),

@@ -22,6 +22,7 @@ import { CLOSED_WITHOUT_MERGE, resolveTaskParents, waitingFor } from '../../../s
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
+import { TaskKnowledgeEvidence } from './TaskKnowledgeEvidence'
 import { CodeView } from './CodeView'
 import { FolderDeliveryCopy } from './FolderDeliveryCopy'
 import { FolderCriterionEvidence } from './FolderCriterionEvidence'
@@ -723,6 +724,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   <ul>{slice.files.map(file => <li key={file}>{file}</li>)}</ul>
                 </li>)}</ol>}
               </section>}
+              {!onDevice && task?.attempt !== undefined && window.perkos.tasks.knowledgeEvidence !== undefined &&
+                <TaskKnowledgeEvidence key={task.attempt.runId} projectId={task.projectId} taskId={task.id} />}
               <EditFields folded={task?.status === 'Done'}>
                 <div className="field">
                   <label htmlFor="task-name">Task</label>

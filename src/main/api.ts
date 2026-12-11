@@ -2222,6 +2222,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'tasks.writeFile': (id, path, hash, contents) => onOwner(id, 'tasks.writeFile', [path, hash, contents], taskId => ctx.work.saveTaskFile(taskId, path, hash, contents, by)),
     'tasks.runFreshChecks': id => onOwner(id, 'tasks.runFreshChecks', [], taskId => ctx.work.runFreshChecks(taskId, by)),
     'tasks.finishEditing': id => onOwner(id, 'tasks.finishEditing', [], taskId => ctx.work.finishTaskEditing(taskId)),
+    'tasks.knowledgeEvidence': (projectId, taskId) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      return ctx.get('knowledge')?.dispatchSources(text(projectId, 'project'), text(taskId, 'task'))
+    },
     [TASK_RUN_EVIDENCE]: (projectId, taskId) => taskRunEvidence(ctx, text(projectId, 'project'), text(taskId, 'task')),
     [MAIN_TEST_CALL]: (projectId, file) => {
       if (behind?.for.kind !== 'sparky') throw new Error(NOT_FOR_AN_AGENT)

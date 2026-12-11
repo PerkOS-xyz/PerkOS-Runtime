@@ -239,6 +239,19 @@ it('refuses a paired device before reading project data or saving a desk', () =>
   expect(saveDesk).not.toHaveBeenCalled()
 })
 
+it('reads Knowledge evidence only from a registered desktop main frame', async () => {
+  const { ctx, second } = setup(true)
+  const dispatchSources = vi.fn(() => ({ attempt: 1, sources: [] }))
+  ctx.provide('knowledge')
+  ctx.set('knowledge', { dispatchSources })
+  const read = handlers.get('perkos:tasks.knowledgeEvidence')!
+  await expect(read(makeWindow().event, 'project', 'task')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(read({ ...second.event, senderFrame: {} }, 'project', 'task')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  expect(dispatchSources).not.toHaveBeenCalled()
+  await expect(read(second.event, 'project', 'task')).resolves.toEqual({ attempt: 1, sources: [] })
+  expect(dispatchSources).toHaveBeenCalledOnce()
+})
+
 it('limits Desk profile commands to registered desktop main frames', async () => {
   const { ctx, second } = setup(true)
   const desks = {
