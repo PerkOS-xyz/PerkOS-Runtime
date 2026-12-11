@@ -2674,6 +2674,8 @@ export interface PerkosApi {
       key: string, draft: import('./desk-handoff').LinkedDeskOfferDraft): Promise<import('./desk-handoff').LinkedDeskOfferReceipt>
     decideLinkedDeskOffer(projectId: string, taskId: string, offerId: string, decision: import('./desk-handoff').LinkedDeskOfferDecision):
       Promise<import('./desk-handoff').LinkedDeskOfferDecisionReceipt>
+    getLinkedDeskOfferResult(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,
+      key: string, offerId: string): Promise<import('./desk-handoff').LinkedDeskOfferResult>
     sendBack(id: string, note: string, requestId?: string): Promise<void | QueuedLinkedCall>
     sendBackReview(id: string, note: string, revision: string): Promise<void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */

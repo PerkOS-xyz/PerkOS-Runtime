@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { LinkPermission } from '../../../shared/contract'
 import { DESK_HANDOFF_LIMITS, LINKED_DESK_HANDOFF_OFFER } from '../../../shared/desk-handoff'
-import type { DeskHandoffView, LinkedDeskHandoffClaim, LinkedDeskOffer, LinkedDeskOfferDecision, LinkedDeskOfferDecisionReceipt, LinkedDeskOfferDraft, LinkedDeskOfferReceipt } from '../../../shared/desk-handoff'
+import type { DeskHandoffView, LinkedDeskHandoffClaim, LinkedDeskOffer, LinkedDeskOfferDecision, LinkedDeskOfferDecisionReceipt, LinkedDeskOfferDraft, LinkedDeskOfferReceipt, LinkedDeskOfferResult } from '../../../shared/desk-handoff'
 import { hasUnseen } from '../../../shared/unseen'
 import { field } from '../../core/json'
 import { readJson, writeJson } from '../../core/store'
@@ -105,16 +105,48 @@ export function decideLinkedOffer(ctx: Context, projectId: string, taskId: strin
   return receipt
 }
 
+function requireOfferProof(key: string, proof: unknown, grant: LinkPermission, now: number): void {
+  const until = field(proof, 'until')
+  const mac = field(proof, 'mac')
+  if (typeof until !== 'number' || !Number.isSafeInteger(until) || until <= now || until > now + PROOF_MS
+    || typeof mac !== 'string' || !/^[a-f0-9]{64}$/.test(mac) || !timingSafeEqual(proofMac(key, until, grant), Buffer.from(mac, 'hex'))) {
+    throw new Error('Verify the connected Desk seat again.')
+  }
+}
+
+export function readLinkedOfferResult(value: unknown, id: string, claim: LinkedDeskHandoffClaim): LinkedDeskOfferResult {
+  const status = field(value, 'status')
+  if (field(value, 'id') !== id) throw new Error('The linked computer returned a different Desk proposal.')
+  if (status === 'pending' || status === 'unavailable') return { id, status }
+  const receipt = field(value, 'receipt')
+  const decision = field(receipt, 'decision')
+  const decidedAt = field(receipt, 'decidedAt')
+  if (status !== 'decided' || field(receipt, 'id') !== id || field(receipt, 'runId') !== claim.runId
+    || field(receipt, 'seatId') !== claim.seatId || (decision !== 'accepted' && decision !== 'declined')
+    || typeof decidedAt !== 'number' || !Number.isSafeInteger(decidedAt) || decidedAt < 0) {
+    throw new Error('The linked computer did not return an exact Desk decision.')
+  }
+  return { id, status, receipt: { id, runId: claim.runId, seatId: claim.seatId, decision, decidedAt } }
+}
+
+export function linkedOfferResult(ctx: Context, projectId: string, peer: string, input: unknown, proof: unknown, id: string,
+  grant: LinkPermission): LinkedDeskOfferResult {
+  const { key, claim, nodeId } = verifyLinkedHandoff(ctx, projectId, peer, input)
+  requireOfferProof(key, proof, grant, Date.now())
+  if (linkedOfferId(projectId, peer, nodeId, claim) !== id) throw new Error('Choose the linked Desk proposal for this attempt.')
+  const held = readLinkedOffers(ctx, projectId, claim.taskId)
+  const saved = held.find(record => record.id === id)
+  if (saved?.decisionReceipt) return readLinkedOfferResult({ id, status: 'decided', receipt: saved.decisionReceipt }, id, claim)
+  if (saved && currentBody(ctx, projectId, claim.taskId, saved)) return { id, status: 'pending' }
+  if (saved?.body) writeJson(offerFile(ctx, projectId, claim.taskId), held.map(record => record === saved ? { ...record, body: undefined } : record))
+  return { id, status: 'unavailable' }
+}
+
 export function holdLinkedOffer(ctx: Context, projectId: string, peer: string, input: unknown, proof: unknown, draft: unknown,
   grant: LinkPermission): LinkedDeskOfferReceipt {
   const { key, claim, nodeId } = verifyLinkedHandoff(ctx, projectId, peer, input)
-  const until = field(proof, 'until')
-  const mac = field(proof, 'mac')
   const now = Date.now()
-  if (typeof until !== 'number' || !Number.isSafeInteger(until) || until <= now || until > now + PROOF_MS
-    || typeof mac !== 'string' || !/^[a-f0-9]{64}$/.test(mac) || !timingSafeEqual(proofMac(key, until, grant), Buffer.from(mac, 'hex'))) {
-    throw new Error('Verify the connected Desk seat again before sending.')
-  }
+  requireOfferProof(key, proof, grant, now)
   const offer = readLinkedOfferDraft(draft)
   const id = linkedOfferId(projectId, peer, nodeId, claim)
   const fingerprint = sha([key, offer])

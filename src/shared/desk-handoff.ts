@@ -54,6 +54,7 @@ type DeskHandoffFollowUp = { state: 'ready' | 'unavailable' }
 
 export const LINKED_DESK_HANDOFF_PREFLIGHT = 'tasks.linkedDeskHandoffPreflight'
 export const LINKED_DESK_HANDOFF_OFFER = 'tasks.linkedDeskHandoffOffer'
+export const LINKED_DESK_HANDOFF_RESULT = 'tasks.linkedDeskHandoffResult'
 
 export interface LinkedDeskHandoffDestination extends DeskHandoffSeat {
   nodeId: string
@@ -74,6 +75,7 @@ export interface LinkedDeskHandoffPreview {
   destination: LinkedDeskHandoffDestination
   runId: string
   key: string
+  offerId: string
 }
 
 export type LinkedDeskOfferDraft = Pick<DeskHandoffDraft, 'brief' | 'acceptance' | 'tokenBudget'>
@@ -94,6 +96,9 @@ export interface LinkedDeskOfferDecisionReceipt {
   decision: LinkedDeskOfferDecision
   decidedAt: number
 }
+
+export type LinkedDeskOfferResult = { id: string; status: 'pending' | 'unavailable' }
+  | { id: string; status: 'decided'; receipt: LinkedDeskOfferDecisionReceipt }
 
 export interface DeskHandoffView {
   attempt?: { runId: string; runNumber: number }
