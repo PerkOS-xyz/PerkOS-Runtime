@@ -9,6 +9,7 @@ import { sparkyAvailability } from '../src/shared/sparky-recovery'
 import { OnDevice } from '../src/renderer/src/remote/device'
 import { deskCard, readDesk } from '../src/shared/desks'
 import operations from '../docs/desks/operations-routine.json'
+import themeStudio from '../docs/desks/theme-studio.json'
 
 // The conversation as text, with the row of buttons Home puts above the box.
 vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ history, live, completed, above, foot, onSend, onSpokenSend, card }) => <div><pre data-completed>{completed?.content ?? ''}</pre><pre data-history>{history.map(message => message.content).join('\n---\n')}</pre><pre data-live>{live?.text ?? ''}</pre>{history.map((message, index) => <React.Fragment key={index}>{card?.(message)}</React.Fragment>)}{above}{foot}
@@ -272,6 +273,30 @@ it.each([
   await act(async () => [...card.querySelectorAll('button')].find(each => each.textContent.trim() === 'Open in wizard').click())
   expect(started.mock.calls[0][0]).toBe(desk.id)
   expect(started.mock.calls[0][1]).not.toHaveProperty('seats')
+  expect(create).not.toHaveBeenCalled()
+})
+
+it('opens Theme Studio setup with the brief intact when an incomplete reply suggests a folder and seats', async () => {
+  const desk = readDesk(themeStudio)
+  const create = vi.fn(async () => {})
+  const look = vi.fn(async () => {})
+  window.perkos.desks.list = async () => [deskCard(desk)]
+  window.perkos.desks.get = async () => desk
+  window.perkos.desks.look = look
+  window.perkos.desks.create = create
+  const goal = 'Verify contrast and review board and chat previews without logos.'
+  await talk(said('Theme Builder can do it.\nACTION: start Theme Studio | Portable Dark | ' + goal
+    + ' /Users/theme-studio/test | seats: {"Theme Builder":"Sparky", "Contrast Reviewer":"Sparky"}'))
+  const card = container.querySelector('.sparky-card')
+  expect(card.textContent).toContain(goal)
+  expect(card.textContent).toContain('Theme designer · builder')
+  expect(card.textContent).toContain('Theme reviewer · reviewer')
+  expect(card.textContent).not.toMatch(/Theme Builder|Contrast Reviewer|\/Users\/theme-studio/)
+  expect(card.querySelector('button.primary')).toBeNull()
+  const setup = [...card.querySelectorAll('button')].find(each => each.textContent.trim() === 'Open in wizard')
+  await act(async () => setup.click())
+  expect(started).toHaveBeenCalledExactlyOnceWith(desk.id, { name: 'Portable Dark', goal })
+  expect(look).not.toHaveBeenCalled()
   expect(create).not.toHaveBeenCalled()
 })
 

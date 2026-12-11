@@ -67,6 +67,25 @@ describe('what Sparky proposes from Home', () => {
     expect(read('ACTION: start Development | Site | Fast | and small').action).toMatchObject({ name: 'Site', goal: 'Fast | and small' })
   })
 
+  it('recovers the goal when a setup reply omitted the folder separator before its seat suggestions', () => {
+    const catalogue = [{ ...desks[0]!, id: 'theme-studio', name: 'Theme Studio' }]
+    const goal = 'Create a portable dark theme template for a calm work board and chat, verify readable contrast, and review separate previews without logos or marks.'
+    const line = 'ACTION: start Theme Studio | Theme Studio Portable Dark | ' + goal + ' /Users/theme-studio/test'
+      + ' | seats: {"Theme Builder":"Sparky", "Contrast Reviewer":"Sparky"}'
+    expect(readAction(line, projects, catalogue).action).toEqual({
+      kind: 'start', deskId: 'theme-studio', deskName: 'Theme Studio', name: 'Theme Studio Portable Dark', goal,
+    })
+    const incomplete = 'ACTION: start Theme Studio | Studio | Review the example in /tmp/brief | seats: {}'
+    expect(readAction(incomplete, projects, catalogue).action).toMatchObject({
+      kind: 'start', deskId: 'theme-studio', goal: 'Review the example in /tmp/brief',
+    })
+    const authored = 'ACTION: start Theme Studio | Studio | Review the palette | /tmp/theme | seats: {"Theme designer":"Design agent"}'
+    expect(readAction(authored, projects, catalogue).action).toMatchObject({
+      kind: 'create', deskId: 'theme-studio',
+      seed: { goal: 'Review the palette', folder: '/tmp/theme', seats: { 'Theme designer': 'Design agent' } },
+    })
+  })
+
   it('leaves a Desk selection open when its name identifies more than one template', () => {
     const ambiguous = desks.concat({ ...desks[0]!, id: 'local-development' })
     const proposed = 'ACTION: start Development | Booking | Help guests book a table'
@@ -175,6 +194,8 @@ describe('what Sparky proposes from Home', () => {
     expect(brief).toContain('You cannot open, create, move or start anything yourself. You propose it, and the person presses a button.')
     expect(brief).toContain('ACTION: open <the project\'s name>')
     expect(brief).toContain('ACTION: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence>')
+    expect(brief).toContain('For that setup form, leave out the folder and seats.')
+    expect(brief).toContain('Use the longer form only if they ask to create the project and give you a folder')
     // With no desk here, Sparky is not told how to start one.
     expect(actionBrief([])).toContain('No desks are on this computer.')
     expect(actionBrief([])).not.toContain('ACTION: start')
