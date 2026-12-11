@@ -10,16 +10,17 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import { linkCall, linkGrants } from '../src/main/link-permission'
-import { LINK_ACTIONS, type CoreEvent } from '../src/shared/contract'
+import { LINK_ACTIONS, type CoreEvent, type ReviewRecord } from '../src/shared/contract'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { projectChatId } from '../src/shared/chats'
 import { Chats } from '../src/main/core/chats'
 import { Home } from '../src/main/core/home'
 import { Knowledge } from '../src/main/core/knowledge'
+import { OWNER_OPEN_REVIEW_RULES, reviewRuleData, reviewRuleDigest, type KnowledgeSourceSpan } from '../src/main/core/knowledge/receipts'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work } from '../src/main/core/work'
+import { reviewPrompt, reviewSource, Work } from '../src/main/core/work'
 import { Bots } from '../src/main/core/bots'
 import { fileBox } from '../src/main/core/file-box'
 import { Nodes } from '../src/main/core/nodes'
@@ -95,6 +96,103 @@ afterEach(async () => {
     await each.ctx.fiber.dispose()
   }
   for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
+})
+
+it.each(['current', 'masked', 'legacy', 'status only'] as const)('verifies Open rules from an authenticated linked reviewer (%s)', async mode => {
+  const { home, laptop, homeId } = await pair({ manual: true })
+  const owner = home.ctx
+  const reviewer = laptop.ctx
+  await owner.plugin(Knowledge, { dir: join(home.dataDir, 'knowledge') })
+  await reviewer.plugin(Runtimes)
+  await reviewer.plugin(Chats, { dataDir: laptop.dataDir })
+  await reviewer.plugin(Work, { dataDir: laptop.dataDir, reviewSpacingMs: 0 })
+  if (mode === 'legacy') {
+    const work = reviewer.work as unknown as { acknowledgeReviewRules(record: ReviewRecord, rules: string): void }
+    vi.spyOn(work, 'acknowledgeReviewRules').mockImplementation(() => {})
+  }
+  let sentPrompt: string | undefined
+  let release = () => {}
+  const ready = new Promise<void>(resolve => { release = resolve })
+  reviewer.effect(() => reviewer.runtimes.add({
+    id: 'ollama',
+    status: async () => ({ id: 'ollama', label: 'Synthetic reviewer', where: 'Test', local: mode !== 'masked', routeClass: mode === 'masked' ? 'own-vendor' : 'local',
+      state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
+    async *chat(request) {
+      sentPrompt ??= request.messages[0]?.content
+      yield { type: 'status', text: 'Waiting for the model' }
+      await ready
+      if (mode !== 'status only') yield { type: 'text', delta: 'Which seal applies?\nDECISION: direction\nVERDICT: ask the person' }
+    },
+  }))
+  const reviewAgent = reviewer.bots.create({ name: 'Synthetic reviewer', role: 'reviewer', runtime: 'ollama', model: 'm', instructions: '' })
+  const project = owner.projects.create({ orgId: owner.orgs.active(), name: 'Loopback review' })
+  owner.projects.setReview(project.id, 'reviewer')
+  if (mode === 'masked') owner.projects.update(project.id, { sanitizeKnowledge: true })
+  reviewer.projects.adopt(owner.projects.project(project.id)!)
+  const scope = `project:${project.id}`
+  const rule = owner.knowledge.write(scope, {
+    title: 'Open seal rule', category: 'Rules', body: 'Check the copper seal. Contact open-seal@example.test.',
+  })
+  const privateBody = 'Private shelf instructions.'
+  const privateRule = owner.knowledge.write(scope, { title: 'Private seal rule', category: 'Rules', body: privateBody })
+  owner.knowledge.setPrivacy({ kind: 'note', id: privateRule.id }, 'private')
+  const item = owner.projects.createTask({ projectId: project.id, name: 'Check seal', prompt: 'Inspect the change.', ownerNode: homeId })
+  const reviewId = 'remote-seal-review'
+  const attempt = { attemptId: `${item.id}:1`, runId: 'delivered-seal', runNumber: 1, agentId: 'builder' }
+  const task = owner.projects.record(item.id, { status: 'Review', attempt, reviewAttempt: reviewId })
+  const spans: KnowledgeSourceSpan[] = []
+  const rules = owner.knowledge.rules(project.id, owner.knowledge.privacyFilter(undefined), undefined, spans)
+  const node = reviewer.nodes.self()
+  const queued: ReviewRecord = {
+    id: reviewId, projectId: project.id, taskId: task.id, round: 1, agentId: reviewAgent.id, agentName: reviewAgent.name,
+    nodeId: node.id, nodeName: node.name, source: reviewSource(task), attempt,
+    prompt: reviewPrompt({ ...task, rules, rulesPrivacy: OWNER_OPEN_REVIEW_RULES }, 'Diff for the seal.'),
+    state: 'queued', note: '', createdAt: Date.now(),
+  }
+  owner.projects.createReview(queued, { text: rules, spans })
+  const api = createApi(owner, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+  const evidence = () => api.handlers['tasks.knowledgeEvidence']!(project.id, task.id)
+  const ownerDigest = () => owner.oplog.authored(scope, 'review', reviewId, node.id, 'evidence').openRulesReceipt
+  try {
+    expect(evidence()).toBeUndefined()
+    // The owner knows the digest, but only the assigned reviewer can write a receipt.
+    owner.oplog.write(scope, 'review', reviewId, { openRulesReceipt: reviewRuleDigest(queued, reviewRuleData(queued.prompt)!.rules!) })
+    expect(owner.oplog.authored(scope, 'review', reviewId, homeId, 'evidence').openRulesReceipt).toBeUndefined()
+    await reviewer.oplogSync.sync(homeId, [scope])
+    await reviewer.work.reviewTasks()
+    await expect.poll(() => sentPrompt).toContain('Check the copper seal.')
+    expect(sentPrompt).toContain(mode === 'masked' ? 'Contact [EMAIL_1].' : 'Contact open-seal@example.test.')
+    if (mode === 'masked') expect(sentPrompt).not.toContain('open-seal@example.test')
+    expect(sentPrompt).not.toContain(privateRule.title)
+    expect(sentPrompt).not.toContain(privateBody)
+    expect(ownerDigest()).toBeUndefined()
+    expect(evidence()).toBeUndefined()
+    release()
+    await expect.poll(() => reviewer.projects.reviewRecord(project.id, reviewId)?.state).toBe(mode === 'status only' ? 'failed' : 'asked the person')
+    await reviewer.oplogSync.sync(homeId, [scope])
+    if (mode === 'legacy' || mode === 'status only') {
+      expect(ownerDigest()).toBeUndefined()
+      expect(evidence()).toBeUndefined()
+      return
+    }
+    expect(ownerDigest()).toMatch(/^[a-f0-9]{64}$/)
+    const receiptOp = reviewer.oplog.since(scope, {}).find(op => op.entityId === reviewId && op.field === 'openRulesReceipt' && op.node === node.id)
+    expect(receiptOp?.signature).toEqual(expect.any(String))
+    expect(JSON.stringify(receiptOp)).not.toContain(rule.id)
+    expect(JSON.stringify(receiptOp)).not.toContain(rule.title)
+    expect(owner.projects.reviewSummaries(project.id)[0]).not.toHaveProperty('openRulesReceipt')
+    expect(evidence()).toMatchObject({ attempt: 1, sources: [], reviewer: [{
+      reviewId, deliveryId: attempt.runId, attempt: 1, round: 1, sources: [{ kind: 'rule', title: rule.title, state: 'available' }],
+    }] })
+    owner.knowledge.setPrivacy({ kind: 'note', id: rule.id }, 'private')
+    expect(evidence()).toMatchObject({ reviewer: [{ sources: [{ kind: 'rule', state: 'restricted' }] }] })
+    expect(JSON.stringify(evidence())).not.toContain(rule.title)
+    owner.projects.reassign(task.id, { ownerNode: node.id, ownerName: node.name })
+    expect(evidence()).toBeUndefined()
+  } finally {
+    release()
+    api.dispose()
+  }
 })
 
 it.each([

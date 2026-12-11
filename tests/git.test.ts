@@ -609,3 +609,18 @@ it('reports a checked merge as published when the stop comes right after the pus
   expect(stop.signal.aborted).toBe(true)
   expect(sh(origin, 'rev-parse', 'main').trim()).toBe(commit)
 })
+
+it.each(['branch moved', 'branch protected'])('detects an explicit rejection of a checked push when the %s', async cause => {
+  scratchPush(dir, origin)
+  const base = sh(repo, 'rev-parse', 'HEAD').trim()
+  const commit = sh(repo, 'commit-tree', base + '^{tree}', '-p', base, '-m', 'Checked merge').trim()
+  if (cause === 'branch moved') {
+    sh(repo, 'commit', '--allow-empty', '-qm', 'Outside change')
+    sh(repo, 'push', '-q', 'origin', 'main')
+  } else {
+    writeFileSync(join(origin, 'hooks', 'pre-receive'), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  }
+  const tip = sh(origin, 'rev-parse', 'main').trim()
+  await expect(gitAdvanceCheckedMain(repo, 'test/cafe', 'main', base, commit)).rejects.toMatchObject({ explicitRejection: true })
+  expect(sh(origin, 'rev-parse', 'main').trim()).toBe(tip)
+})

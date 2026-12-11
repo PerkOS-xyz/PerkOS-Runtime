@@ -209,6 +209,41 @@ it('starts a desk with the name and goal that were talked through', async () => 
   expect(opened).not.toHaveBeenCalled()
 })
 
+it.each([
+  ['support-triage', 'Support Triage', 'Turn approved support summaries into a diagnosis and a next action.', 'Triage a test report'],
+  ['operations-routine', 'Operations Routine', 'Investigate a reported operational anomaly.', 'Investigate a short export'],
+])('shows the catalogue description and opens %s for setup', async (id, name, description, goal) => {
+  const desk = { id, version: 1, tier: 'public', name, description, seats: [] }
+  const create = vi.fn(async () => {})
+  window.perkos.desks.list = async () => [desk]
+  window.perkos.desks.create = create
+  window.perkos.desks.get = async wanted => {
+    expect(wanted).toBe(id)
+    return { ...desk, steps: [] }
+  }
+  await talk(said(`${name} fits this goal.\nACTION: start ${name} | Desk test | ${goal} | | seats: {}`))
+  const card = container.querySelector('.sparky-card')
+  expect(card.textContent).toContain(description)
+  const button = [...card.querySelectorAll('button')].find(each => each.textContent.trim() === 'Open in wizard')
+  await act(async () => button.click())
+  expect(started).toHaveBeenCalledExactlyOnceWith(id, { name: 'Desk test', goal })
+  expect(opened).not.toHaveBeenCalled()
+  expect(create).not.toHaveBeenCalled()
+})
+
+it('routes an undecided Desk recommendation to the picker for the person to choose', async () => {
+  const create = vi.fn(async () => {})
+  window.perkos.desks.create = create
+  await talk(said('Which outcome should come first?\nACTION: start | Booking work | Investigate a report or check code | | seats: {}'))
+  const card = container.querySelector('.sparky-card')
+  expect(card.textContent).toContain('Choose a desk.')
+  const button = label => [...card.querySelectorAll('button')].find(each => each.textContent.trim() === label)
+  expect(button('Create')).toBeUndefined()
+  await act(async () => button('Open in wizard').click())
+  expect(started).toHaveBeenCalledExactlyOnceWith(undefined, { name: 'Booking work', goal: 'Investigate a report or check code' })
+  expect(create).not.toHaveBeenCalled()
+})
+
 it('offers nothing for a project or a desk this computer does not have, or while the answer is still arriving', async () => {
   await talk(said('Sure.\nACTION: open Payroll'))
   expect(container.querySelector('.home-start[data-proposed]')).toBeNull()

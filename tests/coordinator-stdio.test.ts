@@ -316,6 +316,17 @@ it('sends task_create and task_send_back using project-scoped waits', async () =
   expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.create', args: [{ projectId: 'project', name: 'Next', prompt: 'Do it', agentId: 'agent', ownerNode: 'computer', priority: 'High', parents: ['TASK-1'] }] }))
   expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.sendBack', args: ['task-id', 'Fix it'] }))
 })
+it('forwards a stable task creation request without falling back to ordinary creation', async () => {
+  await client.pair('123456')
+  const request_id = 'next-report-001'
+  await callTool(client, 'task_create', { ...draft, request_id })
+  await callTool(client, 'task_create', { ...draft, request_id })
+  const forwarded = calls.filter(call => call.method.startsWith('tasks.create'))
+  expect(forwarded.map(({ method, args }) => ({ method, args }))).toEqual(Array.from({ length: 2 }, () => ({
+    method: 'tasks.createOnce', args: [{ projectId: 'project', name: 'Next', prompt: 'Do it' }, request_id],
+  })))
+})
+
 it('lets a router that moves tasks place a task with no assignment', async () => {
   projectRouter = router
   await client.pair('123456')
@@ -565,7 +576,9 @@ it('speaks newline-delimited MCP without printing the token and allows calls whi
   })
   expect(listed.some(t => /approve|merge/.test(t.name))).toBe(false)
   expect(listed.find(t => t.name === 'overview')?.description).toContain('Use workload for charts.')
-  expect(listed.map(t => t.name)).toEqual(expect.arrayContaining(['work_next', 'work_hand_in', 'work_release']))
+  expect(listed.map(t => t.name)).toEqual(expect.arrayContaining(['work_next', 'work_hand_in', 'work_release', 'work_handoff_respond']))
+  expect(initialized.instructions).toContain('include_handoffs')
+  expect(listed.find(t => t.name === 'work_next')).toMatchObject({ inputSchema: { properties: { include_handoffs: { type: 'boolean' } } } })
   send(5, 'tools/call', { name: 'overview', arguments: {} })
   const overview = JSON.parse((await response(5)).result.content[0].text)
   expect(overview.summary).toContain('TASK-1 (Send back from the task card)')
