@@ -171,7 +171,7 @@ describe('desktop local inference API', () => {
     const data = (fields: unknown) => 'data: ' + JSON.stringify(fields) + '\r\n\r\n'
     const json = (value: unknown) => ({ mime: 'application/json', text: JSON.stringify(value) })
     const stream = (text: string) => ({ mime: 'text/event-stream', text })
-    const cases = [
+    const cases: Array<{ path: string; mime: string; text: string; streaming?: boolean }> = [
       { path: '/v1/chat/completions', ...json({ usage: { prompt_tokens: 17, completion_tokens: 5 } }) },
       { path: '/v1/chat/completions', streaming: true,
         ...stream(data({ usage: null }) + data({ usage: { prompt_tokens: 11, completion_tokens: 3 } }) + 'data: [DONE]\r\n\r\n') },
