@@ -18,7 +18,7 @@ import { loadavg } from 'node:os'
 import { setTimeout as delay } from 'node:timers/promises'
 import { join } from 'node:path'
 import ts from 'typescript'
-import type { MergeSubmission, MergeTurnOverruns, Project, TaskReview, Task, TaskProof } from '../../shared/contract'
+import type { MergeBaseMove, MergeSubmission, MergeTurnOverruns, Project, TaskReview, Task, TaskProof } from '../../shared/contract'
 import { agentEnvironment } from './agent-env'
 import { makeMergeTemp, makeTemp, removeMergeTemp, removeRunTemp } from './run-temp'
 import type { LogFields } from '../../shared/logs'
@@ -659,7 +659,9 @@ export interface MergeOptions {
   /** `finishOnly`: the checks already passed before the turn, so the turn reserves a check slot only for a recheck. */
   runAttempt?: <T>(run: (turn?: MergeTurn) => Promise<T>, validate: () => void, waiting?: (notice: string) => void, fullTime?: boolean, beforeTake?: (signal: AbortSignal) => Promise<void>, mergeAttemptId?: string, whenIdle?: boolean, finishOnly?: boolean) => Promise<T>
   turnOverruns?: (overruns: MergeTurnOverruns | undefined) => void
-  observedBase?: (base: string) => void
+  observedBase?: (base: string, baseRef: string) => void
+  baseMoved?: (move: MergeBaseMove) => void
+  requireBase?: (baseRef: string, base: string) => Promise<void>
   waitingToRetry?: (notice: string) => void
   /** How to wait between tries; tests pass one that does not wait. */
   pause?: (ms: number) => Promise<void>
@@ -837,6 +839,10 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
     const telemetry = { log: options.checkTurn?.log, fields: attemptFields }
     const approvalAt = task.mergeApproval?.at ?? review.finishedAt
     let base: string | undefined
+    let baseRef: string | undefined
+    const reportBaseMove = (error: MergeBaseMoved) => {
+      if (base && baseRef) options.baseMoved?.({ baseRef, previousBase: base, observedBase: error.actualBase })
+    }
     const logBaseComparison = (error: MergeBaseMoved | MergeFinalizationFailed) => {
       telemetry.log?.write('info', 'merge.base_moved', {
         ...attemptFields, data: { attempt, base, actualBase: error.actualBase, ...error.details },
@@ -886,7 +892,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
           failedChecks,
           untouchedRetries,
           checkNotes,
-          observedBase: (sha: string) => { base = sha },
+          observedBase: (sha: string, ref: string) => { base = sha; baseRef = ref },
           checkTurn: options.checkTurn || turn ? {
             code: task.code ?? task.id, ...options.checkTurn, fields: attemptFields,
             signal: turn?.signal ?? signal,
@@ -913,6 +919,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
             if (!(error instanceof CheckedBaseMoved)) throw error
             if (train || options.reviewerChecks) throw error
             logBaseComparison(error)
+            reportBaseMove(error)
             options.train?.invalidate?.()
             recheckedMain = true
           }
@@ -1000,6 +1007,7 @@ export async function mergeReviewedTask(folder: string, project: Project, task: 
           return MERGE_BASE_MOVED_BLOCK
         }
         finished('blocked', MERGE_BASE_MOVED, 0)
+        reportBaseMove(error)
         options.waitingToRetry?.(MERGE_BASE_MOVED)
         retryingBaseMove = true
         attempt += 1
@@ -1190,7 +1198,8 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
     if (pr.base.ref !== baseName) wait('pull request does not target the default branch')
     const base = await command(['rev-parse', remoteBranch(baseName)])
     candidate.base = base
-    options.observedBase?.(base)
+    options.observedBase?.(base, baseName)
+    await options.requireBase?.(baseName, base)
     const checkBranch = async (activeSignal = signal) => {
       // A tracked edit can be staged before the commit changes HEAD.
       const diffArgs = ['--no-color', '--binary', 'HEAD']
