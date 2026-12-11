@@ -1535,8 +1535,7 @@ export class Projects extends Service {
     if (!this.ctx.orgs.has(draft.orgId)) throw new Error('That business no longer exists.')
     const now = Date.now()
     const project: SavedProject = { ...(localWorkflow ? { localWorkflow: true } : {}), id: randomUUID(), orgId: draft.orgId, name: cleanName(draft.name, 'project'), goal: (draft.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
-    this.items.push(project)
-    this.saveProjects()
+    this.saveProjects([...this.items, project])
     this.seedMergePolicy(project.id)
     const { id: nodeId, name } = this.ctx.nodes.self()
     this.ctx.oplog.writeBatch(projectScope(project.id), [
@@ -2253,14 +2252,33 @@ export class Projects extends Service {
     }
   }
 
+  /** Only this computer's own creation receipt can acknowledge a request it accepted. */
+  taskForCreationRequest(projectId: string, request: { taskId: string; fingerprint: string }): Task | undefined {
+    if (!this.items.some(item => item.id === projectId)) throw new Error('That project no longer exists.')
+    const scope = projectScope(projectId)
+    const saved = this.ctx.oplog.authoredField(scope, TASK, request.taskId, this.ctx.nodes.self().id, 'creationReceipt')
+    if (saved === undefined && !this.ctx.oplog.has(scope, TASK, request.taskId)) return undefined
+    if (saved !== request.fingerprint) throw new Error('This task creation request was already used with different details.')
+    const task = this.task(request.taskId, projectId)
+    if (task === undefined) throw new Error('The task created by this request no longer exists.')
+    return task
+  }
+
   /**
    * @param draft - the task to create, with the original task id when this is a fix.
-   * @param sharedId - optional identity for a task that linked computers may create independently.
-   * @returns the new task.
+   * @param identity - a shared task ID, or the identity and fingerprint of a creation request.
+   * @returns the new task or the task already created for the same request.
    */
-  createTask(draft: TaskDraft & { fixesTaskId?: string }, by?: Initiator, sharedId?: string, routerStatus?: RouterStatus): Task {
+  createTask(draft: TaskDraft & { fixesTaskId?: string; holdForStart?: true }, by?: Initiator, identity?: string | { taskId: string; fingerprint: string }, routerStatus?: RouterStatus): Task {
     const project = this.items.find(item => item.id === draft.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
+    const receipt = typeof identity === 'object' ? identity : undefined
+    if (receipt !== undefined) {
+      // Recheck after any asynchronous admission step in the API.
+      const replay = this.taskForCreationRequest(project.id, receipt)
+      if (replay !== undefined) return replay
+    }
+    const sharedId = typeof identity === 'string' ? identity : receipt?.taskId
     const columns = this.boardColumns(project.id)
     if (columns && ((draft.status !== undefined && draft.status !== 'Backlog') || draft.agentId || draft.ownerNode !== undefined || draft.pin === true)) {
       throw new Error('Tasks on this board start in its entry column and use its assigned seats.')
@@ -2295,6 +2313,7 @@ export class Projects extends Service {
       prompt: (draft.prompt ?? '').trim().slice(0, 8000),
       status: draft.status ?? 'Backlog',
       ...(draft.status === 'In progress' ? { firstStartedAt: now } : {}),
+      ...(draft.holdForStart ? { dispatchState: 'held' } : {}),
       statusAt: now,
       priority: draft.priority ?? 'Medium',
       ...(draft.healthCause === undefined ? {} : { healthCause: draft.healthCause }),
@@ -2304,6 +2323,8 @@ export class Projects extends Service {
       ...assignee,
       ...(place ? { placement: { at: now } } : pinFields(draft.pin, !unassigned, assignee, by)),
       createdAt: now,
+      // Store the receipt atomically with the new task.
+      ...(receipt === undefined ? {} : { creationReceipt: receipt.fingerprint }),
       // Kept with the task on every computer that works on the project.
       ...(by === undefined ? {} : { createdBy: initiatorText(by) }),
     }
@@ -3360,8 +3381,11 @@ export class Projects extends Service {
     }
   }
 
-  private saveProjects(): void {
-    timed('board.write', () => writeJson(this.projectsFile, this.items), { thresholdMs: 100 })
+  private saveProjects(projects = this.items): void {
+    timed('board.write', () => {
+      writeJson(this.projectsFile, projects)
+      this.items = projects
+    }, { thresholdMs: 100 })
     outsideTaskStep(() => this.ctx.emit('projects/changed', this.list()))
   }
 }

@@ -418,6 +418,41 @@ describe('the wizard in the window', () => {
     await click('Next'); await click('Next')
   }
 
+  it('previews the first task and retries confirmation with the same request', async () => {
+    const created = vi.fn()
+    const task = { id: 'task-1', projectId: 'p9', status: 'Backlog', dispatchState: 'held' }
+    create.mockRejectedValueOnce(new Error('Connection was interrupted.'))
+    create.mockRejectedValueOnce(new Error('These answers changed.'))
+    create.mockResolvedValueOnce({ project: { id: 'p9' }, agents: [], firstTask: task })
+    await toTeam({ onCreated: created })
+    await click('Next'); await click('Next'); await read()
+    const option = container.querySelector('[aria-label="First task"] input[type="checkbox"]')
+    expect(option.checked).toBe(false)
+    await act(async () => { option.click() })
+    expect(button('Create project and task').disabled).toBe(true)
+    expect(container.querySelector('#desk-first-task-objective').value).toBe('Guests can book a table.')
+    expect(container.querySelector('[aria-label="First task"]').textContent).toContain('This computer')
+    expect(container.querySelector('[aria-label="First task"]').textContent).toContain('Codex · m1')
+    expect(container.querySelector('[aria-label="First task"]').textContent).toContain('Ask first')
+    await type('#desk-first-task-name', 'Add a booking form')
+    await type('#desk-first-task-acceptance', 'A visitor can book a table.')
+    expect(container.querySelector('.desk-makes').textContent).toContain('waits in Backlog')
+    await click('Create project and task')
+    expect(container.querySelector('.error-line').textContent).toBe('Connection was interrupted.')
+    expect(created).not.toHaveBeenCalled()
+    await type('#desk-first-task-name', 'Edited booking form')
+    await click('Create project and task')
+    expect(create.mock.calls[1][0].firstTask.requestId).toBe(create.mock.calls[0][0].firstTask.requestId)
+    expect(container.querySelector('.error-line').textContent).toBe('These answers changed.')
+    await type('#desk-first-task-name', 'Add a booking form')
+    await click('Create project and task')
+    expect(create).toHaveBeenCalledTimes(3)
+    expect(create.mock.calls[2][0]).toEqual(create.mock.calls[0][0])
+    expect(create.mock.calls[0][0].firstTask).toMatchObject({ requestId: expect.any(String),
+      name: 'Add a booking form', prompt: 'Guests can book a table.', acceptance: 'A visitor can book a table.' })
+    expect(created).toHaveBeenCalledExactlyOnceWith({ id: 'p9' }, task)
+  })
+
   it('shows a reviewer the desk proposes instructions for, and sends only what is shown', async () => {
     const told = { ...desk, seats: desk.seats.map(seat => (seat.id === 'reviewer' ? { ...seat, instructions: 'Read the whole diff before you answer.' } : seat)) }
     window.perkos.desks.get = async () => told

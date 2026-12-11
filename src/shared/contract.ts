@@ -2466,7 +2466,7 @@ export interface PerkosApi {
     /** Say what is in a folder typed by its path; nothing is changed. */
     look(path: string): Promise<import('./desks').DeskLook>
     /** Make a project from a desk and the person's answers. Everything is checked first; nothing is made when a check fails. */
-    create(input: { deskId: string; version?: number; release?: import('./desks').DeskRelease; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
+    create(input: { deskId: string; version?: number; release?: import('./desks').DeskRelease; orgId: string; answers: import('./desks').DeskAnswers; firstTask?: import('./desk-wizard').DeskFirstTask }): Promise<{ project: Project; agents: Bot[]; firstTask?: Task }>
   }
   listeners: {
     list(projectId: string): Promise<Listener[]>
@@ -2637,7 +2637,7 @@ export interface PerkosApi {
     moveWaitingBuild(taskId: string, ownerNode: string, agentId: string): Promise<void>
     list(projectId: string): Promise<Task[]>
     snapshot(projectId: string): Promise<BoardSnapshot>
-    create(draft: TaskDraft): Promise<Task>
+    create(draft: TaskDraft, requestId?: string): Promise<Task>
     confirmSplit(id: string, attemptId: string, revision: string): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
     remove(id: string, freeWaiters?: boolean): Promise<void>

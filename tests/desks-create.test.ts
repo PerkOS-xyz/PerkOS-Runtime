@@ -105,6 +105,62 @@ describe('the desks this computer has', () => {
     await ctx.fiber.dispose()
   })
 
+  it('records one held first task for concurrent confirmations and returns it after reopening the data', async () => {
+    const dataDir = catalogueFolder()
+    let ctx = await core(dataDir)
+    try {
+      const input = {
+        deskId: 'development', orgId: ctx.orgs.active(), atTheWindow: true,
+        answers: answers(repository(), { power: { 'project.autoRun': true } }),
+        firstTask: { requestId: 'a98ff4bb-48b8-4bf9-adea-b4a68f5913a6',
+          name: 'Add a booking form', prompt: 'Guests can book a table.', acceptance: 'The form accepts a valid booking.' },
+      }
+      const blockedWrite = join(dataDir, 'projects.json.tmp')
+      mkdirSync(blockedWrite)
+      await expect(ctx.desks.create(input)).rejects.toThrow()
+      expect(ctx.projects.list()).toHaveLength(0)
+      expect(ctx.db.database.prepare('SELECT id FROM desk_first_task_requests').all()).toEqual([])
+      rmSync(blockedWrite, { recursive: true })
+      const [first, duplicate] = await Promise.all([ctx.desks.create(input), ctx.desks.create(input)])
+      expect(duplicate.firstTask?.id).toBe(first.firstTask?.id)
+      expect(first.project.autoRun).toBe(true)
+      expect(first.firstTask).toMatchObject({ name: input.firstTask.name, prompt: input.firstTask.prompt,
+        acceptance: input.firstTask.acceptance, status: 'Backlog', dispatchState: 'held', agentId: first.agents[0]?.id })
+      expect(ctx.projects.list()).toHaveLength(1)
+      expect(ctx.projects.board(first.project.id)).toHaveLength(1)
+      expect(ctx.bots.list().filter(agent => first.agents.some(made => made.id === agent.id))).toHaveLength(2)
+
+      await ctx.fiber.dispose()
+      ctx = await core(dataDir)
+      const replay = await ctx.desks.create(input)
+      expect(replay.project.id).toBe(first.project.id)
+      expect(replay.agents.map(agent => agent.id)).toEqual(first.agents.map(agent => agent.id))
+      expect(replay.firstTask).toMatchObject({ id: first.firstTask?.id, dispatchState: 'held' })
+      await expect(ctx.desks.create({ ...input, firstTask: { ...input.firstTask, prompt: 'Changed objective.' } })).rejects.toThrow('These answers changed.')
+      await expect(ctx.desks.create({ ...input, atTheWindow: false })).rejects.toThrow('Confirm the first task in PerkOS Runtime on this computer.')
+      expect(ctx.projects.list()).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('preserves the reservation when setup throws after publishing a project', async () => {
+    const ctx = await core()
+    try {
+      const input = {
+        deskId: 'development', orgId: ctx.orgs.active(), atTheWindow: true, answers: answers(repository()),
+        firstTask: { requestId: '635696b4-7d25-4446-8684-a364b3d5f8cd',
+          name: 'Add a booking form', prompt: 'Guests can book.', acceptance: 'A valid booking is accepted.' },
+      }
+      const save = ctx.projects.create.bind(ctx.projects)
+      vi.spyOn(ctx.projects, 'create').mockImplementationOnce((...args) => {
+        save(...args)
+        throw new Error('Shared project initialization stopped.')
+      })
+      await expect(ctx.desks.create(input)).rejects.toThrow('Shared project initialization stopped.')
+      await expect(ctx.desks.create(input)).rejects.toThrow('Setup was interrupted.')
+      expect(ctx.projects.list()).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('installs Support Triage in a plain folder for a person to review', async () => {
     const dataDir = catalogueFolder()
     const ctx = await core(dataDir)
@@ -113,12 +169,15 @@ describe('the desks this computer has', () => {
       values: { folder, name: 'Synthetic support desk' },
       seats: { triage: { create: { name: 'Triage agent', runtime: 'fake', instructions: desk.seats[0]?.instructions } } },
       power: {},
-    } })
+    }, firstTask: { requestId: 'a8829e91-7052-4014-8e2f-bc1169c6db99',
+      name: 'Review an approved summary', prompt: 'The empty panel appeared after setup. Determine the likely next step.',
+      acceptance: 'Provide a short diagnosis and next action.' },
+    })
     try {
       const before = ctx.bots.list().length
       await expect(create(repository())).rejects.toThrow('Choose a support folder outside a Git repository.')
       untouched(ctx, before)
-      const { project, agents } = await create(plainFolder())
+      const { project, agents, firstTask } = await create(plainFolder())
       expect(project).toMatchObject({ review: 'person', desk: { id: supportTriage.id, version: supportTriage.version } })
       expect(project.autoRun).not.toBe(true)
       expect(ctx.projects.readyFolder(project.id)).toEqual({ path: project.folder })
@@ -130,8 +189,8 @@ describe('the desks this computer has', () => {
       const agent = agents[0]!
       ctx.bots.saveAccessCheck(agent.id, { at: Date.now(), projectId: otherProject.id, folderReady: true,
         passed: { read: true, edit: false, run: false, commit: false, github: true } })
-      const item = ctx.projects.createTask({ projectId: project.id, name: 'Review an approved summary', agentId: agent.id,
-        prompt: 'The empty panel appeared after setup. Determine the likely next step.' })
+      expect(firstTask).toMatchObject({ status: 'Backlog', dispatchState: 'held', agentId: agent.id })
+      const item = firstTask!
       await ctx.work.start(item.id)
       await vi.waitFor(() => expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Review', supportDeliveries: [{ revision: 1, summary: 'ok' }] }), { timeout: 10_000 })
       await ctx.work.sendBack(item.id, 'Clarify the next action.')

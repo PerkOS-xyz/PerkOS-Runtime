@@ -201,6 +201,18 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX support_reports_recent ON support_reports (created_at DESC, id DESC);
     `,
   },
+  {
+    version: 8,
+    sql: `
+      CREATE TABLE desk_first_task_requests (
+        id TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        project_id TEXT,
+        task_id TEXT,
+        agent_ids TEXT
+      );
+    `,
+  },
 ]
 
 const subjects = new Set([
