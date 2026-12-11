@@ -13,6 +13,7 @@ import { hasUnseen } from '../../../shared/unseen'
 import { field } from '../../core/json'
 import { readJson, writeJson } from '../../core/store'
 import { requireDeskHandoffQuota } from './handoff-quota'
+import { includesId } from '../../link-permission'
 import { linkedHandoffClaim, linkedHandoffDestinations, linkedHandoffKey } from './linked-handoff'
 import { linkedOfferId, linkedOffersView, readLinkedOfferDraft, readLinkedOfferResult } from './linked-offer'
 
@@ -97,12 +98,17 @@ export class DeskHandoffs {
   async getLinkedOfferResult(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,
     previewKey: string, id: string): Promise<LinkedDeskOfferResult> {
     const owner = this.ctx.nodes.self().id
+    const startedWithProjection = this.ctx.nodes.sharingFrom(nodeId)?.deskDecisionReadUntil !== undefined
     const { key, claim, proof, decisionResults } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
     if (key !== previewKey || linkedOfferId(projectId, owner, nodeId, claim) !== id) throw new Error('Open the current linked Desk proposal.')
     if (!decisionResults || proof === undefined) throw new Error('The linked computer cannot return Desk decisions.')
     const result = await this.ctx.nodes.call(nodeId, LINKED_DESK_HANDOFF_RESULT, [projectId, claim, proof, id], AT_THE_WINDOW)
     const { claim: current } = this.linkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
     if (linkedHandoffKey(projectId, owner, nodeId, current) !== key) throw new Error('The linked Desk proposal changed during the lookup.')
+    if ((startedWithProjection || this.ctx.nodes.sharingFrom(nodeId)?.deskDecisionReadUntil !== undefined)
+      && !this.linkedDecisionAuthority(projectId, nodeId, agentId)) {
+      throw new Error('The linked Desk decision permission changed during the lookup.')
+    }
     const verified = readLinkedOfferResult(result, id, current)
     if (verified.status === 'decided') this.recordLinkedDecision(projectId, taskId, key, current, verified)
     return verified
@@ -133,19 +139,31 @@ export class DeskHandoffs {
       { key, result: decision }].slice(-MAX_HANDOFFS))
   }
 
-  private sentLinkedDecisions(task: Task, project: Project, linked: LinkedDeskHandoffDestination[]): LinkedDecision['receipt'][] {
+  private linkedDecisionAuthority(projectId: string, nodeId: string, agentId: string): { authorityExpiresAt?: number } | undefined {
+    const node = this.ctx.nodes.list().find(candidate => candidate.id === nodeId)
+    const share = this.ctx.nodes.sharingFrom(nodeId)
+    if (node?.encrypted !== true || node.permissionEnded != null || !share
+      || !includesId(share.projects, projectId) || !includesId(share.agents, agentId)) return
+    const until = share.deskDecisionReadUntil
+    if (until === null) return {}
+    if (typeof until === 'number' && Number.isFinite(until) && until > Date.now()) return { authorityExpiresAt: until }
+  }
+
+  private sentLinkedDecisions(task: Task, project: Project, linked: LinkedDeskHandoffDestination[]): NonNullable<DeskHandoffView['sentLinkedDecisions']> {
     const owner = this.ctx.nodes.self().id
     const { attempt } = task
     if (task.ownerNode !== owner || !attempt || linked.length === 0) return []
     const records = this.storedLinkedDecisions(project.id, task.id)
     return linked.flatMap(destination => {
+      const authority = this.linkedDecisionAuthority(project.id, destination.nodeId, destination.agentId)
+      if (authority === undefined) return []
       const claim = linkedHandoffClaim(project, { ...task, attempt }, destination)
       const id = linkedOfferId(project.id, owner, destination.nodeId, claim)
       const key = linkedHandoffKey(project.id, owner, destination.nodeId, claim)
       const saved = records.find(record => field(field(record, 'result'), 'id') === id && field(record, 'key') === key)
       if (saved === undefined) return []
       const result = readLinkedOfferResult(field(saved, 'result'), id, claim)
-      return result.status === 'decided' ? [result.receipt] : []
+      return result.status === 'decided' ? [{ ...result.receipt, ...authority }] : []
     })
   }
 

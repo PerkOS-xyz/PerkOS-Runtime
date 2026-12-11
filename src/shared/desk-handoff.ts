@@ -108,7 +108,7 @@ export interface DeskHandoffView {
   linkedRecipients?: LinkedDeskHandoffDestination[]
   linkedOffers?: LinkedDeskOffer[]
   linkedDecisions?: LinkedDeskOfferDecisionReceipt[]
-  sentLinkedDecisions?: Omit<LinkedDeskOfferDecisionReceipt, 'followUp'>[]
+  sentLinkedDecisions?: (Omit<LinkedDeskOfferDecisionReceipt, 'followUp'> & { authorityExpiresAt?: number })[]
   handoffs: Array<DeskHandoff & { followUp?: DeskHandoffFollowUp }>
 }
 

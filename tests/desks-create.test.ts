@@ -484,6 +484,25 @@ describe('the desks this computer has', () => {
         expect(view().linkedDecisions).toEqual([decisionReceipt])
         expect(view().linkedOffers).toBeUndefined()
         expect(owner.desks.handoffs?.view(project.id, task.id).linkedDecisions).toBeUndefined()
+        if (outcome === 'accepted') {
+          const { deskDecisionReadUntil, ...legacy } = owner.nodes.sharingFrom(target.id)!
+          expect(deskDecisionReadUntil).toBeNull()
+          const share = vi.spyOn(owner.nodes, 'sharingFrom')
+          calls.mockImplementation(async (...args) => {
+            const reply = await realCall(...args)
+            if (args[1] === LINKED_DESK_HANDOFF_RESULT) share.mockReturnValue(legacy)
+            return reply
+          })
+          try {
+            await expect(lookup()).rejects.toThrow('permission changed during the lookup')
+            expect(owner.desks.handoffs?.view(project.id, task.id).sentLinkedDecisions).toBeUndefined()
+            await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'decided', receipt: decisionReceipt })
+            expect(owner.desks.handoffs?.view(project.id, task.id).sentLinkedDecisions).toBeUndefined()
+          } finally {
+            calls.mockImplementation(realCall)
+            share.mockRestore()
+          }
+        }
         await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'decided', receipt: decisionReceipt })
         const reopened = new DeskHandoffs(owner, ownerDir)
         const requests = calls.mock.calls.length
@@ -491,6 +510,14 @@ describe('the desks this computer has', () => {
         expect(confirmed).toEqual([decisionReceipt])
         expect(JSON.stringify(confirmed)).not.toContain(offer.brief)
         expect(calls.mock.calls).toHaveLength(requests)
+        if (outcome === 'accepted') {
+          await remote.disable()
+          await vi.waitFor(() => expect(owner.nodes.list().find(node => node.id === target.id)?.state).toBe('offline'))
+          expect(reopened.view(project.id, task.id).sentLinkedDecisions).toEqual([decisionReceipt])
+          expect(calls.mock.calls).toHaveLength(requests)
+          await remote.enable()
+          await vi.waitFor(() => expect(owner.nodes.list().find(node => node.id === target.id)?.state).toBe('online'), { timeout: 5_000 })
+        }
       }
       if (outcome === 'expired') {
         const clock = vi.spyOn(Date, 'now').mockReturnValue(receipt.expiresAt)
@@ -534,6 +561,10 @@ describe('the desks this computer has', () => {
         await expect(owner.nodes.call(target.id, LINKED_DESK_HANDOFF_OFFER, sent, AT_THE_WINDOW)).rejects.toThrow('not allowed to send this Desk proposal')
       })
       await vi.waitFor(async () => { await expect(check()).rejects.toThrow('not allowed to verify this Desk recipient') })
+      if (decisionReceipt) {
+        await vi.waitFor(() => expect(owner.nodes.sharingFrom(target.id)?.deskDecisionReadUntil).toBe(false))
+        expect(owner.desks.handoffs?.view(project.id, task.id).sentLinkedDecisions).toBeUndefined()
+      }
       remote.setLinkPermission(device.id, limited)
       await vi.waitFor(async () => { await expect(check()).resolves.toMatchObject({ runId: draft.runId }) })
       await expect(submit()).resolves.toEqual(receipt)
@@ -541,10 +572,32 @@ describe('the desks this computer has', () => {
         : { id: receipt.id, status: 'unavailable' })
       expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toBeUndefined()
       if (decisionReceipt) {
-        expect(owner.desks.handoffs?.view(project.id, task.id).sentLinkedDecisions).toEqual([decisionReceipt])
+        const sentDecisions = () => owner.desks.handoffs?.view(project.id, task.id).sentLinkedDecisions
+        await vi.waitFor(() => expect(sentDecisions()).toEqual([decisionReceipt]))
+        if (outcome === 'accepted') {
+          remote.setLinkPermission(device.id, { ...limited, projects: [] })
+          await vi.waitFor(() => expect(owner.nodes.sharingFrom(target.id)?.projects).toEqual([]))
+          expect(sentDecisions()).toBeUndefined()
+          const until = Date.now() + 60_000
+          remote.setLinkPermission(device.id, { ...limited, until })
+          await vi.waitFor(() => expect(sentDecisions()).toEqual([{ ...decisionReceipt, authorityExpiresAt: until }]))
+          const now = vi.spyOn(Date, 'now').mockReturnValue(until)
+          try { expect(sentDecisions()).toBeUndefined() } finally { now.mockRestore() }
+          remote.setLinkPermission(device.id, { ...limited, until: Date.now() - 1 })
+          await vi.waitFor(() => expect(owner.nodes.list().find(node => node.id === target.id)?.permissionEnded).toBeDefined())
+          expect(sentDecisions()).toBeUndefined()
+          remote.setLinkPermission(device.id, limited)
+          await vi.waitFor(() => expect(sentDecisions()).toEqual([decisionReceipt]))
+        }
         owner.projects.setAccess(project.id, 'full')
-        expect(owner.desks.handoffs?.view(project.id, task.id).sentLinkedDecisions).toBeUndefined()
+        expect(sentDecisions()).toBeUndefined()
         owner.projects.setAccess(project.id, 'ask')
+        if (outcome === 'declined') {
+          expect(sentDecisions()).toEqual([decisionReceipt])
+          await expect(owner.nodes.unlink(target.id)).resolves.toBe(true)
+          expect(sentDecisions()).toBeUndefined()
+          return
+        }
       }
       owner.projects.recordBuild(task.id, { status: 'Review', attempt: { ...task.attempt!, runId: 'later-run', attemptId: task.id + ':2', runNumber: 2 } })
       await expect(check('later-run')).rejects.toThrow('cannot confirm the current project and task attempt')

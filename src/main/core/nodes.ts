@@ -2154,7 +2154,8 @@ export class Nodes extends Service {
       void this.refresh(nodeId)
     }
     this.ctx.emit('roster/reviewCapability')
-    if (changed || before?.builderLimitEditable !== share.builderLimitEditable) this.changed()
+    if (changed || before?.builderLimitEditable !== share.builderLimitEditable
+      || before?.deskDecisionReadUntil !== share.deskDecisionReadUntil) this.changed()
     return changed
   }
 

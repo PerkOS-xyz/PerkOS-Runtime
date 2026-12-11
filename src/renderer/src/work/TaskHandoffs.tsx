@@ -19,6 +19,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const [refresh, setRefresh] = useState(0)
   const [busy, setBusy] = useState(false)
   const saving = useRef(false)
+  const decisionView = useRef(0)
   const requestId = useRef<string | undefined>(undefined)
   const [sender, setSender] = useState('')
   const [recipient, setRecipient] = useState('')
@@ -37,24 +38,27 @@ export function TaskHandoffs({ task }: { task: Task }) {
     let checkingOffers = true
     const refreshSafely = () => {
       alive = false
+      decisionView.current += 1
       setView(current => current && { ...current, linkedOffers: [], sentLinkedDecisions: [] })
       setLinkedResult(undefined)
       setRefresh(count => count + 1)
     }
     if (window.perkos.tasks.deskHandoffs === undefined) return
     const stop = window.perkos.onEvent?.(event => {
-      if (checkingOffers && (event.type === 'remote' || event.type === 'projects' || event.type === 'bots' || event.type === 'runtimes')) refreshSafely()
+      if (checkingOffers && (event.type === 'nodes' || event.type === 'remote' || event.type === 'projects'
+        || event.type === 'bots' || event.type === 'runtimes')) refreshSafely()
     })
     void window.perkos.tasks.deskHandoffs(projectId, id).then(found => {
       if (!alive) return
-      checkingOffers = Boolean(found?.linkedOffers?.length || found?.sentLinkedDecisions?.length)
+      checkingOffers = Boolean(found?.linkedOffers?.length || found?.sentLinkedDecisions?.length || found?.linkedRecipients?.length)
       setView(found)
       setError(previous => previous?.followUpRequest !== undefined && found?.handoffs.some(item =>
         item.requestId === previous.followUpRequest && item.followUp?.state === 'created') ? undefined : previous)
-      const next = Math.min(...(found?.linkedOffers ?? []).map(item => item.expiresAt), ...(found?.handoffs ?? [])
+      const next = Math.min(...(found?.linkedOffers ?? []).map(item => item.expiresAt),
+        ...(found?.sentLinkedDecisions ?? []).map(item => item.authorityExpiresAt ?? Infinity), ...(found?.handoffs ?? [])
         .filter(item => item.state === 'pending' || item.followUp?.state === 'ready'
           || item.followUp?.state === 'created' && item.followUp.recipientStatus === 'waiting').map(item => item.expiresAt))
-      if (Number.isFinite(next)) expiry = setTimeout(refreshSafely, Math.max(1, next - Date.now()))
+      if (Number.isFinite(next)) expiry = setTimeout(refreshSafely, Math.min(2_147_483_647, Math.max(1, next - Date.now())))
     }, (failure: unknown) => {
       if (alive) setError({ message: failure instanceof Error ? failure.message : String(failure) })
     })
@@ -64,7 +68,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const linkedRecipients = view?.linkedRecipients ?? []
   const held = view?.linkedOffers?.filter(record => record.expiresAt > Date.now()) ?? []
   const linkedDecisions = view?.linkedDecisions ?? []
-  const sent = view?.sentLinkedDecisions ?? []
+  const sent = view?.sentLinkedDecisions?.filter(record => record.authorityExpiresAt === undefined || record.authorityExpiresAt > Date.now()) ?? []
   if (view === undefined || view.handoffs.length === 0 && linkedRecipients.length === 0 && held.length === 0 &&
     linkedDecisions.length === 0 && sent.length === 0
     && (view.senders.length === 0 || view.recipients.length === 0)) return null
@@ -181,10 +185,12 @@ export function TaskHandoffs({ task }: { task: Task }) {
           <p role="status">Seat and permissions verified on {verified.destination.nodeName} for this attempt.</p>
           <button type="button" className="ghost" disabled={busy} onClick={() => {
             setLinkedResult(undefined)
+            const checked = decisionView.current
             save(async () => {
               const target = verified.destination
-              setLinkedResult(await window.perkos.tasks.getLinkedDeskOfferResult(projectId, id, verified.runId,
-                target.nodeId, target.id, target.agentId, verified.key, verified.offerId))
+              const result = await window.perkos.tasks.getLinkedDeskOfferResult(projectId, id, verified.runId,
+                target.nodeId, target.id, target.agentId, verified.key, verified.offerId)
+              if (decisionView.current === checked) setLinkedResult(result)
             })
           }}>Check linked decision</button>
           {linkedResult && linkedResult.id === verified.offerId && <p role="status">{linkedResult.status === 'decided'
