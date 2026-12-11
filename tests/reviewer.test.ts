@@ -3554,7 +3554,7 @@ it('counts the actual large write when a computer with two eligible reviewers re
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe(
     'diff is larger than 64 KB. Tried 1 reviewers on 1 computers; none can receive it.',
   )
-  expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: 'idle', nodeId: 'remote' }))
+  expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: 'idle', nodeId: 'remote' }), undefined)
 })
 
 it('skips a computer that refused a large diff and asks the next reviewer in the same round', async () => {
@@ -3801,7 +3801,7 @@ it('queues another review after a person decision leaves the task unapproved in 
   expect(decided.reviewNotice).toBeUndefined()
   expect(decided.reviewRetry).toBeUndefined()
   await ctx.work.reviewTasks()
-  expect(createReview).toHaveBeenCalledWith(expect.objectContaining({ taskId: t.id, state: 'queued' }))
+  expect(createReview).toHaveBeenCalledWith(expect.objectContaining({ taskId: t.id, state: 'queued' }), undefined)
   await settled(ctx, t.id)
 })
 
