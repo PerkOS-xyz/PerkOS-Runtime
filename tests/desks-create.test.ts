@@ -42,7 +42,7 @@ import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import supportTriage from '../docs/desks/support-triage.json'
 import operationsRoutine from '../docs/desks/operations-routine.json'
 import { sharedData, testCheckout } from './shared-data'
-import { LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT, type DeskHandoff, type DeskHandoffRecipientReceipt, type LinkedDeskHandoffPreview, type LinkedDeskOfferDecision, type LinkedDeskOfferDecisionReceipt } from '../src/shared/desk-handoff'
+import { LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT, LINKED_DESK_HANDOFF_RESULT, type DeskHandoff, type DeskHandoffRecipientReceipt, type LinkedDeskHandoffPreview, type LinkedDeskOfferDecision, type LinkedDeskOfferDecisionReceipt } from '../src/shared/desk-handoff'
 import { projectScope } from '../src/main/core/board'
 import { Usage } from '../src/main/core/usage'
 
@@ -573,6 +573,7 @@ describe('the desks this computer has', () => {
       const device = remote.status().devices.find(item => item.computer)!
       const limited = { projects: [project.id], agents: [agent.id], may: ['see state', 'assign tasks', 'talk to agents'] }
       remote.setLinkPermission(device.id, limited)
+      const realCall = owner.nodes.call.bind(owner.nodes)
       const calls = vi.spyOn(owner.nodes, 'call')
       await vi.waitFor(async () => {
         await expect(check()).resolves.toMatchObject({ runId: draft.runId, destination: { id: draft.toSeat, nodeId: target.id, agentId: agent.id } })
@@ -599,14 +600,26 @@ describe('the desks this computer has', () => {
       expect(other.projects.board(project.id)).toHaveLength(1)
 
       const proof = await check() as LinkedDeskHandoffPreview
+      const lookup = (id = proof.offerId) => desktop.handlers['tasks.getLinkedDeskOfferResult']!(project.id, task.id, draft.runId,
+        target.id, draft.toSeat, agent.id, proof.key, id)
+      await expect(lookup()).resolves.toEqual({ id: proof.offerId, status: 'unavailable' })
+      await expect(lookup('unrelated-offer')).rejects.toThrow('Open the current linked Desk proposal')
       const offer = { brief: 'Check the booking labels.', acceptance: 'Name the duplicate booking.' }
       const submit = (value = offer) => desktop.handlers['tasks.sendLinkedDeskOffer']!(project.id, task.id, draft.runId,
         target.id, draft.toSeat, agent.id, proof.key, value)
       const receipt = await submit() as import('../src/shared/desk-handoff').LinkedDeskOfferReceipt
+      expect(receipt.id).toBe(proof.offerId)
       await expect(submit()).resolves.toEqual(receipt)
+      await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'pending' })
       await expect(submit({ ...offer, brief: 'A different brief.' })).rejects.toThrow('different held proposal')
       expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toEqual([expect.objectContaining(offer)])
       const sent = calls.mock.calls.find(([, method]) => method === LINKED_DESK_HANDOFF_OFFER)![2]
+      const resultRequest = calls.mock.calls.find(([, method]) => method === LINKED_DESK_HANDOFF_RESULT)!
+      expect(resultRequest.slice(0, 4)).toEqual([target.id, LINKED_DESK_HANDOFF_RESULT, [projectId, claim,
+        { mac: expect.any(String), until: expect.any(Number) }, receipt.id], AT_THE_WINDOW])
+      const [resultProject, resultClaim, resultProof, resultId] = resultRequest[2]
+      await expect(realCall(target.id, LINKED_DESK_HANDOFF_RESULT,
+        [resultProject, resultClaim, { ...resultProof as object, until: 0 }, resultId], AT_THE_WINDOW)).rejects.toThrow('Verify the connected Desk seat again')
       const args = [project.id, task.id, receipt.id] as const
       const decide = (decision: LinkedDeskOfferDecision = 'accepted') =>
         receiverWindow.handlers['tasks.decideLinkedDeskOffer']!(...args, decision) as LinkedDeskOfferDecisionReceipt
@@ -623,14 +636,26 @@ describe('the desks this computer has', () => {
         expect(view().linkedDecisions).toEqual([decisionReceipt])
         expect(view().linkedOffers).toBeUndefined()
         expect(owner.desks.handoffs?.view(project.id, task.id).linkedDecisions).toBeUndefined()
+        await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'decided', receipt: decisionReceipt })
       }
       if (outcome === 'expired') {
         const clock = vi.spyOn(Date, 'now').mockReturnValue(receipt.expiresAt)
-        try { expect(() => decide()).toThrow('expired or its authority changed') }
-        finally { clock.mockRestore() }
+        try {
+          await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'unavailable' })
+          expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')
+          expect(() => decide()).toThrow('expired or its authority changed')
+        } finally { clock.mockRestore() }
       }
       if (outcome === 'stale') {
-        owner.projects.recordBuild(task.id, { status: 'Review', attempt: { ...task.attempt!, runId: 'new-run', attemptId: task.id + ':2', runNumber: 2 } })
+        calls.mockImplementation(async (...args) => {
+          const reply = await realCall(...args)
+          if (args[1] === LINKED_DESK_HANDOFF_RESULT) {
+            owner.projects.recordBuild(task.id, { status: 'Review',
+              attempt: { ...task.attempt!, runId: 'new-run', attemptId: task.id + ':2', runNumber: 2 } })
+          }
+          return reply
+        })
+        await expect(lookup()).rejects.toThrow('Open the current Desk handoff attempt.')
         other.oplog.apply(scope, owner.oplog.since(scope, other.oplog.vector(scope)), owner.nodes.self().id)
         expect(other.projects.task(task.id)?.attempt?.runId).toBe('new-run')
         expect(() => decide()).toThrow('expired or its authority changed')
@@ -646,12 +671,15 @@ describe('the desks this computer has', () => {
       expect(view().linkedOffers).toBeUndefined()
       expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')
       await vi.waitFor(async () => {
+        await expect(realCall(target.id, LINKED_DESK_HANDOFF_RESULT, resultRequest[2], AT_THE_WINDOW)).rejects.toThrow('not allowed to read this Desk decision')
         await expect(owner.nodes.call(target.id, LINKED_DESK_HANDOFF_OFFER, sent, AT_THE_WINDOW)).rejects.toThrow('not allowed to send this Desk proposal')
       })
       await vi.waitFor(async () => { await expect(check()).rejects.toThrow('not allowed to verify this Desk recipient') })
       remote.setLinkPermission(device.id, limited)
       await vi.waitFor(async () => { await expect(check()).resolves.toMatchObject({ runId: draft.runId }) })
       await expect(submit()).resolves.toEqual(receipt)
+      await expect(lookup()).resolves.toEqual(decisionReceipt ? { id: receipt.id, status: 'decided', receipt: decisionReceipt }
+        : { id: receipt.id, status: 'unavailable' })
       expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toBeUndefined()
       owner.projects.recordBuild(task.id, { status: 'Review', attempt: { ...task.attempt!, runId: 'later-run', attemptId: task.id + ':2', runNumber: 2 } })
       await expect(check('later-run')).rejects.toThrow('cannot confirm the current project and task attempt')

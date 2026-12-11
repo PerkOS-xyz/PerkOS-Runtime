@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Task } from '../../../shared/contract'
-import { DESK_HANDOFF_LIMITS, type DeskHandoffDecision, type DeskHandoffState, type DeskHandoffView, type LinkedDeskHandoffDestination, type LinkedDeskHandoffPreview } from '../../../shared/desk-handoff'
+import { DESK_HANDOFF_LIMITS, type DeskHandoffDecision, type DeskHandoffState, type DeskHandoffView, type LinkedDeskHandoffDestination, type LinkedDeskHandoffPreview, type LinkedDeskOfferResult } from '../../../shared/desk-handoff'
 
 const LABELS: Record<DeskHandoffState, string> = {
   pending: 'Pending', accepted: 'Accepted', refused: 'Refused', cancelled: 'Cancelled', expired: 'Expired',
@@ -25,6 +25,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const [linked, setLinked] = useState('')
   const [verified, setVerified] = useState<LinkedDeskHandoffPreview>()
   const [sentKey, setSentKey] = useState<string>()
+  const [linkedResult, setLinkedResult] = useState<LinkedDeskOfferResult>()
   const [brief, setBrief] = useState('')
   const [acceptance, setAcceptance] = useState('')
   const [budget, setBudget] = useState('')
@@ -145,7 +146,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
     {view.attempt !== undefined && linkedRecipients.length > 0 && <details>
       <summary>Verify a linked Desk recipient</summary>
       <label className="field">Linked seat<select value={linked} disabled={busy} onChange={event => {
-        setLinked(event.currentTarget.value); setVerified(undefined)
+        setLinked(event.currentTarget.value); setVerified(undefined); setLinkedResult(undefined)
       }}>
         <option value="">Choose a linked seat</option>
         {linkedRecipients.map(seat => <option key={destinationKey(seat)} value={destinationKey(seat)}>
@@ -155,6 +156,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
       <button type="button" className="ghost" disabled={busy || !linkedRecipients.some(seat => destinationKey(seat) === linked)}
         onClick={() => {
           setVerified(undefined)
+          setLinkedResult(undefined)
           const target = linkedRecipients.find(seat => destinationKey(seat) === linked)
           if (target && runId) save(async () => {
             setVerified(await window.perkos.tasks.previewLinkedDeskHandoff(projectId, id, runId, target.nodeId, target.id, target.agentId))
@@ -164,6 +166,17 @@ export function TaskHandoffs({ task }: { task: Task }) {
         && linkedRecipients.some(seat => destinationKey(seat) === linked)
         && <>
           <p role="status">Seat and permissions verified on {verified.destination.nodeName} for this attempt.</p>
+          <button type="button" className="ghost" disabled={busy} onClick={() => {
+            setLinkedResult(undefined)
+            save(async () => {
+              const target = verified.destination
+              setLinkedResult(await window.perkos.tasks.getLinkedDeskOfferResult(projectId, id, verified.runId,
+                target.nodeId, target.id, target.agentId, verified.key, verified.offerId))
+            })
+          }}>Check linked decision</button>
+          {linkedResult && linkedResult.id === verified.offerId && <p role="status">{linkedResult.status === 'decided'
+            ? linkedResult.receipt.decision === 'accepted' ? 'Recipient accepted the proposal.' : 'Recipient declined the proposal.'
+            : linkedResult.status === 'pending' ? 'Waiting for the recipient’s decision.' : 'No proposal is available for this attempt and seat.'}</p>}
           {sentKey === verified.key && sentKey !== undefined ? <p role="status">Held proposal received.</p> : <>
             {offerFields}
             <button type="button" className="primary" disabled={busy || !brief.trim() || !acceptance.trim() || !budgetValid}
@@ -172,6 +185,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
                 await window.perkos.tasks.sendLinkedDeskOffer(projectId, id, verified.runId, target.nodeId, target.id, target.agentId,
                   verified.key, { brief, acceptance, ...(tokenBudget === undefined ? {} : { tokenBudget }) })
                 setSentKey(verified.key)
+                setLinkedResult(undefined)
               })}>Send held proposal</button>
           </>}
         </>}
