@@ -147,6 +147,14 @@ export interface DeskPickerCatalogue {
   offlineSince?: number
 }
 
+export interface DeskUpdatePreview {
+  name: string
+  from: number
+  to: number
+  description: string
+  changes: Array<'Desk name' | 'Description' | 'Home cards' | 'Sparky greeting and groups'>
+}
+
 /** The version and descriptor a project was created with. */
 export interface DeskOrigin {
   id: string

@@ -233,6 +233,10 @@ export class Desks extends Service {
     return this.portable.import(path)
   }
 
+  updateFromFile(projectId: string, previewId: string, approvedVersion?: number) {
+    return this.ctx.projects.deskUpdate(projectId, this.portable.get(previewId), approvedVersion)
+  }
+
   chosenDesk(id: string, version?: number, refreshRelease = true): Desk | Promise<Desk> {
     if (isDeskImport(id)) return this.portable.get(id)
     const desk = this.get(id, version)

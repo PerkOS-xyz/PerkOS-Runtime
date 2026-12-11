@@ -11,6 +11,7 @@ import type { Crew } from './crews'
 import { chooseFolder } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
 import { ThemePreview } from '../ThemePreview'
+import { DeskVersionUpdate } from './DeskVersionUpdate'
 import { builtInThemes } from '../../public/theme-palette.js'
 
 const themeMarks = import.meta.glob<string>('../assets/theme-marks/*.{svg,png}', {
@@ -421,6 +422,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
           onClick={() => void exportFile(() => window.perkos.projects.exportDesk(project.id), 'Desk file saved.', setDeskMessage)}>Export as desk</button>
         {deskMessage && <p role="status">{deskMessage}</p>}
       </div>}</Setting>
+      {project.desk?.descriptor !== undefined && <DeskVersionUpdate key={project.id} projectId={project.id} disabled={disabled || readOnly} />}
     </section>}
     <section hidden={section !== 'Appearance'} className="project-settings-section"><h2>Appearance</h2>
       <Setting {...feedback('theme')} hint="None uses the app theme.">{id =>

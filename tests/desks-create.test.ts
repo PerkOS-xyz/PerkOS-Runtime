@@ -1137,3 +1137,41 @@ it('refuses oversized or repository-backed files before adding an import preview
     await ctx.fiber.dispose()
   }
 })
+
+it('previews an exact Desk update and changes only its descriptor after confirmation', async () => {
+  const dir = catalogueFolder()
+  const ctx = await core(dir)
+  try {
+    const { project } = await ctx.desks.create({ deskId: supportTriage.id, orgId: ctx.orgs.active(), atTheWindow: true,
+      answers: { values: { folder: plainFolder(), name: 'Support team' },
+        seats: { triage: { create: { name: 'Triage', runtime: 'fake', instructions: 'Existing agent instructions' } } }, power: {} } })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Existing task' })
+    const original = ctx.projects.project(project.id)!
+    const file = join(dir, 'new.desk.json')
+    const current = original.desk!.descriptor!
+    const previewOf = async (updates: Partial<Desk>) => {
+      writeFileSync(file, JSON.stringify({ ...current, ...updates }))
+      return ctx.desks.importFile(file)
+    }
+    const id = await previewOf({ version: 2, description: 'New support description', home: ['flow'] })
+    const host = { pickFolder: async () => undefined, openExternal: async () => {} }
+    const local = createApi(ctx, { ...host, local: true }).handlers['desks.updateFromFile']!
+    const remote = createApi(ctx, { ...host, local: false }).handlers['desks.updateFromFile']!
+    expect(() => remote(project.id, id)).toThrow(NOT_FROM_A_DEVICE)
+    const workflow = await previewOf({ version: 2, seats: [{ ...current.seats[0]!, instructions: 'Changed instructions' }, ...current.seats.slice(1)] })
+    expect(() => local(project.id, workflow, 1)).toThrow('changes the workflow, seats')
+    expect(local(project.id, id)).toMatchObject({ from: 1, to: 2, changes: ['Description', 'Home cards'] })
+    expect(ctx.projects.project(project.id)?.desk?.version).toBe(1)
+    expect(() => local(project.id, id, 99)).toThrow('installed Desk changed')
+    expect(local(project.id, id, 1)).toMatchObject({ to: 2 })
+    expect(ctx.projects.project(project.id)).toMatchObject({
+      name: original.name, team: original.team, folder: original.folder,
+      desk: { version: 2, descriptor: { description: 'New support description', home: ['flow'] } },
+    })
+    expect(ctx.projects.task(task.id)?.name).toBe('Existing task')
+    expect(ctx.bots.get(original.team![0]!.agentId)?.instructions).toBe('Existing agent instructions')
+    expect(() => local(project.id, id, 1)).toThrow('installed Desk changed')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})

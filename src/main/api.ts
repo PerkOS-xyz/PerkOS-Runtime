@@ -183,7 +183,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
-  'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'desks.importFile', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
+  'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'desks.importFile', 'desks.updateFromFile', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
 /**
@@ -1313,6 +1313,13 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (!host.local || !host.pickDesk) throw new Error(NOT_FROM_A_DEVICE)
       const path = await host.pickDesk()
       if (path !== undefined) return ctx.desks.importFile(path)
+    },
+    'desks.updateFromFile': (id, preview, approved) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      if (approved !== undefined && (typeof approved !== 'number' || !Number.isSafeInteger(approved) || approved < 1)) {
+        throw new Error('Review the Desk update before applying it.')
+      }
+      return ctx.desks.updateFromFile(projectForAction(id).id, text(preview, 'Desk preview'), approved)
     },
     'desks.pickFolder': async () => {
       const folder = await host.pickFolder(undefined)

@@ -20,7 +20,7 @@ import { reviewJournal, mergeJournal, mergeSummary, type MergeSummary } from './
  * agents on this computer or a linked one, or to Sparky, who works for every
  * business.
  */
-import { type DeskOrigin, readDesk } from '../../shared/desks'
+import { type DeskOrigin, type DeskUpdatePreview, readDesk } from '../../shared/desks'
 import { cycleId } from '../../shared/cycles'
 import { isDeepStrictEqual } from 'node:util'
 import { currentReviewApproval, resolveBoardColumn, type BoardColumn } from '../../shared/board-columns'
@@ -1101,6 +1101,34 @@ export class Projects extends Service {
       this.ctx.oplog.write(projectScope(id), PROJECT, id, { ...fields, desk })
     }
     return this.project(id)!
+  }
+
+  deskUpdate(id: string, next: unknown, approvedVersion?: number): DeskUpdatePreview {
+    const scope = projectScope(id)
+    const current = this.project(id)?.desk?.descriptor
+    if (!current || !this.projectMadeHere(id)) {
+      throw new Error('Open the project on the computer that created it to update its Desk.')
+    }
+    const desk = readDesk(next)
+    if (desk.id !== current.id) throw new Error('Choose a newer file for this Desk.')
+    if (approvedVersion !== undefined && approvedVersion !== current.version) {
+      throw new Error('The installed Desk changed. Review the update again.')
+    }
+    if (desk.version <= current.version) throw new Error('Choose a Desk file with a newer version.')
+    const adjustable = new Set(['name', 'description', 'home', 'sparky', 'version'])
+    const pinned = (value: typeof desk) => Object.fromEntries(Object.entries(value).filter(([key]) => !adjustable.has(key)))
+    if (!isDeepStrictEqual(pinned(current), pinned(desk))) {
+      throw new Error('This file changes the workflow, seats, setup, theme or distribution. Create a separate Desk to review those changes.')
+    }
+    const changes: DeskUpdatePreview['changes'] = []
+    if (current.name !== desk.name) changes.push('Desk name')
+    if (current.description !== desk.description) changes.push('Description')
+    if (!isDeepStrictEqual(current.home, desk.home)) changes.push('Home cards')
+    if (!isDeepStrictEqual(current.sparky, desk.sparky)) changes.push('Sparky greeting and groups')
+    if (approvedVersion !== undefined) {
+      this.ctx.oplog.write(scope, PROJECT, id, { desk: { id: desk.id, name: desk.name, version: desk.version, descriptor: desk } })
+    }
+    return { name: desk.name, from: current.version, to: desk.version, description: desk.description, changes }
   }
 
   addTeamAgents(id: string, seats: import('../../shared/desks').ProjectSeat[]): void {

@@ -101,7 +101,7 @@ it('preserves the protected call lists', () => {
     'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit',
     'nodes.approveUpdateRelease', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
     'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes',
-    'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'desks.importFile', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file',
+    'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'desks.importFile', 'desks.updateFromFile', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file',
     'terminal.open', 'terminal.openProject', 'terminal.openTask',
     'terminal.write', 'terminal.resize', 'terminal.close',
   ])
