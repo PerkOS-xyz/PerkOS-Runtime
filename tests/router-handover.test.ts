@@ -280,7 +280,8 @@ it.each(['pushed branch', 'main'] as const)('recovers from %s and stops the form
 
     await ctx.plugin(Scheduler)
     expect(await ctx.scheduler.look()).toEqual([item.id])
-    await expect.poll(() => recoveredRun.mock.calls.length).toBe(1)
+    // Restoring the checkout fetches a real test branch before the worker enters.
+    await expect.poll(() => recoveredRun.mock.calls.length, { timeout: 8_000 }).toBe(1)
     const resumed = ctx.projects.task(item.id)!
     expect(resumed).toMatchObject({ status: 'In progress', worktree: expect.any(String), branch, diffStart: main, ownerCounter: counter + 1 })
     expect(git(resumed.worktree!, 'rev-parse', 'HEAD')).toBe(expectedHead)
