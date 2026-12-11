@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Task } from '../../../shared/contract'
-import { DESK_HANDOFF_LIMITS, type DeskHandoffDecision, type DeskHandoffState, type DeskHandoffView } from '../../../shared/desk-handoff'
+import { DESK_HANDOFF_LIMITS, type DeskHandoffDecision, type DeskHandoffState, type DeskHandoffView, type LinkedDeskHandoffDestination, type LinkedDeskHandoffPreview } from '../../../shared/desk-handoff'
 
 const LABELS: Record<DeskHandoffState, string> = {
   pending: 'Pending', accepted: 'Accepted', refused: 'Refused', cancelled: 'Cancelled', expired: 'Expired',
@@ -9,6 +9,8 @@ const LABELS: Record<DeskHandoffState, string> = {
 const DECISIONS: ReadonlyArray<readonly [DeskHandoffDecision, string]> = [
   ['accepted', 'Accept'], ['refused', 'Refuse'], ['cancelled', 'Cancel handoff'],
 ]
+
+const destinationKey = ({ id, nodeId, agentId }: LinkedDeskHandoffDestination) => JSON.stringify([id, nodeId, agentId])
 
 export function TaskHandoffs({ task }: { task: Task }) {
   const { id, projectId, status, ownerNode, ownerCounter, attempt } = task
@@ -20,6 +22,8 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const requestId = useRef<string | undefined>(undefined)
   const [sender, setSender] = useState('')
   const [recipient, setRecipient] = useState('')
+  const [linked, setLinked] = useState('')
+  const [verified, setVerified] = useState<LinkedDeskHandoffPreview>()
   const [brief, setBrief] = useState('')
   const [acceptance, setAcceptance] = useState('')
   const [budget, setBudget] = useState('')
@@ -44,7 +48,9 @@ export function TaskHandoffs({ task }: { task: Task }) {
     return () => { alive = false; clearTimeout(expiry) }
   }, [projectId, id, status, ownerNode, ownerCounter, runId, refresh])
 
-  if (view === undefined || view.handoffs.length === 0 && (view.senders.length === 0 || view.recipients.length === 0)) return null
+  const linkedRecipients = view?.linkedRecipients ?? []
+  if (view === undefined || view.handoffs.length === 0 && linkedRecipients.length === 0
+    && (view.senders.length === 0 || view.recipients.length === 0)) return null
   const fromSeat = view.senders.find(seat => seat.id === sender)?.id ?? view.senders[0]?.id ?? ''
   const toSeat = view.recipients.find(seat => seat.id === recipient)?.id ?? ''
   const tokenBudget = budget === '' ? undefined : Number(budget)
@@ -99,6 +105,28 @@ export function TaskHandoffs({ task }: { task: Task }) {
           disabled={busy} onClick={() => save(() => window.perkos.tasks.decideDeskHandoff(projectId, id, record.requestId, decision))}>{label}</button>)}
       </div>}
     </details>)}
+    {view.attempt !== undefined && linkedRecipients.length > 0 && <details>
+      <summary>Verify a linked Desk recipient</summary>
+      <label className="field">Linked seat<select value={linked} disabled={busy} onChange={event => {
+        setLinked(event.currentTarget.value); setVerified(undefined)
+      }}>
+        <option value="">Choose a linked seat</option>
+        {linkedRecipients.map(seat => <option key={destinationKey(seat)} value={destinationKey(seat)}>
+          {seat.name} · {seat.agentName} · {seat.nodeName}
+        </option>)}
+      </select></label>
+      <button type="button" className="ghost" disabled={busy || !linkedRecipients.some(seat => destinationKey(seat) === linked)}
+        onClick={() => {
+          setVerified(undefined)
+          const target = linkedRecipients.find(seat => destinationKey(seat) === linked)
+          if (target && runId) save(async () => {
+            setVerified(await window.perkos.tasks.previewLinkedDeskHandoff(projectId, id, runId, target.nodeId, target.id, target.agentId))
+          })
+        }}>Check linked seat</button>
+      {verified && verified.runId === runId && destinationKey(verified.destination) === linked
+        && linkedRecipients.some(seat => destinationKey(seat) === linked)
+        && <p role="status">Seat and permissions verified on {verified.destination.nodeName} for this attempt.</p>}
+    </details>}
     {view.attempt !== undefined && view.senders.length > 0 && view.recipients.length > 0 && <details>
       <summary>Offer a handoff for attempt {view.attempt.runNumber}</summary>
       <label className="field">From<select value={fromSeat} disabled={busy} onChange={event => setSender(event.currentTarget.value)}>

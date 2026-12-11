@@ -184,6 +184,35 @@ it('asks the internal Desk recipient in chat from its held follow-up', async () 
   expect(node.textContent).toContain('Target agent declined this handoff')
 })
 
+it('verifies only the explicitly selected linked Desk seat in the current attempt', async () => {
+  const task = { ...board[0], status: 'Review', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 } }
+  const destination = { id: 'builder', name: 'Builder', role: 'builder', nodeId: 'there', nodeName: 'Linked computer',
+    agentId: 'agent', agentName: 'Writer' }
+  const deskHandoffs = vi.fn(async () => ({ attempt: task.attempt, handoffs: [], senders: [], recipients: [], linkedRecipients: [destination] }))
+  const previewLinkedDeskHandoff = vi.fn(async () => ({ runId: task.attempt.runId, destination }))
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { tasks: { deskHandoffs, previewLinkedDeskHandoff } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  const handoff = node.querySelector('[aria-label="Desk handoffs"]')
+  const check = [...handoff.querySelectorAll('button')].find(each => each.textContent === 'Check linked seat')
+  expect(check.disabled).toBe(true)
+  const choice = handoff.querySelector('select')
+  await act(async () => {
+    choice.value = choice.options[1].value
+    choice.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await act(async () => check.click())
+  expect(previewLinkedDeskHandoff).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, task.attempt.runId,
+    destination.nodeId, destination.id, destination.agentId)
+  expect(handoff.textContent).toContain('Seat and permissions verified on Linked computer for this attempt.')
+  const reattempted = { ...task, attempt: { runId: 'later', runNumber: 3 } }
+  deskHandoffs.mockResolvedValue({ attempt: reattempted.attempt, handoffs: [], senders: [], recipients: [], linkedRecipients: [destination] })
+  await act(async () => root.render(<TaskDialog task={reattempted} tasks={[reattempted]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  expect(node.textContent).not.toContain('Seat and permissions verified')
+})
+
 const mergePr = 'https://github.com/a/b/pull/1005'
 const approved = { ...board[0], status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', pr: mergePr }
 
