@@ -36,7 +36,7 @@ import { watchRequests } from './sparky-requests'
 import { Projects } from './projects'
 import { KernelExecution } from './kernel-execution'
 import { createCloudReservationGrantClient } from './kernel-cloud-grant'
-import { readCloudBoardEnrollment, readCloudReservationEnrollment } from './kernel-cloud-profile'
+import { readCloudBoardEnrollment, readCloudReservationEnrollment, type CloudBoardEnrollmentLoader } from './kernel-cloud-profile'
 import { Work } from './work'
 import { Runtimes } from './runtimes'
 import { type SecretBox, Secrets } from './secrets'
@@ -217,7 +217,8 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   } catch { // Silent: Invalid enrollment must not stop the local app or disclose its keys in the log.
     ctx.log.write('warn', 'kernel.cloud_enrollment_invalid')
   }
-  const loadCloudBoard = options.headless ? undefined : () => readCloudBoardEnrollment(options.dataDir, ctx.secrets)
+  const loadCloudBoard: CloudBoardEnrollmentLoader | undefined = options.headless ? undefined : run =>
+    readCloudBoardEnrollment(options.dataDir, ctx.secrets, run)
   const cloudBoard = await loadCloudBoard?.().catch(() => { // Silent: Local startup can proceed with a generic enrollment warning.
     ctx.log.write('warn', 'kernel.cloud_enrollment_invalid')
     return undefined

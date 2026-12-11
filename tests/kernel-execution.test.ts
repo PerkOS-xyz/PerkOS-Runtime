@@ -17,7 +17,7 @@ import { linkCall, linkEvent } from '../src/main/link-permission'
 import type { Account } from '../src/main/core/account'
 import { Bots } from '../src/main/core/bots'
 import * as CloudReservation from '../src/main/core/kernel-cloud-reservation'
-import { readCloudBoardEnrollment } from '../src/main/core/kernel-cloud-profile'
+import { readCloudBoardEnrollment, type CloudBoardEnrollmentLoader } from '../src/main/core/kernel-cloud-profile'
 import type { Secrets } from '../src/main/core/secrets'
 import { Work } from '../src/main/core/work'
 import { KernelExecution } from '../src/main/core/kernel-execution'
@@ -851,3 +851,114 @@ it('recovers the exact Cloud admission and history after replay, idle revocation
     rmSync(dir, { recursive: true, force: true })
   }
 }, 15_000)
+
+
+it('separates scoped Cloud admission and following across a Runtime restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-kernel-scoped-follow-'))
+  const { certificate, keyFile } = disposableCertificate(dir)
+  let ctx = await boot(dir)
+  const version = 'perkos.execution/v1alpha1'
+  const cloud = { ...target, authority: { authorityId: 'scoped_cloud_kernel', authorityEpoch: 2 } }
+  const account: AccountView = { chain: 'evm', wallet: '0x' + 'b'.repeat(40), signedInAt: 1 }
+  const ids = { taskId: 'scoped-task', runId: 'scoped-run', attemptId: 'scoped-attempt' }
+  const startRequestId = 's' + randomBytes(32).toString('base64url').slice(1)
+  const startToken = 'pks_start_' + randomBytes(32).toString('base64url')
+  const followToken = 'pks_follow_' + randomBytes(32).toString('base64url')
+  const stored = new Map<string, string>()
+  const keychain = { storesKeyOnSameDisk: () => false, available: async () => true, get: async (key: string) => stored.get(key) } as unknown as Secrets
+  const posts: Array<{ bearer?: string; clientRequestId: string }> = []
+  const subscriptions: Array<{ token: string; afterCursor: string | null }> = []
+  let lastSocket: import('ws').WebSocket | undefined
+  const publish = (sequence: number, runId = ids.runId) => lastSocket!.send(JSON.stringify({ type: 'event', event: {
+    ...cloud, ...ids, apiVersion: version, streamId: 'scoped-stream', type: 'run.state_changed', runId,
+    cursor: 'follow-' + sequence, sequence: String(sequence), payload: { state: 'running' },
+  } }))
+  const secured = createServer({ cert: certificate, key: readFileSync(keyFile), minVersion: 'TLSv1.3' }, async (incoming, response) => {
+    const bytes: Buffer[] = []
+    for await (const chunk of incoming) bytes.push(Buffer.from(chunk))
+    const command = JSON.parse(Buffer.concat(bytes).toString('utf-8'))
+    posts.push({ bearer: incoming.headers.authorization, clientRequestId: command.clientRequestId })
+    response.end(JSON.stringify({ apiVersion: version, requestId: command.requestId, receipt: {
+      ...cloud, kind: 'ExecutionCommandReceipt', actorPrincipalId: actor.principalId, command: 'runs.start',
+      clientRequestId: command.clientRequestId, receiptId: 'scoped-receipt', status: 'committed', eventCursor: 'project-cursor',
+      resources: [{ kind: 'Task', id: ids.taskId, revision: 2 },
+        { kind: 'Run', id: ids.runId }, { kind: 'Attempt', id: ids.attemptId }],
+    } }))
+  })
+  const ws = new WebSocketServer({ server: secured, path: '/v1alpha1/events' })
+  ws.on('connection', socket => socket.on('message', input => {
+    const subscribe = JSON.parse(input.toString())
+    lastSocket = socket
+    subscriptions.push({ token: subscribe.token, afterCursor: subscribe.afterCursor })
+    socket.send(JSON.stringify({ apiVersion: version, type: 'subscribed', requestId: subscribe.requestId,
+      cursor: subscribe.afterCursor, streamId: 'scoped-stream' }))
+    if (subscribe.afterCursor === null) publish(5)
+  }))
+  await new Promise<void>(resolve => secured.listen(0, '127.0.0.1', resolve))
+  const address = secured.address()
+  if (!address || typeof address === 'string') throw new Error('Missing loopback address')
+  const loadCloudBoard: CloudBoardEnrollmentLoader = run => readCloudBoardEnrollment(dir, keychain, run)
+  const plugin = async () => {
+    ctx.provide('account')
+    ctx.set('account', { get: () => account } as unknown as Account)
+    await ctx.plugin(KernelExecution, { dataDir: dir, cloudBoard: await loadCloudBoard(), loadCloudBoard })
+  }
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Scoped Cloud board' }, true)
+    const card = ctx.projects.createTask({ projectId: project.id, name: 'Synthetic scoped card', prompt: 'local brief',
+      ownerNode: ctx.nodes.self().id })
+    const file = join(dir, 'kernel-cloud-board.json')
+    writeJson(file, { runtimeProjectId: project.id, runtimeOrgId: project.orgId, localTaskId: card.id,
+      planningRevision: ctx.projects.planningRevision(card), kernelTaskId: ids.taskId, kernelTaskRevision: 1, startRequestId,
+      accountId: account.wallet, principalId: actor.principalId, configurationRef: 'fixture',
+      origin: 'https://127.0.0.1:' + address.port, certificate, target: cloud })
+    const enrollment = (await loadCloudBoard())!
+    const prefix = 'kernel-cloud-board/' + enrollment.intent
+    const followRef = prefix + '/runs/' + ids.runId + '/attempts/' + ids.attemptId + '/follow'
+    const journalPath = join(dir, 'kernel-executions', 'cloud-' + enrollment.intent + '.json')
+    await plugin()
+    const view = () => ctx.kernelExecution.cloudBoardView(project.id, card.id)
+    const start = () => ctx.kernelExecution.startCloudBoard(project.id, card.id, enrollment.intent)
+
+    stored.set(prefix + '/token', followToken)
+    await expect(start()).rejects.toThrow('binding changed')
+    expect(posts).toEqual([])
+    stored.set(prefix + '/token', startToken)
+    stored.set(followRef, startToken)
+    await start()
+    expect(posts).toEqual([{ bearer: 'Bearer ' + startToken, clientRequestId: startRequestId }])
+    expect(await view()).toEqual({ state: 'unavailable' })
+    stored.delete(followRef)
+    stored.set(prefix + '/runs/another-run/attempts/' + ids.attemptId + '/follow', followToken)
+    expect(await view()).toEqual({ state: 'unavailable' })
+    expect(subscriptions).toEqual([])
+
+    stored.delete(prefix + '/token')
+    stored.set(followRef, followToken)
+    await vi.waitFor(async () => expect(await view()).toMatchObject({
+      receiptId: 'scoped-receipt', run: { runId: ids.runId, attemptId: ids.attemptId, state: 'running', problem: undefined },
+    }))
+    expect(subscriptions).toEqual([{ token: followToken, afterCursor: null }])
+    await ctx.fiber.dispose()
+    ctx = await boot(dir)
+    await plugin()
+    await vi.waitFor(() => expect(subscriptions).toEqual([
+      { token: followToken, afterCursor: null }, { token: followToken, afterCursor: 'follow-5' },
+    ]))
+    publish(6, 'another-run')
+    await vi.waitFor(async () => expect(await view()).toMatchObject({ receiptId: 'scoped-receipt',
+      run: { runId: ids.runId, attemptId: ids.attemptId, state: 'running', problem: 'cursor' } }))
+    expect(posts).toHaveLength(1)
+    const journal = readFileSync(journalPath, 'utf8')
+    expect(JSON.parse(journal).runs[ids.runId].cursor).toBe('follow-5')
+    for (const secret of [startToken, followToken]) {
+      expect(journal).not.toContain(secret)
+      expect(readFileSync(file, 'utf8')).not.toContain(secret)
+    }
+  } finally {
+    await ctx.fiber.dispose()
+    ws.close()
+    await new Promise<void>(resolve => secured.close(() => resolve()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 12_000)

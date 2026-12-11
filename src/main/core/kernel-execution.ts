@@ -11,7 +11,7 @@ import { waitingForTask } from '../../shared/tasks'
 import { projectScope } from './board'
 import { field } from './json'
 import { reserveKernelCloudTransfer } from './kernel-cloud-reservation'
-import type { CloudBoardEnrollment } from './kernel-cloud-profile'
+import type { CloudBoardEnrollment, CloudBoardEnrollmentLoader } from './kernel-cloud-profile'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -201,7 +201,7 @@ export class KernelExecution extends Service {
   static readonly inject = ['projects']
   private readonly profile: Profile | undefined
   private readonly cloudBoard: Omit<CloudBoardEnrollment, 'token'> | undefined
-  private readonly loadCloudBoard?: () => Promise<CloudBoardEnrollment | undefined>
+  private readonly loadCloudBoard?: CloudBoardEnrollmentLoader
   private readonly journals = new Map<Profile, { file: string; data: Journal }>()
   private readonly bindingFile: string
   private readonly cloudReceipts: string
@@ -216,7 +216,7 @@ export class KernelExecution extends Service {
 
   constructor(ctx: Context, { dataDir, cloudReservation, cloudBoard, loadCloudBoard }: {
     dataDir: string; cloudReservation?: CloudReservationConnector; cloudBoard?: CloudBoardEnrollment
-    loadCloudBoard?: () => Promise<CloudBoardEnrollment | undefined>
+    loadCloudBoard?: CloudBoardEnrollmentLoader
   }) {
     super(ctx, 'kernelExecution')
     this.bindingFile = join(dataDir, 'kernel-execution.json')
@@ -278,9 +278,17 @@ export class KernelExecution extends Service {
     if (viewChanged && this.enabled(projectId) === profile) this.ctx.emit('kernel-execution/view-changed', projectId)
   }
 
-  private async cloudToken(profile: NonNullable<KernelExecution['cloudBoard']>): Promise<string | undefined> {
+  private cloudRun(profile: NonNullable<KernelExecution['cloudBoard']>): Run | undefined {
+    const journal = this.journals.get(profile)?.data
+    const admission = journal?.admissions[profile.intent]
+    return journal && admission?.state === 'committed' && admission.runId ? journal.runs[admission.runId] : undefined
+  }
+
+  private async cloudToken(profile: NonNullable<KernelExecution['cloudBoard']>, run?: Run): Promise<string | undefined> {
+    if (profile.startRequestId && run && !id(run.attemptId)) return
     try {
-      const current = await this.loadCloudBoard?.()
+      const reference = run && id(run.attemptId) ? { runId: run.runId, attemptId: run.attemptId } : undefined
+      const current = await this.loadCloudBoard?.(reference)
       if (!this.stopped && current?.intent === profile.intent && this.enrolledTask(profile)) return current.token
     } catch { /* A rotated or unavailable keychain grant closes the Cloud path. */ }
   }
@@ -309,7 +317,7 @@ export class KernelExecution extends Service {
   async cloudBoardView(projectId: string, taskId: string): Promise<KernelCloudBoardView | undefined> {
     const profile = this.cloudBoard
     if (profile?.runtimeProjectId === projectId && profile.localTaskId === taskId) {
-      const token = await this.cloudToken(profile)
+      const token = await this.cloudToken(profile, this.cloudRun(profile))
       const credential = token && digest([token])
       const journal = this.journals.get(profile)
       for (const [key, watch] of this.active) {
@@ -355,7 +363,7 @@ export class KernelExecution extends Service {
   async startCloudBoard(projectId: string, taskId: string, revision: string): Promise<KernelCloudBoardView> {
     const profile = this.cloudBoard
     const token = profile?.runtimeProjectId === projectId && profile.localTaskId === taskId && revision === profile.intent
-      ? await this.cloudToken(profile) : undefined
+      ? await this.cloudToken(profile, this.cloudRun(profile)) : undefined
     if (!profile || !token) throw new Error('The Cloud task binding changed. Reopen the card.')
     const view = this.cloudBoardState(projectId, taskId)
     if (!view || view.revision !== revision) throw new Error('The Cloud task binding changed. Reopen the card.')
@@ -586,18 +594,19 @@ export class KernelExecution extends Service {
 
   private async admit(profile: Profile, token: string, key: string, before: KernelAdmissionView): Promise<KernelAdmissionView> {
     const requestId = randomUUID()
+    const cloud = profile === this.cloudBoard ? this.cloudBoard : undefined
+    const clientRequestId = cloud?.startRequestId ?? key
     let response: unknown
     try {
-      response = await post(profile, token, { apiVersion: version, requestId, clientRequestId: key, command: 'runs.start',
+      response = await post(profile, token, { apiVersion: version, requestId, clientRequestId, command: 'runs.start',
         scope: profile.scope, authority: profile.authority, params: { taskId: before.taskId, expectedTaskRevision: before.taskRevision,
           configurationRef: profile.configurationRef, inputRefs: [], retryOfRunId: null, retryPolicy: { mode: 'manual', maxAttempts: 1 } } }, profile === this.cloudBoard)
     } catch { return before }
     const receipt = field(response, 'receipt')
     if (field(response, 'apiVersion') !== version || field(response, 'requestId') !== requestId || !matchesTarget(receipt, profile)
       || field(receipt, 'kind') !== 'ExecutionCommandReceipt' || field(receipt, 'command') !== 'runs.start'
-      || field(receipt, 'clientRequestId') !== key || field(receipt, 'actorPrincipalId') !== profile.principalId) return before
-    const cloud = this.cloudBoard
-    const fromCloud = cloud !== undefined && profile === cloud
+      || field(receipt, 'clientRequestId') !== clientRequestId || field(receipt, 'actorPrincipalId') !== profile.principalId) return before
+    const fromCloud = cloud !== undefined
     const receiptId = field(receipt, 'receiptId')
     if (fromCloud && (!id(receiptId) || await this.cloudToken(cloud) !== token || !this.watchAllowed(profile))) return before
     const journal = this.journals.get(profile)!.data
@@ -615,7 +624,9 @@ export class KernelExecution extends Service {
       const attemptId = field(resources.find(item => field(item, 'kind') === 'Attempt'), 'id')
       if (!id(runId) || !id(attemptId)) return before
       settled = { ...before, state: 'committed', runId, ...(fromCloud && id(receiptId) ? { receiptId } : {}) }
-      run = Object.hasOwn(journal.runs, runId) ? journal.runs[runId]! : { runId, attemptId, state: 'queued', cursor: after }
+      // A scoped subscription starts within the Run and never resumes from the project cursor of admission.
+      run = Object.hasOwn(journal.runs, runId) ? journal.runs[runId]! :
+        { runId, attemptId, state: 'queued', cursor: cloud?.startRequestId ? null : after }
     }
     this.save(profile, { admissions: { ...journal.admissions, [key]: settled },
       runs: run === undefined ? journal.runs : { ...journal.runs, [run.runId]: run } }, true)
@@ -644,7 +655,8 @@ export class KernelExecution extends Service {
   private watch(profile: Profile, runId: string, retryAccess = false): void {
     const stored = this.journals.get(profile)!
     const watchKey = stored.file + '/' + runId
-    if (this.stopped || terminal.has(stored.data.runs[runId]?.state)) return
+    const run = stored.data.runs[runId]
+    if (this.stopped || !run || terminal.has(run.state)) return
     const active = this.active.get(watchKey)
     if (active) {
       if (retryAccess && active.accessDenied && !active.retryAccess) {
@@ -660,7 +672,7 @@ export class KernelExecution extends Service {
     }
     const watch: ActiveWatch = {}
     this.active.set(watchKey, watch)
-    void this.cloudToken(cloud).then(token => {
+    void this.cloudToken(cloud, run).then(token => {
       if (token && !watch.invalidated && this.watchAllowed(profile)) this.openWatch(profile, runId, watchKey, cloud)
       else this.active.delete(watchKey)
     })
@@ -684,7 +696,7 @@ export class KernelExecution extends Service {
         socket.send(JSON.stringify({ apiVersion: version, type: 'subscribe', requestId,
           scope: profile.scope, authority: profile.authority, token, afterCursor: run.cursor }))
       }
-      if (cloud) void this.cloudToken(cloud).then(subscribe)
+      if (cloud) void this.cloudToken(cloud, run).then(subscribe)
       else subscribe(profile.token)
     })
     socket.on('error', () => socket.terminate())
@@ -718,14 +730,15 @@ export class KernelExecution extends Service {
         const sequence = field(event, 'sequence')
         if (type !== 'event' || streamId === undefined || field(event, 'streamId') !== streamId || !matchesTarget(event, profile)
           || field(event, 'apiVersion') !== version || !cursor(after) || typeof sequence !== 'string' || !/^\d{1,32}$/.test(sequence)) throw new Error('Invalid Kernel event')
+        const matchesRun = field(event, 'runId') === runId
+        const attemptId = field(event, 'attemptId')
+        const matchesCloudRun = !cloud || (matchesRun && field(event, 'taskId') === cloud.kernelTaskId && attemptId === current.attemptId)
+        if (cloud?.startRequestId && !matchesCloudRun) throw new Error('Unexpected scoped Cloud event')
         if (current.sequence !== undefined && BigInt(sequence) <= BigInt(current.sequence)) return true
         const eventType = field(event, 'type')
         const state = field(field(event, 'payload'), 'state') as KernelRunView['state']
-        const attemptId = field(event, 'attemptId')
-        const relevant = field(event, 'runId') === runId && (eventType === 'run.created' || eventType === 'run.state_changed') && state !== undefined && states.includes(state)
-        if (relevant && cloud && (field(event, 'taskId') !== cloud.kernelTaskId || attemptId !== current.attemptId)) {
-          throw new Error('Unexpected Cloud task or attempt')
-        }
+        const relevant = matchesRun && (eventType === 'run.created' || eventType === 'run.state_changed') && state !== undefined && states.includes(state)
+        if (relevant && !matchesCloudRun) throw new Error('Unexpected Cloud task or attempt')
         const next = { ...current, cursor: after, streamId, sequence, problem: undefined,
           ...(relevant ? { state, ...(id(attemptId) ? { attemptId } : {}) } : {}) }
         this.updateRun(profile, next)
@@ -747,7 +760,7 @@ export class KernelExecution extends Service {
       let overflow = false
       const drain = async () => {
         try {
-          const token = await this.cloudToken(cloud)
+          const token = await this.cloudToken(cloud, run)
           if (!token || watch.invalidated || digest([token]) !== watch.credential) { socket.terminate(); return }
           for (const frame of frames) if (!handleFrame(frame.data, frame.binary)) break
         } finally {
