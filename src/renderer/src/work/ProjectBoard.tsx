@@ -1303,6 +1303,16 @@ const TaskCard = memo(function TaskCard({
       ? <span className="board-card-live" role="status">{task.waitNotice}</span> : undefined
   const activeBuild = working && !connectionWait
   const running = task.status === 'In progress' && activeBuild
+  const accessCheckAt = !offline && buildWait?.ownerNode === task.ownerNode && buildWait?.notice === task.waitNotice
+    ? buildWait?.accessCheckRetryAt : undefined
+  const nextAccessCheck = accessCheckAt === undefined ? undefined : new Date(accessCheckAt)
+  const backlogWait = task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">
+    {task.waitNotice}
+    {nextAccessCheck !== undefined && nextAccessCheck.getTime() > Date.now() && <> Next permission check at <time
+      dateTime={nextAccessCheck.toISOString()} title={nextAccessCheck.toLocaleString()}>{nextAccessCheck.toLocaleTimeString([], {
+        hour: 'numeric', minute: '2-digit',
+      })}</time>.</>}
+  </span>
   const slowStatus = slowLine === undefined ? undefined : <span className="board-slow">{slowLine}</span>
   const noteStatus = queuedNotes.length > 0 && <span className="board-card-review" title={queuedNotes.map(note => note.text).join('\n')}>Note queued for the next run</span>
   const foot = (
@@ -1367,7 +1377,7 @@ const TaskCard = memo(function TaskCard({
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" data-sentence={reviewSentence} title={mergeOutput ?? reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} running={running} waitingForBuilder={waitingForBuilder} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{stageNotice}{linkedNotice}{status}{holderStatus}{trainStatus}{excludedAgentLine}{reuseStatus}{captureStatus}{proofActions}{custom && approveAction}{(custom || proofHandoff) && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} running={running} waitingForBuilder={waitingForBuilder} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{stageNotice}{linkedNotice}{status}{holderStatus}{trainStatus}{excludedAgentLine}{reuseStatus}{captureStatus}{proofActions}{custom && approveAction}{(custom || proofHandoff) && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{backlogWait}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
@@ -1430,7 +1440,7 @@ const TaskCard = memo(function TaskCard({
         )}
         {reuseStatus}
         {captureStatus}
-        {task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}
+        {backlogWait}
         {task.status === 'Review' && task.reviewNotice === REVIEW_UPDATE_DRAINING && owner?.updatingTo && <span className="board-card-waits">Waits for {owner.short} to update to {owner.updatingTo}</span>}
         {repairNote !== undefined && <span className="board-card-repair" title={repairNote}>{repairNote}</span>}
         {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}

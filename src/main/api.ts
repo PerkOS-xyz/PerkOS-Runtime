@@ -2036,6 +2036,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (local.length > 0 && ctx.projects.readyFolder(project.id) === undefined) {
         const notice = ctx.projects.folderWait(project.id)
         for (const task of local) waits[task.id] = { ownerNode: self, notice }
+      } else {
+        for (const task of local) {
+          if (waits[task.id] !== undefined || task.waitNotice === undefined) continue
+          const accessCheckRetryAt = ctx.get('work')?.accessCheckRetryAt(task)
+          if (accessCheckRetryAt !== undefined) waits[task.id] = { ownerNode: self, notice: task.waitNotice, accessCheckRetryAt }
+        }
       }
       await Promise.all(nodes.filter(node => node.state === 'online'
         && tasks.some(task => task.ownerNode === node.id)).map(async node => {

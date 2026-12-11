@@ -961,7 +961,7 @@ it('backs off failed access checks while a ready task waits for the agent', asyn
   const probe = vi.mocked(runAgentAccess)
   try {
     const orgId = ctx.orgs.active()
-    projectWithCheckout(ctx, dataDir, { orgId, name: 'Other project' })
+    const other = projectWithCheckout(ctx, dataDir, { orgId, name: 'Other project' })
     const project = projectWithCheckout(ctx, dataDir, { orgId, name: 'Access check project' })
     const passed = { read: true, edit: true, run: true, commit: true, github: true }
     const builder = ctx.bots.create({ ...agent, name: 'Builder' })
@@ -971,6 +971,11 @@ it('backs off failed access checks while a ready task waits for the agent', asyn
     probe.mockClear()
     const failed = () => ({ at: Date.now(), folderReady: true, passed: { ...passed, edit: false } })
     const parent = ctx.projects.createTask({ projectId: project.id, name: 'Parent', agentId: builder.id })
+    const manualWait = `Waiting for a builder. ${builder.name}: Access check failed for editing files.`
+    const unrelated = ctx.projects.createTask({ projectId: other.id, name: 'Other project', agentId: builder.id })
+    ctx.projects.record(unrelated.id, { waitNotice: manualWait })
+    const localApi = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
+    const waitFor = async (task: Task) => (await localApi.handlers['tasks.buildWaits']!(task.projectId) as Record<string, unknown>)[task.id]
     ctx.projects.createTask({ projectId: project.id, name: 'Not ready yet', agentId: idle.id, parents: [parent.id] })
     ctx.bots.saveAccessCheck(idle.id, { ...failed(), projectId: project.id })
     ctx.projects.setAutoRun(project.id, true)
@@ -981,11 +986,15 @@ it('backs off failed access checks while a ready task waits for the agent', asyn
       await vi.advanceTimersByTimeAsync(minutes * 60_000 - 1)
       expect(probe).toHaveBeenCalledTimes(index + 1)
       expect(ctx.bots.get(builder.id)?.accessCheck?.passed.edit).toBe(false)
+      expect(await waitFor(parent)).toMatchObject({ ownerNode: ctx.nodes.self().id, accessCheckRetryAt: Date.now() + 1 })
+      expect(await waitFor(unrelated)).toBeUndefined()
+      expect(ctx.work.accessCheckRetryAt({ ...ctx.projects.task(parent.id)!, ownerNode: 'other-owner' })).toBeUndefined()
       await vi.advanceTimersByTimeAsync(1)
       expect(probe).toHaveBeenCalledTimes(index + 2)
       expect(probe.mock.calls[index + 1]?.[0]?.id).toBe(project.id)
     }
     expect(ctx.bots.get(builder.id)?.accessCheck?.passed.edit).toBe(true)
+    expect(await waitFor(parent)).toBeUndefined()
     await vi.advanceTimersByTimeAsync(ACCESS_CHECK_RETRY_MS)
     expect(probe).toHaveBeenCalledTimes(7)
     expect(ctx.bots.get(idle.id)?.accessCheck?.passed.edit).toBe(false)
