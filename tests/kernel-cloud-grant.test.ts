@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { generateKeyPairSync, randomBytes, sign, X509Certificate } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { createServer } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -122,10 +122,11 @@ it('issues the exact approved reservation with independent human and enrolled mT
   }
 })
 
-it.each(['human session', 'provided browser approval', 'account browser approval'])(
+it.each(['human session', 'provided browser approval', 'account browser approval', 'profile browser approval'])(
   'enables the %s through desktop core and keeps headless and malformed enrollment inactive', async mode => {
   const throughBrowser = mode !== 'human session'
-  const throughAccount = mode === 'account browser approval'
+  const fromProfile = mode === 'profile browser approval'
+  const throughAccount = fromProfile || mode === 'account browser approval'
   const dir = mkdtempSync(join(tmpdir(), 'perkos-cloud-core-enrollment-'))
   const serverIdentity = tlsIdentity(dir, 'core-issuer', 'serverAuth')
   const identity = tlsIdentity(dir, 'core-desktop', 'clientAuth')
@@ -148,8 +149,22 @@ it.each(['human session', 'provided browser approval', 'account browser approval
     })
   })
   const openUrl = vi.fn<(url: string) => void>()
+  const sealed = new Map<string, string>()
+  const profileKeychain = {
+    available: async () => true,
+    encrypt: async (plain: string) => {
+      const ciphertext = randomBytes(32)
+      sealed.set(ciphertext.toString('hex'), plain)
+      return ciphertext
+    },
+    decrypt: vi.fn(async (ciphertext: Buffer) => {
+      const plain = sealed.get(ciphertext.toString('hex'))
+      if (!plain) throw new Error('No matching fixture secret.')
+      return plain
+    }),
+  }
   const boot = (extra: Partial<CoreOptions> = {}) => startCore({
-    dataDir: dir, defaultName: 'Test Cloud desktop', box: fileBox(dir), remote: { webRoot: dir },
+    dataDir: dir, defaultName: 'Test Cloud desktop', box: fromProfile ? profileKeychain : fileBox(dir), remote: { webRoot: dir },
     nodeLoad: false, router: false, openUrl, ...extra,
   })
   let core: Awaited<ReturnType<typeof boot>> | undefined
@@ -166,6 +181,7 @@ it.each(['human session', 'provided browser approval', 'account browser approval
     recordedAt: new Date().toISOString(),
   }))
   try {
+    if (fromProfile) vi.stubEnv('PERKOS_ACCOUNT_ISSUER', 'https://oauth.perkos.xyz')
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
     const address = server.address()
@@ -179,11 +195,12 @@ it.each(['human session', 'provided browser approval', 'account browser approval
     const certificate = serverIdentity.cert.toString()
     const account = { chain: 'evm' as const, wallet: accountId, signedInAt: 1 }
     const issuer = { origin: 'https://127.0.0.1:' + address.port, ...identity, ca: serverIdentity.cert, enrollment }
+    const browserOrigin = fromProfile ? 'https://auth.perkos.xyz' : 'https://signin.fixture.invalid'
     const browserRequest = vi.fn(async ({ action }: CloudBrowserRequest): Promise<unknown> => action === 'start'
       ? { expiresAt: new Date(Date.now() + 80_000).toISOString() }
       : { status: 'approved', handle, expiresAt: new Date(Date.now() + 40_000).toISOString() })
     const cloudReservationEnrollment: NonNullable<CoreOptions['cloudReservationEnrollment']> = throughBrowser
-      ? { destinationCertificate: certificate, issuer, browserApproval: { browserOrigin: 'https://signin.fixture.invalid',
+      ? { destinationCertificate: certificate, issuer, browserApproval: { browserOrigin,
         deviceId: 'enrolled-desktop', deviceEpoch: 2, ...(throughAccount ? {} : { request: browserRequest }) } }
       : { destinationCertificate: certificate, issuer: { ...issuer, resolveHumanConsent } }
     core = await boot()
@@ -193,22 +210,73 @@ it.each(['human session', 'provided browser approval', 'account browser approval
       principalId, configurationRef: 'fixture', origin: sourceOrigin, token: 'fixture-kernel', certificate,
       cloudTransferPreview: { ...destination, account } })
 
-    core = await boot({ headless: true, cloudReservationEnrollment })
-    expect(core.ctx.kernelExecution.view(project.id)).toMatchObject({ available: true, cloudTransferPreview: true })
-    expect(core.ctx.kernelExecution.view(project.id).cloudTransferReservation).toBeUndefined()
-    await closeCore()
-    core = await boot({ cloudReservationEnrollment: { ...cloudReservationEnrollment, destinationCertificate: 'invalid' } })
-    expect(core.ctx.kernelExecution.view(project.id).cloudTransferReservation).toBeUndefined()
-    expect(issue).not.toHaveBeenCalled()
-    await closeCore()
+    const noReservation = () => {
+      expect(core!.ctx.kernelExecution.view(project.id)).toMatchObject({ available: true, cloudTransferPreview: true })
+      expect(core!.ctx.kernelExecution.view(project.id).cloudTransferReservation).toBeUndefined()
+      expect(openUrl).not.toHaveBeenCalled()
+      expect(issue).not.toHaveBeenCalled()
+    }
+    let issuerCiphertext: Buffer | undefined
+    if (fromProfile) {
+      const file = join(dir, 'kernel-cloud-reservation.json')
+      const profile = { ...enrollment, deviceId: 'enrolled-desktop', deviceEpoch: 2, destinationCertificate: certificate,
+        issuer: { origin: issuer.origin, ca: issuer.ca.toString(), certificate: identity.cert.toString() } }
+      core = await boot()
+      noReservation()
+      await closeCore()
+      writeJson(file, profile)
+      core = await boot()
+      noReservation()
+      const ref = 'kernel-cloud-reservation/desktop-binding/issuer-key'
+      await core.ctx.secrets.set(ref, serverIdentity.key.toString())
+      await closeCore()
+      core = await boot()
+      noReservation()
+      await core.ctx.secrets.set(ref, identity.key.toString())
+      await closeCore()
+      const store = readFileSync(join(dir, 'secrets.json'), 'utf8')
+      expect(store).not.toContain('PRIVATE KEY')
+      issuerCiphertext = Buffer.from(JSON.parse(store)[ref], 'base64')
+      for (const broken of [{ ...profile, browserOrigin: 'https://untrusted.fixture.invalid' },
+        { ...profile, source: { ...profile.source, scope: { ...profile.source.scope, projectId: 'other' } } },
+        { ...profile, issuer: { ...profile.issuer, origin: profile.issuer.origin + '/' } }]) {
+        writeJson(file, broken)
+        core = await boot()
+        noReservation()
+        await closeCore()
+      }
+      rmSync(file)
+      const symlinkTarget = join(dir, 'enrollment-other.json')
+      writeJson(symlinkTarget, profile)
+      symlinkSync(symlinkTarget, file)
+      core = await boot()
+      noReservation()
+      await closeCore()
+      rmSync(file)
+      writeJson(file, profile)
+      core = await boot({ box: { ...profileKeychain, protection: 'same-disk' } })
+      noReservation()
+      await closeCore()
+    }
 
-    core = await boot({ cloudReservationEnrollment })
+    core = await boot({ headless: true, ...(fromProfile ? {} : { cloudReservationEnrollment }) })
+    noReservation()
+    if (issuerCiphertext) expect(profileKeychain.decrypt).not.toHaveBeenCalledWith(issuerCiphertext)
+    await closeCore()
+    core = fromProfile
+      ? await boot({ openUrl: undefined })
+      : await boot({ cloudReservationEnrollment: { ...cloudReservationEnrollment, destinationCertificate: 'invalid' } })
+    noReservation()
+    await closeCore()
+    core = await boot(fromProfile ? {} : { cloudReservationEnrollment })
     vi.spyOn(core.ctx.account, 'get').mockReturnValue(account)
     const fromAccount = vi.spyOn(core.ctx.account, 'cloudBrowserReservation').mockImplementation(async (action, wallet, body) => {
       expect(wallet).toBe(accountId)
       return browserRequest({ action, body } as CloudBrowserRequest)
     })
     expect(core.ctx.kernelExecution.view(project.id).cloudTransferReservation).toBe(true)
+    expect(openUrl).not.toHaveBeenCalled()
+    expect(issue).not.toHaveBeenCalled()
     const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
     const api = createApi(core.ctx, {
       local: true, pickFolder: async () => undefined, openExternal: async () => undefined,
@@ -228,7 +296,7 @@ it.each(['human session', 'provided browser approval', 'account browser approval
       const intent = { intentKey: preview.key, source, destination }
       if (throughBrowser) {
         expect(resolveHumanConsent).not.toHaveBeenCalled()
-        expect(openUrl).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('https://signin.fixture.invalid/cloud-reservation#crb_'))
+        expect(openUrl).toHaveBeenCalledExactlyOnceWith(expect.stringContaining(browserOrigin + '/cloud-reservation#crb_'))
         expect(browserRequest).toHaveBeenCalledTimes(2)
         expect(fromAccount).toHaveBeenCalledTimes(throughAccount ? 2 : 0)
         expect(browserRequest.mock.calls[0]![0]).toMatchObject({ action: 'start', body: {
@@ -247,6 +315,7 @@ it.each(['human session', 'provided browser approval', 'account browser approval
       }), expect.any(AbortSignal))
     } finally { api.dispose() }
   } finally {
+    if (fromProfile) vi.unstubAllEnvs()
     await closeCore()
     simulateReservation.mockRestore()
     await new Promise<void>(resolve => server.close(() => resolve()))

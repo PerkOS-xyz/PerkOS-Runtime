@@ -981,6 +981,11 @@ export class Account extends Service {
       : { authorization: `DPoP ${access.token}`, dpop: key.proof({ method, url, accessToken: access.token }) }
   }
 
+  /** The signed-in production issuer has a separate browser host. A trial uses its explicit issuer. */
+  cloudBrowserOrigin(): string {
+    return this.issuer === 'https://oauth.perkos.xyz' ? 'https://auth.perkos.xyz' : this.issuer
+  }
+
   /** Start or collect an approval with this desktop's live DPoP session. Credentials remain in the main process. */
   async cloudBrowserReservation(action: CloudBrowserAction, expectedWallet: string, body: object, signal: AbortSignal): Promise<unknown> {
     signal = AbortSignal.any([signal, this.closing.signal])

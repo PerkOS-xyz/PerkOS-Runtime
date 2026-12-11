@@ -2,6 +2,7 @@ import { createHash, randomUUID, X509Certificate } from 'node:crypto'
 import { Agent, request } from 'node:https'
 import { join } from 'node:path'
 import { checkServerIdentity } from 'node:tls'
+import { isDeepStrictEqual } from 'node:util'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { WebSocket } from 'ws'
 import type { KernelAdmissionView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelExecutionView, KernelProjectTarget, KernelRunView } from '../../shared/kernel-execution'
@@ -88,6 +89,17 @@ function profileAt(file: string): Profile | undefined {
   return { runtimeProjectId, runtimeOrgId, principalId, configurationRef, origin: origin.origin, certificate, token,
     fingerprint: new X509Certificate(certificate).fingerprint256, ...target,
     cloudTransferTarget: cloudTransferTargetFrom(record.cloudTransferPreview) }
+}
+
+export function matchesLocalCloudReservation(dataDir: string, enrollment: {
+  accountId: string; principalId: string; sourceOrigin: string; source: KernelProjectTarget; destination: KernelProjectTarget
+}): boolean {
+  const profile = profileAt(join(dataDir, 'kernel-execution.json'))
+  const destination = profile?.cloudTransferTarget
+  return !!profile && !!destination && destination.account.chain === 'evm' && destination.account.wallet === enrollment.accountId
+    && profile.principalId === enrollment.principalId && profile.origin === enrollment.sourceOrigin
+    && isDeepStrictEqual({ scope: profile.scope, authority: profile.authority }, enrollment.source)
+    && isDeepStrictEqual({ scope: destination.scope, authority: destination.authority }, enrollment.destination)
 }
 
 function matchesTarget(value: unknown, profile: Profile): boolean {
