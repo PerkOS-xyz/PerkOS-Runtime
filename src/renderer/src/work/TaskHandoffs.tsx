@@ -88,8 +88,10 @@ export function TaskHandoffs({ task }: { task: Task }) {
       {record.recipientReceipt && <p>{record.to.agentName} {record.recipientReceipt.decision === 'acknowledged' ? 'acknowledged' : 'declined'}
         {' this handoff · '}{new Date(record.recipientReceipt.at).toLocaleString()}</p>}
       {record.followUp?.state === 'created' && record.followUp.recipientStatus && <div className="dialog-actions">
-        <span>{record.followUp.recipientStatus === 'waiting' ? 'Waiting for ' + record.to.agentName + ' to respond.' : 'Recipient response unavailable.'}</span>
-        <button type="button" className="ghost" onClick={() => setRefresh(count => count + 1)}>Refresh handoffs</button>
+        {record.followUp.canAskRecipient ? <button type="button" className="primary" disabled={busy}
+          onClick={() => save(() => window.perkos.tasks.askDeskHandoffRecipient(projectId, id, record.requestId))}>Ask recipient in chat</button>
+          : <span>{record.followUp.recipientStatus === 'waiting' ? 'Waiting for ' + record.to.agentName + ' to respond.' : 'Recipient response unavailable.'}</span>}
+        <button type="button" className="ghost" disabled={busy} onClick={() => setRefresh(count => count + 1)}>Refresh handoffs</button>
       </div>}
       {record.followUp?.state === 'unavailable' && <p className="field-hint">Follow-up unavailable for this handoff.</p>}
       {record.state === 'pending' && <div className="dialog-actions">

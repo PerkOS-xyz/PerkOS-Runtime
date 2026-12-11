@@ -163,6 +163,27 @@ it('offers and records a decision for a Desk handoff on this task attempt', asyn
   expect(nextHandoff.querySelector('textarea').value).toBe('')
 })
 
+it('asks the internal Desk recipient in chat from its held follow-up', async () => {
+  const task = { ...board[0], status: 'Review', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 } }
+  const handoff = { requestId: 'request', runNumber: 2, state: 'accepted', expiresAt: Date.now() + 120_000,
+    from: { name: 'Builder' }, to: { name: 'Second builder', agentName: 'Target agent' },
+    followUp: { state: 'created', taskId: 'follow-up', taskCode: 'TASK-77', recipientStatus: 'waiting', canAskRecipient: true } }
+  const deskHandoffs = vi.fn(async () => ({ handoffs: [handoff], senders: [], recipients: [] }))
+  const askDeskHandoffRecipient = vi.fn(async () => {
+    handoff.recipientReceipt = { decision: 'declined', at: Date.now() }
+    handoff.followUp.recipientStatus = undefined
+  })
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { tasks: { deskHandoffs, askDeskHandoffRecipient } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  const button = [...node.querySelectorAll('button')].find(each => each.textContent === 'Ask recipient in chat')
+  await act(async () => button.click())
+  expect(askDeskHandoffRecipient).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, 'request')
+  expect(node.textContent).toContain('Target agent declined this handoff')
+})
+
 const mergePr = 'https://github.com/a/b/pull/1005'
 const approved = { ...board[0], status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', pr: mergePr }
 

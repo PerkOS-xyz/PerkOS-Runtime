@@ -70,7 +70,11 @@ export interface ChatThread {
   /** A chat without a workspace can turn its completed answer into an app card. */
   readOnly?: boolean
   /** An ephemeral, tool-free turn whose answer is delivered only to its caller. */
-  internal?: { settled: (answer: string) => void }
+  internal?: {
+    settled: (answer: string) => void
+    /** Recheck the exact request and set the output limit immediately before a local model sees it. */
+    authorizeLocalReply?: (promptBound: number) => number
+  }
   finish?: (message: ChatMessage, turnId: string, signal: AbortSignal, followUp?: ReadOnlyFollowUp) => ChatMessage | Promise<ChatMessage>
   sparky?: {
     canPropose: boolean
@@ -608,9 +612,10 @@ export class Chats extends Service {
       this.running.delete(thread.id)
       if (!this.disposed) {
         if (thread.internal === undefined) this.note(thread.id, undefined)
-        thread.internal?.settled(internalAnswer)
         thread.sparky?.settled()
       }
+      // A caller awaiting a guarded request must also settle if the app shuts down.
+      if (!this.disposed || thread.internal?.authorizeLocalReply !== undefined) thread.internal?.settled(this.disposed ? '' : internalAnswer)
     }).catch(error => this.ctx.get('log')?.error('work.step', 'Finish chat turn', error))
     return { turnId }
   }
@@ -673,7 +678,8 @@ export class Chats extends Service {
     const journalRun = new RunJournal(this.ctx, 'chat', journalFields, chatId)
     journalRun.runtime = bot.runtime
     journalRun.watch(controller.signal)
-    const picked = await this.pick(bot, thread.sparky?.choice === undefined).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
+    const authorizeLocalReply = thread.internal?.authorizeLocalReply
+    const picked = await this.pick(bot, thread.sparky?.choice === undefined && authorizeLocalReply === undefined).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
     if (this.disposed) { journalRun.finish(controller.signal); return '' }
     if (thread.sparky !== undefined && controller.signal.aborted) {
       if (controller.signal.reason?.name !== 'TimeoutError') this.stopSparky(thread, botId, turnId)
@@ -772,6 +778,9 @@ export class Chats extends Service {
       controller.signal.throwIfAborted()
       // The conversation's context goes after the agent's own instructions.
       const answeringRoute = route === undefined ? routeClass : route.routeClass
+      if (authorizeLocalReply !== undefined && (answeringRoute !== 'local' || runtime.boundedChat !== true)) {
+        throw new Error('Choose a local model that supports bounded replies for this agent.')
+      }
       sanitizer = knowledgeSanitizer(answeringRoute, enabled, thread.projectId === undefined ? HOME_PLACEHOLDER_START : undefined)
       const protectedTurn = enabled ? { sanitizer, revision: `sanitized:${turnId}`, projects: protectedProjects } : undefined
       const context = await this.turnBrief(thread, configured, runtime.id, answeringRoute, folder, controller.signal, protectedTurn, tasks => {
@@ -835,7 +844,10 @@ export class Chats extends Service {
       }
       const asked = new Set<string>()
       try {
-        const chunks = runtime.chat({ bot: speaker, model, cliVersion: identity.cliVersion, messages, signal: controller.signal, ...(workspace === undefined ? {} : { workspace }) })
+        const maxOutputTokens = authorizeLocalReply?.([speaker.instructions, ...messages.map(message => message.content)]
+          .reduce((bound, content) => bound + Buffer.byteLength(content, 'utf8') + 32, 256))
+        const chunks = runtime.chat({ bot: speaker, model, cliVersion: identity.cliVersion, messages, signal: controller.signal,
+          ...(workspace === undefined ? {} : { workspace }), ...(maxOutputTokens === undefined ? {} : { maxOutputTokens }) })
         for await (const chunk of chunks) {
           if (controller.signal.aborted && (thread.sparky !== undefined || thread.internal !== undefined
             || controller.signal.reason === TASK_CHAT_CLEARED)) break

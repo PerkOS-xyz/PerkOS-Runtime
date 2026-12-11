@@ -58,6 +58,7 @@ const SYSTEMS: Readonly<Record<string, string>> = { darwin: 'macOS', win32: 'Win
 const download = (model: LocalModel): string => `Download ${model.label} (${sizeLabel(model)})`
 
 class BuiltinRuntime implements BotRuntime {
+  readonly boundedChat = true
   readonly id = 'builtin'
   readonly routeClass = 'local' as const
   /** One model answers for the whole computer, whatever model an agent has written on it. */
@@ -404,6 +405,7 @@ class BuiltinRuntime implements BotRuntime {
       body: JSON.stringify({
         model: model.id, messages, stream: true, stream_options: { include_usage: true },
         chat_template_kwargs: { enable_thinking: false },
+        ...(request.maxOutputTokens === undefined ? {} : { max_tokens: request.maxOutputTokens }),
         ...(request.responseSchema === undefined ? {} : { response_format: { type: 'json_object', schema: request.responseSchema } }),
       }),
       signal: request.signal,
