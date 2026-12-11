@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { App } from '../src/renderer/src/App'
 import { HomeDecisions } from '../src/renderer/src/home/HomeDecisions'
 import { projectChatId, sparkyChatId } from '../src/shared/chats'
+import { FOLDER_DELIVERY_FILE } from '../src/shared/folder-delivery'
 import { REVIEW_CRITERION_CAPTURE } from '../src/shared/review-criterion-evidence'
 
 vi.mock('../src/renderer/src/welcome/Welcome', () => ({ Welcome: () => null }))
@@ -293,4 +294,58 @@ it('opens a linked criterion screenshot from its recorded computer', async () =>
 
   await act(async () => emit({ type: 'node/reset', nodeId: peer.id, sharingChanged: true }))
   expect(host.querySelector('[aria-label="Checks and artifact evidence"]')).toBeNull()
+})
+
+it('opens the historical file linked to a criterion in linked Inbox Review', async () => {
+  const path = 'report.txt'
+  const older = { runId: 'earlier-run', attempt: 1, copiedOn: other.id, omitted: 0, files: [
+    { path, size: 15, sha256: 'a'.repeat(64), stored: true },
+  ] }
+  const newer = { runId: 'current-run', attempt: 2, copiedOn: peer.id, omitted: 0, files: [
+    { path, size: 15, sha256: 'b'.repeat(64), stored: true },
+  ] }
+  const evidence = [
+    { runId: older.runId, links: [
+      { line: 1, criterion: 'Original criterion', criterionHash: '1'.repeat(64), path, sha256: older.files[0].sha256 },
+    ] },
+    { runId: newer.runId, links: [
+      { line: 1, criterion: 'Revised criterion', criterionHash: '2'.repeat(64), path, sha256: newer.files[0].sha256 },
+    ] },
+  ]
+  await act(async () => emit({ type: 'node/event', nodeId: peer.id, event: {
+    type: 'tasks/delta', version: 1, projectId: remote.id, revision: 2, added: [], removed: [], changed: [
+      { id: remoteTask.id, fields: {
+        acceptance: 'Revised criterion', attempt: { runId: newer.runId, attemptId: 'attempt-id', runNumber: newer.attempt, agentId: bot.id },
+        folderDeliveries: [older, newer], folderCriterionEvidence: evidence,
+      }, unset: [] },
+    ],
+  } }))
+  await click(button('Open review', row('Remote review')))
+  const [current, historical] = host.querySelectorAll('details')
+  const label = '[aria-label="Acceptance evidence"]'
+  const originalProof = historical.querySelector(label)
+  expect(current.querySelector(label)).not.toBeNull()
+  expect(originalProof).not.toBeNull()
+  expect(current.querySelector(label).textContent).toContain('Revised criterion · report.txt')
+  expect(originalProof.textContent).toContain('Original criterion · report.txt')
+  expect(originalProof.textContent).not.toContain('Revised criterion')
+  expect(historical.querySelector('select')).toBeNull()
+  expect(button('Link evidence', historical)).toBeUndefined()
+  expect(button('Approve', historical)).toBeUndefined()
+  expect(button('Send back', historical)).toBeUndefined()
+
+  vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:older-proof')
+  const revoke = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  const read = call.getMockImplementation()
+  call.mockImplementation((node, method, args) =>
+    method === FOLDER_DELIVERY_FILE ? Promise.resolve(btoa('Earlier delivery')) : read(node, method, args))
+  await click(button('Open saved copy of report.txt', originalProof))
+  expect(call).toHaveBeenCalledWith(other.id, FOLDER_DELIVERY_FILE, [remoteTask.id, older.runId, path])
+  expect(originalProof.querySelector('pre')?.textContent).toBe('Earlier delivery')
+  expect(current.querySelector('pre')).toBeNull()
+
+  await act(async () => emit({ type: 'node/reset', nodeId: peer.id, sharingChanged: true }))
+  expect(host.querySelector(label)).toBeNull()
+  expect(host.textContent).not.toContain('Earlier delivery')
+  expect(revoke).toHaveBeenCalledWith('blob:older-proof')
 })
