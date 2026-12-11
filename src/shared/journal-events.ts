@@ -174,6 +174,7 @@ export const journalEvents = {
   'reviewer.chosen': ['reviewerNode', 'chosenWaiting', 'chosenExpectedWaitMs', 'skipped'],
   'reviewer.none_reachable': ['pauseMs'],
   'router.handed_over': ['task', 'from', 'to', 'rule', 'reason'],
+  'router.handover_confirmed': ['from', 'to', 'counter'],
   'router.handover_refused': ['task', 'from', 'to', 'rule', 'reason'],
   'router.held': ['held', 'inReview', 'waitingForPerson', 'personLimit', 'awaitingMerge', 'mergeLimit', 'limit'],
   'router.kept': ['taskId', 'reason'],
