@@ -94,6 +94,7 @@ export function actionBrief(desks: readonly DeskCard[]): string {
     'You cannot open, create, move or start anything yourself. You propose it, and the person presses a button.',
     'When the person wants to open one of the projects above, end your answer with one line of exactly this form: ACTION: open <the project\'s name>',
     desks.length === 0 ? '' : 'When they ask to start a new project, end your answer with one line of exactly this form: ACTION: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence> | <absolute folder path> | seats: {"seat name":"agent name"}',
+    desks.length === 0 ? '' : 'Explain why the recommended desk fits using its description above. When the first outcome could fit several desks, ask which outcome to start with. Leave the desk field blank so the person can choose in the picker.',
     desks.length === 0 ? '' : 'Copy the folder path exactly and use the desk’s seat names and the agents the person chose. Keep all the field separators, leave any unknown field blank, and use {} when no seats were specified. Never guess a value or assignment. The card will show what still needs an answer.',
     'Use only projects and desks named above, at most one such line, as the very last line, and only when the person asked for it. Never show that line as a suggestion to type.',
   ].filter(line => line !== '').join('\n')
@@ -164,13 +165,13 @@ function proposed(line: string, projects: readonly KnownProject[], desks: readon
       seatProblem = 'The proposed seat assignments could not be read.'
     }
     return {
-      kind: 'create', deskName: desk?.name ?? (unfilled(tidy(deskName, 60)) ? '' : tidy(deskName, 60) ?? ''), seed,
+      kind: 'create', deskName: desk?.name ?? (matchingDesks.length > 1 || unfilled(tidy(deskName, 60)) ? '' : tidy(deskName, 60) ?? ''), seed,
       ...(desk === undefined ? {} : { deskId: desk.id }),
       ...(seatProblem === undefined ? {} : { seatProblem }),
     }
   }
-  const desk = matchingDesks[0]
-  if (desk === undefined) return undefined
+  if (matchingDesks.length !== 1) return undefined
+  const desk = matchingDesks[0]!
   const givenName = tidy(name, 120)
   // Goals may contain pipes, so only an absolute path at the end counts as a folder.
   const lastField = goal.length > 1 ? unwrapped(tidyFolder(goal.at(-1)), 0, tidyFolder) : undefined
