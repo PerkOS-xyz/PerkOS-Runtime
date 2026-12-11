@@ -46,6 +46,18 @@ const NO_DESKS: DeskCard[] = []
 
 const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
 
+/** The person can explicitly ask for the picker without waiting for a model action. */
+function askedToChooseDesk(text: string): boolean {
+  const request = text.toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')
+  return request.split(/[.!?;\n]+/).some(line => {
+    const sentence = line.trim().replace(/^¿/, '').replace(/\s+/g, ' ')
+    return /^(?:(?:can |could |would )?you help me |help me )(?:choose|pick) (?:a|the right|the best) desk(?:$|[, ]+(?:for|between|please)\b)/.test(sentence)
+      || /^(?:which|what) desk should i (?:choose|pick|use)(?:$|[, ]+(?:for|between|please)\b)/.test(sentence)
+      || /^(?:ayudame a|me puedes ayudar a|puedes ayudarme a) (?:elegir|escoger) (?:un|el mejor) desk(?:$|[, ]+(?:para|entre|por favor)\b)/.test(sentence)
+      || /^que desk (?:me recomiendas|debo elegir|elijo)(?:$|[, ]+(?:para|entre|por favor)\b)/.test(sentence)
+  })
+}
+
 function shownHomeAnswer(message: ChatMessage, projects: readonly KnownProject[], desks: readonly DeskCard[]): ChatMessage {
   if (message.role !== 'assistant') return message
   const { text, action } = readAction(message.content, projects, desks)
@@ -133,7 +145,14 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
   // starts at the computer itself, so a paired phone or browser is offered none.
   const onDevice = useOnDevice()
   const read = live === undefined && lastMessage?.role === 'assistant' && lastMessage.partial !== true ? readAction(lastMessage.content, known, desks).action : undefined
-  const proposal = (onDevice && read?.kind !== 'open') || (deskList === undefined && read?.kind === 'create') ? undefined : read
+  const lastRequest = lastMessage?.replyTo === undefined ? history.at(-2) : history.findLast(message => message.role === 'user')
+  const noDeskSelected = read === undefined || (read.kind === 'create' && read.deskId === undefined)
+  const chooseDesk = !onDevice && live === undefined && noDeskSelected && lastMessage?.role === 'assistant'
+    && lastMessage.partial !== true && lastMessage.card === undefined && lastMessage.sparkyFailure === undefined
+    && lastRequest?.role === 'user' && lastRequest.sparkyRequest?.canPropose !== false
+    && (lastMessage.replyTo === undefined || lastMessage.replyTo === lastRequest.id)
+    && desks.filter(desk => desk.unavailable === undefined).length > 1 && askedToChooseDesk(lastRequest.content)
+  const proposal = chooseDesk || (onDevice && read?.kind !== 'open') || (deskList === undefined && read?.kind === 'create') ? undefined : read
   // He said a button would follow: where a desk cannot start, the page says where it can.
   const elsewhere = onDevice && read !== undefined && read.kind !== 'open'
   const arriving = live === undefined ? undefined : { ...live, text: withoutAction(splitProposal(live.text).text) }
@@ -328,7 +347,9 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
       {offered?.kind === 'open' && <button type="button" className="home-start" data-primary="true" data-proposed="true"
         onClick={() => onOpenProject(offered.projectId, offered.orgId)}><ArrowRight aria-hidden="true" />{actionLabel(offered)}</button>}
       {!alone && elsewhere && <span className="home-start-note" role="note">A desk starts in PerkOS Runtime on the computer itself.</span>}
-      <button type="button" className="home-start" data-primary={offered === undefined} onClick={onNewProject}><Plus aria-hidden="true" />{firstDay ? 'Start a project' : 'Start a new project'}</button>
+      <button type="button" className="home-start" data-primary={offered === undefined} onClick={chooseDesk ? () => onStartDesk(undefined, {}) : onNewProject}>
+        <Plus aria-hidden="true" />{chooseDesk ? 'Choose a Desk' : firstDay ? 'Start a project' : 'Start a new project'}
+      </button>
       {/* Agents are made at a computer: a paired phone or browser is not offered one. */}
       {firstDay
         ? !onDevice && <button type="button" className="home-start" onClick={onNewAgent}><UserPlus aria-hidden="true" />Add an agent</button>
