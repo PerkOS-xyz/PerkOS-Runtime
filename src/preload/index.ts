@@ -31,6 +31,9 @@ contextBridge.exposeInMainWorld('runtimeInference', {
   start: () => call('inference.start'),
   stop: () => call('inference.stop'),
   test: protocol => call('inference.test', protocol),
+  reservation: () => call('inference.reservation'),
+  reserve: () => call('inference.reserve'),
+  revokeReservation: id => call('inference.revokeReservation', id),
 } satisfies LocalInferenceApi)
 
 contextBridge.exposeInMainWorld('runtimeThemeCatalogue', {

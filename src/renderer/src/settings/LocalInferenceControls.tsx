@@ -1,9 +1,11 @@
 import { useEffect, useState } from 'react'
-import type { LocalInferenceConnection, LocalInferenceProtocol } from '../../../shared/contract'
+import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation } from '../../../shared/contract'
 
 export function LocalInferenceControls({ model }: { model?: string }) {
   const api = window.runtimeInference
   const [connection, setConnection] = useState<LocalInferenceConnection | null>(null)
+  const [reservation, setReservation] = useState<LocalInferenceReservation | null>(null)
+  const [reservedKey, setReservedKey] = useState<{ id: string; key: string }>()
   const [protocol, setProtocol] = useState<LocalInferenceProtocol>('chat')
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState('')
@@ -12,8 +14,18 @@ export function LocalInferenceControls({ model }: { model?: string }) {
   useEffect(() => {
     let present = true
     void api?.status().then(value => { if (present) setConnection(value) }, () => {})
+    void api?.reservation().then(value => { if (present) setReservation(value) }, () => {})
     return () => { present = false }
   }, [api])
+
+  useEffect(() => {
+    if (reservation === null) return
+    const timeout = setTimeout(() => {
+      setReservation(null)
+      setReservedKey(undefined)
+    }, Math.max(0, reservation.expiresAt - Date.now()))
+    return () => clearTimeout(timeout)
+  }, [reservation])
 
   if (api === undefined) return null
   const base = connection === null ? '' : connection.origin + (protocol === 'messages' ? '' : '/v1')
@@ -50,15 +62,44 @@ export function LocalInferenceControls({ model }: { model?: string }) {
           {model !== undefined && <p>Model <code>{model}</code></p>}
           <button type="button" className="ghost" disabled={busy} onClick={() => copy(base, 'Address copied.')}>Copy address</button>
           <button type="button" className="ghost" disabled={busy} onClick={() => copy(connection.key, 'API key copied.')}>Copy API key</button>
-          <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () => {
+          <button type="button" className="ghost" disabled={busy || (reservation?.requestsLeft ?? 0) > 0} onClick={() => void run(async () => {
             const model = await api.test(protocol)
             return `Connection verified with ${model}.`
           })}>Test connection</button>
           <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () => {
             await api.stop()
             setConnection(null)
+            setReservation(null)
+            setReservedKey(undefined)
             return 'Local API stopped.'
           })}>Stop API</button>
+          <details>
+            <summary>Reserve capacity for a local client</summary>
+            <p className="hint">Give one client the local API slot for up to {LOCAL_INFERENCE_RESERVATION.durationMs / 60_000} minutes, with {LOCAL_INFERENCE_RESERVATION.requests} requests and {LOCAL_INFERENCE_RESERVATION.maxOutputTokens} output tokens per request. Other clients resume when the reservation ends or uses its requests.</p>
+            {reservation === null ? <button type="button" className="ghost" disabled={busy || model === undefined} onClick={() => void run(async () => {
+              const { key, origin: _origin, ...current } = await api.reserve()
+              setReservation(current)
+              setReservedKey({ id: current.id, key })
+              return 'Reservation created.'
+            })}>Reserve local capacity</button> : <>
+              <p>Model <code>{reservation.model}</code> · Ends at {new Date(reservation.expiresAt).toLocaleTimeString()} · {reservation.requestsLeft} requests left at last check</p>
+              {reservedKey !== undefined && reservedKey.id === reservation.id &&
+                <button type="button" className="ghost" disabled={busy} onClick={() => copy(reservedKey.key, 'Reservation key copied.')}>Copy reservation key</button>}
+              <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () => {
+                const current = await api.reservation()
+                setReservation(current)
+                if (current?.id !== reservedKey?.id) setReservedKey(undefined)
+                return current === null ? 'Reservation ended.' : 'Reservation checked.'
+              })}>Check reservation</button>
+              <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () => {
+                const revoked = await api.revokeReservation(reservation.id)
+                const current = await api.reservation()
+                setReservation(current)
+                if (current?.id !== reservedKey?.id) setReservedKey(undefined)
+                return revoked ? 'Reservation revoked.' : 'That reservation has ended.'
+              })}>Revoke reservation</button>
+            </>}
+          </details>
         </>}
         {feedback && <p className={failed ? 'error-line' : 'hint'} role={failed ? 'alert' : 'status'}>{feedback}</p>}
       </div>

@@ -138,6 +138,12 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'inference.status': () => inference.status(),
     'inference.start': () => inference.start(),
     'inference.stop': () => inference.stop(),
+    'inference.reservation': () => inference.reservation(),
+    'inference.reserve': () => inference.reserve(),
+    'inference.revokeReservation': id => {
+      if (typeof id !== 'string') throw new Error('Choose a reservation.')
+      return inference.revokeReservation(id)
+    },
     'inference.test': protocol => {
       if (protocol !== 'chat' && protocol !== 'responses' && protocol !== 'messages') throw new Error('Choose a client API.')
       return inference.test(protocol)

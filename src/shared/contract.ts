@@ -1466,11 +1466,31 @@ export interface LocalInferenceConnection {
   key: string
 }
 
+export const LOCAL_INFERENCE_RESERVATION = {
+  durationMs: 5 * 60_000,
+  requests: 8,
+  maxOutputTokens: 512,
+  maxBodyBytes: 32 * 1024,
+  requestTimeoutMs: 30_000,
+} as const
+
+export interface LocalInferenceReservation {
+  id: string
+  model: string
+  expiresAt: number
+  requestsLeft: number
+}
+
+export type LocalInferenceReservedConnection = LocalInferenceReservation & LocalInferenceConnection
+
 export interface LocalInferenceApi {
   status(): Promise<LocalInferenceConnection | null>
   start(): Promise<LocalInferenceConnection>
   stop(): Promise<null>
   test(protocol: LocalInferenceProtocol): Promise<string>
+  reservation(): Promise<LocalInferenceReservation | null>
+  reserve(): Promise<LocalInferenceReservedConnection>
+  revokeReservation(id: string): Promise<boolean>
 }
 
 export interface RuntimeStatus {
