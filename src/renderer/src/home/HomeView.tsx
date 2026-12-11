@@ -59,7 +59,7 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
   approvalCount?: number | undefined
   approvalStatus?: string | undefined
   approvalItems?: readonly HomeDecision[] | undefined
-  onOpenInbox?: ((rowId?: string) => void) | undefined
+  onOpenInbox?: ((rowId?: string, openTask?: boolean) => void) | undefined
   /**
    * There is no project yet, on this computer or on a linked one: nothing needs the person, so the question and
    * the starts are the ones that make sense before any work exists. The app knows it before Home shows, so that
