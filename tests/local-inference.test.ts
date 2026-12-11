@@ -6,6 +6,7 @@ import { join } from 'node:path'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LocalInference } from '../src/main/local-inference'
+import { BuiltinAdmission } from '../src/main/plugins/runtime-builtin/admission'
 import { LOCAL_INFERENCE_RESERVATION } from '../src/shared/contract'
 
 const model = 'fixture-model'
@@ -13,6 +14,7 @@ const nativeKey = 'engine-key'
 const body = { model, messages: [{ role: 'user', content: 'Hello' }] }
 let native: Server | undefined
 let api: LocalInference | undefined
+let admission: BuiltinAdmission | undefined
 const profiles: string[] = []
 const receiptFile = () => {
   const folder = mkdtempSync(join(tmpdir(), 'perkos-inference-receipt-'))
@@ -23,6 +25,8 @@ const reopenReceipt = (file: string) => new LocalInference(async () => { throw n
 
 afterEach(() => {
   api?.stop()
+  admission?.close()
+  admission = undefined
   native?.close()
   native?.closeAllConnections()
   api = undefined
@@ -32,7 +36,7 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-async function fixture(withhold = false, engineReply?: () => { mime: string; text: string } | undefined, file?: string, observeSlots = false) {
+async function fixture(withhold = false, engineReply?: () => { mime: string; text: string } | undefined, file?: string, observeSlots = false, engineSlots?: number) {
   let forwarded = 0
   let closed = false
   let payload: unknown
@@ -77,11 +81,15 @@ async function fixture(withhold = false, engineReply?: () => { mime: string; tex
   await once(native, 'listening')
   const addr = native.address()
   if (addr === null || typeof addr === 'string') throw new Error('No fixture address.')
-  const baseURL = `http://127.0.0.1:${addr.port}/v1`
+  const gate = engineSlots === undefined ? undefined : new BuiltinAdmission(addr.port, nativeKey, engineSlots)
+  admission = gate
+  const baseURL = gate === undefined ? `http://127.0.0.1:${addr.port}/v1` : await gate.start()
+  const apiKey = gate?.apiKey ?? nativeKey
   api = new LocalInference(async () => {
     const route = async () => ({ id: 'fixture', routeClass: 'local' as const,
-      baseURL, apiKey: nativeKey, model: selectedModel, label: 'Fixture', contextWindow: 32768, maxTokens: 8192 })
-    return { model: selectedModel, route, reservationRoute: observeSlots ? route : undefined }
+      baseURL, apiKey, model: selectedModel, label: 'Fixture', contextWindow: 32768, maxTokens: 8192,
+      ...(gate === undefined ? {} : { reserveSlot: () => gate.reserve() }) })
+    return { model: selectedModel, route, reservationRoute: observeSlots || gate !== undefined ? route : undefined }
   }, file)
   const connection = await api.start()
   const request = (path: string, input?: unknown, header?: Record<string, string>, signal?: AbortSignal) =>
@@ -94,6 +102,9 @@ async function fixture(withhold = false, engineReply?: () => { mime: string; tex
     api, connection, request, forwarded: () => forwarded, closed: () => closed, payload: () => payload, key: () => key,
     chooseModel: (value: string) => { selectedModel = value },
     slotChecks, setSlotStatus: (status: number) => { slotStatus = status },
+    internal: (path: string, input: object, signal?: AbortSignal, credential = apiKey) =>
+      fetch(new URL(path, baseURL), { method: 'POST', signal,
+        headers: { authorization: 'Bearer ' + credential, 'content-type': 'application/json' }, body: JSON.stringify(input) }),
   }
 }
 
@@ -174,8 +185,34 @@ describe('desktop local inference API', () => {
     await expect.poll(() => server.api.reservationUsage()).toMatchObject({ admitted: 1, completed: 1, upstreamRequests: 1 })
   })
 
+  it.each([1, 2])('reserves one of %i engine slots against PerkOS requests through the same HTTP route', async slots => {
+    const server = await fixture(false, undefined, undefined, false, slots)
+    const controller = new AbortController()
+    const open = await server.internal('/v1/chat/completions', { ...body, stream: true }, controller.signal)
+    expect((await open.body!.getReader().read()).done).toBe(false)
+    if (slots === 1) {
+      await expect(server.api.reserve()).rejects.toThrow('no available slots')
+      controller.abort()
+      await expect.poll(server.closed).toBe(true)
+    }
+    const lease = await server.api.reserve()
+    const headers = { authorization: 'Bearer ' + lease.key }
+    expect((await server.internal('/completion', body)).status).toBe(429)
+    expect((await server.internal('/v1/chat/completions', body, undefined, lease.key)).status).toBe(401)
+    expect(await (await server.internal('/tokenize', body)).json()).toEqual({ path: '/tokenize' })
+    const result = await server.request('/v1/chat/completions', { ...body, stream: true }, headers)
+    expect(result.status).toBe(200)
+    const reader = result.body!.getReader()
+    expect((await reader.read()).done).toBe(false)
+    expect(server.key()).toBe('Bearer ' + nativeKey)
+    expect(server.api.revokeReservation(lease.id)).toBe(true)
+    await expect(reader.read()).rejects.toThrow()
+    expect(await (await server.internal('/completion', body)).json()).toEqual({ path: '/completion' })
+    controller.abort()
+  })
+
   it('reserves the slot for a second client and frees it when that client uses its bounded allowance', async () => {
-    const server = await fixture()
+    const server = await fixture(false, undefined, undefined, false, 1)
     const lease = await server.api.reserve()
     const headers = { authorization: `Bearer ${lease.key}` }
     const { requests, maxBodyBytes, maxOutputTokens } = LOCAL_INFERENCE_RESERVATION
@@ -355,7 +392,7 @@ describe('desktop local inference API', () => {
 
   it.each(['revokes', 'expires'] as const)('%s a live reservation, cancels its stream and restores ordinary access', async action => {
     const file = receiptFile()
-    const server = await fixture(false, undefined, file)
+    const server = await fixture(false, undefined, file, false, 1)
     if (action === 'expires') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     const lease = await server.api.reserve()
     const headers = { authorization: `Bearer ${lease.key}` }

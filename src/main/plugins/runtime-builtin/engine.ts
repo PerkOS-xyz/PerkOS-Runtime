@@ -24,6 +24,7 @@ import { downloadVerified, type DownloadProgress } from '../../core/download'
 import { readJson, writeJson } from '../../core/store'
 import { LOCAL_MODELS, SMALLEST_MODEL, type Computer, type LocalModel } from './catalog'
 import { serverProcesses, type ServerProcesses } from './server-processes'
+import { BuiltinAdmission } from './admission'
 
 import type { LocalMemoryProfile } from '../../../shared/contract'
 
@@ -92,6 +93,7 @@ export function unsupportedReason(platform: string = process.platform, arch: str
 export class BuiltinEngine {
   private child: { process: ChildProcess; ended: Promise<void> } | undefined
   private server: LocalServer | undefined
+  private admission: BuiltinAdmission | undefined
   private starting: { model: LocalModel; done: Promise<LocalServer> } | undefined
   private closed = false
   private readonly stopOnExit = (): void => this.stop()
@@ -200,6 +202,14 @@ export class BuiltinEngine {
     return this.binary() !== undefined && this.has(model)
   }
 
+  reserve(server: LocalServer) {
+    if (this.server !== server || this.admission === undefined
+      || (this.starting !== undefined && this.starting.model.id !== server.model.id)) {
+      throw new Error('The local model changed. Create a new reservation for this model.')
+    }
+    return this.admission.reserve()
+  }
+
   /** @returns the running server, or undefined. */
   running(): LocalServer | undefined {
     return this.server
@@ -237,7 +247,7 @@ export class BuiltinEngine {
    */
   async start(model: LocalModel, { replaceModel = true }: { replaceModel?: boolean } = {}): Promise<LocalServer> {
     const current = this.starting?.model ?? this.server?.model
-    if (!replaceModel && current !== undefined && current.id !== model.id) {
+    if (current !== undefined && current.id !== model.id && (!replaceModel || this.admission?.reserved)) {
       throw new Error('A different local model is in use. Try the reservation again when it is free.')
     }
     if (this.closed || shuttingDown) throw new Error('The built-in model engine is shutting down.')
@@ -305,7 +315,7 @@ export class BuiltinEngine {
         if (this.child?.process !== child) return
         process.removeListener('exit', this.stopOnExit)
         this.child = undefined
-        this.server = undefined
+        this.closeAdmission()
         this.releaseIfIdle()
         resolve()
         try { rmSync(this.serverRecord, { force: true }) } catch { /* The next start can clear this record. */ }
@@ -330,7 +340,17 @@ export class BuiltinEngine {
       // Silent: a refused connection means the server is still loading the model; the deadline below says when it never answers.
       const health = await fetch(`http://127.0.0.1:${port}/health`).catch(() => undefined)
       if (health?.ok === true && this.child?.process === child && !child.killed) {
-        this.server = { baseURL: `http://127.0.0.1:${port}/v1`, apiKey, context, profile, model }
+        const admission = new BuiltinAdmission(port, apiKey, slots)
+        try {
+          const baseURL = await admission.start()
+          if (this.child?.process !== child || child.killed) throw new Error('The local model stopped while starting.')
+          this.admission = admission
+          this.server = { baseURL, apiKey: admission.apiKey, context, profile, model }
+        } catch (error) {
+          admission.close()
+          this.stop()
+          throw error
+        }
         if (vision) this.server.vision = true
         return this.server
       }
@@ -362,9 +382,15 @@ export class BuiltinEngine {
     return had
   }
 
+  private closeAdmission(): void {
+    this.admission?.close()
+    this.admission = undefined
+    this.server = undefined
+  }
+
   /** Stop the server if it runs. */
   stop(): void {
-    this.server = undefined
+    this.closeAdmission()
     const child = this.child?.process
     if (child && !child.killed) child.kill('SIGKILL')
   }
