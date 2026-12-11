@@ -41,9 +41,10 @@ async function fixture() {
     model: grant.model, contextWindow: 32_768, requestsLeft: 8,
     maxBodyBytes: LOCAL_INFERENCE_RESERVATION.maxBodyBytes, maxOutputTokens: LOCAL_INFERENCE_RESERVATION.maxOutputTokens,
   })
+  const active = vi.spyOn(ctx.nodes, 'linkedInferenceActive').mockResolvedValue(true)
   const release = vi.spyOn(ctx.nodes, 'releaseLinkedInference').mockResolvedValue(true)
   const client = new LinkedInferenceClient(ctx)
-  return { ctx, project, bot, provider, identity, grant, open, models, release, client, dispose: async () => {
+  return { ctx, project, bot, provider, identity, grant, open, models, active, release, client, dispose: async () => {
     client.dispose()
     await ctx.fiber.dispose()
     rmSync(dir, { recursive: true, force: true })
@@ -90,6 +91,21 @@ it('returns the approved capacity when the project changes before consent finish
   } finally { await dispose() }
 })
 
+it('returns capacity when the provider cannot confirm an active reservation', async () => {
+  const { ctx, client, project, bot, provider, grant, active, release, dispose } = await fixture()
+  try {
+    ctx.projects.createTask({ projectId: project.id, name: 'Available work', agentId: bot.id })
+    const generate = vi.spyOn(ctx.nodes, 'linkedInferenceChat')
+    active.mockRejectedValueOnce(new Error('Unknown linked inference call'))
+    await expect(client.request(project.id, 'triage', provider.id)).rejects.toThrow('confirm that this reservation is active')
+    expect(active).toHaveBeenCalledExactlyOnceWith(provider.id, grant.id, expect.anything(), approvedIdentity)
+    expect(release).toHaveBeenCalledExactlyOnceWith(provider.id, grant.id, expect.anything(), approvedIdentity)
+    expect(client.view(project.id)).not.toHaveProperty('reservation')
+    expect(client.view(project.id)).not.toHaveProperty('tasks')
+    expect(generate).not.toHaveBeenCalled()
+  } finally { await dispose() }
+})
+
 it('keeps an unconfirmed release visible and blocks another request until retry succeeds', async () => {
   const { client, project, provider, models, release, dispose } = await fixture()
   try {
@@ -131,6 +147,23 @@ it('binds the reservation to one selected task and keeps Workspace checks from i
     const revised = ctx.projects.updateTask(first.id, { prompt: 'A different request.' })
     expect(client.canRun(revised)).toBe(false)
     client.revalidate()
+    await expect.poll(() => client.view(project.id).reservation).toBeUndefined()
+    expect(release).toHaveBeenCalledOnce()
+  } finally { await dispose() }
+})
+
+it.each(['files', 'feedback'] as const)('revokes the reservation if the selected task changes its %s in progress', async field => {
+  const { ctx, client, project, bot, provider, release, dispose } = await fixture()
+  try {
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Selected work', agentId: bot.id, files: ['draft.md'] })
+    const selection = (await client.request(project.id, 'triage', provider.id)).tasks![0]!.selection
+    client.selectTask(task, selection)
+    ctx.projects.recordBuild(task.id, { status: 'In progress', dispatchState: 'working' })
+    expect(client.canRun(ctx.projects.task(task.id)!)).toBe(true)
+    const changed = field === 'files' ? ctx.projects.updateTask(task.id, { files: ['another-draft.md'] })
+      : ctx.projects.record(task.id, { feedback: 'Use the revised instructions.' })
+    expect(client.canRun(changed)).toBe(false)
+    await expect(client.openForTask(changed, bot.id, new AbortController().signal)).rejects.toThrow('approving a linked inference reservation')
     await expect.poll(() => client.view(project.id).reservation).toBeUndefined()
     expect(release).toHaveBeenCalledOnce()
   } finally { await dispose() }

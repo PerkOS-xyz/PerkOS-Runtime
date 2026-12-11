@@ -6,7 +6,7 @@ import { openLinkedInferenceRuntime } from './reserved-inference-runtime'
 import { readLinkedInferenceBinding, type LinkedInferenceBinding, type LinkedInferenceGrant, type LinkedInferenceModels } from '../../shared/linked-inference'
 
 type Seat = LinkedInferenceDeskView['seats'][number] & { binding: LinkedInferenceBinding }
-type TaskScope = { id: string; name: string; prompt: string; acceptance?: string }
+type TaskScope = { id: string; selection: string }
 type Reservation = {
   nodeId: string
   identity: string
@@ -83,9 +83,8 @@ export class LinkedInferenceClient {
 
   private matchesTask(task: Task | undefined, reservation: Reservation): boolean {
     const selected = reservation.task
-    return task !== undefined && selected?.id === task.id && task.name === selected.name && task.prompt === selected.prompt
-      && task.acceptance === selected.acceptance && (task.status === 'Backlog' || task.status === 'In progress')
-      && this.matchesSeat(task, reservation.binding)
+    return task !== undefined && selected?.id === task.id && (task.status === 'Backlog' || task.status === 'In progress')
+      && this.matchesSeat(task, reservation.binding) && selected.selection === this.taskSelection(task, reservation)
   }
 
   private canSelect(task: Task, reservation: Reservation): boolean {
@@ -105,7 +104,7 @@ export class LinkedInferenceClient {
     const reservation = this.reservations.get(task.projectId)
     if (reservation === undefined || !this.available(reservation) || !this.canSelect(task, reservation)
       || selection !== this.taskSelection(task, reservation)) throw new Error(LINKED_BUILD_WAIT)
-    reservation.task = { id: task.id, name: task.name, prompt: task.prompt, acceptance: task.acceptance }
+    reservation.task = { id: task.id, selection }
   }
 
   canRun(task: Task): boolean {
@@ -235,6 +234,9 @@ export class LinkedInferenceClient {
       grant = await this.ctx.nodes.requestLinkedInference(nodeId, selected, identity)
       if (!this.current(selected)) throw new Error('The Desk builder seat changed during the reservation.')
       const models = await this.ctx.nodes.linkedInferenceModels(nodeId, grant.id, selected, identity)
+      // Silent: A provider that cannot confirm the active reservation must not offer any tasks for it.
+      const active = await this.ctx.nodes.linkedInferenceActive(nodeId, grant.id, selected, identity).catch(() => false)
+      if (!active) throw new Error('The inference provider could not confirm that this reservation is active.')
       if (!this.current(selected) || this.ctx.nodes.linkedInferenceIdentity(nodeId) !== identity
         || grant.expiresAt <= Date.now() || models.model !== grant.model || models.requestsLeft === 0) {
         throw new Error('The Desk builder seat or inference reservation changed.')
