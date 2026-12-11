@@ -289,6 +289,7 @@ function readProject(value: unknown): SavedProject | undefined {
 
 /** What a run of the task's agent records, on the computer that does it. `null` clears a field. */
 export type WorkRecord = Partial<{
+  cloudRunIntent: string
   journalDecision: Decision
   commandAttempt: Task['commandAttempt']
   blockedProof: NonNullable<Task['blockedProof']> | null
@@ -1045,6 +1046,11 @@ export class Projects extends Service {
   isLocalOnly(id: string): boolean {
     return this.items.some(project => project.id === id && project.localWorkflow === true)
       || this.sharedSettings(id)?.boardColumnsEnabled === true
+  }
+
+  /** A Desk born local has never had a writable board replica. */
+  localWorkflowOrigin(id: string): boolean {
+    return this.items.some(project => project.id === id && project.localWorkflow === true && project.adopted !== true)
   }
 
   /** Activated workflows read their columns from the saved descriptor. */
@@ -1992,12 +1998,17 @@ export class Projects extends Service {
     return project
   }
 
+  assertProjectRemovable(id: string): void {
+    if (this.board(id).some(task => task.cloudRunIntent !== undefined)) throw new Error('This project holds a Cloud execution receipt.')
+  }
+
   /**
    * Delete the project on this computer, with its board here. Linked
    * computers that work on it keep theirs.
    * @param id - the project.
    */
   remove(id: string): void {
+    this.assertProjectRemovable(id)
     this.ctx.get('listeners')?.removeProject(id)
     this.items = this.items.filter(project => project.id !== id)
     this.saveProjects()
@@ -2680,6 +2691,10 @@ export class Projects extends Service {
     const columns = this.boardColumns(project.id)
     const changesBrief = patch.name !== undefined || patch.prompt !== undefined || patch.acceptance !== undefined || patch.files !== undefined
     const changesInputs = changesBrief || patch.parents !== undefined || patch.outsideWaits !== undefined
+    if (current.cloudRunIntent !== undefined && (changesInputs || patch.status !== undefined
+      || patch.agentId !== undefined || patch.ownerNode !== undefined || patch.pin !== undefined)) {
+      throw new Error('Resolve the Cloud execution before changing this task.')
+    }
     if (columns) {
       if ((patch.status !== undefined && patch.status !== current.status)
         || patch.agentId !== undefined || patch.ownerNode !== undefined || patch.pin !== undefined) {
@@ -2999,6 +3014,7 @@ export class Projects extends Service {
   recordBuild(id: string, record: WorkRecord & { status: 'Backlog' | 'In progress' | 'Review' }, by?: Initiator): Task {
     const task = this.task(id)
     if (!task || !this.owns(task)) throw new Error('This task is unavailable on this computer.')
+    if (task.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
     const stage = this.taskStage(task)
     if (stage.kind === 'legacy') return this.record(id, record, by)
     if (record.agentId !== undefined || record.agentName !== undefined) throw new Error('Builds use the assigned builder seat.')
@@ -3084,6 +3100,7 @@ export class Projects extends Service {
     const unmerged = record.completion?.kind === 'closed-without-merge'
     const status = unmerged ? 'Review' : record.status
     if (record.projectOnlyKnowledge !== undefined) fields.projectOnlyKnowledge = record.projectOnlyKnowledge
+    if (record.cloudRunIntent !== undefined) fields.cloudRunIntent = record.cloudRunIntent
     if (record.completion !== undefined) fields.completion = unmerged ? null : record.completion
     else if (current.completion !== undefined && status !== undefined && status !== 'Done') fields.completion = null
     if (status !== undefined && status !== current.status) {
@@ -3174,6 +3191,7 @@ export class Projects extends Service {
   decide(id: string, decision: { status?: TaskStatus; feedback?: null; approval?: boolean; stop?: boolean }, by?: Initiator): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
+    if (current.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
     if (this.boardColumns(current.projectId) && (decision.approval || (decision.status !== undefined && decision.status !== current.status))) {
       throw new Error('Use the board workflow actions to move or approve this task.')
     }
@@ -3213,6 +3231,7 @@ export class Projects extends Service {
   reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null; placement?: null | { receipt: string }; commandRetry?: true; recoverStarted?: true }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
+    if (current.cloudRunIntent !== undefined) throw new Error('Resolve the Cloud execution before moving this task.')
     if (this.boardColumns(current.projectId)) throw new Error('Use the board workflow actions to assign this task.')
     const { commandRetry, recoverStarted, ...assignment } = to
     this.ctx.oplog.write(projectScope(current.projectId), TASK, id, {
@@ -3256,6 +3275,7 @@ export class Projects extends Service {
   removeTask(id: string, freeWaiters = false, mayFree: (waiter: Task) => boolean = () => true): void {
     const task = this.task(id)
     if (task === undefined) return
+    if (task.cloudRunIntent !== undefined) throw new Error('This task holds a Cloud execution receipt.')
     if (hasPendingMergeSubmission(task)) throw new Error(MERGE_RESULT_UNCONFIRMED)
     const writes: PassWrite[] = []
     let retained = false
@@ -3269,7 +3289,7 @@ export class Projects extends Service {
           ...(outsideWaits?.length !== waiter.outsideWaits?.length ? { outsideWaits } : {}),
         }
         if (Object.keys(fields).length === 0) continue
-        if (!freeWaiters || !mayFree(waiter)) retained = true
+        if (!freeWaiters || !mayFree(waiter) || waiter.cloudRunIntent !== undefined) retained = true
         else writes.push({ scope: projectScope(projectId), entity: TASK, id: waiter.id, fields })
       }
     }

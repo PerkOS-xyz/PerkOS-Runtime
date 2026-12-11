@@ -219,6 +219,16 @@ async function fixture(scenario: 'edit' | 'hold' | 'request-file' = 'edit') {
     disconnected, slot, revoke: () => remote.endLinkPermission(device.id) }
 }
 
+it('does not offer or prepare a linked inference start for a card held by Cloud', async () => {
+  const { ctx, task, client, project, selection, requests } = await fixture()
+  const held = ctx.projects.record(task.id, { cloudRunIntent: 'a'.repeat(64), dispatchState: 'held' })
+  expect(client.view(project.id).tasks).toEqual([])
+  expect(() => ctx.work.startWithLinkedInference(task.id, project.id, selection)).toThrow('reserved for Kernel Cloud')
+  expect(ctx.projects.task(task.id, project.id)).toEqual(held)
+  expect(ctx.work.states()).toEqual([])
+  expect(requests).toEqual([])
+})
+
 it('edits a no-Git Desk delivery through Work and Engine using the reserved TLS model', async () => {
   const { ctx, task, project, selection, folder, requests, ordinaryRoute, ordinaryChat, inference, client } = await fixture()
   const invalidSelection = (selection.startsWith('a') ? 'b' : 'a') + selection.slice(1)

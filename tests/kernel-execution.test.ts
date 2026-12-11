@@ -1,19 +1,25 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
-import { request } from 'node:https'
+import { createServer, request } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { expect, it, vi } from 'vitest'
-import type { AccountView } from '../src/shared/contract'
+import { WebSocketServer } from 'ws'
+import { LINK_ACTIONS, type AccountView, type LinkPermission } from '../src/shared/contract'
 import type { KernelCloudTransferPreview } from '../src/shared/kernel-execution'
+import { readyToRoute } from '../src/shared/routing'
 import { businessScope } from '../src/shared/knowledge-privacy'
 import { createApi } from '../src/main/api'
+import { linkCall, linkEvent } from '../src/main/link-permission'
 import type { Account } from '../src/main/core/account'
 import { Bots } from '../src/main/core/bots'
 import * as CloudReservation from '../src/main/core/kernel-cloud-reservation'
+import { readCloudBoardEnrollment } from '../src/main/core/kernel-cloud-profile'
+import type { Secrets } from '../src/main/core/secrets'
+import { Work } from '../src/main/core/work'
 import { KernelExecution } from '../src/main/core/kernel-execution'
 import { Knowledge } from '../src/main/core/knowledge'
 import { KNOWLEDGE_PRIVACY_FILE, saveKnowledgePrivacy } from '../src/main/core/knowledge-privacy'
@@ -604,3 +610,244 @@ it.skipIf(kernelModule === undefined)('admits once in real TLS Kernel, retakes a
     rmSync(dir, { recursive: true, force: true })
   }
 }, 25_000)
+
+it('recovers the exact Cloud admission and history after replay, idle revocation and a denied subscription', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-kernel-cloud-board-'))
+  const ca = disposableCertificate(dir)
+  const keyFile = join(dir, 'cloud.key')
+  const csr = join(dir, 'cloud.csr')
+  const certFile = join(dir, 'cloud.crt')
+  const extFile = join(dir, 'cloud.ext')
+  writeFileSync(extFile, 'subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:false\n')
+  execFileSync('openssl', ['req', '-new', '-nodes', '-newkey', 'rsa:2048', '-subj', '/CN=Cloud Kernel',
+    '-keyout', keyFile, '-out', csr], { stdio: 'ignore' })
+  execFileSync('openssl', ['x509', '-req', '-in', csr, '-CA', join(dir, 'tls.crt'), '-CAkey', ca.keyFile,
+    '-CAcreateserial', '-days', '1', '-extfile', extFile, '-out', certFile], { stdio: 'ignore' })
+  const certificate = readFileSync(certFile, 'utf8')
+  let ctx = await boot(dir)
+  const version = 'perkos.execution/v1alpha1'
+  const cloud = { ...target, authority: { authorityId: 'cloud_kernel', authorityEpoch: 2 } }
+  const profileFile = join(dir, 'kernel-cloud-board.json')
+  const account: AccountView = { chain: 'evm', wallet: '0x' + 'a'.repeat(40), signedInAt: 1 }
+  let credential: string | undefined = token
+  const rotated = 'rotated-' + randomBytes(24).toString('hex')
+  const renewed = 'renewed-' + randomBytes(24).toString('hex')
+  const gets = vi.fn(async () => credential)
+  const keychain = { storesKeyOnSameDisk: () => false, available: async () => true, get: gets } as unknown as Secrets
+  const requests: Record<string, unknown>[] = []
+  let fenceAtSend: unknown
+  const serverTokens: (string | undefined)[] = []
+  const subscriptionTokens: unknown[] = []
+  const subscriptionCursors: unknown[] = []
+  const closedSubscriptions: number[] = []
+  let lastSocket: import('ws').WebSocket | undefined
+  let lastRequest: string | undefined
+  const event = (sequence: number, state: string, runId = 'cloud-run') => ({ type: 'event', event: {
+    ...cloud, apiVersion: version, type: 'run.state_changed', streamId: 'cloud-stream', runId,
+    attemptId: 'cloud-attempt', taskId: 'cloud-task', sequence: String(sequence), cursor: 'cursor-' + sequence,
+    payload: { state },
+  } })
+  const serverFrame = (message: object): Buffer => {
+    const payload = Buffer.from(JSON.stringify(message))
+    const header = payload.length < 126
+      ? Buffer.from([0x81, payload.length])
+      : Buffer.from([0x81, 126, payload.length >> 8, payload.length & 0xff])
+    return Buffer.concat([header, payload])
+  }
+  const secured = createServer({ cert: certificate, key: readFileSync(keyFile), minVersion: 'TLSv1.3' }, async (incoming, response) => {
+    const chunks: Buffer[] = []
+    for await (const chunk of incoming) chunks.push(Buffer.from(chunk))
+    const command = JSON.parse(Buffer.concat(chunks).toString('utf-8'))
+    requests.push(command)
+    fenceAtSend = ctx.projects.task(commandCard)
+    serverTokens.push(incoming.headers.authorization)
+    if (requests.length === 1) { incoming.socket.destroy(); return }
+    if (requests.length === 2) credential = undefined
+    response.end(JSON.stringify({ apiVersion: version, requestId: command.requestId,
+      receipt: { ...cloud, kind: 'ExecutionCommandReceipt', command: 'runs.start', clientRequestId: command.clientRequestId,
+        actorPrincipalId: actor.principalId, receiptId: 'receipt-cloud', status: 'committed', eventCursor: 'cursor-1',
+        resources: [{ kind: 'Task', id: 'cloud-task', revision: 2 }, { kind: 'Run', id: 'cloud-run' }, { kind: 'Attempt', id: 'cloud-attempt' }] } }))
+  })
+  const ws = new WebSocketServer({ server: secured, path: '/v1alpha1/events' })
+  ws.on('connection', (socket, incoming) => socket.on('message', input => {
+    const subscribe = JSON.parse(input.toString())
+    const count = subscriptionTokens.push(subscribe.token)
+    subscriptionCursors.push(subscribe.afterCursor)
+    lastRequest = subscribe.requestId
+    const ack = { type: 'subscribed', apiVersion: version, requestId: subscribe.requestId,
+      cursor: subscribe.afterCursor, streamId: 'cloud-stream' }
+    lastSocket = socket
+    socket.once('close', () => closedSubscriptions.push(count))
+    if (count === 1) {
+      const page = Array.from({ length: 64 }, (_, i) => event(i + 2, 'running', i === 63 ? 'cloud-run' : 'another-run'))
+      incoming.socket.write(Buffer.concat([ack, ...page].map(serverFrame)))
+    } else socket.send(JSON.stringify(ack))
+  }))
+  await new Promise<void>(resolve => secured.listen(0, '127.0.0.1', resolve))
+  const address = secured.address()
+  if (!address || typeof address === 'string') throw new Error('Missing loopback address')
+  const origin = 'https://127.0.0.1:' + address.port
+  let commandCard = ''
+  const signIn = () => {
+    ctx.provide('account')
+    ctx.set('account', { get: () => account } as unknown as Account)
+  }
+  try {
+    const local = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Local authority board' })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cloud authority board' }, true)
+    const card = ctx.projects.createTask({ projectId: project.id, name: 'Synthetic Cloud card', prompt: 'local brief',
+      ownerNode: ctx.nodes.self().id })
+    commandCard = card.id
+    const enrollment = { runtimeProjectId: project.id, runtimeOrgId: project.orgId, localTaskId: card.id,
+      planningRevision: ctx.projects.planningRevision(card), kernelTaskId: 'cloud-task', kernelTaskRevision: 1,
+      accountId: account.wallet, principalId: actor.principalId, configurationRef: 'fixture', origin, certificate, target: cloud }
+    writeJson(profileFile, enrollment)
+    writeJson(join(dir, 'kernel-execution.json'), { ...target, runtimeProjectId: local.id, runtimeOrgId: local.orgId,
+      principalId: actor.principalId, configurationRef: 'existing-local', origin, token, certificate })
+    expect(await readCloudBoardEnrollment(dir, ctx.secrets).catch(() => 'unsafe key store')).toBe('unsafe key store')
+    const bound = (await readCloudBoardEnrollment(dir, keychain))!
+    expect(gets).toHaveBeenCalledWith('kernel-cloud-board/' + bound.intent + '/token')
+    signIn()
+    const loadCloudBoard = () => readCloudBoardEnrollment(dir, keychain)
+    await ctx.plugin(KernelExecution, { dataDir: dir, cloudBoard: bound, loadCloudBoard })
+    const grant: LinkPermission = { projects: 'all', agents: 'all', may: [...LINK_ACTIONS], givenAt: 1, givenBy: 'person', completed: 0 }
+    const link = (method: string, ...args: unknown[]) => linkCall(ctx, grant, method, args)
+    const scope = 'project:' + project.id
+    expect(ctx.projects.localWorkflowOrigin(project.id)).toBe(true)
+    expect(ctx.projects.localWorkflowOrigin(local.id)).toBe(false)
+    expect(link('projects.list').filter?.(ctx.projects.list())).toEqual([expect.objectContaining({ id: local.id })])
+    expect(link('projects.adopt', project).allowed).toBe(false)
+    expect(link('oplog.apply', scope).allowed).toBe(false)
+    expect(link('tasks.start', card.id).allowed).toBe(false)
+    expect(linkEvent(ctx, grant, { type: 'oplog', scope })).toBeUndefined()
+    const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+    const desktop = createApi(ctx, { ...host, local: true })
+    const paired = createApi(ctx, { ...host, local: false, scope: 'coordinate' })
+    expect(() => paired.handlers['kernelExecution.startCloudBoard']!(project.id, card.id, bound.intent)).toThrow()
+    expect(await desktop.handlers['kernelExecution.cloudBoard']!(project.id, card.id)).toEqual({ state: 'ready', revision: bound.intent })
+    const start = () => desktop.handlers['kernelExecution.startCloudBoard']!(project.id, card.id, bound.intent)
+    const fullSync = vi.spyOn(ctx.db, 'withFullSync')
+    expect(await Promise.all([start(), start()])).toEqual([
+      { state: 'pending', revision: bound.intent }, { state: 'pending', revision: bound.intent },
+    ])
+    expect(fullSync).toHaveBeenCalledTimes(1)
+    expect(ctx.db.database.prepare('PRAGMA synchronous').get()).toMatchObject({ synchronous: 1 })
+    expect(fenceAtSend).toMatchObject({ cloudRunIntent: bound.intent, status: 'Backlog', dispatchState: 'held' })
+    expect(requests).toHaveLength(1)
+    expect(serverTokens).toEqual(['Bearer ' + token])
+    expect(JSON.stringify(requests)).not.toContain(card.prompt)
+    const localWork = Object.assign(Object.create(Work.prototype), {
+      ctx, braked: () => false, requireDiskSpace: () => {}, editingTask: () => false,
+      logStartRefused: () => {},
+    }) as Work
+    Object.defineProperty(localWork, 'freshChecks', { value: new Map() })
+    expect(() => localWork.start(card.id)).toThrow('reserved for Kernel Cloud')
+    expect(localWork.startReadyStage(card.id, () => true, card)).toBeUndefined()
+    expect(readyToRoute(ctx.projects.board(project.id))).toEqual([])
+    expect(() => ctx.projects.decide(card.id, { status: 'Done', approval: true })).toThrow('reserved for Kernel Cloud')
+    expect(ctx.projects.task(card.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held' })
+    expect(() => ctx.projects.removeTask(card.id)).toThrow('holds a Cloud execution receipt')
+    expect(() => ctx.projects.remove(project.id)).toThrow('holds a Cloud execution receipt')
+    await expect(desktop.handlers['tasks.remove']!(card.id)).rejects.toThrow('holds a Cloud execution receipt')
+    expect(() => desktop.handlers['projects.remove']!(project.id)).toThrow('holds a Cloud execution receipt')
+    writeJson(profileFile, { ...enrollment, configurationRef: 'changed' })
+    const changed = (await loadCloudBoard())!
+    expect(await ctx.kernelExecution.cloudBoardView(project.id, card.id)).toEqual({ state: 'unavailable' })
+    await expect(start()).rejects.toThrow('binding changed')
+    await expect(ctx.kernelExecution.startCloudBoard(project.id, card.id, changed.intent)).rejects.toThrow('binding changed')
+    writeJson(profileFile, enrollment)
+    credential = undefined
+    await expect(start()).rejects.toThrow('binding changed')
+    expect(requests).toHaveLength(1)
+    credential = rotated
+    expect(ctx.kernelExecution.view(local.id).available).toBe(true)
+    expect(ctx.kernelExecution.view(local.id).admissions).toEqual([])
+    desktop.dispose()
+    paired.dispose()
+    await ctx.fiber.dispose()
+
+    ctx = await boot(dir)
+    signIn()
+    await ctx.plugin(KernelExecution, { dataDir: dir, cloudBoard: await loadCloudBoard(), loadCloudBoard })
+    expect((await ctx.kernelExecution.cloudBoardView(project.id, card.id))?.state).toBe('pending')
+    expect(await ctx.kernelExecution.startCloudBoard(project.id, card.id, bound.intent)).toEqual({ state: 'unavailable' })
+    expect((await ctx.kernelExecution.cloudBoardView(project.id, card.id))?.state).toBe('unavailable')
+    const journalPath = join(dir, 'kernel-executions', 'cloud-' + bound.intent + '.json')
+    expect(readFileSync(journalPath, 'utf8')).toContain('"state": "pending"')
+    expect(subscriptionTokens).toEqual([])
+    credential = rotated
+    expect(await ctx.kernelExecution.startCloudBoard(project.id, card.id, bound.intent)).toMatchObject({
+      state: 'committed', receiptId: 'receipt-cloud', run: { runId: 'cloud-run', attemptId: 'cloud-attempt' },
+    })
+    expect(requests).toHaveLength(3)
+    expect(requests.map(command => command.clientRequestId)).toEqual([bound.intent, bound.intent, bound.intent])
+    expect(requests.every(command => JSON.stringify(command.params) === JSON.stringify(requests[0]?.params))).toBe(true)
+    expect(serverTokens).toEqual(['Bearer ' + token, 'Bearer ' + rotated, 'Bearer ' + rotated])
+    const view = () => ctx.kernelExecution.cloudBoardView(project.id, card.id)
+    await vi.waitFor(async () => expect((await view())?.run).toMatchObject({ state: 'running', problem: undefined }))
+    expect(subscriptionTokens).toEqual([rotated])
+    const saved = readFileSync(journalPath, 'utf8')
+    expect(JSON.parse(saved).runs['cloud-run']).toMatchObject({ cursor: 'cursor-65', sequence: '65' })
+    expect(saved).not.toContain(token)
+    expect(saved).not.toContain(rotated)
+
+    credential = undefined
+    expect(await view()).toEqual({ state: 'unavailable' })
+    await vi.waitFor(() => expect(closedSubscriptions).toContain(1))
+    expect(readFileSync(journalPath, 'utf8')).toBe(saved)
+    credential = rotated
+    expect(await view()).toMatchObject({ receiptId: 'receipt-cloud', run: { state: 'running', problem: 'connection' } })
+    await vi.waitFor(() => expect(subscriptionTokens).toEqual([rotated, rotated]), { timeout: 4500 })
+    expect((await view())?.run).toMatchObject({ state: 'running', problem: 'connection' })
+    lastSocket!.send(JSON.stringify(event(66, 'running')))
+    await vi.waitFor(async () => expect((await view())?.run).toMatchObject({ state: 'running', problem: undefined }))
+
+    credential = token
+    expect((await view())?.run).toMatchObject({ state: 'running', problem: 'connection' })
+    await vi.waitFor(() => expect(closedSubscriptions).toContain(2))
+    await vi.waitFor(() => expect(subscriptionTokens).toEqual([rotated, rotated, token]), { timeout: 4500 })
+    expect((await view())?.run).toMatchObject({ state: 'running', problem: 'connection' })
+
+    // The provider withdraws permission while the old token is still current in the local keychain.
+    lastSocket!.send(JSON.stringify({ kind: 'ExecutionProtocolError', apiVersion: version, requestId: lastRequest,
+      error: { code: 'UNAUTHENTICATED' } }))
+    await vi.waitFor(async () => expect(await view()).toMatchObject({ state: 'committed', receiptId: 'receipt-cloud',
+      run: { runId: 'cloud-run', attemptId: 'cloud-attempt', state: 'running', problem: 'access' },
+    }))
+    const reopened = createApi(ctx, { ...host, local: true })
+    try {
+      const recover = () => reopened.handlers['kernelExecution.startCloudBoard']!(project.id, card.id, bound.intent)
+      credential = undefined
+      await expect(recover()).rejects.toThrow('binding changed')
+      credential = renewed
+      expect((await view())?.run?.problem).toBe('access')
+      expect(subscriptionTokens).toHaveLength(3)
+      await Promise.all([recover(), recover()])
+      await vi.waitFor(() => expect(subscriptionTokens).toEqual([rotated, rotated, token, renewed]), { timeout: 4500 })
+      expect(subscriptionCursors.at(-1)).toBe('cursor-66')
+      await vi.waitFor(async () => expect(await view()).toMatchObject({
+        state: 'committed', receiptId: 'receipt-cloud',
+        run: { runId: 'cloud-run', attemptId: 'cloud-attempt', state: 'running', problem: 'connection' },
+      }))
+      lastSocket!.send(JSON.stringify(event(67, 'succeeded')))
+      await vi.waitFor(async () => expect(await view()).toMatchObject({
+        state: 'committed', receiptId: 'receipt-cloud',
+        run: { runId: 'cloud-run', attemptId: 'cloud-attempt', state: 'succeeded', problem: undefined },
+      }))
+      expect(requests).toHaveLength(3)
+    } finally {
+      reopened.dispose()
+    }
+    expect(ctx.projects.task(card.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held', cloudRunIntent: bound.intent })
+    expect(ctx.kernelExecution.view(local.id).runs).toEqual([])
+    const journal = readFileSync(journalPath, 'utf8')
+    expect(journal).not.toContain(token)
+    expect(journal).not.toContain(rotated)
+    expect(journal).not.toContain(renewed)
+  } finally {
+    await ctx.fiber.dispose()
+    ws.close()
+    await new Promise<void>(resolve => secured.close(() => resolve()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 15_000)

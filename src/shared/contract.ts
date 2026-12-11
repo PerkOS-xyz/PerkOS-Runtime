@@ -781,6 +781,8 @@ export type OwnerMergeSubmission = Pick<MergeSubmission, 'receiptId' | 'pr' | 'h
 }
 
 export interface Task {
+  /** The owner's durable intent to run this card at its enrolled Cloud authority. */
+  cloudRunIntent?: string
   /** This build requires its explicitly approved linked inference reservation. */
   linkedInference?: true
   /** Identity of the notice left when no builder can take this task. */
@@ -2667,6 +2669,8 @@ export interface PerkosApi {
     remove(projectId: string, routineId: string): Promise<void>
   }
   kernelExecution: {
+    cloudBoard(projectId: string, taskId: string): Promise<import('./kernel-execution').KernelCloudBoardView | undefined>
+    startCloudBoard(projectId: string, taskId: string, revision: string): Promise<import('./kernel-execution').KernelCloudBoardView>
     view(projectId: string): Promise<import('./kernel-execution').KernelExecutionView>
     start(projectId: string, taskId: string, taskRevision: number): Promise<import('./kernel-execution').KernelAdmissionView>
     follow(projectId: string, runId: string, replay?: boolean): Promise<void>

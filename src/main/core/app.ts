@@ -36,7 +36,7 @@ import { watchRequests } from './sparky-requests'
 import { Projects } from './projects'
 import { KernelExecution } from './kernel-execution'
 import { createCloudReservationGrantClient } from './kernel-cloud-grant'
-import { readCloudReservationEnrollment } from './kernel-cloud-profile'
+import { readCloudBoardEnrollment, readCloudReservationEnrollment } from './kernel-cloud-profile'
 import { Work } from './work'
 import { Runtimes } from './runtimes'
 import { type SecretBox, Secrets } from './secrets'
@@ -217,7 +217,12 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   } catch { // Silent: Invalid enrollment must not stop the local app or disclose its keys in the log.
     ctx.log.write('warn', 'kernel.cloud_enrollment_invalid')
   }
-  await ctx.plugin(KernelExecution, { dataDir: options.dataDir, cloudReservation })
+  const loadCloudBoard = options.headless ? undefined : () => readCloudBoardEnrollment(options.dataDir, ctx.secrets)
+  const cloudBoard = await loadCloudBoard?.().catch(() => { // Silent: Local startup can proceed with a generic enrollment warning.
+    ctx.log.write('warn', 'kernel.cloud_enrollment_invalid')
+    return undefined
+  })
+  await ctx.plugin(KernelExecution, { dataDir: options.dataDir, cloudReservation, cloudBoard, loadCloudBoard })
   // Work can begin reconciling queued reviews while the other services load.
   if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, {
     dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics, windowState: options.windowState,

@@ -88,7 +88,7 @@ export class LinkedInferenceClient {
   }
 
   private canSelect(task: Task, reservation: Reservation): boolean {
-    return task.status === 'Backlog' && this.matchesSeat(task, reservation.binding)
+    return task.cloudRunIntent === undefined && task.status === 'Backlog' && this.matchesSeat(task, reservation.binding)
       && (task.linkedInference === true || (task.attempt === undefined && task.result === undefined))
       && (reservation.task === undefined || reservation.task.id === task.id)
   }

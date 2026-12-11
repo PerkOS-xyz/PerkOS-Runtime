@@ -3269,6 +3269,7 @@ export class Work extends Service {
       || this.runs.has(taskId) || client === undefined || this.ctx.get('engine') === undefined) {
       throw new Error('Choose an available build task in this Desk.')
     }
+    if (task.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
     client.selectTask(task, selection)
     if (task.linkedInference !== true) this.ctx.projects.record(taskId, { linkedInference: true })
     this.start(taskId, { kind: 'person' })
@@ -3472,8 +3473,10 @@ export class Work extends Service {
     if (!resumed) this.requireDiskSpace()
     if (this.freshChecks.has(taskId)) throw new Error('Wait for the fresh checks to finish.')
     if (this.editingTask(taskId)) throw new Error('Finish editing before starting this task.')
-    let task = snapshot ?? this.ctx.projects.task(taskId)
+    const current = this.ctx.projects.task(taskId, snapshot?.projectId)
+    let task = snapshot ?? current
     if (task === undefined) throw new Error('That task no longer exists.')
+    if (current?.cloudRunIntent !== undefined || task.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
     if (!this.ctx.projects.owns(task)) throw new Error(`${task.ownerName ?? 'Another computer'} does this task. Start it there.`)
     if (task.linkedInference && !this.linkedInference?.canRun(task)) throw new Error(LINKED_BUILD_WAIT)
     const checkout = this.ctx.projects.readyFolder(task.projectId)
@@ -3958,6 +3961,7 @@ export class Work extends Service {
   private async ship(taskId: string, reviewer: boolean, by?: Initiator, expectedDelivery?: string): Promise<Task> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
+    if (task.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
     if (task.dispatchState === 'after_update') throw new Error('This task starts after the update. Wait for it to finish, or stop it.')
     const workflow = this.ctx.projects.boardColumns(task.projectId) !== undefined
     if (workflow && task.dispatchState === 'awaiting_merge') throw new Error('This task is already waiting to merge.')
@@ -5905,6 +5909,7 @@ export class Work extends Service {
       this.requireDiskSpace()
       const current = this.ctx.projects.task(taskId)
       if (current === undefined) throw new Error('That task no longer exists.')
+      if (current.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
       task = current
       if (this.githubAccessBlocked(task.projectId)) throw new Error(GITHUB_READ_WAIT)
       if (!this.ctx.projects.boardColumns(task.projectId) && task.ownerNode !== undefined && !this.runs.has(taskId)

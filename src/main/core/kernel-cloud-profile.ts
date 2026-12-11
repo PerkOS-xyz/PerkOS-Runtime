@@ -104,6 +104,46 @@ export async function readCloudReservationEnrollment(dataDir: string, secrets: S
   return { destinationCertificate, issuer: { ...issuer, key }, browserApproval }
 }
 
+export interface CloudBoardEnrollment extends KernelProjectTarget {
+  runtimeProjectId: string
+  runtimeOrgId: string
+  localTaskId: string
+  planningRevision: string
+  kernelTaskId: string
+  kernelTaskRevision: number
+  accountId: string
+  principalId: string
+  configurationRef: string
+  origin: string
+  certificate: string
+  fingerprint: string
+  intent: string
+  token: string
+}
+
+export async function readCloudBoardEnrollment(dataDir: string, secrets: Secrets): Promise<CloudBoardEnrollment | undefined> {
+  const bytes = await readLocalFile(join(dataDir, 'kernel-cloud-board.json'))
+  if (!bytes) return
+  const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
+  if (!fields(value, 'runtimeProjectId', 'runtimeOrgId', 'localTaskId', 'planningRevision', 'kernelTaskId',
+    'kernelTaskRevision', 'accountId', 'principalId', 'configurationRef', 'origin', 'certificate', 'target')) throw invalid()
+  const { runtimeProjectId, runtimeOrgId, localTaskId, planningRevision, kernelTaskId, kernelTaskRevision, accountId, principalId,
+    configurationRef } = value
+  if (!id(runtimeProjectId) || !id(runtimeOrgId) || !id(localTaskId) || !id(kernelTaskId) || !epoch(kernelTaskRevision)
+    || !id(principalId) || !id(configurationRef) || !origin(value.origin) || typeof planningRevision !== 'string'
+    || !/^[a-f0-9]{64}$/.test(planningRevision) || typeof accountId !== 'string' || !/^0x[a-f0-9]{40}$/.test(accountId)) throw invalid()
+  const [leaf, ...extra] = certificates(value.certificate)
+  if (!leaf || extra.length || secrets.storesKeyOnSameDisk() || !await secrets.available()) throw invalid()
+  const bound = target(value.target)
+  const fingerprint = leaf.fingerprint256
+  const descriptor = { runtimeProjectId, runtimeOrgId, localTaskId, planningRevision, kernelTaskId, kernelTaskRevision,
+    accountId, principalId, configurationRef, origin: value.origin, fingerprint, ...bound }
+  const intent = createHash('sha256').update(JSON.stringify(descriptor)).digest('hex')
+  const token = await secrets.get(`kernel-cloud-board/${intent}/token`)
+  if (typeof token !== 'string' || !/^[!-~]{1,4096}$/.test(token)) throw invalid()
+  return { ...descriptor, intent, certificate: leaf.toString(), token }
+}
+
 export async function provisionCloudReservationKey(dataDir: string, secrets: Secrets, browserOrigin: string,
   project: { id: string; orgId: string }, dialogs: {
     authorized(): boolean

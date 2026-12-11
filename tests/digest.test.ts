@@ -99,6 +99,7 @@ it('preserves the protected call lists', () => {
   ])
   expect([...WINDOW_ONLY]).toEqual([
     'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow',
+    'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard',
     'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
     'kernelExecution.cancelCloudTransferApproval',
     'kernelExecution.provisionCloudReservationKey',
