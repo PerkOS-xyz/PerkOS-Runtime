@@ -529,9 +529,9 @@ describe('knowledge scopes', () => {
     expect(fitted.slice(0, 2)).toEqual([agent.instructions, task.prompt])
     expect(fitted[2]).toContain('Knowledge left out: 1.')
     ctx.knowledge.journal(knowledge, { taskId: task.id })
-    expect((await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries.reverse()[0]!.data).toEqual({ titles: ['Company procedure', 'Local procedure'] })
+    expect((await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries.reverse()[0]!.data).toEqual({ sourceCount: 2 })
     ctx.knowledge.journal('Knowledge left out: 1.', { taskId: task.id })
-    expect((await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries.reverse()[1]!.data).toEqual({ titles: [] })
+    expect((await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries.reverse()[1]!.data).toEqual({ sourceCount: 0 })
   })
 
   it('refreshes search after edits and removal', () => {
@@ -848,11 +848,21 @@ describe('knowledge in an agent’s own chat', () => {
       }))
       const history = ctx.chats.history(bot.id)
       expect(history.at(-1)?.content).toBe(content)
+      expect(history.at(-1)).not.toHaveProperty('knowledgeReceipt')
+      expect(events.mock.calls.find(([event]) => event.type === 'turn/done' && event.turnId === turnId)?.[0].message)
+        .not.toHaveProperty('knowledgeReceipt')
+      expect(ctx.chats.knowledgeEvidence(bot.id, [turnId])).toEqual({
+        [turnId]: [{ kind: 'match', state: 'restricted' }],
+      })
       if (enabled) {
         expect(turns[0]?.restore('[EMAIL_1]')).toBe('[EMAIL_1]')
         expect(JSON.parse(readFileSync(join(dataDir, 'chats', bot.id + '.json'), 'utf8'))).toEqual([
           history[0],
-          { ...history[1], knowledgePolicy: expect.any(String), restoredKnowledge: true },
+          { ...history[1], knowledgePolicy: expect.any(String), restoredKnowledge: true,
+            knowledgeReceipt: { projectId: project.id, route: 'own-vendor', sources: [
+              { scopeId: 'global', id: note.id, kind: 'match', revision: expect.stringMatching(/^[a-f0-9]{64}$/) },
+            ] },
+          },
         ])
         const { entries } = await ctx.log.query()
         const journal = entries.filter(entry => entry.runId === turnId)
@@ -991,7 +1001,7 @@ describe('knowledge in an agent’s own chat', () => {
       expect(free.context).not.toContain(note.title)
       expect(free.context).not.toContain(note.excerpt)
     }
-    expect(free.journal).toEqual({ titles: [open.title] })
+    expect(free.journal).toEqual({ sourceCount: 1 })
   })
 
   it('uses the current Trusted routes setting for the selected model', async () => {
