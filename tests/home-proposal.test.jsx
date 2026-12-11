@@ -7,9 +7,11 @@ import { HomeView } from '../src/renderer/src/home/HomeView'
 import { MergeUpdateWait } from '../src/renderer/src/nodes/LocalUpdate'
 import { sparkyAvailability } from '../src/shared/sparky-recovery'
 import { OnDevice } from '../src/renderer/src/remote/device'
+import { deskCard, readDesk } from '../src/shared/desks'
+import operations from '../docs/desks/operations-routine.json'
 
 // The conversation as text, with the row of buttons Home puts above the box.
-vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ history, live, above, foot, onSend, onSpokenSend, card }) => <div><pre data-history>{history.map(message => message.content).join('\n---\n')}</pre><pre data-live>{live?.text ?? ''}</pre>{history.map((message, index) => <React.Fragment key={index}>{card?.(message)}</React.Fragment>)}{above}{foot}
+vi.mock('../src/renderer/src/chat/Conversation', () => ({ Conversation: ({ history, live, completed, above, foot, onSend, onSpokenSend, card }) => <div><pre data-completed>{completed?.content ?? ''}</pre><pre data-history>{history.map(message => message.content).join('\n---\n')}</pre><pre data-live>{live?.text ?? ''}</pre>{history.map((message, index) => <React.Fragment key={index}>{card?.(message)}</React.Fragment>)}{above}{foot}
   {onSpokenSend && ['', 'yes', 'no', 'maybe'].map(text => <button type="button" data-spoken={text} key={text} onClick={() => { if (text === 'yes' || text === 'no') onSpokenSend(text, history.at(-1)?.id); else if (text !== '') onSend(text) }} />)}
   <button type="button" data-say onClick={() => onSend('Hello')}>Say</button></div> }))
 vi.mock('../src/renderer/src/knowledge/KnowledgeView', () => ({ KnowledgeView: () => null, categoryHue: () => 0 }))
@@ -35,7 +37,7 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); container.remove(); delete window.perkos })
 
 async function home(history, live, more = {}) {
-  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={'summary' in more ? more.summary : summary} firstDay={more.firstDay === true} approvalCount={more.approvalCount} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={more.runtimes ?? []} modelProblem={sparkyAvailability(sparky, more.runtimes ?? [])} sparkyRecovery={more.sparkyRecovery} mergeUpdateNotice={more.mergeUpdateNotice} history={history} live={live} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={more.onNewProject ?? (() => {})} onNewAgent={more.onNewAgent ?? (() => {})} onStartDesk={started} /></OnDevice.Provider>) })
+  await act(async () => { root.render(<OnDevice.Provider value={more.onDevice === true}><HomeView profile={{ name: 'Ana' }} sparky={sparky} summary={'summary' in more ? more.summary : summary} firstDay={more.firstDay === true} approvalCount={more.approvalCount} bots={[sparky]} orgs={[{ id: 'o1', name: 'Cafe' }]} runtimes={more.runtimes ?? []} modelProblem={sparkyAvailability(sparky, more.runtimes ?? [])} sparkyRecovery={more.sparkyRecovery} mergeUpdateNotice={more.mergeUpdateNotice} history={history} live={live} completed={more.completed} notice={more.notice} onOpenChat={() => {}} onOpenProject={opened} onOpenProjectKnowledge={() => {}} onPickNode={() => {}} onSend={sent} onNewProject={more.onNewProject ?? (() => {})} onNewAgent={more.onNewAgent ?? (() => {})} onStartDesk={started} /></OnDevice.Provider>) })
   await act(async () => {})
 }
 /** Home with the talk open, as it is once the person said or opened something. */
@@ -201,11 +203,17 @@ it.each([true, false])('retries the selected project and keeps the card open whe
   expect(button('Retry Gift shop')).toBeUndefined()
 })
 
-it('starts a desk with the name and goal that were talked through', async () => {
-  await talk(said('Let us set it up.\nACTION: start Development | Table booking | Guests can book a table online.'))
-  expect(buttons()[0]).toBe('Start Table booking on a Development desk')
-  await act(async () => { container.querySelector('.home-start[data-proposed]').click() })
-  expect(started).toHaveBeenCalledExactlyOnceWith('development', { name: 'Table booking', goal: 'Guests can book a table online' })
+it('opens the wizard with the name and goal that were talked through', async () => {
+  window.perkos.desks.get = async id => ({ id, name: 'Development', description: 'Build software.', steps: [], seats: [] })
+  const look = vi.fn(async () => undefined)
+  window.perkos.desks.look = look
+  await talk(said('Let us set it up.\nACTION: start Development | Table booking | Guests can book a table online. | /tmp/table'))
+  const card = container.querySelector('.sparky-card')
+  expect(card.textContent).toContain('Desk: Development')
+  const button = [...card.querySelectorAll('button')].find(each => each.textContent.trim() === 'Open in wizard')
+  await act(async () => button.click())
+  expect(started).toHaveBeenCalledExactlyOnceWith('development', { name: 'Table booking', goal: 'Guests can book a table online', folder: '/tmp/table' })
+  expect(look).not.toHaveBeenCalled()
   expect(opened).not.toHaveBeenCalled()
 })
 
@@ -223,11 +231,47 @@ it.each([
   }
   await talk(said(`${name} fits this goal.\nACTION: start ${name} | Desk test | ${goal} | | seats: {}`))
   const card = container.querySelector('.sparky-card')
-  expect(card.textContent).toContain(description)
+  expect(container.querySelector('.sparky-proposal-text').textContent).toBe(description)
   const button = [...card.querySelectorAll('button')].find(each => each.textContent.trim() === 'Open in wizard')
   await act(async () => button.click())
   expect(started).toHaveBeenCalledExactlyOnceWith(id, { name: 'Desk test', goal })
   expect(opened).not.toHaveBeenCalled()
+  expect(create).not.toHaveBeenCalled()
+})
+
+it.each([
+  ['setup', 'ACTION: start Operations Routine'],
+  ['with seats', 'ACTION: start Operations Routine | Short export | Investigate the anomaly | | seats: {"Second Builder":"Reviewer"}'],
+])('shows the actual Operations seats, review and access for a recommendation %s', async (_case, action) => {
+  const desk = readDesk(operations)
+  const create = vi.fn(async () => {})
+  window.perkos.desks.list = async () => [deskCard(desk)]
+  window.perkos.desks.get = async id => {
+    expect(id).toBe(desk.id)
+    return desk
+  }
+  window.perkos.desks.create = create
+  const request = 'I need a Desk to investigate a daily export with 12 of 20 rows, write a research memo, and draft an escalation from accepted findings in a regular folder. What Desk should I choose? Recommend the existing Desk that fits and open its setup for my review without creating anything.'
+  const falseClaims = 'This desk has a Builder, Head Reviewer, Second Builder, and Full access. It executes immediately.'
+  const reply = { id: 'recommended', role: 'assistant', at: 2, content: falseClaims + '\n' + action }
+  await talk([{ role: 'user', at: 1, content: request }, reply], undefined, { completed: reply })
+  const card = container.querySelector('.sparky-card')
+  expect(container.querySelector('[data-history]').textContent).toContain(request)
+  expect(container.querySelector('[data-completed]').textContent).toBe(desk.description)
+  expect(container.querySelector('.sparky-proposal-text').textContent).toBe(desk.description)
+  expect(card.textContent).toContain('Operations investigator · builder')
+  expect(card.textContent).toContain('Escalation writer · builder')
+  expect(card.textContent).toContain('Access: Ask first')
+  expect(card.textContent).toContain('Review: You')
+  expect(card.textContent).toContain('Folder: Choose in setup')
+  expect(card.textContent).toContain('Board: Start automatically when a builder is eligible')
+  expect(card.textContent).toContain('Optional first task: waits for you to start it.')
+  expect(container.textContent).not.toMatch(/Head Reviewer|Second Builder|Full access|executes immediately/)
+  expect(card.querySelector('button.primary')).toBeNull()
+  expect(started).not.toHaveBeenCalled()
+  await act(async () => [...card.querySelectorAll('button')].find(each => each.textContent.trim() === 'Open in wizard').click())
+  expect(started.mock.calls[0][0]).toBe(desk.id)
+  expect(started.mock.calls[0][1]).not.toHaveProperty('seats')
   expect(create).not.toHaveBeenCalled()
 })
 
