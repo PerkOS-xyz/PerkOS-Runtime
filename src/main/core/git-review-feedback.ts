@@ -30,6 +30,7 @@ export async function gitReviewPatch(task: Task): Promise<TaskDiffVersion | unde
 }
 
 export async function gitReviewLineMatches(task: Task, anchor: GitLineAnchor): Promise<boolean> {
+  // Silent: an unreadable checkout makes the anchor unavailable.
   const version = await gitReviewPatch(task).catch(() => undefined)
   if (version?.reviewPatch?.id !== anchor.patch) return false
   const file = version.files.find(file => file.path === anchor.path)

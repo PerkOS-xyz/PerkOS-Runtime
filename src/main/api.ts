@@ -2269,6 +2269,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         }
         const result = current
         if (!result) throw new Error(versions.versions.at(-1)?.reason ?? 'The task folder could not be read.')
+        // Silent: historical comparisons stay available if the current checkout cannot be read.
         const review = await gitReviewPatch(task).catch(() => undefined)
         const latest = ctx.projects.task(taskId)
         if (review !== undefined && latest !== undefined && ctx.projects.owns(latest)
