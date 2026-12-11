@@ -37,6 +37,7 @@ interface OwnerAnswer {
 
 export interface RouterStatus {
   version: number
+  handoverReceipts?: true
   at: number
   nodeId: string
   name: string

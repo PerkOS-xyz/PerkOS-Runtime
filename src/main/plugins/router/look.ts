@@ -10,6 +10,7 @@ import { projectScope, TASK } from '../../core/board'
 import { listenBoard } from '../../core/board-queue'
 import type { BoardPass, PassWrite } from '../../core/projects'
 import type {} from '../../core/roster'
+import { handoverOperationId, validHandoverCounter, type HandoverOperation } from './handover-receipt'
 
 const SETTLE_MS = 300
 const EVERY_MS = 15_000
@@ -382,11 +383,11 @@ export class RouterLook {
         if (move.to.nodeId === self && !this.ctx.router.takes) continue
         const before = byId.get(move.taskId)!
         const task = this.ctx.projects.currentBoardTask(project.id, move.taskId)
-        if (task === undefined || task.ownerNode !== before.ownerNode || task.agentId !== before.agentId
+        if (task === undefined || task.ownerNode !== before.ownerNode || task.agentId !== before.agentId || task.ownerCounter !== before.ownerCounter
           || task.status !== before.status || task.pin?.nodeId !== before.pin?.nodeId
           || task.pin?.agentId !== before.pin?.agentId || task.dispatchState !== before.dispatchState) continue
 
-        const reason = await this.handover(project.id, move, self, before)
+        const reason = await this.handover(project.id, move, self, before, undefined, statuses[move.from]?.handoverReceipts === true)
         if (reason === 'task lease is no longer expired') continue
         const fields = { projectId: project.id, taskId: task.id, taskCode: task.code }
         // The winner also appears in candidates. Keep both in the journal.
@@ -438,11 +439,10 @@ export class RouterLook {
   private async handover(projectId: string, move: {
     taskId: string; from: string; to: { nodeId: string; name: string; agentId?: string; agentName?: string }; rule: string; text: string
     silentOwner?: { name: string; at: number }
-  }, self: string, task: Task, expectedPlacementAt?: number): Promise<string | undefined> {
+  }, self: string, task: Task, expectedPlacementAt?: number, supportsReceipts = false): Promise<string | undefined> {
     const to = { ownerNode: move.to.nodeId, ownerName: move.to.name, agentId: move.to.agentId, agentName: move.to.agentName }
     const why = { rule: move.rule, text: move.text, expectedAgentId: expectedPlacementAt === undefined ? task.agentId ?? null : null,
       ...(expectedPlacementAt === undefined ? {} : { expectedPlacementAt }), deadline: Date.now() + HANDOVER_MS }
-    let timer: NodeJS.Timeout | undefined
     try {
       const expired = move.rule === EXPIRED_TASK_LEASE_RULE
       if ((move.from === self || move.silentOwner !== undefined || expired)
@@ -457,21 +457,42 @@ export class RouterLook {
         const result = this.ctx.router.reclaim(move.taskId, to, why, { nodeId: move.from, ...move.silentOwner })
         return result.moved ? undefined : result.reason
       }
-      const result = await (move.from === self
-        ? this.ctx.router.handover(move.taskId, to, why)
-        : Promise.race([
-          this.ctx.nodes.call(move.from, 'router.handover', [move.taskId, to, why], BY_ITSELF) as Promise<Awaited<ReturnType<Context['router']['handover']>>>,
-          new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), HANDOVER_MS) }),
-        ]))
-      if (move.from !== self && result === undefined) {
-        return linkedTimeout(this.ctx.nodes.list().find(node => node.id === move.from)?.name ?? move.from)
+      if (move.from === self) {
+        const result = await this.ctx.router.handover(move.taskId, to, why)
+        return result.moved ? undefined : result.reason
       }
-      if (result?.moved === true) return undefined
-      return result?.reason ?? 'The owner declined the handover.'
+      const counter = task.ownerCounter
+      const operation: HandoverOperation | undefined = supportsReceipts && task.ownerNode === move.from && validHandoverCounter(counter)
+        ? { id: handoverOperationId(projectId, move.taskId, move.from, counter, self, to), projectId, counter } : undefined
+      const ask = async (operation?: HandoverOperation) => {
+        let timer: NodeJS.Timeout | undefined
+        try {
+          return await Promise.race([
+            this.ctx.nodes.call(move.from, 'router.handover', [move.taskId, to, operation === undefined ? why : { ...why, operation }], BY_ITSELF) as
+              Promise<Awaited<ReturnType<Context['router']['handover']>>>,
+            new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), HANDOVER_MS) }),
+          ])
+        } finally {
+          clearTimeout(timer)
+        }
+      }
+      let failure = linkedTimeout(this.ctx.nodes.list().find(node => node.id === move.from)?.name ?? move.from)
+      try {
+        const result = await ask(operation)
+        if (result !== undefined) return result?.moved === true ? undefined : result?.reason ?? 'The owner declined the handover.'
+      } catch (error) {
+        failure = error instanceof Error ? error.message : String(error)
+      }
+      if (operation !== undefined && !this.disposed) {
+        const result = await ask({ ...operation, receiptOnly: true }).catch(error => {
+          this.ctx.get('log')?.error('router.look', 'look.ts handover receipt', error, { expected: true })
+          return undefined
+        })
+        if (result?.moved === true) return undefined
+      }
+      return failure
     } catch (error) {
       return error instanceof Error ? error.message : String(error)
-    } finally {
-      clearTimeout(timer)
     }
   }
 

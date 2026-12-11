@@ -17,7 +17,8 @@ import { Roster } from '../src/main/core/roster'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import * as router from '../src/main/plugins/router'
-import type { NodeView, Project } from '../src/shared/contract'
+import { linkGrants } from '../src/main/link-permission'
+import { LINK_ACTIONS, type NodeView, type Project } from '../src/shared/contract'
 import { BY_ITSELF } from '../src/shared/initiator'
 import type { LogEntry } from '../src/shared/logs'
 import { EXPIRED_TASK_LEASE_RULE, ROUTING_VERSION, TASK_LEASE, TASK_LEASE_TAKEOVER_MS, taskLease, type RouterStatus } from '../src/shared/routing'
@@ -607,7 +608,10 @@ it('journals a kept task only after two minutes and once per reason', async () =
   expect(lines('router.kept')).toMatchObject([{ taskId: waiting.id, data: { reason: 'owner can start it' } }])
 })
 
-it.each(['full computer', 'busy agent'] as const)('hands over a ready task from a %s and starts it at the destination', async blocker => {
+it.each([
+  ['full computer', true],
+  ['busy agent', false],
+] as const)('hands over a ready task from a %s and starts it at the destination', async (blocker, receipts) => {
   const owner = await computer(join(dataDir, 'owner'))
   try {
     await owner.plugin(Roster)
@@ -654,10 +658,20 @@ it.each(['full computer', 'busy agent'] as const)('hands over a ready task from 
       snapshot.projects[projectId]!.folder = true
       return snapshot
     })
+    linkGrants.set(owner.root, nodeId => nodeId === self.id ? {
+      agents: 'all', projects: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: 1, givenBy: 'Project owner',
+    } : undefined)
+    const handovers: unknown[] = []
     const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method, args, asking) => {
       expect(id).toBe(other.id)
       const api = createApi(owner, { local: false, peer: self.id, asking, pickFolder: async () => undefined, openExternal: async () => {} })
-      return api.handlers[method]!(...args)
+      const result = await api.handlers[method]!(...args)
+      if (method === 'router.status' && !receipts) return { ...(result as RouterStatus), handoverReceipts: undefined }
+      if (method === 'router.handover') {
+        handovers.push(result)
+        if (receipts && handovers.length === 1) throw new Error('Lost handover response')
+      }
+      return result
     })
     await advance(300)
     expect(call.mock.calls.filter(([, method]) => method === 'router.handover')).toEqual([])
@@ -665,11 +679,21 @@ it.each(['full computer', 'busy agent'] as const)('hands over a ready task from 
     sync(owner, ctx)
     await advance(3_000)
     const explanation = blocker === 'full computer' ? 'no free slot' : suggested.name
-    expect(call.mock.calls.filter(([, method]) => method === 'router.handover')).toEqual([
-      [other.id, 'router.handover', [waiting.id, expect.objectContaining({ ownerNode: self.id, agentId: builder.id }),
-        expect.objectContaining({ rule: 'only candidate', text: expect.stringContaining(explanation) })], BY_ITSELF],
-    ])
-    expect(owner.projects.task(waiting.id)).toMatchObject({ ownerNode: self.id, status: 'Backlog' })
+    const calls = call.mock.calls.filter(([, method]) => method === 'router.handover')
+    expect(calls[0]).toEqual([other.id, 'router.handover', [waiting.id, expect.objectContaining({ ownerNode: self.id, agentId: builder.id }),
+      expect.objectContaining({ rule: 'only candidate', text: expect.stringContaining(explanation) })], BY_ITSELF])
+    expect(handovers).toEqual(receipts ? [{ moved: true }, { moved: true }] : [{ moved: true }])
+    if (receipts) {
+      const { operation } = calls[0]![2][2] as { operation: object }
+      expect(operation).toMatchObject({ id: expect.any(String), projectId, counter: waiting.ownerCounter })
+      expect(calls[1]![2][2]).toMatchObject({ operation: { ...operation, receiptOnly: true } })
+    } else {
+      expect(calls).toHaveLength(1)
+      expect(calls[0]![2][2]).not.toHaveProperty('operation')
+    }
+    expect(owner.projects.task(waiting.id)).toMatchObject({
+      ownerNode: self.id, status: 'Backlog', ownerCounter: waiting.ownerCounter! + 1, route: { moves: 1 },
+    })
     expect(owner.projects.task(pinned.id)?.ownerNode).toBe(other.id)
     expect(owner.projects.task(started.id)?.ownerNode).toBe(other.id)
     expect(ctx.projects.task(waiting.id)?.ownerNode).toBe(other.id)

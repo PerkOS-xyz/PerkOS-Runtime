@@ -830,6 +830,7 @@ export interface Task {
       agentName?: string
       rule: string
       text: string
+      receipt?: string
     }>
   }
   /** Tasks that must be Done before this one starts. */

@@ -834,6 +834,36 @@ export class OpLog {
       ? claim.counter : nextOwnerCounter(claim?.counter)
   }
 
+  signedHandoverOwner(scope: string, taskId: string, counter: number): boolean {
+    const current = this.ownership(scope, taskId)
+    if (current?.claim.ownerNode !== this.node || current.claim.counter !== counter
+      || this.legacyTaskAssignment(scope, taskId) !== undefined) return false
+    return (this.authenticatedOperation.get(current.id) as OpRow | undefined)?.signature != null
+  }
+
+  routerHandoverReceipt(scope: string, taskId: string, receipt: string, counter: number, destination: string): boolean {
+    const rows = this.database.prepare(`SELECT id FROM ${this.historyTable} o
+      WHERE scope = ? AND entity = 'task' AND entity_id = ? AND node = ? AND field = 'route'
+      AND json_extract(value, '$.last[#-1].receipt') = ? AND ${this.accepted('o')}`)
+      .all(scope, taskId, this.node, receipt) as Array<{ id: string }>
+    const claim = (id: string | null | undefined) => {
+      const op = id ? this.authenticatedOperation.get(id) as OpRow | undefined : undefined
+      if (op?.signature == null || op.scope !== scope || op.entity !== 'task'
+        || op.entity_id !== taskId || op.field !== TASK_OWNERSHIP) return undefined
+      return { op, value: readTaskOwnership(JSON.parse(op.value)) }
+    }
+    return rows.some(({ id }) => {
+      const write = taskWrite(id)
+      const moved = claim(write?.claimId)
+      const previous = claim(moved?.op.base)
+      // A later route may preserve an older log entry. Only its original claim proves this receipt.
+      return (this.authenticatedOperation.get(id) as OpRow | undefined)?.signature != null
+        && write?.counter === nextOwnerCounter(counter) && moved?.op.node === this.node
+        && moved.value?.counter === write.counter && moved.value.ownerNode === destination
+        && previous?.value?.counter === counter && previous.value.ownerNode === this.node
+    })
+  }
+
   private taskCreator(scope: string, id: string): string | undefined {
     return (this.firstCreated.get(scope, id) as { node: string } | undefined)?.node
   }
@@ -2354,6 +2384,14 @@ export class Oplog extends Service {
 
   taskLeaseCounter(scope: string, taskId: string): number {
     return this.log.taskLeaseCounter(scope, taskId)
+  }
+
+  signedHandoverOwner(scope: string, taskId: string, counter: number): boolean {
+    return this.log.signedHandoverOwner(scope, taskId, counter)
+  }
+
+  routerHandoverReceipt(scope: string, taskId: string, receipt: string, counter: number, destination: string): boolean {
+    return this.log.routerHandoverReceipt(scope, taskId, receipt, counter, destination)
   }
 
   /** See `OpLog.taskHistory`. */
