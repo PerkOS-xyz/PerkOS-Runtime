@@ -123,6 +123,8 @@ export interface Bot {
   /** Let Runtime choose native reasoning effort for Codex builds. */
   codexAutoEffort?: boolean
   observedRuntime?: RuntimeIdentity
+  /** Positive revision of the saved agent definition. Older linked computers may omit it. */
+  profileVersion?: number
   /** Standing instructions sent as the system prompt. */
   instructions: string
   /** The most tokens the agent may use in a day, counted from midnight; none means no limit. */
@@ -307,6 +309,8 @@ export interface TaskAttempt {
   runId: string
   runNumber: number
   agentId: string
+  /** Agent definition selected for this execution, when the executing computer supplies it. */
+  agentProfileVersion?: number
 }
 
 export interface ContextTrim { window: number; budget: number; cut: Array<{ name: string; characters: number }> }
@@ -1363,7 +1367,7 @@ export interface Profile {
 }
 
 /** Fields a person sets when creating or editing a bot. */
-export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck' | 'routeClass'>
+export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck' | 'routeClass' | 'profileVersion'>
 
 /** Whether a runtime can answer now. */
 export type RuntimeState = 'unavailable' | 'needs-setup' | 'busy' | 'ready'
@@ -1400,6 +1404,8 @@ export interface BuiltinView {
     memoryGb: number
     /** How much of the memory a local model may use. */
     budgetGb: number
+    /** Snapshot from the computer's load sampler. Older nodes may omit it. */
+    freeMemory?: { gb: number; at: number }
     /** Free disk where the models are kept; absent when it could not be read. */
     freeDiskGb?: number
     /** Why no local model can run on it, when none can. */
@@ -1422,6 +1428,8 @@ export interface BuiltinModelView {
   source: string
   /** The model this variant was made from, when applicable. */
   base?: string
+  /** Format reported by the catalog filename, when recognizable. */
+  quantization?: string
   /** Seen to load and answer on the pinned engine. */
   tested: boolean
   sizeGb: number
@@ -2310,6 +2318,8 @@ export interface NodeLoadSample extends NodeDiskReading {
   tempC?: number
   tempCriticalC?: number
   memoryFreePercent: number
+  /** Unallocated physical memory. The pressure percentage may use a different measure. */
+  memoryFreeBytes?: number
   /** Aggregate Electron CPU and working-set memory. Older peers report CPU as a share of all cores. */
   app?: { cpuPercent: number; memoryBytes: number; cpuUnit?: 'percentOfOneCore' }
   work: NodeWorkLoad
@@ -2469,7 +2479,7 @@ export interface PerkosApi {
     /** Say what is in a folder typed by its path; nothing is changed. */
     look(path: string): Promise<import('./desks').DeskLook>
     /** Make a project from a desk and the person's answers. Everything is checked first; nothing is made when a check fails. */
-    create(input: { deskId: string; version?: number; release?: import('./desks').DeskRelease; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
+    create(input: { deskId: string; version?: number; release?: import('./desks').DeskRelease; orgId: string; answers: import('./desks').DeskAnswers; firstTask?: import('./desk-wizard').DeskFirstTask }): Promise<{ project: Project; agents: Bot[]; firstTask?: Task }>
   }
   listeners: {
     list(projectId: string): Promise<Listener[]>
@@ -2640,7 +2650,7 @@ export interface PerkosApi {
     moveWaitingBuild(taskId: string, ownerNode: string, agentId: string): Promise<void>
     list(projectId: string): Promise<Task[]>
     snapshot(projectId: string): Promise<BoardSnapshot>
-    create(draft: TaskDraft): Promise<Task>
+    create(draft: TaskDraft, requestId?: string): Promise<Task>
     confirmSplit(id: string, attemptId: string, revision: string): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
     remove(id: string, freeWaiters?: boolean): Promise<void>
@@ -2682,8 +2692,9 @@ export interface PerkosApi {
   home: {
     retrySparky(chatId: string, requestId: string): Promise<void>
     retryProject(proposalId: string, projectId: string): Promise<void>
+    stageDeskConfirmation(input: Parameters<PerkosApi['desks']['create']>[0]): Promise<void>
     send(text: string, spokenProposalId?: string): Promise<{ turnId: string }>
-    decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
+    decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void | import('./desk-wizard').DeskSetupOutcome>
     summary(): Promise<HomeSummary>
     workload(projectId?: string): Promise<HomeWorkload>
   }

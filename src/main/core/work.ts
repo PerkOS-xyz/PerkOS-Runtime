@@ -5853,6 +5853,7 @@ export class Work extends Service {
     if (agent === undefined || (!summaryOnly && agent.role.trim().toLowerCase() !== 'reviewer')) throw new Error('Reviewer unavailable.')
     if (!supportsReview(agent.runtime)) throw new Error(`${agent.runtime} cannot guarantee a review without commands or writes.`)
     const journalRun = new RunJournal(this.ctx, 'review', { ...subject, agentId })
+    journalRun.agentProfileVersion = agent.profileVersion
     journalRun.runtime = agent.runtime
     journalRun.watch(stop)
     const deadline = new AbortController()
@@ -7802,18 +7803,18 @@ export class Work extends Service {
     let orderTimer: NodeJS.Timeout | undefined
     const previous = task?.connectionRetry === undefined ? undefined : task.attempt
     const runNumber = previous?.runNumber ?? (task?.attempt?.runNumber ?? 0) + 1
-    const attempt = review === undefined && task !== undefined ? {
+    const pendingAttempt = review === undefined && task !== undefined ? {
       runNumber,
       attemptId: previous?.attemptId ?? `${task.id}:${runNumber}`,
       runId: randomUUID(),
       agentId,
     } : review?.attempt
     const subject = review === undefined
-      ? { ...taskJournal(task), attemptId: attempt?.attemptId, runId: attempt?.runId, agentId }
+      ? { ...taskJournal(task), attemptId: pendingAttempt?.attemptId, runId: pendingAttempt?.runId, agentId }
       : reviewJournal(review, task)
     const logFields = { ...subject, by: run.by }
-    run.state.attemptId = attempt?.attemptId
-    run.state.runId = attempt?.runId
+    run.state.attemptId = pendingAttempt?.attemptId
+    run.state.runId = pendingAttempt?.runId
     const runStarted = performance.now()
     const readySince = run.wait?.readySince ?? Date.now()
     const queuedMs = Math.max(0, Date.now() - readySince)
@@ -7826,8 +7827,8 @@ export class Work extends Service {
     const start = async (): Promise<void> => {
       run.state.state = 'working'
       this.refreshKeepAwake?.()
-      if (review === undefined && task && attempt && isBorrowedSeat(agentId)) {
-        await this.runBorrowed(task, run, task.attempt ?? attempt)
+      if (review === undefined && task && pendingAttempt && isBorrowedSeat(agentId)) {
+        await this.runBorrowed(task, run, task.attempt ?? pendingAttempt)
         return
       }
       let buildFolder: BuildFolder | undefined
@@ -7838,6 +7839,12 @@ export class Work extends Service {
           this.recordQueuedBuild(this.ctx.projects.task(task.id)!, run.by)
         }
       }
+      const bot = review === undefined ? this.ctx.bots.get(agentId) : undefined
+      const agent = bot === undefined ? undefined : { ...bot }
+      const agentProfileVersion = agent?.profileVersion
+      const attempt = pendingAttempt === undefined || agentProfileVersion === undefined ? pendingAttempt
+        : { ...pendingAttempt, agentProfileVersion }
+      journalRun.agentProfileVersion = agentProfileVersion
       began = true
       if (review === undefined) journalRun.watch(run.controller.signal)
       run.started = { name: task?.name ?? run.state.taskLabel ?? run.state.taskId, at: Date.now() }
@@ -7893,8 +7900,6 @@ export class Work extends Service {
         await this.inTaskStep(review.taskId, 'review', () => this.runReview(run, review))
         return
       }
-      const bot = this.ctx.bots.get(agentId)
-      const agent = bot === undefined ? undefined : { ...bot }
       journalRun.runtime = agent?.runtime ?? 'unknown'
       const picked: PickedRuntime | undefined = agent === undefined ? undefined : await this.ctx.chats.pick(agent).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
       if (this.gone() || run.lostOwnership || run.restart !== undefined) return
@@ -7915,7 +7920,7 @@ export class Work extends Service {
       }
       journalRun.runtime = runtime ?? 'unknown'
       journalRun.identity = identity
-      this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime: journalRun.runtime, ...journalIdentity(identity, runtime, true), ...(ready?.effortOverride ? { effortPolicy: 'automatic', effortReason: ready.effortOverride === 'medium' ? 'small-documentation-task' : 'standard-build' } : {}), queuedMs, readySince, heldBy: run.wait?.heldBy ?? null } })
+      this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime: journalRun.runtime, ...journalIdentity(identity, runtime, true), ...(agentProfileVersion === undefined ? {} : { agentProfileVersion }), ...(ready?.effortOverride ? { effortPolicy: 'automatic', effortReason: ready.effortOverride === 'medium' ? 'small-documentation-task' : 'standard-build' } : {}), queuedMs, readySince, heldBy: run.wait?.heldBy ?? null } })
       if (agent !== undefined && picked !== undefined && attempt !== undefined && buildFolder !== undefined) {
         const prepared = buildFolder
         await this.inTaskStep(run.state.taskId, 'build', () =>
@@ -7946,7 +7951,7 @@ export class Work extends Service {
       }
       if (waiting !== undefined) {
         const current = this.ctx.projects.task(run.state.taskId)
-        if (current !== undefined && current.attempt?.runId === attempt?.runId
+        if (current !== undefined && current.attempt?.runId === pendingAttempt?.runId
             && (current.waitNotice === waiting || current.waitNotice === working) && this.ctx.projects.owns(current)) {
           this.ctx.projects.record(current.id, { waitNotice: null })
         }
@@ -9246,7 +9251,10 @@ export class Work extends Service {
     const subjectId = taskId ?? workspace?.taskId
     const journalRun = buildRun ?? new RunJournal(this.ctx, kind === 'planning' ? 'coordinator' : kind, { ...taskJournal(subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)), agentId: agent.id })
     journalRun.runtime = agent.runtime
-    if (buildRun === undefined) journalRun.watch(signal)
+    if (buildRun === undefined) {
+      journalRun.agentProfileVersion = agent.profileVersion
+      journalRun.watch(signal)
+    }
     let failed = true
     try {
       const answerIn = () => this.askRuntime(agent, prompt, signal, journalRun, onText, workspace, onActivity, onIdentity, context, subjectId, pickedRuntime, onCommand, onProofIssue, kind === 'planning', seatTools, undefined, deadline, protectedKnowledge)

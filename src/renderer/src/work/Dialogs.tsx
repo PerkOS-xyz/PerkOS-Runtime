@@ -10,9 +10,9 @@ import { useMergeTurnClock } from './MergeApproval'
 import { ManualMerge } from './ManualMerge'
 import { diffRowLines } from '../../../shared/diff-lines'
 import { TaskFiles, type FileJump } from './TaskFiles'
-import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useState } from 'react'
+import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
-import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
+import type { Project, Task, TaskDiff, TaskConflict, TaskDraft, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
 import { folderDeliveryApprovalRevision, reviewDeliveryLabel, reviewDeliveryRevision, editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
 import { BLOCKED_PROOF_NOTICE, isMergeTurnWaiting, MERGE_RUNNING, MERGE_TURN_WAITING, repairsToday } from '../../../shared/review-exits'
@@ -488,12 +488,18 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     const text = typeof value === 'string' ? value : JSON.stringify(value)
     return text.length > 140 ? `${text.slice(0, 140)}…` : text
   }
+  const creationRequest = useRef<string | undefined>(undefined)
+  const create = (draft: TaskDraft): Promise<Task> => {
+    // getRandomValues is available even when the paired web client uses plain HTTP.
+    creationRequest.current ??= Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+    return window.perkos.tasks.create(draft, creationRequest.current)
+  }
   const save = (): void => {
     setError(undefined)
     const resolved = locked ? [] : commitParents()
     if (resolved === undefined) return
     const patch = locked ? { priority } : { ...fields, parents: resolved, ...outsideWaitPatch }
-    const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...fields, parents: resolved }) : window.perkos.tasks.update(task.id, patch)
+    const saving = task === undefined ? create({ projectId, ...fields, parents: resolved }) : window.perkos.tasks.update(task.id, patch)
     saving.then(onClose, (failure: unknown) => setError(reason(failure)))
   }
   /** Save what the dialog shows, then hand the task to its agent. */
@@ -503,7 +509,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     if (resolved === undefined) return
     const blocked = (waitingFor([{ id: '', name, status: column, parents: resolved, deletedParents: task?.deletedParents, outsideWaits }, ...tasks]).get('') ?? []).length > 0
     const startFields = { ...fields, parents: resolved, ...outsideWaitPatch, status: blocked ? 'Backlog' as const : column }
-    const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...startFields }) : window.perkos.tasks.update(task.id, startFields)
+    const saving = task === undefined ? create({ projectId, ...startFields }) : window.perkos.tasks.update(task.id, startFields)
     saving.then(saved => blocked ? undefined : window.perkos.tasks.start(saved.id)).then(onClose, (failure: unknown) => setError(reason(failure)))
   }
   const act = (action: Promise<unknown>): void => {
@@ -616,6 +622,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               <h3 id="task-actions-label">Actions</h3>
               {summary?.checks !== undefined && <p className="task-summary-checks">{summary.checks}</p>}
               {task?.observedRuntime?.effort && <p className="task-summary-line">Build reasoning effort: {task.observedRuntime.effort}</p>}
+              {task?.attempt?.agentProfileVersion !== undefined && <p className="task-summary-line">Build agent profile v{task.attempt.agentProfileVersion}</p>}
               {summary?.missingCaptures !== undefined && <p className="task-summary-checks">{summary.missingCaptures}</p>}
               {canApprove && note === undefined && shipping && <p className="task-dialog-shipping">Committing, pushing and opening the pull request…</p>}
               {merging !== undefined && note === undefined && (manualHandoff && task !== undefined
