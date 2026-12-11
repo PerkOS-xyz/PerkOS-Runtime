@@ -1,4 +1,3 @@
-import { DESK_SETUP_PROPOSAL_PREFIX } from '../shared/desk-wizard'
 import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
 import { sparkyChatId } from '../shared/chats'
 import { REVIEW_LIMIT } from '../shared/review-limit'
@@ -18,6 +17,7 @@ import { mediaSettings, readTaskMedia, saveMediaSettings } from './core/project-
 import { scopePath } from './core/task-scope'
 import type { DeskAction } from '../shared/sparky-status'
 import { deskFromProject } from '../shared/desk-export'
+import { DESK_SETUP_PROPOSAL_PREFIX } from '../shared/desk-wizard'
 import { answerFor, checkAnswers, serializeDeskForPublish } from '../shared/desks'
 import { canRetryOwnerMerge } from '../shared/merges'
 import { modelRouteClass } from '../shared/model-choice'
