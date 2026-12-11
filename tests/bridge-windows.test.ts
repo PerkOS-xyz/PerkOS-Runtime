@@ -504,6 +504,19 @@ it('limits saved Review check receipts through IPC to registered desktop main fr
   }
 })
 
+it('reads a saved Review diff only from registered desktop main frames', async () => {
+  const { second } = setup(true)
+  const method = 'tasks.reviewCriterionDiff'
+  const local = handlers.get('perkos:' + method)!
+  const linked = handlers.get('perkos:nodes.call')!
+  const ref = ['task', 'project', {}]
+  for (const [call, args] of [[local, ref], [linked, ['saved-computer', method, ref]]] as const) {
+    await expect(call(makeWindow().event, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(call({ ...second.event, senderFrame: {} }, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(call(second.event, ...args)).rejects.toThrow('saved diff is unavailable')
+  }
+})
+
 it('limits Kernel execution commands to registered desktop main frames', async () => {
   const { second } = setup(true)
   const calls = {

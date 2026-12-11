@@ -4,6 +4,8 @@ import { reviewDeliveryRevision } from './review'
 
 export const REVIEW_CRITERION_CAPTURE = 'tasks.reviewCriterionCapture'
 export const REVIEW_CRITERION_CHECK = 'tasks.reviewCriterionCheck'
+export const REVIEW_CRITERION_DIFF = 'tasks.reviewCriterionDiff'
+export const REVIEW_DIFF_MAX_BYTES = 200_000
 export const LINK_REVIEW_CRITERION_EVIDENCE = 'tasks.linkReviewCriterionEvidence'
 export const REVIEW_EVIDENCE_HISTORY = 5
 export const REVIEW_EVIDENCE_LIMIT = 10
@@ -21,6 +23,7 @@ export interface ReviewCriterionEvidenceLink {
   artifact: ReviewArtifact
   captureComputer?: string
   checkComputer?: string
+  savedDiff?: SavedReviewDiff
 }
 
 export interface ReviewCriterionEvidence {
@@ -84,6 +87,40 @@ export function readReviewCheckReceipt(value: unknown): ReviewCheckReceipt | und
     || !Number.isSafeInteger(finishedAt) || finishedAt <= 0 || finishedAt > 8.64e15
     || (durationMs !== undefined && (!Number.isSafeInteger(durationMs) || durationMs < 0))) return undefined
   return { status, finishedAt, ...(durationMs === undefined ? {} : { durationMs }) }
+}
+
+export interface SavedReviewDiff {
+  computer: string
+  sha256: string
+  size: number
+  oldPath?: string
+}
+
+export interface ReviewDiffRef extends ReviewCaptureRef {
+  path: string
+  contentSha256: string
+  size: number
+}
+
+function validDiffSize(size: unknown): size is number {
+  return typeof size === 'number' && Number.isSafeInteger(size) && size > 0 && size <= REVIEW_DIFF_MAX_BYTES
+}
+
+export function readSavedReviewDiffMetadata(value: unknown): SavedReviewDiff | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const { computer, sha256: hash, size, oldPath } = value as Partial<SavedReviewDiff>
+  if (typeof computer !== 'string' || computer.trim() !== computer || !computer || computer.length > 128
+    || typeof hash !== 'string' || !sha256.test(hash) || !validDiffSize(size)
+    || (oldPath !== undefined && !isDeliveryPath(oldPath))) return undefined
+  return { computer, sha256: hash, size, ...(oldPath === undefined ? {} : { oldPath }) }
+}
+
+export function readReviewDiffRef(value: unknown): ReviewDiffRef | undefined {
+  const criterion = readReviewCaptureRef(value)
+  if (criterion === undefined) return undefined
+  const { path, contentSha256, size } = value as Partial<ReviewDiffRef>
+  if (!isDeliveryPath(path) || typeof contentSha256 !== 'string' || !sha256.test(contentSha256) || !validDiffSize(size)) return undefined
+  return { ...criterion, path, contentSha256, size }
 }
 
 export function readReviewArtifact(value: unknown): ReviewArtifact | undefined {

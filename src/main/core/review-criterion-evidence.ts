@@ -109,11 +109,12 @@ export async function reviewCheckStates(ctx: Context, task: Task): Promise<Array
   })
 }
 
-export async function verifiedReviewArtifact(ctx: Context, task: Task, artifact: ReviewArtifact): Promise<string | undefined> {
+export async function verifiedReviewArtifact(ctx: Context, task: Task, artifact: ReviewArtifact) {
   if (artifact.kind === 'diff') {
     const diff = await gitReviewPatch(task)
-    if (diff?.reviewPatch?.id === artifact.sha256 && diff.files.some(file => file.path === artifact.path && file.diff !== '')) return artifact.path
-    return undefined
+    if (diff?.reviewPatch?.id !== artifact.sha256) return undefined
+    const file = diff.files.find(file => file.path === artifact.path && file.diff !== '')
+    return file === undefined ? undefined : { label: artifact.path, file }
   }
   const attempt = task.attempt
   const proof = artifactProof(task, artifact)
@@ -124,11 +125,11 @@ export async function verifiedReviewArtifact(ctx: Context, task: Task, artifact:
   if (artifact.kind === 'capture') {
     if (proof.capture?.computer !== owner) return undefined
     await readVerifiedCapture(ctx.db.dataDir, artifact.sha256)
-    return proof.label
+    return { label: proof.label }
   }
   const journal = await ctx.get('log')?.query({
     eventPrefix: 'check.finished', projectId: task.projectId, taskId: task.id, attemptId: attempt.attemptId, limit: 200,
   })
   if (!journal?.entries.some(entry => entry.runId === attempt.runId && recordedReceipt(entry, proof, owner))) return undefined
-  return `${proof.label} (${proof.status})`
+  return { label: `${proof.label} (${proof.status})` }
 }
