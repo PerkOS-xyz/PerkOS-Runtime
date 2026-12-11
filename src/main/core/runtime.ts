@@ -61,6 +61,12 @@ export interface RuntimeChatRequest {
   }
 }
 
+export interface LocalEngineSlot {
+  apiKey: string
+  signal: AbortSignal
+  release(): void
+}
+
 /**
  * An OpenAI-compatible endpoint the agent engine can run a model on, with
  * tools. Runtimes that serve the engine return one per turn.
@@ -74,6 +80,8 @@ export interface EngineRoute {
   baseURL: string
   /** Sent as a bearer token; never written to disk or to the environment. */
   apiKey: string
+  /** Acquire one slot on this generation of the local model. */
+  reserveSlot?(): LocalEngineSlot
   model: string
   contextWindow: number
   maxTokens: number

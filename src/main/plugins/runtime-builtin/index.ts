@@ -369,7 +369,9 @@ class BuiltinRuntime implements BotRuntime {
     const server = await this.engine.start(model, { replaceModel })
     this.onChange()
     // The engine reports one slot's window, not the shared KV pool.
-    return { id: this.id, routeClass: this.routeClass, label: model.label, baseURL: server.baseURL, apiKey: server.apiKey, model: model.id, contextWindow: server.context, maxTokens: 8192 }
+    return { id: this.id, routeClass: this.routeClass, label: model.label, baseURL: server.baseURL, apiKey: server.apiKey,
+      model: model.id, contextWindow: server.context, maxTokens: 8192,
+      ...(replaceModel ? {} : { reserveSlot: () => this.engine.reserve(server) }) }
   }
 
   async inspectImage(requested: string, png: Uint8Array, prompt: string, signal: AbortSignal): Promise<string> {

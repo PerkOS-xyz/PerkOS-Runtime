@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
-import type { EngineRoute } from './core/runtime'
+import type { EngineRoute, LocalEngineSlot } from './core/runtime'
 import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation, type LocalInferenceReservationUsage, type LocalInferenceReservedConnection } from '../shared/contract'
 import { inferenceInput, type InferencePath } from './inference-input'
 import { observeInferenceTokens } from './inference-tokens'
@@ -24,6 +24,7 @@ interface Session {
 }
 
 interface Reservation extends LocalInferenceReservation {
+  engine?: { route: EngineRoute; slot: LocalEngineSlot }
   digest: Buffer
   usage: LocalInferenceReservationUsage
   controller: AbortController
@@ -154,6 +155,7 @@ export class LocalInference {
     const [{ origin }, selected] = await Promise.all([session.ready, this.selected()])
     const { model } = selected
     this.requireReservable(session)
+    let engine: Reservation['engine']
     if (selected.reservationRoute !== undefined) {
       const route = await selected.reservationRoute()
       const base = localModelEndpoint(route, model)
@@ -161,6 +163,7 @@ export class LocalInference {
       if (!available) throw new Error('The local model has no available slots. Try again when a request finishes.')
       if ((await this.selected()).model !== model) throw new Error('The selected model changed. Try again.')
       this.requireReservable(session)
+      if (route.reserveSlot !== undefined) engine = { route, slot: route.reserveSlot() }
     }
     const id = randomUUID()
     const key = randomBytes(32).toString('base64url')
@@ -168,11 +171,14 @@ export class LocalInference {
     const usage: LocalInferenceReservationUsage = { id, model: model.slice(0, MAX_RECEIPT_MODEL_LENGTH), state: 'active', admitted: 0, completed: 0, failed: 0, cancelled: 0,
       upstreamRequests: 0, upstreamElapsedMs: 0, tokenUsage: { counted: 0, unreported: 0, input: 0, output: 0 } }
     const reservation = {
-      id, model, usage, digest: credentialDigest(key), requestsLeft: requests, expiresAt: Date.now() + durationMs,
+      id, model, usage, engine, digest: credentialDigest(key), requestsLeft: requests, expiresAt: Date.now() + durationMs,
       controller: new AbortController(),
       timer: setTimeout(() => this.endReservation(session, id), durationMs).unref(),
     }
     session.reservation = reservation
+    engine?.slot.signal.addEventListener('abort', () => {
+      if (session.reservation?.engine === engine) this.endReservation(session, id)
+    }, { once: true })
     this.latestUsage = usage
     this.recordUsage(usage)
     return { origin, key, ...reservationView(reservation) }
@@ -207,6 +213,7 @@ export class LocalInference {
     reservation.usage.state = 'ended'
     this.recordUsage(reservation.usage)
     reservation.controller.abort()
+    reservation.engine?.slot.release()
   }
 
   async test(protocol: LocalInferenceProtocol): Promise<string> {
@@ -312,10 +319,11 @@ export class LocalInference {
       signal.throwIfAborted()
       const reservedRoute = reserved === undefined ? undefined : selected.reservationRoute
       waitingForSlot = reservedRoute !== undefined
-      const route = await (reservedRoute ?? selected.route)()
+      const route = reserved?.engine?.route ?? await (reservedRoute ?? selected.route)()
+      const apiKey = reserved?.engine?.slot.apiKey ?? route.apiKey
       signal.throwIfAborted()
       const base = localModelEndpoint(route, selected.model)
-      if (waitingForSlot && !await hasFreeSlot(base, route.apiKey, signal)) {
+      if (waitingForSlot && !await hasFreeSlot(base, apiKey, signal)) {
         return reject(response, path, 429, 'The local model has no available slots. Try again when a request finishes.')
       }
       signal.throwIfAborted()
@@ -328,7 +336,7 @@ export class LocalInference {
       }
       const upstream = await fetch(new URL(path, base), {
         method: 'POST', redirect: 'error', signal,
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${route.apiKey}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify(input),
       })
       if (!upstream.ok || upstream.body === null) {
@@ -369,6 +377,11 @@ export class LocalInference {
         } else if (!deadline.aborted && (disconnected.signal.aborted || session.controller.signal.aborted || reserved?.controller.signal.aborted)) usage.cancelled++
         else usage.failed++
         this.recordUsage(usage)
+      }
+      if (reserved?.requestsLeft === 0 && reserved.engine !== undefined) {
+        const { slot } = reserved.engine
+        reserved.engine = undefined
+        slot.release()
       }
       if (!models) session.busy = false
     }
