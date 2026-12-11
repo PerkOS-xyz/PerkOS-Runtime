@@ -25,6 +25,7 @@ import { lastRunModel } from '../../shared/model'
 import { modelRouteClass } from '../../shared/model-choice'
 import type { PrivacyNote } from '../../shared/knowledge-privacy'
 import { fittedSources, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
+import { sparkyChatProject } from '../../shared/chats'
 import type { KnowledgeEvidenceSource } from '../../shared/knowledge-evidence'
 import { readJson, writeJson } from './store'
 
@@ -93,7 +94,8 @@ export interface ChatThread {
   allow?: () => string[] | undefined
 }
 
-type ChatBrief = string | { text: string; required: string; extra?: ContextPart[]; spans?: KnowledgeSourceSpan[] }
+type ChatContextPart = ContextPart & { spans?: KnowledgeSourceSpan[] }
+type ChatBrief = string | { text: string; required: string; extra?: ChatContextPart[]; spans?: KnowledgeSourceSpan[] }
 
 type ChatKnowledge = {
   canRead?: (note: PrivacyNote) => boolean
@@ -141,28 +143,39 @@ export function appendChatKnowledge(brief: ChatBrief, knowledge: string, spans: 
   }))] }
 }
 
-function briefParts(brief: ChatBrief): Array<ContextPart & { spans?: KnowledgeSourceSpan[] }> {
-  const text = typeof brief === 'string' ? brief : brief.text
-  const spans = typeof brief === 'string' ? [] : brief.spans ?? []
+export function chatContextParts(text: string, spans: KnowledgeSourceSpan[] = []): ChatContextPart[] {
   let last = 0
+  return contextBriefs(text).map(part => {
+    const start = text.indexOf(part, last)
+    last = start + part.length
+    const knowledge = /knowledge notes/.test(part)
+    return {
+      name: knowledge ? 'Knowledge' : 'Briefs', priority: knowledge ? 4 : 3, text: part,
+      spans: spans.filter(span => span.start < last && span.end > start)
+        .map(span => ({ ...span, start: Math.max(span.start, start) - start, end: Math.min(span.end, last) - start })),
+    }
+  })
+}
+
+function briefParts(brief: ChatBrief): ChatContextPart[] {
+  const value: Exclude<ChatBrief, string> = typeof brief === 'string' ? { text: brief, required: '' } : brief
   return [
-    ...contextBriefs(text).map(part => {
-      const start = text.indexOf(part, last)
-      last = start + part.length
-      return {
-        name: /knowledge notes/.test(part) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(part) ? 4 : 3, text: part,
-        spans: spans.filter(span => span.start >= start && span.end <= last)
-          .map(span => ({ ...span, start: span.start - start, end: span.end - start })),
-      }
-    }),
-    ...(typeof brief === 'string' ? [] : brief.extra ?? []),
-    { name: 'Open tasks', priority: 0, required: true, text: typeof brief === 'string' ? '' : brief.required },
+    ...chatContextParts(value.text, value.spans),
+    ...(value.extra ?? []),
+    { name: 'Open tasks', priority: 0, required: true, text: value.required },
   ]
 }
 
 function chatReceipt(thread: ChatThread, briefs: ReturnType<typeof briefParts>, fitted: string[], route: RouteClass | undefined, folder?: string): ChatSourceReceipt | undefined {
   if (thread.internal || thread.coordinatorKnowledge) return
-  const sources = briefs.flatMap(({ text, spans }, index) => spans?.length ? fittedSources(text, fitted[index + 1]!, spans) : [])
+  // A rule or lesson can cross paragraph boundaries. Every fragment has to survive fitting.
+  const complete = new Map<KnowledgeSource, boolean>()
+  briefs.forEach(({ text, spans }, index) => {
+    if (!spans?.length) return
+    const kept = new Set(fittedSources(text, fitted[index + 1]!, spans))
+    for (const { source } of spans) complete.set(source, complete.get(source) !== false && kept.has(source))
+  })
+  const sources = [...complete].flatMap(([source, keep]) => keep ? [source] : [])
   if (sources.length) return { route, projectId: thread.projectId, projectOnly: thread.projectOnlyKnowledge, ...(folder ? { folder: true } : {}), sources }
 }
 
@@ -398,10 +411,11 @@ export class Chats extends Service {
     const history = this.storedHistory(chatId)
     const index = history.findIndex(previous => previous.id === message.id)
     if (index === -1) throw new Error('That proposal is no longer available. Ask Sparky again.')
-    const { knowledgePolicy, restoredKnowledge, privacyNotice } = history[index]!
+    const { knowledgePolicy, restoredKnowledge, privacyNotice, knowledgeReceipt } = history[index]!
     const visible = privacyNotice === undefined ? message : { ...message, privacyNotice }
     history[index] = {
       ...visible,
+      ...(knowledgeReceipt === undefined ? {} : { knowledgeReceipt }),
       ...(knowledgePolicy === undefined ? {} : { knowledgePolicy }),
       ...(restoredKnowledge === undefined ? {} : { restoredKnowledge }),
     }
@@ -430,10 +444,12 @@ export class Chats extends Service {
     const knowledge = this.ctx.get('knowledge')
     if (!knowledge) return {}
     const requested = new Set(ids)
+    const sparkyProject = sparkyChatProject(chatId)
     const scopes = new Map<string, KnowledgeNote[]>()
     const receipts: Array<[string, KnowledgeEvidenceSource[]]> = []
     for (const message of this.storedHistory(chatId)) {
       if (message.role !== 'assistant' || message.id === undefined || !requested.has(message.id) || !message.knowledgeReceipt) continue
+      if (sparkyProject !== undefined && message.knowledgeReceipt.projectId !== sparkyProject) continue
       const evidence = knowledge.chatSources(message.knowledgeReceipt, scopes)
       if (evidence.length) receipts.push([message.id, evidence])
     }

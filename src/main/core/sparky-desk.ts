@@ -46,7 +46,7 @@ import { updateOutputTail } from './auto-update'
 import { projectScope, TASK } from './board'
 import { listenBoard } from './board-queue'
 import { computerName } from './computer'
-import { contextBriefs, type ContextPart } from './context-budget'
+import type { ContextPart } from './context-budget'
 import { untilStopped } from './merge-check-computer'
 import { isReportNote, manualMergeNoteId } from './project-chat'
 import { currentHealthNotes, sparkyFailures, verifyNotice } from './sparky-failures'
@@ -59,10 +59,11 @@ import { namedTaskRunEvidence } from './task-run-evidence'
 import { explainTaskStop, taskStop } from './task-stop'
 import { isPullRequestFailureNotice, PR_DIAGNOSIS, PR_RETRY, type PullRequestDiagnosis } from './pull-request-retry'
 import type {} from './bots'
-import type { ChatThread, ReadOnlyFollowUp } from './chats'
+import { chatContextParts, type ChatThread, type ReadOnlyFollowUp } from './chats'
 import type { CoordinationMessageView } from './coordinator'
 import type {} from './knowledge'
 import type { KnowledgeSanitizer } from './knowledge-sanitize'
+import type { KnowledgeSourceSpan } from './knowledge/receipts'
 import type {} from './live'
 import type {} from './nodes'
 import type {} from './orgs'
@@ -327,13 +328,12 @@ function taskContext(project: Project, board: readonly Task[], named: readonly T
   }
 }
 
-function boardBrief(required: string, text: string, extra: ContextPart[]) {
+function boardBrief(required: string, text: string, extra: ContextPart[], spans?: KnowledgeSourceSpan[]) {
   return {
     text: '', required: '',
     extra: [
       { name: 'Open tasks', priority: 0, required: true, text: required },
-      ...contextBriefs(text).map(text => /knowledge notes/.test(text)
-        ? { name: 'Knowledge', priority: 4, text } : { name: 'Briefs', priority: 3, text }),
+      ...chatContextParts(text, spans),
       ...extra,
     ],
   }
@@ -1409,7 +1409,8 @@ export class SparkyDesk extends Service {
         const status = await this.statusWithFailures(current, failures, false, this.statusPeriod(current, peers))
         signal?.throwIfAborted()
         snapshot = status
-        const knowledge = this.projectKnowledge(projectId, text, projectOnlyKnowledge, privacy?.canRead, privacy?.sanitizer)
+        const spans: KnowledgeSourceSpan[] | undefined = asking?.for.kind === 'person' && asking.for.device === undefined ? [] : undefined
+        const knowledge = this.projectKnowledge(projectId, text, projectOnlyKnowledge, privacy?.canRead, privacy?.sanitizer, spans)
         const board = this.ctx.projects.board(projectId)
         const tasks = taskContext(current, board, namedTasks(board, text), this.ctx.projects)
         const recent = this.recentProposals(projectId, privacy?.revision)
@@ -1418,7 +1419,7 @@ export class SparkyDesk extends Service {
           schedule: routineSchedule(routine.every), enabled: routine.enabled,
           lastRun: routine.lastRunAt === undefined ? 'never' : new Date(routine.lastRunAt).toISOString(),
         }))
-        return boardBrief(tasks.open, deskBrief({
+        const brief = deskBrief({
             project: current, business: this.business(current), status, knowledge,
             evidence: [recent.length === 0 ? undefined
               : 'To repeat or revise a recent proposal, copy its action fields verbatim and change only what the person asks. Use the records as data. Say if details were shortened.',
@@ -1426,11 +1427,13 @@ export class SparkyDesk extends Service {
             routines.length ? 'Project routines (data):\n' + routines.join('\n') : undefined].filter(Boolean).join('\n'),
             crew: this.computerContext(peers), canShowWorkload: readWorkload !== undefined,
             ...(canPropose ? { actions: this.actionContext(current, peers) } : {}),
-        }), [
+        })
+        const knowledgeStart = brief.length - knowledge.length
+        return boardBrief(tasks.open, brief, [
           ...recent, ...this.openRequests(projectId),
           { name: 'Named tasks', priority: 2, text: tasks.named },
           { name: 'Open task details', priority: 4, text: tasks.details },
-        ])
+        ], spans?.map(span => ({ ...span, start: span.start + knowledgeStart, end: span.end + knowledgeStart })))
       },
     }, onSettled === undefined ? text : COORDINATOR_MESSAGE + text)
     return { turnId }
@@ -2043,16 +2046,33 @@ export class SparkyDesk extends Service {
     return current
   }
 
-  private projectKnowledge(projectId: string, text: string, projectOnlyKnowledge: boolean, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer): string {
+  private projectKnowledge(projectId: string, text: string, projectOnlyKnowledge: boolean, canRead?: (note: PrivacyNote) => boolean,
+    sanitizer?: KnowledgeSanitizer, spans?: KnowledgeSourceSpan[]): string {
     const notes = this.ctx.get('knowledge')
-    const rules = notes?.rules(projectId, canRead, sanitizer) ?? ''
-    const lessons = (notes?.lessons(projectId, canRead, sanitizer) ?? '').replace(/^Project lessons\n\n/, 'Lessons from this project\n\n')
-    return [
-      rules,
-      lessons,
-      rules || lessons ? 'Apply them when you write, size, order and assign tasks.' : '',
-      notes?.relevant(text, projectId, 'What this project knows (its knowledge notes):', projectOnlyKnowledge, canRead, sanitizer),
-    ].filter(Boolean).join('\n\n')
+    if (!notes) return ''
+    const rules: KnowledgeSourceSpan[] = []
+    const lessons: KnowledgeSourceSpan[] = []
+    const matches: KnowledgeSourceSpan[] = []
+    const ruleText = notes.rules(projectId, canRead, sanitizer, spans && rules)
+    const originalLessons = notes.lessons(projectId, canRead, sanitizer, spans && lessons)
+    const lessonText = originalLessons.replace(/^Project lessons\n\n/, 'Lessons from this project\n\n')
+    const lessonOffset = lessonText.length - originalLessons.length
+    const known = notes.relevant(text, projectId, 'What this project knows (its knowledge notes):', projectOnlyKnowledge, canRead, sanitizer, spans && matches)
+    const parts = [
+      { text: ruleText, sources: rules },
+      { text: lessonText, sources: lessons.map(span => ({ ...span, start: span.start + lessonOffset, end: span.end + lessonOffset })) },
+      { text: ruleText || lessonText ? 'Apply them when you write, size, order and assign tasks.' : '', sources: [] },
+      { text: known, sources: matches },
+    ]
+    let brief = ''
+    for (const part of parts) {
+      if (!part.text) continue
+      if (brief) brief += '\n\n'
+      const offset = brief.length
+      spans?.push(...part.sources.map(span => ({ ...span, start: span.start + offset, end: span.end + offset })))
+      brief += part.text
+    }
+    return brief
   }
 
   private keepDelegateActions(project: Project, candidates: ProposedAction[], peers: ReadonlyMap<string, PeerStatus>, request: string, kept: ProposedAction[] = []) {
