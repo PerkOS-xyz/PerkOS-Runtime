@@ -95,10 +95,11 @@ export interface LinkedDeskOfferDecisionReceipt {
   seatId: string
   decision: LinkedDeskOfferDecision
   decidedAt: number
+  followUp?: { taskId: string; taskCode?: string }
 }
 
 export type LinkedDeskOfferResult = { id: string; status: 'pending' | 'unavailable' }
-  | { id: string; status: 'decided'; receipt: LinkedDeskOfferDecisionReceipt }
+  | { id: string; status: 'decided'; receipt: Omit<LinkedDeskOfferDecisionReceipt, 'followUp'> }
 
 export interface DeskHandoffView {
   attempt?: { runId: string; runNumber: number }

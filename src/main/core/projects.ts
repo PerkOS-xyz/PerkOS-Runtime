@@ -2252,11 +2252,16 @@ export class Projects extends Service {
     }
   }
 
+  /** A creation receipt survives deletion and can only come from this computer. */
+  taskCreationFingerprint(projectId: string, taskId: string): unknown {
+    return this.ctx.oplog.authoredField(projectScope(projectId), TASK, taskId, this.ctx.nodes.self().id, 'creationReceipt')
+  }
+
   /** Only this computer's own creation receipt can acknowledge a request it accepted. */
   taskForCreationRequest(projectId: string, request: { taskId: string; fingerprint: string }): Task | undefined {
     if (!this.items.some(item => item.id === projectId)) throw new Error('That project no longer exists.')
     const scope = projectScope(projectId)
-    const saved = this.ctx.oplog.authoredField(scope, TASK, request.taskId, this.ctx.nodes.self().id, 'creationReceipt')
+    const saved = this.taskCreationFingerprint(projectId, request.taskId)
     if (saved === undefined && !this.ctx.oplog.has(scope, TASK, request.taskId)) return undefined
     if (saved !== request.fingerprint) throw new Error('This task creation request was already used with different details.')
     const task = this.task(request.taskId, projectId)

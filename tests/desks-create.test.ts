@@ -313,7 +313,7 @@ describe('the desks this computer has', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it.each(['revoked', 'expired', 'stale', 'accepted', 'declined'] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
+  it.each(['revoked', 'expired', 'stale', 'accepted', 'declined', 'foreign-folder', 'prepared'] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
     const owner = await core()
     const otherDir = catalogueFolder()
     const other = await core(otherDir)
@@ -329,6 +329,7 @@ describe('the desks this computer has', () => {
       await remote.enable()
       const target = await linkComputers(owner.nodes, remote)
       const project = owner.projects.create({ orgId: owner.orgs.active(), name: 'Booking desk fixture' })
+      if (outcome === 'foreign-folder') owner.projects.setFolder(project.id, plainFolder())
       const adopted = other.projects.adopt(project, owner.nodes.self().id)
       const builder = owner.bots.create({ name: 'Reception', role: 'builder', runtime: 'fake', model: 'm', instructions: '' })
       const agent = other.bots.create({ name: 'Bookings', orgId: adopted.orgId, role: 'builder', runtime: 'fake', model: 'm', instructions: '' })
@@ -387,7 +388,7 @@ describe('the desks this computer has', () => {
         target.id, draft.toSeat, agent.id, proof.key, id)
       await expect(lookup()).resolves.toEqual({ id: proof.offerId, status: 'unavailable' })
       await expect(lookup('unrelated-offer')).rejects.toThrow('Open the current linked Desk proposal')
-      const offer = { brief: 'Check the booking labels.', acceptance: 'Name the duplicate booking.' }
+      const offer = { brief: 'Check the booking labels.', acceptance: 'Name the duplicate booking.', tokenBudget: 100 }
       const submit = (value = offer) => desktop.handlers['tasks.sendLinkedDeskOffer']!(project.id, task.id, draft.runId,
         target.id, draft.toSeat, agent.id, proof.key, value)
       const receipt = await submit() as import('../src/shared/desk-handoff').LinkedDeskOfferReceipt
@@ -406,15 +407,75 @@ describe('the desks this computer has', () => {
       const args = [project.id, task.id, receipt.id] as const
       const decide = (decision: LinkedDeskOfferDecision = 'accepted') =>
         receiverWindow.handlers['tasks.decideLinkedDeskOffer']!(...args, decision) as LinkedDeskOfferDecisionReceipt
+      const prepare = () => receiverWindow.handlers['tasks.prepareLinkedDeskFollowUp']!(...args) as LinkedDeskOfferDecisionReceipt
       const view = () => other.desks.handoffs!.view(project.id, task.id)
+      expect(() => receiverDevice.handlers['tasks.prepareLinkedDeskFollowUp']!(...args)).toThrow()
       expect(() => receiverDevice.handlers['tasks.decideLinkedDeskOffer']!(...args, 'accepted')).toThrow()
       expect(() => receiverWindow.handlers['tasks.decideLinkedDeskOffer']!(project.id, 'unrelated-task', receipt.id, 'accepted')).toThrow('on this task')
+
+      if (outcome === 'foreign-folder') {
+        other.projects.setFolder(project.id, plainFolder())
+        expect(prepare).toThrow('folder lives only on the computer where it was set up')
+        expect(other.projects.board(project.id)).toHaveLength(1)
+        expect(view().linkedOffers).toHaveLength(1)
+        expect(decide()).toMatchObject({ decision: 'accepted' })
+        return
+      }
+      if (outcome === 'prepared') {
+        expect(other.projects.owns(other.projects.task(task.id)!)).toBe(false)
+        expect(prepare).toThrow('has no folder for this project yet')
+        expect(other.projects.board(project.id)).toHaveLength(1)
+        other.projects.setFolder(project.id, plainFolder())
+        await other.plugin(Usage, { dataDir: otherDir })
+        other.bots.update(agent.id, { dailyTokens: 50 })
+        expect(prepare).toThrow('too few tokens remaining')
+        expect(view().linkedOffers).toHaveLength(1)
+        expect(other.projects.board(project.id)).toHaveLength(1)
+        other.bots.update(agent.id, { dailyTokens: 50_000 })
+        const create = other.projects.createTask.bind(other.projects)
+        vi.spyOn(other.projects, 'createTask').mockImplementationOnce((...input) => {
+          create(...input)
+          throw new Error('The preparation reply was lost after creation.')
+        })
+        expect(prepare).toThrow('reply was lost after creation')
+        const prepared = prepare()
+        expect(prepared).toMatchObject({ id: receipt.id, runId: draft.runId, seatId: draft.toSeat, decision: 'accepted' })
+        expect(prepare()).toEqual(prepared)
+        expect(decide()).toEqual(prepared)
+        expect(() => decide('declined')).toThrow('already has a decision')
+        expect(view().linkedOffers).toBeUndefined()
+        expect(view().linkedDecisions).toEqual([prepared])
+        expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')
+        const { followUp, ...peerReceipt } = prepared
+        await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'decided', receipt: peerReceipt })
+        expect(followUp?.taskId).toBeDefined()
+        const follow = other.projects.task(followUp!.taskId)!
+        expect(follow).toMatchObject({
+          projectId: project.id, status: 'Backlog', dispatchState: 'held', prompt: offer.brief, acceptance: offer.acceptance,
+          agentId: agent.id, ownerNode: other.nodes.self().id, pin: { nodeId: other.nodes.self().id, agentId: agent.id },
+        })
+        expect(follow.attempt).toBeUndefined()
+        expect(other.projects.board(project.id)).toHaveLength(2)
+        expect(owner.projects.board(project.id)).toHaveLength(1)
+        await other.plugin(Chats, { dataDir: otherDir })
+        await other.plugin(Work, { dataDir: otherDir, builderSpacingMs: 0 })
+        await other.runtimes.refresh('fake')
+        expect(other.projects.task(follow.id)).toMatchObject({ dispatchState: 'held' })
+        await receiverWindow.handlers['tasks.start']!(follow.id)
+        await vi.waitFor(() => expect(other.projects.task(follow.id)).toMatchObject({
+          status: 'Review', attempt: { agentId: agent.id },
+        }), { timeout: 5_000 })
+        expect(prepare()).toEqual(prepared)
+        expect(other.projects.board(project.id)).toHaveLength(2)
+        return
+      }
 
       let decisionReceipt: LinkedDeskOfferDecisionReceipt | undefined
       if (outcome === 'accepted' || outcome === 'declined') {
         decisionReceipt = decide(outcome)
         expect(decisionReceipt).toMatchObject({ id: receipt.id, runId: draft.runId, seatId: draft.toSeat, decision: outcome, decidedAt: expect.any(Number) })
         expect(decide(outcome)).toEqual(decisionReceipt)
+        expect(prepare).toThrow('already has a decision')
         expect(() => decide(outcome === 'accepted' ? 'declined' : 'accepted')).toThrow('already has a decision')
         expect(view().linkedDecisions).toEqual([decisionReceipt])
         expect(view().linkedOffers).toBeUndefined()
@@ -424,6 +485,7 @@ describe('the desks this computer has', () => {
       if (outcome === 'expired') {
         const clock = vi.spyOn(Date, 'now').mockReturnValue(receipt.expiresAt)
         try {
+          expect(prepare).toThrow('expired or its authority changed')
           await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'unavailable' })
           expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')
           expect(() => decide()).toThrow('expired or its authority changed')
@@ -441,6 +503,7 @@ describe('the desks this computer has', () => {
         await expect(lookup()).rejects.toThrow('Open the current Desk handoff attempt.')
         other.oplog.apply(scope, owner.oplog.since(scope, other.oplog.vector(scope)), owner.nodes.self().id)
         expect(other.projects.task(task.id)?.attempt?.runId).toBe('new-run')
+        expect(prepare).toThrow('expired or its authority changed')
         expect(() => decide()).toThrow('expired or its authority changed')
         expect(view().linkedOffers).toBeUndefined()
         expect(view().linkedDecisions).toBeUndefined()
@@ -449,7 +512,10 @@ describe('the desks this computer has', () => {
         return
       }
       remote.setLinkPermission(device.id, { ...limited, may: ['see state', 'assign tasks'] })
-      if (outcome === 'revoked') expect(() => decide()).toThrow('expired or its authority changed')
+      if (outcome === 'revoked') {
+        expect(prepare).toThrow('expired or its authority changed')
+        expect(() => decide()).toThrow('expired or its authority changed')
+      }
       if (decisionReceipt) expect(decide(decisionReceipt.decision)).toEqual(decisionReceipt)
       expect(view().linkedOffers).toBeUndefined()
       expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')

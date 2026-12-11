@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import type { Task } from '../../../shared/contract'
-import { DESK_HANDOFF_LIMITS, type DeskHandoffDecision, type DeskHandoffState, type DeskHandoffView, type LinkedDeskHandoffDestination, type LinkedDeskHandoffPreview, type LinkedDeskOfferResult } from '../../../shared/desk-handoff'
+import { DESK_HANDOFF_LIMITS, type DeskHandoffDecision, type DeskHandoffState, type DeskHandoffView, type LinkedDeskHandoffDestination, type LinkedDeskHandoffPreview, type LinkedDeskOfferDecisionReceipt, type LinkedDeskOfferResult } from '../../../shared/desk-handoff'
 
 const LABELS: Record<DeskHandoffState, string> = {
   pending: 'Pending', accepted: 'Accepted', refused: 'Refused', cancelled: 'Cancelled', expired: 'Expired',
@@ -78,6 +78,11 @@ export function TaskHandoffs({ task }: { task: Task }) {
       setError({ message: failure instanceof Error ? failure.message : String(failure), ...(followUpRequest ? { followUpRequest } : {}) })
     }).finally(() => { saving.current = false; setBusy(false); setRefresh(count => count + 1) })
   }
+  const recordLinkedDecision = (action: () => Promise<LinkedDeskOfferDecisionReceipt>) => save(async () => {
+    const receipt = await action()
+    setView(current => current && { ...current, linkedOffers: current.linkedOffers?.filter(offer => offer.id !== receipt.id),
+      linkedDecisions: [...(current.linkedDecisions ?? []).filter(item => item.id !== receipt.id), receipt] })
+  })
   const offer = () => {
     const active = view.attempt
     if (!active || !fromSeat || !toSeat || !brief.trim() || !acceptance.trim() || !budgetValid) return
@@ -104,19 +109,21 @@ export function TaskHandoffs({ task }: { task: Task }) {
       <summary>Held Desk proposal · {record.seatId}</summary>
       <p>{record.brief}</p>
       <p>Accept when {record.acceptance}</p>
+      {record.tokenBudget !== undefined && <p>Proposed token budget {record.tokenBudget.toLocaleString()}</p>}
       <p>Expires {new Date(record.expiresAt).toLocaleString()}</p>
+      <p className="field-hint">Preparing leaves a held task in Backlog. This computer needs an authorized project folder to prepare and start it.</p>
       <div className="dialog-actions">
-        {(['accepted', 'declined'] as const).map(decision => <button key={decision} type="button" disabled={busy}
-          className={decision === 'accepted' ? 'primary' : 'ghost'}
-          onClick={() => save(async () => {
-            const receipt = await window.perkos.tasks.decideLinkedDeskOffer(projectId, id, record.id, decision)
-            setView(current => current && { ...current, linkedOffers: current.linkedOffers?.filter(offer => offer.id !== record.id),
-              linkedDecisions: [...(current.linkedDecisions ?? []).filter(item => item.id !== receipt.id), receipt] })
-          })}>{decision === 'accepted' ? 'Accept proposal' : 'Decline proposal'}</button>)}
+        <button type="button" className="primary" disabled={busy}
+          onClick={() => recordLinkedDecision(() => window.perkos.tasks.prepareLinkedDeskFollowUp(projectId, id, record.id))}>Accept and prepare</button>
+        {(['accepted', 'declined'] as const).map(decision => <button key={decision} type="button" className="ghost" disabled={busy}
+          onClick={() => recordLinkedDecision(() => window.perkos.tasks.decideLinkedDeskOffer(projectId, id, record.id, decision))}>
+          {decision === 'accepted' ? 'Accept proposal' : 'Decline proposal'}
+        </button>)}
       </div>
     </details>)}
     {linkedDecisions.map(record => <p key={record.id}>{record.decision === 'accepted' ? 'Accepted' : 'Declined'} linked proposal · {record.seatId}
-      {' · '}{new Date(record.decidedAt).toLocaleString()}</p>)}
+      {' · '}{new Date(record.decidedAt).toLocaleString()}
+      {record.followUp && <> · Follow-up {record.followUp.taskCode ?? record.followUp.taskId} prepared in Backlog</>}</p>)}
     {view.handoffs.map(record => <details key={record.requestId}>
       <summary>{record.from.name} to {record.to.name} · Attempt {record.runNumber} · {LABELS[record.state]}</summary>
       <p>{record.brief}</p>

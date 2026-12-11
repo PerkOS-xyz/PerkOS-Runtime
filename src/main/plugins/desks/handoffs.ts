@@ -11,8 +11,8 @@ import { supportsReview } from '../../../shared/review'
 import { runtimeAccess } from '../../../shared/setup'
 import { hasUnseen } from '../../../shared/unseen'
 import { field } from '../../core/json'
-import type {} from '../../core/usage'
 import { readJson, writeJson } from '../../core/store'
+import { requireDeskHandoffQuota } from './handoff-quota'
 import { linkedHandoffClaim, linkedHandoffDestinations, linkedHandoffKey } from './linked-handoff'
 import { linkedOfferId, linkedOffersView, readLinkedOfferDraft, readLinkedOfferResult } from './linked-offer'
 
@@ -198,7 +198,7 @@ export class DeskHandoffs {
     if (previous !== undefined) return previous
     const recipient = this.recipient(scope, record)
     if (recipient === undefined) throw new Error('This follow-up expired or its recipient no longer qualifies.')
-    this.requireQuota(recipient, record.tokenBudget)
+    requireDeskHandoffQuota(this.ctx, recipient, record.tokenBudget)
     return this.ctx.projects.createTask({
       projectId, name: `Follow up ${task.code ?? task.name} with ${record.to.name}`,
       prompt: record.brief, acceptance: record.acceptance, agentId: recipient.id, ownerNode: this.ctx.nodes.self().id,
@@ -267,7 +267,7 @@ export class DeskHandoffs {
             throw new Error('The Desk handoff changed.')
           }
           const requestTokens = promptBound + REPLY_TOKENS
-          this.requireQuota(selected, Math.max(same.tokenBudget ?? 0, requestTokens))
+          requireDeskHandoffQuota(this.ctx, selected, Math.max(same.tokenBudget ?? 0, requestTokens))
           if (same.tokenBudget !== undefined && requestTokens > same.tokenBudget) throw new Error('The request exceeds its token budget.')
           return REPLY_TOKENS
         } },
@@ -334,19 +334,8 @@ export class DeskHandoffs {
       || followUp.ownerNode !== node || followUp.agentId !== recipient.id || followUp.pin?.agentId !== recipient.id || followUp.pin.nodeId !== node
       || followUp.prompt !== record.brief || followUp.acceptance !== record.acceptance) return false
     if (!checkQuota) return true
-    try { this.requireQuota(recipient, record.tokenBudget); return true }
+    try { requireDeskHandoffQuota(this.ctx, recipient, record.tokenBudget); return true }
     catch { return false }
-  }
-
-  private requireQuota(recipient: Bot, proposed?: number): void {
-    const limit = recipient.dailyTokens
-    if (limit === undefined || limit <= 0) return
-    const usage = this.ctx.get('usage')
-    if (usage === undefined) throw new Error('Could not check the recipient’s daily token limit.')
-    const left = limit - usage.today(recipient.id)
-    if (left <= 0 || proposed !== undefined && proposed > left) {
-      throw new Error('The recipient has too few tokens remaining today for this handoff.')
-    }
   }
 
   private recipient(scope: Scope, record: DeskHandoff): Bot | undefined {
