@@ -4,6 +4,7 @@ const { readFileSync, readdirSync } = require('node:fs')
 const { cpus, release } = require('node:os')
 const { join } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
+const { startMacosGpuSampling } = require('./shot-macos-gpu.cjs')
 
 const states = ['visible', 'minimized', 'hidden']
 const activities = ['idle', 'synthetic']
@@ -70,7 +71,7 @@ function observedState(expected, state) {
   return !state.visible && !state.minimized
 }
 
-function summarizeSample({ expected, activity, begin, end, nativeChanges, elapsedMs, contention }) {
+function summarizeSample({ expected, activity, begin, end, nativeChanges, elapsedMs, contention, gpuHardware }) {
   const appCpu = cpuPercent(begin.metrics, end.metrics, elapsedMs, () => true)
   const rendererCpu = cpuPercent(begin.metrics, end.metrics, elapsedMs, metric => metric.pid === begin.rendererPid)
   const gpuProcessCpu = cpuPercent(begin.metrics, end.metrics, elapsedMs, metric => metric.type === 'GPU')
@@ -97,7 +98,8 @@ function summarizeSample({ expected, activity, begin, end, nativeChanges, elapse
     start: begin.visibility, end: end.visibility, documentVisibilityMatchedState, nativeChanges, syntheticFrames: frameDelta,
     appCpuPercentOfOneCore: round(appCpu), rendererCpuPercentOfOneCore: round(rendererCpu),
     gpuProcessCpuPercentOfOneCore: round(gpuProcessCpu), hostBusyCpuPercent: round(hostBusy), otherHostCpuPercent: round(hostOther),
-    gpuHardwareUtilizationPercent: null,
+    gpuHardwareUtilizationPercent: round(gpuHardware?.percent ?? null),
+    ...(gpuHardware && { gpuHardwareReadingCount: gpuHardware.count }),
   }
 }
 
@@ -133,7 +135,7 @@ function installStimulus() {
   }
 }
 
-async function compareWindowLoad({ window, app, seconds, contention, fixture }) {
+async function compareWindowLoad({ window, app, seconds, contention, sampleMacosGpu, fixture }) {
   const build = identifyBuild()
   const measuredAt = new Date().toISOString()
   const contents = window.webContents
@@ -171,10 +173,12 @@ async function compareWindowLoad({ window, app, seconds, contention, fixture }) 
         const startVisibility = await glimpse()
         const begin = { visibility: startVisibility, rendererPid: contents.getOSProcessId(), metrics: app.getAppMetrics(), host: hostCpu() }
         const start = performance.now()
+        const finishGpu = sampleMacosGpu ? startMacosGpuSampling(seconds * 1000) : undefined
         await delay(seconds * 1000)
         const elapsedMs = performance.now() - start
+        const gpuHardware = finishGpu?.()
         const end = { metrics: app.getAppMetrics(), host: hostCpu(), rendererPid: contents.getOSProcessId(), visibility: await glimpse() }
-        samples.push(summarizeSample({ expected, activity, begin, end, nativeChanges, elapsedMs, contention }))
+        samples.push(summarizeSample({ expected, activity, begin, end, nativeChanges, elapsedMs, contention, gpuHardware }))
       } finally {
         for (const [event, listen] of listeners) window.removeListener(event, listen)
       }
@@ -193,7 +197,8 @@ async function compareWindowLoad({ window, app, seconds, contention, fixture }) 
   return {
     measuredAt, build, fixture, requestedSecondsPerSample: seconds, settleMs, hostOtherCpuLimit,
     backgroundDifferences,
-    gpuHardwareMetric: 'unavailable',
+    gpuHardwareMetric: samples.some(sample => sample.gpuHardwareUtilizationPercent !== null)
+      ? 'macos-system-ioaccelerator-device-utilization' : 'unavailable',
     cpuComparable: samples.every(sample => sample.cpuComparable),
     samples,
   }

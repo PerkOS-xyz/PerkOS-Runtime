@@ -14,6 +14,7 @@ const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 // --measure-cpu watches the page for that many seconds in place of capturing it.
 const measuring = args.includes('--measure-cpu')
 const comparing = args.includes('--measure-window')
+const sampleMacosGpu = args.includes('--sample-macos-gpu')
 const seconds = Number(option(comparing ? '--measure-window' : '--measure-cpu'))
 const contention = option('--contended')
 const output = option('--out')
@@ -26,7 +27,7 @@ const views = discoverViews()
 const capture = views.get(view)
 if (!size || (comparing ? measuring || offscreen || !output || output.startsWith('--') || !Number.isFinite(seconds) || seconds < 1 || seconds > 120
   : measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds > 3600 : !output)
-  || (args.includes('--contended') && (!comparing || !contention || contention.startsWith('--'))) || (pausing && (!measuring || !pausedAnimation || pausedAnimation.startsWith('--'))) || !capture || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+  || (sampleMacosGpu && !comparing) || (args.includes('--contended') && (!comparing || !contention || contention.startsWith('--'))) || (pausing && (!measuring || !pausedAnimation || pausedAnimation.startsWith('--'))) || !capture || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(captureUsage(views)); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
@@ -144,7 +145,8 @@ if (!size || (comparing ? measuring || offscreen || !output || output.startsWith
       if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
       if (comparing) {
         const { compareWindowLoad } = require('./shot-window-load.cjs')
-        const report = await compareWindowLoad({ window, app, seconds, contention, fixture: { view, width: Number(size[1]), height: Number(size[2]), query } })
+        const report = await compareWindowLoad({ window, app, seconds, contention, sampleMacosGpu,
+          fixture: { view, width: Number(size[1]), height: Number(size[2]), query } })
         if (rendererErrors.length) throw new Error(pageError())
         await writeArtifact(out, JSON.stringify(report, null, 2) + '\n')
         console.log(`${out} (${report.cpuComparable ? 'CPU samples comparable' : 'CPU samples not comparable'})`)

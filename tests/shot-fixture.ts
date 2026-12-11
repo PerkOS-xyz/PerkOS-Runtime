@@ -17,7 +17,7 @@ interface ShotFixture {
   captureBitmap?: () => Buffer
   /** Measures CPU for 10 seconds in place of a capture. `page` is what the page answers to each script after the ready wait. */
   measure?: { page: unknown[]; pause?: string; offscreen?: boolean }
-  comparison?: { comparable: boolean; contention?: string; skipProfile?: boolean }
+  comparison?: { comparable: boolean; contention?: string; skipProfile?: boolean; sampleMacosGpu?: boolean }
 }
 
 export async function runShot({ view, density, chat, team, width = 1280, height = 800, staleFiles, applyProjectTheme, captureBitmap, measure, comparison }: ShotFixture) {
@@ -82,9 +82,12 @@ export async function runShot({ view, density, chat, team, width = 1280, height 
     'node:fs/promises': { mkdir: vi.fn(), writeFile: vi.fn() },
     'node:timers/promises': { setTimeout: delay },
   }
+  const comparisonArgs = ['--measure-window', '10', '--out', 'fixture.json',
+    ...(comparison?.contention ? ['--contended', comparison.contention] : []),
+    ...(comparison?.sampleMacosGpu ? ['--sample-macos-gpu'] : [])]
   runInNewContext(await readFile(require.resolve('../scripts/shot.cjs'), 'utf8'), {
     require: (name: keyof typeof modules) => modules[name],
-    process: { argv: ['electron', 'shot.cjs', '--size', `${width}x${height}`, '--view', view, ...(chat ? ['--chat', chat] : []), ...(team ? ['--team', team] : []), ...(comparison ? ['--measure-window', '10', '--out', 'fixture.json', ...(comparison.contention ? ['--contended', comparison.contention] : [])] : measure ? ['--measure-cpu', '10'] : ['--out', 'fixture.png']), ...(density ? ['--density', density] : []), ...(measure?.pause ? ['--pause-animation', measure.pause] : []), ...(measure?.offscreen ? ['--offscreen'] : [])], env: comparison && !comparison.skipProfile ? { PERKOS_SHOT_DATA: '/tmp/fixture' } : {} },
+    process: { argv: ['electron', 'shot.cjs', '--size', `${width}x${height}`, '--view', view, ...(chat ? ['--chat', chat] : []), ...(team ? ['--team', team] : []), ...(comparison ? comparisonArgs : measure ? ['--measure-cpu', '10'] : ['--out', 'fixture.png']), ...(density ? ['--density', density] : []), ...(measure?.pause ? ['--pause-animation', measure.pause] : []), ...(measure?.offscreen ? ['--offscreen'] : [])], env: comparison && !comparison.skipProfile ? { PERKOS_SHOT_DATA: '/tmp/fixture' } : {} },
     console: { log, error }, setTimeout: vi.fn(), clearTimeout: vi.fn(),
     performance: { now: vi.fn().mockReturnValueOnce(0).mockReturnValueOnce(10_000) },
   })

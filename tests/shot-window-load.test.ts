@@ -1,5 +1,7 @@
 import { createRequire } from 'node:module'
-import { describe, expect, it } from 'vitest'
+import { readFile } from 'node:fs/promises'
+import { runInNewContext } from 'node:vm'
+import { describe, expect, it, vi } from 'vitest'
 import { runShot } from './shot-fixture'
 
 const require = createRequire(import.meta.url)
@@ -67,11 +69,63 @@ describe('window load samples', () => {
   it('uses native visibility and keeps the report when a run is not comparable', async () => {
     const shot = await runShot({ view: 'home', comparison: { comparable: false, contention: 'full suite running' } })
     expect(shot.window).toMatchObject({ show: true, webPreferences: { offscreen: false, backgroundThrottling: true } })
-    expect(shot.comparisons).toEqual([[expect.objectContaining({ seconds: 10, contention: 'full suite running', fixture: { view: 'home', width: 1280, height: 800, query: { shot: 'home', chat: 'open', team: 'closed' } } })]])
+    expect(shot.comparisons).toEqual([[expect.objectContaining({ seconds: 10, contention: 'full suite running', sampleMacosGpu: false, fixture: { view: 'home', width: 1280, height: 800, query: { shot: 'home', chat: 'open', team: 'closed' } } })]])
     expect(shot.exits).toEqual([2])
     expect(shot.profile).toEqual([['userData', '/tmp/fixture']])
     expect(shot.writes).toEqual([['fixture.json', expect.stringContaining('"cpuComparable": false')]])
     expect(shot.captured).toBe(0)
+  })
+
+  it('passes the GPU flag from the window comparison command to the benchmark', async () => {
+    const shot = await runShot({ view: 'home', comparison: { comparable: true, sampleMacosGpu: true } })
+    expect(shot.comparisons).toEqual([[expect.objectContaining({ sampleMacosGpu: true, seconds: 10 })]])
+    expect(shot.exits).toEqual([0])
+  })
+
+  it('samples GPU within each phase when opted in and preserves the default CPU-only report', async () => {
+    let now = 0
+    let state = 'visible'
+    const startMacosGpuSampling = vi.fn((durationMs: number) => {
+      const start = now
+      return () => {
+        expect(now - start).toBe(durationMs)
+        return { count: 2, percent: 37.5 }
+      }
+    })
+    const modules: Record<string, unknown> = {
+      'node:child_process': { execFileSync: () => '' },
+      'node:fs': { readdirSync: () => [] },
+      'node:os': { cpus: () => [{ times: { user: now / 100, idle: now } }], release: () => 'synthetic' },
+      'node:timers/promises': { setTimeout: async (ms: number) => { now += ms } },
+      './shot-macos-gpu.cjs': { startMacosGpuSampling },
+    }
+    const module = { exports: { compareWindowLoad: async (_options: unknown): Promise<unknown> => undefined } }
+    runInNewContext(await readFile(new URL('../scripts/shot-window-load.cjs', import.meta.url), 'utf8'), {
+      module, require: (name: string) => modules[name] ?? require(name),
+      process: { platform: 'darwin', versions: {} }, performance: { now: () => now },
+    })
+    const window = {
+      webContents: { getOSProcessId: () => 2, executeJavaScript: async () => ({
+        frames: now, changes: 0, visibility: state === 'visible' ? 'visible' : 'hidden',
+      }) },
+      isVisible: () => state === 'visible', isMinimized: () => state === 'minimized',
+      show: () => { state = 'visible' }, restore: () => { state = 'visible' },
+      minimize: () => { state = 'minimized' }, hide: () => { state = 'hidden' },
+      focus: () => {}, on: () => {}, removeListener: () => {},
+    }
+    const app = { focus: () => {}, getAppMetrics: () => [metric(2, 'Tab', now / 100_000), metric(3, 'GPU', now / 200_000)] }
+    const options = { window, app, seconds: 10, fixture: {} }
+    const original = await module.exports.compareWindowLoad(options)
+    expect(startMacosGpuSampling).not.toHaveBeenCalled()
+    expect(original).toMatchObject({ cpuComparable: true, gpuHardwareMetric: 'unavailable',
+      samples: Array(6).fill(expect.objectContaining({ gpuHardwareUtilizationPercent: null, gpuProcessCpuPercentOfOneCore: 0.5 })),
+    })
+    const sampled = await module.exports.compareWindowLoad({ ...options, sampleMacosGpu: true })
+    expect(startMacosGpuSampling.mock.calls).toEqual(Array(6).fill([10_000]))
+    expect(sampled).toMatchObject({ cpuComparable: true, gpuHardwareMetric: 'macos-system-ioaccelerator-device-utilization',
+      samples: Array(6).fill(expect.objectContaining({ gpuHardwareUtilizationPercent: 37.5, gpuHardwareReadingCount: 2,
+        gpuProcessCpuPercentOfOneCore: 0.5 })),
+    })
   })
 
   it('requires the launcher’s temporary profile before opening a comparison window', async () => {

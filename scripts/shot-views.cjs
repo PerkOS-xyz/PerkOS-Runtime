@@ -15,7 +15,7 @@ function discoverViews(folder = viewFolder) {
 }
 
 function captureUsage(views) {
-  return `Usage: npm run shot -- --size 1024x700 --view ${[...views.keys()].join('|')} [--chat open|closed] [--density full|compact] (--out file.png | --measure-cpu seconds [--pause-animation name] [--offscreen] | --measure-window seconds --out report.json [--contended reason])`
+  return `Usage: npm run shot -- --size 1024x700 --view ${[...views.keys()].join('|')} [--chat open|closed] [--density full|compact] (--out file.png | --measure-cpu seconds [--pause-animation name] [--offscreen] | --measure-window seconds --out report.json [--contended reason] [--sample-macos-gpu])`
 }
 
 module.exports = { discoverViews, captureUsage }

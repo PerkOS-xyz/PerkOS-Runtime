@@ -135,7 +135,7 @@ it('uses the configured timeout and reports a disposed frame as a capture tool f
 })
 
 const measuringUsage = '--measure-cpu seconds [--pause-animation name] [--offscreen]'
-const comparingUsage = '--measure-window seconds --out report.json [--contended reason]'
+const comparingUsage = '--measure-window seconds --out report.json [--contended reason] [--sample-macos-gpu]'
 
 async function refusedUsage(flags: string[]) {
   const error = vi.fn()
@@ -170,6 +170,10 @@ it('rejects a window comparison above its duration limit and prints the supporte
   const usage = await refusedUsage(['--measure-window', '121', '--out', 'sample.json'])
   expect(usage).toContain(measuringUsage)
   expect(usage).toContain(comparingUsage)
+})
+
+it.each([['--out', 'fixture.png'], ['--measure-cpu', '10']])('rejects GPU sampling outside a window comparison (%s)', async (mode, value) => {
+  expect(await refusedUsage([mode, value, '--sample-macos-gpu'])).toContain(comparingUsage)
 })
 
 it('refuses an unknown view and lists every discovered view', async () => {
