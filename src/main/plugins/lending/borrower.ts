@@ -225,10 +225,7 @@ export class LendingBorrower extends Service {
     return receipt
   }
 
-  prepareReturnedRetry(task: Task, grant: LendingGrant): void {
-    const existing = this.selectedReturnedRetry(task)
-    if (existing?.grantId === grant.id && task.status === 'Backlog') return
-    const saved = this.latest(task.id)
+  private returnedDelivery(task: Task, grant: LendingGrant, saved: SavedAttempt | undefined) {
     const delivery = saved?.returned
     const prior = saved?.record
     const receipt = this.retryReceipt(task.id, grant, saved)
@@ -238,8 +235,24 @@ export class LendingBorrower extends Service {
       || runNumber === undefined || !Number.isSafeInteger(runNumber + 1) || task.pr !== undefined || task.mergeRequest !== undefined
       || delivery.projectId !== task.projectId || delivery.branch !== task.branch || delivery.path !== task.worktree
       || delivery.base !== task.diffStart || delivery.base !== task.diffBase || delivery.brief !== lendingBrief(task)) {
-      throw new Error('Choose the same borrowed seat for its unchanged, signed returned delivery.')
+      return
     }
+    return { delivery, prior, receipt, runNumber }
+  }
+
+  returnedRetryGrant(task: Task): LendingGrant | undefined {
+    const saved = this.latest(task.id)
+    if (saved?.returned === undefined) return
+    const record = this.availableGrant(borrowedSeatId(saved.record.ref.grantId))
+    if (record && this.returnedDelivery(task, record.grant, saved)) return record.grant
+  }
+
+  prepareReturnedRetry(task: Task, grant: LendingGrant): void {
+    const existing = this.selectedReturnedRetry(task)
+    if (existing?.grantId === grant.id && task.status === 'Backlog') return
+    const match = this.returnedDelivery(task, grant, this.latest(task.id))
+    if (match === undefined) throw new Error('Choose the same borrowed seat for its unchanged, signed returned delivery.')
+    const { delivery, prior, receipt, runNumber } = match
     const briefAtSelection = lendingContentHash(JSON.stringify([delivery.brief, task.feedback ?? '']))
     writeJson(this.retryFile(task.id), { ...delivery, source: prior.claim, counter: prior.ref.counter, grantId: grant.id,
       receiptHash: lendingReceiptHash(receipt), bundleHash: receipt.bundleHash, runId: randomUUID(), runNumber: runNumber + 1,
@@ -286,15 +299,21 @@ export class LendingBorrower extends Service {
     return this.grants.list().find(record => record.direction === 'borrowed' && borrowedSeatId(record.grant.id) === seatId)
   }
 
-  available(seatId: string): LendingGrantView {
+  private availableGrant(seatId: string): LendingGrantView | undefined {
     const record = this.grant(seatId)
     if (record === undefined || record.endedAt !== undefined || record.grant.limits.until <= Date.now()
       || !(['submit', 'status', 'result', 'cancel'] as const).every(action => record.grant.may.includes(action))
       || record.grant.terms.outputOwner !== 'borrower' || record.grant.sandbox === undefined
       || record.usage.tasks >= record.grant.limits.taskLimit
       || record.usage.tokens >= record.grant.limits.tokenBudget || record.usage.minutes >= record.grant.limits.minuteBudget) {
-      throw new Error('This lending grant is unavailable for new tasks.')
+      return
     }
+    return record
+  }
+
+  available(seatId: string): LendingGrantView {
+    const record = this.availableGrant(seatId)
+    if (record === undefined) throw new Error('This lending grant is unavailable for new tasks.')
     return record
   }
 

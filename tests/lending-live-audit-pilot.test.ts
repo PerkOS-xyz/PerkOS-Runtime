@@ -233,11 +233,21 @@ it('retries the same signed returned card over pinned TLS and refuses a third ru
   expect(borrower.ctx.projects.task(first.id)).toMatchObject({ status: 'Backlog', branch: original.branch, worktree: original.worktree })
   expect(borrower.ctx.projects.task(first.id)?.agentId).toBeUndefined()
   await vi.waitFor(() => expect(receipts(lender)[0]).toMatchObject({ counter: 0, outcome: 'sent back' }))
+  const choices = () => borrower.invoke('tasks.returnedLendingChoices')(project.id)
+  expect(await choices()).toEqual({ [first.id]: grant.id })
+  expect(borrower.ctx.lendingBorrower.selectedReturnedRetry(borrower.ctx.projects.task(first.id)!)).toBeUndefined()
+  const linked = createApi(borrower.ctx, { local: false, peer: node.id, pickFolder: async () => undefined, openExternal: async () => undefined })
+  try {
+    expect(() => linked.handlers['tasks.returnedLendingChoices']!(project.id)).toThrow()
+  } finally { linked.dispose() }
   await borrower.invoke('tasks.update')(first.id, { files: ['feature.txt', 'other.txt'] })
+  expect(await choices()).toEqual({})
   await expect(start(first.id)).rejects.toThrow('unchanged, signed returned delivery')
   expect(run).toHaveBeenCalledTimes(1)
   await borrower.invoke('tasks.update')(first.id, { files: ['feature.txt'] })
+  expect(await choices()).toEqual({ [first.id]: grant.id })
   await borrower.invoke('tasks.update')(first.id, { agentId: borrowedSeatId(grant.id), ownerNode: borrower.ctx.nodes.self().id })
+  expect(await choices()).toEqual({})
   const selection = borrower.ctx.lendingBorrower.selectedReturnedRetry(borrower.ctx.projects.task(first.id)!)
   expect(selection?.runId).toEqual(expect.any(String))
   const borrowerPort = borrower.port
