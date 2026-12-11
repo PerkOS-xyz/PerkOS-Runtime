@@ -16,12 +16,19 @@ export interface KnowledgeSource {
   kind: SourceKind
 }
 
+export interface TaskChatOwner {
+  taskId: string
+  nodeId: string
+  counter?: number
+}
+
 export interface ChatSourceReceipt {
   route?: RouteClass
   projectId?: string
   projectOnly?: boolean
   projectsInContext?: readonly string[]
   folder?: true
+  taskOwner?: TaskChatOwner
   sources: KnowledgeSource[]
 }
 

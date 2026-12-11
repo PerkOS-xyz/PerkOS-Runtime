@@ -23,7 +23,7 @@ import { CLOSED_WITHOUT_MERGE, resolveTaskParents, waitingFor } from '../../../s
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
-import { TaskKnowledgeEvidence } from './TaskKnowledgeEvidence'
+import { TaskChatKnowledge, TaskKnowledgeEvidence } from './TaskKnowledgeEvidence'
 import { CodeView } from './CodeView'
 import { FolderDeliveryCopy } from './FolderDeliveryCopy'
 import { FolderCriterionEvidence } from './FolderCriterionEvidence'
@@ -752,6 +752,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {!onDevice && task?.attempt !== undefined && window.perkos.tasks.knowledgeEvidence !== undefined &&
                 <TaskKnowledgeEvidence key={JSON.stringify([task.attempt.runId, task.ownerNode])} projectId={task.projectId} taskId={task.id}
                   reviewRevision={JSON.stringify(task.reviews?.map(({ id, firstLineMs, finishedAt }) => [id, firstLineMs, finishedAt]))} />}
+              {!onDevice && task?.ownerNode !== undefined && task.ownerNode === here?.nodeId &&
+                <TaskChatKnowledge key={JSON.stringify([task.id, task.ownerNode, task.ownerCounter])} taskId={task.id} />}
               <EditFields folded={task?.status === 'Done'}>
                 <div className="field">
                   <label htmlFor="task-name">Task</label>

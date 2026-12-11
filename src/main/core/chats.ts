@@ -24,8 +24,8 @@ import { resolveRuntimeIdentity, type BotRuntime } from './runtime'
 import { lastRunModel } from '../../shared/model'
 import { modelRouteClass } from '../../shared/model-choice'
 import type { PrivacyNote } from '../../shared/knowledge-privacy'
-import { fittedSources, type ChatSourceReceipt, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
-import { sparkyChatProject } from '../../shared/chats'
+import { fittedSources, type ChatSourceReceipt, type KnowledgeSource, type KnowledgeSourceSpan, type TaskChatOwner } from './knowledge/receipts'
+import { sparkyChatProject, taskChatId } from '../../shared/chats'
 import type { KnowledgeEvidenceSource } from '../../shared/knowledge-evidence'
 import { readJson, writeJson } from './store'
 
@@ -59,6 +59,7 @@ export interface ChatThread {
   id: string
   projectId?: string
   projectOnlyKnowledge?: boolean
+  taskKnowledgeOwner?: TaskChatOwner
   preview?: true
   /** Scopes whose notes or earlier model replies can appear in this conversation. */
   knowledgeScopes?: () => string[]
@@ -186,7 +187,7 @@ function chatReceipt(thread: ChatThread, context: ChatBrief, briefs: ChatContext
   if (sources.size) return {
     route, projectId: thread.projectId, projectOnly: thread.projectOnlyKnowledge,
     projectsInContext: typeof context === 'string' ? undefined : context.projectsInContext,
-    ...(folder ? { folder: true } : {}), sources: [...sources.values()],
+    ...(folder ? { folder: true } : {}), taskOwner: thread.taskKnowledgeOwner, sources: [...sources.values()],
   }
 }
 
@@ -456,15 +457,27 @@ export class Chats extends Service {
     if (!knowledge) return {}
     const requested = new Set(ids)
     const sparkyProject = sparkyChatProject(chatId)
+    const taskChat = chatId.startsWith('task-') && this.ctx.bots.get(chatId) === undefined
     const scopes = new Map<string, KnowledgeNote[]>()
     const receipts: Array<[string, KnowledgeEvidenceSource[]]> = []
     for (const message of this.storedHistory(chatId)) {
       if (message.role !== 'assistant' || message.id === undefined || !requested.has(message.id) || !message.knowledgeReceipt) continue
-      if (sparkyProject !== undefined && message.knowledgeReceipt.projectId !== sparkyProject) continue
+      const { projectId, taskOwner } = message.knowledgeReceipt
+      if (sparkyProject !== undefined && projectId !== sparkyProject) continue
+      if (taskChat && (!taskOwner || taskChatId(taskOwner.taskId) !== chatId || !this.ownsTaskReceipt(taskOwner, projectId))) continue
+      if (!taskChat && taskOwner !== undefined) continue
       const evidence = knowledge.chatSources(message.knowledgeReceipt, scopes)
       if (evidence.length) receipts.push([message.id, evidence])
     }
     return Object.fromEntries(receipts)
+  }
+
+  private ownsTaskReceipt(owner: TaskChatOwner, projectId: string | undefined): boolean {
+    if (projectId === undefined || typeof owner.taskId !== 'string' || typeof owner.nodeId !== 'string') return false
+    const projects = this.ctx.get('projects')
+    const task = projects?.task(owner.taskId, projectId)
+    return task?.projectId === projectId && task.ownerNode === owner.nodeId &&
+      task.ownerCounter === owner.counter && projects?.owns(task) === true
   }
 
   /** Keep a person's message in the transcript even when it does not start a model turn. */
@@ -564,14 +577,19 @@ export class Chats extends Service {
   /** A task conversation uses the task's assigned agent without opening its build session. */
   sendTask(task: Task, text: string, messageId?: string): { turnId: string; duplicate?: boolean } {
     if (task.agentId === undefined) throw new Error('Give the task to an agent first.')
+    const owner = task.ownerNode === undefined ? undefined : { taskId: task.id, nodeId: task.ownerNode, counter: task.ownerCounter }
+    const taskKnowledgeOwner = owner && this.ownsTaskReceipt(owner, task.projectId) ? owner : undefined
     return this.converse({
-      id: `task-${task.id}`, projectId: task.projectId, botId: task.agentId,
-      readOnly: true, projectOnlyKnowledge: true,
+      id: taskChatId(task.id), projectId: task.projectId, botId: task.agentId,
+      readOnly: true, projectOnlyKnowledge: true, taskKnowledgeOwner,
       knowledgeScopes: () => [`project:${task.projectId}`],
-      brief: (_botId, _runs, _signal, _readTasks, _route, knowledge) => [
-        `Task: ${task.name}`, task.prompt, task.acceptance,
-        this.ctx.get('knowledge')?.relevant(text, task.projectId, undefined, true, knowledge?.canRead, knowledge?.sanitizer),
-      ].filter(Boolean).join('\n\n'),
+      brief: (_botId, _runs, _signal, _readTasks, _route, knowledge) => {
+        const base = [`Task: ${task.name}`, task.prompt, task.acceptance].filter(Boolean).join('\n\n')
+        const spans: KnowledgeSourceSpan[] = []
+        const known = this.ctx.get('knowledge')?.relevant(text, task.projectId, undefined, true,
+          knowledge?.canRead, knowledge?.sanitizer, taskKnowledgeOwner === undefined ? undefined : spans) ?? ''
+        return appendChatKnowledge(base, known, spans)
+      },
     }, text, messageId)
   }
 
@@ -1018,6 +1036,7 @@ export class Chats extends Service {
         fail('The agent returned an empty answer.', status)
         return ''
       }
+      if (receipt?.taskOwner && !this.ownsTaskReceipt(receipt.taskOwner, receipt.projectId)) receipt = undefined
       const message = thread.sparky === undefined ? (receipt === undefined ? finished : { ...finished, id: finished.id ?? turnId }) : { ...finished, id: finished.id ?? turnId, replyTo: thread.sparky.resume ?? `request-${turnId}` }
       // A coordinator receives the model-safe reply directly and may use it in its next request.
       if (thread.coordinatorKnowledge) sanitizer?.clear()

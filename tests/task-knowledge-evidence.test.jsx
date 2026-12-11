@@ -71,3 +71,35 @@ it('rechecks Knowledge evidence when a source restriction changes while it is vi
   expect(stop).toHaveBeenCalledTimes(2)
   root = undefined
 })
+
+it('groups the local task chat by reply and hides sources on reassignment', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const task = { id: 't1', code: 'TASK-15', projectId: 'project', name: 'Synthetic task', status: 'Backlog', ownerNode: 'local' }
+  const crews = [{ nodeId: 'local', name: 'Laptop', short: 'Laptop', local: true, offline: false, agents: [] }]
+  let notify
+  const knowledgeEvidence = vi.fn(async () => ({
+    first: [{ title: 'Earlier note', state: 'available', kind: 'match' }],
+    second: [{ title: 'Later note', state: 'available', kind: 'excerpt' }],
+  }))
+  window.perkos = { chats: { knowledgeEvidence, history: vi.fn(async () => [
+    { id: 'first', at: Date.now(), role: 'assistant' }, { id: 'second', at: Date.now(), role: 'assistant' },
+  ]) }, onEvent: listener => { notify = listener; return () => {} } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  const render = value => root.render(<TaskDialog task={value} tasks={[value]} projectId={task.projectId} crews={crews} onClose={() => {}} />)
+  await act(async () => render(task))
+  expect(knowledgeEvidence).toHaveBeenCalledExactlyOnceWith('task-t1', ['first', 'second'])
+  const details = [...node.querySelectorAll('details')].find(each => each.firstChild?.textContent === 'Task chat sources')
+  details.open = true
+  expect(details.textContent).toContain('Later note')
+  expect(details.textContent).toContain('Earlier note')
+  knowledgeEvidence.mockResolvedValue({
+    first: [{ state: 'restricted', kind: 'match' }], second: [{ title: 'Later note', state: 'available', kind: 'excerpt' }],
+  })
+  await act(async () => notify({ type: 'knowledge/privacy' }))
+  expect(details.open).toBe(true)
+  expect(details.textContent).not.toContain('Earlier note')
+  expect(details.textContent).toContain('Restricted source')
+  await act(async () => render({ ...task, ownerNode: 'remote' }))
+  expect(node.textContent).not.toContain('Task chat sources')
+})

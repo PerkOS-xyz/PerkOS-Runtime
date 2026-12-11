@@ -1,12 +1,13 @@
 import { useEffect, useState } from 'react'
+import { taskChatId } from '../../../shared/chats'
 import type { KnowledgeEvidence, KnowledgeEvidenceSource } from '../../../shared/knowledge-evidence'
 
 const SOURCE_TYPE = { match: 'Search match', excerpt: 'Excerpt', rule: 'Project rule' } as const
 const SOURCE_STATE = { available: 'Current', changed: 'Changed since this attempt', restricted: 'Restricted source', unavailable: 'Source unavailable' } as const
 
-function Sources({ sources }: { sources: KnowledgeEvidenceSource[] }) {
+function Sources({ sources, changed = SOURCE_STATE.changed }: { sources: KnowledgeEvidenceSource[]; changed?: string }) {
   return <ul>{sources.map(({ title, state, kind }, index) => <li key={index}>
-    {title === undefined ? SOURCE_STATE[state] : <>{title} · {SOURCE_TYPE[kind]} · {SOURCE_STATE[state]}</>}
+    {title === undefined ? SOURCE_STATE[state] : <>{title} · {SOURCE_TYPE[kind]} · {state === 'changed' ? changed : SOURCE_STATE[state]}</>}
   </li>)}</ul>
 }
 
@@ -61,5 +62,39 @@ export function TaskKnowledgeEvidence({ projectId, taskId, reviewRevision }: { p
               </>}
             </>}
     </>}
+  </details>
+}
+
+export function TaskChatKnowledge({ taskId }: { taskId: string }) {
+  const chatId = taskChatId(taskId)
+  const [answers, setAnswers] = useState<Array<{ id: string; at: number; sources: KnowledgeEvidenceSource[] }>>([])
+  useEffect(() => {
+    if (window.perkos.chats?.history === undefined || window.perkos.chats.knowledgeEvidence === undefined) return
+    let request = 0
+    let active = true
+    const refresh = () => {
+      const next = ++request
+      setAnswers(previous => previous.map(answer => ({ ...answer, sources: [] })))
+      void window.perkos.chats.history(chatId).then(async messages => {
+        const replies = messages.flatMap(({ id, role, at }) => role === 'assistant' && id !== undefined ? [{ id, at }] : [])
+        const sources = replies.length ? await window.perkos.chats.knowledgeEvidence(chatId, replies.map(({ id }) => id)) : {}
+        if (active && request === next) setAnswers(replies.flatMap(reply => sources[reply.id]?.length
+          ? [{ ...reply, sources: sources[reply.id]! }] : []).reverse())
+      }).catch(() => { if (active && request === next) setAnswers([]) })
+    }
+    refresh()
+    const stop = window.perkos.onEvent?.(event => {
+      if (event.type === 'knowledge' || event.type === 'knowledge/privacy' ||
+        (event.type === 'turn/done' && event.chatId === chatId)) refresh()
+    })
+    return () => { active = false; stop?.() }
+  }, [chatId])
+
+  return answers.length === 0 ? null : <details className="field">
+    <summary>Task chat sources</summary>
+    {answers.map(({ id, at, sources }) => <div key={id}>
+      <h4>Reply · {new Date(at).toLocaleString()}</h4>
+      {sources.length ? <Sources sources={sources} changed="Changed since this reply" /> : <span role="status">Checking sources…</span>}
+    </div>)}
   </details>
 }
