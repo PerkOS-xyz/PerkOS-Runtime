@@ -4,12 +4,14 @@ export function nativeWindowVisible(window: BrowserWindow): boolean {
   return !window.isDestroyed() && window.isVisible() && !window.isMinimized()
 }
 
-export function trackWindowVisibility(window: BrowserWindow): void {
-  const publish = () => {
-    if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
-      window.webContents.send('perkos:window-visible', nativeWindowVisible(window))
-    }
+export function publishWindowVisibility(window: BrowserWindow): void {
+  if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+    window.webContents.send('perkos:window-visible', nativeWindowVisible(window))
   }
+}
+
+export function trackWindowVisibility(window: BrowserWindow): void {
+  const publish = () => publishWindowVisibility(window)
   window.on('show', publish)
   window.on('hide', publish)
   window.on('minimize', publish)
