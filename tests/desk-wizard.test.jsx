@@ -22,6 +22,7 @@ import { Desks } from '../src/main/plugins/desks'
 import { sharedData } from './shared-data'
 
 const supportDesk = readDesk(JSON.parse(readFileSync(join(__dirname, '../docs/desks/support-triage.json'), 'utf8')))
+const operationsDesk = readDesk(JSON.parse(readFileSync(join(__dirname, '../docs/desks/operations-routine.json'), 'utf8')))
 
 const bundledDesks = JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/public-snapshot.json'), 'utf8')).desks.map(readDesk)
 const desk = bundledDesks.find(desk => desk.id === 'development')
@@ -512,15 +513,17 @@ describe('the wizard in the window', () => {
     expect(staged).toHaveBeenCalledOnce()
   })
 
-  it('brings a Support objective from Sparky into the first-task review', async () => {
+  it.each([
+    { name: 'Support Triage', template: supportDesk, goal: 'Triage a synthetic report about a blank panel.' },
+    { name: 'Operations Routine', template: operationsDesk, goal: 'Investigate the short daily export and write the research memo.' },
+  ])('brings a $name objective from Sparky into the first-task review', async ({ template, goal }) => {
     const prepare = vi.fn(async () => {})
-    const goal = 'Triage a synthetic report about a blank panel.'
     window.perkos.home = { stageDeskConfirmation: prepare }
-    window.perkos.desks.get = async () => supportDesk
-    window.perkos.desks.pickFolder = async () => ({ folder: '/tmp/support', repo: false, changed: 0, checks: [] })
+    window.perkos.desks.get = async () => template
+    window.perkos.desks.pickFolder = async () => ({ folder: '/tmp/desk', repo: false, changed: 0, checks: [] })
     await act(async () => {
-      root.render(<DeskWizard deskId="support-triage" org={{ id: 'o1', name: 'Cafe' }} bots={[sparky]}
-        runtimes={runtimes} seed={{ name: 'Synthetic support Desk', goal }}
+      root.render(<DeskWizard deskId={template.id} org={{ id: 'o1', name: 'Cafe' }} bots={[sparky]}
+        runtimes={runtimes} seed={{ name: 'Synthetic Desk', goal }}
         onCreated={() => {}} onStageConfirmation={() => {}} onClose={() => {}} />)
     })
     await click('Choose folder')
@@ -533,7 +536,7 @@ describe('the wizard in the window', () => {
     await type('#desk-first-task-acceptance', 'Record diagnosis and next action.')
     await click('Review with Sparky')
     expect(prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      deskId: 'support-triage', firstTask: expect.objectContaining({ prompt: goal }),
+      deskId: template.id, firstTask: expect.objectContaining({ prompt: goal }),
     }))
     expect(create).not.toHaveBeenCalled()
   })

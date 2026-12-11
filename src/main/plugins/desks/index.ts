@@ -11,15 +11,14 @@ import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Project, Task } from '../../../shared/contract'
-import { DESK_FIRST_TASK_LIMITS, type DeskFirstTask, firstTaskSeat } from '../../../shared/desk-wizard'
+import { DESK_FIRST_TASK_LIMITS, type DeskFirstTask, firstTaskSeat, seatAcceptsProfile } from '../../../shared/desk-wizard'
 import { modelName } from '../../../shared/model-choice'
 import { ACCESS_LABEL, runtimeAccess, runtimeAccessNotice } from '../../../shared/setup'
 import { hasUnseen } from '../../../shared/unseen'
 import { field } from '../../core/json'
-import { DESK_CONTEXT_PREFIX, type Desk, type DeskActivationSummary, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, type DeskRelease, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
+import { DESK_CONTEXT_PREFIX, OPERATIONS_FOLDER_REQUIRED, OPERATIONS_ROUTINE_DESK_ID, type Desk, type DeskActivationSummary, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, type DeskRelease, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
 import { projectChatId } from '../../../shared/chats'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
-import { seatAcceptsProfile } from '../../../shared/desk-wizard'
 import { sparkyOf } from '../../../shared/setup'
 import { checkFolderPath } from '../../core/folder-path'
 import { gitStatus } from '../../core/git'
@@ -444,6 +443,8 @@ export class Desks extends Service {
     if (!this.ctx.orgs.has(input.orgId)) throw new Error('That business no longer exists.')
     const power = answers.power
     const supportTriage = desk.id === SUPPORT_TRIAGE_DESK_ID
+    const operationsSetup = firstTask !== undefined && desk.id === OPERATIONS_ROUTINE_DESK_ID
+    if (operationsSetup && power['project.review'] === 'reviewer') throw new Error('Review the first Operations task yourself.')
     if (desk.columns) {
       if (!input.atTheWindow) throw new Error('Create custom boards in PerkOS Runtime on this computer.')
       if (power['project.review'] === 'person' || power['project.mergeAfterApproval'] === true) {
@@ -458,15 +459,20 @@ export class Desks extends Service {
     // Everything that can refuse, before anything is made.
     const typed = answerFor(desk, answers, 'project.folder')
     const folder = typed === undefined ? undefined : checkFolderPath(typed)
-    if (supportTriage && folder !== undefined && (await gitStatus(folder)).repo) {
-      throw new Error('Choose a support folder outside a Git repository.')
+    if ((supportTriage || operationsSetup) && folder !== undefined && (await gitStatus(folder)).repo) {
+      throw new Error(operationsSetup ? OPERATIONS_FOLDER_REQUIRED : 'Choose a support folder outside a Git repository.')
     }
+    const bots = this.ctx.bots.list()
+    const coordinator = operationsSetup ? sparkyOf(bots)?.id : undefined
     for (const seat of desk.seats) {
       const answer = answers.seats[seat.id]
       if (answer === undefined) continue
       if ('agentId' in answer) {
-        const bot = this.ctx.bots.list().find(each => each.id === answer.agentId)
+        const bot = bots.find(each => each.id === answer.agentId)
         if (bot === undefined) throw new Error(`${seat.name}: that agent no longer exists.`)
+        if (operationsSetup && (bot.id === coordinator || !seatAcceptsProfile(seat, bot))) {
+          throw new Error(`${seat.name}: choose an agent that can build tasks in this seat.`)
+        }
         // An agent of no business works anywhere; one of another business does not work here.
         if (bot.orgId !== undefined && bot.orgId !== input.orgId) throw new Error(`${bot.name} works for another business.`)
       } else if (this.ctx.runtimes.get(answer.create.runtime) === undefined) {
@@ -531,7 +537,8 @@ export class Desks extends Service {
       { label: 'What the team may do', details: [
         `Access: ${ACCESS_LABEL[power['project.access'] ?? 'ask']}`,
         ...(power['project.allow']?.length ? ['Allowed commands: ' + power['project.allow'].join(', ')] : []),
-        desk.id === SUPPORT_TRIAGE_DESK_ID || power['project.review'] === 'person' ? 'Review: You' : 'Review: A reviewer agent',
+        desk.id === SUPPORT_TRIAGE_DESK_ID || desk.id === OPERATIONS_ROUTINE_DESK_ID || power['project.review'] === 'person'
+          ? 'Review: You' : 'Review: A reviewer agent',
         ...(look.repo ? [
           power['project.merger'] ? `Merge seat: ${power['project.merger'].seat}` : 'Merge: You, on GitHub',
           power['project.mergeAfterApproval'] ? 'After approval: Merge automatically' : 'After approval: Ask first',
@@ -594,7 +601,7 @@ export class Desks extends Service {
       }
       if (power['project.access'] === 'full') this.ctx.projects.setAccess(project.id, 'full')
       if (power['project.allow'] !== undefined && power['project.allow'].length > 0) this.ctx.projects.setAllowed(project.id, power['project.allow'])
-      if (supportTriage) this.ctx.projects.setReview(project.id, 'person')
+      if (supportTriage || (setup !== undefined && desk.id === OPERATIONS_ROUTINE_DESK_ID)) this.ctx.projects.setReview(project.id, 'person')
       else if (input.atTheWindow && power['project.review'] !== undefined) this.ctx.projects.setReview(project.id, power['project.review'])
       const merger = power['project.merger']
       if (merger !== undefined && merger !== null) {

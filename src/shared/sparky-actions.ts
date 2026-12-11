@@ -6,7 +6,8 @@
  * The proposal is one last line of Sparky's answer. It is read against the projects and the desks this computer
  * really has, by their names. A new project proposal can ask the person to fill in missing answers.
  */
-import type { DeskCard } from './desks'
+import { OPERATIONS_ROUTINE_DESK_ID, type DeskCard } from './desks'
+import { SUPPORT_TRIAGE_DESK_ID } from './support'
 import { withoutUnseen } from './unseen'
 
 export type SparkyAction =
@@ -89,12 +90,15 @@ const same = (a: string, b: string): boolean => (tidy(a, 400) ?? '').toLowerCase
 
 /** What Sparky is told about proposing, with the desks this computer has. */
 export function actionBrief(desks: readonly DeskCard[]): string {
+  const both = desks.some(desk => desk.id === OPERATIONS_ROUTINE_DESK_ID) && desks.some(desk => desk.id === SUPPORT_TRIAGE_DESK_ID)
   return [
     desks.length === 0 ? 'No desks are on this computer.' : `Desks a new project can start from:\n${desks.map(desk => `- ${desk.name}: ${desk.description}`).join('\n')}`,
     'You cannot open, create, move or start anything yourself. You propose it, and the person presses a button.',
     'When the person wants to open one of the projects above, end your answer with one line of exactly this form: ACTION: open <the project\'s name>',
     desks.length === 0 ? '' : 'When they ask to start a new project, end your answer with one line of exactly this form: ACTION: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence> | <absolute folder path> | seats: {"seat name":"agent name"}',
+    desks.length === 0 ? '' : 'A Desk is a template. If they ask to open its setup, use ACTION: start. ACTION: open is for an existing project.',
     desks.length === 0 ? '' : 'Explain why the recommended desk fits using its description above. When the first outcome could fit several desks, ask which outcome to start with. Leave the desk field blank so the person can choose in the picker.',
+    both ? 'Operations Routine fits an internal process or data anomaly that needs a research memo and an escalation draft based on accepted findings. Support Triage fits an incoming customer report or support ticket.' : '',
     desks.length === 0 ? '' : 'Copy the folder path exactly and use the desk’s seat names and the agents the person chose. Keep all the field separators, leave any unknown field blank, and use {} when no seats were specified. Never guess a value or assignment. The card will show what still needs an answer.',
     'Use only projects and desks named above, at most one such line, as the very last line, and only when the person asked for it. Never show that line as a suggestion to type.',
   ].filter(line => line !== '').join('\n')

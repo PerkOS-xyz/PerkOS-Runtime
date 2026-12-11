@@ -4,7 +4,7 @@
  */
 import type { Bot, RuntimeStatus } from './contract'
 import type { Desk, DeskAnswers, DeskLook, DeskQuestion, DeskSeat, PowerAnswers, PowerTarget, SeatAnswer } from './desks'
-import { DESK_CONTEXT_PREFIX } from './desks'
+import { DESK_CONTEXT_PREFIX, OPERATIONS_FOLDER_REQUIRED, OPERATIONS_ROUTINE_DESK_ID } from './desks'
 import { supportsReview } from './review'
 import { modelName } from './model-choice'
 import { ACCESS_LABEL, runtimeAccess, runtimeAccessNotice } from './setup'
@@ -213,10 +213,11 @@ export type DeskSetupOutcome = { projectId: string; orgId: string; taskId: strin
 
 export const DESK_FIRST_TASK_LIMITS = { name: 120, prompt: 8000, acceptance: 4000 } as const
 
-/** These templates have a documented first builder and are exercised with both kinds of project folder. */
+/** First tasks go to the designated builder seat of a supported Desk. */
 export function firstTaskSeat(desk: Desk): DeskSeat | undefined {
   if (desk.columns !== undefined) return undefined
-  const seatId = desk.id === 'development' ? 'builder' : desk.id === SUPPORT_TRIAGE_DESK_ID ? 'triage' : undefined
+  const seatId = desk.id === 'development' ? 'builder' : desk.id === SUPPORT_TRIAGE_DESK_ID ? 'triage'
+    : desk.id === OPERATIONS_ROUTINE_DESK_ID ? 'investigate' : undefined
   return desk.seats.find(seat => seat.id === seatId && seat.role.trim().toLowerCase() === 'builder')
 }
 
@@ -232,6 +233,8 @@ export function firstTaskPreview(desk: Desk, state: WizardState, bots: readonly 
   const access = power['project.access'] ?? 'ask'
   const incompatible = runtimeAccessNotice(runtime?.label ?? agent.runtime, runtimeAccess(agent.runtime, runtime?.accessLevels), access)
   const allowed = power['project.allow']
+  const problem = state.look === undefined ? 'Choose the working folder first.'
+    : desk.id === OPERATIONS_ROUTINE_DESK_ID && state.look.repo ? OPERATIONS_FOLDER_REQUIRED : incompatible
   return {
     lines: [
       { label: 'Builder', value: agent.name.trim() + ' · ' + seat.name },
@@ -241,7 +244,7 @@ export function firstTaskPreview(desk: Desk, state: WizardState, bots: readonly 
       ...(allowed?.length ? [{ label: 'Allowed commands', value: allowed.join(', ') }] : []),
       ...(seat.uses?.length ? [{ label: 'Required capabilities', value: seat.uses.join(', ') }] : []),
     ],
-    ...(state.look === undefined ? { problem: 'Choose the working folder first.' } : incompatible ? { problem: incompatible } : {}),
+    ...(problem === undefined ? {} : { problem }),
     ...(runtime?.state !== 'ready' ? { notice: runtime?.detail ?? 'Check the builder’s runtime before starting this task.' } : {}),
   }
 }

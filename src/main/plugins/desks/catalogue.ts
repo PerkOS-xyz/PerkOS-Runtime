@@ -5,6 +5,7 @@ import { CATALOGUE_INTERVAL, DeskRateLimit, readPublicCatalogue, reasonOf, recor
 import { latestDeskRelease, readDeskRelease } from './releases'
 import snapshot from './public-snapshot.json'
 import supportTriage from '../../../../docs/desks/support-triage.json'
+import operationsRoutine from '../../../../docs/desks/operations-routine.json'
 
 type DeskEvent = 'desks.read' | 'desks.read_failed' | 'desks.rejected'
 
@@ -16,7 +17,7 @@ interface SavedCatalogue {
 }
 
 const NO_RELEASE = 'No published release.'
-const BUILT_IN_SUPPORT = readDesk(supportTriage)
+const BUILT_INS = [supportTriage, operationsRoutine].map(readDesk)
 
 export class DeskCatalogue {
   private saved: SavedCatalogue
@@ -64,11 +65,12 @@ export class DeskCatalogue {
   }
 
   desks(): Desk[] {
-    return [...this.saved.desks.filter(desk => desk.id !== BUILT_IN_SUPPORT.id), BUILT_IN_SUPPORT]
+    return [...this.saved.desks.filter(desk => !BUILT_INS.some(each => each.id === desk.id)), ...BUILT_INS]
   }
 
   version(id: string, version: number): Desk | undefined {
-    if (id === BUILT_IN_SUPPORT.id) return version === BUILT_IN_SUPPORT.version ? BUILT_IN_SUPPORT : undefined
+    const builtIn = BUILT_INS.find(desk => desk.id === id)
+    if (builtIn !== undefined) return version === builtIn.version ? builtIn : undefined
     return this.saved.desks.find(desk => desk.id === id && desk.version === version)
       ?? this.saved.previous.find(desk => desk.id === id && desk.version === version)
   }
