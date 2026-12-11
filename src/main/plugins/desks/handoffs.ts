@@ -3,7 +3,8 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AccessMode, Bot, Task } from '../../../shared/contract'
-import { DESK_HANDOFF_LIMITS, type DeskHandoff, type DeskHandoffAssignment, type DeskHandoffDecision, type DeskHandoffDraft, type DeskHandoffRecipientReceipt, type DeskHandoffResponse, type DeskHandoffSeat, type DeskHandoffView } from '../../../shared/desk-handoff'
+import { DESK_HANDOFF_LIMITS, LINKED_DESK_HANDOFF_PREFLIGHT, type LinkedDeskHandoffPreview, type DeskHandoff, type DeskHandoffAssignment, type DeskHandoffDecision, type DeskHandoffDraft, type DeskHandoffRecipientReceipt, type DeskHandoffResponse, type DeskHandoffSeat, type DeskHandoffView } from '../../../shared/desk-handoff'
+import { AT_THE_WINDOW } from '../../../shared/initiator'
 import { projectChatId } from '../../../shared/chats'
 import { buildAgentExclusion } from '../../../shared/routing'
 import { supportsReview } from '../../../shared/review'
@@ -12,6 +13,7 @@ import { hasUnseen } from '../../../shared/unseen'
 import { field } from '../../core/json'
 import type {} from '../../core/usage'
 import { readJson, writeJson } from '../../core/store'
+import { linkedHandoffClaim, linkedHandoffDestinations, linkedHandoffKey } from './linked-handoff'
 
 const LIFETIME = 30 * 60_000
 const MAX_HANDOFFS = 24
@@ -60,8 +62,33 @@ export class DeskHandoffs {
     const scope = this.scope(projectId, taskId)
     const { task, senders, recipients } = scope
     const handoffs = this.records(scope).map(record => this.withFollowUp(scope, record))
+    const project = this.ctx.projects.project(projectId)
+    const linked = project && senders.length > 0 ? linkedHandoffDestinations(this.ctx, project) : []
     return { ...(task.attempt === undefined ? {} : { attempt: { runId: task.attempt.runId, runNumber: task.attempt.runNumber } }),
-      senders, recipients, handoffs }
+      ...(linked.length === 0 ? {} : { linkedRecipients: linked }), senders, recipients, handoffs }
+  }
+
+  async previewLinkedRecipient(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string): Promise<LinkedDeskHandoffPreview> {
+    const owner = this.ctx.nodes.self().id
+    const lookup = () => {
+      const { task, senders } = this.scope(projectId, taskId)
+      this.requireOwner(task)
+      const attempt = task.attempt
+      const project = this.ctx.projects.project(projectId)
+      if (!project || senders.length === 0 || !attempt || attempt.runId !== runId) throw new Error('Open the current Desk handoff attempt.')
+      const destination = linkedHandoffDestinations(this.ctx, project)
+        .find(item => item.nodeId === nodeId && item.id === seatId && item.agentId === agentId)
+      if (!destination) throw new Error('Choose a linked recipient already assigned to this Desk.')
+      return { destination, claim: linkedHandoffClaim(project, { ...task, attempt }, destination) }
+    }
+    const { claim } = lookup()
+    const verified = await this.ctx.nodes.call(nodeId, LINKED_DESK_HANDOFF_PREFLIGHT, [projectId, claim], AT_THE_WINDOW)
+    const { destination, claim: current } = lookup()
+    const key = linkedHandoffKey(projectId, owner, nodeId, current)
+    if (field(verified, 'nodeId') !== nodeId || field(verified, 'key') !== key) {
+      throw new Error('The linked recipient or current handoff changed during verification.')
+    }
+    return { destination, runId }
   }
 
   offer(projectId: string, taskId: string, value: unknown): DeskHandoff {

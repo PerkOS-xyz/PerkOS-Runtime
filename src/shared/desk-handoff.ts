@@ -52,10 +52,33 @@ export type DeskHandoffRecipientReceipt = Pick<DeskHandoffAssignment, 'projectId
 type DeskHandoffFollowUp = { state: 'ready' | 'unavailable' }
   | { state: 'created'; taskId: string; taskCode?: string; recipientStatus?: 'waiting' | 'unavailable'; canAskRecipient?: true }
 
+export const LINKED_DESK_HANDOFF_PREFLIGHT = 'tasks.linkedDeskHandoffPreflight'
+
+export interface LinkedDeskHandoffDestination extends DeskHandoffSeat {
+  nodeId: string
+  nodeName: string
+}
+
+export interface LinkedDeskHandoffClaim {
+  taskId: string
+  runId: string
+  attemptId: string
+  ownerCounter?: number
+  seatId: string
+  agentId: string
+  policy: string
+}
+
+export interface LinkedDeskHandoffPreview {
+  destination: LinkedDeskHandoffDestination
+  runId: string
+}
+
 export interface DeskHandoffView {
   attempt?: { runId: string; runNumber: number }
   senders: DeskHandoffSeat[]
   recipients: DeskHandoffSeat[]
+  linkedRecipients?: LinkedDeskHandoffDestination[]
   handoffs: Array<DeskHandoff & { followUp?: DeskHandoffFollowUp }>
 }
 

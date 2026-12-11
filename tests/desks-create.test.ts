@@ -17,6 +17,8 @@ import { callTool } from '../src/coordinator/tools'
 import { RemoteAccess } from '../src/main/remote'
 import * as runtimeSession from '../src/main/plugins/runtime-session'
 import { freePort } from './free-port'
+import { linkComputers } from './link-fixture'
+import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
@@ -26,6 +28,7 @@ import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { sparkyOf } from '../src/shared/setup'
 import { Home } from '../src/main/core/home'
 import { Orgs } from '../src/main/core/orgs'
+import { OplogSync } from '../src/main/core/oplog-sync'
 import { Projects } from '../src/main/core/projects'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Work } from '../src/main/core/work'
@@ -38,7 +41,7 @@ import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import supportTriage from '../docs/desks/support-triage.json'
 import operationsRoutine from '../docs/desks/operations-routine.json'
 import { sharedData, testCheckout } from './shared-data'
-import type { DeskHandoff, DeskHandoffRecipientReceipt } from '../src/shared/desk-handoff'
+import { LINKED_DESK_HANDOFF_PREFLIGHT, type DeskHandoff, type DeskHandoffRecipientReceipt } from '../src/shared/desk-handoff'
 import { projectScope } from '../src/main/core/board'
 import { Usage } from '../src/main/core/usage'
 
@@ -523,6 +526,79 @@ describe('the desks this computer has', () => {
       } finally { clock.mockRestore() }
       expect(ctx.projects.board(project.id)).toHaveLength(2)
     } finally { await ctx.fiber.dispose() }
+  })
+
+  it('preflights a linked Desk seat without syncing it or widening its grant', async () => {
+    const owner = await core()
+    const otherDir = catalogueFolder()
+    const other = await core(otherDir)
+    const port = await freePort()
+    const remote = new RemoteAccess(other, { dataDir: otherDir, webRoot: otherDir, port })
+    const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+    const desktop = createApi(owner, { ...host, local: true })
+    const paired = createApi(owner, { ...host, local: false, mcp: true, scope: 'coordinate' })
+    try {
+      await remote.setReach('local')
+      await remote.enable()
+      const target = await linkComputers(owner.nodes, remote)
+      const { project, task, draft } = await handedWork(owner)
+      const adopted = other.projects.adopt(project, owner.nodes.self().id)
+      const agent = other.bots.create({ name: 'Linked recipient', orgId: adopted.orgId, role: 'builder', runtime: 'fake', model: 'm', instructions: '' })
+      owner.projects.setDesk(project.id, project.desk!, project.team!.map(seat => seat.seat === draft.toSeat
+        ? { ...seat, agentId: agent.id, agentName: agent.name, nodeId: target.id } : seat))
+      const handler = desktop.handlers['tasks.previewLinkedDeskHandoff']!
+      const check = (runId = draft.runId) => handler(project.id, task.id, runId, target.id, draft.toSeat, agent.id)
+      expect(() => paired.handlers['tasks.previewLinkedDeskHandoff']!(project.id, task.id, draft.runId, target.id, draft.toSeat, agent.id)).toThrow()
+      await vi.waitFor(() => expect(owner.nodes.list().find(node => node.id === target.id)?.state).toBe('online'))
+      await expect(check()).rejects.toThrow('cannot confirm the current project and task attempt')
+      const scope = projectScope(project.id)
+      await owner.plugin(OplogSync)
+      await owner.oplogSync.sync(target.id, [scope])
+      expect(other.projects.task(task.id)?.attempt).toEqual(task.attempt)
+      const device = remote.status().devices.find(item => item.computer)!
+      const limited = { projects: [project.id], agents: [agent.id], may: ['see state', 'assign tasks', 'talk to agents'] }
+      remote.setLinkPermission(device.id, limited)
+      const calls = vi.spyOn(owner.nodes, 'call')
+      await vi.waitFor(async () => {
+        await expect(check()).resolves.toMatchObject({ runId: draft.runId, destination: { id: draft.toSeat, nodeId: target.id, agentId: agent.id } })
+      })
+      expect(owner.desks.handoffs?.view(project.id, task.id).linkedRecipients).toEqual([
+        expect.objectContaining({ id: draft.toSeat, nodeId: target.id, agentId: agent.id }),
+      ])
+      const outbound = calls.mock.calls.find(([, method]) => method === LINKED_DESK_HANDOFF_PREFLIGHT)
+      expect(outbound?.slice(0, 4)).toEqual([target.id, LINKED_DESK_HANDOFF_PREFLIGHT, [project.id, {
+        taskId: task.id, runId: task.attempt?.runId, attemptId: task.attempt?.attemptId, ownerCounter: task.ownerCounter,
+        seatId: draft.toSeat, agentId: agent.id, policy: expect.stringMatching(/^[a-f0-9]{64}$/),
+      }], AT_THE_WINDOW])
+      const [projectId, claim] = outbound![2]
+      await expect(owner.nodes.call(target.id, LINKED_DESK_HANDOFF_PREFLIGHT, [projectId, claim], { for: { kind: 'person', device: 'Phone' }, scope: 'act' }))
+        .rejects.toThrow()
+      await expect(owner.nodes.call(target.id, LINKED_DESK_HANDOFF_PREFLIGHT, [projectId, { ...claim as object, policy: '0'.repeat(64) }], AT_THE_WINDOW))
+        .rejects.toThrow('permissions are out of date')
+      await expect(owner.nodes.call(target.id, LINKED_DESK_HANDOFF_PREFLIGHT, [projectId, { ...claim as object, seatId: 'builder' }], AT_THE_WINDOW))
+        .rejects.toThrow('cannot confirm the selected Desk seat')
+      await expect(owner.nodes.call(target.id, LINKED_DESK_HANDOFF_PREFLIGHT, [projectId, { ...claim as object, agentId: task.agentId }], AT_THE_WINDOW))
+        .rejects.toThrow('not allowed to verify this Desk recipient')
+      expect(remote.status().devices.find(item => item.id === device.id)?.permission).toMatchObject(limited)
+      expect(owner.projects.board(project.id)).toHaveLength(1)
+      expect(other.projects.board(project.id)).toHaveLength(1)
+
+      remote.setLinkPermission(device.id, { ...limited, may: ['see state', 'assign tasks'] })
+      await vi.waitFor(async () => { await expect(check()).rejects.toThrow('not allowed to verify this Desk recipient') })
+      remote.setLinkPermission(device.id, limited)
+      await vi.waitFor(async () => { await expect(check()).resolves.toMatchObject({ runId: draft.runId }) })
+      owner.projects.recordBuild(task.id, { status: 'Review', attempt: { ...task.attempt!, runId: 'later-run', attemptId: task.id + ':2', runNumber: 2 } })
+      await expect(check('later-run')).rejects.toThrow('cannot confirm the current project and task attempt')
+      expect(other.projects.task(task.id)?.attempt?.runId).toBe(draft.runId)
+      expect(owner.desks.handoffs?.view(project.id, task.id).handoffs).toEqual([])
+      expect(other.projects.board(project.id)).toHaveLength(1)
+    } finally {
+      desktop.dispose()
+      paired.dispose()
+      await owner.fiber.dispose()
+      await remote.dispose()
+      await other.fiber.dispose()
+    }
   })
 
   it('records only the assigned Task worker response through MCP and replays it after restart', async () => {
