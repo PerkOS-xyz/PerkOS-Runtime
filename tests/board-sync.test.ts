@@ -1,4 +1,4 @@
-import { linkComputers } from './link-fixture'
+import { approvePending, linkComputers } from './link-fixture'
 import { execFileSync } from 'node:child_process'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -25,7 +25,8 @@ import { Projects } from '../src/main/core/projects'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Secrets } from '../src/main/core/secrets'
-import { Work } from '../src/main/core/work'
+import { ACCESS_CHECK_RETRY_MS, Work } from '../src/main/core/work'
+import { BY_ITSELF } from '../src/shared/initiator'
 import { RemoteAccess } from '../src/main/remote'
 import { applyBoardEvent, type BoardDelta } from '../src/shared/board-events'
 import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
@@ -169,6 +170,89 @@ it('explains waits in Sparky chat, then routes to a linked node and syncs Review
     expect(received).toEqual(['requested-model'])
   } finally { coordinator.dispose() }
 }, 65_000)
+
+it('gets the real permission-check time from the owner in the existing folder read', async () => {
+  const owner = await machine(true)
+  const observer = await machine(false)
+  const link = await linkComputers(observer.ctx.nodes, owner.remote!)
+  await until(() => observer.ctx.nodes.list().some(node => node.id === link.id && node.state === 'online'))
+  const project = projectWithCheckout(owner.ctx, owner.ctx.db.dataDir!, { orgId: owner.ctx.orgs.active(), name: 'Permission wait' })
+  const other = projectWithCheckout(owner.ctx, owner.ctx.db.dataDir!, { orgId: owner.ctx.orgs.active(), name: 'Another project' })
+  observer.ctx.projects.adopt(project)
+  const builder = owner.ctx.bots.create({ name: 'Permission builder', role: 'builder', runtime: 'fake', model: 'm', instructions: '' })
+  const task = owner.ctx.projects.createTask({ projectId: project.id, name: 'Waiting for permission', ownerNode: link.id, agentId: builder.id })
+  const checkedAt = Date.now()
+  owner.ctx.bots.saveAccessCheck(builder.id, { at: checkedAt, folderReady: true, projectId: project.id,
+    passed: { read: true, edit: false, run: true, commit: true, github: true } })
+  await owner.ctx.plugin(Scheduler)
+  owner.ctx.projects.setAutoRun(project.id, true)
+  await owner.ctx.scheduler.look()
+  const notice = owner.ctx.projects.task(task.id)?.waitNotice
+  expect(notice).toContain('Access check failed for editing files.')
+  await observer.ctx.oplogSync.sync(link.id)
+  await until(() => observer.ctx.projects.task(task.id)?.waitNotice === notice)
+  const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+  const api = createApi(observer.ctx, { ...host, local: true })
+  const device = createApi(observer.ctx, { ...host, local: false, scope: 'view', device: 'Synthetic viewer' })
+  const call = observer.ctx.nodes.call.bind(observer.ctx.nodes)
+  const requests = vi.spyOn(observer.ctx.nodes, 'call')
+  const read = () => api.handlers['tasks.buildWaits']!(project.id)
+  const scheduled = { ownerNode: link.id, notice, accessCheckRetryAt: checkedAt + ACCESS_CHECK_RETRY_MS }
+  try {
+    await expect(read()).resolves.toEqual({ [task.id]: scheduled })
+    const folderCalls = () => requests.mock.calls.filter(([, method]) => method === 'projects.folderReady')
+    const args = [project.id, observer.ctx.projects.folderOrigin(project.id) ?? null, [task.id]]
+    expect(folderCalls()).toEqual([[link.id, 'projects.folderReady', args, BY_ITSELF]])
+    // The same read permission on a forwarded device or agent preserves the readiness boolean.
+    await expect(device.handlers['nodes.call']!(link.id, 'projects.folderReady', args)).resolves.toBe(true)
+    await expect(call(link.id, 'projects.folderReady', args, { for: { kind: 'agent', agentId: 'synthetic-agent' } })).resolves.toBe(true)
+    await expect(call(link.id, 'projects.folderReady', args, { for: { kind: 'reviewer' } })).resolves.toBe(true)
+    requests.mockClear()
+    // An owner that only understands the old arguments still answers readiness as a boolean.
+    requests.mockImplementation((id, method, args, asking, delivery) =>
+      call(id, method, method === 'projects.folderReady' ? args.slice(0, 2) : args, asking, delivery))
+    await expect(read()).resolves.toEqual({})
+    expect(folderCalls()).toHaveLength(1)
+    for (const wrong of [{ ownerNode: 'another-owner' }, { projectId: other.id }, { ownerCounter: (task.ownerCounter ?? 0) + 1 },
+      { taskId: 'another-task' }, { retryAt: Date.now() - 1 }, { notice: 'Waits: every builder slot is taken (1 of 1 working)' }]) {
+      requests.mockImplementation(async (id, method, args, asking, delivery) => {
+        const actual = await call(id, method, args, asking, delivery)
+        if (method !== 'projects.folderReady') return actual
+        if (!actual || typeof actual !== 'object' || !('checks' in actual)) return actual
+        return { ...actual, ...wrong, checks: (actual.checks as object[]).map(check => ({ ...check, ...wrong })) }
+      })
+      requests.mockClear()
+      await expect(read()).resolves.not.toMatchObject({ [task.id]: { accessCheckRetryAt: expect.any(Number) } })
+      expect(folderCalls()).toHaveLength(1)
+    }
+    requests.mockImplementation((...values) => call(...values))
+    const nodes = observer.ctx.nodes.list()
+    const ended = vi.spyOn(observer.ctx.nodes, 'list').mockReturnValue(nodes.map(node => ({ ...node, permissionEnded: Date.now() })))
+    try {
+      requests.mockClear()
+      await expect(read()).resolves.toEqual({})
+      expect(folderCalls()).toEqual([[link.id, 'projects.folderReady', args.slice(0, 2), BY_ITSELF]])
+    } finally { ended.mockRestore() }
+    const issued = owner.remote!.status().devices.find(each => each.computer && each.fingerprint === observer.ctx.nodes.self().fingerprint)
+    expect(issued).toBeDefined()
+    owner.remote!.setLinkPermission(issued!.id, { agents: 'all', projects: 'all', may: ['see state'], until: Date.now() + 300 })
+    await until(() => observer.ctx.nodes.list().some(node => node.id === link.id && node.state === 'online'
+      && node.permissionEnded !== undefined))
+    expect(observer.ctx.nodes.list().find(node => node.id === link.id)).toMatchObject({ state: 'online', permissionEnded: expect.any(Number) })
+    requests.mockClear()
+    await expect(read()).resolves.not.toMatchObject({ [task.id]: { accessCheckRetryAt: expect.any(Number) } })
+    expect(folderCalls().every(([, , values]) => values.length === 2)).toBe(true)
+  } finally { requests.mockRestore(); api.dispose(); device.dispose() }
+
+  const limited = await machine(false)
+  const address = 'http://127.0.0.1:' + owner.port
+  const code = owner.remote!.invite(address, { agents: [builder.id], projects: [project.id], may: ['see state'] }).code
+  const guest = await approvePending(limited.ctx.nodes, owner.remote!, await limited.ctx.nodes.link(address, code))
+  await until(() => limited.ctx.nodes.list().some(node => node.id === guest.id && node.state === 'online'))
+  const args = [project.id, owner.ctx.projects.folderOrigin(project.id) ?? null, [task.id]]
+  await expect(limited.ctx.nodes.call(guest.id, 'projects.folderReady', args, BY_ITSELF)).resolves.toBe(true)
+  await expect(limited.ctx.nodes.call(guest.id, 'projects.folderReady', [other.id, null, [task.id]], BY_ITSELF)).rejects.toThrow(/not allowed/)
+}, 30_000)
 
 it('round trips workflow evidence through oplog sync, snapshots and compact board deltas', async () => {
   const { ctx: source } = await machine(false)

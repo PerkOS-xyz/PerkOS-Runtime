@@ -1303,6 +1303,16 @@ export interface RosterNode {
   busy: number
 }
 
+/** Bound the extra task hints carried by an existing project-folder readiness read. */
+export const FOLDER_READY_ACCESS_CHECK_LIMIT = 50
+
+export interface FolderReadyAccessChecks {
+  ready: true
+  projectId: string
+  ownerNode: string
+  checks: Array<{ taskId: string; ownerCounter: number; notice: string; retryAt: number }>
+}
+
 export interface BuildWait {
   ownerNode: string
   notice: string
