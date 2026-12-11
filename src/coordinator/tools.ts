@@ -312,7 +312,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     agent: t.agentName ?? t.agentId, computer: t.ownerName ?? t.ownerNode,
     waits: t.parents?.map(id => tasks.find(p => p.id === id)?.code ?? id) ?? [],
     ...(t.outsideWaits?.length ? { outsideWaits: t.outsideWaits.map(wait => `${wait.label} (${wait.status})`) } : {}),
-    notice: personApprovalLine(t) !== undefined ? PERSON_APPROVED
+    notice: personApprovalLine(t) !== undefined ? PERSON_APPROVED : t.status === 'Done' ? undefined
       : /^(Review stopped|Merge stopped by the person)\./.test(t.reviewNotice ?? '') ? PERSON_STOPPED
       : t.reviewNotice ?? t.error ?? t.waitNotice,
     ...(t.pin ? { pinned: true } : {}),
