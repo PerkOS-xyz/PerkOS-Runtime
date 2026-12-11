@@ -12,7 +12,7 @@ import { MAX_RECEIPT_MODEL_LENGTH, readInferenceReceipt, writeInferenceReceipt }
 const maxBody = 1024 ** 2
 const host = '127.0.0.1'
 const paths = new Set<string>(['/v1/chat/completions', '/v1/responses', '/v1/messages', '/v1/messages/count_tokens'])
-type Selected = { model: string; route(): Promise<EngineRoute> }
+type Selected = { model: string; route(): Promise<EngineRoute>; reservationRoute?(): Promise<EngineRoute> }
 
 interface Session {
   server: Server
@@ -32,6 +32,27 @@ interface Reservation extends LocalInferenceReservation {
 
 const credentialDigest = (key: string): Buffer => createHash('sha256').update(key).digest()
 const reservationView = ({ id, model, expiresAt, requestsLeft }: Reservation): LocalInferenceReservation => ({ id, model, expiresAt, requestsLeft })
+
+function localModelEndpoint(route: EngineRoute, model: string): URL {
+  const base = new URL(route.baseURL)
+  if (route.routeClass !== 'local' || route.model !== model || base.protocol !== 'http:' ||
+      base.hostname !== host || base.pathname !== '/v1' || base.username || base.password || base.search || base.hash) {
+    throw new Error('The selected model is unavailable on this computer.')
+  }
+  return base
+}
+
+async function hasFreeSlot(base: URL, key: string, signal: AbortSignal): Promise<boolean> {
+  const proof = await fetch(new URL('/slots?fail_on_no_slot=1', base), {
+    headers: { Authorization: `Bearer ${key}` }, redirect: 'error',
+    signal: AbortSignal.any([signal, AbortSignal.timeout(1500)]),
+  })
+  // The engine can include per-slot data. Only use its capacity status.
+  await proof.body?.cancel()
+  if (proof.status === 503) return false
+  if (proof.status !== 200) throw new Error('PerkOS could not check the local model capacity.')
+  return true
+}
 
 function sendModel(response: ServerResponse, model: string): void {
   reply(response, 200, { object: 'list', data: [{ object: 'model', id: model, created: 0, owned_by: 'perkos' }] })
@@ -130,10 +151,17 @@ export class LocalInference {
   async reserve(): Promise<LocalInferenceReservedConnection> {
     const session = this.session
     if (session === undefined) throw new Error('Start the local API first.')
-    const [{ origin }, { model }] = await Promise.all([session.ready, this.selected()])
-    if (this.session !== session) throw new Error('The local API restarted. Try again.')
-    if (this.activeReservation(session) !== undefined) throw new Error('End the active reservation before creating another.')
-    if (session.busy) throw new Error('Wait for the current inference request to finish.')
+    const [{ origin }, selected] = await Promise.all([session.ready, this.selected()])
+    const { model } = selected
+    this.requireReservable(session)
+    if (selected.reservationRoute !== undefined) {
+      const route = await selected.reservationRoute()
+      const base = localModelEndpoint(route, model)
+      const available = await hasFreeSlot(base, route.apiKey, session.controller.signal)
+      if (!available) throw new Error('The local model has no available slots. Try again when a request finishes.')
+      if ((await this.selected()).model !== model) throw new Error('The selected model changed. Try again.')
+      this.requireReservable(session)
+    }
     const id = randomUUID()
     const key = randomBytes(32).toString('base64url')
     const { durationMs, requests } = LOCAL_INFERENCE_RESERVATION
@@ -154,6 +182,12 @@ export class LocalInference {
     if (this.session === undefined || this.activeReservation(this.session)?.id !== id) return false
     this.endReservation(this.session, id)
     return true
+  }
+
+  private requireReservable(session: Session): void {
+    if (this.session !== session) throw new Error('The local API restarted. Try again.')
+    if (this.activeReservation(session) !== undefined) throw new Error('End the active reservation before creating another.')
+    if (session.busy) throw new Error('Wait for the current inference request to finish.')
   }
 
   private activeReservation(session: Session): Reservation | undefined {
@@ -239,7 +273,11 @@ export class LocalInference {
 
     if (!models) session.busy = true
     const usage = reserved?.usage
-    if (reserved !== undefined) {
+    let charged = false
+    let waitingForSlot = false
+    const charge = () => {
+      if (reserved === undefined || charged) return
+      charged = true
       reserved.requestsLeft--
       reserved.usage.admitted++
       this.recordUsage(reserved.usage)
@@ -272,13 +310,17 @@ export class LocalInference {
         return
       }
       signal.throwIfAborted()
-      const route = await selected.route()
+      const reservedRoute = reserved === undefined ? undefined : selected.reservationRoute
+      waitingForSlot = reservedRoute !== undefined
+      const route = await (reservedRoute ?? selected.route)()
       signal.throwIfAborted()
-      const base = new URL(route.baseURL)
-      if (route.routeClass !== 'local' || route.model !== selected.model || base.protocol !== 'http:' ||
-          base.hostname !== host || base.pathname !== '/v1' || base.username || base.password || base.search || base.hash) {
-        throw new Error('The selected model is unavailable on this computer.')
+      const base = localModelEndpoint(route, selected.model)
+      if (waitingForSlot && !await hasFreeSlot(base, route.apiKey, signal)) {
+        return reject(response, path, 429, 'The local model has no available slots. Try again when a request finishes.')
       }
+      signal.throwIfAborted()
+      waitingForSlot = false
+      charge()
       if (usage !== undefined) {
         usage.upstreamRequests++
         this.recordUsage(usage)
@@ -309,7 +351,8 @@ export class LocalInference {
       else reject(response, path, 503, 'The selected local model is unavailable or still starting.')
     } finally {
       response.removeListener('close', stop)
-      if (usage !== undefined) {
+      if (usage !== undefined && !waitingForSlot) {
+        charge()
         if (upstreamStartedAt !== undefined) usage.upstreamElapsedMs += performance.now() - upstreamStartedAt
         if (completed) {
           usage.completed++

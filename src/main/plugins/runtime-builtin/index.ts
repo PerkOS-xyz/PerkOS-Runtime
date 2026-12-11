@@ -363,9 +363,17 @@ class BuiltinRuntime implements BotRuntime {
     return current
   }
 
-  async route(requested = ''): Promise<EngineRoute> {
+  route(requested = ''): Promise<EngineRoute> {
+    return this.openRoute(requested, true)
+  }
+
+  reservationRoute(requested: string): Promise<EngineRoute> {
+    return this.openRoute(requested, false)
+  }
+
+  private async openRoute(requested: string, replaceModel: boolean): Promise<EngineRoute> {
     const model = this.ready(requested)
-    const server = await this.engine.start(model)
+    const server = await this.engine.start(model, { replaceModel })
     this.onChange()
     // The engine reports one slot's window, not the shared KV pool.
     return { id: this.id, routeClass: this.routeClass, label: model.label, baseURL: server.baseURL, apiKey: server.apiKey, model: model.id, contextWindow: server.context, maxTokens: 8192 }

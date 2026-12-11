@@ -32,18 +32,25 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-async function fixture(withhold = false, engineReply?: () => { mime: string; text: string } | undefined, file?: string) {
+async function fixture(withhold = false, engineReply?: () => { mime: string; text: string } | undefined, file?: string, observeSlots = false) {
   let forwarded = 0
   let closed = false
   let payload: unknown
   let key: string | undefined
   let selectedModel = model
+  let slotStatus = 200
+  const slotChecks: Array<string | undefined> = []
   async function read(request: IncomingMessage) {
     let data = ''
     for await (const piece of request) data += piece.toString()
     return JSON.parse(data)
   }
   native = createServer(async (request, response) => {
+    if (request.url === '/slots?fail_on_no_slot=1' && request.method === 'GET') {
+      slotChecks.push(request.headers.authorization)
+      response.writeHead(slotStatus, { 'Content-Type': 'application/json' }).end(JSON.stringify({ detail: 'private slot detail' }))
+      return
+    }
     const input = await read(request)
     forwarded++
     payload = input
@@ -71,8 +78,11 @@ async function fixture(withhold = false, engineReply?: () => { mime: string; tex
   const addr = native.address()
   if (addr === null || typeof addr === 'string') throw new Error('No fixture address.')
   const baseURL = `http://127.0.0.1:${addr.port}/v1`
-  api = new LocalInference(async () => ({ model: selectedModel, route: async () => ({ id: 'fixture', routeClass: 'local',
-    baseURL, apiKey: nativeKey, model: selectedModel, label: 'Fixture', contextWindow: 32768, maxTokens: 8192 }) }), file)
+  api = new LocalInference(async () => {
+    const route = async () => ({ id: 'fixture', routeClass: 'local' as const,
+      baseURL, apiKey: nativeKey, model: selectedModel, label: 'Fixture', contextWindow: 32768, maxTokens: 8192 })
+    return { model: selectedModel, route, reservationRoute: observeSlots ? route : undefined }
+  }, file)
   const connection = await api.start()
   const request = (path: string, input?: unknown, header?: Record<string, string>, signal?: AbortSignal) =>
     fetch(connection.origin + path, {
@@ -83,6 +93,7 @@ async function fixture(withhold = false, engineReply?: () => { mime: string; tex
   return {
     api, connection, request, forwarded: () => forwarded, closed: () => closed, payload: () => payload, key: () => key,
     chooseModel: (value: string) => { selectedModel = value },
+    slotChecks, setSlotStatus: (status: number) => { slotStatus = status },
   }
 }
 
@@ -130,6 +141,37 @@ describe('desktop local inference API', () => {
     expect((await server.request('/v1/chat/completions', { ...body, tools, chat_template: 'override' })).status).toBe(200)
     expect(server.payload()).toMatchObject({ tools })
     expect(server.payload()).not.toHaveProperty('chat_template')
+  })
+
+  it('checks the engine before issuing a reservation and before spending its request allowance', async () => {
+    const server = await fixture(false, undefined, receiptFile(), true)
+    server.setSlotStatus(503)
+    await expect(server.api.reserve()).rejects.toThrow('no available slots')
+    expect(server.api.reservation()).toBeNull()
+    expect(server.api.reservationUsage()).toBeNull()
+
+    server.setSlotStatus(200)
+    const lease = await server.api.reserve()
+    const headers = { authorization: `Bearer ${lease.key}` }
+    server.setSlotStatus(503)
+    const busy = await server.request('/v1/chat/completions', body, headers)
+    expect(busy.status).toBe(429)
+    expect(await busy.text()).not.toContain('private slot detail')
+    server.setSlotStatus(404)
+    expect((await server.request('/v1/chat/completions', body, headers)).status).toBe(503)
+    expect((await server.request('/slots?fail_on_no_slot=1', undefined, headers)).status).toBe(404)
+    expect(server.forwarded()).toBe(0)
+    expect(server.api.reservation()?.requestsLeft).toBe(lease.requestsLeft)
+    expect(server.api.reservationUsage()).toMatchObject({ admitted: 0, failed: 0, upstreamRequests: 0 })
+
+    server.setSlotStatus(200)
+    const result = await server.request('/v1/chat/completions', body, headers)
+    expect(result.status).toBe(200)
+    await result.json()
+    expect(server.slotChecks).toEqual(Array(5).fill(`Bearer ${nativeKey}`))
+    expect(server.forwarded()).toBe(1)
+    expect(server.api.reservation()?.requestsLeft).toBe(lease.requestsLeft - 1)
+    await expect.poll(() => server.api.reservationUsage()).toMatchObject({ admitted: 1, completed: 1, upstreamRequests: 1 })
   })
 
   it('reserves the slot for a second client and frees it when that client uses its bounded allowance', async () => {
