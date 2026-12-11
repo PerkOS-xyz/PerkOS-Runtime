@@ -55,7 +55,8 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     const runtime = ctx.runtimes.get('builtin')
     const model = (await runtime?.status())?.defaultModel
     if (runtime?.route === undefined || !model) throw new Error('Choose an installed local model in Settings.')
-    return { model, route: () => runtime.route!(model) }
+    return { model, route: () => runtime.route!(model),
+      reservationRoute: runtime.reservationRoute === undefined ? undefined : () => runtime.reservationRoute!(model) }
   }, inferenceReceipt, error => ctx.get('log')?.error('io.step', 'Could not save local inference usage', error, { expected: true }))
   const currentInferenceReceipt = () => {
     const usage = inference.reservationUsage()

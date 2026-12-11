@@ -235,7 +235,11 @@ export class BuiltinEngine {
    * let finish starting and stopped first. An answer it was giving is cut.
    * @param model - the model to run.
    */
-  async start(model: LocalModel): Promise<LocalServer> {
+  async start(model: LocalModel, { replaceModel = true }: { replaceModel?: boolean } = {}): Promise<LocalServer> {
+    const current = this.starting?.model ?? this.server?.model
+    if (!replaceModel && current !== undefined && current.id !== model.id) {
+      throw new Error('A different local model is in use. Try the reservation again when it is free.')
+    }
     if (this.closed || shuttingDown) throw new Error('The built-in model engine is shutting down.')
     if (this.starting !== undefined) {
       if (this.starting.model.id === model.id) return this.starting.done

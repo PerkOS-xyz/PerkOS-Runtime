@@ -114,6 +114,8 @@ export interface BotRuntime {
    * @returns the endpoint, or throws with a sentence the person can act on.
    */
   route?(model: string, avoid?: string[]): Promise<EngineRoute>
+  /** Open a local inference route without replacing a different model that is in use. */
+  reservationRoute?(model: string): Promise<EngineRoute>
   /** Known reading window in tokens, including runtimes that have no API route. */
   contextWindow?(model: string): number | undefined
   /**

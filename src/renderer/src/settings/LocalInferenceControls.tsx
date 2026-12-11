@@ -87,7 +87,7 @@ export function LocalInferenceControls({ model }: { model?: string }) {
           })}>Stop API</button>
           <details>
             <summary>Reserve capacity for a local client</summary>
-            <p className="hint">Give one client the local API slot for up to {LOCAL_INFERENCE_RESERVATION.durationMs / 60_000} minutes, with {LOCAL_INFERENCE_RESERVATION.requests} requests and {LOCAL_INFERENCE_RESERVATION.maxOutputTokens} output tokens per request. Other clients resume when the reservation ends or uses its requests.</p>
+            <p className="hint">Give one client the local API slot for up to {LOCAL_INFERENCE_RESERVATION.durationMs / 60_000} minutes, with {LOCAL_INFERENCE_RESERVATION.requests} requests and {LOCAL_INFERENCE_RESERVATION.maxOutputTokens} output tokens per request. Other local API clients resume when it ends or uses its requests. A busy model can ask the reserved client to retry without using a request.</p>
             {reservation === null ? <button type="button" className="ghost" disabled={busy || model === undefined} onClick={() => void run(async () => {
               const { key, origin: _origin, ...current } = await api.reserve()
               setReservation(current)
