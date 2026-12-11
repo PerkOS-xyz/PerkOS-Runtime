@@ -1,9 +1,9 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import type { CoreEvent } from '../src/shared/contract'
+import type { BotDraft, CoreEvent } from '../src/shared/contract'
 import { Bots } from '../src/main/core/bots'
 import { Orgs } from '../src/main/core/orgs'
 import { Chats, NOBODY_HERE } from '../src/main/core/chats'
@@ -64,6 +64,7 @@ describe('bots', () => {
     const [sparky] = ctx.bots.list()
     expect(sparky?.name).toBe('Sparky')
     expect(sparky?.runtime).toBe('builtin')
+    expect(sparky?.profileVersion).toBe(1)
 
     const writer = ctx.bots.create({ name: '  Writer ', role: ' marketing ', runtime: 'echo', model: '', instructions: 'Write.' })
     expect(writer.name).toBe('Writer')
@@ -72,7 +73,7 @@ describe('bots', () => {
 
     await ctx.fiber.dispose()
     ctx = await boot()
-    expect(ctx.bots.list().map(bot => bot.name)).toEqual(['Sparky', 'Editor'])
+    expect(ctx.bots.list().map(bot => [bot.name, bot.profileVersion])).toEqual([['Sparky', 1], ['Editor', 2]])
   })
 
   it('gives bots saved before roles existed a role, so none is lost', async () => {
@@ -82,7 +83,44 @@ describe('bots', () => {
       { id: 'b', name: 'Researcher', hue: 205, runtime: 'ollama', model: '', instructions: '', createdAt: 2 },
     ]))
     ctx = await boot()
-    expect(ctx.bots.list().map(bot => [bot.name, bot.role])).toEqual([['Sparky', 'assistant'], ['Researcher', '']])
+    expect(ctx.bots.list().map(bot => [bot.name, bot.role, bot.profileVersion]))
+      .toEqual([['Sparky', 'assistant', 1], ['Researcher', '', 1]])
+    expect(JSON.parse(readFileSync(join(dataDir, 'bots.json'), 'utf8')).map((bot: { profileVersion: number }) => bot.profileVersion))
+      .toEqual([1, 1])
+  })
+
+  it('writes a missing version without changing an otherwise current profile', async () => {
+    const { profileVersion: _version, ...stored } = ctx.bots.create({
+      name: 'Writer', role: 'builder', runtime: 'echo', model: '', instructions: 'Write.',
+    })
+    await ctx.fiber.dispose()
+    const file = join(dataDir, 'bots.json')
+    writeFileSync(file, JSON.stringify([stored]))
+    ctx = await boot()
+    expect(ctx.bots.get(stored.id)).toEqual({ ...stored, profileVersion: 1 })
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual([{ ...stored, profileVersion: 1 }])
+  })
+
+  it('versions effective definition edits and starts copies at version one', () => {
+    const bot = ctx.bots.create({ name: 'Writer', role: 'builder', runtime: 'echo', model: '', instructions: 'Write.' })
+    const { id: orgId } = ctx.orgs.create('Other business')
+    const edits: Partial<BotDraft>[] = [
+      { name: 'Editor' }, { role: 'reviewer' }, { runtime: 'codex' }, { model: 'model-a' },
+      { effort: 'high' }, { codexAutoEffort: false }, { instructions: 'Review.' },
+      { dailyTokens: 10_000 }, { orgId },
+    ]
+    for (const [index, edit] of edits.entries()) {
+      expect(ctx.bots.update(bot.id, edit).profileVersion).toBe(index + 2)
+    }
+    const version = edits.length + 1
+    expect(ctx.bots.update(bot.id, { instructions: '  Review. ', avatar: 2, dailyTokens: 10_000.8 }).profileVersion).toBe(version)
+    const current = ctx.bots.get(bot.id)!
+    ctx.bots.observe(current, { model: 'reported-model', modelSource: 'reported' })
+    ctx.bots.observeCommand(bot.id, 'ran')
+    expect(ctx.bots.get(bot.id)).toMatchObject({ profileVersion: version, commandOutcome: 'ran' })
+    const [copy] = ctx.bots.copy(bot.id, ['Second editor'])
+    expect(copy).toMatchObject({ profileVersion: 1, instructions: 'Review.', orgId })
+    expect(copy?.id).not.toBe(bot.id)
   })
 
   it('refuses a bot without a name', () => {

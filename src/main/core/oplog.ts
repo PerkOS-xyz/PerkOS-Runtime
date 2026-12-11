@@ -389,7 +389,7 @@ function personApprovalField(entity: string, field: string, json: string): boole
   return (entity === 'task' && ((field === 'approvalBy' && json === '"person"')
     || (field === 'reviewNotice' && json === JSON.stringify(PERSON_APPROVED))))
     || (entity === 'merge-request' && ((field === 'sensitiveApprovals' && json !== '[]' && json !== 'null')
-      || (field === 'resumeManualMerge' && json === 'true')))
+      || (field === 'resumeManualMerge' && json === 'true') || field === 'submission'))
 }
 
 /**
@@ -402,12 +402,12 @@ const FIELD_WRITERS = {
   taskOwner: new Set([
     'attempt', 'blockedProof', 'branch', 'changeSummary', 'commandAttempt', 'diffBase', 'diffStart', 'editedAt',
     'editedFiles', 'error', 'mergeChecks', 'observedRuntime', 'pr', 'proof', 'pushRepo', 'repairReviewOwners',
-    'result', 'supportDeliveries', 'folderDeliveries', 'worktree', TASK_LEASE,
+    'result', 'supportDeliveries', 'folderDeliveries', 'folderCriterionEvidence', 'reviewCriterionEvidence', 'reviewComments', 'worktree', TASK_LEASE,
   ]),
   reviewOwner: new Set(['taskId', 'nodeId', 'parts', 'expiredAt']),
   reviewer: new Set([
     'state', 'note', 'reasons', 'look', 'decision', 'scopeReason', 'startedAt', 'starts', 'finishedAt',
-    'observedRuntime', 'firstLineMs', 'read',
+    'observedRuntime', 'firstLineMs', 'read', 'openRulesReceipt',
   ]),
 }
 
@@ -1043,6 +1043,10 @@ export class OpLog {
       return 'refused'
     }
     if (!atWindow && personApprovalField(entity, field, json)) return 'refused'
+    if (entity === 'merge-request' && field === 'submission') {
+      const merger = this.current(scope, 'project', scope.slice('project:'.length), 'merger')
+      return merger && (JSON.parse(merger.value) as { nodeId?: string } | null)?.nodeId === node ? 'allowed' : 'refused'
+    }
     const approvesMerge = entity === 'task' && field === 'mergeApproval' && json !== 'null'
     if (approvesMerge && !atWindow) {
       const approval = this.current(scope, entity, entityId, 'approvalBy')
@@ -1077,6 +1081,7 @@ export class OpLog {
       return 'refused'
     }
     if (entity !== 'review') return 'allowed'
+    if (field === 'openRulesReceipt' && (!verifiedOrigin || !/^"[a-f0-9]{64}"$/.test(json))) return 'refused'
     const controlsRequest = FIELD_WRITERS.reviewOwner.has(field)
     if (!controlsRequest && !FIELD_WRITERS.reviewer.has(field)) return 'allowed'
     const request = this.current(scope, entity, entityId, 'taskId')
@@ -1381,7 +1386,8 @@ export class OpLog {
 
   /** Read fields from the designated writer rather than the merged value. */
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
-    const filter = fields === 'all' ? '' : fields === 'summary' ? "AND field NOT IN ('prompt', 'diff', 'promptTrims', 'alternate')" : "AND field IN ('prompt', 'diff', 'promptTrims', 'alternate')"
+    const reviewEvidence = "('prompt', 'diff', 'promptTrims', 'alternate', 'openRulesReceipt')"
+    const filter = fields === 'all' ? '' : `AND field ${fields === 'summary' ? 'NOT IN' : 'IN'} ${reviewEvidence}`
     const rows = this.database.prepare(`SELECT field, value FROM ${this.historyTable} o
       WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? AND value IS NOT NULL AND ${this.accepted('o')} ${filter} ORDER BY seq`)
       .all(scope, entity, entityId, node) as Array<{ field: string; value: string }>

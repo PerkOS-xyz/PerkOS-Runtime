@@ -87,8 +87,14 @@ export function appFrames(stack: string | undefined, limit = 3): Array<{ name: s
 /** One fold run: the same line repeating, counted instead of written. */
 interface Run { level: LogLevel; msg: string; text: string; ids: LogFields; event: string; first: number; last: number; since: number; count: number; extra: Record<string, unknown> }
 
-function redactEntry(entry: LogEntry | Record<string, unknown>): LogEntry {
+export function redactEntry(entry: LogEntry | Record<string, unknown>): LogEntry {
   const clean = redact(entry) as LogEntry
+  if (entry.event === 'knowledge.sent') {
+    const data = entry.data as { sourceCount?: unknown; titles?: unknown } | null | undefined
+    const sourceCount = typeof data?.sourceCount === 'number' && Number.isSafeInteger(data.sourceCount) && data.sourceCount >= 0
+      ? data.sourceCount : Array.isArray(data?.titles) ? data.titles.length : 0
+    clean.data = { sourceCount }
+  }
   if (entry.event === 'review.verdict' || entry.event === 'review.failed' || entry.event === 'review.cancelled') {
     const summary = (entry.data as { summary?: unknown } | null)?.summary
     if (typeof summary === 'string' && clean.data && typeof clean.data === 'object') Object.assign(clean.data, { summary: journalSummary(summary) })

@@ -144,6 +144,33 @@ it('keeps failures independent and recovers through manual and scheduled refresh
   expect(current.errors).toEqual([])
 })
 
+it('stops periodic reads while hidden, applies live events and catches up when visible', async () => {
+  let visibility = 'visible'
+  const state = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility)
+  const setVisibility = mode => act(async () => {
+    visibility = mode
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  try {
+    await render({ projects: [project('local', local), project('remote', alpha)], nodes: [node('alpha')] })
+    await setVisibility('hidden')
+    api.nodes.call.mockClear()
+    api.projects.sparky.decisions.mockClear()
+    const stoppedAt = current.now
+    await tick(45_000)
+    expect(api.nodes.call).not.toHaveBeenCalled()
+    expect(api.projects.sparky.decisions).not.toHaveBeenCalled()
+    expect(current.now).toBe(stoppedAt)
+    await send({ type: 'tasks/delta', projectId: 'local', version: 1, epoch: 'epoch', revision: 2, added: [card('live while hidden')], removed: ['local card'], changed: [] })
+    expect(snapshotProject('local').board.tasks).toEqual([card('live while hidden')])
+
+    await setVisibility('visible')
+    expect(api.nodes.call.mock.calls.some(([, method]) => method === 'tasks.work')).toBe(true)
+    expect(api.projects.sparky.decisions).toHaveBeenCalledExactlyOnceWith('local')
+    expect(current.now).toBeGreaterThan(stoppedAt)
+  } finally { state.mockRestore() }
+})
+
 it('replays a racing board event and applies changes without reading again', async () => {
   const pending = deferred()
   api.tasks.snapshot.mockReturnValueOnce(pending.promise)
