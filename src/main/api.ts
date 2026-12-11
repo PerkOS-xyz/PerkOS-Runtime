@@ -115,6 +115,7 @@ export interface ApiHost {
   confirmUpdateRelease?(release: UpdateRelease, computers: string[]): Promise<boolean>
   confirmCloudTransferPreview?(preview: KernelCloudTransferPreview): Promise<boolean>
   confirmCloudTransferReservation?(details: KernelCloudReservationConfirmation): Promise<boolean>
+  provisionCloudReservationKey?(projectId: string): Promise<boolean>
   /** Send a system notice on the desktop host. */
   testNotice?(): void
   openWindow?(projectId: string): void
@@ -184,6 +185,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow',
   'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
+  'kernelExecution.provisionCloudReservationKey',
   'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
@@ -1582,6 +1584,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         throw new Error('Confirm the Cloud reservation from the desktop window.')
       }
       return ctx.kernelExecution.reserveCloudTransfer(text(id, 'project'), text(revision, 'preview revision'), host.confirmCloudTransferReservation)
+    },
+    'kernelExecution.provisionCloudReservationKey': id => {
+      requireWindowSetting()
+      if (host.mcp || !host.provisionCloudReservationKey) throw new Error(NOT_FROM_A_DEVICE)
+      return host.provisionCloudReservationKey(text(id, 'project'))
     },
     'kernelExecution.start': (id, taskId, revision) => {
       requireWindowSetting()

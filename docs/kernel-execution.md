@@ -45,6 +45,6 @@ The operator may install a public `kernel-cloud-reservation.json` record in the 
 | `destinationCertificate` | The exact public PEM server certificate for the destination Kernel. |
 | `issuer` | Exactly `origin` (canonical HTTPS origin), `ca` (PEM trust certificates) and `certificate` (PEM client certificate, followed by any intermediates). |
 
-Provision the matching client private key in Runtime's system-keychain-backed secret store at `kernel-cloud-reservation/<bindingId>/issuer-key`. The record contains public transport certificates only. Restart the desktop. Reservation stays unavailable when the keychain, key or matching local Kernel binding is missing.
+The record contains public transport certificates only. In the enrolled project's **Workspace → Kernel execution**, choose **Install Cloud reservation key**. Select the matching client private key PEM in the native file picker and confirm the enrollment and issuer. Runtime seals the key with the system keychain. Restart the desktop to load the key. Reservation stays unavailable when the keychain, key or matching local Kernel binding is missing.
 
 After recording the intent, choose **Reserve Cloud destination** and confirm on the desktop before approving in the browser. Runtime uses the account sign-in host for the browser approval and the separate enrolled issuer for the grant. Loading the profile makes no reservation requests. Headless Runtime keeps the reservation connector disabled.

@@ -1,4 +1,6 @@
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { generateKeyPairSync } from 'node:crypto'
+import { mkdtemp, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { EventEmitter } from 'node:events'
@@ -8,6 +10,8 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE } from '../src/main/api'
 import { AppWindows } from '../src/main/app-windows'
 import { connectBridge, EVENT_CHANNEL } from '../src/main/bridge'
+import { Secrets } from '../src/main/core/secrets'
+import { writeJson } from '../src/main/core/store'
 import { forwardEvents } from '../src/main/events'
 import { BOARD_VERSION, type BoardDelta } from '../src/shared/board-events'
 
@@ -15,13 +19,14 @@ import { buildApi } from '../src/shared/client'
 import { readDesk } from '../src/shared/desks'
 
 type Sender = { sender: unknown; senderFrame?: unknown }
-const { handlers, save, open } = vi.hoisted(() => ({
+const { handlers, save, open, message } = vi.hoisted(() => ({
   handlers: new Map<string, (event: Sender, ...args: unknown[]) => Promise<unknown>>(),
   save: vi.fn(async (): Promise<{ canceled: boolean; filePath?: string }> => ({ canceled: true })),
-  open: vi.fn(async () => ({ canceled: true })),
+  open: vi.fn(async (): Promise<{ canceled: boolean; filePaths: string[] }> => ({ canceled: true, filePaths: [] })),
+  message: vi.fn(async () => ({ response: 0 })),
 }))
 vi.mock('electron', () => ({
-  dialog: { showSaveDialog: save, showOpenDialog: open },
+  dialog: { showSaveDialog: save, showOpenDialog: open, showMessageBox: message },
   ipcMain: {
     handle: (name: string, handler: (event: Sender, ...args: unknown[]) => Promise<unknown>) => handlers.set(name, handler),
     removeHandler: (name: string) => handlers.delete(name),
@@ -180,6 +185,113 @@ it('parents open dialogs to the calling window and falls back to the first windo
   expect(open).toHaveBeenLastCalledWith(second.window, expect.anything())
   await expect(pickFolder(makeWindow().event)).resolves.toBeUndefined()
   expect(open).toHaveBeenLastCalledWith(first.window, expect.anything())
+})
+
+it('seals only the matching Cloud key after confirmation from an owned desktop window', async () => {
+  const { ctx, second } = setup(true)
+  const dir = await mkdtemp(join(tmpdir(), 'perkos-cloud-key-window-'))
+  const method = 'kernelExecution.provisionCloudReservationKey'
+  const error = 'Could not save the Cloud reservation key. Check the local enrollment, matching PEM and system keychain.'
+  const ref = 'kernel-cloud-reservation/window-fixture/issuer-key'
+  try {
+    const key = join(dir, 'temporary.pem')
+    const cert = join(dir, 'client.pem')
+    execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+      '-nodes', '-days', '1', '-subj', '/CN=provision-fixture', '-out', cert, '-keyout', key], { stdio: 'ignore', timeout: 10_000 })
+    const certificate = await readFile(cert, 'utf8')
+    const pem = (await readFile(key, 'utf8')).trim()
+    const scope = { organizationId: 'org', projectId: 'project' }
+    const source = { scope, authority: { authorityId: 'source', authorityEpoch: 1 } }
+    const destination = { scope, authority: { authorityId: 'destination', authorityEpoch: 2 } }
+    const sourceOrigin = 'https://127.0.0.1:1414'
+    const accountId = '0x' + '2'.repeat(40)
+    const profile = { bindingId: 'window-fixture', accountId, principalId: 'principal',
+      deviceId: 'fixture-device', deviceEpoch: 1, source, destination, sourceOrigin, destinationOrigin: 'https://cloud.fixture.invalid',
+      destinationCertificate: certificate, issuer: { origin: 'https://grants.fixture.invalid', ca: certificate, certificate } }
+    const file = join(dir, 'kernel-cloud-reservation.json')
+    const localFile = join(dir, 'kernel-execution.json')
+    const local = { ...source, runtimeProjectId: 'project', runtimeOrgId: 'org', principalId: profile.principalId,
+      token: 'fixture-token', configurationRef: 'fixture', origin: sourceOrigin, certificate,
+      cloudTransferPreview: { ...destination, account: { chain: 'evm', wallet: accountId } } }
+    writeJson(localFile, local)
+    writeJson(file, profile)
+    const encrypt = vi.fn(async () => Buffer.from('sealed-by-fixture-keychain'))
+    await ctx.plugin(Secrets, { dataDir: dir, box: { available: async () => true, encrypt, decrypt: async () => pem } })
+    Object.assign(ctx, {
+      db: { dataDir: dir },
+      account: { cloudBrowserOrigin: () => 'https://auth.fixture.invalid' },
+      projects: { project: (id: string) => ({ id, orgId: 'org' }) },
+      kernelExecution: { view: () => ({ cloudTransferPreview: true }) },
+    })
+    const ipc = handlers.get('perkos:' + method)!
+    const client = buildApi(async <T>(name: string, ...args: unknown[]) =>
+      await handlers.get('perkos:' + name)!(second.event, ...args) as T, () => () => {})
+    const install = () => client.kernelExecution.provisionCloudReservationKey('project')
+    const picked = { canceled: false, filePaths: [key] }
+    await expect(ipc(makeWindow().event, 'project')).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(ipc({ ...second.event, senderFrame: {} }, 'project')).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(client.kernelExecution.provisionCloudReservationKey('other-project')).rejects.toThrow(error)
+    expect(open).not.toHaveBeenCalled()
+    await expect(install()).resolves.toBe(false)
+    expect(open).toHaveBeenLastCalledWith(second.window, expect.objectContaining({ properties: ['openFile'] }))
+    const wrongKey = join(dir, 'wrong.pem')
+    const other = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey.export({ type: 'pkcs8', format: 'pem' })
+    await writeFile(wrongKey, other)
+    const tooBig = join(dir, 'too-large.pem')
+    await writeFile(tooBig, Buffer.alloc(32 * 1024 + 1))
+    const link = join(dir, 'symlink.pem')
+    await symlink(key, link)
+    for (const badFile of [cert, wrongKey, tooBig, link]) {
+      open.mockResolvedValueOnce({ canceled: false, filePaths: [badFile] })
+      await expect(install()).rejects.toThrow(error)
+    }
+    open.mockImplementationOnce(async () => {
+      writeJson(file, { ...profile, bindingId: 'changed' })
+      return picked
+    })
+    await expect(install()).rejects.toThrow(error)
+    expect(message).not.toHaveBeenCalled()
+    writeJson(file, profile)
+    open.mockResolvedValueOnce(picked)
+    await expect(install()).resolves.toBe(false)
+    open.mockResolvedValueOnce(picked)
+    message.mockImplementationOnce(async () => {
+      writeJson(localFile, { ...local, configurationRef: 'changed' })
+      return { response: 1 }
+    })
+    await expect(install()).rejects.toThrow(error)
+    expect(encrypt).not.toHaveBeenCalled()
+    expect(ctx.secrets.has(ref)).toBe(false)
+    writeJson(localFile, local)
+    await ctx.secrets.set('kernel-cloud-reservation/elsewhere/issuer-key', 'other-fixture')
+    encrypt.mockClear()
+    open.mockResolvedValueOnce(picked)
+    message.mockResolvedValueOnce({ response: 1 })
+    await expect(install()).resolves.toBe(true)
+    expect(encrypt).toHaveBeenCalledExactlyOnceWith(pem)
+    expect(message).toHaveBeenLastCalledWith(second.window, expect.objectContaining({ defaultId: 0,
+      detail: 'Enrollment window-fixture\nIssuer https://grants.fixture.invalid\nRestart Runtime to load this key.' }))
+    const saved = JSON.parse(await readFile(join(dir, 'secrets.json'), 'utf8'))
+    expect(Object.keys(saved)).toEqual(['kernel-cloud-reservation/elsewhere/issuer-key', ref])
+    expect(JSON.stringify(saved)).not.toContain('PRIVATE KEY')
+    open.mockResolvedValueOnce(picked)
+    await expect(install()).resolves.toBe(false)
+    expect(message).toHaveBeenLastCalledWith(second.window, expect.objectContaining({ buttons: ['Cancel', 'Replace key'] }))
+    expect(encrypt).toHaveBeenCalledTimes(1)
+  } finally { await rm(dir, { recursive: true, force: true }) }
+})
+
+it('keeps Cloud key provisioning out of linked, headless and MCP transports', () => {
+  const { ctx } = setup(false)
+  const provision = vi.fn(async () => true)
+  const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+  for (const caller of [{ local: false, peer: 'peer' }, { local: false }, { local: true, mcp: true }]) {
+    const api = createApi(ctx, { ...host, ...caller, provisionCloudReservationKey: provision })
+    try {
+      expect(() => api.handlers['kernelExecution.provisionCloudReservationKey']!('project')).toThrow()
+    } finally { api.dispose() }
+  }
+  expect(provision).not.toHaveBeenCalled()
 })
 
 it('exports checked desk JSON privately from the calling window and returns false on cancel', async () => {
