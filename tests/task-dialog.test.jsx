@@ -4,6 +4,7 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { TaskDialog } from '../src/renderer/src/work/Dialogs'
+import { ReviewCriterionEvidence } from '../src/renderer/src/work/ReviewCriterionEvidence'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { reviewDeliveryRevision } from '../src/shared/review'
 import { criterionEvidenceRevision } from '../src/shared/review-feedback'
@@ -895,6 +896,52 @@ it('links a run check to a criterion and keeps earlier evidence visible in Revie
   expect(window.perkos.tasks.linkReviewCriterionEvidence).toHaveBeenCalledExactlyOnceWith(task.id, reviewDeliveryRevision(task),
     { kind: 'criterion', line: 1, text: 'Show totals' }, { kind: 'check', receipt })
   expect(section.querySelector('[role="status"]').textContent).toBe('Evidence linked.')
+})
+
+it('opens a screenshot for the exact earlier criterion and shows when its copy is unavailable', async () => {
+  const ref = { runId: 'old-run', revision: 'old-revision', line: 1, criterionHash: '1'.repeat(64), sha256: '2'.repeat(64) }
+  const task = { ...reviewTask, acceptance: 'Show totals', attempt: { runId: 'new-run', runNumber: 2 },
+    reviewCriterionEvidence: [{ runId: ref.runId, revision: ref.revision, attempt: 1, links: [
+      { line: ref.line, criterionHash: ref.criterionHash, criterion: 'Show prices', label: 'Browser after fix',
+        artifact: { kind: 'capture', sha256: ref.sha256 } },
+    ] }],
+  }
+  const { node } = await mount(task)
+  const data = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB'
+  const read = window.perkos.tasks.reviewCriterionCapture = vi.fn().mockResolvedValueOnce(data)
+    .mockRejectedValueOnce(new Error('This saved screenshot is unavailable.'))
+  const section = node.querySelector('[aria-label="Checks and artifact evidence"]')
+  const preview = () => section.querySelector('button')
+  expect(section.textContent).toContain('Attempt 1 · Show prices · Browser after fix')
+  await act(async () => preview().click())
+  expect(read).toHaveBeenCalledExactlyOnceWith(task.id, task.projectId, ref)
+  const image = section.querySelector('img')
+  expect(image.getAttribute('src')).toBe('data:image/png;base64,' + data)
+  expect(image.alt).toBe('Browser after fix')
+  await act(async () => preview().click())
+  expect(section.querySelector('img')).toBeNull()
+  await act(async () => preview().click())
+  expect(section.querySelector('[role="alert"]').textContent).toBe('This saved screenshot is unavailable.')
+})
+
+it('discards an open screenshot when the active project changes before the read finishes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const pending = Promise.withResolvers()
+  const read = vi.fn().mockReturnValueOnce(pending.promise)
+  window.perkos = { tasks: { reviewCriterionCapture: read } }
+  const task = { ...reviewTask, projectId: 'first-project', reviewCriterionEvidence: [{ runId: 'old-run', revision: 'old-review', attempt: 1,
+    links: [{ line: 1, criterion: 'Show prices', criterionHash: 'a'.repeat(64), label: 'Screenshot', artifact: { kind: 'capture', sha256: 'b'.repeat(64) } }] }] }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  const render = projectId => act(async () => root.render(<ReviewCriterionEvidence task={{ ...task, projectId }} editable={false} />))
+  await render('first-project')
+  await act(async () => node.querySelector('button').click())
+  expect(read).toHaveBeenCalledTimes(1)
+  await render('second-project')
+  await act(async () => pending.resolve('iVBORw0KGgoAAAANSUhEUgAAAAEAAAAB'))
+  expect(node.querySelector('img')).toBeNull()
+  expect(node.querySelector('button').textContent).toBe('Open screenshot')
+  expect(read).toHaveBeenCalledTimes(1)
 })
 
 it('shows the original check time on the card and requests a fresh run', async () => {
