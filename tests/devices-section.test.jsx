@@ -55,6 +55,56 @@ it('shows the lending request and pre-fills the window’s grant review with its
   }
 })
 
+it('shows receipt-backed and metered usage and verifies the local grant end in the audit', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const endedAt = Date.now()
+  const grant = { id: 'grant', holder: 'A'.repeat(43), issuer: 'B'.repeat(43), seat: { id: 'agent', modelRoute: 'local' },
+    limits: { until: endedAt + 60_000, taskLimit: 2, tokenBudget: 100, minuteBudget: 10 } }
+  const usage = { tasks: 1, tokens: 12, minutes: 1.75 }
+  const status = { enabled: false, port: 3170, urls: [], devices: [],
+    lendingGrants: [{ grant, direction: 'borrowed', peerName: 'Lender', usage, endedAt }] }
+  const audit = { grant, journal: { entries: [] }, receiptHashes: [], summary: {
+    direction: 'borrowed', acceptedTasks: 1, signedReceipts: 2, countersignedReceipts: 1, claimsWithoutReceipt: 1,
+    receiptUsage: { tokens: 9, minutes: 1.5 }, meteredUsage: usage, reconciliation: 'difference',
+    access: { state: 'grant-ended', at: endedAt, journalSigned: true },
+  } }
+  const comparison = { state: 'pending', matchedReceipts: 1, pendingClaims: 1, divergentClaims: 0,
+    observedUsage: { tasks: 1, tokens: 9, minutes: 1.5 } }
+  const call = vi.fn(async method => method === 'remote.status' ? status : method === 'remote.lendingAudit' ? audit
+    : method === 'remote.reconcileLendingAudit' ? comparison : method === 'remote.linkRequests' ? [] : undefined)
+  window.perkos = buildApi(call, () => () => {})
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(<DevicesSection />))
+    const trail = [...container.querySelectorAll('details')].find(details => details.querySelector('summary').textContent === 'Lending audit trail')
+    await act(async () => {
+      trail.open = true
+      trail.dispatchEvent(new Event('toggle'))
+    })
+    expect(call).toHaveBeenCalledWith('remote.lendingAudit', grant.id)
+    const summary = container.querySelector('[aria-label="Lending reconciliation"]')
+    expect(summary.textContent).toContain('Receipts with both signatures1 / 2')
+    expect(summary.textContent).toContain('Signed receipt usage9 tokens')
+    expect(summary.textContent).toContain('Metered usage1 accepted tasks · 12 tokens')
+    expect(summary.textContent).toContain('Usage differs from signed receipts')
+    expect(summary.textContent).toContain('Signed in this journal')
+    expect(summary.textContent).toContain('may still be awaiting the granting computer’s acknowledgment')
+    const compare = [...trail.querySelectorAll('button')].find(button => button.textContent === 'Compare audit file')
+    await act(async () => compare.click())
+    expect(call).toHaveBeenCalledWith('remote.reconcileLendingAudit', grant.id)
+    const compared = trail.querySelector('[aria-label="Lending audit comparison"]')
+    expect(compared.textContent).toContain('More signed evidence is needed.')
+    expect(compared.textContent).toContain('Pending claims1')
+    expect(compared.textContent).toContain('Agreed usage1 accepted tasks · 9 tokens')
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    delete window.perkos
+    vi.unstubAllGlobals()
+  }
+})
+
 it('puts the computer fingerprint in the HTTPS pairing QR and shows a new device at Only look', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const fingerprint = '56E9-D81A-390B-05D2'

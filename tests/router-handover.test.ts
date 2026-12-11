@@ -240,7 +240,8 @@ it.each(['pushed branch', 'main'] as const)('recovers from %s and stops the form
     const recoveredRun = holdBuild(ctx)
     const item = owner.projects.createTask({ projectId: project.id, name: 'Recover me', agentId: builder.id, pin: true })
     owner.work.start(item.id)
-    await expect.poll(() => originalRun.mock.calls.length).toBe(1)
+    // The fixture prepares a real Git worktree before the original builder starts.
+    await expect.poll(() => originalRun.mock.calls.length, { timeout: 8_000 }).toBe(1)
     const active = owner.projects.task(item.id)!
     const { worktree, branch } = active
     if (worktree === undefined || branch === undefined) throw new Error('Expected the original task checkout.')
@@ -279,7 +280,8 @@ it.each(['pushed branch', 'main'] as const)('recovers from %s and stops the form
 
     await ctx.plugin(Scheduler)
     expect(await ctx.scheduler.look()).toEqual([item.id])
-    await expect.poll(() => recoveredRun.mock.calls.length).toBe(1)
+    // Restoring the checkout fetches a real test branch before the worker enters.
+    await expect.poll(() => recoveredRun.mock.calls.length, { timeout: 8_000 }).toBe(1)
     const resumed = ctx.projects.task(item.id)!
     expect(resumed).toMatchObject({ status: 'In progress', worktree: expect.any(String), branch, diffStart: main, ownerCounter: counter + 1 })
     expect(git(resumed.worktree!, 'rev-parse', 'HEAD')).toBe(expectedHead)
@@ -292,7 +294,7 @@ it.each(['pushed branch', 'main'] as const)('recovers from %s and stops the form
     vi.useRealTimers()
     await owner.fiber.dispose()
   }
-})
+}, 22_000)
 
 it('moves a ready task in one write and journals where it went and why', async () => {
   const self = ctx.nodes.self()

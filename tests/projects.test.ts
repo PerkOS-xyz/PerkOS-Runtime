@@ -6,6 +6,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resolveBoardColumn, type BoardColumn } from '../src/shared/board-columns'
 import { buildApi } from '../src/shared/client'
 import { createApi } from '../src/main/api'
+import { linkCall } from '../src/main/link-permission'
+import type { LinkPermission } from '../src/shared/contract'
 import { reviewSource } from '../src/main/core/work'
 import type { BuilderLimit, ReviewRecord, Task, TaskPlanning } from '../src/shared/contract'
 import { projectBrief } from '../src/main/core/project-chat'
@@ -41,6 +43,112 @@ async function core(folder = dataDir): Promise<Context> {
 }
 
 const desktop = { local: true, pickFolder: async () => undefined, openExternal: async () => {} }
+
+it('returns the original task after a lost creation response and a restart', async () => {
+  const first = await core()
+  let restarted: Context | undefined
+  let closed = false
+  try {
+    const project = first.projects.create({ orgId: first.orgs.active(), name: 'Receipt board' })
+    const draft = { projectId: project.id, name: 'First task', prompt: 'Draft the result' }
+    const firstApi = createApi(first, desktop)
+    const client = buildApi(async (method, ...args) => {
+      await firstApi.handlers[method]!(...args)
+      throw new Error('Connection lost after the write')
+    }, () => () => {})
+    await expect(client.tasks.create(draft, 'client-request-1')).rejects.toThrow('Connection lost')
+    const [written] = first.projects.board(project.id)
+    expect(written).toMatchObject(draft)
+    expect(written).not.toHaveProperty('creationReceipt')
+    await first.fiber.dispose()
+    closed = true
+
+    restarted = await core()
+    const create = createApi(restarted, desktop).handlers['tasks.createOnce']!
+    await expect(create(draft, 'client-request-1')).resolves.toMatchObject({ id: written!.id })
+    await expect(create({ ...draft, prompt: 'Different details' }, 'client-request-1')).rejects.toThrow('different details')
+    expect(restarted.projects.board(project.id)).toHaveLength(1)
+    restarted.projects.removeTask(written!.id)
+    await expect(create(draft, 'client-request-1')).rejects.toThrow('no longer exists')
+    expect(restarted.projects.board(project.id)).toHaveLength(0)
+  } finally {
+    await restarted?.fiber.dispose()
+    if (!closed) await first.fiber.dispose()
+  }
+})
+
+it('scopes creation requests to the authenticated session and project', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'First board' })
+    const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Another board' })
+    const draft = { projectId: project.id, name: 'Same fields' }
+    const device = (deviceId: string, device: string, scope: 'act' | 'view' = 'act') => createApi(ctx, {
+      ...desktop, local: false, scope, deviceId, device,
+    }).handlers['tasks.createOnce']!
+    const first = await device('phone', 'Display name')(draft, 'same-key') as Task
+    await expect(device('phone', 'Renamed')(draft, 'same-key')).resolves.toMatchObject({ id: first.id })
+    expect(() => device('phone', 'Renamed', 'view')(draft, 'same-key')).toThrow()
+    const anotherDevice = await device('tablet', 'Display name')(draft, 'same-key') as Task
+    const anotherProject = await device('phone', 'Display name')({ ...draft, projectId: other.id }, 'same-key') as Task
+    expect(new Set([first.id, anotherDevice.id, anotherProject.id]).size).toBe(3)
+
+    const peer = (node: string) => createApi(ctx, { ...desktop, local: false, peer: node }).handlers['tasks.createOnce']!
+    const linked = await peer('peer-one')(draft, 'same-key') as Task
+    await expect(peer('peer-one')(draft, 'same-key')).resolves.toMatchObject({ id: linked.id })
+    await expect(peer('peer-two')(draft, 'same-key')).resolves.not.toMatchObject({ id: linked.id })
+
+    const grant: LinkPermission = { projects: [project.id], agents: ['allowed'], may: ['see state', 'assign tasks'], givenAt: 1, givenBy: 'person', completed: 0 }
+    expect(linkCall(ctx, { ...grant, may: ['assign tasks'] }, 'tasks.createOnce', [draft, 'same-key']).allowed).toBe(false)
+    expect(linkCall(ctx, grant, 'tasks.createOnce', [{ ...draft, projectId: other.id }, 'same-key']).allowed).toBe(false)
+    const read = linkCall(ctx, grant, 'tasks.createOnce', [draft, 'same-key'])
+    expect(read.allowed).toBe(true)
+    expect(() => read.filter?.({ ...linked, agentId: 'excluded' })).toThrow('unavailable on this link')
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('keeps MCP assignment rules for new requests and returns an admitted task when its router stops moving work', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Coordinator board' })
+    const draft = { projectId: project.id, name: 'Use the router' }
+    const create = createApi(ctx, { ...desktop, local: false, scope: 'coordinate', mcp: true, deviceId: 'agent' }).handlers['tasks.createOnce']!
+    await expect(create(draft, 'router-request')).rejects.toThrow('This project has no router that moves tasks.')
+    expect(ctx.projects.board(project.id)).toHaveLength(0)
+    ctx.projects.setRouter(project.id, { nodeId: ctx.nodes.self().id, name: 'Here', moves: true })
+    const task = await create(draft, 'router-request') as Task
+    ctx.projects.setRouter(project.id, null)
+    await expect(create(draft, 'router-request')).resolves.toMatchObject({ id: task.id })
+    expect(ctx.projects.board(project.id)).toHaveLength(1)
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('creates a single linked build when concurrent requests pass admission together', async () => {
+  const ctx = await core()
+  try {
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Linked board' })
+    const peer = { id: 'builder-node', name: 'Build computer', url: 'https://builder.test', state: 'online' as const, linkedAt: 0, queued: [] }
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue([peer])
+    vi.spyOn(ctx.nodes, 'names').mockReturnValue({ node: peer.name, agent: 'Builder' })
+    let admit!: () => void
+    const admitted = new Promise<void>(resolve => { admit = resolve })
+    const check = vi.spyOn(ctx.projects, 'checkTaskComputer').mockImplementation(() => admitted)
+    vi.spyOn(ctx.nodes, 'call').mockRejectedValue(new Error('Router status is unavailable'))
+    const draft = { projectId: project.id, name: 'Build remotely', ownerNode: peer.id, agentId: 'builder' }
+    const create = createApi(ctx, desktop).handlers['tasks.createOnce']!
+    const first = create(draft, 'overlapping')
+    const second = create(draft, 'overlapping')
+    expect(check).toHaveBeenCalledTimes(2)
+    admit()
+    const [a, b] = await Promise.all([first, second]) as Task[]
+    expect(a).toMatchObject({ id: b!.id, ownerNode: peer.id })
+    expect(ctx.projects.board(project.id)).toHaveLength(1)
+    check.mockRejectedValueOnce(new Error('The computer went offline'))
+    await expect(create(draft, 'overlapping')).resolves.toMatchObject({ id: a!.id })
+    expect(check).toHaveBeenCalledTimes(2)
+    await expect(create({ ...draft, name: 'Different' }, 'overlapping')).rejects.toThrow('different details')
+  } finally { await ctx.fiber.dispose() }
+})
 
 it('refuses unmarked settings from a linked computer and applies the same settings from its window', async () => {
   const host = await core(mkdirSync(join(dataDir, 'host'), { recursive: true })!)

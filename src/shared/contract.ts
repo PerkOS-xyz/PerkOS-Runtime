@@ -123,6 +123,8 @@ export interface Bot {
   /** Let Runtime choose native reasoning effort for Codex builds. */
   codexAutoEffort?: boolean
   observedRuntime?: RuntimeIdentity
+  /** Positive revision of the saved agent definition. Older linked computers may omit it. */
+  profileVersion?: number
   /** Standing instructions sent as the system prompt. */
   instructions: string
   /** The most tokens the agent may use in a day, counted from midnight; none means no limit. */
@@ -307,6 +309,8 @@ export interface TaskAttempt {
   runId: string
   runNumber: number
   agentId: string
+  /** Agent definition selected for this execution, when the executing computer supplies it. */
+  agentProfileVersion?: number
 }
 
 export interface ContextTrim { window: number; budget: number; cut: Array<{ name: string; characters: number }> }
@@ -384,6 +388,7 @@ export interface ReviewRecord {
 
 /** Read on demand only; never saved in audit records. */
 export interface TaskDiffVersion {
+  reviewPatch?: { id: string; revision: string }
   name: string
   comparedWith: string
   tree?: string
@@ -415,6 +420,7 @@ export interface ProofShot {
 
 export interface ProofCaptureRun {
   taskId: string
+  runId?: string
   taskCode?: string
   attemptId: string
   runNumber: number
@@ -440,6 +446,8 @@ export interface TaskMedia {
 }
 
 export interface TaskProof {
+  /** The owner journal's receipt for a completed local command. */
+  executionReceipt?: string
   media?: TaskMedia
   /** Computer that executed this suite. */
   computer?: string
@@ -451,7 +459,10 @@ export interface TaskProof {
   ownFailedFiles?: string[]
   untouchedFailedFiles?: string[]
   image?: ProofImage
-  capture?: ProofCaptureRun & { shot: ProofShot }
+  capture?: ProofCaptureRun & (
+    | { shot: ProofShot; browserPhase?: never }
+    | { browserPhase: 'before' | 'after'; runId: string; shot?: never }
+  )
   status: 'passed' | 'failed' | 'skipped'
   label: string
   /** Git tree verified by this passing project check. */
@@ -538,6 +549,7 @@ export interface TaskNote {
   state: 'queued' | 'delivered' | 'recorded'
   kind?: 'send-back'
   reviewRevision?: string
+  reviewAnchor?: import('./review-feedback').ReviewFeedbackAnchor
 }
 
 export interface MergeTurnOverruns {
@@ -921,6 +933,11 @@ export interface Task {
   supportDeliveries?: import('./support').SupportDelivery[]
   /** File metadata captured at hand-in for recent attempts in a plain folder. */
   folderDeliveries?: import('./folder-delivery').FolderDelivery[]
+  /** Acceptance evidence recorded by the reviewer against saved deliveries. */
+  folderCriterionEvidence?: import('./folder-delivery').FolderDeliveryEvidence[]
+  reviewCriterionEvidence?: import('./review-criterion-evidence').ReviewCriterionEvidence[]
+  /** Comments are tied to a delivery and are never instructions for the agent. */
+  reviewComments?: import('./review-comments').ReviewComment[]
   /** Why the last run stopped without a result. */
   error?: string
   /** Up to eight recent send-back notes; emptied once a rule is proposed or matched. */
@@ -1408,7 +1425,7 @@ export interface Profile {
 }
 
 /** Fields a person sets when creating or editing a bot. */
-export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck' | 'routeClass'>
+export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck' | 'routeClass' | 'profileVersion'>
 
 /** Whether a runtime can answer now. */
 export type RuntimeState = 'unavailable' | 'needs-setup' | 'busy' | 'ready'
@@ -1445,6 +1462,8 @@ export interface BuiltinView {
     memoryGb: number
     /** How much of the memory a local model may use. */
     budgetGb: number
+    /** Snapshot from the computer's load sampler. Older nodes may omit it. */
+    freeMemory?: { gb: number; at: number }
     /** Free disk where the models are kept; absent when it could not be read. */
     freeDiskGb?: number
     /** Why no local model can run on it, when none can. */
@@ -1467,6 +1486,8 @@ export interface BuiltinModelView {
   source: string
   /** The model this variant was made from, when applicable. */
   base?: string
+  /** Format reported by the catalog filename, when recognizable. */
+  quantization?: string
   /** Seen to load and answer on the pinned engine. */
   tested: boolean
   sizeGb: number
@@ -1514,11 +1535,57 @@ export interface LocalInferenceConnection {
   key: string
 }
 
+export const LOCAL_INFERENCE_RESERVATION = {
+  durationMs: 5 * 60_000,
+  requests: 8,
+  maxOutputTokens: 512,
+  maxBodyBytes: 32 * 1024,
+  requestTimeoutMs: 30_000,
+} as const
+
+export interface LocalInferenceReservation {
+  id: string
+  model: string
+  expiresAt: number
+  requestsLeft: number
+}
+
+export type LocalInferenceReservedConnection = LocalInferenceReservation & LocalInferenceConnection
+
+export interface LocalInferenceReservationUsage {
+  id: string
+  model: string
+  state: 'active' | 'ended' | 'restarted'
+  admitted: number
+  completed: number
+  failed: number
+  cancelled: number
+  upstreamRequests: number
+  upstreamElapsedMs: number
+  /** Engine-reported usage for completed generations in this reservation. */
+  tokenUsage?: { counted: number; unreported: number; input: number; output: number }
+}
+
+/** The hash covers the UTF-8 bytes of JSON.stringify(receipt) as exported. */
+export interface LocalInferenceReceiptExport {
+  receipt: {
+    version: 1
+    usage: LocalInferenceReservationUsage
+    pendingRequests: number
+  }
+  sha256: string
+}
+
 export interface LocalInferenceApi {
   status(): Promise<LocalInferenceConnection | null>
   start(): Promise<LocalInferenceConnection>
   stop(): Promise<null>
   test(protocol: LocalInferenceProtocol): Promise<string>
+  reservation(): Promise<LocalInferenceReservation | null>
+  reservationUsage(): Promise<LocalInferenceReceiptExport | null>
+  exportReservationUsage(sha256: string): Promise<boolean>
+  reserve(): Promise<LocalInferenceReservedConnection>
+  revokeReservation(id: string): Promise<boolean>
 }
 
 export interface RuntimeStatus {
@@ -1939,7 +2006,35 @@ export type LendingJournalEntry = {
   grantId: string; author: string; at: number; previous: string | null; event: LendingJournalEvent; signature: string
 }
 export type LendingJournal = { entries: LendingJournalEntry[]; head: string | null }
-export type LendingAudit = { grant: LendingGrant; issuerKey: PublicJwk; journal: LendingJournal; receiptHashes: string[] }
+export interface LendingAuditSummary {
+  direction: LendingGrantView['direction']
+  /** One accepted task per task ID, even when several attempts were accepted. */
+  acceptedTasks: number
+  /** Unique issuer-signed receipts and how many also carry the borrower's signed outcome. */
+  signedReceipts: number
+  countersignedReceipts: number
+  /** Known task/claim counters with journal activity but no receipt. */
+  claimsWithoutReceipt: number
+  /** Signed usage of all receipts, including retries, rejected runs and receipts awaiting an outcome. */
+  receiptUsage: Pick<LendingUsage, 'tokens' | 'minutes'>
+  meteredUsage?: LendingUsage
+  /** Comparison on this computer, independent of delivery to the other computer. */
+  reconciliation: 'no-activity' | 'pending' | 'difference' | 'matched' | 'unavailable'
+  access: { state: 'active' | 'expired' | 'grant-ended' | 'link-ended'; at?: number; journalSigned: boolean }
+}
+export type LendingReconciliation =
+  | { state: 'invalid'; invalid: 'lender' | 'borrower' | 'contract' | 'usage' }
+  | {
+      state: 'no-activity' | 'pending' | 'matched' | 'divergent'
+      matchedReceipts: number
+      pendingClaims: number
+      divergentClaims: number
+      observedUsage: LendingUsage
+    }
+
+export type LendingAudit = {
+  grant: LendingGrant; issuerKey: PublicJwk; journal: LendingJournal; receiptHashes: string[]; summary: LendingAuditSummary
+}
 
 export const LENDING_TASK_STATES = ['queued', 'running', 'waiting for an answer', 'done', 'failed', 'cancelled', 'rejected'] as const
 export type LendingTaskState = typeof LENDING_TASK_STATES[number]
@@ -2355,6 +2450,8 @@ export interface NodeLoadSample extends NodeDiskReading {
   tempC?: number
   tempCriticalC?: number
   memoryFreePercent: number
+  /** Unallocated physical memory. The pressure percentage may use a different measure. */
+  memoryFreeBytes?: number
   /** Aggregate Electron CPU and working-set memory. Older peers report CPU as a share of all cores. */
   app?: { cpuPercent: number; memoryBytes: number; cpuUnit?: 'percentOfOneCore' }
   work: NodeWorkLoad
@@ -2507,14 +2604,21 @@ export interface PerkosApi {
   desks: {
     list(): Promise<import('./desks').DeskCard[]>
     picker(): Promise<import('./desks').DeskPickerCatalogue>
+    reusableProfiles(projectId: string): Promise<import('./desks').DeskProfileSeat[]>
+    profilePreview(projectId: string, seatId: string, agentId: string): Promise<import('./desks').DeskProfilePreview>
+    assignProfile(projectId: string, seatId: string, agentId: string, revision: string): Promise<import('./desks').ProjectSeat>
     pluginReviews(projectId: string, lock: string, action?: import('./plugin-api').PluginReviewAction): Promise<import('./plugin-api').PluginReviews>
     get(id: string, version?: number): Promise<import('./desks').Desk>
+    /** Choose a standalone Desk file on this computer and return its preview ID. */
+    importFile(): Promise<string | undefined>
+    updateFromFile(projectId: string, preview: string, approvedVersion?: number): Promise<import('./desks').DeskUpdatePreview>
     /** Choose a folder with this computer's own picker and say what is in it; nothing is changed. */
     pickFolder(): Promise<import('./desks').DeskLook | undefined>
     /** Say what is in a folder typed by its path; nothing is changed. */
     look(path: string): Promise<import('./desks').DeskLook>
     /** Make a project from a desk and the person's answers. Everything is checked first; nothing is made when a check fails. */
-    create(input: { deskId: string; version?: number; release?: import('./desks').DeskRelease; orgId: string; answers: import('./desks').DeskAnswers }): Promise<{ project: Project; agents: Bot[] }>
+    create(input: { deskId: string; version?: number; release?: import('./desks').DeskRelease; orgId: string; answers: import('./desks').DeskAnswers; firstTask?: import('./desk-wizard').DeskFirstTask }): Promise<{ project: Project; agents: Bot[]; firstTask?: Task }>
+    activationSummary(): Promise<import('./desks').DeskActivationSummary[]>
   }
   listeners: {
     list(projectId: string): Promise<Listener[]>
@@ -2531,9 +2635,18 @@ export interface PerkosApi {
     save(projectId: string, routine: RoutineDraft): Promise<Routine>
     remove(projectId: string, routineId: string): Promise<void>
   }
+  kernelExecution: {
+    view(projectId: string): Promise<import('./kernel-execution').KernelExecutionView>
+    start(projectId: string, taskId: string, taskRevision: number): Promise<import('./kernel-execution').KernelAdmissionView>
+    follow(projectId: string, runId: string, replay?: boolean): Promise<void>
+    previewCloudTransfer(projectId: string): Promise<import('./kernel-execution').KernelCloudTransferPreview>
+    confirmCloudTransferPreview(projectId: string, revision: string): Promise<import('./kernel-execution').KernelCloudTransferReceipt | null>
+  }
   projects: {
     exportAudit(id: string): Promise<boolean>
     exportDesk(projectId: string): Promise<boolean>
+    previewDeskExport(projectId: string, options: import('./desks').DeskExportOptions): Promise<import('./desks').DeskExportPreview>
+    saveDeskExport(projectId: string, options: import('./desks').DeskExportOptions, sha256: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
     update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks' | 'routingOrder' | 'mergingOrder' | 'cleanupFinishedTasks' | 'cleanupGraceHours' | 'sanitizeKnowledge' | 'mergeTrain'>> & { theme?: ProjectTheme | null }): Promise<Project>
@@ -2681,11 +2794,12 @@ export interface PerkosApi {
   proof: { image(taskId: string, id: string): Promise<string> }
   media: { settings(): Promise<MediaSettings>; save(settings: MediaSettings): Promise<MediaSettings> }
   tasks: {
+    knowledgeEvidence(projectId: string, taskId: string): Promise<import('./knowledge-evidence').KnowledgeEvidence | undefined>
     buildWaits(projectId: string): Promise<Record<string, BuildWait>>
     moveWaitingBuild(taskId: string, ownerNode: string, agentId: string): Promise<void>
     list(projectId: string): Promise<Task[]>
     snapshot(projectId: string): Promise<BoardSnapshot>
-    create(draft: TaskDraft): Promise<Task>
+    create(draft: TaskDraft, requestId?: string): Promise<Task>
     confirmSplit(id: string, attemptId: string, revision: string): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
     remove(id: string, freeWaiters?: boolean): Promise<void>
@@ -2700,9 +2814,16 @@ export interface PerkosApi {
      * other work moves to Done at once.
      */
     mergeDecision(id: string, requestId: string, accept: boolean): Promise<void>
+    approveFolderDelivery(id: string, revision: string): Promise<Task>
     approve(id: string, supportRevision?: number): Promise<Task>
     /** Read the task’s own working copy on its owner computer, including uncommitted files. */
     diff(id: string): Promise<TaskDiff>
+    folderDeliveryFile(id: string, runId: string, path: string): Promise<string>
+    linkFolderCriterionEvidence(id: string, revision: string, criterion: import('./review-feedback').ReviewFeedbackAnchor,
+      file: import('./review-feedback').ReviewFeedbackAnchor): Promise<Task>
+    linkReviewCriterionEvidence(id: string, revision: string, criterion: import('./review-feedback').ReviewFeedbackAnchor,
+      artifact: import('./review-criterion-evidence').ReviewArtifact): Promise<Task>
+    reviewChecks(id: string, revision: string): Promise<Array<import('./review-criterion-evidence').ReviewCheckState | null> | undefined>
     reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
@@ -2712,8 +2833,23 @@ export interface PerkosApi {
     runFreshChecks(id: string): Promise<void>
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
+    deskHandoffs(projectId: string, taskId: string): Promise<import('./desk-handoff').DeskHandoffView | undefined>
+    offerDeskHandoff(projectId: string, taskId: string, draft: import('./desk-handoff').DeskHandoffDraft): Promise<import('./desk-handoff').DeskHandoff>
+    decideDeskHandoff(projectId: string, taskId: string, requestId: string, decision: import('./desk-handoff').DeskHandoffDecision): Promise<import('./desk-handoff').DeskHandoff>
+    createDeskHandoffFollowUp(projectId: string, taskId: string, requestId: string): Promise<Task>
+    askDeskHandoffRecipient(projectId: string, taskId: string, requestId: string): Promise<import('./desk-handoff').DeskHandoffRecipientReceipt>
+    previewLinkedDeskHandoff(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string): Promise<import('./desk-handoff').LinkedDeskHandoffPreview>
+    sendLinkedDeskOffer(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,
+      key: string, draft: import('./desk-handoff').LinkedDeskOfferDraft): Promise<import('./desk-handoff').LinkedDeskOfferReceipt>
+    decideLinkedDeskOffer(projectId: string, taskId: string, offerId: string, decision: import('./desk-handoff').LinkedDeskOfferDecision):
+      Promise<import('./desk-handoff').LinkedDeskOfferDecisionReceipt>
+    prepareLinkedDeskFollowUp(projectId: string, taskId: string, offerId: string): Promise<import('./desk-handoff').LinkedDeskOfferDecisionReceipt>
+    getLinkedDeskOfferResult(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,
+      key: string, offerId: string): Promise<import('./desk-handoff').LinkedDeskOfferResult>
     sendBack(id: string, note: string, requestId?: string): Promise<void | QueuedLinkedCall>
-    sendBackReview(id: string, note: string, revision: string): Promise<void>
+    commentOnReview(id: string, text: string, revision: string, anchor?: import('./review-feedback').ReviewFeedbackAnchor): Promise<import('./review').ReviewNoteReceipt>
+    sendBackReview(id: string, note: string, revision: string): Promise<import('./review').ReviewSendBackReceipt | QueuedLinkedCall | void>
+    sendBackReviewAnchor(id: string, note: string, revision: string, anchor: import('./review-feedback').ReviewFeedbackAnchor): Promise<import('./review').ReviewSendBackReceipt | QueuedLinkedCall | void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */
     reviewAgain(id: string): Promise<void>
     /** Settle a field changed on two computers at once: `kept` for the value shown, `other` for the one it was chosen over. */
@@ -2722,8 +2858,9 @@ export interface PerkosApi {
   home: {
     retrySparky(chatId: string, requestId: string): Promise<void>
     retryProject(proposalId: string, projectId: string): Promise<void>
+    stageDeskConfirmation(input: Parameters<PerkosApi['desks']['create']>[0]): Promise<void>
     send(text: string, spokenProposalId?: string): Promise<{ turnId: string }>
-    decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
+    decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void | import('./desk-wizard').DeskSetupOutcome>
     summary(): Promise<HomeSummary>
     workload(projectId?: string): Promise<HomeWorkload>
   }
@@ -2760,6 +2897,7 @@ export interface PerkosApi {
   }
   chats: {
     history(botId: string): Promise<ChatMessage[]>
+    knowledgeEvidence(chatId: string, ids: string[]): Promise<Record<string, import('./knowledge-evidence').KnowledgeEvidenceSource[]>>
     /**
      * @param messageId - the sender's id for the message; a message whose id the chat already has is not sent again.
      * @returns the turn id, or `duplicate` when the chat already had the message.
@@ -2822,6 +2960,7 @@ export interface PerkosApi {
     lendingNotes(): Promise<LendingNoteOption[]>
     lendingAudit(grantId: string): Promise<LendingAudit>
     exportLendingAudit(grantId: string): Promise<boolean>
+    reconcileLendingAudit(grantId: string): Promise<LendingReconciliation | null>
     saveLendingSeat(id: string | undefined, draft: LendingSeatDraft): Promise<void>
     inviteForLending(address: string, offer?: LendingOfferDraft): Promise<void>
     issueLendingGrant(deviceId: string, draft: LendingGrantDraft): Promise<void>

@@ -3554,7 +3554,7 @@ it('counts the actual large write when a computer with two eligible reviewers re
   await expect.poll(() => ctx.projects.task(t.id)?.reviewNotice).toBe(
     'diff is larger than 64 KB. Tried 1 reviewers on 1 computers; none can receive it.',
   )
-  expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: 'idle', nodeId: 'remote' }))
+  expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ agentId: 'idle', nodeId: 'remote' }), undefined)
 })
 
 it('skips a computer that refused a large diff and asks the next reviewer in the same round', async () => {
@@ -3801,7 +3801,7 @@ it('queues another review after a person decision leaves the task unapproved in 
   expect(decided.reviewNotice).toBeUndefined()
   expect(decided.reviewRetry).toBeUndefined()
   await ctx.work.reviewTasks()
-  expect(createReview).toHaveBeenCalledWith(expect.objectContaining({ taskId: t.id, state: 'queued' }))
+  expect(createReview).toHaveBeenCalledWith(expect.objectContaining({ taskId: t.id, state: 'queued' }), undefined)
   await settled(ctx, t.id)
 })
 
@@ -3869,6 +3869,7 @@ it('journals one run per build, review, chat and coordinator turn and links usag
   ctx.work.start(t.id)
   await expect.poll(() => ctx.projects.task(t.id)?.status).toBe('Review')
   const reader = reviewer(ctx, 'Reviewer', 'claude-code')
+  ctx.bots.update(reader.id, { instructions: 'Review cautiously.' })
   const review = pending(ctx, t, { nodeId: ctx.nodes.self().id, agentId: reader.id })
   await ctx.work.reviewTasks()
   const { turnId } = ctx.chats.send(author.id, 'Say hello')
@@ -3882,6 +3883,7 @@ it('journals one run per build, review, chat and coordinator turn and links usag
       agentId, attemptId: expect.any(String), runId: expect.any(String),
       data: expect.objectContaining({
         runtime: expect.any(String), model: 'actual-model-20261118', modelSource: 'reported', cliVersion: '1.2.3', effort: 'high',
+        agentProfileVersion: kind === 'review' ? 2 : 1,
         firstOutputMs: expect.any(Number), durationMs: expect.any(Number), outcome: 'done', turns: 1,
         tokens: { input: 1200, output: 30, cached: 100 },
       }),
