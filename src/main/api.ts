@@ -113,6 +113,7 @@ function sendBackRequestId(value: unknown): string | undefined {
 export interface ApiHost {
   /** True for this computer's own window; other devices cannot manage remote access. */
   saveAudit?(name: string, json: string): Promise<boolean>
+  openLendingAudit?(): Promise<unknown>
   saveDesk?(name: string, json: string): Promise<boolean>
   pickDesk?(): Promise<string | undefined>
   /** Ask where to save this computer's crash report and save it there; false when the person cancels. */
@@ -194,7 +195,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow',
   'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview',
-  'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff',
+  'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff',
   'chats.knowledgeEvidence', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'desks.importFile', 'desks.updateFromFile', 'projects.previewDeskExport', 'projects.saveDeskExport',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
@@ -3429,6 +3430,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (!host.local || host.peer !== undefined || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
       const trail = remoteOf(host).lending.auditTrail(text(id, 'lending grant'))
       return host.saveAudit('lending-audit.json', JSON.stringify(trail, null, 2))
+    },
+    'remote.reconcileLendingAudit': async id => {
+      if (!host.local || host.peer !== undefined || !host.openLendingAudit) throw new Error(NOT_FROM_A_DEVICE)
+      const grantId = text(id, 'lending grant')
+      const copy = await host.openLendingAudit()
+      return copy === undefined ? null : remoteOf(host).lending.reconcileAudit(grantId, copy)
     },
     'remote.saveLendingSeat': (id, draft) => remoteOf(host).lendingSeats.save(id, draft),
     'remote.inviteForLending': (address, offer) => remoteOf(host).inviteForLending(text(address, 'address'), offer),

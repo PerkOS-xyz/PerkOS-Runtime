@@ -106,6 +106,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       await writeFile(picked.filePath, json, { mode: 0o600 })
       return true
     },
+    openLendingAudit: () => pickLendingAudit(dialogWindow()),
     pickDesk: async () => {
       const picked = await dialog.showOpenDialog(dialogWindow(), {
         title: 'Import a Desk', filters: [{ name: 'Desk JSON', extensions: ['json'] }], properties: ['openFile'],
@@ -238,7 +239,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'windows.visible': () => nativeWindowVisible(dialogWindow()),
   }
   const protectedWindowCalls = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
-    'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat', 'remote.lendingAudit', 'remote.exportLendingAudit',
+    'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit',
     'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant',
     'tasks.deskHandoffs', 'tasks.offerDeskHandoff', 'tasks.decideDeskHandoff', 'tasks.createDeskHandoffFollowUp', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff',
     'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile', 'tasks.knowledgeEvidence', 'chats.knowledgeEvidence', 'desks.activationSummary', 'desks.updateFromFile',
@@ -273,6 +274,34 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     // Terminals belong to the window that opened them.
     api.dispose()
     stop()
+  }
+}
+
+async function pickLendingAudit(owner: BrowserWindow): Promise<unknown> {
+  const picked = await dialog.showOpenDialog(owner, {
+    title: 'Choose the other computer’s lending audit',
+    properties: ['openFile'],
+    filters: [{ name: 'Lending audit JSON', extensions: ['json'] }],
+  })
+  if (picked.canceled || owner.isDestroyed()) return undefined
+  const selected = picked.filePaths[0]
+  if (selected === undefined) return undefined
+  const input = await open(selected, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0))
+  try {
+    const info = await input.stat()
+    if (!info.isFile() || info.size > 1024 * 1024) throw new Error('Choose a lending audit JSON file up to 1 MiB.')
+    const bytes = Buffer.alloc(info.size + 1)
+    let offset = 0
+    while (offset < bytes.length) {
+      const { bytesRead } = await input.read(bytes, offset, bytes.length - offset, offset)
+      if (bytesRead === 0) break
+      offset += bytesRead
+    }
+    if (offset !== info.size) throw new Error('The lending audit file changed while it was being read.')
+    try { return JSON.parse(bytes.subarray(0, offset).toString('utf8')) as unknown }
+    catch { throw new Error('Choose a valid lending audit JSON file.') }
+  } finally {
+    await input.close()
   }
 }
 

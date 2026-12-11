@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { EventEmitter } from 'node:events'
-import { createHash } from 'node:crypto'
+import { createHash, generateKeyPairSync } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import type { BrowserWindow } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -12,19 +12,23 @@ import { Runtimes } from '../src/main/core/runtimes'
 import type { LocalInferenceReceiptExport } from '../src/shared/contract'
 import { AppWindows, trackWindowVisibility } from '../src/main/app-windows'
 import { PortableDesks } from '../src/main/plugins/desks/portable'
+import { LendingGrants } from '../src/main/core/lending-grant'
+import { NodeKey } from '../src/main/core/node-key'
+import { countersignLendingReceipt, lendingContentHash, signLendingReceipt } from '../src/main/plugins/lending/journal'
 import { connectBridge, EVENT_CHANNEL } from '../src/main/bridge'
 import { forwardEvents } from '../src/main/events'
 import type { RemoteAccess } from '../src/main/remote'
 import { BOARD_VERSION, type BoardDelta } from '../src/shared/board-events'
 
 import { buildApi } from '../src/shared/client'
+import { LENDING_ACTIONS } from '../src/shared/contract'
 import { readDesk } from '../src/shared/desks'
 
 type Sender = { sender: unknown; senderFrame?: unknown }
 const { handlers, save, open } = vi.hoisted(() => ({
   handlers: new Map<string, (event: Sender, ...args: unknown[]) => Promise<unknown>>(),
   save: vi.fn(async (): Promise<{ canceled: boolean; filePath?: string }> => ({ canceled: true })),
-  open: vi.fn(async (): Promise<{ canceled: boolean; filePaths?: string[] }> => ({ canceled: true })),
+  open: vi.fn(async (): Promise<{ canceled: boolean; filePaths?: string[] }> => ({ canceled: true, filePaths: [] })),
 }))
 vi.mock('electron', () => ({
   dialog: { showSaveDialog: save, showOpenDialog: open },

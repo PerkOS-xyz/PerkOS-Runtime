@@ -330,6 +330,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       lendingNotes: () => call('remote.lendingNotes'),
       lendingAudit: id => call('remote.lendingAudit', id),
       exportLendingAudit: id => call('remote.exportLendingAudit', id),
+      reconcileLendingAudit: id => call('remote.reconcileLendingAudit', id),
       saveLendingSeat: (id, draft) => call('remote.saveLendingSeat', id, draft),
       issueLendingGrant: (deviceId, draft) => call('lend.grant', deviceId, draft),
       endLendingGrant: grantId => call('remote.endLendingGrant', grantId),

@@ -68,8 +68,10 @@ it('shows receipt-backed and metered usage and verifies the local grant end in t
     receiptUsage: { tokens: 9, minutes: 1.5 }, meteredUsage: usage, reconciliation: 'difference',
     access: { state: 'grant-ended', at: endedAt, journalSigned: true },
   } }
+  const comparison = { state: 'pending', matchedReceipts: 1, pendingClaims: 1, divergentClaims: 0,
+    observedUsage: { tasks: 1, tokens: 9, minutes: 1.5 } }
   const call = vi.fn(async method => method === 'remote.status' ? status : method === 'remote.lendingAudit' ? audit
-    : method === 'remote.linkRequests' ? [] : undefined)
+    : method === 'remote.reconcileLendingAudit' ? comparison : method === 'remote.linkRequests' ? [] : undefined)
   window.perkos = buildApi(call, () => () => {})
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
@@ -88,6 +90,13 @@ it('shows receipt-backed and metered usage and verifies the local grant end in t
     expect(summary.textContent).toContain('Usage differs from signed receipts')
     expect(summary.textContent).toContain('Signed in this journal')
     expect(summary.textContent).toContain('may still be awaiting the granting computer’s acknowledgment')
+    const compare = [...trail.querySelectorAll('button')].find(button => button.textContent === 'Compare audit file')
+    await act(async () => compare.click())
+    expect(call).toHaveBeenCalledWith('remote.reconcileLendingAudit', grant.id)
+    const compared = trail.querySelector('[aria-label="Lending audit comparison"]')
+    expect(compared.textContent).toContain('More signed evidence is needed.')
+    expect(compared.textContent).toContain('Pending claims1')
+    expect(compared.textContent).toContain('Agreed usage1 accepted tasks · 9 tokens')
   } finally {
     act(() => root.unmount())
     container.remove()
