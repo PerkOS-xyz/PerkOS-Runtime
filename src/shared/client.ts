@@ -94,6 +94,11 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       save: (projectId, routine) => call('routines.save', projectId, routine),
       remove: (projectId, routineId) => call('routines.remove', projectId, routineId),
     },
+    kernelExecution: {
+      view: id => call('kernelExecution.view', id),
+      start: (id, taskId, revision) => call('kernelExecution.start', id, taskId, revision),
+      follow: (id, runId, replay) => call('kernelExecution.follow', id, runId, replay),
+    },
     projects: {
       exportAudit: id => call('projects.exportAudit', id),
       exportDesk: id => call('projects.exportDesk', id),

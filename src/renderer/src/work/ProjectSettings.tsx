@@ -11,6 +11,7 @@ import type { Crew } from './crews'
 import { chooseFolder } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
 import { ThemePreview } from '../ThemePreview'
+import { KernelProject } from './KernelProject'
 import { builtInThemes } from '../../public/theme-palette.js'
 
 const themeMarks = import.meta.glob<string>('../assets/theme-marks/*.{svg,png}', {
@@ -506,6 +507,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
         <select id={id} aria-describedby={id + '-hint'} disabled={disabled || readOnly} value={values.sanitizeKnowledge ? 'on' : 'off'}
           onChange={event => edit('sanitizeKnowledge', event.target.value === 'on')}><option value="on">On</option><option value="off">Off</option></select>
       }</Setting>
+      {section === 'Workspace' && !onDevice && !readOnly && <KernelProject key={project.id} projectId={project.id} />}
       {workspace}
     </section>
     <section hidden={section !== 'Review and merge'} className="project-settings-section"><h2>Review and merge</h2>

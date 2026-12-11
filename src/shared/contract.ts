@@ -2483,6 +2483,11 @@ export interface PerkosApi {
     save(projectId: string, routine: RoutineDraft): Promise<Routine>
     remove(projectId: string, routineId: string): Promise<void>
   }
+  kernelExecution: {
+    view(projectId: string): Promise<import('./kernel-execution').KernelExecutionView>
+    start(projectId: string, taskId: string, taskRevision: number): Promise<import('./kernel-execution').KernelAdmissionView>
+    follow(projectId: string, runId: string, replay?: boolean): Promise<void>
+  }
   projects: {
     exportAudit(id: string): Promise<boolean>
     exportDesk(projectId: string): Promise<boolean>
