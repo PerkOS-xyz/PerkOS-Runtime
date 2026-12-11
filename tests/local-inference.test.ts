@@ -1,4 +1,8 @@
+import { spawn } from 'node:child_process'
 import { once } from 'node:events'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LocalInference } from '../src/main/local-inference'
@@ -9,6 +13,13 @@ const nativeKey = 'engine-key'
 const body = { model, messages: [{ role: 'user', content: 'Hello' }] }
 let native: Server | undefined
 let api: LocalInference | undefined
+const profiles: string[] = []
+const receiptFile = () => {
+  const folder = mkdtempSync(join(tmpdir(), 'perkos-inference-receipt-'))
+  profiles.push(folder)
+  return join(folder, 'inference-receipt.json')
+}
+const reopenReceipt = (file: string) => new LocalInference(async () => { throw new Error('Receipt reopened without a running model') }, file)
 
 afterEach(() => {
   api?.stop()
@@ -16,11 +27,12 @@ afterEach(() => {
   native?.closeAllConnections()
   api = undefined
   native = undefined
+  for (const folder of profiles.splice(0)) rmSync(folder, { recursive: true, force: true })
   vi.restoreAllMocks()
   vi.useRealTimers()
 })
 
-async function fixture(withhold = false, engineReply?: () => { mime: string; text: string } | undefined) {
+async function fixture(withhold = false, engineReply?: () => { mime: string; text: string } | undefined, file?: string) {
   let forwarded = 0
   let closed = false
   let payload: unknown
@@ -60,7 +72,7 @@ async function fixture(withhold = false, engineReply?: () => { mime: string; tex
   if (addr === null || typeof addr === 'string') throw new Error('No fixture address.')
   const baseURL = `http://127.0.0.1:${addr.port}/v1`
   api = new LocalInference(async () => ({ model: selectedModel, route: async () => ({ id: 'fixture', routeClass: 'local',
-    baseURL, apiKey: nativeKey, model: selectedModel, label: 'Fixture', contextWindow: 32768, maxTokens: 8192 }) }))
+    baseURL, apiKey: nativeKey, model: selectedModel, label: 'Fixture', contextWindow: 32768, maxTokens: 8192 }) }), file)
   const connection = await api.start()
   const request = (path: string, input?: unknown, header?: Record<string, string>, signal?: AbortSignal) =>
     fetch(connection.origin + path, {
@@ -161,7 +173,7 @@ describe('desktop local inference API', () => {
     expect(JSON.stringify(reading)).not.toContain('fixture error')
     server.api.revokeReservation(lease.id)
     server.api.stop()
-    expect(server.api.reservationUsage()).toEqual(reading)
+    expect(server.api.reservationUsage()).toEqual({ ...reading, state: 'ended' })
     await server.api.start()
     const next = await server.api.reserve()
     expect(server.api.reservationUsage()).toMatchObject({ id: next.id, admitted: 0, completed: 0, upstreamRequests: 0 })
@@ -207,8 +219,101 @@ describe('desktop local inference API', () => {
     expect(server.api.reservationUsage()?.tokenUsage?.counted).toBe(4)
   })
 
+  it('reopens a normally closed reservation as a receipt without restoring any keys or content', async () => {
+    const file = receiptFile()
+    const responseText = 'fixture-private-result'
+    const reply = { text: responseText, usage: { prompt_tokens: 9, completion_tokens: 4 } }
+    const server = await fixture(false, () => ({ mime: 'application/json', text: JSON.stringify(reply) }), file)
+    const reservation = await server.api.reserve()
+    const prompt = 'fixture-private-request'
+    const response = await server.request('/v1/chat/completions', { ...body, messages: [{ role: 'user', content: prompt }] },
+      { authorization: 'Bearer ' + reservation.key })
+    await response.json()
+    await expect.poll(() => server.api.reservationUsage()?.completed).toBe(1)
+    server.api.stop()
+
+    const reopened = reopenReceipt(file)
+    expect(await reopened.status()).toBeNull()
+    expect(reopened.reservation()).toBeNull()
+    expect(reopened.reservationUsage()).toEqual(server.api.reservationUsage())
+    expect(reopened.reservationUsage()).toMatchObject({
+      id: reservation.id, state: 'ended', admitted: 1, completed: 1, upstreamRequests: 1,
+      tokenUsage: { counted: 1, unreported: 0, input: 9, output: 4 },
+    })
+    const persisted = readFileSync(file, 'utf8')
+    for (const secret of [reservation.key, server.connection.key, nativeKey, prompt, responseText]) {
+      expect(persisted).not.toContain(secret)
+    }
+
+    await server.api.start()
+    const next = await server.api.reserve()
+    expect(reopenReceipt(file).reservationUsage()).toMatchObject({ id: next.id, admitted: 0, completed: 0 })
+    expect(readFileSync(file, 'utf8')).not.toContain(reservation.id)
+  })
+
+  it('reports a restart when closing began before an engine request settled', async () => {
+    const file = receiptFile()
+    writeFileSync(file, JSON.stringify({ version: 1, usage: {
+      id: '099e5e2a-ec48-4531-85ad-51044cb19a78', model, state: 'ended',
+      admitted: 1, completed: 0, failed: 0, cancelled: 0, upstreamRequests: 1, upstreamElapsedMs: 0,
+    } }))
+    const reopened = reopenReceipt(file)
+    expect(reopened.reservation()).toBeNull()
+    expect(reopened.reservationUsage()).toMatchObject({ state: 'restarted', admitted: 1, upstreamRequests: 1,
+      completed: 0, failed: 0, cancelled: 0 })
+  })
+
+  it('reopens a killed process with an unresolved request and preserves only observed outcomes', async () => {
+    const file = receiptFile()
+    const source = String.raw`
+      import { createServer } from 'node:http'
+      import { once } from 'node:events'
+      import { LocalInference } from './src/main/local-inference.ts'
+      const native = createServer((request, response) => {
+        response.writeHead(200, { 'content-type': 'text/event-stream' })
+        response.write('data: {"private":"response","usage":{"prompt_tokens":99,"completion_tokens":99}}\n\n')
+      })
+      native.listen(0, '127.0.0.1')
+      await once(native, 'listening')
+      const handler = new LocalInference(async () => ({ model: 'fixture', route: async () => ({
+        routeClass: 'local', model: 'fixture', baseURL: 'http://127.0.0.1:' + native.address().port + '/v1', apiKey: 'fixture-engine-key'
+      }) }), process.argv[1])
+      await handler.start()
+      const lease = await handler.reserve()
+      const response = await fetch(lease.origin + '/v1/chat/completions', {
+        method: 'POST', headers: { authorization: 'Bearer ' + lease.key, 'content-type': 'application/json' },
+        body: JSON.stringify({ model: 'fixture', messages: [{ role: 'user', content: 'fixture-in-progress' }], stream: true }),
+      })
+      await response.body.getReader().read()
+      process.send({ id: lease.id, status: response.status })
+    `
+    const child = spawn(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', source, file], { stdio: ['ignore', 'ignore', 'inherit', 'ipc'] })
+    const exited = once(child, 'exit')
+    try {
+      const ready = await Promise.race([once(child, 'message').then(([value]) => value), exited.then(() => { throw new Error('Inference fixture exited before observing a request') })])
+      expect(ready).toMatchObject({ status: 200 })
+      const id = (ready as { id: string }).id
+      expect(child.kill('SIGKILL')).toBe(true)
+      await exited
+
+      const reopened = reopenReceipt(file)
+      expect(await reopened.status()).toBeNull()
+      expect(reopened.reservation()).toBeNull()
+      expect(reopened.reservationUsage()).toMatchObject({
+        id, state: 'restarted', admitted: 1, completed: 0, failed: 0, cancelled: 0, upstreamRequests: 1, upstreamElapsedMs: 0,
+        tokenUsage: { counted: 0, unreported: 0, input: 0, output: 0 },
+      })
+      const persisted = readFileSync(file, 'utf8')
+      for (const privateValue of ['fixture-engine-key', 'fixture-in-progress', 'private']) expect(persisted).not.toContain(privateValue)
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      await exited
+    }
+  })
+
   it.each(['revokes', 'expires'] as const)('%s a live reservation, cancels its stream and restores ordinary access', async action => {
-    const server = await fixture()
+    const file = receiptFile()
+    const server = await fixture(false, undefined, file)
     if (action === 'expires') vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
     const lease = await server.api.reserve()
     const headers = { authorization: `Bearer ${lease.key}` }
@@ -226,8 +331,11 @@ describe('desktop local inference API', () => {
     await expect.poll(server.closed).toBe(true)
     expect(server.api.reservation()).toBeNull()
     await expect.poll(() => server.api.reservationUsage()).toMatchObject({
-      id: lease.id, admitted: 1, completed: 0, failed: 0, cancelled: 1, upstreamRequests: 1,
+      id: lease.id, state: 'ended', admitted: 1, completed: 0, failed: 0, cancelled: 1, upstreamRequests: 1,
     })
+    const reopened = reopenReceipt(file)
+    expect(reopened.reservation()).toBeNull()
+    expect(reopened.reservationUsage()).toEqual(server.api.reservationUsage())
     expect((await server.request('/v1/models', undefined, headers)).status).toBe(401)
     expect((await server.request('/v1/messages', body)).status).toBe(200)
     const next = await server.api.reserve()

@@ -16,6 +16,9 @@ export function LocalInferenceControls({ model }: { model?: string }) {
     let present = true
     void api?.status().then(value => { if (present) setConnection(value) }, () => {})
     void api?.reservation().then(value => { if (present) setReservation(value) }, () => {})
+    if (typeof api?.reservationUsage === 'function') {
+      void api.reservationUsage().then(value => { if (present) setUsage(value) }, () => {})
+    }
     return () => { present = false }
   }, [api])
 
@@ -29,6 +32,11 @@ export function LocalInferenceControls({ model }: { model?: string }) {
   }, [reservation])
 
   if (api === undefined) return null
+  const canReadUsage = typeof api.reservationUsage === 'function'
+  const refreshUsage = async () => {
+    if (canReadUsage) setUsage(await api.reservationUsage())
+  }
+  const unresolved = usage === null ? 0 : usage.admitted - usage.completed - usage.failed - usage.cancelled
   const base = connection === null ? '' : connection.origin + (protocol === 'messages' ? '' : '/v1')
   const run = async (operation: () => Promise<string>) => {
     setBusy(true)
@@ -72,6 +80,7 @@ export function LocalInferenceControls({ model }: { model?: string }) {
             setConnection(null)
             setReservation(null)
             setReservedKey(undefined)
+            await refreshUsage().catch(() => {})
             return 'Local API stopped.'
           })}>Stop API</button>
           <details>
@@ -80,8 +89,8 @@ export function LocalInferenceControls({ model }: { model?: string }) {
             {reservation === null ? <button type="button" className="ghost" disabled={busy || model === undefined} onClick={() => void run(async () => {
               const { key, origin: _origin, ...current } = await api.reserve()
               setReservation(current)
-              setUsage(null)
               setReservedKey({ id: current.id, key })
+              await refreshUsage().catch(() => {})
               return 'Reservation created.'
             })}>Reserve local capacity</button> : <>
               <p>Model <code>{reservation.model}</code> · Ends at {new Date(reservation.expiresAt).toLocaleTimeString()} · {reservation.requestsLeft} requests left at last check</p>
@@ -98,24 +107,27 @@ export function LocalInferenceControls({ model }: { model?: string }) {
                 const current = await api.reservation()
                 setReservation(current)
                 if (current?.id !== reservedKey?.id) setReservedKey(undefined)
+                await refreshUsage().catch(() => {})
                 return revoked ? 'Reservation revoked.' : 'That reservation has ended.'
               })}>Revoke reservation</button>
             </>}
           </details>
         </>}
-        <details>
+        {canReadUsage && <details>
           <summary>Last reservation usage</summary>
-          <p className="hint">Counts requests that used the reservation and measures elapsed time for engine requests during this app session.</p>
+          <p className="hint">Runtime keeps the last reservation's observed usage on this computer.</p>
           <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () => {
-            setUsage(await api.reservationUsage())
+            await refreshUsage()
             return 'Usage refreshed.'
           })}>Refresh reservation usage</button>
           {usage && <dl>
             <dt>Model</dt><dd>{usage.model}</dd>
+            <dt>State</dt><dd>{usage.state === 'active' ? 'Active' : usage.state === 'ended' ? 'Ended' : 'Ended when Runtime restarted'}</dd>
             <dt>Requests admitted</dt><dd>{usage.admitted}</dd>
+            {unresolved > 0 && <><dt>Requests without a recorded outcome</dt><dd>{unresolved}</dd></>}
             <dt>Completed</dt><dd>{usage.completed}</dd>
             <dt>Failed or cancelled</dt><dd>{usage.failed} failed · {usage.cancelled} cancelled</dd>
-            <dt>Engine requests</dt><dd>{usage.upstreamRequests}</dd>
+            <dt>Engine request attempts</dt><dd>{usage.upstreamRequests}</dd>
             <dt>Elapsed for engine requests</dt><dd>{usage.upstreamElapsedMs.toLocaleString()} ms</dd>
             {usage.tokenUsage && <>
               <dt>Reported input tokens</dt><dd>{usage.tokenUsage.counted > 0 ? usage.tokenUsage.input.toLocaleString() : '—'}</dd>
@@ -123,7 +135,7 @@ export function LocalInferenceControls({ model }: { model?: string }) {
               <dt>Token counts reported</dt><dd>{usage.tokenUsage.counted} of {usage.tokenUsage.counted + usage.tokenUsage.unreported} completed generations</dd>
             </>}
           </dl>}
-        </details>
+        </details>}
         {feedback && <p className={failed ? 'error-line' : 'hint'} role={failed ? 'alert' : 'status'}>{feedback}</p>}
       </div>
       {connection === null && <button type="button" className="ghost" disabled={busy || model === undefined} onClick={() => void run(async () => {

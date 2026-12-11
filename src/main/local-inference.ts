@@ -7,6 +7,7 @@ import type { EngineRoute } from './core/runtime'
 import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation, type LocalInferenceReservationUsage, type LocalInferenceReservedConnection } from '../shared/contract'
 import { inferenceInput, type InferencePath } from './inference-input'
 import { observeInferenceTokens } from './inference-tokens'
+import { MAX_RECEIPT_MODEL_LENGTH, readInferenceReceipt, writeInferenceReceipt } from './inference-receipt'
 
 const maxBody = 1024 ** 2
 const host = '127.0.0.1'
@@ -68,7 +69,16 @@ export class LocalInference {
   private session?: Session
   private latestUsage?: LocalInferenceReservationUsage
 
-  constructor(private readonly selected: () => Promise<Selected>) {}
+  constructor(private readonly selected: () => Promise<Selected>, private readonly receiptFile?: string,
+    private readonly receiptError?: (error: unknown) => void) {
+    if (receiptFile !== undefined) this.latestUsage = readInferenceReceipt(receiptFile)
+  }
+
+  private recordUsage(usage: LocalInferenceReservationUsage): void {
+    if (this.receiptFile === undefined || this.latestUsage !== usage) return
+    try { writeInferenceReceipt(this.receiptFile, usage) }
+    catch (error) { this.receiptError?.(error) }
+  }
 
   status(): Promise<LocalInferenceConnection | null> {
     return this.session?.ready ?? Promise.resolve(null)
@@ -127,7 +137,7 @@ export class LocalInference {
     const id = randomUUID()
     const key = randomBytes(32).toString('base64url')
     const { durationMs, requests } = LOCAL_INFERENCE_RESERVATION
-    const usage: LocalInferenceReservationUsage = { id, model, admitted: 0, completed: 0, failed: 0, cancelled: 0,
+    const usage: LocalInferenceReservationUsage = { id, model: model.slice(0, MAX_RECEIPT_MODEL_LENGTH), state: 'active', admitted: 0, completed: 0, failed: 0, cancelled: 0,
       upstreamRequests: 0, upstreamElapsedMs: 0, tokenUsage: { counted: 0, unreported: 0, input: 0, output: 0 } }
     const reservation = {
       id, model, usage, digest: credentialDigest(key), requestsLeft: requests, expiresAt: Date.now() + durationMs,
@@ -136,6 +146,7 @@ export class LocalInference {
     }
     session.reservation = reservation
     this.latestUsage = usage
+    this.recordUsage(usage)
     return { origin, key, ...reservationView(reservation) }
   }
 
@@ -159,6 +170,8 @@ export class LocalInference {
     if (reservation === undefined || reservation.id !== id) return
     session.reservation = undefined
     clearTimeout(reservation.timer)
+    reservation.usage.state = 'ended'
+    this.recordUsage(reservation.usage)
     reservation.controller.abort()
   }
 
@@ -229,6 +242,7 @@ export class LocalInference {
     if (reserved !== undefined) {
       reserved.requestsLeft--
       reserved.usage.admitted++
+      this.recordUsage(reserved.usage)
     }
     let upstreamStartedAt: number | undefined
     let completed = false
@@ -267,6 +281,7 @@ export class LocalInference {
       }
       if (usage !== undefined) {
         usage.upstreamRequests++
+        this.recordUsage(usage)
         upstreamStartedAt = performance.now()
       }
       const upstream = await fetch(new URL(path, base), {
@@ -310,6 +325,7 @@ export class LocalInference {
           }
         } else if (!deadline.aborted && (disconnected.signal.aborted || session.controller.signal.aborted || reserved?.controller.signal.aborted)) usage.cancelled++
         else usage.failed++
+        this.recordUsage(usage)
       }
       if (!models) session.busy = false
     }
