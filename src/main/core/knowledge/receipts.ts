@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
-import type { KnowledgeNote, RouteClass, Task } from '../../../shared/contract'
+import type { KnowledgeNote, ReviewRecord, RouteClass, Task } from '../../../shared/contract'
 import { readJson, writeJson } from '../store'
 
 const SOURCE_KINDS = ['match', 'excerpt', 'rule'] as const
@@ -45,8 +45,17 @@ interface Receipt {
   sources: KnowledgeSource[]
 }
 
-function receiptPath(dataDir: string, task: Task): string {
-  const key = createHash('sha256').update(JSON.stringify([task.projectId, task.id])).digest('hex')
+interface ReviewerReceipt extends Receipt {
+  attempt: number
+  reviewId: string
+  round: number
+  nodeId: string
+  agentId: string
+  part?: { index: number; total: number }
+}
+
+function receiptPath(dataDir: string, task: Task, reviewer = false): string {
+  const key = createHash('sha256').update(JSON.stringify(reviewer ? [task.projectId, task.id, 'reviewer'] : [task.projectId, task.id])).digest('hex')
   return join(dataDir, 'knowledge-receipts', key + '.json')
 }
 
@@ -61,12 +70,20 @@ function isReceipt(value: unknown): value is Receipt {
       typeof source.revision === 'string' && /^[a-f0-9]{64}$/.test(source.revision) && SOURCE_KINDS.includes(source.kind))
 }
 
-function readHistory(path: string): Receipt[] {
+function isReviewerReceipt(value: unknown): value is ReviewerReceipt {
+  if (!isReceipt(value)) return false
+  const { attempt, reviewId, round, nodeId, agentId, part } = value as Partial<ReviewerReceipt>
+  return attempt !== undefined && typeof reviewId === 'string' && typeof nodeId === 'string' && typeof agentId === 'string' &&
+    typeof round === 'number' && Number.isSafeInteger(round) && round > 0 &&
+    (part === undefined || (part !== null && Number.isSafeInteger(part.index) && Number.isSafeInteger(part.total) && part.index > 0 && part.index <= part.total))
+}
+
+function readHistory<T extends Receipt>(path: string, isEntry: (value: unknown) => value is T): T[] {
   const saved = readJson(path, undefined)
   if (saved === undefined) return []
-  if (isReceipt(saved) && !('version' in saved)) return [saved]
+  if (isEntry(saved) && !('version' in saved)) return [saved]
   if (typeof saved === 'object' && saved !== null && 'version' in saved && saved.version === 2 &&
-      'receipts' in saved && Array.isArray(saved.receipts) && saved.receipts.every(isReceipt)) {
+      'receipts' in saved && Array.isArray(saved.receipts) && saved.receipts.every(isEntry)) {
     return saved.receipts.slice(-HISTORY_LIMIT)
   }
   throw new Error('Invalid Knowledge receipt history.')
@@ -74,7 +91,7 @@ function readHistory(path: string): Receipt[] {
 
 export function readKnowledgeReceipts(dataDir: string, task: Task): Receipt[] {
   try {
-    return readHistory(receiptPath(dataDir, task))
+    return readHistory(receiptPath(dataDir, task), isReceipt)
   } catch {
     // An unreadable receipt must not open access to a source.
     return []
@@ -85,8 +102,30 @@ export function writeKnowledgeReceipt(dataDir: string, task: Task, routeClass: R
   if (!task.attempt || sources.length === 0) return
   const { runId, runNumber } = task.attempt
   const path = receiptPath(dataDir, task)
-  const previous = readHistory(path)
+  const previous = readHistory(path, isReceipt)
   if (previous.some(receipt => receipt.runId === runId)) return
   const receipt: Receipt = { runId, attempt: runNumber, routeClass, sources }
+  writeJson(path, { version: 2, receipts: [...previous, receipt].slice(-HISTORY_LIMIT) })
+}
+
+export function readReviewerReceipts(dataDir: string, task: Task): ReviewerReceipt[] {
+  try {
+    return readHistory(receiptPath(dataDir, task, true), isReviewerReceipt)
+  } catch {
+    return []
+  }
+}
+
+export function writeReviewerReceipt(dataDir: string, task: Task, record: ReviewRecord, routeClass: RouteClass | undefined, sources: KnowledgeSource[]): void {
+  if (!record.attempt || sources.length === 0) return
+  const path = receiptPath(dataDir, task, true)
+  const previous = readHistory(path, isReviewerReceipt)
+  const { id: reviewId, round, nodeId, agentId, part } = record
+  if (previous.some(receipt => receipt.reviewId === reviewId && receipt.nodeId === nodeId && receipt.agentId === agentId)) return
+  const { runId, runNumber: attempt } = record.attempt
+  const receipt: ReviewerReceipt = {
+    runId, attempt, routeClass, sources, reviewId, round, nodeId, agentId,
+    ...(part === undefined ? {} : { part: { index: part.index, total: part.total } }),
+  }
   writeJson(path, { version: 2, receipts: [...previous, receipt].slice(-HISTORY_LIMIT) })
 }

@@ -101,7 +101,7 @@ import type {} from './knowledge'
 import { knowledgeRouteClass, privacyOmissions } from './knowledge-privacy'
 import { knowledgeSanitizer, maskedKnowledgeNotice, type KnowledgeSanitizer } from './knowledge-sanitize'
 import { looksSecret } from './knowledge/note'
-import { fittedSources, type KnowledgeSourceSpan } from './knowledge/receipts'
+import { fittedSources, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
 import { redact } from './log'
 import { readJson, writeJson } from './store'
 import { taskSavedFileMatches, taskWriteFile } from './task-files'
@@ -5835,7 +5835,7 @@ export class Work extends Service {
   }
 
   /** A read-only turn, executed locally from the shared queue. */
-  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, mode: boolean | { emptyChange: boolean; scopeReview?: boolean } = false, fullDiff?: string, onIdentity?: (identity: RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: LogFields, onRead?: (digest: NonNullable<ReviewRecord['read']>) => void, promptTrims: ContextTrim[] = [], onStart?: (runtime: string, identity: RuntimeIdentity, restrictedRules: boolean) => void, folder?: string): Promise<string> {
+  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, mode: boolean | { emptyChange: boolean; scopeReview?: boolean } = false, fullDiff?: string, onIdentity?: (identity: RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: LogFields, onRead?: (digest: NonNullable<ReviewRecord['read']>) => void, promptTrims: ContextTrim[] = [], onStart?: (runtime: string, identity: RuntimeIdentity, restrictedRules: boolean) => void, folder?: string, onSources?: (route: RouteClass | undefined, sources: KnowledgeSource[]) => void): Promise<string> {
     this.requireDiskSpace()
     const summaryOnly = mode !== false
     const agent = this.ctx.bots.get(agentId)
@@ -5882,6 +5882,7 @@ export class Work extends Service {
       const window = await modelWindow(picked.runtime, picked.model)
       if (this.gone()) throw new Error('Review stopped.')
       let sentRules = ''
+      let spans: KnowledgeSourceSpan[] = []
       let restrictedRules = false
       let privacyNotice: string | undefined
       const trims = Array.isArray(promptTrims) ? [...promptTrims] : []
@@ -5938,11 +5939,21 @@ export class Work extends Service {
             if (!track(note)) return false
             if (canRead.isRestricted?.(note)) restrictedRules = true
             return true
-          })
+          }, undefined, spans)
           privacyNotice = omissions.notice()
         }
         if (typeof evidence.rules === 'string') {
-          if (sanitizer !== undefined) evidence.rules = sanitizer.mask(evidence.rules)
+          if (sanitizer !== undefined) {
+            // Keep rule spans aligned with the final text after masking changes offsets.
+            const replacements: Array<{ start: number; end: number; delta: number }> = []
+            evidence.rules = sanitizer.mask(evidence.rules, (start, end, length) => {
+              replacements.push({ start, end, delta: length - (end - start) })
+            })
+            const crosses = (position: number) => replacements.some(({ start, end }) => start < position && end > position)
+            const mapped = (position: number) => replacements.reduce((offset, { end, delta }) => offset + (end <= position ? delta : 0), position)
+            spans = spans.filter(({ start, end }) => !crosses(start) && !crosses(end))
+              .map(span => ({ ...span, start: mapped(span.start), end: mapped(span.end) }))
+          }
           sentRules = evidence.rules
         }
         if (!rebuild) {
@@ -5961,7 +5972,6 @@ export class Work extends Service {
         if (reviewDiffWasCut(prompt)) throw new Error(window === undefined
           ? 'Waiting for you: diff too large for the runtime’s default model'
           : `Waiting for you: diff too large for this reviewer's model (${diff?.length ?? 0} characters; it reads ${diffBudget(window)} characters)`)
-        this.ctx.get('knowledge')?.journal(sentRules, { ...subject, agentId: agent.id, data: { phase: 'review' } })
         if (onRead && !reviewDiffWasCut(prompt)) {
           const data = prompt.split('\n\n').findLast(part => part.startsWith('{'))
           const evidence = data === undefined ? undefined : JSON.parse(data) as { diff?: unknown; name?: unknown }
@@ -5986,12 +5996,24 @@ export class Work extends Service {
         this.reportMaskedKnowledge(project.id, count)
       }
       if (privacyNotice !== undefined && task !== undefined) this.say(task, privacyNotice)
+      let sources: KnowledgeSource[] = []
+      if (spans.length) {
+        const data = prompt.split('\n\n').findLast(part => part.startsWith('{'))
+        const delivered = data === undefined ? undefined : JSON.parse(data) as { rules?: string }
+        sources = fittedSources(sentRules, delivered?.rules ?? '', spans)
+      }
+      let received = false
       for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions }, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal: reviewSignal, seatTools, reviewOnly: true, ...(responseSchema === undefined ? {} : { responseSchema }), ...(readsFolder ? { workspace: { folder: folder!, access: 'ask' as const } } : {}) })) {
         if (this.gone() || reviewSignal.aborted) throw new Error('Review stopped or timed out.')
         journalRun.chunk(chunk)
         if (chunk.type === 'identity') observe(chunk.identity)
         if (chunk.type === 'command' && chunk.outcome === 'ran') this.ctx.bots.observeCommand(agent.id, 'ran', subject?.projectId ?? undefined, agent.runtime)
         if ((chunk.type === 'tool' && (!readsFolder || chunk.tool.name !== 'read') && !namedServers.some(name => chunk.tool.name.startsWith(`mcp__${name}__`))) || chunk.type === 'approval' || chunk.type === 'command') throw new Error('Reviewer attempted to use tools.')
+        if (!summaryOnly && !received && (chunk.type === 'usage' || chunk.type === 'tool' || (chunk.type === 'text' && chunk.delta !== ''))) {
+          received = true
+          this.ctx.get('knowledge')?.journal(sentRules, { ...subject, agentId: agent.id }, undefined, spans.length ? sources.length : undefined)
+          if (sources.length) onSources?.(routeClass, sources)
+        }
         if (chunk.type === 'text') { answer += chunk.delta; onText?.(chunk.delta) }
         if (answer.length > 20_000) throw new Error('Reviewer answer too long.')
       }
@@ -7085,7 +7107,8 @@ export class Work extends Service {
       }, false, record.diff, identity => {
         observedRuntime = identity
         this.ctx.projects.recordReview(record, { observedRuntime: identity })
-      }, record.changedLines, record.deadlineMs, reviewJournal(record), digest => { read = digest }, record.promptTrims, start, folder)
+      }, record.changedLines, record.deadlineMs, reviewJournal(record), digest => { read = digest }, record.promptTrims, start, folder,
+      (route, sources) => this.ctx.get('knowledge')?.recordReviewerSources(record, route, sources))
       if (run.controller.signal.aborted) throw new Error('Review stopped.')
       const emptyChange = record.prompt.split('\n\n').includes(EMPTY_CHANGE_REVIEW)
       let verdict = readVerdict(answer, emptyChange)
