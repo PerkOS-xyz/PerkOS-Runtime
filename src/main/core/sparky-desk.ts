@@ -37,10 +37,10 @@ import { actionLine, computerStatusText, type DeskAction, mergeBlock, type NewsI
 import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
 import { activeMergeStalls, mergeStallForBoard } from '../merge-stall'
-import { builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
+import { builderModelQuestion, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { CLOSED_WITHOUT_MERGE, pullLabel, taskLabel, waitingFor, type TaskBlocker } from '../../shared/tasks'
 import { reviewHoldNotice } from '../../shared/review-limit'
-import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, isRouterWait, readyToRoute, reportedBuildAccessNotice, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterOverview, type RouterStatus } from '../../shared/routing'
+import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, capacityBlockText, hasFreshRouterStatus, isMergingComputer, isRouterWait, moveAvailability, readyToRoute, reportedBuildAccessNotice, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, unavailableBuilderModels, type RouterOverview, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
 import { updateOutputTail } from './auto-update'
 import { projectScope, TASK } from './board'
@@ -1297,7 +1297,7 @@ export class SparkyDesk extends Service {
     const board = this.ctx.projects.board(projectId)
     const named = taskWaitQuestion.test(text) ? namedTasks(board, text).map(task => task.id) : []
     const start = canPropose ? requestedStart(board, text) : undefined
-    const wantsBuilders = named.length === 0 && (builderQuestion.test(text) || whyBuildsWait.test(text)
+    const wantsBuilders = named.length === 0 && (builderQuestion.test(text) || builderModelQuestion.test(text) || whyBuildsWait.test(text)
       || /\bpor qu[eé]\s+(?=.*\b(?:tareas?|tasks?)\b).*\b(?:esperan?|detenidas?|bloqueadas?)\b/i.test(text))
     const wantsDashboard = dashboardRequested.test(text)
     const wantsGeneralStatus = generalStatus.test(text.trim())
@@ -1803,10 +1803,17 @@ export class SparkyDesk extends Service {
     if (local !== undefined) statuses[self.id] = local
     const input = { project, settings: project.router?.settings, statuses, now, board: this.ctx.projects.board(project.id), promised: {} }
     const available = [{ ...self, state: 'online' }, ...this.ctx.nodes.list()].map(node => {
-      if (node.state === 'offline') return { node, status: undefined, builders: undefined, reason: buildNodeExclusion(project, node.id) ?? 'not answering' as const, freeOnTrial: false }
+      const exclusion = buildNodeExclusion(project, node.id)
       const status = Object.hasOwn(statuses, node.id) ? statuses[node.id] : undefined
-      const result = buildAvailability(node.id, input)
-      const freeOnTrial = result.reason === 'on trial' && buildAvailability(node.id, { ...input, board: [] }).builders !== undefined
+      if (node.state !== 'online') {
+        return { node, status: undefined, builders: undefined, blocked: undefined, reason: exclusion ?? 'not answering' as const, freeOnTrial: false }
+      }
+      if (status !== undefined && !hasFreshRouterStatus(status, node.id, now)) {
+        const reason = exclusion ?? (statuses[node.id]?.version !== ROUTING_VERSION ? 'other version' : 'old status')
+        return { node, status, builders: undefined, blocked: undefined, reason, freeOnTrial: false }
+      }
+      const result = moveAvailability(node.id, input)
+      const freeOnTrial = result.reason === 'on trial' && moveAvailability(node.id, { ...input, board: [] }).builders !== undefined
       return { node, status, ...result, freeOnTrial }
     })
     const freeElsewhere = available.some(({ node, builders }) => builders !== undefined && !isMergingComputer(project, node.id))
@@ -1829,6 +1836,16 @@ export class SparkyDesk extends Service {
       name: builder.name, buildAccessNotice: reportedBuildAccessNotice(status, project.id, builder),
     })) ?? [])
     if (skipped.length > 0) notices.unshift(BUILD_AGENT_EXCLUDED + ': ' + skipped.map(bot => bot.name).join(', ') + '.')
+    const reasons = {
+      memory: 'the node reports insufficient memory for this model',
+      'not-listed': 'the node does not list this model as available',
+      'runtime-unavailable': 'the runtime is unavailable',
+    }
+    if (status !== undefined) for (const builder of unavailableBuilderModels({ project, settings: project.router?.settings }, status).slice(0, 8)) {
+      const reason = builder.modelState === undefined || builder.modelState === 'ready' ? undefined : reasons[builder.modelState]
+      const name = builder.name + (builder.model === undefined ? '' : ' (' + builder.model + ')')
+      notices.push(name + ': ' + (reason ?? 'the node reports no ready model') + '.')
+    }
     return notices.length === 0 ? '' : ' ' + notices.join(' ')
   }
 
@@ -1836,14 +1853,14 @@ export class SparkyDesk extends Service {
     const now = Date.now()
     const capacity: BuilderIdleComputer[] = []
     const available = this.liveBuilders(project, peers, now)
-    const lines = available.map(({ node, status, builders, reason }) => {
+    const lines = available.map(({ node, status, builders, reason, blocked }) => {
       if (node.state === 'offline') {
         return node.name + ': offline (slots unknown).' + (reason === BUILD_NODE_EXCLUDED ? ' ' + reason + '.' : '')
       }
-      if (status !== undefined && now - status.at > ROUTER_STATUS_MAX_AGE_MS) {
-        return 'Sparky cannot see ' + node.name + ' yet (slots unknown).'
+      if (reason === 'old status') {
+        return 'Sparky cannot see ' + node.name + ' yet (slots unknown). The last builder report is out of date.'
       }
-      if (status === undefined || status.version !== ROUTING_VERSION) {
+      if (!hasFreshRouterStatus(status, node.id, now)) {
         return node.name + ': slots unknown (' + reason + ').'
       }
       capacity.push({
@@ -1851,11 +1868,16 @@ export class SparkyDesk extends Service {
         used: status.working, allowed: status.limit, queued: status.queued,
       })
       const slots = (status.working + status.queued) + ' of ' + status.limit + ' slots in use'
-      const notes = this.builderNotes(project, status)
+      const notes = reason === BUILD_NODE_EXCLUDED || reason === 'excluded' ? '' : this.builderNotes(project, status)
+      const room = blocked === undefined ? '' : ' ' + capacityBlockText(status, blocked)
       return node.name + ': ' + slots + (builders === undefined
         ? ' (' + (reason === 'no builder' && notes ? 'no fitting builder' : reason) + ').'
-        : '; free: ' + builders.map(bot => bot.name).join(', ') + '.') + notes
+        : '; free: ' + builders.map(bot => bot.name).join(', ') + '.') + room + notes
     })
+    const alternatives = available.flatMap(({ node, builders }) =>
+      builders?.flatMap(bot => bot.modelState === 'ready' && bot.model !== undefined
+        ? [bot.name + ' on ' + node.name + ' (' + bot.model + ')'] : []) ?? [])
+    if (alternatives.length > 0) lines.push('Available builders with confirmed models: ' + alternatives.slice(0, 8).join(', ') + '.')
     const idle = this.builderIdle(project, capacity)
     if (idle !== undefined) lines.push(builderIdleText(idle))
     const board = this.ctx.projects.board(project.id)
@@ -1901,9 +1923,10 @@ export class SparkyDesk extends Service {
   }
 
   private buildContext(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
-    const builders = this.liveBuilders(project, peers).slice(0, 20).map(({ node, status, builders, reason }) => {
+    const now = Date.now()
+    const builders = this.liveBuilders(project, peers, now).slice(0, 20).map(({ node, status, builders, reason }) => {
       const label = node.name + ' [' + node.id + ']: '
-      if (reason === BUILD_NODE_EXCLUDED) return label + reason
+      if (reason === BUILD_NODE_EXCLUDED || reason === 'excluded' || !hasFreshRouterStatus(status, node.id, now)) return label + reason
       const notes = this.builderNotes(project, status)
       return label + (builders?.slice(0, 20)
         .map(bot => bot.name + ' [' + bot.id + ']' + (bot.model ? ' (' + bot.model + ')' : '')).join(', ') ?? (reason === 'no builder' && notes ? 'no fitting builder' : reason)) + notes
@@ -2008,7 +2031,7 @@ export class SparkyDesk extends Service {
     const needed = this.ctx.nodes.list().filter(node => {
       if (node.state !== 'online') return false
       const routing = peers.get(node.id)?.routing
-      return routing === undefined || now - routing.at > ROUTER_STATUS_MAX_AGE_MS
+      return routing === undefined || Math.abs(now - routing.at) > ROUTER_STATUS_MAX_AGE_MS
     })
     if (needed.length === 0) return peers
     const refreshed = await this.peerStatus(asking, { routing: true }, needed)

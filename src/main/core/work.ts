@@ -1,8 +1,10 @@
+import { reviewFeedbackText, type ReviewFeedbackAnchor } from '../../shared/review-feedback'
 import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
 import { backtickedScopeFiles, explicitMissingFileReply, MOST_SCOPE_FILES, readMissingFilePaths, requestedTestImports, scopeExpansion, scopePathList, scopeWithAdditions, taskScope } from './task-scope'
 import { searchBuilderScope } from './scope-search'
-import { captureDeliveryFiles, readText } from './task-files'
+import { captureDeliveryFiles, pruneDeliveryCopies, readText } from './task-files'
+import { folderDeliveryApprovalRevision } from '../../shared/review'
 import { FOLDER_DELIVERY_HISTORY } from '../../shared/folder-delivery'
 import { setTimeout as delay } from 'node:timers/promises'
 import { BY_ITSELF } from '../../shared/initiator'
@@ -101,6 +103,7 @@ import type {} from './knowledge'
 import { knowledgeRouteClass, privacyOmissions } from './knowledge-privacy'
 import { knowledgeSanitizer, maskedKnowledgeNotice, type KnowledgeSanitizer } from './knowledge-sanitize'
 import { looksSecret } from './knowledge/note'
+import { fittedSources, type KnowledgeSourceSpan } from './knowledge/receipts'
 import { redact } from './log'
 import { readJson, writeJson } from './store'
 import { taskSavedFileMatches, taskWriteFile } from './task-files'
@@ -287,6 +290,10 @@ function readBuildChecks(folder: string, projectRoot: string | undefined, base: 
 }
 type RunWorkspace = ReturnType<typeof buildWorkspace> & {
   knowledgeProject?: string
+  knowledgeSources?: {
+    runId: string
+    sections: Record<'Knowledge' | 'Project rules', KnowledgeSourceSpan[]>
+  }
   chatId?: string
   privacyNotice?: string
   browserEvidence?: BrowserEvidence
@@ -801,6 +808,16 @@ export class Work extends Service {
       const leaseTasks = new Set(touched.filter(change => change.entity === TASK
         && (change.field === 'status' || change.field === 'ownerNode' || change.field === 'agentId' || change.field === 'deleted')).map(change => change.entityId))
       for (const id of leaseTasks) this.watchTaskLease(projectId, id)
+      const deliveries = new Set(touched.filter(change => change.entity === TASK
+        && (change.field === 'folderDeliveries' || change.field === 'deleted')).map(change => change.entityId))
+      if (deliveries.size) queueMicrotask(() => {
+        for (const id of deliveries) void pruneDeliveryCopies(this.dataDir, id, () => {
+          const task = this.ctx.projects.task(id, projectId)
+          const keep = task?.folderDeliveries?.map(each => each.runId) ?? []
+          if (task?.attempt !== undefined) keep.push(task.attempt.runId)
+          return keep
+        })
+      })
       const ids = new Set(touched.filter(change => change.entity === TASK && change.field === BUILD_MOVE).map(change => change.entityId))
       for (const id of ids) {
         const move = this.buildMove(projectId, id)
@@ -3744,7 +3761,8 @@ export class Work extends Service {
    * @param by - who accepts it, for the journal; the reviewer agent when `reviewer` is true.
    * @returns the task.
    */
-  async approve(taskId: string, reviewer = false, by: ApprovalInitiator | undefined = reviewer ? { kind: 'reviewer' } : undefined): Promise<Task> {
+  async approve(taskId: string, reviewer = false, by: ApprovalInitiator | undefined = reviewer ? { kind: 'reviewer' } : undefined,
+    expectedDelivery?: string): Promise<Task> {
     if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     if (this.gone()) throw new Error('Work stopped.')
     this.available()
@@ -3762,7 +3780,7 @@ export class Work extends Service {
       const editing = this.finishTaskEditing(taskId)
       if (editing) await editing
       previousNotice = this.ctx.projects.task(taskId)?.reviewNotice
-      const shipped = await this.ship(taskId, reviewer, by)
+      const shipped = await this.ship(taskId, reviewer, by, expectedDelivery)
       if (task?.status === 'Review' && (shipped.dispatchState === 'awaiting_merge' || shipped.status === 'Done')) {
         this.recordBorrowedOutcome(task, shipped.completion?.kind === 'closed-without-merge' ? 'rejected' : 'accepted')
       }
@@ -3866,7 +3884,7 @@ export class Work extends Service {
     }
   }
 
-  private async ship(taskId: string, reviewer: boolean, by?: Initiator): Promise<Task> {
+  private async ship(taskId: string, reviewer: boolean, by?: Initiator, expectedDelivery?: string): Promise<Task> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (task.dispatchState === 'after_update') throw new Error('This task starts after the update. Wait for it to finish, or stop it.')
@@ -3879,6 +3897,9 @@ export class Work extends Service {
       }
     } : undefined
     checkWorkflow?.()
+    if (expectedDelivery !== undefined && folderDeliveryApprovalRevision(this.ctx.projects.task(taskId)) !== expectedDelivery) {
+      throw new Error('This delivery changed. Open the current review before approving.')
+    }
     const approval = { at: reviewer ? task.reviewedAt ?? Date.now() : Date.now(), attempt: task.attempt }
     const shippingStartedAt = performance.now()
     const worktree = task.worktree
@@ -5837,6 +5858,7 @@ export class Work extends Service {
     if (agent === undefined || (!summaryOnly && agent.role.trim().toLowerCase() !== 'reviewer')) throw new Error('Reviewer unavailable.')
     if (!supportsReview(agent.runtime)) throw new Error(`${agent.runtime} cannot guarantee a review without commands or writes.`)
     const journalRun = new RunJournal(this.ctx, 'review', { ...subject, agentId })
+    journalRun.agentProfileVersion = agent.profileVersion
     journalRun.runtime = agent.runtime
     journalRun.watch(stop)
     const deadline = new AbortController()
@@ -7376,7 +7398,7 @@ export class Work extends Service {
    * @param conflictFiles - files left for the builder by repair of a person-approved merge card.
    */
   sendBack(taskId: string, note: string, by: FeedbackBy = 'sparky', from: StartInitiator = { kind: by }, conflictFiles?: string[],
-    delivery?: { requestId?: string; noteId?: string; reviewRevision?: string }): void {
+    delivery?: { requestId?: string; noteId?: string; reviewRevision?: string; reviewAnchor?: ReviewFeedbackAnchor }): void {
     if (this.freshChecks.has(taskId)) throw new Error('Wait for the fresh checks to finish.')
     if (this.editingTask(taskId)) throw new Error('Finish editing before sending this task back.')
     const trimmed = note.trim()
@@ -7399,16 +7421,18 @@ export class Work extends Service {
     }
     const borrowedReview = previous?.status === 'Review' && isBorrowedSeat(previous.agentId)
     const legacyNote = previous && legacyPersonSendBack(previous)
+    const feedback = reviewFeedbackText(trimmed, delivery?.reviewAnchor)
     const sendBackNote = by === 'person' ? {
       id: delivery?.noteId ?? randomUUID(), text: trimmed.slice(0, 4000), author: initiatorText(from),
       at: Date.now(), state: 'recorded' as const, kind: 'send-back' as const,
       ...(delivery?.reviewRevision === undefined ? {} : { reviewRevision: delivery.reviewRevision }),
+      ...(delivery?.reviewAnchor === undefined ? {} : { reviewAnchor: delivery.reviewAnchor }),
     } : undefined
     const patch: WorkRecord = { journalDecision: 'sent-back', mergeAgain: null, dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null,
       ...(from.projectOnlyKnowledge ? { projectOnlyKnowledge: true } : {}),
       ...(legacyNote || sendBackNote ? { notes: [...(previous?.notes ?? []), ...(legacyNote ? [legacyNote] : []), ...(sendBackNote ? [sendBackNote] : [])] } : {}),
       ...(conflictFiles === undefined ? {} : { conflictFiles }),
-      ...(by === 'person' || conflictFiles !== undefined ? { reviewRounds: null, catchUps: null, uncountedReviews: null, checksWithout: null } : {}), ...(by === 'person' ? { catchUp: null } : {}), sendBackNotes: [...(previous?.sendBackNotes ?? []), trimmed.slice(0, 4000)].slice(-8), feedback: by === 'reviewer' && previous?.reviews?.at(-1)?.part !== undefined ? trimmed : trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: by === 'person' ? PERSON_SENT_BACK : null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null }
+      ...(by === 'person' || conflictFiles !== undefined ? { reviewRounds: null, catchUps: null, uncountedReviews: null, checksWithout: null } : {}), ...(by === 'person' ? { catchUp: null } : {}), sendBackNotes: [...(previous?.sendBackNotes ?? []), feedback.slice(0, 4000)].slice(-8), feedback: by === 'reviewer' && previous?.reviews?.at(-1)?.part !== undefined ? feedback : feedback.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: by === 'person' ? PERSON_SENT_BACK : null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null }
     if (workflow && previous.status === 'Review') {
       this.ctx.projects.recordWorkflowDecision(taskId, { ...patch, status: 'Backlog' }, from)
     } else this.ctx.projects.record(taskId, borrowedReview ? { ...patch, status: 'Backlog', agentId: null, agentName: null } : patch, from)
@@ -7423,7 +7447,8 @@ export class Work extends Service {
       taskId, taskCode: task.code, projectId: task.projectId, by: from,
       data: { note: trimmed.slice(0, 300),
         ...(delivery?.requestId === undefined ? {} : { requestId: delivery.requestId }),
-        ...(delivery?.reviewRevision === undefined ? {} : { reviewRevision: delivery.reviewRevision }) },
+        ...(delivery?.reviewRevision === undefined ? {} : { reviewRevision: delivery.reviewRevision }),
+        ...(delivery?.reviewAnchor === undefined ? {} : { reviewAnchor: delivery.reviewAnchor }) },
     })
     if (borrowedReview) return
     const agent = this.ctx.bots.get(task.agentId ?? '')
@@ -7783,18 +7808,18 @@ export class Work extends Service {
     let orderTimer: NodeJS.Timeout | undefined
     const previous = task?.connectionRetry === undefined ? undefined : task.attempt
     const runNumber = previous?.runNumber ?? (task?.attempt?.runNumber ?? 0) + 1
-    const attempt = review === undefined && task !== undefined ? {
+    const pendingAttempt = review === undefined && task !== undefined ? {
       runNumber,
       attemptId: previous?.attemptId ?? `${task.id}:${runNumber}`,
       runId: randomUUID(),
       agentId,
     } : review?.attempt
     const subject = review === undefined
-      ? { ...taskJournal(task), attemptId: attempt?.attemptId, runId: attempt?.runId, agentId }
+      ? { ...taskJournal(task), attemptId: pendingAttempt?.attemptId, runId: pendingAttempt?.runId, agentId }
       : reviewJournal(review, task)
     const logFields = { ...subject, by: run.by }
-    run.state.attemptId = attempt?.attemptId
-    run.state.runId = attempt?.runId
+    run.state.attemptId = pendingAttempt?.attemptId
+    run.state.runId = pendingAttempt?.runId
     const runStarted = performance.now()
     const readySince = run.wait?.readySince ?? Date.now()
     const queuedMs = Math.max(0, Date.now() - readySince)
@@ -7807,8 +7832,8 @@ export class Work extends Service {
     const start = async (): Promise<void> => {
       run.state.state = 'working'
       this.refreshKeepAwake?.()
-      if (review === undefined && task && attempt && isBorrowedSeat(agentId)) {
-        await this.runBorrowed(task, run, task.attempt ?? attempt)
+      if (review === undefined && task && pendingAttempt && isBorrowedSeat(agentId)) {
+        await this.runBorrowed(task, run, task.attempt ?? pendingAttempt)
         return
       }
       let buildFolder: BuildFolder | undefined
@@ -7819,6 +7844,12 @@ export class Work extends Service {
           this.recordQueuedBuild(this.ctx.projects.task(task.id)!, run.by)
         }
       }
+      const bot = review === undefined ? this.ctx.bots.get(agentId) : undefined
+      const agent = bot === undefined ? undefined : { ...bot }
+      const agentProfileVersion = agent?.profileVersion
+      const attempt = pendingAttempt === undefined || agentProfileVersion === undefined ? pendingAttempt
+        : { ...pendingAttempt, agentProfileVersion }
+      journalRun.agentProfileVersion = agentProfileVersion
       began = true
       if (review === undefined) journalRun.watch(run.controller.signal)
       run.started = { name: task?.name ?? run.state.taskLabel ?? run.state.taskId, at: Date.now() }
@@ -7874,8 +7905,6 @@ export class Work extends Service {
         await this.inTaskStep(review.taskId, 'review', () => this.runReview(run, review))
         return
       }
-      const bot = this.ctx.bots.get(agentId)
-      const agent = bot === undefined ? undefined : { ...bot }
       journalRun.runtime = agent?.runtime ?? 'unknown'
       const picked: PickedRuntime | undefined = agent === undefined ? undefined : await this.ctx.chats.pick(agent).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
       if (this.gone() || run.lostOwnership || run.restart !== undefined) return
@@ -7896,7 +7925,7 @@ export class Work extends Service {
       }
       journalRun.runtime = runtime ?? 'unknown'
       journalRun.identity = identity
-      this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime: journalRun.runtime, ...journalIdentity(identity, runtime, true), ...(ready?.effortOverride ? { effortPolicy: 'automatic', effortReason: ready.effortOverride === 'medium' ? 'small-documentation-task' : 'standard-build' } : {}), queuedMs, readySince, heldBy: run.wait?.heldBy ?? null } })
+      this.ctx.get('log')?.write('info', 'task.started', { ...logFields, data: { runtime: journalRun.runtime, ...journalIdentity(identity, runtime, true), ...(agentProfileVersion === undefined ? {} : { agentProfileVersion }), ...(ready?.effortOverride ? { effortPolicy: 'automatic', effortReason: ready.effortOverride === 'medium' ? 'small-documentation-task' : 'standard-build' } : {}), queuedMs, readySince, heldBy: run.wait?.heldBy ?? null } })
       if (agent !== undefined && picked !== undefined && attempt !== undefined && buildFolder !== undefined) {
         const prepared = buildFolder
         await this.inTaskStep(run.state.taskId, 'build', () =>
@@ -7927,7 +7956,7 @@ export class Work extends Service {
       }
       if (waiting !== undefined) {
         const current = this.ctx.projects.task(run.state.taskId)
-        if (current !== undefined && current.attempt?.runId === attempt?.runId
+        if (current !== undefined && current.attempt?.runId === pendingAttempt?.runId
             && (current.waitNotice === waiting || current.waitNotice === working) && this.ctx.projects.owns(current)) {
           this.ctx.projects.record(current.id, { waitNotice: null })
         }
@@ -8521,10 +8550,13 @@ export class Work extends Service {
       const omissions = privacyOmissions(routeClass, folder)
       const canRead = privacyKey === undefined ? undefined : omissions.track(policy)
       run.chatId = workspace.chatId = buildChatId(taskId, projectOnlyKnowledge, privacyKey === undefined ? undefined : `${project.orgId}-${privacyKey}`)
-      const knowledge = vault?.relevant(`${task.name}\n${task.prompt}`, project.id, undefined, projectOnlyKnowledge, canRead, sanitizer)
+      const sources: NonNullable<RunWorkspace['knowledgeSources']>['sections'] = { Knowledge: [], 'Project rules': [] }
+      workspace.knowledgeSources = { runId: attempt.runId, sections: sources }
+      const knowledge = vault?.relevant(`${task.name}\n${task.prompt}`, project.id, undefined, projectOnlyKnowledge, canRead, sanitizer, sources.Knowledge)
+      const rules = vault?.rules(project.id, canRead, sanitizer, sources['Project rules'])
       // A last attempt can quote knowledge from a turn that ran before the opt-in.
       const contextTask = sanitizer === undefined ? promptTask : { ...promptTask, result: undefined }
-      const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: contextTask, agent, reviewBudget, knowledge, rules: vault?.rules(project.id, canRead, sanitizer), shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
+      const context = workContext({ canSplit, plainFolder: worktree === undefined, project, business, task: contextTask, agent, reviewBudget, knowledge, rules, shots, checkLabels: checks.map(check => check.label), folder, commitSecretLocations })
       workspace.privacyNotice = omissions.notice()
       const fileInstruction = sanitizer?.fileInstruction()
       if (fileInstruction) context.push({ name: 'Knowledge placeholder instructions', priority: 0, required: true, text: fileInstruction })
@@ -8802,7 +8834,7 @@ export class Work extends Service {
       // Match evidence from configured checks and captures, with capture metadata for this attempt.
       const checked = await this.check(run, folder, project, checkFields, {
         taskId, ...(finished.code === undefined ? {} : { taskCode: finished.code }),
-        attemptId: attempt.attemptId, runNumber: attempt.runNumber, computer: this.ctx.nodes.self().id,
+        attemptId: attempt.attemptId, runId: attempt.runId, runNumber: attempt.runNumber, computer: this.ctx.nodes.self().id,
       }, worktree !== undefined, mainCommit)
       if (this.gone()) return
       run.controller.signal.throwIfAborted()
@@ -8848,7 +8880,7 @@ export class Work extends Service {
         || submitting.agentId !== agent.id || !this.ctx.projects.owns(submitting)) return
       const declaredFiles = submitting.files
       const delivery = worktree === undefined && declaredFiles?.length
-        ? await captureDeliveryFiles(folder, declaredFiles, run.controller.signal) : undefined
+        ? await captureDeliveryFiles(folder, declaredFiles, run.controller.signal, { dataDir: this.dataDir, taskId, runId: attempt.runId }) : undefined
       if (this.gone() || run.restart !== undefined) return
       run.controller.signal.throwIfAborted()
       const ready = this.ctx.projects.task(taskId)
@@ -8856,7 +8888,8 @@ export class Work extends Service {
       const folderDeliveries = delivery !== undefined && JSON.stringify(declaredFiles) === JSON.stringify(ready.files)
         && this.ctx.projects.project(ready.projectId)?.folder === project.folder
         ? [...(ready.folderDeliveries ?? []).filter(item => item.runId !== attempt.runId),
-          { runId: attempt.runId, attempt: attempt.runNumber, ...delivery }].slice(-FOLDER_DELIVERY_HISTORY)
+          { runId: attempt.runId, attempt: attempt.runNumber, ...delivery,
+            ...(delivery.files.some(file => file.stored) ? { copiedOn: this.ctx.nodes.self().id } : {}) }].slice(-FOLDER_DELIVERY_HISTORY)
         : undefined
       const blockedProof: BlockedProof[] = neededProof.map(issue => ({
         ...issue,
@@ -9066,7 +9099,7 @@ export class Work extends Service {
         const tree = await reviewedTree(folder)
         current()
         const checks = await readChecks(folder, project.folder)
-        const proof = await runChecks({ folder, checks, full: project.access === 'full', fresh: true, cache: this.checkCache, proofProducer: 'manual',
+        const proof = await runChecks({ folder, checks, full: project.access === 'full', fresh: true, cache: this.checkCache, proofProducer: 'manual', recordExecution: true,
           expectedTree: tree, workers, signal, checkMinutes: project.checkMinutes, computer: this.ctx.nodes.self().name, onFinished: checkJournal(log, fields) })
         if (await reviewedTree(folder) !== tree) throw new Error('Files changed during checks. Run them again.')
         current()
@@ -9164,6 +9197,7 @@ export class Work extends Service {
             folder: worktree,
             cache: repository ? this.checkCache : undefined,
             proofProducer: 'build' as const,
+            recordExecution: true,
             expectedTree: tree,
             checkMinutes: project.checkMinutes,
             workers,
@@ -9209,7 +9243,11 @@ export class Work extends Service {
           && await reviewedTree(worktree).catch(() => undefined) === tree
         const captures = await runShots(worktree, this.dataDir, captureRun, run.controller.signal, checkJournal(log, fields, { phase: 'proof' }),
           retry => log?.write('info', 'capture.retried', { ...fields, data: { ...retry, attemptId: captureRun.attemptId } }))
-        return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...captures]
+        const captureTree = tree !== undefined && captures.some(line => line.image !== undefined)
+          // Silent: an unavailable worktree cannot attest to the check tree.
+          && await reviewedTree(worktree).catch(() => undefined) === tree ? tree : undefined
+        return [...(stable ? proof.map(check => ({ ...check, tree })) : proof),
+          ...captures.map(line => captureTree !== undefined && line.image !== undefined ? { ...line, tree: captureTree } : line)]
       })
     } finally {
       if (this.checkingForUpdate.delete(run.state.taskId)) this.push(true)
@@ -9226,7 +9264,10 @@ export class Work extends Service {
     const subjectId = taskId ?? workspace?.taskId
     const journalRun = buildRun ?? new RunJournal(this.ctx, kind === 'planning' ? 'coordinator' : kind, { ...taskJournal(subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)), agentId: agent.id })
     journalRun.runtime = agent.runtime
-    if (buildRun === undefined) journalRun.watch(signal)
+    if (buildRun === undefined) {
+      journalRun.agentProfileVersion = agent.profileVersion
+      journalRun.watch(signal)
+    }
     let failed = true
     try {
       const answerIn = () => this.askRuntime(agent, prompt, signal, journalRun, onText, workspace, onActivity, onIdentity, context, subjectId, pickedRuntime, onCommand, onProofIssue, kind === 'planning', seatTools, undefined, deadline, protectedKnowledge)
@@ -9317,7 +9358,8 @@ export class Work extends Service {
       ? [`You are ${agent.name}, an agent in PerkOS Runtime, working on a task in the project's folder ${workspace.folder}.`, agent.instructions].filter(part => part.trim() !== '').join('\n\n')
       : agent.instructions
     const separator = context === undefined ? '' : '\n\n'
-    const journalFields = { ...taskJournal(subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)), agentId: agent.id }
+    const subject = subjectId === undefined ? undefined : this.ctx.projects.task(subjectId)
+    const journalFields = { ...taskJournal(subject), agentId: agent.id }
     const window = await modelWindow(picked.runtime, picked.model)
     if (this.gone() || signal.aborted) throw new Error('Stopped.')
     const trims: ContextTrim[] = []
@@ -9333,7 +9375,16 @@ export class Work extends Service {
     }
     const knowledge = this.ctx.get('knowledge')
     const fittedNotes = fitted.slice(1).filter((_text, index) => isKnowledge(index)).join(separator)
-    knowledge?.journal(fittedNotes, journalFields, workspace?.knowledgeProject)
+    const provenance = workspace?.knowledgeSources
+    const sources = provenance === undefined ? undefined : context?.flatMap(({ name, text }, index) =>
+      name === 'Knowledge' || name === 'Project rules' ? fittedSources(text, fitted[index + 1]!, provenance.sections[name]) : [])
+    knowledge?.journal(fittedNotes, journalFields, workspace?.knowledgeProject, sources?.length)
+    let recorded = false
+    const recordSources = () => {
+      if (recorded || signal.aborted || subject?.attempt === undefined || provenance?.runId !== subject.attempt.runId || !sources?.length) return
+      recorded = true
+      knowledge?.recordDispatchSources(subject, knowledgeRouteClass(picked.status, picked.model), sources)
+    }
     prompt = fitted.slice(1).join(separator)
     if (protectedKnowledge !== undefined) {
       const count = protectedKnowledge.sanitizer.retain(context === undefined ? prompt : fittedNotes)
@@ -9368,8 +9419,8 @@ export class Work extends Service {
           deadline?.output()
           onActivity?.(THINKING)
         },
-        onText: add,
-        onTool: showTool,
+        onText: delta => { if (delta !== '') recordSources(); add(delta) },
+        onTool: tool => { recordSources(); showTool(tool) },
         onCommand: outcome => {
           deadline?.output()
           if (outcome === 'ran') command(outcome)
@@ -9377,6 +9428,7 @@ export class Work extends Service {
         onApproval: approval => { if (!signal.aborted) deadline?.approval(approval) },
         onUsage: (route, promptTokens, output, cached) => {
           if (signal.aborted) return
+          recordSources()
           deadline?.output()
           journalRun.count({ type: 'usage', route: route.id, prompt: promptTokens, output, cached, turns: 1 }, route.model)
         },
@@ -9391,6 +9443,7 @@ export class Work extends Service {
     for await (const chunk of chunks) {
       if (this.gone()) throw new Error('Stopped.')
       signal.throwIfAborted()
+      if (chunk.type === 'usage' || chunk.type === 'tool' || chunk.type === 'text' && chunk.delta !== '') recordSources()
       if (planning) {
         if (chunk.type === 'tool' || chunk.type === 'command' || chunk.type === 'approval') {
           throw new Error('The planner attempted to use a tool. Start planning again.')
@@ -9894,7 +9947,7 @@ export function reviewPrompt(task: ReviewEvidence & { reviewNotes?: ReviewNote[]
   const untouched = typeof task.proof === 'string' ? [] : task.proof?.find(check => check.label === 'Tests')?.untouchedFailedFiles ?? []
   const previousReasons = [uncounted?.reasons?.includes('commit-pr') ? 'a commit or pull request' : '', uncounted?.reasons?.includes('untouched-tests') ? `untouched test files (${untouched.join(', ')})` : '', uncounted?.reasons?.includes('suite-limit') ? 'the app’s suite time limit' : ''].filter(Boolean).join(' and ')
   const budget = diffBudget(contextWindow)
-  const reviewNotes = task.reviewNotes ?? taskReviewNotes(task).map(({ text, author, kind }) => ({ text, author, kind }))
+  const reviewNotes = task.reviewNotes ?? taskReviewNotes(task).map(({ text, author, kind, reviewAnchor }) => ({ text: reviewFeedbackText(text, reviewAnchor), author, kind }))
   const proofHandoff = task.blockedProof?.some(issue => issue.path === 'person') === true
   const stoppedSuite = Array.isArray(task.proof) && task.proof.some(check => check.label.toLowerCase() === 'tests' && check.status === 'skipped' && check.timedOut)
   const missingCaptures = Array.isArray(task.proof) ? task.proof.flatMap(line => line.captureToolFailure

@@ -383,6 +383,7 @@ describe('what the screen is told about this computer and its models', () => {
     ])
     expect(model(seen, LARGE.id)).toEqual({
       id: LARGE.id, label: 'Qwen3-Coder 30B A3B', section: 'regular', source: LARGE.source, tested: true, sizeGb: LARGE.bytes / GB, thinks: false, usesGb: 20.9,
+      quantization: 'Q4_K_M',
       // The rule's own numbers: the file plus 3 GB of memory, and the file plus 2 GB of disk.
       needMemoryGb: LARGE.bytes / GB + 3, needDiskGb: LARGE.bytes / GB + 2, haveGb: 0,
       onDisk: false, inUse: false, recommended: true, fitsMemory: true, fitsDisk: true,

@@ -5,7 +5,7 @@
  */
 import type { AccessMode, ApprovalView, Bot, CommandOutcome, ChatMessage, Project, RouteClass, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
 import type { Context } from '@deepseek-ai/cordis'
-import { buildAgentExclusion, BUILD_AGENT_EXCLUDED } from '../../shared/routing'
+import { buildAgentExclusion, BUILD_AGENT_EXCLUDED, type RouterStatus } from '../../shared/routing'
 import { answers, buildCandidates, buildersFor, NO_ACCESS_BUILDER, NO_BUILDER, runtimeAccess } from '../../shared/setup'
 import { buildAccessNotice } from '../../shared/command-status'
 import { concreteModel, modelEffort, readRuntimeIdentity } from '../../shared/model'
@@ -129,14 +129,20 @@ export function localRuntimeAccess(ctx: Context, runtime: string): readonly Acce
   return runtimeAccess(runtime, ctx.get('runtimes')?.get(runtime)?.accessLevels)
 }
 
-export function builderModel(status: RuntimeStatus | undefined, requested: string): { model?: string; modelUnavailable?: true } {
+export function builderModel(status: RuntimeStatus | undefined, requested: string): Pick<RouterStatus['builders'][number], 'model' | 'modelUnavailable' | 'modelState'> {
   if (status === undefined) return { model: concreteModel(requested) }
   const selection = (status.id === 'builtin' ? '' : requested) || status.defaultModel
   const model = concreteModel(status.aliasModels?.[selection] ?? selection, status.id)
   const listed = selection === status.defaultModel || status.models.includes(selection)
     || (model !== undefined && status.models.includes(model))
   const unavailable = !answers(status) || (model !== undefined && status.models.length > 0 && !listed)
-  return { model, ...(unavailable ? { modelUnavailable: true } : {}) }
+  if (unavailable) {
+    const catalog = status.builtin?.models
+    const memory = model === undefined ? catalog?.length && catalog.every(each => each.unavailable === 'memory')
+      : catalog?.some(each => each.id === model && each.unavailable === 'memory')
+    return { model, modelUnavailable: true, modelState: memory ? 'memory' : answers(status) ? 'not-listed' : 'runtime-unavailable' }
+  }
+  return { model, ...(model !== undefined && listed ? { modelState: 'ready' } : {}) }
 }
 
 export function localBuilderModel(ctx: Context, bot: Pick<Bot, 'runtime' | 'model'>) {

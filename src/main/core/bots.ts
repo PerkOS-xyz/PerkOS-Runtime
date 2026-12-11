@@ -50,6 +50,12 @@ const EARLIER_SPARKY_INSTRUCTIONS = new Set([
     + 'Help the person set up their agents and connect the agents they already use. Keep answers short: numbered steps, plain words.',
 ])
 
+const PROFILE_FIELDS = ['name', 'role', 'orgId', 'runtime', 'model', 'effort', 'codexAutoEffort', 'instructions', 'dailyTokens'] as const
+
+function validProfileVersion(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+}
+
 /**
  * Read one stored bot. Bots saved before roles existed carried a colour
  * instead: Sparky becomes the assistant and the others get a free role, so
@@ -73,7 +79,8 @@ function readBot(value: unknown): Bot | undefined {
     ? Object.fromEntries(Object.entries(denied).filter(([, at]) => typeof at === 'number' && Number.isFinite(at) && at + COMMAND_REFUSAL_MS > Date.now())) : {}
   const accessCheck = readAgentAccess(bot.accessCheck)
   const codexAutoEffort = runtime === 'codex' && typeof bot.codexAutoEffort === 'boolean' ? bot.codexAutoEffort : undefined
-  return { id, name, role, avatar, ...(accessCheck && { accessCheck }), ...(bot.commandOutcome === 'ran' ? { commandOutcome: 'ran' as const } : {}), ...(Object.keys(commandDeniedUntil).length === 0 ? {} : { commandDeniedUntil }), ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot['effort'] === 'string' && bot['effort'] ? { effort: bot['effort'] } : {}), ...(codexAutoEffort === undefined ? {} : { codexAutoEffort }), ...(observedRuntime === undefined ? {} : { observedRuntime }), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
+  const profileVersion = validProfileVersion(bot.profileVersion) ? bot.profileVersion : 1
+  return { id, name, role, avatar, profileVersion, ...(accessCheck && { accessCheck }), ...(bot.commandOutcome === 'ran' ? { commandOutcome: 'ran' as const } : {}), ...(Object.keys(commandDeniedUntil).length === 0 ? {} : { commandDeniedUntil }), ...(orgId === undefined ? {} : { orgId }), runtime, model, ...(typeof bot['effort'] === 'string' && bot['effort'] ? { effort: bot['effort'] } : {}), ...(codexAutoEffort === undefined ? {} : { codexAutoEffort }), ...(observedRuntime === undefined ? {} : { observedRuntime }), instructions: current, ...(dailyTokens === undefined ? {} : { dailyTokens }), createdAt }
 }
 
 /** Sparky coordinates every business, so it belongs to none. */
@@ -92,7 +99,7 @@ export class Bots extends Service {
     const saved: unknown[] = Array.isArray(stored) ? stored : []
     this.items = saved.map(readBot).filter((bot): bot is Bot => bot !== undefined)
     if (stored === null) {
-      this.items = [{ ...clean(SPARKY), id: randomUUID(), createdAt: Date.now() }]
+      this.items = [{ ...clean(SPARKY), id: randomUUID(), createdAt: Date.now(), profileVersion: 1 }]
       this.persist()
       return
     }
@@ -110,7 +117,7 @@ export class Bots extends Service {
     }
     if (legacy.length > 0 || saved.some(bot => {
       const fields = bot as Record<string, unknown> | null
-      return !isAgentAvatar(fields?.['avatar']) || EARLIER_SPARKY_INSTRUCTIONS.has(String(fields?.['instructions']))
+      return !validProfileVersion(fields?.profileVersion) || !isAgentAvatar(fields?.['avatar']) || EARLIER_SPARKY_INSTRUCTIONS.has(String(fields?.['instructions']))
     })) this.persist()
   }
 
@@ -135,7 +142,7 @@ export class Bots extends Service {
   create(draft: BotDraft, options?: { unscoped: boolean }): Bot {
     const orgId = draft.orgId ?? (options?.unscoped ? undefined : this.ctx.orgs.active())
     if (orgId !== undefined && !this.ctx.orgs.has(orgId)) throw new Error('That business no longer exists.')
-    const bot: Bot = { ...clean({ ...draft, orgId }), id: randomUUID(), createdAt: Date.now() }
+    const bot: Bot = { ...clean({ ...draft, orgId }), id: randomUUID(), createdAt: Date.now(), profileVersion: 1 }
     this.items.push(bot)
     this.save()
     this.ctx.emit('bots/accessChanged', bot)
@@ -148,7 +155,7 @@ export class Bots extends Service {
     const { id: _id, name: _name, createdAt: _created, observedRuntime: _observed,
       commandOutcome: _outcome, commandDeniedUntil: _denied, accessCheck: _access, ...settings } = source
     const copies = copyNames(names, this.items.map(bot => bot.name)).map(name => ({
-      ...settings, name, id: randomUUID(), createdAt: Date.now(),
+      ...settings, name, id: randomUUID(), createdAt: Date.now(), profileVersion: 1,
     }))
     const items = [...this.items, ...copies]
     this.persist(items)
@@ -169,8 +176,13 @@ export class Bots extends Service {
     if (current === undefined) throw new Error('That agent no longer exists.')
     const next: Bot = { ...(current.runtime !== (patch.runtime ?? current.runtime) || current.commandOutcome === undefined ? {} : { commandOutcome: current.commandOutcome }), ...(current.runtime === (patch.runtime ?? current.runtime) && current.model === (patch.model ?? current.model) && current.effort === (patch.effort ?? current.effort) ? { observedRuntime: current.observedRuntime } : {}), ...(current.commandDeniedUntil === undefined ? {} : { commandDeniedUntil: current.commandDeniedUntil }), ...clean({ ...current, ...patch }), id: current.id, createdAt: current.createdAt }
     if (current.accessCheck !== undefined) next.accessCheck = current.accessCheck
-    this.items[index] = next
-    this.save()
+    const changed = PROFILE_FIELDS.some(field => current[field] !== next[field])
+    next.profileVersion = (current.profileVersion ?? 1) + (changed ? 1 : 0)
+    const items = [...this.items]
+    items[index] = next
+    this.persist(items)
+    this.items = items
+    this.ctx.emit('bots/changed', this.list())
     if (current.runtime !== next.runtime || current.model !== next.model || current.effort !== next.effort
       || current.orgId !== next.orgId) this.ctx.emit('bots/accessChanged', next)
     return next

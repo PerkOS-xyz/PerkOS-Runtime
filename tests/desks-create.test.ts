@@ -11,6 +11,7 @@ import { answersOf, firstTaskSeat, startState, withLook, type DeskSetupOutcome }
 import { readAction } from '../src/shared/sparky-actions'
 import type { Task } from '../src/shared/contract'
 import { type ApiHost, COMPUTER_ONLY, createApi, NOT_FROM_A_DEVICE, VIEW_CALLS } from '../src/main/api'
+import { PERSON_APPROVED } from '../src/shared/review-exits'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { findCli } from '../src/main/core/cli'
@@ -31,6 +32,9 @@ import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import supportTriage from '../docs/desks/support-triage.json'
 import operationsRoutine from '../docs/desks/operations-routine.json'
 import { sharedData, testCheckout } from './shared-data'
+import type { DeskHandoff } from '../src/shared/desk-handoff'
+import { projectScope } from '../src/main/core/board'
+import { Usage } from '../src/main/core/usage'
 
 const folders: string[] = []
 const supportCard = deskCard(readDesk(supportTriage))
@@ -99,6 +103,77 @@ const untouched = (ctx: Context, agents: number): void => {
   expect(ctx.bots.list()).toHaveLength(agents)
 }
 
+it('previews destination permissions and reuses a profile without copying project settings or private fields', async () => {
+  const ctx = await core()
+  try {
+    const orgId = ctx.orgs.active()
+    const bot = ctx.bots.create({ name: 'Researcher', role: 'researcher', runtime: 'fake', model: 'm', instructions: 'Private source instructions' })
+    const desk = ctx.desks.get('development')
+    const origin = { id: desk.id, name: desk.name, version: desk.version, descriptor: desk }
+    const source = ctx.projects.create({ orgId, name: 'Source desk' })
+    ctx.projects.setDesk(source.id, origin, [{ seat: 'builder', role: 'builder', agentId: bot.id, agentName: bot.name, nodeId: ctx.nodes.self().id }])
+    ctx.projects.setAccess(source.id, 'full')
+    const destination = ctx.projects.create({ orgId, name: 'Destination desk' })
+    const occupied = ctx.bots.create({ name: 'Existing builder', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+    ctx.projects.setDesk(destination.id, origin, [{ seat: 'builder', role: 'builder', agentId: occupied.id, agentName: occupied.name, nodeId: ctx.nodes.self().id }])
+    const seat = desk.seats.find(seat => seat.optional && seat.role !== 'reviewer')!
+    expect(seat).toBeDefined()
+    ctx.projects.setFolder(destination.id, plainFolder())
+    ctx.projects.setAllowed(destination.id, ['npm test'])
+    const externalOrgId = ctx.orgs.create('Other business').id
+    const external = ctx.bots.create({ name: 'External', role: 'builder', orgId: externalOrgId, runtime: 'fake', model: '', instructions: '' })
+    const count = ctx.bots.list().length
+
+    expect(ctx.desks.reusableProfiles(destination.id)).toContainEqual({
+      id: seat.id, name: seat.name, profiles: [{ id: bot.id, name: bot.name, version: 1 }],
+    })
+    expect(() => ctx.desks.profilePreview(destination.id, seat.id, external.id)).toThrow('unavailable')
+    expect(() => ctx.desks.profilePreview(destination.id, 'builder', bot.id)).toThrow('unavailable')
+    const preview = ctx.desks.profilePreview(destination.id, seat.id, bot.id)
+    expect(preview).toMatchObject({ profile: { id: bot.id, version: 1 }, access: 'ask', allowedCommands: 1, workspaceConfigured: true })
+    expect(JSON.stringify(preview)).not.toMatch(/Private source instructions|npm test|perkos-desk-plain/)
+    expect(ctx.projects.project(destination.id)?.team).toHaveLength(1)
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, 'made-up')).toThrow('Preview access again')
+    ctx.projects.setAllowed(destination.id, ['npm run check'])
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, preview.revision)).toThrow('Preview access again')
+    const revised = ctx.desks.profilePreview(destination.id, seat.id, bot.id)
+    ctx.bots.update(bot.id, { instructions: 'Private revised instructions' })
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, revised.revision)).toThrow('Preview access again')
+
+    const final = ctx.desks.profilePreview(destination.id, seat.id, bot.id)
+    const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+    const assignment = await api.handlers['desks.assignProfile']!(destination.id, seat.id, bot.id, final.revision)
+    expect(assignment).toMatchObject({ seat: seat.id, agentId: bot.id, nodeId: ctx.nodes.self().id })
+    expect(ctx.projects.project(destination.id)).toMatchObject({ allow: ['npm run check'], team: [expect.anything(), assignment] })
+    expect(ctx.projects.project(destination.id)?.access ?? 'ask').toBe('ask')
+    expect(ctx.projects.project(source.id)).toMatchObject({ access: 'full', team: [expect.objectContaining({ agentId: bot.id })] })
+    expect(ctx.bots.list()).toHaveLength(count)
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, final.revision)).toThrow('unavailable')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('keeps profile reuse in the local window', async () => {
+  const ctx = await core()
+  try {
+    const host: ApiHost = { local: false, scope: 'act', pickFolder: async () => undefined, openExternal: async () => undefined }
+    const linked: ApiHost = { ...host, peer: 'linked-window', asking: { for: { kind: 'person' }, scope: 'act' } }
+    const desk = ctx.desks.get('development')
+    const imported = ctx.projects.adopt({ id: 'other-desk', name: 'Copied project' })
+    ctx.projects.setDesk(imported.id, { id: desk.id, name: desk.name, version: desk.version, descriptor: desk }, [])
+    expect(() => ctx.desks.reusableProfiles(imported.id)).toThrow('created on this computer')
+    for (const caller of [host, linked]) {
+      const api = createApi(ctx, caller)
+      for (const method of ['desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile']) {
+        await expect(async () => api.handlers[method]!('project', 'seat', 'agent', 'revision')).rejects.toThrow()
+      }
+    }
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 describe('the desks this computer has', () => {
   it('lists the Development desk shipped with the app and hands it over whole', async () => {
     const ctx = await core()
@@ -127,6 +202,7 @@ describe('the desks this computer has', () => {
       await expect(ctx.desks.create(input)).rejects.toThrow()
       expect(ctx.projects.list()).toHaveLength(0)
       expect(ctx.db.database.prepare('SELECT id FROM desk_first_task_requests').all()).toEqual([])
+      expect(ctx.desks.activationSummary()).toEqual([])
       rmSync(blockedWrite, { recursive: true })
       const [first, duplicate] = await Promise.all([ctx.desks.create(input), ctx.desks.create(input)])
       expect(duplicate.firstTask?.id).toBe(first.firstTask?.id)
@@ -136,6 +212,10 @@ describe('the desks this computer has', () => {
       expect(ctx.projects.list()).toHaveLength(1)
       expect(ctx.projects.board(first.project.id)).toHaveLength(1)
       expect(ctx.bots.list().filter(agent => first.agents.some(made => made.id === agent.id))).toHaveLength(2)
+      const development = { deskId: 'development', version: 1, created: 1, activated: 0, repeated: 0 }
+      expect(ctx.desks.activationSummary()).toEqual([development])
+      // Simulate a completed receipt written before the cohort metadata columns existed.
+      ctx.db.database.prepare('UPDATE desk_first_task_requests SET org_id = NULL, desk_id = NULL, desk_version = NULL').run()
 
       await ctx.fiber.dispose()
       ctx = await core(dataDir)
@@ -143,9 +223,20 @@ describe('the desks this computer has', () => {
       expect(replay.project.id).toBe(first.project.id)
       expect(replay.agents.map(agent => agent.id)).toEqual(first.agents.map(agent => agent.id))
       expect(replay.firstTask).toMatchObject({ id: first.firstTask?.id, dispatchState: 'held' })
+      expect(ctx.desks.activationSummary()).toEqual([development])
       await expect(ctx.desks.create({ ...input, firstTask: { ...input.firstTask, prompt: 'Changed objective.' } })).rejects.toThrow('These answers changed.')
       await expect(ctx.desks.create({ ...input, atTheWindow: false })).rejects.toThrow('Confirm the first task in PerkOS Runtime on this computer.')
       expect(ctx.projects.list()).toHaveLength(1)
+      const descriptor = ctx.desks.get('development')
+      vi.spyOn(ctx.desks, 'chosenDesk').mockReturnValue({ ...descriptor, version: 2 })
+      await ctx.desks.create({ ...input, version: 2, answers: answers(repository()),
+        firstTask: { ...input.firstTask, requestId: '16dc65f5-ae2b-4d31-882a-ae22e50c7ef2' } })
+      const summaries = [development, { ...development, version: 2 }]
+      expect(ctx.desks.activationSummary()).toEqual(summaries)
+      ctx.orgs.create('Another business')
+      expect(ctx.desks.activationSummary()).toEqual([])
+      ctx.orgs.setActive(input.orgId)
+      expect(ctx.desks.activationSummary()).toEqual(summaries)
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -262,7 +353,7 @@ describe('the desks this computer has', () => {
 
   it('installs Support Triage in a plain folder for a person to review', async () => {
     const dataDir = catalogueFolder()
-    const ctx = await core(dataDir)
+    let ctx = await core(dataDir)
     const desk = ctx.desks.get(supportTriage.id)
     const create = (folder: string) => ctx.desks.create({ deskId: supportTriage.id, orgId: ctx.orgs.active(), atTheWindow: true, answers: {
       values: { folder, name: 'Synthetic support desk' },
@@ -290,6 +381,16 @@ describe('the desks this computer has', () => {
         passed: { read: true, edit: false, run: false, commit: false, github: true } })
       expect(firstTask).toMatchObject({ status: 'Backlog', dispatchState: 'held', agentId: agent.id })
       const item = firstTask!
+      const draft = { projectId: project.id, name: 'Follow up', prompt: 'Private follow-up content', agentId: agent.id }
+      const early = ctx.projects.createTask(draft, { kind: 'person' })
+      const summary = { deskId: supportTriage.id, version: supportTriage.version, created: 1, activated: 0, repeated: 0 }
+      const capture = (task: NonNullable<typeof firstTask>, acknowledge: boolean) => {
+        ctx.projects.record(task.id, { status: 'Done', result: 'Private delivery',
+          attempt: { runNumber: 1, runId: task.id, attemptId: task.id + ':1', agentId: agent.id },
+          ...(acknowledge ? { reviewNotice: PERSON_APPROVED } : {}),
+        })
+      }
+      expect(ctx.desks.activationSummary()).toEqual([summary])
       await ctx.work.start(item.id)
       await vi.waitFor(() => expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Review', supportDeliveries: [{ revision: 1, summary: 'ok' }] }), { timeout: 10_000 })
       await ctx.work.sendBack(item.id, 'Clarify the next action.')
@@ -304,7 +405,196 @@ describe('the desks this computer has', () => {
         expect(ctx.bots.get(agent.id)?.accessCheck?.projectId).toBe(otherProject.id)
         expect([done.worktree, done.branch, done.pr]).toEqual([undefined, undefined, undefined])
         expect(existsSync(join(project.folder!, '.git'))).toBe(false)
+        expect(await api.handlers['desks.activationSummary']!()).toEqual([{ ...summary, activated: 1 }])
+        capture(early, true)
+        capture(ctx.projects.createTask(draft, { kind: 'sparky' }), true)
+        capture(ctx.projects.createTask(draft, { kind: 'person' }), false)
+        expect(ctx.desks.activationSummary()).toEqual([{ ...summary, activated: 1 }])
+        const repeat = ctx.projects.createTask(draft, { kind: 'person' })
+        await ctx.work.start(repeat.id)
+        await vi.waitFor(() => expect(ctx.projects.task(repeat.id)?.status).toBe('Review'), { timeout: 10_000 })
+        await api.handlers['tasks.approve']!(repeat.id, 1)
+        expect(ctx.desks.activationSummary()).toEqual([{ ...summary, activated: 1, repeated: 1 }])
       } finally { api.dispose() }
+      const paired = createApi(ctx, { local: false, scope: 'act', pickFolder: async () => undefined, openExternal: async () => undefined })
+      try { expect(() => paired.handlers['desks.activationSummary']!()).toThrow() }
+      finally { paired.dispose() }
+      ctx.projects.remove(project.id)
+      await ctx.fiber.dispose()
+      ctx = await core(dataDir)
+      const retained = ctx.desks.activationSummary()
+      expect(retained).toEqual([{ ...summary, activated: 1, repeated: 1 }])
+      expect(JSON.stringify(retained)).not.toMatch(/Private|Follow up|projectId|taskId/)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  async function handedWork(ctx: Context, autoRun = false) {
+    const { project, agents } = await make(ctx, answers(repository(), { seats: {
+      builder: { create: { name: 'Primary builder', runtime: 'fake' } },
+      'second-builder': { create: { name: 'Other builder', runtime: 'fake', dailyTokens: 50_000 } },
+    }, power: { 'project.autoRun': autoRun } }))
+    const builder = agents[0]!
+    const card = ctx.projects.createTask({
+      projectId: project.id, name: 'Review bookings', agentId: builder.id, ownerNode: ctx.nodes.self().id,
+    })
+    const task = ctx.projects.recordBuild(card.id, { status: 'Review', attempt: {
+      attemptId: `${card.id}:1`, runId: 'run-1', runNumber: 1, agentId: builder.id,
+    }, result: 'Booking findings.' })
+    const draft = { requestId: 'd3cc123a-69c4-428a-b381-4dede15d59a3', runId: 'run-1', fromSeat: 'builder',
+      toSeat: 'second-builder', brief: 'Check the booking findings.', acceptance: 'Explain why bookings are duplicated.', tokenBudget: 5000 }
+    return { project, task, draft }
+  }
+
+  it('records a bounded Desk handoff decision for the same task without dispatching or assigning it', async () => {
+    const dataDir = catalogueFolder()
+    let ctx = await core(dataDir)
+    const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+    const local = createApi(ctx, { ...host, local: true })
+    const paired = createApi(ctx, { ...host, local: false, scope: 'view' })
+    try {
+      const { project, task, draft } = await handedWork(ctx)
+      const unrelated = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Unrelated project' })
+      expect(() => paired.handlers['tasks.deskHandoffs']!(project.id, task.id)).toThrow()
+      expect(() => paired.handlers['tasks.offerDeskHandoff']!(project.id, task.id, draft)).toThrow()
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(unrelated.id, task.id, draft)).toThrow('task in this project')
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, { ...draft, fromSeat: 'second-builder' })).toThrow('eligible seats')
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, { ...draft, toSeat: 'another-project' })).toThrow('eligible seats')
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, { ...draft, tokenBudget: 50_001 })).toThrow('daily limit')
+
+      const offered = local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, draft)
+      expect(offered).toMatchObject({ projectId: project.id, taskId: task.id, runId: 'run-1', runNumber: 1, state: 'pending',
+        from: { id: 'builder', agentId: task.agentId }, to: { id: 'second-builder' }, tokenBudget: 5000 })
+      expect(local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, draft)).toEqual(offered)
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, { ...draft, brief: 'Different request.' })).toThrow('different details')
+      expect(() => paired.handlers['tasks.decideDeskHandoff']!(project.id, task.id, draft.requestId, 'accepted')).toThrow()
+      const accepted = local.handlers['tasks.decideDeskHandoff']!(project.id, task.id, draft.requestId, 'accepted') as DeskHandoff
+      expect(accepted).toMatchObject({ state: 'accepted', decidedBy: 'person' })
+      expect(local.handlers['tasks.decideDeskHandoff']!(project.id, task.id, draft.requestId, 'accepted')).toEqual(accepted)
+      expect(ctx.projects.task(task.id, project.id)).toEqual(task)
+
+      local.dispose()
+      paired.dispose()
+      await ctx.fiber.dispose()
+      ctx = await core(dataDir)
+      expect(ctx.desks.handoffs?.view(project.id, task.id).handoffs).toEqual([{ ...accepted, followUp: { state: 'ready' } }])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('creates one held follow-up for the accepted Desk handoff even when the response is lost', async () => {
+    const dataDir = catalogueFolder()
+    let ctx = await core(dataDir)
+    await ctx.plugin(Usage, { dataDir })
+    const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+    const local = createApi(ctx, { ...host, local: true })
+    const paired = createApi(ctx, { ...host, local: false, scope: 'act' })
+    try {
+      const { project, task, draft } = await handedWork(ctx, true)
+      expect(project.autoRun).toBe(true)
+      const args = [project.id, task.id, draft.requestId] as const
+      const handoffs = ctx.desks.handoffs!
+      const offer = handoffs.offer(project.id, task.id, draft)
+      expect(() => local.handlers['tasks.createDeskHandoffFollowUp']!(...args)).toThrow('Accept this handoff')
+      handoffs.decide(...args, 'accepted')
+      expect(() => paired.handlers['tasks.createDeskHandoffFollowUp']!(...args)).toThrow()
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+      const created = local.handlers['tasks.createDeskHandoffFollowUp']!(...args) as import('../src/shared/contract').Task
+      expect(created).toMatchObject({ projectId: project.id, agentId: offer.to.agentId, ownerNode: task.ownerNode,
+        prompt: offer.brief, acceptance: offer.acceptance, status: 'Backlog', dispatchState: 'held',
+        pin: { agentId: offer.to.agentId, nodeId: task.ownerNode } })
+      expect(created.attempt).toBeUndefined()
+      expect(local.handlers['tasks.createDeskHandoffFollowUp']!(...args)).toEqual(created)
+      expect(ctx.projects.task(task.id, project.id)).toEqual(task)
+      expect(() => handoffs.decide(...args, 'cancelled')).toThrow('already has a follow-up task')
+      local.dispose()
+      paired.dispose()
+      await ctx.fiber.dispose()
+
+      ctx = await core(dataDir)
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(offer.expiresAt + 1)
+      try {
+        expect(ctx.desks.handoffs?.createFollowUp(...args)).toEqual(created)
+        expect(ctx.desks.handoffs?.view(project.id, task.id).handoffs[0]?.followUp).toMatchObject({ state: 'created', taskId: created.id })
+      } finally { clock.mockRestore() }
+      expect(ctx.projects.board(project.id)).toHaveLength(2)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('rechecks expiry, revocation, permission changes and remaining tokens before creating a Desk follow-up', async () => {
+    const dataDir = catalogueFolder()
+    const ctx = await core(dataDir)
+    await ctx.plugin(Usage, { dataDir })
+    try {
+      const { project, task, draft } = await handedWork(ctx)
+      const handoffs = ctx.desks.handoffs!
+      const accept = (requestId: string) => {
+        const offer = handoffs.offer(project.id, task.id, { ...draft, requestId })
+        handoffs.decide(project.id, task.id, requestId, 'accepted')
+        return offer
+      }
+      const create = (requestId: string) => handoffs.createFollowUp(project.id, task.id, requestId)
+      const revoked = accept(draft.requestId)
+      expect(handoffs.decide(project.id, task.id, revoked.requestId, 'cancelled')).toMatchObject({ followUpRevokedAt: expect.any(Number) })
+      expect(() => create(revoked.requestId)).toThrow('expired or its recipient')
+
+      const expired = accept('bf6d065b-0c53-4be4-994f-354aeddfc4d1')
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(expired.expiresAt + 1)
+      try { expect(() => create(expired.requestId)).toThrow('expired or its recipient') }
+      finally { clock.mockRestore() }
+      expect(() => create(expired.requestId)).toThrow('expired or its recipient')
+
+      const changed = accept('71926917-34fb-49c7-8fe7-04beac7aa6fb')
+      ctx.projects.setAllowed(project.id, ['npm run check'])
+      expect(() => create(changed.requestId)).toThrow('expired or its recipient')
+      ctx.projects.setAllowed(project.id, [])
+      expect(() => create(changed.requestId)).toThrow('expired or its recipient')
+
+      const budget = accept('274e6c4b-1d4d-492f-95db-78059148f05a')
+      ctx.usage.record({ at: Date.now(), botId: budget.to.agentId, runtime: 'fake', route: 'fake', model: 'm', prompt: 46_000, output: 0 })
+      expect(() => create(budget.requestId)).toThrow('too few tokens remaining')
+
+      const later = accept('65f95d15-b27a-4316-a84b-7b238381163e')
+      ctx.projects.recordBuild(task.id, { status: 'Review', attempt: {
+        attemptId: `${task.id}:2`, runId: 'run-2', runNumber: 2, agentId: task.agentId!,
+      } })
+      expect(() => create(later.requestId)).toThrow('expired or its recipient')
+      const unowned = handoffs.offer(project.id, task.id, {
+        ...draft, runId: 'run-2', requestId: '4e2b26db-fddd-42d5-89f7-821f1877a677',
+      })
+      handoffs.decide(project.id, task.id, unowned.requestId, 'accepted')
+      ctx.oplog.write(projectScope(project.id), 'task', task.id, { ownerNode: 'synthetic-other-owner' })
+      expect(() => create(unowned.requestId)).toThrow('Only the computer that owns this task')
+      expect(ctx.projects.board(project.id)).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('expires pending handoffs when the attempt changes or the deadline passes', async () => {
+    const ctx = await core()
+    try {
+      const { project, task, draft } = await handedWork(ctx)
+      const handoffs = ctx.desks.handoffs!
+      const offer = handoffs.offer(project.id, task.id, draft)
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(offer.expiresAt)
+      try { expect(handoffs.view(project.id, task.id).handoffs).toEqual([{ ...offer, state: 'expired' }]) }
+      finally { clock.mockRestore() }
+      expect(() => handoffs.decide(project.id, task.id, offer.requestId, 'accepted')).toThrow('expired')
+
+      const second = handoffs.offer(project.id, task.id, { ...draft, requestId: 'f85fb230-56b3-439b-b1c8-63acabbda0c3' })
+      ctx.projects.recordBuild(task.id, { status: 'Review', attempt: {
+        attemptId: `${task.id}:2`, runId: 'run-2', runNumber: 2, agentId: task.agentId!,
+      } })
+      expect(handoffs.view(project.id, task.id).handoffs).toContainEqual({ ...second, state: 'expired' })
+      expect(() => handoffs.decide(project.id, task.id, second.requestId, 'accepted')).toThrow('expired')
+      expect(() => handoffs.offer(project.id, task.id, { ...draft, requestId: 'e754acc3-9863-48c4-90d9-dfb2dc385cce' })).toThrow('attempt changed')
+
+      const current = { ...draft, runId: 'run-2', requestId: 'ae7d8d18-a82b-444d-a577-783a1275b40f' }
+      handoffs.offer(project.id, task.id, current)
+      expect(handoffs.decide(project.id, task.id, current.requestId, 'refused')).toMatchObject({ state: 'refused', decidedBy: 'person' })
+      const final = handoffs.offer(project.id, task.id, { ...current, requestId: '84082901-d9a9-42fa-81a6-885642dea1db' })
+      expect(handoffs.decide(project.id, task.id, final.requestId, 'cancelled')).toMatchObject({ state: 'cancelled', decidedBy: 'person' })
+      const pinned = handoffs.offer(project.id, task.id, { ...current, requestId: '49c36712-5873-4c70-9ccb-939fba5bfb5f' })
+      ctx.projects.setAllowed(project.id, ['npm test'])
+      expect(handoffs.view(project.id, task.id).handoffs).toContainEqual({ ...pinned, state: 'expired' })
+      expect(() => handoffs.decide(project.id, task.id, pinned.requestId, 'accepted')).toThrow('expired')
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -1547,6 +1837,60 @@ it('refuses oversized or repository-backed files before adding an import preview
     writeFileSync(file, JSON.stringify({ ...supportTriage, repository: 'https://github.com/PerkOS-xyz/PerkOS-Desk-Template', release: 'v1.0.0' }))
     await expect(ctx.desks.importFile(file)).rejects.toThrow('standalone Desk')
     expect(ctx.projects.list()).toEqual([])
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('previews an exact Desk update and changes only its descriptor after confirmation', async () => {
+  const dir = catalogueFolder()
+  const ctx = await core(dir)
+  try {
+    const { project } = await ctx.desks.create({ deskId: supportTriage.id, orgId: ctx.orgs.active(), atTheWindow: true,
+      answers: { values: { folder: plainFolder(), name: 'Support team' },
+        seats: { triage: { create: { name: 'Triage', runtime: 'fake', instructions: 'Existing agent instructions' } } }, power: {} } })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Existing task' })
+    const original = ctx.projects.project(project.id)!
+    const file = join(dir, 'new.desk.json')
+    const current = original.desk!.descriptor!
+    const previewOf = async (updates: Partial<Desk>) => {
+      writeFileSync(file, JSON.stringify({ ...current, ...updates }))
+      return ctx.desks.importFile(file)
+    }
+    const id = await previewOf({ version: 2, description: 'New support description', home: ['flow'] })
+    const host = { pickFolder: async () => undefined, openExternal: async () => {} }
+    const localHandlers = createApi(ctx, { ...host, local: true, saveDesk: async (_name, json) => {
+      writeFileSync(file, json)
+      return true
+    } }).handlers
+    const local = localHandlers['desks.updateFromFile']!
+    const remote = createApi(ctx, { ...host, local: false }).handlers['desks.updateFromFile']!
+    expect(() => remote(project.id, id)).toThrow(NOT_FROM_A_DEVICE)
+    const workflow = await previewOf({ version: 2, seats: [{ ...current.seats[0]!, instructions: 'Changed instructions' }, ...current.seats.slice(1)] })
+    expect(() => local(project.id, workflow, 1)).toThrow('changes the workflow, seats')
+    expect(local(project.id, id)).toMatchObject({ from: 1, to: 2, changes: ['Description', 'Home cards'] })
+    expect(ctx.projects.project(project.id)?.desk?.version).toBe(1)
+    expect(() => local(project.id, id, 99)).toThrow('installed Desk changed')
+    expect(local(project.id, id, 1)).toMatchObject({ to: 2 })
+    expect(ctx.projects.project(project.id)).toMatchObject({
+      name: original.name, team: original.team, folder: original.folder,
+      desk: { version: 2, descriptor: { description: 'New support description', home: ['flow'] } },
+    })
+    expect(ctx.projects.task(task.id)?.name).toBe('Existing task')
+    expect(ctx.bots.get(original.team![0]!.agentId)?.instructions).toBe('Existing agent instructions')
+    expect(() => local(project.id, id, 1)).toThrow('installed Desk changed')
+
+    expect(() => localHandlers['projects.previewDeskExport']!(project.id, { asUpdate: true })).toThrow('preserve this Desk’s template instructions')
+    const options = { asUpdate: true, includeInstructions: true }
+    const next = localHandlers['projects.previewDeskExport']!(project.id, options) as { name: string; json: string; sha256: string }
+    expect(next.name).toBe('support-triage-v3.desk.json')
+    expect(next.json).not.toContain('Existing agent instructions')
+    expect(await localHandlers['projects.saveDeskExport']!(project.id, options, next.sha256)).toBe(true)
+    const generated = await ctx.desks.importFile(file)
+    expect(local(project.id, generated)).toMatchObject({ from: 2, to: 3 })
+    expect(local(project.id, generated, 2)).toMatchObject({ to: 3 })
+    expect(ctx.projects.project(project.id)?.desk?.descriptor).toEqual(JSON.parse(next.json))
+    expect(ctx.bots.get(original.team![0]!.agentId)?.instructions).toBe('Existing agent instructions')
   } finally {
     await ctx.fiber.dispose()
   }

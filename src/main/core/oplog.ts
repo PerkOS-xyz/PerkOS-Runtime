@@ -402,7 +402,7 @@ const FIELD_WRITERS = {
   taskOwner: new Set([
     'attempt', 'blockedProof', 'branch', 'changeSummary', 'commandAttempt', 'diffBase', 'diffStart', 'editedAt',
     'editedFiles', 'error', 'mergeChecks', 'observedRuntime', 'pr', 'proof', 'pushRepo', 'repairReviewOwners',
-    'result', 'supportDeliveries', 'folderDeliveries', 'worktree', TASK_LEASE,
+    'result', 'supportDeliveries', 'folderDeliveries', 'folderCriterionEvidence', 'reviewCriterionEvidence', 'worktree', TASK_LEASE,
   ]),
   reviewOwner: new Set(['taskId', 'nodeId', 'parts', 'expiredAt']),
   reviewer: new Set([
@@ -1370,6 +1370,13 @@ export class OpLog {
     const base = op.base === null ? undefined : this.operation.get(op.base) as OpRow | undefined
     if (op.base !== null && base === undefined) return undefined
     return { value: JSON.parse(op.value), base: base === undefined ? null : JSON.parse(base.value) }
+  }
+
+  authoredField(scope: string, entity: string, entityId: string, node: string, field: string): unknown {
+    const row = this.database.prepare(`SELECT value FROM ${this.historyTable} o
+      WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? AND field = ? AND ${this.accepted('o')}
+      ORDER BY seq DESC LIMIT 1`).get(scope, entity, entityId, node, field) as { value: string } | undefined
+    return row === undefined ? undefined : JSON.parse(row.value) as unknown
   }
 
   /** Read fields from the designated writer rather than the merged value. */
@@ -2342,6 +2349,10 @@ export class Oplog extends Service {
 
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
     return this.log.authored(scope, entity, entityId, node, fields)
+  }
+
+  authoredField(scope: string, entity: string, entityId: string, node: string, field: string): unknown {
+    return this.log.authoredField(scope, entity, entityId, node, field)
   }
 
   /** See `OpLog.replaced`. */
