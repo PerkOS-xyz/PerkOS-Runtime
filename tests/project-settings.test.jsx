@@ -630,3 +630,22 @@ it('shows commands another computer allowed, waiting or declined, with Approve a
   await render({ project })
   expect(container.querySelector('[aria-label="Commands allowed on another computer"]')).toBeNull()
 })
+
+it('requires a separate confirmation before applying a previewed Desk version', async () => {
+  const next = { from: 1, to: 2, name: 'Support', description: 'Updated Desk', changes: ['Description'] }
+  window.perkos.desks = {
+    importFile: vi.fn().mockResolvedValue('preview-1'),
+    updateFromFile: vi.fn().mockResolvedValue(next),
+  }
+  await render({ project: { ...project, desk: { id: 'support', version: 1, descriptor: {} } } })
+  await click('Audit')
+  await click('Choose Desk update file')
+  expect(container.querySelector('[aria-label="Desk version"]').textContent).toContain('Version 1 → 2')
+  expect(window.perkos.desks.updateFromFile).toHaveBeenCalledExactlyOnceWith('p', 'preview-1')
+  await click('Cancel Desk update')
+  expect(window.perkos.desks.updateFromFile).toHaveBeenCalledOnce()
+  await click('Choose Desk update file')
+  await click('Apply Desk update')
+  expect(window.perkos.desks.updateFromFile).toHaveBeenLastCalledWith('p', 'preview-1', 1)
+  expect(container.querySelector('[aria-label="Desk version"] [role="status"]').textContent).toContain('version 2')
+})

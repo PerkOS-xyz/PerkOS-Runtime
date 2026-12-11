@@ -3,6 +3,7 @@ import { useEffect, useId, useImperativeHandle, useRef, useState, type ReactNode
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, REVIEW_ROUND_CAP, MAX_REVIEW_ROUND_LIMIT } from '../../../shared/review'
 import { ArrowDown, ArrowUp, X } from 'lucide-react'
+import { DeskVersionUpdate } from './DeskVersionUpdate'
 import type { Project, RouterSettings, Task } from '../../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../../shared/contract'
 import { BUILD_AGENT_EXCLUDED } from '../../../shared/routing'
@@ -423,6 +424,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
           onClick={() => void exportFile(() => window.perkos.projects.exportDesk(project.id), 'Desk file saved.', setDeskMessage)}>Export as desk</button>
         {deskMessage && <p role="status">{deskMessage}</p>}
       </div>}</Setting>
+      {project.desk?.descriptor !== undefined && <DeskVersionUpdate key={project.id} projectId={project.id} disabled={disabled || readOnly} />}
     </section>}
     <section hidden={section !== 'Appearance'} className="project-settings-section"><h2>Appearance</h2>
       <Setting {...feedback('theme')} hint="None uses the app theme.">{id =>

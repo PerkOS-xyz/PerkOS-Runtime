@@ -271,6 +271,18 @@ it('limits Desk profile commands to registered desktop main frames', async () =>
   }
 })
 
+it('previews and applies Desk updates only from a registered desktop main frame', async () => {
+  const { ctx, second } = setup(true)
+  const project = { id: 'project' }
+  const updateFromFile = vi.fn(() => ({ from: 1, to: 2 }))
+  Object.assign(ctx, { projects: { project: () => project }, desks: { updateFromFile } })
+  const send = handlers.get('perkos:desks.updateFromFile')!
+  await expect(send(makeWindow().event, project.id, 'preview')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(send({ ...second.event, senderFrame: {} }, project.id, 'preview', 1)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  expect(updateFromFile).not.toHaveBeenCalled()
+  await expect(send(second.event, project.id, 'preview', 1)).resolves.toEqual({ from: 1, to: 2 })
+})
+
 it('reads local Desk activation only from a registered desktop main frame', async () => {
   const { ctx, second } = setup(true)
   const activationSummary = vi.fn(() => [])
