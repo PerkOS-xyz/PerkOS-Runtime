@@ -1,3 +1,6 @@
+import { readReviewArtifact, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT, type ReviewCriterionEvidence } from '../../shared/review-criterion-evidence'
+import { readReviewComments } from '../../shared/review-comments'
+import { readReviewFeedbackAnchor } from '../../shared/review-feedback'
 import { readTaskAttempt } from './attempt-journal'
 import { readProofMedia, readProofShot, validProofImage } from '../../shared/proof'
 import { MERGE_TURN_OVERRUN_LIMIT } from '../../shared/review-exits'
@@ -22,7 +25,7 @@ import type { ConflictView } from './oplog'
 import { MAX_VALUE, readTaskOwnership, TASK_OWNERSHIP } from './oplog'
 import type { BlockedProof, DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskRepair, TaskStatus } from '../../shared/contract'
 import type { TaskPlanBrief, TaskPlanning, TaskReviewApproval } from '../../shared/contract'
-import { FOLDER_DELIVERY_BYTES, FOLDER_DELIVERY_FILES, FOLDER_DELIVERY_HISTORY, isDeliveryPath, type FolderDelivery } from '../../shared/folder-delivery'
+import { FOLDER_CRITERION_EVIDENCE_LIMIT, FOLDER_CRITERION_LABEL_LIMIT, FOLDER_DELIVERY_BYTES, FOLDER_DELIVERY_FILES, FOLDER_DELIVERY_HISTORY, isDeliveryPath, type FolderCriterionEvidence, type FolderDelivery, type FolderDeliveryEvidence } from '../../shared/folder-delivery'
 import { SUPPORT_DELIVERY_HISTORY, SUPPORT_DELIVERY_LIMIT, type SupportDelivery } from '../../shared/support'
 
 export function readMergeTurnOverruns(value: unknown): Task['mergeTurnOverruns'] {
@@ -94,10 +97,11 @@ function readCapture(taskId: string, value: unknown): TaskProof['capture'] {
   const { attemptId, runNumber } = raw
   const computer = text(raw.computer)
   const taskCode = text(raw.taskCode)
+  const runId = boundedText(raw.runId, 100)
   const shot = readProofShot(raw.shot)
   if (raw.taskId !== taskId || typeof runNumber !== 'number' || !Number.isSafeInteger(runNumber) || runNumber < 1
     || attemptId !== `${taskId}:${runNumber}` || computer === undefined || shot === undefined) return undefined
-  return { taskId, ...(taskCode === undefined ? {} : { taskCode }), attemptId, runNumber, computer, shot }
+  return { taskId, ...(taskCode === undefined ? {} : { taskCode }), ...(runId === undefined ? {} : { runId }), attemptId, runNumber, computer, shot }
 }
 
 function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
@@ -108,6 +112,7 @@ function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
     const label = text(raw['label'])
     const at = raw['at']
     if (label === undefined || typeof at !== 'number' || !PROOF.includes(raw['status'] as TaskProof['status'])) return []
+    const execution = readReviewArtifact({ kind: 'check', receipt: raw.executionReceipt })
     const command = text(raw['command'])
     const note = text(raw['note'])
     const computer = text(raw.computer)?.slice(0, 120)
@@ -120,7 +125,7 @@ function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
     const media = raw.status === 'passed' ? readProofMedia(raw.media) : undefined
     const capture = readCapture(taskId, raw.capture)
     const captureToolFailure = capture && raw.status === 'skipped' ? text(raw.captureToolFailure)?.slice(0, 300) : undefined
-    return [{ ...failedFiles, ...(computer === undefined ? {} : { computer }), ...(reusedFrom === undefined ? {} : { reusedFrom }), ...(captureToolFailure ? { captureToolFailure } : {}), ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(media === undefined ? {} : { media }), ...(capture === undefined ? {} : { capture }), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
+    return [{ ...failedFiles, ...(execution?.kind === 'check' ? { executionReceipt: execution.receipt } : {}), ...(computer === undefined ? {} : { computer }), ...(reusedFrom === undefined ? {} : { reusedFrom }), ...(captureToolFailure ? { captureToolFailure } : {}), ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(media === undefined ? {} : { media }), ...(capture === undefined ? {} : { capture }), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof
 }
@@ -178,6 +183,48 @@ function readSupportDeliveries(value: unknown): SupportDelivery[] | undefined {
   return deliveries
 }
 
+function readFolderCriterionEvidence(value: unknown, files: FolderDelivery['files']): FolderCriterionEvidence[] {
+  if (!Array.isArray(value) || value.length > FOLDER_CRITERION_EVIDENCE_LIMIT) return []
+  const evidence: FolderCriterionEvidence[] = []
+  const lines = new Set<number>()
+  for (const item of value) {
+    const line = field(item, 'line')
+    const criterion = boundedText(field(item, 'criterion'), FOLDER_CRITERION_LABEL_LIMIT)
+    const criterionHash = field(item, 'criterionHash')
+    const path = field(item, 'path')
+    const sha256 = field(item, 'sha256')
+    if (typeof line !== 'number' || !Number.isSafeInteger(line) || line <= 0 || lines.has(line) || criterion === undefined
+      || typeof criterionHash !== 'string' || !/^[a-f0-9]{64}$/.test(criterionHash) || !isDeliveryPath(path)
+      || typeof sha256 !== 'string' || !files.some(file => file.stored && file.path === path && file.sha256 === sha256)) continue
+    lines.add(line)
+    evidence.push({ line, criterion, criterionHash, path, sha256 })
+  }
+  return evidence
+}
+
+function readReviewCriterionEvidence(value: unknown): ReviewCriterionEvidence[] {
+  if (!Array.isArray(value) || value.length > REVIEW_EVIDENCE_HISTORY) return []
+  return value.flatMap(item => {
+    const runId = boundedText(field(item, 'runId'), 100)
+    const revision = boundedText(field(item, 'revision'), 4096)
+    const attempt = field(item, 'attempt')
+    const entries = field(item, 'links')
+    if (runId === undefined || revision === undefined || typeof attempt !== 'number' || !Number.isSafeInteger(attempt)
+      || attempt < 1 || !Array.isArray(entries) || entries.length > REVIEW_EVIDENCE_LIMIT) return []
+    const links = entries.flatMap(entry => {
+      const line = field(entry, 'line')
+      const criterion = boundedText(field(entry, 'criterion'), FOLDER_CRITERION_LABEL_LIMIT)
+      const label = boundedText(field(entry, 'label'), 260)
+      const criterionHash = field(entry, 'criterionHash')
+      const artifact = readReviewArtifact(field(entry, 'artifact'))
+      return typeof line === 'number' && Number.isSafeInteger(line) && line > 0 && criterion && label && artifact
+        && typeof criterionHash === 'string' && /^[a-f0-9]{64}$/.test(criterionHash)
+        ? [{ line, criterion, criterionHash, label, artifact }] : []
+    })
+    return links.length === 0 ? [] : [{ runId, revision, attempt, links }]
+  })
+}
+
 function readFolderDeliveries(value: unknown): FolderDelivery[] | undefined {
   if (!Array.isArray(value) || value.length === 0 || value.length > FOLDER_DELIVERY_HISTORY) return undefined
   const deliveries: FolderDelivery[] = []
@@ -185,6 +232,7 @@ function readFolderDeliveries(value: unknown): FolderDelivery[] | undefined {
   for (const item of value) {
     const runId = boundedText(field(item, 'runId'), 100)
     const attempt = field(item, 'attempt')
+    const copiedOn = boundedText(field(item, 'copiedOn'), 128)
     const omitted = field(item, 'omitted')
     const entries = field(item, 'files')
     if (runId === undefined || runs.has(runId) || typeof attempt !== 'number' || !Number.isSafeInteger(attempt) || attempt < 1
@@ -199,10 +247,10 @@ function readFolderDeliveries(value: unknown): FolderDelivery[] | undefined {
       if (!isDeliveryPath(path) || paths.has(path) || typeof size !== 'number' || !Number.isSafeInteger(size)
         || size < 0 || size > FOLDER_DELIVERY_BYTES || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) return undefined
       paths.add(path)
-      files.push({ path, size, sha256 })
+      files.push({ path, size, sha256, ...(copiedOn !== undefined && field(entry, 'stored') === true ? { stored: true } : {}) })
     }
     runs.add(runId)
-    deliveries.push({ runId, attempt, files, omitted })
+    deliveries.push({ runId, attempt, files, omitted, ...(copiedOn === undefined ? {} : { copiedOn }) })
   }
   return deliveries
 }
@@ -305,7 +353,21 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const deliveries = readSupportDeliveries(fields.supportDeliveries)
   if (deliveries !== undefined) optional.supportDeliveries = deliveries
   const folderDeliveries = readFolderDeliveries(fields.folderDeliveries)
-  if (folderDeliveries !== undefined) optional.folderDeliveries = folderDeliveries
+  if (folderDeliveries !== undefined) {
+    optional.folderDeliveries = folderDeliveries
+    const recorded = Array.isArray(fields.folderCriterionEvidence) ? fields.folderCriterionEvidence.slice(0, FOLDER_DELIVERY_HISTORY) : []
+    const evidence: FolderDeliveryEvidence[] = []
+    for (const delivery of folderDeliveries) {
+      const entry = recorded.find(item => field(item, 'runId') === delivery.runId)
+      const links = readFolderCriterionEvidence(field(entry, 'links'), delivery.files)
+      if (links.length) evidence.push({ runId: delivery.runId, links })
+    }
+    if (evidence.length) optional.folderCriterionEvidence = evidence
+  }
+  const reviewEvidence = readReviewCriterionEvidence(fields.reviewCriterionEvidence)
+  if (reviewEvidence.length) optional.reviewCriterionEvidence = reviewEvidence
+  const reviewComments = readReviewComments(fields.reviewComments)
+  if (reviewComments.length) optional.reviewComments = reviewComments
   const approval = fields.mergeApproval as Task['mergeApproval'] | undefined
   if (typeof approval?.at === 'number' && Number.isFinite(approval.at)) {
     optional.mergeApproval = { at: approval.at, attempt: readTaskAttempt(id, approval.attempt) }
@@ -338,7 +400,12 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
       typeof note === 'object' && note !== null &&
       typeof note.id === 'string' && typeof note.text === 'string' &&
       typeof note.author === 'string' && typeof note.at === 'number' &&
-      ['queued', 'delivered', 'recorded'].includes(note.state))
+      ['queued', 'delivered', 'recorded'].includes(note.state)).map(note => {
+      if (note.reviewAnchor === undefined) return note
+      const { reviewAnchor: rawAnchor, ...rest } = note
+      const reviewAnchor = note.kind === 'send-back' ? readReviewFeedbackAnchor(rawAnchor) : undefined
+      return reviewAnchor === undefined ? rest : { ...rest, reviewAnchor }
+    })
   }
   if (typeof fields['healthCause'] === 'string') optional.healthCause = fields['healthCause']
   // Each blocked task is written independently so linked merge computers can add evidence concurrently.

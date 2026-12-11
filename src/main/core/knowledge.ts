@@ -23,7 +23,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, type FSWatcher, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, watch, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { CoreEvent, KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgePrivacy, KnowledgePrivacyLabel, KnowledgePrivacyTarget, KnowledgeScope, LendingNoteOption, Project, RouteClass, Task } from '../../shared/contract'
+import type { CoreEvent, KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgePrivacy, KnowledgePrivacyLabel, KnowledgePrivacyTarget, KnowledgeScope, LendingNoteOption, Project, ReviewRecord, RouteClass, Task } from '../../shared/contract'
 import { businessOfScope, businessScope, isPrivacyLabel, noteLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
 import { looksPersonal, looksSecret, type PersonalData } from '../../shared/knowledge-scan'
 import type {} from './chats'
@@ -35,6 +35,8 @@ import { explicitLabel, holdsBackSync, isPrivateProject, mergeKnowledgePrivacy, 
 import { discardOpenKnowledgeHistory } from './knowledge-sync'
 import type { KnowledgeSanitizer } from './knowledge-sanitize'
 import { excerptOf, fileTitle, formatNote, parseNote, withNoteId } from './knowledge/note'
+import { readKnowledgeReceipts, readReviewerReceipts, recordSource, sourceRevision, writeKnowledgeReceipt, writeReviewerReceipt, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
+import type { KnowledgeEvidence } from '../../shared/knowledge-evidence'
 import type { SyncChange, SyncContent, SyncEntry } from './knowledge/sync'
 import { readJson, writeJson } from './store'
 
@@ -1791,11 +1793,11 @@ export class Knowledge extends Service {
   }
 
   /** Accepted rules have their own fixed context budget. */
-  rules(projectId: string, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer): string {
-    return this.rulesWithOverflow(projectId, canRead, sanitizer).text
+  rules(projectId: string, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer, spans?: KnowledgeSourceSpan[]): string {
+    return this.rulesWithOverflow(projectId, canRead, sanitizer, spans).text
   }
 
-  rulesWithOverflow(projectId: string, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer): { text: string; omitted: number } {
+  rulesWithOverflow(projectId: string, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer, spans?: KnowledgeSourceSpan[]): { text: string; omitted: number } {
     const heading = 'Project rules'
     // ruleNotes inherits newest-first ordering from all().
     const notes = this.ruleNotes(projectId, canRead)
@@ -1806,6 +1808,7 @@ export class Knowledge extends Service {
       const line = `### Rules · ${sanitizer?.mask(note.title) ?? note.title}\n${sanitizer?.mask(body) ?? body}`
       const added = (lines.length === 0 ? 1 : 2) + line.length
       if (size + added > 2000) continue
+      recordSource(spans, note, 'rule', size + added - line.length, line.length)
       lines.push(line)
       size += added
     }
@@ -1813,23 +1816,39 @@ export class Knowledge extends Service {
   }
 
   /** Project matches, any permitted Global matches, then the remaining familiar lists. */
-  relevant(request: string, projectId?: string, projectHeading = 'What the team already knows in this project (its knowledge notes):', projectOnly = false, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer): string {
+  relevant(request: string, projectId?: string, projectHeading = 'What the team already knows in this project (its knowledge notes):', projectOnly = false, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer, spans?: KnowledgeSourceSpan[]): string {
     const scopes = projectId ? [{ id: `project:${projectId}`, heading: projectHeading }] : []
     if (!projectOnly) scopes.push({ id: GLOBAL_SCOPE, heading: 'What you know across every business (the global knowledge notes):' })
     const filter = canRead === undefined ? [] as const : [canRead] as const
     const selected = scopes.map(scope => ({ ...scope, matches: this.search(scope.id, request, ...filter) }))
-    const bodies = selected.flatMap(scope => scope.matches.length ? [scope.heading, ...scope.matches.map(note => {
-      const title = sanitizer?.mask(note.title) ?? note.title
-      const body = sanitizer?.mask(note.body) ?? note.body
-      return forAgent(note, `### ${note.category} · ${title}\n${body.slice(0, 2400)}`)
-    })] : [])
-    const remaining = selected.map(scope => {
+    let text = ''
+    const append = (part: string): number => {
+      if (text !== '') text += '\n\n'
+      const offset = text.length
+      text += part
+      return offset
+    }
+    for (const scope of selected) {
+      if (!scope.matches.length) continue
+      append(scope.heading)
+      for (const note of scope.matches) {
+        const title = sanitizer?.mask(note.title) ?? note.title
+        const body = sanitizer?.mask(note.body) ?? note.body
+        const line = forAgent(note, `### ${note.category} · ${title}\n${body.slice(0, 2400)}`)
+        recordSource(spans, note, 'match', append(line), line.length)
+      }
+    }
+    for (const scope of selected) {
       const excluded = new Set(scope.matches.map(note => note.id))
-      return sanitizer === undefined
-        ? this.brief(scope.id, scope.heading, excluded, ...filter)
-        : this.brief(scope.id, scope.heading, excluded, canRead, sanitizer)
-    }).filter(Boolean)
-    return [...bodies, ...remaining].join('\n\n')
+      const remaining = spans === undefined ? undefined : [] as KnowledgeSourceSpan[]
+      const brief = this.brief(scope.id, scope.heading, excluded, canRead, sanitizer, remaining)
+      if (brief === '') continue
+      const offset = append(brief)
+      if (spans && remaining) {
+        for (const span of remaining) spans.push({ ...span, start: span.start + offset, end: span.end + offset })
+      }
+    }
+    return text
   }
 
   private noteTitles(text: string, projectOnly?: string): string[] {
@@ -1852,15 +1871,78 @@ export class Knowledge extends Service {
     return [...new Set(this.noteTitles(text, projectOnly))].map(title => `- ${title}`).join('\n')
   }
 
-  /** Record only titles whose heading survived the context budget. */
-  journal(text: string, fields: LogFields, projectOnly?: string): void {
-    const titles = this.noteTitles(text, projectOnly)
-    for (const line of text.split('\n')) if (line.startsWith('### Rules · ')) titles.push(line.slice('### Rules · '.length))
-    this.ctx.get('log')?.write('info', 'knowledge.sent', { ...fields, data: { titles: [...new Set(titles)] } })
+  /** The exportable journal records a count. Source identity belongs to the local attempt receipt. */
+  journal(text: string, fields: LogFields, projectOnly?: string, sourceCount?: number): void {
+    if (sourceCount === undefined) {
+      const titles = this.noteTitles(text, projectOnly)
+      for (const line of text.split('\n')) if (line.startsWith('### Rules · ')) titles.push(line.slice('### Rules · '.length))
+      sourceCount = new Set(titles).size
+    }
+    this.ctx.get('log')?.write('info', 'knowledge.sent', { ...fields, data: { sourceCount } })
+  }
+
+  recordDispatchSources(task: Task, routeClass: RouteClass | undefined, sources: KnowledgeSource[]): void {
+    try {
+      const current = this.ctx.projects.task(task.id, task.projectId)
+      if (!current?.attempt || current.attempt.runId !== task.attempt?.runId) return
+      if (current.ownerNode === undefined || !this.ctx.projects.owns(current)) return
+      writeKnowledgeReceipt(this.dataDir, current, routeClass, sources)
+    } catch {
+      this.ctx.get('log')?.write('warn', 'knowledge.receipt-unavailable', { projectId: task.projectId, taskId: task.id })
+    }
+  }
+
+  recordReviewerSources(record: ReviewRecord, routeClass: RouteClass | undefined, sources: KnowledgeSource[]): void {
+    try {
+      const task = this.ctx.projects.task(record.taskId, record.projectId)
+      if (!task?.attempt || task.status !== 'Review' || task.attempt.runId !== record.attempt?.runId ||
+        task.reviewAttempt !== (record.part?.group ?? record.id) || task.ownerNode !== record.nodeId || !this.ctx.projects.owns(task)) return
+      const current = this.ctx.projects.reviewRecord(record.projectId, record.id)
+      if (current?.state !== 'reviewing' || current.source !== record.source || current.taskId !== task.id ||
+        current.agentId !== record.agentId || current.nodeId !== record.nodeId) return
+      writeReviewerReceipt(this.dataDir, task, record, routeClass, sources)
+    } catch {
+      this.ctx.get('log')?.write('warn', 'knowledge.receipt-unavailable', { projectId: record.projectId, taskId: record.taskId, reviewId: record.id })
+    }
+  }
+
+  dispatchSources(projectId: string, taskId: string): KnowledgeEvidence | undefined {
+    const task = this.ctx.projects.task(taskId, projectId)
+    const project = this.ctx.projects.project(projectId)
+    if (!project || !task || task.projectId !== projectId || !task.attempt || task.ownerNode === undefined || !this.ctx.projects.owns(task)) return
+    const { runId: currentRunId, runNumber } = task.attempt
+    const receipts = readKnowledgeReceipts(this.dataDir, task).reverse()
+    const reviews = readReviewerReceipts(this.dataDir, task).reverse().filter(receipt => receipt.nodeId === task.ownerNode)
+    if (receipts.length === 0 && reviews.length === 0) return
+    const scopes = new Map<string, KnowledgeNote[]>()
+    const reveal = (routeClass: RouteClass | undefined, sources: KnowledgeSource[]) => {
+      // Re-evaluate the policy for the route that actually received each source.
+      const policy = this.privacyFilter(routeClass, project.folder ?? '.')
+      return sources.map(({ scopeId, id, kind, revision }): KnowledgeEvidence['sources'][number] => {
+        const ref = { scopeId, id }
+        if ((scopeId !== GLOBAL_SCOPE && scopeId !== `project:${projectId}`) || !policy(ref) || policy.labelFor(ref) !== 'open') {
+          return { kind, state: 'restricted' }
+        }
+        let notes = scopes.get(scopeId)
+        if (notes === undefined) {
+          notes = this.all(scopeId)
+          scopes.set(scopeId, notes)
+        }
+        const note = notes.find(each => each.id === id)
+        if (!note || !this.safe(note)) return { kind, state: 'unavailable' }
+        return { kind, state: sourceRevision(note) === revision ? 'available' : 'changed', title: note.title }
+      })
+    }
+    const history = receipts.map(({ runId, attempt, routeClass, sources }) => ({ runId, attempt, sources: reveal(routeClass, sources) }))
+    const current = history.find(receipt => receipt.runId === currentRunId)
+    const previous = history.filter(receipt => receipt !== current)
+    const reviewer = reviews.map(({ reviewId, runId, attempt, round, part, routeClass, sources }) =>
+      ({ reviewId, deliveryId: runId, attempt, round, part, sources: reveal(routeClass, sources) }))
+    return { attempt: runNumber, sources: current?.sources ?? [], ...(previous.length ? { previous } : {}), ...(reviewer.length ? { reviewer } : {}) }
   }
 
   /** The existing short list, excluding matched notes already supplied with text. */
-  brief(scopeId: string, heading: string, excluded = new Set<string>(), canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer): string {
+  brief(scopeId: string, heading: string, excluded = new Set<string>(), canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer, spans?: KnowledgeSourceSpan[]): string {
     let notes: KnowledgeNote[]
     try {
       notes = this.all(scopeId).filter(note => !isSeparateKnowledge(note) && !excluded.has(note.id) && (canRead?.(note) ?? true) && this.safe(note))
@@ -1878,6 +1960,7 @@ export class Knowledge extends Service {
         lines.push(`- …and ${notes.length - lines.length} more in the knowledge folder.`)
         break
       }
+      recordSource(spans, note, 'excerpt', size + 1, line.length)
       lines.push(line)
       size += line.length + 1
     }

@@ -1,3 +1,8 @@
+import { LINK_REVIEW_CRITERION_EVIDENCE } from './review-criterion-evidence'
+import { COMMENT_ON_REVIEW } from './review-comments'
+import { SEND_BACK_REVIEW_ANCHOR } from './review-feedback'
+import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from './folder-delivery'
+import { APPROVE_FOLDER_DELIVERY } from './review'
 /**
  * The client half of the contract: `window.perkos` built from one generic
  * call and one event subscription, so the window's IPC and other devices'
@@ -71,13 +76,21 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     desks: {
       list: () => call('desks.list'),
       picker: () => call('desks.picker'),
+      reusableProfiles: id => call('desks.reusableProfiles', id),
+      profilePreview: (id, seat, agent) => call('desks.profilePreview', id, seat, agent),
+      assignProfile: (id, seat, agent, revision) => call('desks.assignProfile', id, seat, agent, revision),
       pluginReviews: (id, lock, action) => action === undefined
         ? call('desks.pluginReviews', id, lock)
         : call('desks.pluginReviews', id, lock, action),
       get: async (id, version) => parseDownloadedDesk(JSON.stringify(await call('desks.get', ...(version === undefined ? [id] : [id, version])))),
+      importFile: () => call('desks.importFile'),
+      updateFromFile: (project, preview, approved) => approved === undefined
+        ? call('desks.updateFromFile', project, preview)
+        : call('desks.updateFromFile', project, preview, approved),
       pickFolder: () => call('desks.pickFolder'),
       look: path => call('desks.look', path),
       create: input => call('desks.create', input),
+      activationSummary: () => call('desks.activationSummary'),
     },
     listeners: {
       list: projectId => call('listeners.list', projectId),
@@ -104,6 +117,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     projects: {
       exportAudit: id => call('projects.exportAudit', id),
       exportDesk: id => call('projects.exportDesk', id),
+      previewDeskExport: (id, options) => call('projects.previewDeskExport', id, options),
+      saveDeskExport: (id, options, sha256) => call('projects.saveDeskExport', id, options, sha256),
       list: () => call('projects.list'),
       create: draft => call('projects.create', draft),
       update: (id, patch) => call('projects.update', id, patch),
@@ -200,11 +215,12 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     proof: { image: (taskId, id) => call('proof.image', taskId, id) },
     media: { settings: () => call('media.settings'), save: settings => call('media.save', settings) },
     tasks: {
+      knowledgeEvidence: (projectId, taskId) => call('tasks.knowledgeEvidence', projectId, taskId),
       buildWaits: projectId => call('tasks.buildWaits', projectId),
       moveWaitingBuild: (taskId, ownerNode, agentId) => call('tasks.moveWaitingBuild', taskId, ownerNode, agentId),
       list: projectId => call('tasks.list', projectId),
       snapshot: projectId => call('tasks.snapshot', projectId),
-      create: draft => call('tasks.create', draft),
+      create: (draft, requestId) => requestId === undefined ? call('tasks.create', draft) : call('tasks.createOnce', draft, requestId),
       confirmSplit: (id, attemptId, revision) => call('tasks.confirmSplit', id, attemptId, revision),
       update: (id, patch) => call('tasks.update', id, patch),
       remove: (id, freeWaiters) => freeWaiters === undefined ? call('tasks.remove', id) : call('tasks.remove', id, freeWaiters),
@@ -212,8 +228,12 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       start: id => call('tasks.start', id),
       stop: id => call('tasks.stop', id),
       mergeDecision: (id, requestId, accept) => call('tasks.mergeDecision', id, requestId, accept),
+      approveFolderDelivery: (id, revision) => call(APPROVE_FOLDER_DELIVERY, id, revision),
       approve: (id, supportRevision) => supportRevision === undefined ? call('tasks.approve', id) : call('tasks.approve', id, supportRevision),
       diff: id => call('tasks.diff', id),
+      folderDeliveryFile: (id, run, path) => call(FOLDER_DELIVERY_FILE, id, run, path),
+      linkFolderCriterionEvidence: (id, revision, criterion, file) => call(LINK_FOLDER_CRITERION_EVIDENCE, id, revision, criterion, file),
+      linkReviewCriterionEvidence: (id, revision, criterion, artifact) => call(LINK_REVIEW_CRITERION_EVIDENCE, id, revision, criterion, artifact),
       reviewEvidence: (id, reviewId) => call('tasks.reviewEvidence', id, reviewId),
       folder: (id, path) => call('tasks.folder', id, path),
       file: (id, path) => call('tasks.file', id, path),
@@ -222,8 +242,14 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       finishEditing: id => call('tasks.finishEditing', id),
       runFreshChecks: id => call('tasks.runFreshChecks', id),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
+      deskHandoffs: (projectId, taskId) => call('tasks.deskHandoffs', projectId, taskId),
+      offerDeskHandoff: (projectId, taskId, draft) => call('tasks.offerDeskHandoff', projectId, taskId, draft),
+      decideDeskHandoff: (projectId, taskId, requestId, decision) => call('tasks.decideDeskHandoff', projectId, taskId, requestId, decision),
+      createDeskHandoffFollowUp: (projectId, taskId, requestId) => call('tasks.createDeskHandoffFollowUp', projectId, taskId, requestId),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
+      commentOnReview: (id, text, revision, anchor) => call(COMMENT_ON_REVIEW, id, text, revision, ...(anchor === undefined ? [] : [anchor])),
       sendBackReview: (id, note, revision) => call('tasks.sendBackReview', id, note, revision),
+      sendBackReviewAnchor: (id, note, revision, anchor) => call(SEND_BACK_REVIEW_ANCHOR, id, note, revision, anchor),
       reviewAgain: id => call('tasks.reviewAgain', id),
       resolve: (id, conflictId, choice) => call('tasks.resolve', id, conflictId, choice),
     },
@@ -236,6 +262,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       retrySparky: (chatId, requestId) => call('home.retrySparky', chatId, requestId),
       retryProject: (proposalId, projectId) => call('home.retryProject', proposalId, projectId),
       send: (text, proposalId) => call('home.send', text, ...(proposalId === undefined ? [] : [proposalId])),
+      stageDeskConfirmation: input => call('home.stageDeskConfirmation', input),
       decideProposal: (proposalId, accept, via) => call('home.decideProposal', proposalId, accept, via),
       summary: () => call('home.summary'),
       workload: projectId => projectId === undefined ? call('home.workload') : call('home.workload', projectId),
