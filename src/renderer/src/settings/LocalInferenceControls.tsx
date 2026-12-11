@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
-import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation, type LocalInferenceReservationUsage } from '../../../shared/contract'
+import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation, type LocalInferenceReceiptExport, type LocalInferenceReservationUsage } from '../../../shared/contract'
 
 export function LocalInferenceControls({ model }: { model?: string }) {
   const api = window.runtimeInference
   const [connection, setConnection] = useState<LocalInferenceConnection | null>(null)
   const [reservation, setReservation] = useState<LocalInferenceReservation | null>(null)
-  const [usage, setUsage] = useState<LocalInferenceReservationUsage | null>(null)
+  const [observed, setObserved] = useState<LocalInferenceReceiptExport | LocalInferenceReservationUsage | null>(null)
   const [reservedKey, setReservedKey] = useState<{ id: string; key: string }>()
   const [protocol, setProtocol] = useState<LocalInferenceProtocol>('chat')
   const [busy, setBusy] = useState(false)
@@ -17,7 +17,7 @@ export function LocalInferenceControls({ model }: { model?: string }) {
     void api?.status().then(value => { if (present) setConnection(value) }, () => {})
     void api?.reservation().then(value => { if (present) setReservation(value) }, () => {})
     if (typeof api?.reservationUsage === 'function') {
-      void api.reservationUsage().then(value => { if (present) setUsage(value) }, () => {})
+      void api.reservationUsage().then(value => { if (present) setObserved(value) }, () => {})
     }
     return () => { present = false }
   }, [api])
@@ -34,9 +34,11 @@ export function LocalInferenceControls({ model }: { model?: string }) {
   if (api === undefined) return null
   const canReadUsage = typeof api.reservationUsage === 'function'
   const refreshUsage = async () => {
-    if (canReadUsage) setUsage(await api.reservationUsage())
+    if (canReadUsage) setObserved(await api.reservationUsage())
   }
-  const unresolved = usage === null ? 0 : usage.admitted - usage.completed - usage.failed - usage.cancelled
+  const receipt = observed !== null && 'receipt' in observed ? observed : undefined
+  const usage = observed && ('receipt' in observed ? observed.receipt.usage : observed)
+  const unresolved = receipt?.receipt.pendingRequests ?? (usage === null ? 0 : usage.admitted - usage.completed - usage.failed - usage.cancelled)
   const base = connection === null ? '' : connection.origin + (protocol === 'messages' ? '' : '/v1')
   const run = async (operation: () => Promise<string>) => {
     setBusy(true)
@@ -120,7 +122,11 @@ export function LocalInferenceControls({ model }: { model?: string }) {
             await refreshUsage()
             return 'Usage refreshed.'
           })}>Refresh reservation usage</button>
+          {receipt && typeof api.exportReservationUsage === 'function' && <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () =>
+            await api.exportReservationUsage(receipt.sha256) ? 'Reservation receipt exported.' : 'Export canceled.',
+          )}>Export receipt</button>}
           {usage && <dl>
+            <dt>Reservation</dt><dd><code>{usage.id}</code></dd>
             <dt>Model</dt><dd>{usage.model}</dd>
             <dt>State</dt><dd>{usage.state === 'active' ? 'Active' : usage.state === 'ended' ? 'Ended' : 'Ended when Runtime restarted'}</dd>
             <dt>Requests admitted</dt><dd>{usage.admitted}</dd>
@@ -134,6 +140,7 @@ export function LocalInferenceControls({ model }: { model?: string }) {
               <dt>Reported output tokens</dt><dd>{usage.tokenUsage.counted > 0 ? usage.tokenUsage.output.toLocaleString() : '—'}</dd>
               <dt>Token counts reported</dt><dd>{usage.tokenUsage.counted} of {usage.tokenUsage.counted + usage.tokenUsage.unreported} completed generations</dd>
             </>}
+            {receipt && <><dt>SHA-256</dt><dd><code>{receipt.sha256}</code></dd></>}
           </dl>}
         </details>}
         {feedback && <p className={failed ? 'error-line' : 'hint'} role={failed ? 'alert' : 'status'}>{feedback}</p>}

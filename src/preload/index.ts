@@ -33,6 +33,7 @@ contextBridge.exposeInMainWorld('runtimeInference', {
   test: protocol => call('inference.test', protocol),
   reservation: () => call('inference.reservation'),
   reservationUsage: () => call('inference.reservationUsage'),
+  exportReservationUsage: sha256 => call('inference.exportReservationUsage', sha256),
   reserve: () => call('inference.reserve'),
   revokeReservation: id => call('inference.revokeReservation', id),
 } satisfies LocalInferenceApi)

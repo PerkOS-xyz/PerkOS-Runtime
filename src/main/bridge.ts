@@ -4,8 +4,8 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { constants } from 'node:fs'
-import { open, writeFile } from 'node:fs/promises'
-import { join } from 'node:path'
+import { mkdtemp, open, rename, rm, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { app, type BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
 import { agentClients, agentInvitationPrompt, type AgentClient, type AgentPermission } from '../shared/agent-setup'
@@ -20,6 +20,18 @@ import type { RemoteAccess } from './remote'
 import { agentLaunch } from './agent-launch'
 import { agentPreviewBrowsers, ArtifactPreview } from './artifact-preview'
 import { LocalInference } from './local-inference'
+import { inferenceReceiptExport } from './inference-receipt'
+
+async function writePrivateExport(path: string, contents: string | AsyncIterable<string>): Promise<void> {
+  const file = await open(path, constants.O_WRONLY | constants.O_CREAT, 0o600)
+  try {
+    await file.chmod(0o600)
+    await file.truncate()
+    await file.writeFile(contents)
+  } finally {
+    await file.close()
+  }
+}
 
 export const EVENT_CHANNEL = 'perkos:event'
 
@@ -45,6 +57,17 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     if (runtime?.route === undefined || !model) throw new Error('Choose an installed local model in Settings.')
     return { model, route: () => runtime.route!(model) }
   }, inferenceReceipt, error => ctx.get('log')?.error('io.step', 'Could not save local inference usage', error, { expected: true }))
+  const currentInferenceReceipt = () => {
+    const usage = inference.reservationUsage()
+    return usage === null ? null : inferenceReceiptExport(usage)
+  }
+  const requireInferenceReceipt = (sha256: unknown) => {
+    const current = currentInferenceReceipt()
+    if (current === null || current.sha256 !== sha256) {
+      throw new Error('The receipt changed. Refresh reservation usage before exporting.')
+    }
+    return current
+  }
   const engine = ctx.get('engine')
   if (engine !== undefined) engine.projectBrowser = browsers.create
   const api = createApi(ctx, {
@@ -92,14 +115,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     saveDesk: async (name, json) => {
       const picked = await dialog.showSaveDialog(dialogWindow(), { title: 'Export as desk', defaultPath: name, filters: [{ name: 'JSON', extensions: ['json'] }] })
       if (picked.canceled || !picked.filePath) return false
-      const file = await open(picked.filePath, constants.O_WRONLY | constants.O_CREAT, 0o600)
-      try {
-        await file.chmod(0o600)
-        await file.truncate()
-        await file.writeFile(json)
-      } finally {
-        await file.close()
-      }
+      await writePrivateExport(picked.filePath, json)
       return true
     },
     saveLogs: async jsonl => {
@@ -107,14 +123,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
         title: 'Export logs', defaultPath: 'perkos-logs.jsonl', filters: [{ name: 'JSON Lines', extensions: ['jsonl'] }],
       })
       if (picked.canceled || !picked.filePath) return false
-      const file = await open(picked.filePath, constants.O_WRONLY | constants.O_CREAT, 0o600)
-      try {
-        await file.chmod(0o600)
-        await file.truncate()
-        await file.writeFile(jsonl)
-      } finally {
-        await file.close()
-      }
+      await writePrivateExport(picked.filePath, jsonl)
       return true
     },
     saveReport: async (name, json) => {
@@ -159,7 +168,25 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'inference.start': () => inference.start(),
     'inference.stop': () => inference.stop(),
     'inference.reservation': () => inference.reservation(),
-    'inference.reservationUsage': () => inference.reservationUsage(),
+    'inference.reservationUsage': currentInferenceReceipt,
+    'inference.exportReservationUsage': async sha256 => {
+      const snapshot = requireInferenceReceipt(sha256)
+      const owner = dialogWindow()
+      const picked = await dialog.showSaveDialog(owner, {
+        title: 'Export reservation receipt',
+        defaultPath: `perkos-inference-${snapshot.receipt.usage.id}.json`,
+        filters: [{ name: 'JSON', extensions: ['json'] }],
+      })
+      if (picked.canceled || !picked.filePath || owner.isDestroyed()) return false
+      requireInferenceReceipt(sha256)
+      const staging = await mkdtemp(join(dirname(picked.filePath), '.perkos-inference-'))
+      try {
+        const file = join(staging, 'receipt.json')
+        await writeFile(file, JSON.stringify(snapshot, null, 2) + '\n', { flag: 'wx', mode: 0o600 })
+        await rename(file, picked.filePath)
+      } finally { await rm(staging, { recursive: true, force: true }) }
+      return true
+    },
     'inference.reserve': () => inference.reserve(),
     'inference.revokeReservation': id => {
       if (typeof id !== 'string') throw new Error('Choose a reservation.')
