@@ -77,6 +77,31 @@ it('only animates the Home voice glow during a response or voice interaction', (
   }
 })
 
+it('stops the Home glow and voice wave when reduced motion is preferred', () => {
+  const css = parse(stylesheet)
+  // Apply the matching media blocks explicitly because jsdom does not resolve the system motion preference.
+  css.walkAtRules('media', rule => {
+    if (rule.params === '(prefers-reduced-motion: reduce)' && rule.nodes !== undefined) rule.replaceWith(...rule.nodes)
+  })
+
+  const fixture = document.createElement('div')
+  fixture.innerHTML = '<div class="home-sparky-face" data-talk="speaking"><i class="home-sparky-glow"></i></div>'
+    + '<div class="home-sparky-wave"><i></i></div>'
+  const style = document.createElement('style')
+  style.textContent = css.toString()
+  fixture.append(style)
+  document.body.append(fixture)
+
+  try {
+    for (const selector of ['.home-sparky-glow', '.home-sparky-wave i']) {
+      const { animation, animationName } = getComputedStyle(fixture.querySelector(selector)!)
+      expect([animation, animationName]).toContain('none')
+    }
+  } finally {
+    fixture.remove()
+  }
+})
+
 it('keeps the introductory Home composer glow still', () => {
   const animations: string[] = []
   parse(stylesheet).walkRules(rule => {
