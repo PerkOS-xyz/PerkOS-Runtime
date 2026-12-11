@@ -211,7 +211,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
   const [businessDialog, setBusinessDialog] = useState<{ org?: Org } | undefined>()
   const [projectDialog, setProjectDialog] = useState<{ project?: Project } | undefined>()
   /** Starting a project: choosing a desk, then answering the one chosen. A name and a goal may come already talked through. */
-  const [starting, setStarting] = useState<{ deskId?: string; seed?: { name?: string; goal?: string; folder?: string } } | undefined>()
+  const [starting, setStarting] = useState<{ deskId?: string; confirmInChat?: true; seed?: { name?: string; goal?: string; folder?: string } } | undefined>()
   const confirmedProjects = useRef(new Set<string>())
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general')
   const [activityTab, setActivityTab] = useState<ActivityTab>('usage')
@@ -974,6 +974,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
             bots={bots}
             runtimes={runtimes}
             seed={starting.seed}
+            {...(starting.confirmInChat ? { onStageConfirmation: () => { setStarting(undefined); setView('home') } } : {})}
             onClose={() => setStarting(undefined)}
             onCreated={(made, firstTask) => {
               setStarting(undefined)
@@ -1122,7 +1123,11 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
             }}
             onNewProject={startProject}
             onNewAgent={() => setDialog({})}
-            onStartDesk={(deskId, seed) => setStarting(deskId === undefined ? { seed } : { deskId, seed })}
+            onStartDesk={(deskId, seed) => setStarting({ ...(deskId === undefined ? {} : { deskId }), seed, confirmInChat: true })}
+            onOpenFirstDeskTask={({ projectId, orgId, taskId }) => {
+              setOpenRequest({ projectId, taskIds: [taskId], version: ++openRequestVersion.current })
+              openProject(projectId, orgId)
+            }}
           />
         )
         : view === 'documentation'

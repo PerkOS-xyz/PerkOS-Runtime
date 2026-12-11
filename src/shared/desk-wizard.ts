@@ -203,6 +203,10 @@ export interface DeskFirstTask {
   acceptance: string
 }
 
+export const DESK_SETUP_PROPOSAL_PREFIX = 'desk-setup-'
+
+export type DeskSetupOutcome = { projectId: string; orgId: string; taskId: string }
+
 export const DESK_FIRST_TASK_LIMITS = { name: 120, prompt: 8000, acceptance: 4000 } as const
 
 /** These templates have a documented first builder and are exercised with both kinds of project folder. */

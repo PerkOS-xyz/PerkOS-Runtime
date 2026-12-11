@@ -18,6 +18,7 @@ import { isTaskStopProposal, projectChatId, sparkyChatId, sparkyChatProject } fr
 import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, ComputerVersion, CoordinationMessage, CoreEvent, InboxProposal, ListenerEvent, MergeStall, NodeLoad, Project, ProjectDecisions, ProjectFolderJob, Task, WorkState } from '../../shared/contract'
 import type { PrivacyNote } from '../../shared/knowledge-privacy'
 import { deskSparky } from '../../shared/desks'
+import { DESK_SETUP_PROPOSAL_PREFIX, type DeskSetupOutcome } from '../../shared/desk-wizard'
 import { statedWaitReason } from '../../shared/file-waits'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
 import { wasMerged } from '../../shared/leftover'
@@ -68,7 +69,7 @@ import type {} from './orgs'
 import type {} from './projects'
 import type {} from './work'
 import type {} from '../milestones'
-import type {} from '../plugins/desks'
+import type { CreateDesk } from '../plugins/desks'
 import type {} from '../plugins/router/hand'
 
 declare module '@deepseek-ai/cordis' {
@@ -541,6 +542,10 @@ type ProposalWindow = {
 }
 
 const STOP_FIX = 'sparky-stop-fix'
+const DESK_SETUP_LIFETIME = 10 * 60_000
+const DESK_SETUP_STALE = 'This desk setup needs a new review. Open the desk again in PerkOS Runtime.'
+type DeskConfirmation = { id: string; chatId: string; expires: number; input: CreateDesk; revision: string; outcome?: DeskSetupOutcome }
+
 const COORDINATOR_MESSAGE = '[Sent from the coordinator]\n'
 
 type StopProposal = { taskId: string; key: string; snapshot?: string }
@@ -569,6 +574,7 @@ export class SparkyDesk extends Service {
   private readonly seen = new Set<string>()
   private readonly completedBoards = new Map<string, Set<string>>()
   private readonly executing = new Set<string>()
+  private deskConfirmation: DeskConfirmation | undefined
   private readonly idleBlocks = new Map<string, { key: string; looks: number; look: number; since: number; said: boolean }>()
   private readonly linkedStops = new Map<string, { projectId: string; stop: StopProposal }>()
   private readonly startedAt = Date.now()
@@ -913,8 +919,9 @@ export class SparkyDesk extends Service {
 
   chatHistory(chatId: string, canConfirm: boolean, canConfirmFolder = false): ChatMessage[] {
     const history = this.ctx.chats.history(chatId).filter(message =>
-      canConfirm || canConfirmFolder || message.sparkyFolderJob === undefined
-        && (message.card?.kind !== 'proposal' || message.card.folderProjectId === undefined))
+      (canConfirm || message.card?.kind !== 'proposal' || message.card.deskSetup !== true)
+      && (canConfirm || canConfirmFolder || message.sparkyFolderJob === undefined
+        && (message.card?.kind !== 'proposal' || message.card.folderProjectId === undefined)))
     if (chatId !== sparkyOf(this.ctx.bots.list())?.id) return history
 
     const proposals = this.homeProposals('home:' + chatId, history)
@@ -933,7 +940,7 @@ export class SparkyDesk extends Service {
     const summaries: InboxProposal[] = []
     const append = (chatId: string, history: ChatMessage[], pending: (id: string) => boolean, projectId?: string) => {
       for (const { id, at, card } of history) {
-        if (id === undefined || card?.kind !== 'proposal' || !pending(id) || !atWindow && card.folderProjectId !== undefined) continue
+        if (id === undefined || card?.kind !== 'proposal' || !pending(id) || !atWindow && (card.folderProjectId !== undefined || card.deskSetup === true)) continue
         summaries.push({
           proposalId: id, chatId, at, label: 'Sparky proposal pending',
           ...(sparky === undefined ? {} : { botId: sparky.id }),
@@ -977,6 +984,12 @@ export class SparkyDesk extends Service {
       if (message.card?.kind !== 'proposal' || message.id === undefined) continue
       const { id } = message
       message.card.replaces?.forEach(earlier => replaced.add(earlier))
+      if (message.card.deskSetup === true) {
+        if (!results.has('result-' + id)) states.set(id, replaced.has(id) ? { reason: REPLACED_PROPOSAL }
+          : this.currentDeskConfirmation(id) !== undefined ? { proposal: { id, actions: [], checked: [] } }
+          : { reason: DESK_SETUP_STALE })
+        continue
+      }
       const slot = stored[scope]?.id === id ? scope : scope + ':' + id
       const proposal = stored[slot]
       if (replaced.has(id)) {
@@ -1556,12 +1569,78 @@ export class SparkyDesk extends Service {
     return { turnId }
   }
 
+  async stageDeskConfirmation(input: CreateDesk): Promise<void> {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    const desks = this.ctx.get('desks')
+    if (!sparky || !desks) throw new Error('Sparky must be available to review a desk here.')
+    const scope = 'home:' + sparky.id
+    if (this.executing.has(scope) || this.ctx.chats.answeringIn(id => id === sparky.id)) throw new Error('Wait for Sparky to finish.')
+    const saved = structuredClone(input)
+    const { rows, revision } = await desks.reviewFirstTask(saved)
+    if (this.executing.has(scope) || this.ctx.chats.answeringIn(id => id === sparky.id)) throw new Error('Wait for Sparky to finish.')
+    const previous = this.deskConfirmation
+    if (previous && previous.chatId === sparky.id && previous.expires > Date.now()
+      && previous.revision === revision && JSON.stringify(previous.input) === JSON.stringify(saved)) return
+    const id = DESK_SETUP_PROPOSAL_PREFIX + randomUUID()
+    this.deskConfirmation = { id, chatId: sparky.id, expires: Date.now() + DESK_SETUP_LIFETIME, input: saved, revision }
+    const intro = 'Review the desk and first task, then choose Do it to create them. This review is available for 10 minutes.'
+    try {
+      this.ctx.chats.postOnce(sparky.id, { id, botId: sparky.id, role: 'assistant', source: 'PerkOS Runtime', at: Date.now(), content: intro,
+        card: { kind: 'proposal', intro, rows, available: true, deskSetup: true, buttonOnly: true,
+          ...(previous?.chatId === sparky.id ? { replaces: [previous.id] } : {}) } })
+    } catch (error) {
+      this.deskConfirmation = previous
+      throw error
+    }
+  }
+
+  private currentDeskConfirmation(id: string): DeskConfirmation | undefined {
+    const proposal = this.deskConfirmation
+    return proposal?.id === id && proposal.expires > Date.now() ? proposal : undefined
+  }
+
+  private async finishDeskConfirmation(chatId: string, id: string, accept: boolean, via: 'button' | 'voice', by: Initiator): Promise<DeskSetupOutcome | void> {
+    if (via !== 'button' || by.kind !== 'person' || by.device !== undefined) throw new Error('Confirm the desk on the proposal card in the PerkOS Runtime window.')
+    const proposal = this.currentDeskConfirmation(id)
+    if (proposal?.chatId !== chatId || !this.ctx.chats.history(chatId).some(message =>
+      message.id === id && message.card?.kind === 'proposal' && message.card.deskSetup === true)) throw new Error(DESK_SETUP_STALE)
+    const scope = 'home:' + chatId
+    const desks = this.ctx.get('desks')
+    if (!desks || this.executing.has(scope) || this.ctx.chats.answeringIn(key => key === chatId)) throw new Error('Wait for Sparky to finish.')
+    this.executing.add(scope)
+    const record = (content: string) => this.ctx.chats.postOnce(chatId, { id: 'result-' + id, replyTo: id,
+      role: 'assistant', botId: chatId, source: 'PerkOS Runtime', at: Date.now(), content })
+    try {
+      if (proposal.outcome === undefined) {
+        if (!accept) {
+          record('Desk setup cancelled.')
+          this.deskConfirmation = undefined
+          return
+        }
+        const { project, firstTask } = await desks.create(proposal.input, proposal.revision).catch((error: unknown) => {
+          this.deskConfirmation = undefined
+          record('Desk setup needs your attention. Review the setup again before trying again.')
+          throw error
+        })
+        if (firstTask === undefined) throw new Error(DESK_SETUP_STALE)
+        proposal.outcome = { projectId: project.id, orgId: project.orgId, taskId: firstTask.id }
+      }
+      // Recover the accepted outcome if writing the chat reply failed.
+      record('Desk created. The first task is in Backlog.')
+      this.deskConfirmation = undefined
+      return proposal.outcome
+    } finally {
+      this.executing.delete(scope)
+    }
+  }
+
   async decideHomeProposal(
     id: string, accept: boolean, via: 'button' | 'voice', by: Initiator,
     invoke: (...call: CheckedAction['call']) => unknown,
-  ): Promise<void> {
+  ): Promise<DeskSetupOutcome | void> {
     const sparky = sparkyOf(this.ctx.bots.list())
     if (sparky === undefined) throw new Error('Sparky is no longer available.')
+    if (id.startsWith(DESK_SETUP_PROPOSAL_PREFIX)) return this.finishDeskConfirmation(sparky.id, id, accept, via, by)
     await this.decide('home:' + sparky.id, sparky.id, id, accept, via, by, invoke, true)
   }
 
