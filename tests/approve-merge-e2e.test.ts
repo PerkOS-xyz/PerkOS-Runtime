@@ -60,7 +60,7 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic lost response', 'automatic send-back during checks', 'automatic waiting for turn', 'automatic turn overruns', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'scheduled manual base failure with lost response', 'scheduled manual base failure without signed decision', 'automatic unhandled error', 'saved manual base move', 'manual GitHub rate limit', 'manual GitHub rate limit with lost response', 'automatic GitHub rate limit', 'automatic GitHub rate limit during preparation', 'reviewer GitHub rate limit', 'automatic unstable checks'])('Approved changes respect merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic lost response', 'automatic send-back during checks', 'automatic waiting for turn', 'automatic turn overruns', 'manual waiting for turn', 'manual waiting for turn with lost response', 'manual waiting for turn with stale approval', 'manual waiting for turn without signed approval', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'scheduled manual base failure with lost response', 'scheduled manual base failure without signed decision', 'automatic unhandled error', 'saved manual base move', 'manual GitHub rate limit', 'manual GitHub rate limit with lost response', 'automatic GitHub rate limit', 'automatic GitHub rate limit during preparation', 'reviewer GitHub rate limit', 'automatic unstable checks'])('Approved changes respect merge gates: %s', async scenario => {
   const linkedChecks = scenario === 'automatic linked check computer'
   const legacyChecks = scenario === 'automatic legacy check computer'
   const remoteOwner = scenario.startsWith('automatic remote owner')
@@ -68,13 +68,17 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   const resumedLostResponse = scenario === 'manual GitHub rate limit with lost response'
   const lostRepairedResponse = scenario === 'scheduled manual base failure with lost response'
   const unsignedRepair = scenario === 'scheduled manual base failure without signed decision'
-  const lostResponse = scenario === 'automatic lost response' || resumedLostResponse || lostRepairedResponse
+  const lostTurnResponse = scenario === 'manual waiting for turn with lost response'
+  const staleTurnApproval = scenario === 'manual waiting for turn with stale approval'
+  const unsignedTurnApproval = scenario === 'manual waiting for turn without signed approval'
+  const lostResponse = scenario === 'automatic lost response' || resumedLostResponse || lostRepairedResponse || lostTurnResponse
   const rateLimited = scenario.includes('GitHub rate limit')
   const limitedDuringPrep = scenario.endsWith('during preparation')
   const byReviewer = scenario.startsWith('reviewer')
   const sentBack = scenario === 'automatic send-back during checks'
   const overrunsTurn = scenario === 'automatic turn overruns'
-  const waitsForTurn = scenario.endsWith('waiting for turn')
+  const manualTurn = scenario.startsWith('manual waiting for turn')
+  const waitsForTurn = manualTurn || scenario === 'automatic waiting for turn'
   let releaseTurn: (() => Promise<void>) | undefined
   const savedBaseMove = scenario === 'saved manual base move'
   const outsideTest = scenario === 'automatic unhandled error'
@@ -283,7 +287,7 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
     writeFileSync(mergeCommit, commit)
     return commit
   }
-  if (lostResponse && !lostRepairedResponse) {
+  if (lostResponse && !lostRepairedResponse && !lostTurnResponse) {
     const current = () => ctx!.projects.task(task.id)!
     const approval = current().mergeApproval!
     const retryAt = reset * 1000
@@ -666,11 +670,100 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
     const attempts = await ctx.log.query({ eventPrefix: 'merge.attempt_finished', taskId: task.id })
     expect(attempts.entries).toMatchObject([{ data: { outcome: 'stopped', permanent: false, retryAt: expect.any(Number) } }])
 
+    const scope = projectScope(project.id)
+    const waiting = current()?.mergeRequest
+    const approval = ctx.oplog.since(scope, {}).find(op => op.entityId === task.id && op.field === 'turnApproval')
+    if (manualTurn) expect(approval).toMatchObject({ id: expect.stringMatching(/:window$/), value: expect.stringMatching(/^[0-9a-f]{64}$/) })
+    if (unsignedTurnApproval) {
+      ctx.oplog.approveAtWindow(task.id, () => ctx!.oplog.write(scope, 'merge-request', task.id, { turnApproval: null }))
+      ctx.oplog.write(scope, 'merge-request', task.id, { turnApproval: approval!.value })
+      expect(ctx.oplog.manualMergeResumeConsent(scope, task.id, String(approval!.value))).toBeUndefined()
+    }
+    if (staleTurnApproval) {
+      ctx.projects.record(task.id, { attempt: { ...attempt, attemptId: task.id + ':2', runNumber: 2 } })
+    }
+
+    let observedBranch = 'main'
+    let wrongBaseParent = false
+    let wrongTree = false
+    const installTurnTransport = () => Object.assign(ctx!.work, { github: async (args: string[]) => {
+      if (args.includes('PUT')) {
+        expect(current()?.mergeRequest?.submission).toMatchObject({ actor: 'unrecorded', requestId: waiting?.id, pr: waiting?.pr,
+          head: approvedHead, baseRef: 'main', resumedManual: { repository: 'a/b', branch: 'task', base, runId: attempt.runId,
+            turn: { approval: approval?.value, consent: approval?.id, tree: git(repo, 'merge-tree', '--write-tree', base, approvedHead) },
+          },
+        })
+        const sha = publishFixtureMerge()
+        const result = await hostGithub(args)
+        if (lostTurnResponse) throw new Error('Response lost after updating the checked-out branch')
+        return JSON.stringify({ ...JSON.parse(result), sha })
+      }
+      const commits = 'repos/a/b/git/commits/'
+      if (args[1]?.startsWith(commits)) {
+        const sha = args[1].slice(commits.length)
+        const parents = git(origin, 'show', '-s', '--format=%P', sha).split(' ').map(parent => ({ sha: parent }))
+        if (wrongBaseParent) parents[0] = { sha: approvedHead }
+        const tree = git(origin, 'rev-parse', (wrongTree ? base : sha) + '^{tree}')
+        return JSON.stringify({ parents, tree: { sha: tree } })
+      }
+      if (args[1]?.startsWith('repos/a/b/compare/')) return JSON.stringify({ status: 'behind' })
+      if (observedBranch !== 'main' && args[1] === 'repos/a/b/pulls/1') {
+        const pr = JSON.parse(await hostGithub(args))
+        return JSON.stringify({ ...pr, base: { ...pr.base, ref: observedBranch } })
+      }
+      return hostGithub(args)
+    } })
     await releaseTurn!()
     await ctx.work.checkMerges()
     expect(current()?.mergeRequest?.state).toBe('retry')
+    if (lostTurnResponse) {
+      await ctx.fiber.dispose()
+      ctx = await startContext()
+      expect(current()?.mergeRequest).toEqual(waiting)
+      expect(ctx.oplog.manualMergeResumeConsent(scope, task.id, String(approval!.value))).toBe(approval?.id)
+    }
+    if (manualTurn) installTurnTransport()
     const date = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + MERGE_TURN_RETRY_MS)
     try { await ctx.work.checkMerges() } finally { date.mockRestore() }
+    if (staleTurnApproval || unsignedTurnApproval) {
+      expect(current()).toMatchObject({ status: 'Review', mergeRequest: { id: waiting?.id, state: 'ready' } })
+      expect(current()?.mergeRequest?.submission).toBeUndefined()
+      expect(git(origin, 'rev-parse', 'refs/heads/main')).toBe(base)
+      expect(existsSync(merged)).toBe(false)
+      return
+    }
+    if (lostTurnResponse) {
+      const receipt = current()?.mergeRequest?.submission
+      const commit = git(origin, 'rev-parse', 'refs/heads/main')
+      expect(git(origin, 'rev-parse', commit + '^1')).toBe(base)
+      expect(git(origin, 'rev-parse', commit + '^2')).toBe(approvedHead)
+      expect(current()).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked', reason: expect.stringContaining('unconfirmed') } })
+      await ctx.fiber.dispose()
+      ctx = await startContext()
+      installTurnTransport()
+      await ctx.work.checkMerges()
+      expect(current()?.mergeRequest?.submission).toEqual(receipt)
+      expect(current()?.status).toBe('Review')
+
+      writeFileSync(mergeVisible, '')
+      observedBranch = 'elsewhere'
+      await ctx.work.checkMerges()
+      expect(current()?.status).toBe('Review')
+      observedBranch = 'main'
+      wrongBaseParent = true
+      await ctx.work.checkMerges()
+      expect(current()?.status).toBe('Review')
+      wrongBaseParent = false
+      wrongTree = true
+      await ctx.work.checkMerges()
+      expect(current()?.status).toBe('Review')
+      wrongTree = false
+      await ctx.work.checkMerges()
+      expect(current()).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged', submission: receipt } })
+      expect(git(origin, 'rev-parse', 'refs/heads/main')).toBe(commit)
+      expect(readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(args => args.includes('PUT'))).toHaveLength(1)
+      return
+    }
     await expect.poll(() => ctx!.projects.task(task.id)?.status, { timeout: 30_000 }).toBe('Done')
   }
   if (savedBaseMove) {

@@ -1322,7 +1322,7 @@ export class Projects extends Service {
 
   private readMergeRequest(projectId: string, value: Record<string, unknown> | undefined): Task['mergeRequest'] {
     if (!value || !['id', 'head', 'pr', 'summary', 'state', 'reason'].every(key => typeof value[key] === 'string')) return undefined
-    const { tries, blockedAt, retryAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, mergeTurnOverruns, submission, ...card } = value
+    const { tries, blockedAt, retryAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, mergeTurnOverruns, submission, turnApproval: _turnApproval, ...card } = value
     if (typeof card.reason === 'string' && card.reason.endsWith(' (holder unknown).')) {
       card.reason = this.legacyMergeTurnNotice(card.reason, this.merger(projectId)?.nodeId)
     }
@@ -1365,7 +1365,8 @@ export class Projects extends Service {
   }
 
   /** @param by - who set this step of the merge going, for the journal. */
-  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>, by?: Initiator, summary?: MergeSummary | null, wait?: Task['mergeTurnWait']): void {
+  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']> & { turnApproval?: string | null },
+    by?: Initiator, summary?: MergeSummary | null, wait?: Task['mergeTurnWait']): void {
     if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the selected computer prepares a merge.')
     const previous = this.mergeRequest(task.projectId, task.id)
     const pending = hasPendingMergeRequest(previous)
