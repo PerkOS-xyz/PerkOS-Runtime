@@ -2476,6 +2476,8 @@ export interface LinkShare {
   roster?: RosterNode
   syncWrites: boolean
   builderLimitEditable?: boolean
+  /** False when denied, null when allowed without a deadline. Absent on older peers. */
+  deskDecisionReadUntil?: false | number | null
 }
 
 export interface MergeStall {

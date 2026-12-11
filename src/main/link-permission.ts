@@ -243,6 +243,11 @@ export function linkEvent(ctx: Context, permission: LinkPermission, event: CoreE
 
 type CallRule = { action: string; allowed: boolean; filter?: (result: unknown) => unknown }
 
+export function deskHandoffLinkAllowed(permission: LinkPermission, ended = permissionEnd(permission)): boolean {
+  return ended === undefined && permission.may.includes(see) && permission.may.includes(assign) && permission.may.includes(talk)
+    && (permission.taskLimit === undefined || permission.completed < permission.taskLimit)
+}
+
 /** Authorize the actual call before selecting handlers based on the caller's identity. */
 export function linkCall(ctx: Context, permission: LinkPermission, method: string, args: unknown[], ended = permissionEnd(permission)): CallRule {
   if (method === 'lend.grant') return { action: 'issue lending grants', allowed: false }
@@ -258,10 +263,9 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
     const agentId = field(claim, 'agentId')
     const action = method === LINKED_DESK_HANDOFF_RESULT ? 'read this Desk decision'
       : method === LINKED_DESK_HANDOFF_OFFER ? 'send this Desk proposal' : 'verify this Desk recipient'
-    return { action, allowed: ended === undefined && may(see) && may(assign) && may(talk)
+    return { action, allowed: deskHandoffLinkAllowed(permission, ended)
       && typeof projectId === 'string' && typeof agentId === 'string' && !localOnly(ctx, projectId)
-      && includesId(permission.projects, projectId) && includesId(permission.agents, agentId)
-      && (permission.taskLimit === undefined || permission.completed < permission.taskLimit) }
+      && includesId(permission.projects, projectId) && includesId(permission.agents, agentId) }
   }
   if (method === 'oplog.apply') return allow(ended === undefined && allowsOplogPush(ctx, permission, args[0]))
   if (ended !== undefined || !may(action)) return allow(false)

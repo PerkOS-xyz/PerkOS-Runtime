@@ -669,6 +669,7 @@ export class NodeLink {
         const { share } = event
         const selection = (value: unknown) => value === 'all' || (Array.isArray(value) && value.every(id => typeof id === 'string'))
         if (share == null || !selection(share.agents) || !selection(share.projects) || typeof share.syncWrites !== 'boolean') return
+        if (!encrypted) delete share.deskDecisionReadUntil
         if (this.on.share?.(share)) {
           this.boards.clear()
           this.on.reset(true)

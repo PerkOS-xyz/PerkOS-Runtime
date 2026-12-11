@@ -54,7 +54,7 @@ import { deviceHttps } from './core/device-https'
 import { cleanComputerName } from '../shared/computer-name'
 import { networkLabel, networkRank, parseHardwarePorts } from '../shared/network-label'
 import { forOthers, forwardEvents, NOT_TO_LINKED_COMPUTERS } from './events'
-import { endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, REACH_NEEDS_WINDOW, taskInPermission, versionForLink, type LinkReachChange } from './link-permission'
+import { deskHandoffLinkAllowed, endMessage, fullShare, includesId, linkCall, linkEvent, linkGrants, permissionDraft, permissionEnd, REACH_NEEDS_WINDOW, taskInPermission, versionForLink, type LinkReachChange } from './link-permission'
 import type {} from './plugins/node-load'
 import * as lending from './plugins/lending'
 import { fitsLimits, LendingDesk } from './plugins/lending/desk'
@@ -2627,7 +2627,8 @@ export class RemoteAccess {
       const self = this.ctx.get('nodes')?.self()
       const syncWrites = fullShare(permission) && LINK_ACTIONS.every(action => permission.may.includes(action))
       const builderLimitEditable = linkCall(this.ctx, permission, 'nodes.setBuilderLimit', []).allowed
-      const payload = JSON.stringify({ event: { type: 'link/share', share: { agents, projects, syncWrites, builderLimitEditable,
+      const deskDecisionReadUntil = deskHandoffLinkAllowed(permission) ? permission.until ?? null : false
+      const payload = JSON.stringify({ event: { type: 'link/share', share: { agents, projects, syncWrites, builderLimitEditable, deskDecisionReadUntil,
         roster: roster ?? (!fullShare(permission) && self !== undefined
           ? { nodeId: self.id, name: self.name, version: self.version, busy: 0, agents: [] } : undefined) } } })
       if (payload === lastShare || client.readyState !== client.OPEN) return false

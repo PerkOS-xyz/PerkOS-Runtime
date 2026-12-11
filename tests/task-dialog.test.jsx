@@ -272,6 +272,37 @@ it('verifies only the explicitly selected linked Desk seat in the current attemp
   expect(node.textContent).not.toContain('Seat and permissions verified')
 })
 
+it('shows the last verified decision on a reopened sent proposal without querying the recipient', async () => {
+  const task = { ...board[0], status: 'Review', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 } }
+  const receipt = { id: 'held', runId: task.attempt.runId, seatId: 'escalate', decision: 'accepted', decidedAt: 1_700_000_000_000 }
+  const deskHandoffs = vi.fn(async () => ({ handoffs: [], senders: [], recipients: [], sentLinkedDecisions: [receipt], attempt: task.attempt }))
+  const getLinkedDeskOfferResult = vi.fn()
+  let onNodeEvent
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { tasks: { deskHandoffs, getLinkedDeskOfferResult }, onEvent: listener => {
+    onNodeEvent = listener
+    return () => {}
+  } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  const render = item => act(async () => root.render(<TaskDialog task={item} tasks={[item]} projectId={item.projectId} crews={[]} onClose={() => {}} />))
+  await render(task)
+  expect(node.textContent).toContain('Recipient accepted the linked proposal for escalate. Last verified decision')
+  expect(getLinkedDeskOfferResult).not.toHaveBeenCalled()
+  let resolveRefresh
+  deskHandoffs.mockImplementationOnce(() => new Promise(resolve => { resolveRefresh = resolve }))
+  await act(async () => onNodeEvent({ type: 'nodes', nodes: [] }))
+  expect(node.textContent).not.toContain('Recipient accepted the linked proposal')
+  expect(deskHandoffs).toHaveBeenCalledTimes(2)
+  expect(getLinkedDeskOfferResult).not.toHaveBeenCalled()
+  await act(async () => resolveRefresh({ handoffs: [], senders: [], recipients: [], attempt: task.attempt }))
+  expect(node.textContent).not.toContain('Recipient accepted the linked proposal')
+  const replaced = { ...task, attempt: { runId: 'new-run', runNumber: 3 } }
+  deskHandoffs.mockResolvedValue({ handoffs: [], senders: [], recipients: [], attempt: replaced.attempt })
+  await render(replaced)
+  expect(node.textContent).not.toContain('Recipient accepted the linked proposal')
+})
+
 it.each(['accepted', 'declined', 'prepared'])('records %s on a linked proposal without leaving its text visible', async action => {
   const prepare = action === 'prepared'
   const decision = prepare ? 'accepted' : action
