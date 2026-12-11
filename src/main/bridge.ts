@@ -145,6 +145,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'inference.start': () => inference.start(),
     'inference.stop': () => inference.stop(),
     'inference.reservation': () => inference.reservation(),
+    'inference.reservationUsage': () => inference.reservationUsage(),
     'inference.reserve': () => inference.reserve(),
     'inference.revokeReservation': id => {
       if (typeof id !== 'string') throw new Error('Choose a reservation.')

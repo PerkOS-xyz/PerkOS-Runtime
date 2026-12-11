@@ -147,6 +147,19 @@ describe('desktop local inference API', () => {
     expect(normal.status).toBe(200)
     expect(server.payload()).toMatchObject({ max_tokens: maxOutputTokens + 1 })
     expect(server.api.reservation()?.requestsLeft).toBe(0)
+    await expect.poll(() => server.api.reservationUsage()).toMatchObject({
+      id: lease.id, model, admitted: requests, completed: requests - 2, failed: 2, cancelled: 0, upstreamRequests: requests - 1,
+    })
+    const reading = server.api.reservationUsage()!
+    expect(reading.upstreamElapsedMs).toEqual(expect.any(Number))
+    expect(JSON.stringify(reading)).not.toContain(lease.key)
+    expect(JSON.stringify(reading)).not.toContain('fixture error')
+    server.api.revokeReservation(lease.id)
+    server.api.stop()
+    expect(server.api.reservationUsage()).toEqual(reading)
+    await server.api.start()
+    const next = await server.api.reserve()
+    expect(server.api.reservationUsage()).toMatchObject({ id: next.id, admitted: 0, completed: 0, upstreamRequests: 0 })
   })
 
   it.each(['revokes', 'expires'] as const)('%s a live reservation, cancels its stream and restores ordinary access', async action => {
@@ -167,6 +180,9 @@ describe('desktop local inference API', () => {
     }
     await expect.poll(server.closed).toBe(true)
     expect(server.api.reservation()).toBeNull()
+    await expect.poll(() => server.api.reservationUsage()).toMatchObject({
+      id: lease.id, admitted: 1, completed: 0, failed: 0, cancelled: 1, upstreamRequests: 1,
+    })
     expect((await server.request('/v1/models', undefined, headers)).status).toBe(401)
     expect((await server.request('/v1/messages', body)).status).toBe(200)
     const next = await server.api.reserve()
