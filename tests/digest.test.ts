@@ -100,6 +100,7 @@ it('preserves the protected call lists', () => {
   expect([...WINDOW_ONLY]).toEqual([
     'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit',
     'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
+    'desks.importFile',
     'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes',
     'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file',
     'terminal.open', 'terminal.openProject', 'terminal.openTask',

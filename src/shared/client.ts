@@ -78,6 +78,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
         ? call('desks.pluginReviews', id, lock)
         : call('desks.pluginReviews', id, lock, action),
       get: async (id, version) => parseDownloadedDesk(JSON.stringify(await call('desks.get', ...(version === undefined ? [id] : [id, version])))),
+      importFile: () => call('desks.importFile'),
       pickFolder: () => call('desks.pickFolder'),
       look: path => call('desks.look', path),
       create: input => call('desks.create', input),

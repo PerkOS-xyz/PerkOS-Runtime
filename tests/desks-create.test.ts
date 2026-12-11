@@ -6,7 +6,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DESK_COLUMNS_FORMAT, type Desk, deskCard, readDesk } from '../src/shared/desks'
 import { buildApi, type Call } from '../src/shared/client'
-import { type ApiHost, COMPUTER_ONLY, createApi, VIEW_CALLS } from '../src/main/api'
+import { type ApiHost, COMPUTER_ONLY, createApi, NOT_FROM_A_DEVICE, VIEW_CALLS } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { findCli } from '../src/main/core/cli'
@@ -1242,4 +1242,51 @@ describe('custom board creation', () => {
       await ctx.fiber.dispose()
     }
   })
+})
+
+it('previews a portable Support Desk privately and preserves its no-Git guard on creation', async () => {
+  const dir = catalogueFolder()
+  const file = join(dir, 'support.desk.json')
+  writeFileSync(file, JSON.stringify({ ...supportTriage, version: 7, description: 'Imported support queue' }))
+  const ctx = await core(dir)
+  try {
+    const pickDesk = vi.fn(async () => file)
+    const host = { pickFolder: async () => undefined, openExternal: async () => {}, pickDesk }
+    const local = createApi(ctx, { ...host, local: true }).handlers
+    const linked = createApi(ctx, { ...host, local: false }).handlers
+    expect(() => linked['desks.importFile']!()).toThrow(NOT_FROM_A_DEVICE)
+    expect(pickDesk).not.toHaveBeenCalled()
+    const id = await local['desks.importFile']!()
+    expect(await local['desks.get']!(id)).toMatchObject({ id: supportTriage.id, version: 7, description: 'Imported support queue' })
+    expect(ctx.desks.list().find(desk => desk.id === supportTriage.id)?.version).toBe(1)
+    await expect(linked['desks.get']!(id)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    expect(ctx.projects.list()).toEqual([])
+    const input = (folder: string) => ({ deskId: id, orgId: ctx.orgs.active(), version: 7,
+      answers: { values: { folder, name: 'Imported Support' }, seats: { triage: { create: { name: 'Triage', runtime: 'fake', instructions: 'Triage the request.' } } }, power: {} } })
+    const plain = input(plainFolder())
+    expect(() => linked['desks.create']!(plain)).toThrow(NOT_FROM_A_DEVICE)
+    await expect(local['desks.create']!(input(repository()))).rejects.toThrow('Choose a support folder outside a Git repository.')
+    expect(ctx.projects.list()).toEqual([])
+    await expect(local['desks.create']!(plain)).resolves.toMatchObject({
+      project: { name: 'Imported Support', desk: { id: supportTriage.id, version: 7, descriptor: { description: 'Imported support queue' } } },
+      agents: [{ name: 'Triage', instructions: 'Triage the request.' }],
+    })
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('refuses oversized or repository-backed files before adding an import preview', async () => {
+  const dir = catalogueFolder()
+  const file = join(dir, 'invalid.desk.json')
+  const ctx = await core(dir)
+  try {
+    writeFileSync(file, Buffer.alloc(256 * 1024 + 1))
+    await expect(ctx.desks.importFile(file)).rejects.toThrow('256 KiB')
+    writeFileSync(file, JSON.stringify({ ...supportTriage, repository: 'https://github.com/PerkOS-xyz/PerkOS-Desk-Template', release: 'v1.0.0' }))
+    await expect(ctx.desks.importFile(file)).rejects.toThrow('standalone Desk')
+    expect(ctx.projects.list()).toEqual([])
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })

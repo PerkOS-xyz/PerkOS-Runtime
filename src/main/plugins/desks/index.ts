@@ -33,6 +33,7 @@ import type {} from '../../core/runtimes'
 import type {} from '../../core/log'
 import type {} from '../../core/db'
 import { DeskCatalogue } from './catalogue'
+import { isDeskImport, PortableDesks } from './portable'
 import { PluginActivations, type PluginExecutor } from '../tool-plugins/activation'
 import { resolveDeskPlugins } from '../tool-plugins/resolver'
 import { PluginReadiness, supportsUse } from '../tool-plugins/readiness'
@@ -75,6 +76,7 @@ export class Desks extends Service {
 
   private readonly fetcher: typeof fetch
   private readonly catalogue: DeskCatalogue
+  private readonly portable = new PortableDesks()
   private readonly activations: PluginActivations
   private readonly plugins: PluginReadiness | undefined
 
@@ -254,8 +256,13 @@ export class Desks extends Service {
   }
 
   chosenDesk(id: string, version?: number, refreshRelease = true): Desk | Promise<Desk> {
+    if (isDeskImport(id)) return this.portable.get(id)
     const desk = this.get(id, version)
     return desk.repository && typeof desk.release === 'string' ? this.catalogue.openRelease(desk, desk.repository, refreshRelease) : desk
+  }
+
+  importFile(path: string): Promise<string> {
+    return this.portable.import(path)
   }
 
   picker(): Promise<DeskPickerCatalogue> {
@@ -348,6 +355,7 @@ export class Desks extends Service {
   }
 
   private async prepareDesk(input: CreateDesk, firstTask?: DeskFirstTask): Promise<DeskPreparation> {
+    if (isDeskImport(input.deskId) && !input.atTheWindow) throw new Error('Open the Desk file in PerkOS on this computer.')
     const desk = await this.chosenDesk(input.deskId, undefined, false)
     const release = typeof desk.release === 'object' ? desk.release : undefined
     if ((input.version !== undefined && desk.version !== input.version) ||

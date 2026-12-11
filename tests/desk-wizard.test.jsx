@@ -233,6 +233,20 @@ describe('the wizard in the window', () => {
     expect(blank).toHaveBeenCalledOnce()
   })
 
+  it('opens a Desk preview only when the native file picker returns an import', async () => {
+    const picked = vi.fn()
+    const importFile = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Choose a Desk JSON file.')).mockResolvedValueOnce('local-preview')
+    window.perkos.desks.importFile = importFile
+    await act(async () => root.render(<DeskPicker onPick={picked} onBlank={() => {}} onClose={() => {}} />))
+    await click('Import Desk file')
+    expect(picked).not.toHaveBeenCalled()
+    await click('Import Desk file')
+    expect(container.querySelector('[role="alert"]').textContent).toBe('Choose a Desk JSON file.')
+    await click('Import Desk file')
+    expect(picked).toHaveBeenCalledExactlyOnceWith('local-preview')
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+  })
+
   it('checks the desk catalogue every ten seconds while the picker is open', async () => {
     const getCatalogue = vi.fn(async () => ({ desks: [] }))
     const advance = ms => act(async () => vi.advanceTimersByTimeAsync(ms))
