@@ -2311,6 +2311,8 @@ export interface NodeLoadSample extends NodeDiskReading {
   tempC?: number
   tempCriticalC?: number
   memoryFreePercent: number
+  /** Unallocated physical memory. The pressure percentage may use a different measure. */
+  memoryFreeBytes?: number
   /** Aggregate Electron CPU and working-set memory. Older peers report CPU as a share of all cores. */
   app?: { cpuPercent: number; memoryBytes: number; cpuUnit?: 'percentOfOneCore' }
   work: NodeWorkLoad

@@ -293,7 +293,7 @@ export class NodeLoadSampler extends Service {
         ...(swap?.usedPercent === undefined ? {} : { swapUsedPercent: swap.usedPercent }),
         ...this.temperature,
         ...this.disk,
-        memoryUsedBytes: total * (100 - memoryFreePercent) / 100, memoryFreePercent,
+        memoryUsedBytes: total * (100 - memoryFreePercent) / 100, memoryFreePercent, memoryFreeBytes: free,
         ...(options.appLoad === undefined ? {} : { app: options.appLoad(current.length) }),
         work: work?.load() ?? { agents: 0, checks: checkLine.running, reviews: 0, merges: 0, queued: 0 },
       }
