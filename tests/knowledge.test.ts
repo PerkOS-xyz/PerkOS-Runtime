@@ -848,11 +848,21 @@ describe('knowledge in an agent’s own chat', () => {
       }))
       const history = ctx.chats.history(bot.id)
       expect(history.at(-1)?.content).toBe(content)
+      expect(history.at(-1)).not.toHaveProperty('knowledgeReceipt')
+      expect(events.mock.calls.find(([event]) => event.type === 'turn/done' && event.turnId === turnId)?.[0].message)
+        .not.toHaveProperty('knowledgeReceipt')
+      expect(ctx.chats.knowledgeEvidence(bot.id, [turnId])).toEqual({
+        [turnId]: [{ kind: 'match', state: 'restricted' }],
+      })
       if (enabled) {
         expect(turns[0]?.restore('[EMAIL_1]')).toBe('[EMAIL_1]')
         expect(JSON.parse(readFileSync(join(dataDir, 'chats', bot.id + '.json'), 'utf8'))).toEqual([
           history[0],
-          { ...history[1], knowledgePolicy: expect.any(String), restoredKnowledge: true },
+          { ...history[1], knowledgePolicy: expect.any(String), restoredKnowledge: true,
+            knowledgeReceipt: { projectId: project.id, route: 'own-vendor', sources: [
+              { scopeId: 'global', id: note.id, kind: 'match', revision: expect.stringMatching(/^[a-f0-9]{64}$/) },
+            ] },
+          },
         ])
         const { entries } = await ctx.log.query()
         const journal = entries.filter(entry => entry.runId === turnId)
