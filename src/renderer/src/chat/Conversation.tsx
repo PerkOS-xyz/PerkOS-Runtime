@@ -2,6 +2,7 @@ import { type SparkyFailure, waitingForSparky } from '../../../shared/sparky-rec
 import { SparkyRecoveryAction, type SparkyRecoveryControls } from './SparkyRecovery'
 import { createContext, Fragment, type ReactNode, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { ArrowUp, AudioLines, ChevronDown, ChevronUp, Square, Volume2, VolumeX, X } from 'lucide-react'
+import type { KnowledgeEvidenceSource } from '../../../shared/knowledge-evidence'
 import type { ApprovalView, Bot, ChatMessage, ToolView } from '../../../shared/contract'
 import { type LivePhase, liveLine } from '../../../shared/live-talk'
 import { DictationControl } from './DictationButton'
@@ -127,7 +128,7 @@ function SavedRecoveryAction({ failure, requestId }: { failure: SparkyFailure; r
  * in. Used by an agent's own chat and by a project's chats. Where several
  * agents speak, each answer shows its author's face and name.
  */
-export function Conversation({ speaker, team, authorLabel, history, live, completed, notice, placeholder, draftKey, empty, lead, above, foot, dock, card, compact = false, messageBubbles = false, multilineComposer = false, startAtTop = false, searchable = false, liveTalk = false, showVoiceLabels = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer, sparkyRecovery }: {
+export function Conversation({ speaker, team, authorLabel, history, live, completed, notice, placeholder, draftKey, knowledgeChatId, empty, lead, above, foot, dock, card, compact = false, messageBubbles = false, multilineComposer = false, startAtTop = false, searchable = false, liveTalk = false, showVoiceLabels = false, onTalk, onSend, onSpokenSend, onStop, onAllowAll, onAnswer, sparkyRecovery }: {
   /** Who answers, or who answers first. */
   speaker: Bot
   /** Where several agents speak: who can, so each answer shows its author. */
@@ -141,6 +142,7 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
   notice: string | undefined
   placeholder: string
   draftKey?: string
+  knowledgeChatId?: string
   /** What shows before the first message. */
   empty: ReactNode
   /** What always opens the conversation, above its messages. */
@@ -252,6 +254,28 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
   const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
   const liveAuthor = authorOf(live?.botId)
   const waiting = useMemo(() => waitingForSparky(history), [history])
+  const evidenceIds = JSON.stringify(history.slice(firstVisible, endVisible).flatMap(message =>
+    message.role === 'assistant' && message.id !== undefined ? [message.id] : []))
+  const [evidence, setEvidence] = useState<{ chatId: string; sources: Record<string, KnowledgeEvidenceSource[]> }>()
+  useEffect(() => {
+    if (knowledgeChatId === undefined || window.perkos.chats?.knowledgeEvidence === undefined || evidenceIds === '[]') return
+    let active = true
+    let request = 0
+    const refresh = () => {
+      const next = ++request
+      setEvidence(previous => previous?.chatId !== knowledgeChatId ? undefined : {
+        chatId: knowledgeChatId, sources: Object.fromEntries(Object.keys(previous.sources).map(id => [id, []])),
+      })
+      void window.perkos.chats.knowledgeEvidence(knowledgeChatId, JSON.parse(evidenceIds) as string[]).then(sources => {
+        if (active && request === next) setEvidence({ chatId: knowledgeChatId, sources })
+      }, () => { if (active && request === next) setEvidence(undefined) })
+    }
+    refresh()
+    const stop = window.perkos.onEvent?.(event => {
+      if (event.type === 'knowledge' || event.type === 'knowledge/privacy') refresh()
+    })
+    return () => { active = false; stop?.() }
+  }, [knowledgeChatId, evidenceIds])
   const settled = useMemo(() => {
     const days = new Set<string>()
     const matched = new Set(matches)
@@ -278,6 +302,7 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
         </Fragment>
       )
       const author = authorOf(message.botId)
+      const sources = message.id !== undefined && evidence?.chatId === knowledgeChatId ? evidence?.sources[message.id] : undefined
       return (
         <Fragment key={message.id ?? `${message.at}-${index}`}>
           {dateDivider}
@@ -287,6 +312,11 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
               <span className="msg-author">{authorLabel?.(message) ?? author.name}{when !== undefined && <> · {timestamp}</>}</span>
               {message.tools !== undefined && <ToolTrail tools={message.tools} />}
               {card?.(message) ?? (message.content !== '' && <ReplyText text={message.content} bubble={messageBubbles} />)}
+              {sources !== undefined && <details className="stamp">
+                <summary>Knowledge sources</summary>
+                {sources.length === 0 ? <span role="status">Checking sources…</span> : <ul>{sources.map(({ title, state }, index) => <li key={index}>{state === 'restricted' ? 'Restricted source'
+                  : state === 'unavailable' ? 'Source unavailable' : state === 'changed' ? `${title} · Changed since this reply` : title}</li>)}</ul>}
+              </details>}
               {'privacyNotice' in message && typeof message.privacyNotice === 'string' && <span className="stamp">{message.privacyNotice}</span>}
               {message.sparkyFailure !== undefined && message.replyTo !== undefined && waiting.get(message.replyTo) === message
                 && <SavedRecoveryAction failure={message.sparkyFailure} requestId={message.replyTo} />}
@@ -296,7 +326,7 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
         </Fragment>
       )
     })
-  }, [history, speaker, team, authorLabel, compact, card, messageBubbles, matches, selectedIndex, firstVisible, endVisible, waiting])
+  }, [history, speaker, team, authorLabel, compact, card, messageBubbles, matches, selectedIndex, firstVisible, endVisible, waiting, knowledgeChatId, evidence])
 
   const searchInProgress = useRef(searching)
   searchInProgress.current = searching

@@ -65,9 +65,14 @@ function isReceipt(value: unknown): value is Receipt {
   return typeof runId === 'string' && runId.length > 0 &&
     (attempt === undefined || (Number.isSafeInteger(attempt) && attempt > 0)) &&
     (routeClass === undefined || ROUTES.includes(routeClass)) &&
-    Array.isArray(sources) && sources.length > 0 && sources.every(source =>
-      source && typeof source.scopeId === 'string' && typeof source.id === 'string' &&
-      typeof source.revision === 'string' && /^[a-f0-9]{64}$/.test(source.revision) && SOURCE_KINDS.includes(source.kind))
+    Array.isArray(sources) && sources.length > 0 && sources.every(isKnowledgeSource)
+}
+
+export function isKnowledgeSource(value: unknown): value is KnowledgeSource {
+  if (typeof value !== 'object' || value === null) return false
+  const { scopeId, id, revision, kind } = value as Partial<KnowledgeSource>
+  return typeof scopeId === 'string' && typeof id === 'string' &&
+    typeof revision === 'string' && /^[a-f0-9]{64}$/.test(revision) && kind !== undefined && SOURCE_KINDS.includes(kind)
 }
 
 function isReviewerReceipt(value: unknown): value is ReviewerReceipt {

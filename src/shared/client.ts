@@ -252,6 +252,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     },
     chats: {
       history: botId => call('chats.history', botId),
+      knowledgeEvidence: (chatId, ids) => call('chats.knowledgeEvidence', chatId, ids),
       send: (botId, text, messageId) => call('chats.send', botId, text, messageId),
       stop: botId => call('chats.stop', botId),
       clear: botId => call('chats.clear', botId),

@@ -2713,6 +2713,7 @@ export interface PerkosApi {
   }
   chats: {
     history(botId: string): Promise<ChatMessage[]>
+    knowledgeEvidence(chatId: string, ids: string[]): Promise<Record<string, import('./knowledge-evidence').KnowledgeEvidenceSource[]>>
     /**
      * @param messageId - the sender's id for the message; a message whose id the chat already has is not sent again.
      * @returns the turn id, or `duplicate` when the chat already had the message.
