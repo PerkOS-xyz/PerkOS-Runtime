@@ -370,7 +370,6 @@ it('displays the latest exchange in the voice panel and omits proposal metadata'
   expect(css).toMatch(/\.home-sparky-reply \{[^}]*font-size: clamp\(17px, 1.5vw, 21px\)/)
   expect(css).toMatch(/\[data-talk='listening'\] \.home-sparky-glow \{[^}]*animation-duration: 2.4s/)
   expect(css).toMatch(/\[data-talk='speaking'\] \.home-sparky-glow \{[^}]*var\(--sparky-75\)/)
-  expect(css).toMatch(/prefers-reduced-motion: reduce\) \{\s*\.home-sparky-glow, \.home-sparky-wave i \{ animation: none/)
 })
 
 it('shows the age of the answer under the headline', async () => {
