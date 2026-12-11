@@ -1,6 +1,8 @@
 import { COMMENT_ON_REVIEW, REVIEW_COMMENT_CHARS, REVIEW_COMMENT_LIMIT, reviewCommentRevision, type ReviewComment } from '../shared/review-comments'
 import { criterionEvidenceRevision, folderEvidenceFor, readReviewFeedbackAnchor, reviewFeedbackAnchorMatches, reviewFeedbackText, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../shared/review-feedback'
 import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
+import { LINKED_DESK_HANDOFF_PREFLIGHT } from '../shared/desk-handoff'
+import { verifyLinkedHandoff } from './plugins/desks/linked-handoff'
 import { sparkyChatId } from '../shared/chats'
 import { REVIEW_LIMIT } from '../shared/review-limit'
 import { MAX_PROOF_PATCH_BYTES } from './core/merge-check-computer'
@@ -13,6 +15,7 @@ import { checkTestOnMain } from './core/main-test'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW, type ReplacementReviewDecision } from '../shared/sparky-proposal'
 import type { UpdateRelease } from '../shared/contract'
+import type { KernelCloudTransferPreview } from '../shared/kernel-execution'
 import { readUpdateRelease } from '../shared/update-release'
 import { projectFile, projectFolder, taskFolder, taskFile, readDeliveryCopy, verifiedDeliveryCopy, protectedPath } from './core/task-files'
 import { FOLDER_CRITERION_EVIDENCE_LIMIT, FOLDER_CRITERION_LABEL_LIMIT, FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../shared/folder-delivery'
@@ -20,7 +23,8 @@ import { mediaSettings, readTaskMedia, saveMediaSettings } from './core/project-
 import { scopePath } from './core/task-scope'
 import type { DeskAction } from '../shared/sparky-status'
 import { deskFromProject } from '../shared/desk-export'
-import { answerFor, checkAnswers, serializeDeskForPublish } from '../shared/desks'
+import { DESK_SETUP_PROPOSAL_PREFIX } from '../shared/desk-wizard'
+import { answerFor, checkAnswers, MAX_PORTABLE_DESK_BYTES, serializeDeskForPublish, type DeskExportOptions, type DeskExportPreview } from '../shared/desks'
 import { canRetryOwnerMerge } from '../shared/merges'
 import { modelRouteClass } from '../shared/model-choice'
 import { businessScope, noteLabel, strictestLabel, type PrivacyNote } from '../shared/knowledge-privacy'
@@ -89,6 +93,7 @@ import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, initiatorText, sayable } from '../shared/initiator'
 import { plainFolderReason, type RouterStatus } from '../shared/routing'
 import { AT_THE_COMPUTER } from './plugins/desks'
+import { isDeskImport } from './plugins/desks/portable'
 import { isLinkedRequestId } from '../shared/linked-timeout'
 import { APPROVE_FOLDER_DELIVERY, folderDeliveryApprovalRevision, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryLabel, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewNoteReceipt, type ReviewSendBackReceipt } from '../shared/review'
 import { isPrivacyLabel } from '../shared/knowledge-privacy'
@@ -108,7 +113,9 @@ function sendBackRequestId(value: unknown): string | undefined {
 export interface ApiHost {
   /** True for this computer's own window; other devices cannot manage remote access. */
   saveAudit?(name: string, json: string): Promise<boolean>
+  openLendingAudit?(): Promise<unknown>
   saveDesk?(name: string, json: string): Promise<boolean>
+  pickDesk?(): Promise<string | undefined>
   /** Ask where to save this computer's crash report and save it there; false when the person cancels. */
   saveReport?(name: string, json: string): Promise<boolean>
   /** Ask where to save the filtered journal and stream it there. Returns false when canceled. */
@@ -118,6 +125,7 @@ export interface ApiHost {
   confirmPrivateKnowledge?(warning: string): Promise<boolean>
   confirmPrivateRecoveryIdentity?(): Promise<boolean>
   confirmUpdateRelease?(release: UpdateRelease, computers: string[]): Promise<boolean>
+  confirmCloudTransferPreview?(preview: KernelCloudTransferPreview): Promise<boolean>
   /** Send a system notice on the desktop host. */
   testNotice?(): void
   openWindow?(projectId: string): void
@@ -185,9 +193,14 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease',
-  'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
+  'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow',
+  'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview',
+  'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff',
+  'chats.knowledgeEvidence', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
+  'desks.importFile', 'desks.updateFromFile', 'projects.previewDeskExport', 'projects.saveDeskExport',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
+  'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile',
+  'tasks.createDeskHandoffFollowUp',
 ])
 
 /**
@@ -448,7 +461,9 @@ function projectSettings(project: Project) {
   }
 }
 
-export const WORK_CALLS: ReadonlySet<string> = new Set(['work.next', 'work.handIn', 'work.release', 'sparky.chat', 'sparky.confirm'])
+export const WORK_CALLS: ReadonlySet<string> = new Set([
+  'work.next', 'work.handIn', 'work.release', 'work.handoffNext', 'work.handoffRespond', 'sparky.chat', 'sparky.confirm',
+])
 export const WORK_PERMISSION = 'Turn on May work on tasks for this device under Devices in Settings.'
 const workClaims = new WeakMap<WorkOrders, Map<string, string>>()
 
@@ -504,7 +519,23 @@ function sessionWork(ctx: Context, host: ApiHost): Record<string, Handler> {
     if (!finish(orders, taken.id, message)) throw new Error('Take a work order first.')
     claims.delete(taken.id)
   }
+  const handoffSession = () => {
+    const session = workDevice(host)
+    const projectId = host.workProjectId
+    if (host.mcp !== true || projectId === undefined) throw new Error('Use the Task worker invitation for this Desk project.')
+    return { session, projectId, handoffs: ctx.get('desks')?.handoffs }
+  }
   return {
+    'work.handoffNext': () => {
+      const { handoffs, projectId, session } = handoffSession()
+      return handoffs?.nextForSession(projectId, session) ?? null
+    },
+    'work.handoffRespond': (taskId, runId, requestId, followUpTaskId, decision) => {
+      const { handoffs, projectId, session } = handoffSession()
+      if (!handoffs || (decision !== 'acknowledged' && decision !== 'declined')) throw new Error('Choose a handoff response.')
+      return handoffs.respond(projectId, text(taskId, 'task'), session, text(runId, 'attempt'), text(requestId, 'handoff'),
+        text(followUpTaskId, 'follow-up task'), decision)
+    },
     'work.next': () => {
       const { deviceId, orders, bots, claims, taken } = available()
       const bot = taken ?? bots.find(each => {
@@ -1088,6 +1119,24 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     if (project === undefined) throw new Error('That project no longer exists.')
     return project
   }
+  const deskExport = (id: unknown, options?: DeskExportOptions) => {
+    const project = projectForAction(id)
+    const origin = ctx.desks.forProject(project.desk)
+    const desk = deskFromProject({ project, origin, agents: ctx.bots.list(), options })
+    const json = JSON.stringify(JSON.parse(serializeDeskForPublish(desk)), null, 2)
+    return { desk, json }
+  }
+  const previewDeskExport = (id: unknown, value: unknown): DeskExportPreview => {
+    if (!windowCaller || !host.saveDesk) throw new Error(NOT_FROM_A_DEVICE)
+    const includeInstructions = field(value, 'includeInstructions')
+    const asUpdate = field(value, 'asUpdate')
+    if ((includeInstructions !== undefined && typeof includeInstructions !== 'boolean')
+      || (asUpdate !== undefined && typeof asUpdate !== 'boolean')) throw new Error('Choose valid Desk export options.')
+    const { desk, json } = deskExport(id, { includeInstructions, asUpdate })
+    if (Buffer.byteLength(json) > MAX_PORTABLE_DESK_BYTES) throw new Error('Choose a Desk file under 256 KiB for sharing.')
+    const name = desk.id + (asUpdate === true ? '-v' + desk.version : '') + '.desk.json'
+    return { name, json, sha256: createHash('sha256').update(json).digest('hex') }
+  }
   const setProjectFolder = (id: string, folder: string): Project => {
     const firstFolder = ctx.projects.project(id)?.folder === undefined
     const updated = ctx.projects.setFolder(id, folder)
@@ -1121,10 +1170,25 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     )
   }
 
-  const createTask = async (value: unknown, waitNote?: string) => {
+  const createTask = async (value: unknown, waitNote?: string, requestId?: string) => {
     const projectId = text(field(value, 'projectId'), 'project')
     const draft = { projectId, name: text(field(value, 'name'), 'name'), ...taskPatch(value, coordinate),
       ...(waitNote === undefined ? {} : { waitNote: waitNote.slice(0, 40_000) }) }
+    let receipt: { taskId: string; fingerprint: string } | undefined
+    if (requestId !== undefined) {
+      const actor = host.local ? ['window'] : host.peer !== undefined ? ['peer', host.peer]
+        : host.deviceId === undefined ? undefined : ['device', host.deviceId]
+      if (actor === undefined || !visibleToCaller(projectId)) throw new Error('A permitted task creation session is required.')
+      receipt = {
+        taskId: createHash('sha256').update(JSON.stringify(['task-create', ctx.nodes.self().id, actor, projectId, requestId])).digest('hex').slice(0, 32),
+        fingerprint: createHash('sha256').update(JSON.stringify(draft)).digest('hex'),
+      }
+      const replay = ctx.projects.taskForCreationRequest(projectId, receipt)
+      if (replay !== undefined) return taskWithWarning(replay)
+      if (host.mcp === true && !draft.agentId && !draft.ownerNode && ctx.projects.project(projectId)?.router?.moves !== true) {
+        throw new Error('Choose a computer or an agent. This project has no router that moves tasks.')
+      }
+    }
     if (coordinate && draft.files === undefined) {
       const folder = ctx.projects.project(projectId)?.folder
       if (folder !== undefined) {
@@ -1135,7 +1199,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     if (draft.ownerNode !== undefined || draft.agentId) {
       await ctx.projects.checkTaskComputer(projectId, draft.ownerNode ?? ctx.nodes.self().id)
     }
-    return withAssigneeStatus(projectId, draft.agentId, draft.ownerNode, status => taskWithWarning(ctx.projects.createTask(draft, by, undefined, status)))
+    return withAssigneeStatus(projectId, draft.agentId, draft.ownerNode, status => taskWithWarning(ctx.projects.createTask(draft, by, receipt, status)))
   }
   const invokeProposal = (...call: CheckedAction['call']): unknown => {
     const [method, ...args] = call
@@ -1264,6 +1328,14 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       throw new Error('Only a stopped-task fix can run automatically.')
     },
   } : undefined
+  const deskAnswers = (value: unknown) => {
+    const version = field(value, 'version')
+    const selected = field(value, 'release')
+    const release = selected === undefined ? undefined : { tag: text(field(selected, 'tag'), 'release tag'), commit: text(field(selected, 'commit'), 'release commit') }
+    return { deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined,
+      ...(release === undefined ? {} : { release }), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'),
+      firstTask: field(value, 'firstTask'), atTheWindow: windowCaller }
+  }
   const handlers: Record<string, Handler> = {
     ...sessionWork(ctx, host),
     'notices.test': () => {
@@ -1343,6 +1415,18 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'orgs.setActive': id => ctx.orgs.setActive(text(id, 'business')),
     'desks.list': async () => (await ctx.desks.picker()).desks,
     'desks.picker': () => ctx.desks.picker(),
+    'desks.reusableProfiles': id => {
+      requireWindowSetting()
+      return ctx.desks.reusableProfiles(text(id, 'project'))
+    },
+    'desks.profilePreview': (id, seatId, agentId) => {
+      requireWindowSetting()
+      return ctx.desks.profilePreview(text(id, 'project'), text(seatId, 'seat'), text(agentId, 'agent'))
+    },
+    'desks.assignProfile': (id, seatId, agentId, revision) => {
+      requireWindowSetting()
+      return ctx.desks.assignProfile(text(id, 'project'), text(seatId, 'seat'), text(agentId, 'agent'), text(revision, 'permission preview'))
+    },
     'desks.pluginReviews': (id, lock, action) => {
       if (!host.local && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_AT_THE_WINDOW)
       const projectId = text(id, 'project')
@@ -1358,19 +1442,36 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         : { kind, id: plugin, token: text(token, 'plugin review') })
     },
     // Keep the descriptor as an object on the wire for existing clients.
-    'desks.get': async (id, version) => JSON.parse(serializeDeskForPublish(await ctx.desks.chosenDesk(text(id, 'desk'), typeof version === 'number' ? version : undefined))),
+    'desks.get': async (id, version) => {
+      const deskId = text(id, 'desk')
+      if (isDeskImport(deskId) && (!host.local || host.peer !== undefined)) throw new Error(NOT_FROM_A_DEVICE)
+      return JSON.parse(serializeDeskForPublish(await ctx.desks.chosenDesk(deskId, typeof version === 'number' ? version : undefined)))
+    },
+    'desks.importFile': async () => {
+      if (!host.local || !host.pickDesk) throw new Error(NOT_FROM_A_DEVICE)
+      const path = await host.pickDesk()
+      if (path !== undefined) return ctx.desks.importFile(path)
+    },
+    'desks.updateFromFile': (id, preview, approved) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      if (approved !== undefined && (typeof approved !== 'number' || !Number.isSafeInteger(approved) || approved < 1)) {
+        throw new Error('Review the Desk update before applying it.')
+      }
+      return ctx.desks.updateFromFile(projectForAction(id).id, text(preview, 'Desk preview'), approved)
+    },
     'desks.pickFolder': async () => {
       const folder = await host.pickFolder(undefined)
       return folder === undefined ? undefined : ctx.desks.look(folder)
     },
     'desks.look': path => ctx.desks.look(text(path, 'folder')),
+    'desks.activationSummary': () => {
+      requireWindowSetting()
+      return ctx.desks.activationSummary()
+    },
     // Only at this computer's own window are who merges, merging after approval and stuck work the person's to choose.
     'desks.create': value => {
-      const version = field(value, 'version')
-      const selected = field(value, 'release')
-      const release = selected === undefined ? undefined : { tag: text(field(selected, 'tag'), 'release tag'), commit: text(field(selected, 'commit'), 'release commit') }
-      const input = { deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined,
-        ...(release === undefined ? {} : { release }), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local && host.peer === undefined }
+      const input = deskAnswers(value)
+      if (isDeskImport(input.deskId) && !input.atTheWindow) throw new Error(NOT_FROM_A_DEVICE)
       if (confirmLinkReach === undefined) return ctx.desks.create(input)
       return Promise.resolve(ctx.desks.chosenDesk(input.deskId, undefined, false)).then(desk => {
         const pinnedRelease = typeof desk.release === 'object' ? desk.release : undefined
@@ -1406,11 +1507,15 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     },
     'projects.exportDesk': async id => {
       if (!host.local || !host.saveDesk) throw new Error(NOT_FROM_A_DEVICE)
-      const project = projectForAction(id)
-      const origin = ctx.desks.forProject(project.desk)
-      const desk = deskFromProject({ project, ...(origin === undefined ? {} : { origin }), agents: ctx.bots.list() })
-      const json = JSON.stringify(JSON.parse(serializeDeskForPublish(desk)), null, 2)
+      const { desk, json } = deskExport(id)
       return host.saveDesk(desk.id + '.desk.json', json)
+    },
+    'projects.previewDeskExport': previewDeskExport,
+    'projects.saveDeskExport': async (id, value, digest) => {
+      if (!windowCaller || !host.saveDesk) throw new Error(NOT_FROM_A_DEVICE)
+      const preview = previewDeskExport(id, value)
+      if (digest !== preview.sha256) throw new Error('The Desk changed after preview. Refresh the preview before saving.')
+      return host.saveDesk(preview.name, preview.json)
     },
     'listeners.list': id => ctx.listeners.list(text(id, 'project')),
     'listeners.save': (id, value) => {
@@ -1612,6 +1717,30 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'projects.setReview': (...args) => {
       requireWindowSetting()
       return projectActions['projects.setReview'](...args)
+    },
+    'kernelExecution.view': id => {
+      requireWindowSetting()
+      return ctx.get('kernelExecution')?.view(text(id, 'project')) ?? { available: false, runs: [], admissions: [] }
+    },
+    'kernelExecution.previewCloudTransfer': id => {
+      requireWindowSetting()
+      if (!ctx.get('kernelExecution')) throw new Error('Configure Kernel before previewing a Cloud transfer.')
+      return ctx.kernelExecution.previewCloudTransfer(text(id, 'project'))
+    },
+    'kernelExecution.confirmCloudTransferPreview': (id, revision) => {
+      requireWindowSetting()
+      if (!host.confirmCloudTransferPreview || !ctx.get('kernelExecution')) throw new Error('Confirm the Cloud preview from the desktop window.')
+      return ctx.kernelExecution.confirmCloudTransferPreview(text(id, 'project'), text(revision, 'preview revision'), host.confirmCloudTransferPreview)
+    },
+    'kernelExecution.start': (id, taskId, revision) => {
+      requireWindowSetting()
+      if (typeof revision !== 'number' || !ctx.get('kernelExecution')) throw new Error('Configure Kernel before starting a run.')
+      return ctx.kernelExecution.start(text(id, 'project'), text(taskId, 'Kernel task'), revision)
+    },
+    'kernelExecution.follow': (id, runId, replay) => {
+      requireWindowSetting()
+      if (!ctx.get('kernelExecution')) throw new Error('Configure Kernel before following a run.')
+      ctx.kernelExecution.follow(text(id, 'project'), text(runId, 'Kernel run'), replay === true)
     },
     'projects.getSettings': id => projectSettings(projectForAction(id)),
     'projects.changeSetting': (id, change) => {
@@ -1839,6 +1968,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       }
     },
     'tasks.create': value => createTask(value),
+    'tasks.createOnce': (value, requestId) => {
+      if (typeof requestId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(requestId)) {
+        throw new Error('Enter a task creation request ID with 1–128 letters, digits, dots, underscores or hyphens.')
+      }
+      return createTask(value, undefined, requestId)
+    },
     'tasks.confirmSplit': (id, attemptId, revision) => {
       if (!host.local || agent || coordinate || viewOnly || host.peer !== undefined) throw new Error(NOT_FROM_A_DEVICE)
       return ctx.projects.confirmTaskSplit(text(id, 'task'), text(attemptId, 'planning attempt'), text(revision, 'planning revision'), by)
@@ -1980,6 +2115,50 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'tasks.note': (id, note, restart) => {
       const from = startsBy()
       return onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), from, restart === true))
+    },
+    'tasks.deskHandoffs': (project, id) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      return ctx.get('desks')?.handoffs?.view(text(project, 'project'), text(id, 'task'))
+    },
+    'tasks.offerDeskHandoff': (project, id, draft) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      const handoffs = ctx.get('desks')?.handoffs
+      if (handoffs === undefined) throw new Error('This Runtime cannot record Desk handoffs.')
+      return handoffs.offer(text(project, 'project'), text(id, 'task'), draft)
+    },
+    'tasks.decideDeskHandoff': (project, id, requestId, decision) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      if (decision !== 'accepted' && decision !== 'refused' && decision !== 'cancelled') throw new Error('Choose a handoff decision.')
+      const handoffs = ctx.get('desks')?.handoffs
+      if (handoffs === undefined) throw new Error('This Runtime cannot record Desk handoffs.')
+      return handoffs.decide(text(project, 'project'), text(id, 'task'), text(requestId, 'request'), decision)
+    },
+    'tasks.createDeskHandoffFollowUp': (project, id, requestId) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      const handoffs = ctx.get('desks')?.handoffs
+      if (handoffs === undefined) throw new Error('This Runtime cannot record Desk handoffs.')
+      return handoffs.createFollowUp(text(project, 'project'), text(id, 'task'), text(requestId, 'request'))
+    },
+    'tasks.askDeskHandoffRecipient': (project, id, requestId) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      const handoffs = ctx.get('desks')?.handoffs
+      if (handoffs === undefined) throw new Error('This Runtime cannot ask a Desk handoff recipient.')
+      return handoffs.askRecipient(text(project, 'project'), text(id, 'task'), text(requestId, 'request'))
+    },
+    'tasks.previewLinkedDeskHandoff': (projectId, taskId, runId, nodeId, seatId, agentId) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      const handoffs = ctx.get('desks')?.handoffs
+      if (handoffs === undefined) throw new Error('This Runtime cannot verify a linked Desk recipient.')
+      return handoffs.previewLinkedRecipient(text(projectId, 'project'), text(taskId, 'task'), text(runId, 'attempt'),
+        text(nodeId, 'computer'), text(seatId, 'seat'), text(agentId, 'agent'))
+    },
+    [LINKED_DESK_HANDOFF_PREFLIGHT]: (project, claim) => {
+      const peer = host.peer
+      const grant = peer && linkGrants.get(ctx.root)?.(peer)
+      if (!desktopPeer || !peer || !grant || !linkCall(ctx, grant, LINKED_DESK_HANDOFF_PREFLIGHT, [project, claim]).allowed) {
+        throw new Error(NOT_FROM_A_DEVICE)
+      }
+      return verifyLinkedHandoff(ctx, text(project, 'project'), peer, claim)
     },
     'tasks.sendBack': (id, note, request) => sendBack(id, note, startsBy(),
       host.peer === undefined ? sendBackRequestId(request) : undefined,
@@ -2225,7 +2404,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         }
         const before = lookup()
         // Silent: unreadable or changed artifacts cannot be linked as evidence.
-      const label = await verifiedReviewArtifact(ctx, before.task, artifact).catch(() => undefined)
+        const label = await verifiedReviewArtifact(ctx, before.task, artifact).catch(() => undefined)
         const { task, attempt, from } = lookup()
         if (!label || task.worktree !== before.task.worktree
           || !isDeepStrictEqual(artifactProof(task, artifact), artifactProof(before.task, artifact))) {
@@ -2306,6 +2485,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'tasks.writeFile': (id, path, hash, contents) => onOwner(id, 'tasks.writeFile', [path, hash, contents], taskId => ctx.work.saveTaskFile(taskId, path, hash, contents, by)),
     'tasks.runFreshChecks': id => onOwner(id, 'tasks.runFreshChecks', [], taskId => ctx.work.runFreshChecks(taskId, by)),
     'tasks.finishEditing': id => onOwner(id, 'tasks.finishEditing', [], taskId => ctx.work.finishTaskEditing(taskId)),
+    'tasks.knowledgeEvidence': (projectId, taskId) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      return ctx.get('knowledge')?.dispatchSources(text(projectId, 'project'), text(taskId, 'task'))
+    },
     [TASK_RUN_EVIDENCE]: (projectId, taskId) => taskRunEvidence(ctx, text(projectId, 'project'), text(taskId, 'task')),
     [MAIN_TEST_CALL]: (projectId, file) => {
       if (behind?.for.kind !== 'sparky') throw new Error(NOT_FOR_AN_AGENT)
@@ -2427,11 +2610,16 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (proposalWindow === undefined) throw new Error('Retry the project in the PerkOS Runtime window.')
       return ctx.sparkyDesk.retryHomeProject(text(proposalId, 'proposal'), text(projectId, 'project'))
     },
+    'home.stageDeskConfirmation': value => {
+      if (proposalWindow === undefined) throw new Error('Review the desk in the PerkOS Runtime window.')
+      return ctx.sparkyDesk.stageDeskConfirmation(deskAnswers(value))
+    },
     'home.decideProposal': (proposalId, accept, via) => {
       if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
       if (typeof accept !== 'boolean' || (via !== 'button' && via !== 'voice')) throw new Error('Choose Do it or Cancel.')
-      return ctx.sparkyDesk.decideHomeProposal(text(proposalId, 'proposal'), accept, via, by,
-        invokeProposal)
+      const id = text(proposalId, 'proposal')
+      if (id.startsWith(DESK_SETUP_PROPOSAL_PREFIX) && proposalWindow === undefined) throw new Error('Confirm the desk in the PerkOS Runtime window.')
+      return ctx.sparkyDesk.decideHomeProposal(id, accept, via, by, invokeProposal)
     },
     'home.summary': () => ctx.home.summary(),
     'home.workload': async projectId => {
@@ -2477,6 +2665,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'connections.disconnect': providerId => {
       onThisComputer()
       return ctx.connections.disconnect(text(providerId, 'provider'))
+    },
+    'chats.knowledgeEvidence': (chatId, ids) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      return ctx.chats.knowledgeEvidence(text(chatId, 'chat'), Array.isArray(ids) ? ids.filter(id => typeof id === 'string') : [])
     },
     'chats.history': botId => {
       const id = text(botId, 'agent')
@@ -3242,13 +3434,19 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return ctx.knowledge.lendingNotes()
     },
     'remote.lendingAudit': id => {
-      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      if (!host.local || host.peer !== undefined) throw new Error(NOT_FROM_A_DEVICE)
       return remoteOf(host).lending.auditTrail(text(id, 'lending grant'))
     },
     'remote.exportLendingAudit': id => {
-      if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
+      if (!host.local || host.peer !== undefined || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
       const trail = remoteOf(host).lending.auditTrail(text(id, 'lending grant'))
       return host.saveAudit('lending-audit.json', JSON.stringify(trail, null, 2))
+    },
+    'remote.reconcileLendingAudit': async id => {
+      if (!host.local || host.peer !== undefined || !host.openLendingAudit) throw new Error(NOT_FROM_A_DEVICE)
+      const grantId = text(id, 'lending grant')
+      const copy = await host.openLendingAudit()
+      return copy === undefined ? null : remoteOf(host).lending.reconcileAudit(grantId, copy)
     },
     'remote.saveLendingSeat': (id, draft) => remoteOf(host).lendingSeats.save(id, draft),
     'remote.inviteForLending': (address, offer) => remoteOf(host).inviteForLending(text(address, 'address'), offer),

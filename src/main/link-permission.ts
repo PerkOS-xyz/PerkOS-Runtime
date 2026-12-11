@@ -3,6 +3,7 @@ import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../shared/
 import type { Context } from '@deepseek-ai/cordis'
 import type { ComputerVersion } from '../shared/contract'
 import { LINK_ACTIONS, type CoreEvent, type ChatMessage, type InboxProposal, type KnowledgeScope, type HomeSummary, type Bot, type LinkShare, type WorkState, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
+import { LINKED_DESK_HANDOFF_PREFLIGHT } from '../shared/desk-handoff'
 import { projectChatId, sparkyChatId, sparkyChatProject } from '../shared/chats'
 import { PERSON_APPROVALS, VIEW_CALLS } from './api'
 import { scopeProject } from './core/board'
@@ -17,7 +18,7 @@ import { COMMENT_ON_REVIEW } from '../shared/review-comments'
 
 const [see, assign, talk, approve, agents, settings] = LINK_ACTIONS
 const groups: ReadonlyArray<readonly [LinkAction, string]> = [
-  [assign, `tasks.create tasks.update tasks.remove tasks.start tasks.stop tasks.resolve tasks.moveWaitingBuild
+  [assign, `tasks.create tasks.createOnce tasks.update tasks.remove tasks.start tasks.stop tasks.resolve tasks.moveWaitingBuild
     coordination.done coordination.act router.handover plans.draft plans.update plans.discard`],
   [talk, `tasks.note chats.send chats.stop chats.clear projects.chat.send projects.chat.stop projects.chat.clear
     projects.sparky.send projects.sparky.stop projects.sparky.clear home.send nodes.send nodes.cancel`],
@@ -252,8 +253,18 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
     ?? (VIEW_CALLS.has(method) || unscoped.has(method) || syncReads.has(method) ? see : settings)
   const may = (each: LinkAction) => permission.may.includes(each)
   const allow = (allowed: boolean, filter?: CallRule['filter']): CallRule => ({ action, allowed, filter })
+  if (method === LINKED_DESK_HANDOFF_PREFLIGHT) {
+    const [projectId, claim] = args
+    const agentId = field(claim, 'agentId')
+    return { action: 'verify this Desk recipient', allowed: ended === undefined && may(see) && may(assign) && may(talk)
+      && typeof projectId === 'string' && typeof agentId === 'string' && !localOnly(ctx, projectId)
+      && includesId(permission.projects, projectId) && includesId(permission.agents, agentId)
+      && (permission.taskLimit === undefined || permission.completed < permission.taskLimit) }
+  }
   if (method === 'oplog.apply') return allow(ended === undefined && allowsOplogPush(ctx, permission, args[0]))
   if (ended !== undefined || !may(action)) return allow(false)
+  // A receipt replay returns the existing task, which may include work added since creation.
+  if (method === 'tasks.createOnce' && !may(see)) return { action: see, allowed: false }
   if (localOnly(ctx, callProject(ctx, method, args))) return allow(false)
   if (method.startsWith('chats.') && typeof args[0] === 'string' && localChat(ctx, args[0])) return allow(false)
   if (method === 'chats.answer') {
@@ -314,8 +325,8 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
   }
   if (unscoped.has(method)) return allow(true)
   if (!(VIEW_CALLS.has(method) || byMethod.has(method) || PERSON_APPROVALS.has(method))) return allow(false)
-  if (method === 'tasks.create' || method === 'tasks.update') {
-    const status = field(method === 'tasks.create' ? first : second, 'status')
+  if (method === 'tasks.create' || method === 'tasks.createOnce' || method === 'tasks.update') {
+    const status = field(method === 'tasks.update' ? second : first, 'status')
     if ((status === 'Done' || status === 'Review') && !may(approve)) return { action: approve, allowed: false }
   }
   if (method === 'plans.approve' && !may(assign)) return { action: assign, allowed: false }
@@ -354,10 +365,15 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
       return { ...snapshot, tasks: visible(snapshot.tasks) }
     })
   }
-  if (method === 'tasks.create') {
+  if (method === 'tasks.create' || method === 'tasks.createOnce') {
     const assigned = field(first, 'agentId')
-    return allow(includesId(permission.projects, field(first, 'projectId'))
-      && (assigned === undefined ? permission.agents === 'all' || field(first, 'ownerNode') === undefined : includesId(permission.agents, assigned)))
+    const allowed = includesId(permission.projects, field(first, 'projectId'))
+      && (assigned === undefined ? permission.agents === 'all' || field(first, 'ownerNode') === undefined : includesId(permission.agents, assigned))
+    return allow(allowed, method === 'tasks.createOnce' ? result => {
+      const task = result as Task
+      if (!taskInPermission(permission, task)) throw new Error('That task is unavailable on this link.')
+      return task
+    } : undefined)
   }
   if (method === 'tasks.update' || TASK_CALLS.has(method)) {
     const project = method === 'tasks.update' ? third : method === TASK_RUN_EVIDENCE ? first : undefined
@@ -400,7 +416,7 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
 }
 
 function callProject(ctx: Context, method: string, [first, , third]: unknown[]): unknown {
-  if (method === 'tasks.create') return field(first, 'projectId')
+  if (method === 'tasks.create' || method === 'tasks.createOnce') return field(first, 'projectId')
   if (method === 'projects.adopt') return field(first, 'id')
   if (method.startsWith('oplog.') || method.startsWith('knowledge.')) return typeof first === 'string' ? scopeProject(first) : undefined
   if (method === 'tasks.update' && localOnly(ctx, third)) return third
