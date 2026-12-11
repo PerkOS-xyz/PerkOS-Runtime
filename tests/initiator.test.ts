@@ -18,9 +18,9 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { RemoteAccess } from '../src/main/remote'
 import { captureDeliveryFiles } from '../src/main/core/task-files'
-import { FOLDER_DELIVERY_FILE } from '../src/shared/folder-delivery'
+import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../src/shared/folder-delivery'
 import { linkGrants } from '../src/main/link-permission'
-import { SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../src/shared/review-feedback'
+import { criterionEvidenceRevision, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../src/shared/review-feedback'
 import { reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -767,6 +767,66 @@ it('links feedback to the exact text of the chosen acceptance criterion', async 
   expect(ctx.projects.task(task.id)?.notes).toEqual([expect.objectContaining({ reviewAnchor: anchor, reviewRevision: revision })])
   expect(ctx.projects.task(task.id)?.feedback).toContain('Include tax')
   await inReview(task)
+})
+
+it('records criterion evidence on the authorized owner and rejects stale delivery references', async () => {
+  const owner = ctx.nodes.self()
+  const source = { id: 'node-studio', name: 'Laptop' }
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: cook.id, acceptance: 'Show totals\nInclude tax' })
+  const folder = mkdirSync(join(dataDir, 'criterion-source'), { recursive: true })!
+  writeFileSync(join(folder, 'menu.txt'), 'Totals with tax')
+  const runId = 'criterion-evidence-1'
+  const captured = await captureDeliveryFiles(folder, ['menu.txt'], new AbortController().signal, { dataDir, taskId: task.id, runId })
+  const original = { ...captured, runId, attempt: 1, copiedOn: owner.id }
+  const seen = ctx.projects.record(task.id, {
+    status: 'Review', attempt: { runId, attemptId: task.id + ':1', runNumber: 1, agentId: cook.id }, folderDeliveries: [original],
+  })
+  const revision = criterionEvidenceRevision(seen)!
+  const criterion = { kind: 'criterion', line: 2, text: 'Include tax' }
+  const artifact = { kind: 'file', runId, attempt: 1, path: 'menu.txt', sha256: captured.files[0]!.sha256 }
+  const self = vi.spyOn(ctx.nodes, 'self').mockReturnValue(source)
+  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...owner, state: 'online', url: 'http://studio.test', linkedAt: 0, queued: [] }])
+  let permission: LinkPermission = {
+    agents: [cook.id], projects: [project.id], may: ['see state'], givenAt: 0, givenBy: owner.id, completed: 0,
+  }
+  linkGrants.set(ctx.root, () => permission)
+  const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args, asking) => {
+    expect(nodeId).toBe(owner.id)
+    self.mockReturnValue(owner)
+    try { return await call({ ...studio, asking }, method, ...args) }
+    finally { self.mockReturnValue(source) }
+  })
+  const link = (evidence = artifact, chosen = criterion) => call(windowHost, LINK_FOLDER_CRITERION_EVIDENCE, task.id, revision, chosen, evidence)
+  try {
+    await expect(link()).rejects.toThrow('may not link')
+    permission = { ...permission, may: ['see state', 'approve and merge'] }
+    await expect(link({ ...artifact, path: '../outside.txt' })).rejects.toThrow('Choose an acceptance criterion')
+    await expect(link(artifact, { ...criterion, text: 'Include tips' })).rejects.toThrow('This review changed')
+    writeFileSync(join(folder, 'menu.txt'), 'Changed in the working folder')
+    await expect(link()).resolves.toMatchObject({ status: 'Review', folderCriterionEvidence: [{
+      runId, links: [{ line: 2, criterion: 'Include tax', path: 'menu.txt', sha256: artifact.sha256 }],
+    }] })
+    await expect(link()).rejects.toThrow('This review changed')
+    const journal = await ctx.log.query({ eventPrefix: 'task.criterion_evidence', taskId: task.id })
+    expect(journal.entries).toEqual([expect.objectContaining({ by: 'computer:node-studio/person:window',
+      data: { runId, criterionLine: 2 } })])
+    const recorded = ctx.projects.task(task.id)!
+    const recordedRevision = criterionEvidenceRevision(recorded)!
+    self.mockReturnValue(owner)
+    const nextRun = 'criterion-evidence-2'
+    ctx.projects.record(task.id, { attempt: { runId: nextRun, attemptId: task.id + ':2', runNumber: 2, agentId: cook.id },
+      folderDeliveries: [...recorded.folderDeliveries!, { ...original, runId: nextRun, attempt: 2 }] })
+    self.mockReturnValue(source)
+    await expect(call(windowHost, LINK_FOLDER_CRITERION_EVIDENCE, task.id, recordedRevision, criterion, artifact)).rejects.toThrow('This review changed')
+    expect(ctx.projects.task(task.id)?.folderCriterionEvidence).toEqual([{ runId, links: [expect.objectContaining({ line: 2 })] }])
+  } finally {
+    forward.mockRestore()
+    list.mockRestore()
+    self.mockRestore()
+    linkGrants.delete(ctx.root)
+  }
 })
 
 it('journals the applied high effort beside the runtime-reported model', async () => {

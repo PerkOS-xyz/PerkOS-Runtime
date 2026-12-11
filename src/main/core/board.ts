@@ -23,7 +23,7 @@ import type { ConflictView } from './oplog'
 import { MAX_VALUE, readTaskOwnership, TASK_OWNERSHIP } from './oplog'
 import type { BlockedProof, DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskRepair, TaskStatus } from '../../shared/contract'
 import type { TaskPlanBrief, TaskPlanning, TaskReviewApproval } from '../../shared/contract'
-import { FOLDER_DELIVERY_BYTES, FOLDER_DELIVERY_FILES, FOLDER_DELIVERY_HISTORY, isDeliveryPath, type FolderDelivery } from '../../shared/folder-delivery'
+import { FOLDER_CRITERION_EVIDENCE_LIMIT, FOLDER_CRITERION_LABEL_LIMIT, FOLDER_DELIVERY_BYTES, FOLDER_DELIVERY_FILES, FOLDER_DELIVERY_HISTORY, isDeliveryPath, type FolderCriterionEvidence, type FolderDelivery, type FolderDeliveryEvidence } from '../../shared/folder-delivery'
 import { SUPPORT_DELIVERY_HISTORY, SUPPORT_DELIVERY_LIMIT, type SupportDelivery } from '../../shared/support'
 
 export function readMergeTurnOverruns(value: unknown): Task['mergeTurnOverruns'] {
@@ -179,6 +179,25 @@ function readSupportDeliveries(value: unknown): SupportDelivery[] | undefined {
   return deliveries
 }
 
+function readFolderCriterionEvidence(value: unknown, files: FolderDelivery['files']): FolderCriterionEvidence[] {
+  if (!Array.isArray(value) || value.length > FOLDER_CRITERION_EVIDENCE_LIMIT) return []
+  const evidence: FolderCriterionEvidence[] = []
+  const lines = new Set<number>()
+  for (const item of value) {
+    const line = field(item, 'line')
+    const criterion = boundedText(field(item, 'criterion'), FOLDER_CRITERION_LABEL_LIMIT)
+    const criterionHash = field(item, 'criterionHash')
+    const path = field(item, 'path')
+    const sha256 = field(item, 'sha256')
+    if (typeof line !== 'number' || !Number.isSafeInteger(line) || line <= 0 || lines.has(line) || criterion === undefined
+      || typeof criterionHash !== 'string' || !/^[a-f0-9]{64}$/.test(criterionHash) || !isDeliveryPath(path)
+      || typeof sha256 !== 'string' || !files.some(file => file.stored && file.path === path && file.sha256 === sha256)) continue
+    lines.add(line)
+    evidence.push({ line, criterion, criterionHash, path, sha256 })
+  }
+  return evidence
+}
+
 function readFolderDeliveries(value: unknown): FolderDelivery[] | undefined {
   if (!Array.isArray(value) || value.length === 0 || value.length > FOLDER_DELIVERY_HISTORY) return undefined
   const deliveries: FolderDelivery[] = []
@@ -307,7 +326,17 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   const deliveries = readSupportDeliveries(fields.supportDeliveries)
   if (deliveries !== undefined) optional.supportDeliveries = deliveries
   const folderDeliveries = readFolderDeliveries(fields.folderDeliveries)
-  if (folderDeliveries !== undefined) optional.folderDeliveries = folderDeliveries
+  if (folderDeliveries !== undefined) {
+    optional.folderDeliveries = folderDeliveries
+    const recorded = Array.isArray(fields.folderCriterionEvidence) ? fields.folderCriterionEvidence.slice(0, FOLDER_DELIVERY_HISTORY) : []
+    const evidence: FolderDeliveryEvidence[] = []
+    for (const delivery of folderDeliveries) {
+      const entry = recorded.find(item => field(item, 'runId') === delivery.runId)
+      const links = readFolderCriterionEvidence(field(entry, 'links'), delivery.files)
+      if (links.length) evidence.push({ runId: delivery.runId, links })
+    }
+    if (evidence.length) optional.folderCriterionEvidence = evidence
+  }
   const approval = fields.mergeApproval as Task['mergeApproval'] | undefined
   if (typeof approval?.at === 'number' && Number.isFinite(approval.at)) {
     optional.mergeApproval = { at: approval.at, attempt: readTaskAttempt(id, approval.attempt) }

@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { TaskDialog } from '../src/renderer/src/work/Dialogs'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { reviewDeliveryRevision } from '../src/shared/review'
+import { criterionEvidenceRevision } from '../src/shared/review-feedback'
 
 let root
 afterEach(() => { act(() => root?.unmount()); vi.unstubAllGlobals() })
@@ -465,6 +466,34 @@ it('targets a saved file only from its current attempt', async () => {
     createUrl.mockRestore()
     revokeUrl.mockRestore()
   }
+})
+
+it('links a criterion to the selected saved file and preserves links from earlier deliveries', async () => {
+  const file = { path: 'report.md', size: 12, sha256: '1'.repeat(64), stored: true }
+  const delivery = { runId: 'current', attempt: 2, copiedOn: 'studio', files: [file], omitted: 0 }
+  const earlier = { ...delivery, runId: 'earlier', attempt: 1 }
+  const task = { ...reviewTask, acceptance: 'Include tax', ownerNode: 'studio', attempt: { runId: 'current', runNumber: 2 },
+    folderDeliveries: [earlier, delivery], folderCriterionEvidence: [{ runId: 'earlier', links: [
+      { line: 1, criterion: 'Earlier criterion', criterionHash: '2'.repeat(64), path: file.path, sha256: file.sha256 },
+    ] }] }
+  const { node } = await mount(task)
+  window.perkos.tasks.linkFolderCriterionEvidence = vi.fn(async () => task)
+  const [newest, previous] = node.querySelectorAll('details.delivery-files')
+  expect(previous.querySelector('[aria-label="Acceptance evidence"]').textContent).toContain('Earlier criterion · report.md')
+  expect(previous.querySelector('select')).toBeNull()
+  const [criterion, savedFile] = newest.querySelectorAll('select')
+  await act(async () => {
+    criterion.value = '1'
+    criterion.dispatchEvent(new Event('change', { bubbles: true }))
+    savedFile.value = file.path
+    savedFile.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  const link = [...newest.querySelectorAll('button')].find(button => button.textContent === 'Link evidence')
+  await act(async () => link.click())
+  expect(window.perkos.tasks.linkFolderCriterionEvidence).toHaveBeenCalledExactlyOnceWith(task.id, criterionEvidenceRevision(task),
+    { kind: 'criterion', line: 1, text: 'Include tax' },
+    { kind: 'file', runId: 'current', attempt: 2, path: file.path, sha256: file.sha256 })
+  expect(newest.textContent).toContain('Evidence linked.')
 })
 
 it('asks for another review when the attached attempt has ended', async () => {

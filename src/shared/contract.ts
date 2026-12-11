@@ -878,6 +878,8 @@ export interface Task {
   supportDeliveries?: import('./support').SupportDelivery[]
   /** File metadata captured at hand-in for recent attempts in a plain folder. */
   folderDeliveries?: import('./folder-delivery').FolderDelivery[]
+  /** Acceptance evidence recorded by the reviewer against saved deliveries. */
+  folderCriterionEvidence?: import('./folder-delivery').FolderDeliveryEvidence[]
   /** Why the last run stopped without a result. */
   error?: string
   /** Up to eight recent send-back notes; emptied once a rule is proposed or matched. */
@@ -2668,6 +2670,8 @@ export interface PerkosApi {
     /** Read the task’s own working copy on its owner computer, including uncommitted files. */
     diff(id: string): Promise<TaskDiff>
     folderDeliveryFile(id: string, runId: string, path: string): Promise<string>
+    linkFolderCriterionEvidence(id: string, revision: string, criterion: import('./review-feedback').ReviewFeedbackAnchor,
+      file: import('./review-feedback').ReviewFeedbackAnchor): Promise<Task>
     reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>

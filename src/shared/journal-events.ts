@@ -227,6 +227,7 @@ export const journalEvents = {
   'run.connection_dropped': [...runtimeFields, 'reasonKind', 'tryNumber', 'nextTryAt'],
   'run.connection_recovered': [...runtimeFields, 'tryNumber'],
   'task.run_finished': [...runtimeFields, 'durationMs', 'reason'],
+  'task.criterion_evidence': ['runId', 'criterionLine'],
   'task.sent_back': ['note'],
   'task.start_deferred': [],
   'task.start_refused': [],

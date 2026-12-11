@@ -22,6 +22,7 @@ import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
 import { CodeView } from './CodeView'
 import { FolderDeliveryCopy } from './FolderDeliveryCopy'
+import { FolderCriterionEvidence } from './FolderCriterionEvidence'
 import { reviewCriteria, reviewFeedbackLabel, type ReviewFeedbackAnchor } from '../../../shared/review-feedback'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { useOnDevice } from '../remote/device'
@@ -781,6 +782,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                           }) : undefined} />}
                       </li>)}
                     </ul>}
+                    <FolderCriterionEvidence task={task} delivery={delivery} editable={inReview && !onDevice && !shipping} />
                     {delivery.omitted > 0 && <p className="field-hint">{delivery.omitted} {delivery.omitted === 1 ? 'file could' : 'files could'} not be recorded.</p>}
                   </details>)}
                 </div>

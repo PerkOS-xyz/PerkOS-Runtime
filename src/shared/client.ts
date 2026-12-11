@@ -1,5 +1,5 @@
 import { SEND_BACK_REVIEW_ANCHOR } from './review-feedback'
-import { FOLDER_DELIVERY_FILE } from './folder-delivery'
+import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from './folder-delivery'
 import { APPROVE_FOLDER_DELIVERY } from './review'
 /**
  * The client half of the contract: `window.perkos` built from one generic
@@ -212,6 +212,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       approve: (id, supportRevision) => supportRevision === undefined ? call('tasks.approve', id) : call('tasks.approve', id, supportRevision),
       diff: id => call('tasks.diff', id),
       folderDeliveryFile: (id, run, path) => call(FOLDER_DELIVERY_FILE, id, run, path),
+      linkFolderCriterionEvidence: (id, revision, criterion, file) => call(LINK_FOLDER_CRITERION_EVIDENCE, id, revision, criterion, file),
       reviewEvidence: (id, reviewId) => call('tasks.reviewEvidence', id, reviewId),
       folder: (id, path) => call('tasks.folder', id, path),
       file: (id, path) => call('tasks.file', id, path),
