@@ -71,6 +71,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     desks: {
       list: () => call('desks.list'),
       picker: () => call('desks.picker'),
+      reusableProfiles: id => call('desks.reusableProfiles', id),
+      profilePreview: (id, seat, agent) => call('desks.profilePreview', id, seat, agent),
+      assignProfile: (id, seat, agent, revision) => call('desks.assignProfile', id, seat, agent, revision),
       pluginReviews: (id, lock, action) => action === undefined
         ? call('desks.pluginReviews', id, lock)
         : call('desks.pluginReviews', id, lock, action),

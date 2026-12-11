@@ -179,6 +179,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
+  'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile',
   'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
@@ -1287,6 +1288,18 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'orgs.setActive': id => ctx.orgs.setActive(text(id, 'business')),
     'desks.list': async () => (await ctx.desks.picker()).desks,
     'desks.picker': () => ctx.desks.picker(),
+    'desks.reusableProfiles': id => {
+      requireWindowSetting()
+      return ctx.desks.reusableProfiles(text(id, 'project'))
+    },
+    'desks.profilePreview': (id, seatId, agentId) => {
+      requireWindowSetting()
+      return ctx.desks.profilePreview(text(id, 'project'), text(seatId, 'seat'), text(agentId, 'agent'))
+    },
+    'desks.assignProfile': (id, seatId, agentId, revision) => {
+      requireWindowSetting()
+      return ctx.desks.assignProfile(text(id, 'project'), text(seatId, 'seat'), text(agentId, 'agent'), text(revision, 'permission preview'))
+    },
     'desks.pluginReviews': (id, lock, action) => {
       if (!host.local && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_AT_THE_WINDOW)
       const projectId = text(id, 'project')

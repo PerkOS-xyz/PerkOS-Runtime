@@ -92,6 +92,77 @@ const untouched = (ctx: Context, agents: number): void => {
   expect(ctx.bots.list()).toHaveLength(agents)
 }
 
+it('previews destination permissions and reuses a profile without copying project settings or private fields', async () => {
+  const ctx = await core()
+  try {
+    const orgId = ctx.orgs.active()
+    const bot = ctx.bots.create({ name: 'Researcher', role: 'researcher', runtime: 'fake', model: 'm', instructions: 'Private source instructions' })
+    const desk = ctx.desks.get('development')
+    const origin = { id: desk.id, name: desk.name, version: desk.version, descriptor: desk }
+    const source = ctx.projects.create({ orgId, name: 'Source desk' })
+    ctx.projects.setDesk(source.id, origin, [{ seat: 'builder', role: 'builder', agentId: bot.id, agentName: bot.name, nodeId: ctx.nodes.self().id }])
+    ctx.projects.setAccess(source.id, 'full')
+    const destination = ctx.projects.create({ orgId, name: 'Destination desk' })
+    const occupied = ctx.bots.create({ name: 'Existing builder', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+    ctx.projects.setDesk(destination.id, origin, [{ seat: 'builder', role: 'builder', agentId: occupied.id, agentName: occupied.name, nodeId: ctx.nodes.self().id }])
+    const seat = desk.seats.find(seat => seat.optional && seat.role !== 'reviewer')!
+    expect(seat).toBeDefined()
+    ctx.projects.setFolder(destination.id, plainFolder())
+    ctx.projects.setAllowed(destination.id, ['npm test'])
+    const externalOrgId = ctx.orgs.create('Other business').id
+    const external = ctx.bots.create({ name: 'External', role: 'builder', orgId: externalOrgId, runtime: 'fake', model: '', instructions: '' })
+    const count = ctx.bots.list().length
+
+    expect(ctx.desks.reusableProfiles(destination.id)).toContainEqual({
+      id: seat.id, name: seat.name, profiles: [{ id: bot.id, name: bot.name, version: 1 }],
+    })
+    expect(() => ctx.desks.profilePreview(destination.id, seat.id, external.id)).toThrow('unavailable')
+    expect(() => ctx.desks.profilePreview(destination.id, 'builder', bot.id)).toThrow('unavailable')
+    const preview = ctx.desks.profilePreview(destination.id, seat.id, bot.id)
+    expect(preview).toMatchObject({ profile: { id: bot.id, version: 1 }, access: 'ask', allowedCommands: 1, workspaceConfigured: true })
+    expect(JSON.stringify(preview)).not.toMatch(/Private source instructions|npm test|perkos-desk-plain/)
+    expect(ctx.projects.project(destination.id)?.team).toHaveLength(1)
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, 'made-up')).toThrow('Preview access again')
+    ctx.projects.setAllowed(destination.id, ['npm run check'])
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, preview.revision)).toThrow('Preview access again')
+    const revised = ctx.desks.profilePreview(destination.id, seat.id, bot.id)
+    ctx.bots.update(bot.id, { instructions: 'Private revised instructions' })
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, revised.revision)).toThrow('Preview access again')
+
+    const final = ctx.desks.profilePreview(destination.id, seat.id, bot.id)
+    const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+    const assignment = await api.handlers['desks.assignProfile']!(destination.id, seat.id, bot.id, final.revision)
+    expect(assignment).toMatchObject({ seat: seat.id, agentId: bot.id, nodeId: ctx.nodes.self().id })
+    expect(ctx.projects.project(destination.id)).toMatchObject({ allow: ['npm run check'], team: [expect.anything(), assignment] })
+    expect(ctx.projects.project(destination.id)?.access ?? 'ask').toBe('ask')
+    expect(ctx.projects.project(source.id)).toMatchObject({ access: 'full', team: [expect.objectContaining({ agentId: bot.id })] })
+    expect(ctx.bots.list()).toHaveLength(count)
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, final.revision)).toThrow('unavailable')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('keeps profile reuse in the local window', async () => {
+  const ctx = await core()
+  try {
+    const host: ApiHost = { local: false, scope: 'act', pickFolder: async () => undefined, openExternal: async () => undefined }
+    const linked: ApiHost = { ...host, peer: 'linked-window', asking: { for: { kind: 'person' }, scope: 'act' } }
+    const desk = ctx.desks.get('development')
+    const imported = ctx.projects.adopt({ id: 'other-desk', name: 'Copied project' })
+    ctx.projects.setDesk(imported.id, { id: desk.id, name: desk.name, version: desk.version, descriptor: desk }, [])
+    expect(() => ctx.desks.reusableProfiles(imported.id)).toThrow('created on this computer')
+    for (const caller of [host, linked]) {
+      const api = createApi(ctx, caller)
+      for (const method of ['desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile']) {
+        await expect(async () => api.handlers[method]!('project', 'seat', 'agent', 'revision')).rejects.toThrow()
+      }
+    }
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 describe('the desks this computer has', () => {
   it('lists the Development desk shipped with the app and hands it over whole', async () => {
     const ctx = await core()

@@ -516,6 +516,33 @@ export interface ProjectSeat {
   nodeId: string
 }
 
+export interface DeskProfileOption {
+  id: string
+  name: string
+  version?: number
+}
+
+export interface DeskProfileSeat {
+  id: string
+  name: string
+  profiles: DeskProfileOption[]
+}
+
+export interface DeskProfilePreview {
+  revision: string
+  seat: ProjectSeat
+  profile: DeskProfileOption
+  runtime: string
+  model?: string
+  dailyTokens?: number
+  access: import('./contract').AccessMode
+  reviewSeat: boolean
+  workspaceConfigured: boolean
+  sanitizeKnowledge: boolean
+  allowedCommands: number
+  integrations: string[]
+}
+
 const POWER_CHECKS: { [K in PowerTarget]: (value: unknown, desk: Desk) => PowerAnswers[K] | undefined } = {
   'project.access': value => (value === 'ask' || value === 'full' ? value : undefined),
   'project.allow': value => (Array.isArray(value) && value.length <= 20 && value.every(each => typeof each === 'string' && each.trim() !== '' && each.length <= 120) ? value.map(each => (each as string).trim()) : undefined),
