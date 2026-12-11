@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { request } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,6 +13,7 @@ import { businessScope } from '../src/shared/knowledge-privacy'
 import { createApi } from '../src/main/api'
 import type { Account } from '../src/main/core/account'
 import { Bots } from '../src/main/core/bots'
+import { reserveKernelCloudTransfer } from '../src/main/core/kernel-cloud-reservation'
 import { KernelExecution } from '../src/main/core/kernel-execution'
 import { Knowledge } from '../src/main/core/knowledge'
 import { KNOWLEDGE_PRIVACY_FILE, saveKnowledgePrivacy } from '../src/main/core/knowledge-privacy'
@@ -214,6 +215,81 @@ it('records an explicit local Cloud intent and revalidates its scope and authori
   } finally {
     desktop.dispose()
     await ctx.fiber.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it.skipIf(kernelModule === undefined)('reserves the exact destination across two TLS Kernel hosts and safely replays the receipt', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-kernel-reserve-'))
+  const { startKernelServer } = await import(pathToFileURL(kernelModule!).href) as {
+    startKernelServer(config: unknown): Promise<{ address: { port: number }; close(): Promise<void> }>
+  }
+  const listen = (name: string) => {
+    const tlsDir = join(dir, name)
+    mkdirSync(tlsDir)
+    const { certificate, keyFile } = disposableCertificate(tlsDir)
+    return { port: 0, tls: { cert: certificate, key: readFileSync(keyFile, 'utf8') } }
+  }
+  const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
+  const destination = { scope: target.scope,
+    authority: { authorityId: 'cloud_kernel', authorityEpoch: 2 } }
+  const intent = { intentKey: 'transfer-fixture', source: target, destination }
+  const accountId = '0x' + 'd'.repeat(40)
+  const authority = { source: target, destination, accountId, principalId: actor.principalId }
+  const grant = { intent, token: 'pt_' + randomBytes(16).toString('hex') + '_' + randomBytes(32).toString('base64url'),
+    expiresAt: new Date(Date.now() + 45_000).toISOString() }
+  const authenticateSourceTransfer = vi.fn((credential: string) => credential === grant.token ? actor : null)
+  let receiveGranted = true
+  const authenticateDestinationTransfer = vi.fn((credential: string) => receiveGranted && credential === grant.token ? actor : null)
+  const ports = { authorize: () => false, resolveStart: () => null, sealContent: () => 'fixture' }
+  const policy = { authenticate: () => null, authorizeSubscription: () => false, authorizeEvent: () => false }
+  const execution = { mode: 'startup', migrate: true }
+  let source: Awaited<ReturnType<typeof startKernelServer>> | undefined
+  let receiver: Awaited<ReturnType<typeof startKernelServer>> | undefined
+  try {
+    const sourceListen = listen('source')
+    const destinationListen = listen('destination')
+    source = await startKernelServer({ databasePath: join(dir, 'source.db'), listen: sourceListen, execution,
+      projects: [target], ports: { ...ports, authorizeSourceTransfer: () => true,
+        resolveSourceTransferSigner: () => ({ ...authority, privateKey }) }, policy: { ...policy, authenticateSourceTransfer } })
+    const receiverOptions = { databasePath: join(dir, 'receiver.db'), listen: destinationListen, execution, projects: [],
+      ports: { ...ports, authorizeDestinationTransfer: () => true,
+        resolveTransferDestination: () => ({ ...authority, publicKey }) }, policy: { ...policy, authenticateDestinationTransfer } }
+    receiver = await startKernelServer(receiverOptions)
+    const bound = (server: NonNullable<typeof source>, certificate: string) =>
+      ({ origin: 'https://127.0.0.1:' + server.address.port, certificate })
+    const options = { intent, accountId, principalId: actor.principalId, grant,
+      source: bound(source, sourceListen.tls.cert), destination: bound(receiver, destinationListen.tls.cert) }
+    await expect(reserveKernelCloudTransfer({ ...options, source: bound(source, destinationListen.tls.cert) }))
+      .rejects.toThrow('did not confirm transfers.source.fence')
+    await expect(reserveKernelCloudTransfer({ ...options, grant: { ...grant, expiresAt: new Date(0).toISOString() } }))
+      .rejects.toThrow('expired before transfers.source.fence')
+    await expect(reserveKernelCloudTransfer({ ...options, grant: { ...grant, intent: { ...intent, intentKey: 'other' } } }))
+      .rejects.toThrow('reservation is invalid')
+    const otherScope = { ...intent, destination: { ...intent.destination, scope: { ...target.scope, projectId: 'other' } } }
+    await expect(reserveKernelCloudTransfer({ ...options, intent: otherScope, grant: { ...grant, intent: otherScope } }))
+      .rejects.toThrow('reservation is invalid')
+    expect(authenticateSourceTransfer).not.toHaveBeenCalled()
+
+    await expect(reserveKernelCloudTransfer({ ...options, accountId: '0x' + 'e'.repeat(40) }))
+      .rejects.toThrow('unexpected transfer receipt for transfers.source.prove')
+    await expect(reserveKernelCloudTransfer({ ...options, destination: bound(receiver, sourceListen.tls.cert) }))
+      .rejects.toThrow('did not confirm transfers.destination.receive')
+    expect(authenticateDestinationTransfer).not.toHaveBeenCalled()
+
+    const receipt = await reserveKernelCloudTransfer(options)
+    expect(receipt).toEqual({ state: 'pending-import', intentKey: intent.intentKey, receiptId: expect.any(String),
+      sourceReceiptId: expect.any(String), recordedAt: expect.any(String) })
+    await receiver.close()
+    receiver = await startKernelServer({ ...receiverOptions, execution: { mode: 'startup' } })
+    const restarted = { ...options, destination: bound(receiver, destinationListen.tls.cert) }
+    receiveGranted = false
+    await expect(reserveKernelCloudTransfer(restarted)).rejects.toThrow('did not confirm transfers.destination.receive')
+    receiveGranted = true
+    await expect(reserveKernelCloudTransfer(restarted)).resolves.toEqual(receipt)
+    expect(JSON.stringify(receipt)).not.toContain(grant.token)
+  } finally {
+    await Promise.all([source?.close(), receiver?.close()])
     rmSync(dir, { recursive: true, force: true })
   }
 })
