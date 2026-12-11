@@ -142,7 +142,7 @@ export class RouterHand extends Service {
 
   private builder(bot: Bot): RouterStatus['builders'][number] {
     const { id, name, runtime, role } = bot
-    const notice = agentAccessBlock(bot.accessCheck)
+    const notice = bot.accessCheck?.projectId === undefined ? agentAccessBlock(bot.accessCheck) : undefined
     const idleSince = this.lastEnded.get(id)
     const model = localBuilderModel(this.ctx, bot)
     return {

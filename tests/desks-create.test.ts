@@ -126,7 +126,11 @@ describe('the desks this computer has', () => {
       await ctx.plugin(Chats, { dataDir })
       await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
       await ctx.runtimes.refresh('fake')
-      const item = ctx.projects.createTask({ projectId: project.id, name: 'Review an approved summary', agentId: agents[0]!.id,
+      const otherProject = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other project' })
+      const agent = agents[0]!
+      ctx.bots.saveAccessCheck(agent.id, { at: Date.now(), projectId: otherProject.id, folderReady: true,
+        passed: { read: true, edit: false, run: false, commit: false, github: true } })
+      const item = ctx.projects.createTask({ projectId: project.id, name: 'Review an approved summary', agentId: agent.id,
         prompt: 'The empty panel appeared after setup. Determine the likely next step.' })
       await ctx.work.start(item.id)
       await vi.waitFor(() => expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Review', supportDeliveries: [{ revision: 1, summary: 'ok' }] }), { timeout: 10_000 })
@@ -138,7 +142,8 @@ describe('the desks this computer has', () => {
       try {
         await expect(api.handlers['tasks.approve']!(item.id, 1)).rejects.toThrow('The support delivery changed.')
         const done = await api.handlers['tasks.approve']!(item.id, 2) as Awaited<ReturnType<typeof ctx.work.approve>>
-        expect(done.status).toBe('Done')
+        expect(done).toMatchObject({ status: 'Done', agentId: agent.id })
+        expect(ctx.bots.get(agent.id)?.accessCheck?.projectId).toBe(otherProject.id)
         expect([done.worktree, done.branch, done.pr]).toEqual([undefined, undefined, undefined])
         expect(existsSync(join(project.folder!, '.git'))).toBe(false)
       } finally { api.dispose() }

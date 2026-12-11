@@ -40,6 +40,11 @@ export function agentAccessLines(result: AgentAccessResult): string[] {
   })
 }
 
+/** An access check applies to the folder it tested. Older unscoped results still apply everywhere. */
+export function accessCheckForProject(result: AgentAccessResult | undefined, projectId: string): AgentAccessResult | undefined {
+  return result?.projectId === undefined || result.projectId === projectId ? result : undefined
+}
+
 export function agentAccessBlock(result: AgentAccessResult | undefined): string | undefined {
   if (!result) return undefined
   if (!result.folderReady) return 'Access check failed. ' + FOLDER_FIX
