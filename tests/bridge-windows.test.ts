@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { EventEmitter } from 'node:events'
@@ -285,10 +285,12 @@ it('exports the exact local reservation receipt reproducibly and leaves the sele
     save.mockResolvedValueOnce({ canceled: false, filePath: secondPath })
     await expect(saveReceipt(second.event, display.sha256)).resolves.toBe(true)
     expect(await readFile(secondPath, 'utf8')).toBe(json)
-    save.mockResolvedValueOnce({ canceled: false, filePath: dir })
+    const directoryTarget = join(dir, 'existing-directory')
+    await mkdir(directoryTarget)
+    save.mockResolvedValueOnce({ canceled: false, filePath: directoryTarget })
     await expect(saveReceipt(second.event, display.sha256)).rejects.toThrow()
     expect(await readFile(selectedPath, 'utf8')).toBe(json)
-    expect((await readdir(join(dir, '..'))).some(name => name.startsWith('.perkos-inference-'))).toBe(false)
+    expect((await readdir(dir)).some(name => name.startsWith('.perkos-inference-'))).toBe(false)
     expect(createApi(ctx, { local: false, pickFolder: async () => undefined, openExternal: async () => {} }).handlers['inference.exportReservationUsage']).toBeUndefined()
   } finally {
     await rm(dir, { recursive: true, force: true })
