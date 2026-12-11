@@ -49,6 +49,44 @@ it('only animates running pulses in the last message row', () => {
   }
 })
 
+it('only animates the Home voice glow during a response or voice interaction', () => {
+  const fixture = document.createElement('div')
+  fixture.innerHTML = '<div class="home-sparky-face" data-live="false" data-talk="off"><i class="home-sparky-glow"></i></div>'
+  const style = document.createElement('style')
+  style.textContent = stylesheet
+  fixture.append(style)
+  document.body.append(fixture)
+
+  try {
+    const face = fixture.querySelector<HTMLElement>('.home-sparky-face')!
+    const glow = fixture.querySelector<HTMLElement>('.home-sparky-glow')!
+    const animation = () => getComputedStyle(glow).animation
+
+    expect(animation()).not.toContain('infinite')
+    face.dataset.live = 'true'
+    expect(animation()).toContain('hero-breathe')
+    face.dataset.live = 'false'
+    for (const phase of ['listening', 'answering', 'speaking']) {
+      face.dataset.talk = phase
+      expect(animation()).toContain('hero-breathe')
+    }
+    face.dataset.talk = 'off'
+    expect(animation()).not.toContain('infinite')
+  } finally {
+    fixture.remove()
+  }
+})
+
+it('keeps the introductory Home composer glow still', () => {
+  const animations: string[] = []
+  parse(stylesheet).walkRules(rule => {
+    if (rule.selector.includes(".home[data-alone='true'] .composer-box") && rule.selector.includes('::before')) {
+      rule.walkDecls(/^animation(?:-|$)/, decl => { animations.push(decl.value) })
+    }
+  })
+  expect(animations).toEqual([])
+})
+
 it('never animates box-shadow in an infinite CSS animation', () => {
   const css = parse(stylesheet)
   const shadowKeyframes = new Set<string>()
