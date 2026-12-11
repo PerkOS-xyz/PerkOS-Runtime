@@ -55,6 +55,7 @@ import { readJson, writeJson } from './store'
 
 /** The public client this app is to the sign-in service. It has no secret: a desktop app cannot keep one. */
 export const ACCOUNT_CLIENT = 'perkos-runtime'
+export const DEFAULT_ACCOUNT_ISSUER = 'https://oauth.perkos.xyz'
 /** How long the browser has to come back before the sign-in is given up. */
 export const SIGN_IN_WAIT_MS = 5 * 60_000
 /** Where the refresh token is kept in the keychain. */
@@ -394,7 +395,7 @@ export class Account extends Service {
     this.file = join(config.dataDir, 'account.json')
     this.deviceFile = join(config.dataDir, 'account-device.json')
     this.keysFile = join(config.dataDir, 'account-keys.json')
-    this.issuer = (config.issuer ?? 'https://oauth.perkos.xyz').replace(/\/+$/, '')
+    this.issuer = (config.issuer ?? DEFAULT_ACCOUNT_ISSUER).replace(/\/+$/, '')
     this.current = this.read()
     ctx.effect(() => () => this.closing.abort())
     const every = config.renewEveryMs ?? RENEW_EVERY_MS
@@ -981,9 +982,14 @@ export class Account extends Service {
       : { authorization: `DPoP ${access.token}`, dpop: key.proof({ method, url, accessToken: access.token }) }
   }
 
-  /** The signed-in production issuer has a separate browser host. A trial uses its explicit issuer. */
+  /** Cloud approval shares the pinned production or explicitly configured trial sign-in host. */
   cloudBrowserOrigin(): string {
-    return this.issuer === 'https://oauth.perkos.xyz' ? 'https://auth.perkos.xyz' : this.issuer
+    if (this.issuer === DEFAULT_ACCOUNT_ISSUER) return 'https://auth.perkos.xyz'
+    const issuer = URL.parse(this.issuer)
+    const page = URL.parse(this.config.authorizeUrl ?? this.issuer)
+    if (issuer?.protocol !== 'https:' || issuer.origin !== this.issuer ||
+      page?.protocol !== 'https:' || page.username || page.password) throw cloudBrowserUnavailable()
+    return page.origin
   }
 
   /** Start or collect an approval with this desktop's live DPoP session. Credentials remain in the main process. */

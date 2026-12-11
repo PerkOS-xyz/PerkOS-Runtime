@@ -59,7 +59,7 @@ import { linkGrants, sharesLog } from '../link-permission'
 import { Stats, type StatsWorker } from './stats'
 import { Plans } from './plan'
 import { Roster } from './roster'
-import { Account } from './account'
+import { Account, DEFAULT_ACCOUNT_ISSUER } from './account'
 import { createCloudBrowserApproval, type CloudBrowserApproval } from './kernel-cloud-browser-approval'
 import { Log } from './log'
 import { journalPerformance } from './perf'
@@ -159,8 +159,11 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Secrets, { dataDir: options.dataDir, box: options.box })
   // The person's PerkOS account, when they sign in. The app works the same without one.
   // PERKOS_ACCOUNT_ISSUER points the sign-in at another service, such as one running on this computer for a trial.
-  const issuer = process.env['PERKOS_ACCOUNT_ISSUER']?.trim()
-  await ctx.plugin(Account, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }), ...(issuer ? { issuer } : {}) })
+  const issuer = process.env['PERKOS_ACCOUNT_ISSUER']?.trim().replace(/\/+$/, '') || undefined
+  const signIn = URL.parse(process.env['PERKOS_ACCOUNT_AUTHORIZE_URL']?.trim() ?? '')
+  const authorizeUrl = issuer && issuer !== DEFAULT_ACCOUNT_ISSUER && signIn?.protocol === 'https:' &&
+    !signIn.username && !signIn.password ? signIn.href : undefined
+  await ctx.plugin(Account, { dataDir: options.dataDir, openUrl: options.openUrl, issuer, authorizeUrl })
   await ctx.plugin(Nodes, { dataDir: options.dataDir, linksReady: options.linksReady })
   if (options.build !== undefined) {
     const { version, commit, date } = options.build
