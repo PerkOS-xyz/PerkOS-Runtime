@@ -195,7 +195,15 @@ export class RouterHand extends Service {
   }
 
   reclaimStarted(taskId: string, to: HandoverTarget, why: HandoverWhy, owner: { nodeId: string; counter: number }): HandoverResult {
-    return this.moveTask(taskId, to, why, owner)
+    const result = this.moveTask(taskId, to, why, owner)
+    if (result.moved && why.rule === EXPIRED_TASK_LEASE_RULE) {
+      const task = this.ctx.projects.task(taskId)
+      const receipt = task?.route?.last.at(-1)?.receipt
+      if (task !== undefined && receipt !== undefined && !this.ctx.oplog.routerReclaimReceipt(projectScope(task.projectId), taskId, receipt)) {
+        throw new Error('The result of the expired lease reclaim could not be confirmed.')
+      }
+    }
+    return result
   }
 
   /** The lender can go quiet while the task's board owner is still online. */
@@ -323,10 +331,14 @@ export class RouterHand extends Service {
     const where = `${to.ownerName}${agentName === undefined ? '' : `, ${agentName}`}`
     const fromName = reclaim === undefined ? (ownerless ? 'no computer' : self.name)
       : expired ? task.ownerName ?? reclaim.nodeId : reclaim.name
+    const scope = projectScope(task.projectId)
+    const reclaimProof = expired && why.rule === EXPIRED_TASK_LEASE_RULE
+      ? this.ctx.oplog.routerReclaimProof(scope, taskId, reclaim.nodeId, reclaim.counter, to.ownerNode, to.agentId, at) : undefined
     const move = {
       at, from: task.ownerNode ?? '', fromName, to: to.ownerNode, toName: to.ownerName,
       ...(agentName === undefined ? {} : { agentName }), rule: why.rule, text: why.text,
       ...(operation === undefined ? {} : { receipt: operation.id }),
+      ...reclaimProof,
     }
     const assigned = projects.reassign(taskId, {
       ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName,

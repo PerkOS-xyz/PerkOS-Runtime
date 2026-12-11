@@ -1170,6 +1170,7 @@ it.each([false, true])('rechecks started leases after folder confirmation (renew
       ownerNode: remote, ownerCounter: stale.ownerCounter! + 1, status: 'Backlog',
     })
     expect(lines('router.moved')).toMatchObject([{ taskId: stale.id, data: { rule: EXPIRED_TASK_LEASE_RULE } }])
+    expect(ctx.projects.task(stale.id)?.route?.last.at(-1)?.receipt).toBeUndefined()
   }
   expect(ctx.projects.task(renewed.id)).toMatchObject({ ownerNode: owner, status: 'In progress' })
   expect(call.mock.calls.every(([id, method]) => id === remote && method === 'router.status')).toBe(true)
