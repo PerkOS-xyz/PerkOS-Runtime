@@ -43,6 +43,7 @@ import { grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LIN
 import type {} from './lending-grant'
 import { LinkUnavailable, NodeLink, type BorrowedTaskCall, type LinkOptions } from './node-link'
 import { linkedQueued } from '../../shared/linked-timeout'
+import { LINKED_INFERENCE_MODELS, LINKED_INFERENCE_RELEASE, LINKED_INFERENCE_REQUEST, readLinkedInferenceGrant, readLinkedInferenceModels, type LinkedInferenceBinding, type LinkedInferenceGrant, type LinkedInferenceModels } from '../../shared/linked-inference'
 import { SEND_BACK_REVIEW, type ReviewSendBackReceipt } from '../../shared/review'
 import { readReviewFeedbackAnchor, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../../shared/review-feedback'
 import { projectScope } from './board'
@@ -1578,6 +1579,36 @@ export class Nodes extends Service {
     const result = await link.borrowTask(grant, method, args, signal)
     if (!available()) throw new LinkUnavailable('The lending computer is unavailable.')
     return result
+  }
+
+  private async liveInference(nodeId: string, method: string, args: unknown[]): Promise<unknown> {
+    const link = this.links.get(nodeId)
+    const revision = this.sharingRevisions.get(nodeId)
+    const available = () => {
+      const node = this.linked().find(each => each.id === nodeId)
+      return node?.encrypted === true && node.key !== undefined && node.permissionEnded == null
+        && this.links.get(nodeId) === link && this.sharingRevisions.get(nodeId) === revision && link?.open === true
+    }
+    if (link === undefined || !available()) throw new LinkUnavailable('The inference provider is unavailable.')
+    const result = await link.callLinkedInference(method, args)
+    if (!available()) throw new LinkUnavailable('The inference provider changed during the request.')
+    return result
+  }
+
+  async requestLinkedInference(nodeId: string, binding: LinkedInferenceBinding): Promise<LinkedInferenceGrant> {
+    const result = readLinkedInferenceGrant(await this.liveInference(nodeId, LINKED_INFERENCE_REQUEST, [binding]))
+    if (result === undefined) throw new Error('The inference provider returned an invalid reservation.')
+    return result
+  }
+
+  async linkedInferenceModels(nodeId: string, grant: string, binding: LinkedInferenceBinding): Promise<LinkedInferenceModels> {
+    const result = readLinkedInferenceModels(await this.liveInference(nodeId, LINKED_INFERENCE_MODELS, [grant, binding]))
+    if (result === undefined) throw new Error('The inference provider returned invalid model information.')
+    return result
+  }
+
+  async releaseLinkedInference(nodeId: string, grant: string, binding: LinkedInferenceBinding): Promise<boolean> {
+    return await this.liveInference(nodeId, LINKED_INFERENCE_RELEASE, [grant, binding]) === true
   }
 
   /**

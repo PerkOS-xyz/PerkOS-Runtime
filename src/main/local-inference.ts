@@ -5,6 +5,7 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { EngineRoute, LocalEngineSlot } from './core/runtime'
 import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation, type LocalInferenceReservationUsage, type LocalInferenceReservedConnection } from '../shared/contract'
+import type { LinkedInferenceGrant, LinkedInferenceModels } from '../shared/linked-inference'
 import { inferenceInput, type InferencePath } from './inference-input'
 import { observeInferenceTokens } from './inference-tokens'
 import { MAX_RECEIPT_MODEL_LENGTH, readInferenceReceipt, writeInferenceReceipt } from './inference-receipt'
@@ -25,10 +26,20 @@ interface Session {
 
 interface Reservation extends LocalInferenceReservation {
   engine?: { route: EngineRoute; slot: LocalEngineSlot }
-  digest: Buffer
+  digest?: Buffer
   usage: LocalInferenceReservationUsage
   controller: AbortController
   timer: ReturnType<typeof setTimeout>
+  detachLink?: () => void
+}
+
+interface LinkedReservation {
+  model: string
+  sessionSignal: AbortSignal
+  expiresAt: number
+  signal: AbortSignal
+  check(): void
+  ended(id: string): void
 }
 
 const credentialDigest = (key: string): Buffer => createHash('sha256').update(key).digest()
@@ -158,38 +169,108 @@ export class LocalInference {
   }
 
   async reserve(): Promise<LocalInferenceReservedConnection> {
+    const key = randomBytes(32).toString('base64url')
+    const { origin, reservation } = await this.openReservation(key)
+    return { origin, key, ...reservationView(reservation) }
+  }
+
+  async linkedModel(): Promise<{ model: string; sessionSignal: AbortSignal }> {
+    const session = this.session
+    if (session === undefined) throw new Error('Start the local inference API on the provider.')
+    const selected = await this.selected()
+    this.requireReservable(session)
+    if (selected.reservationRoute === undefined || selected.model.length === 0 || selected.model.length > 256) {
+      throw new Error('Choose an installed model that can reserve a slot.')
+    }
+    return { model: selected.model, sessionSignal: session.controller.signal }
+  }
+
+  async reserveForLink(options: LinkedReservation): Promise<LinkedInferenceGrant> {
+    const { reservation } = await this.openReservation(undefined, options)
+    return reservationView(reservation)
+  }
+
+  linkedModels(id: string): LinkedInferenceModels | undefined {
+    const reservation = this.session && this.activeReservation(this.session)
+    if (reservation?.id !== id || reservation.digest !== undefined) return undefined
+    const contextWindow = reservation.engine?.route.contextWindow
+    if (contextWindow === undefined || !Number.isSafeInteger(contextWindow) || contextWindow <= LOCAL_INFERENCE_RESERVATION.maxOutputTokens) {
+      return undefined
+    }
+    return { model: reservation.model, contextWindow, maxBodyBytes: LOCAL_INFERENCE_RESERVATION.maxBodyBytes,
+      maxOutputTokens: LOCAL_INFERENCE_RESERVATION.maxOutputTokens, requestsLeft: reservation.requestsLeft }
+  }
+
+  private async openReservation(key: string | undefined, linked?: LinkedReservation): Promise<{ origin: string; reservation: Reservation }> {
     const session = this.session
     if (session === undefined) throw new Error('Start the local API first.')
+    const check = () => {
+      linked?.sessionSignal.throwIfAborted()
+      linked?.signal.throwIfAborted()
+      linked?.check()
+      this.requireReservable(session)
+    }
+    check()
     const [{ origin }, selected] = await Promise.all([session.ready, this.selected()])
     const { model } = selected
-    this.requireReservable(session)
-    let engine: Reservation['engine']
-    if (selected.reservationRoute !== undefined) {
-      const route = await selected.reservationRoute()
-      const base = localModelEndpoint(route, model)
-      const available = await hasFreeSlot(base, route.apiKey, session.controller.signal)
-      if (!available) throw new Error('The local model has no available slots. Try again when a request finishes.')
-      if ((await this.selected()).model !== model) throw new Error('The selected model changed. Try again.')
-      this.requireReservable(session)
-      if (route.reserveSlot !== undefined) engine = { route, slot: route.reserveSlot() }
+    check()
+    if (linked !== undefined && (linked.model !== model || selected.reservationRoute === undefined)) {
+      throw new Error('The selected model changed. Approve another reservation.')
     }
-    const id = randomUUID()
-    const key = randomBytes(32).toString('base64url')
+    let route: EngineRoute | undefined
+    if (selected.reservationRoute !== undefined) {
+      route = await selected.reservationRoute()
+      check()
+      const contextWindow = route.contextWindow
+      if (linked !== undefined && (route.reserveSlot === undefined || contextWindow === undefined
+        || !Number.isSafeInteger(contextWindow) || contextWindow <= LOCAL_INFERENCE_RESERVATION.maxOutputTokens)) {
+        throw new Error('The selected model did not confirm a reservable slot and context window.')
+      }
+      const base = localModelEndpoint(route, model)
+      const signal = linked === undefined ? session.controller.signal : AbortSignal.any([session.controller.signal, linked.signal])
+      const available = await hasFreeSlot(base, route.apiKey, signal)
+      check()
+      if (!available) throw new Error('The local model has no available slots. Try again when a request finishes.')
+      const current = await this.selected()
+      check()
+      if (current.model !== model) throw new Error('The selected model changed. Try again.')
+    }
     const { durationMs, requests } = LOCAL_INFERENCE_RESERVATION
+    const now = Date.now()
+    const expiresAt = Math.min(now + durationMs, linked?.expiresAt ?? Infinity)
+    if (expiresAt <= now) throw new Error('The inference reservation has expired.')
+    const engine = route?.reserveSlot === undefined ? undefined : { route, slot: route.reserveSlot() }
+    if (engine?.slot.signal.aborted === true) {
+      engine.slot.release()
+      throw new Error('The local model could not hold this reservation.')
+    }
+
+    const id = randomUUID()
+    const controller = new AbortController()
     const usage: LocalInferenceReservationUsage = { id, model: model.slice(0, MAX_RECEIPT_MODEL_LENGTH), state: 'active', admitted: 0, completed: 0, failed: 0, cancelled: 0,
       upstreamRequests: 0, upstreamElapsedMs: 0, tokenUsage: { counted: 0, unreported: 0, input: 0, output: 0 } }
+    const end = () => this.endReservation(session, id)
     const reservation = {
-      id, model, usage, engine, digest: credentialDigest(key), requestsLeft: requests, expiresAt: Date.now() + durationMs,
-      controller: new AbortController(),
-      timer: setTimeout(() => this.endReservation(session, id), durationMs).unref(),
+      // A linked reservation is usable only by its authorized link. It has no loopback bearer.
+      id, model, usage, engine, digest: key === undefined ? undefined : credentialDigest(key), requestsLeft: requests, expiresAt,
+      controller, timer: setTimeout(end, expiresAt - now).unref(),
+      detachLink: linked === undefined ? undefined : () => {
+        linked.signal.removeEventListener('abort', end)
+        linked.ended(id)
+      },
     }
     session.reservation = reservation
     engine?.slot.signal.addEventListener('abort', () => {
-      if (session.reservation?.engine === engine) this.endReservation(session, id)
+      if (session.reservation?.engine === engine) end()
     }, { once: true })
+    linked?.signal.addEventListener('abort', end, { once: true })
     this.latestUsage = usage
     this.recordUsage(usage)
-    return { origin, key, ...reservationView(reservation) }
+    if (linked?.signal.aborted) {
+      end()
+      linked.signal.throwIfAborted()
+    }
+    return { origin, reservation }
   }
 
   revokeReservation(id: string): boolean {
@@ -218,6 +299,7 @@ export class LocalInference {
     if (reservation === undefined || reservation.id !== id) return
     session.reservation = undefined
     clearTimeout(reservation.timer)
+    reservation.detachLink?.()
     reservation.usage.state = 'ended'
     this.recordUsage(reservation.usage)
     reservation.controller.abort()
@@ -267,7 +349,7 @@ export class LocalInference {
       return reject(response, path, 401, 'Provide the current local API key.')
     }
     const active = this.activeReservation(session)
-    const reserved = active !== undefined && timingSafeEqual(credentialDigest(supplied), active.digest) ? active : undefined
+    const reserved = active?.digest !== undefined && timingSafeEqual(credentialDigest(supplied), active.digest) ? active : undefined
     if (reserved === undefined && !timingSafeEqual(Buffer.from(supplied, 'ascii'), Buffer.from(session.key))) {
       return reject(response, path, 401, 'Provide the current local API key.')
     }

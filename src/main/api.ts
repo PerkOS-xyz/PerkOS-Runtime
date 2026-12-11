@@ -70,6 +70,7 @@ import type {} from './core/listeners'
 import type {} from './core/listener-webhook'
 import type {} from './core/knowledge-sync'
 import { recoverFromCopy, recoveryCall, saveRecoveryCopy } from './core/knowledge-recovery'
+import { linkedInferenceMethod } from '../shared/linked-inference'
 import { canSyncScope, isPrivateProject, pendingPrivateRemovals, PRIVATE_SCOPE_KEY_SYNC, PRIVATE_SCOPE_SYNC_VERSION, PRIVATE_SYNC_REQUIRES_KEYS, privateRemoval, privateSyncAccess, privateSyncFailureMessage, readPrivateSyncFailure, samePrivateAccess, type KnowledgePrivateSyncView } from './core/knowledge-privacy'
 import { KNOWLEDGE_LABELS_VERSION, readSyncLabel } from './core/knowledge/sync'
 import type {} from './core/coordinator'
@@ -3383,6 +3384,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     },
     'nodes.call': (nodeId, method, args) => {
       if (recoveryCall(method)) throw new Error('Start Private recovery from the local Knowledge window.')
+      if (linkedInferenceMethod(method)) throw new Error('Request linked inference from the local Desk settings.')
       if (nodeId === '' && (method === 'knowledge.recoveryStatus' || method === 'knowledge.saveRecoveryCopy'
         || method === 'knowledge.recoverFromCopy' || method === 'knowledge.prepareRecoveryIdentity')) {
         requireWindowSetting()

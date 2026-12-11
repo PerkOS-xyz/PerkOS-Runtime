@@ -27,7 +27,10 @@ import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNK
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/board-events'
 import { serveSupport, supportApiPath, supportMcpPath } from './support-http'
 import { accountSupportCalls } from '../shared/support'
-import { LINK_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LendingOffer, type LendingRequestView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
+import { LINKED_INFERENCE_MODELS, LINKED_INFERENCE_RELEASE, LINKED_INFERENCE_REQUEST, linkedInferenceMethod, readLinkedInferenceBinding,
+  type LinkedInferenceBinding, type LinkedInferenceOffer, type LinkedInferencePeer } from '../shared/linked-inference'
+import type { LocalInference } from './local-inference'
+import { LINK_ACTIONS, LOCAL_INFERENCE_RESERVATION, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LendingOffer, type LendingRequestView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { ROUTE_CLASS_LABELS } from '../shared/model-choice'
 import { agentPermissions, type AgentPairing, type AgentPermission, type ConnectedAgent } from '../shared/agent-setup'
 import { type Asking, askingOf, BY_ITSELF, sayable } from '../shared/initiator'
@@ -339,6 +342,21 @@ interface Session {
   said(asking: Asking): Record<string, Handler>
 }
 
+interface LinkedInferenceProvider {
+  source: LocalInference
+  confirm(peer: LinkedInferencePeer, binding: LinkedInferenceBinding, offer: LinkedInferenceOffer, signal: AbortSignal): Promise<boolean>
+}
+
+interface LinkedInferenceHold {
+  provider: LinkedInferenceProvider
+  id: string
+  binding: LinkedInferenceBinding
+  connection: AbortSignal
+  check(): void
+}
+
+class LinkedInferenceRefused extends Error {}
+
 export class RemoteAccess {
   readonly lending: LendingGrants
   readonly lendingSeats: LendingSeats
@@ -434,6 +452,9 @@ export class RemoteAccess {
    */
   confirmReachAtWindow?: (request: WindowReachRequest, signal: AbortSignal) => Promise<boolean | undefined>
   confirmRecoveryAtWindow?: (operation: RecoveryOperation, scope: string, peer: RecoveryPeer, signal: AbortSignal) => Promise<boolean>
+  private linkedInferenceProvider?: LinkedInferenceProvider
+  private linkedInferenceOpening?: { abort: AbortController; check(): void }
+  private linkedInferenceHold?: LinkedInferenceHold
   /** Link requests waiting for the window: a linked computer waits on each one. */
   private readonly reachQueue = new QuestionQueue()
   /** Questions about commands another computer allowed. They yield the window to link requests. */
@@ -765,6 +786,128 @@ export class RemoteAccess {
 
   private grantTo(nodeId: string): LinkPermission | undefined {
     return this.devices().find(device => device.nodeId === nodeId)?.permission
+  }
+
+  configureLinkedInference(source: LocalInference, confirm: LinkedInferenceProvider['confirm']): () => void {
+    const provider = { source, confirm }
+    this.linkedInferenceProvider = provider
+    this.recheckLinkedInference()
+    return () => {
+      if (this.linkedInferenceProvider !== provider) return
+      this.linkedInferenceProvider = undefined
+      this.recheckLinkedInference()
+    }
+  }
+
+  private releaseLinkedInference(hold: LinkedInferenceHold): boolean {
+    if (this.linkedInferenceHold !== hold) return false
+    this.linkedInferenceHold = undefined
+    return hold.provider.source.revokeReservation(hold.id)
+  }
+
+  private recheckLinkedInference(): void {
+    const opening = this.linkedInferenceOpening
+    if (opening !== undefined) {
+      try { opening.check() } catch { opening.abort.abort() }
+    }
+    const hold = this.linkedInferenceHold
+    if (hold !== undefined) {
+      try { hold.check() } catch { this.releaseLinkedInference(hold) }
+    }
+  }
+
+  private linkedInferencePeer(deviceId: string, nodeId: string, key: PublicJwk) {
+    const device = this.devices().find(each => each.id === deviceId && each.nodeId === nodeId)
+    const permission = device?.permission
+    if (device?.key === undefined || thumbprintOf(device.key) !== thumbprintOf(key)
+      || this.deviceExpired(device) || this.unconfirmed(device) || this.keyMismatches.has(deviceId)
+      || permission === undefined || permissionEnd(permission) !== undefined || !permission.may.includes('see state')) {
+      throw new LinkedInferenceRefused('Inference requires a current approved link to this computer.')
+    }
+    return { peer: { id: nodeId, name: sayable(device.name) || 'Linked computer', fingerprint: nodeFingerprint(device.key) },
+      approval: [deviceGrant(device), device.linkKey === undefined ? undefined : thumbprintOf(device.linkKey),
+        permission.givenAt, permissionDraft(permission)], until: permission.until }
+  }
+
+  private async receiveLinkedInference(method: typeof LINKED_INFERENCE_REQUEST | typeof LINKED_INFERENCE_MODELS | typeof LINKED_INFERENCE_RELEASE,
+    args: unknown[], deviceId: string, nodeId: string, key: PublicJwk, connection: AbortSignal) {
+    connection.throwIfAborted()
+    const current = this.linkedInferencePeer(deviceId, nodeId, key)
+    const provider = this.linkedInferenceProvider
+    if (provider === undefined) throw new LinkedInferenceRefused('Open Runtime on the inference provider.')
+    const binding = readLinkedInferenceBinding(args[method === LINKED_INFERENCE_REQUEST ? 0 : 1])
+    if (binding === undefined || args.length !== (method === LINKED_INFERENCE_REQUEST ? 1 : 2)) {
+      throw new LinkedInferenceRefused('Use the approved Desk Build seat.')
+    }
+    if (method !== LINKED_INFERENCE_REQUEST) {
+      if (typeof args[0] !== 'string' || !/^[a-f0-9-]{36}$/.test(args[0])) throw new LinkedInferenceRefused('The inference reservation is unavailable.')
+      const hold = this.linkedInferenceHold
+      if (method === LINKED_INFERENCE_RELEASE && hold?.id !== args[0]) return true
+      if (hold?.id !== args[0] || hold.connection !== connection || !isDeepStrictEqual(hold.binding, binding)) {
+        if (method === LINKED_INFERENCE_RELEASE) return false
+        throw new LinkedInferenceRefused('The inference reservation is unavailable.')
+      }
+      try { hold.check() } catch (error) {
+        this.releaseLinkedInference(hold)
+        throw error
+      }
+      if (method === LINKED_INFERENCE_RELEASE) return this.releaseLinkedInference(hold)
+      const models = provider.source.linkedModels(hold.id)
+      if (models !== undefined) return models
+      this.releaseLinkedInference(hold)
+      throw new LinkedInferenceRefused('The inference reservation is unavailable.')
+    }
+
+    if (this.reachQueue.size > 0 || this.linkedInferenceOpening !== undefined) {
+      throw new LinkedInferenceRefused('The provider already has a decision waiting.')
+    }
+    const check = () => {
+      connection.throwIfAborted()
+      if (this.linkedInferenceProvider !== provider
+        || !isDeepStrictEqual(this.linkedInferencePeer(deviceId, nodeId, key).approval, current.approval)) {
+        throw new LinkedInferenceRefused('The provider changed this link while the reservation was open.')
+      }
+    }
+    const abort = new AbortController()
+    const opening = { abort, check }
+    const signal = AbortSignal.any([connection, abort.signal, AbortSignal.timeout(50_000)])
+    this.linkedInferenceOpening = opening
+    const checkOpening = () => { signal.throwIfAborted(); check() }
+    try {
+      return await this.reachQueue.run(async () => {
+        checkOpening()
+        const { model, sessionSignal } = await provider.source.linkedModel()
+        checkOpening()
+        const { durationMs, maxBodyBytes, maxOutputTokens, requests } = LOCAL_INFERENCE_RESERVATION
+        const expiresAt = Math.min(Date.now() + durationMs, current.until ?? Infinity)
+        const offer = { model, expiresAt, requestsLeft: requests, maxBodyBytes, maxOutputTokens }
+        const consentSignal = AbortSignal.any([signal, sessionSignal])
+        if (!await provider.confirm(current.peer, binding, offer, consentSignal)) {
+          throw new LinkedInferenceRefused('The provider did not approve this reservation.')
+        }
+        consentSignal.throwIfAborted()
+        checkOpening()
+        const reservation = await provider.source.reserveForLink({
+          model, sessionSignal, expiresAt, signal: connection, check: checkOpening,
+          ended: id => {
+            if (this.linkedInferenceHold?.id === id) this.linkedInferenceHold = undefined
+          },
+        })
+        try {
+          checkOpening()
+          if (provider.source.linkedModels(reservation.id) === undefined) {
+            throw new LinkedInferenceRefused('The inference reservation is unavailable.')
+          }
+        } catch (error) {
+          provider.source.revokeReservation(reservation.id)
+          throw error
+        }
+        this.linkedInferenceHold = { provider, id: reservation.id, binding, connection, check }
+        return reservation
+      }, signal)
+    } finally {
+      if (this.linkedInferenceOpening === opening) this.linkedInferenceOpening = undefined
+    }
   }
 
   /** Attach the simulated relay and select which outgoing KnowledgeSync links use it. */
@@ -1144,6 +1287,7 @@ export class RemoteAccess {
 
   private permissionsChanged(): RemoteStatus {
     this.watchPermissionLimits()
+    this.recheckLinkedInference()
     const status = this.status()
     for (const client of this.sockets.clients) {
       const permission = status.devices.find(device => device.id === (client as WebSocket & { deviceId?: string }).deviceId)?.permission
@@ -1470,6 +1614,7 @@ export class RemoteAccess {
   }
 
   private changed(): void {
+    this.recheckLinkedInference()
     this.ctx.emit('remote/changed', this.status())
   }
 
@@ -1880,6 +2025,7 @@ export class RemoteAccess {
     const grant = removed?.permission
     if (removed?.nodeId !== undefined && removed.key !== undefined) this.lending.endLink(removed.key, 'lent')
     writeJson(this.devicesFile, devices.filter(device => device.id !== deviceId))
+    this.recheckLinkedInference()
     this.renewalWaits.get(deviceId)?.finish(new Error('The link ended before it could be renewed.'))
     if (removed?.nodeId !== undefined) {
       this.ctx.get('nodes')?.forgetJoin(removed.nodeId)
@@ -2183,6 +2329,8 @@ export class RemoteAccess {
     ownedListeners.delete(this.ctx.root)
     sharedReachDelegation.delete(this.ctx.root)
     this.confirmReachAtWindow = undefined
+    this.linkedInferenceProvider = undefined
+    this.recheckLinkedInference()
     this.lendingSeats.dispose()
     clearTimeout(this.permissionTimer)
     this.stopEvents()
@@ -2926,6 +3074,21 @@ export class RemoteAccess {
           .then(result => send({ id, result: result ?? null }), (error: unknown) => {
             this.ctx.get('log')?.error('remote.call', `remote.ts ${method}`, error)
             send({ id, error: error instanceof Error ? error.message : String(error) })
+          })
+        return
+      }
+      if (linkedInferenceMethod(method)) {
+        const asking = askingOf(message.as)
+        const allowed = method === LINKED_INFERENCE_REQUEST
+          ? asking?.for.kind === 'person' && asking.for.device === undefined
+          : asking?.for.kind === 'sparky'
+        if (peer === undefined || !tls || key === undefined || reachSignal === undefined || !allowed || asking?.scope !== undefined) {
+          send({ id, error: 'Use the approved Desktop seat over its encrypted computer link.' })
+          return
+        }
+        void this.receiveLinkedInference(method, values, deviceId, peer, key, reachSignal)
+          .then(result => send({ id, result }), (error: unknown) => {
+            send({ id, error: error instanceof LinkedInferenceRefused ? error.message : 'The inference reservation is unavailable.' })
           })
         return
       }

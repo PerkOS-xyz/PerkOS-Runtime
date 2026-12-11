@@ -15,13 +15,14 @@ import { LENDING_GRANTS_HEADER, verifiesLendingGrant } from './lending-grant'
 import { callLendingDesk } from '../plugins/lending'
 import { WebSocket } from 'ws'
 import type { CoreEvent, EncryptionPublicJwk, LendingDeskCalls, LendingGrant, LendingGrantUpdate } from '../../shared/contract'
-import type { Asking } from '../../shared/initiator'
+import { AT_THE_WINDOW, BY_ITSELF, type Asking } from '../../shared/initiator'
 import { heartbeatExpired, LINK_EVENT_CHARS, LINK_EVENT_CHUNKS, LINK_LAG_ALLOWANCE_MS, linkedTimeout, waitsForLinkReach } from '../../shared/linked-timeout'
 import { BOARD_RESUME_HEADER, linkHandshake, PEER_LINK_HEADER, type LinkEnd, type LinkHandshake } from './peer-link-journal'
 import { timed } from './perf'
 import { ENCRYPTED_NODE_LINK_REQUIRED, plainNodeLinksAllowed } from './link-retirement'
 import { readJson, writeJson } from './store'
 import { MAIN_TEST_CALL, MAIN_TEST_RUN_MS } from './main-test-call'
+import { LINKED_INFERENCE_REQUEST, linkedInferenceMethod } from '../../shared/linked-inference'
 import { discoverTls, linkTlsDetails, PinnedLinkAgent, tlsAddress, WrongComputer, type LinkTlsDetails } from './link-tls'
 
 /** The other computer ticks every 10 s; this long without a word means the socket died. */
@@ -258,6 +259,25 @@ export class NodeLink {
     if (this.socket !== socket || !this.encrypted || this.renewing !== undefined || this.credentials.token !== token
       || pin === undefined || thumbprintOf(pin) !== grant.issuer || this.options.renewal?.key()?.thumbprint !== grant.holder) {
       throw new LinkUnavailable('The computer link changed during the lending call.')
+    }
+    return result
+  }
+
+  /** Use the pinned socket directly. Inference reservations never wait in the outbox. */
+  async callLinkedInference(method: string, args: unknown[]): Promise<unknown> {
+    if (!linkedInferenceMethod(method)) throw new Error('Unknown linked inference call.')
+    const socket = this.socket
+    const peer = this.options.pin?.().key
+    const local = this.options.renewal?.key()?.thumbprint
+    if (socket === undefined || !this.encrypted || this.renewing !== undefined || peer === undefined || local === undefined) {
+      throw new LinkUnavailable('Linked inference requires a connected encrypted computer link.')
+    }
+    const { token } = this.credentials
+    const result = await this.callSocket(method, args, method === LINKED_INFERENCE_REQUEST ? AT_THE_WINDOW : BY_ITSELF, undefined)
+    const current = this.options.pin?.().key
+    if (this.socket !== socket || !this.encrypted || this.renewing !== undefined || this.credentials.token !== token
+      || current === undefined || thumbprintOf(current) !== thumbprintOf(peer) || this.options.renewal?.key()?.thumbprint !== local) {
+      throw new LinkUnavailable('The computer link changed during the inference request.')
     }
     return result
   }
