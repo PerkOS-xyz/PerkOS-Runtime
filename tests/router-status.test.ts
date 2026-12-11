@@ -12,12 +12,13 @@ import { Chats } from '../src/main/core/chats'
 import { fileBox } from '../src/main/core/file-box'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
-import type { BotRuntime } from '../src/main/core/runtime'
+import { builderModel, type BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import * as nodeLoad from '../src/main/plugins/node-load'
 import * as router from '../src/main/plugins/router'
 import { ROUTING_VERSION } from '../src/shared/routing'
+import type { RuntimeStatus } from '../src/shared/contract'
 import { BY_ITSELF } from '../src/shared/initiator'
 import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 
@@ -49,6 +50,28 @@ async function core(): Promise<void> {
   await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
   await ctx.plugin(router, { dataDir })
 }
+
+it('reports the selected model’s verified state without assigning a cause from an empty catalog', () => {
+  const builtin: RuntimeStatus = {
+    id: 'builtin', label: 'PerkOS Local', where: 'On this computer', local: true, state: 'unavailable', detail: 'Check the model',
+    models: [], defaultModel: 'local-large', actions: [],
+    builtin: {
+      computer: { system: 'Test', arch: 'arm64', appleSilicon: true, memoryGb: 8, budgetGb: 6 },
+      busy: false, sections: [], models: [{
+        id: 'local-large', label: 'Large', sizeGb: 10, section: 'regular', source: 'fixture',
+        tested: true, thinks: false, needMemoryGb: 12, needDiskGb: 12, haveGb: 0,
+        onDisk: false, inUse: false, recommended: false, fitsMemory: false, fitsDisk: true, unavailable: 'memory',
+      }],
+    },
+  }
+  expect(builderModel(builtin, '')).toEqual({ model: 'local-large', modelUnavailable: true, modelState: 'memory' })
+  expect(builderModel({ ...builtin, builtin: undefined }, '').modelState).toBe('runtime-unavailable')
+  const ready = { ...builtin, id: 'test-runtime', state: 'ready' as const, models: ['small'], defaultModel: 'small' }
+  expect(builderModel(ready, '').modelState).toBe('ready')
+  expect(builderModel(ready, 'unknown-model').modelState).toBe('not-listed')
+  expect(builderModel({ ...ready, models: [] }, 'unknown-model').modelState).toBeUndefined()
+  expect(builderModel(undefined, 'unknown-model').modelState).toBeUndefined()
+})
 
 it('reports only builders compatible with each project’s access', async () => {
   await core()
@@ -179,9 +202,9 @@ it('reports the builder slots, queue, availability and last finish across busine
   const self = ctx.nodes.self()
   expect(status).toMatchObject({ version: ROUTING_VERSION, nodeId: self.id, name: self.name, takes: true, limit: 1, working: 1, queued: 1 })
   expect(status.builders).toEqual([
-    { id: first.id, name: first.name, runtime: 'fake', model: 'm', role: 'developer', accessLevels: ['ask', 'full'], free: false },
-    { id: second.id, name: second.name, runtime: 'fake', model: 'm', role: 'developer', accessLevels: ['ask', 'full'], free: false },
-    { id: free.id, name: free.name, runtime: 'fake', model: 'm', role: 'developer', accessLevels: ['ask', 'full'], free: true },
+    { id: first.id, name: first.name, runtime: 'fake', model: 'm', modelState: 'ready', role: 'developer', accessLevels: ['ask', 'full'], free: false },
+    { id: second.id, name: second.name, runtime: 'fake', model: 'm', modelState: 'ready', role: 'developer', accessLevels: ['ask', 'full'], free: false },
+    { id: free.id, name: free.name, runtime: 'fake', model: 'm', modelState: 'ready', role: 'developer', accessLevels: ['ask', 'full'], free: true },
   ])
   expect(status.projects).toEqual({
     [project.id]: { folder: true, held: false, builders: [first.id, free.id] },

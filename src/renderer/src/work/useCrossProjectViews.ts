@@ -1,3 +1,4 @@
+import { watchVisiblePolling } from '../visible-polling'
 import { useCallback, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { BoardSnapshot } from '../../../shared/board-events'
 import type { Bot, NodeView, Org, ProjectDecisions, WorkState } from '../../../shared/contract'
@@ -299,24 +300,37 @@ export function useCrossProjectViews(input: Inputs) {
         publish()
       }
     })
-    const decisionTimer = setInterval(() => {
+    const refreshDecisions = () => {
       for (const [id, read] of projects) {
         const source = read.board?.stale ? undefined : read.board?.source
         if (source) loadDecisions(id, read, source)
         else loadBoard(id, read)
       }
-    }, DECISIONS_MS)
-    const workTimer = setInterval(refreshPeers, BOARD_POLL_MS)
-    const clock = setInterval(() => setReads(current => ({ ...current, now: Date.now() })), 1_000)
+    }
+    let refreshOnShow = document.visibilityState !== 'visible'
+    const stopPolling = watchVisiblePolling(() => {
+      if (refreshOnShow) {
+        refreshDecisions()
+        refreshPeers()
+        setReads(current => ({ ...current, now: Date.now() }))
+      }
+      refreshOnShow = true
+      const decisionTimer = setInterval(refreshDecisions, DECISIONS_MS)
+      const workTimer = setInterval(refreshPeers, BOARD_POLL_MS)
+      const clock = setInterval(() => setReads(current => ({ ...current, now: Date.now() })), 1_000)
+      return () => {
+        clearInterval(decisionTimer)
+        clearInterval(workTimer)
+        clearInterval(clock)
+      }
+    })
     return () => {
       active = false
       actions.current = undefined
       queue.cancel(visit)
       off()
       offBoards()
-      clearInterval(decisionTimer)
-      clearInterval(workTimer)
-      clearInterval(clock)
+      stopPolling()
       setReads(emptyReads())
     }
   }, [enabled, boards, localId, queue])

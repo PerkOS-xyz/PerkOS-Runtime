@@ -13,18 +13,25 @@ const view = option('--view')
 const size = /^(\d+)x(\d+)$/.exec(option('--size') || '')
 // --measure-cpu watches the page for that many seconds in place of capturing it.
 const measuring = args.includes('--measure-cpu')
-const seconds = Number(option('--measure-cpu'))
+const comparing = args.includes('--measure-window')
+const seconds = Number(option(comparing ? '--measure-window' : '--measure-cpu'))
+const contention = option('--contended')
+const output = option('--out')
 const pausing = args.includes('--pause-animation')
 const pausedAnimation = option('--pause-animation')
 // A measured page runs in a real window in front, unless --offscreen keeps the capture surface.
-const offscreen = !measuring || args.includes('--offscreen')
+const offscreen = (!measuring && !comparing) || args.includes('--offscreen')
 const { discoverViews, captureUsage } = require('./shot-views.cjs')
 const views = discoverViews()
 const capture = views.get(view)
-if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds > 3600 : !option('--out')) || (pausing && (!measuring || !pausedAnimation || pausedAnimation.startsWith('--'))) || !capture || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
+if (!size || (comparing ? measuring || offscreen || !output || output.startsWith('--') || !Number.isFinite(seconds) || seconds < 1 || seconds > 120
+  : measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds > 3600 : !output)
+  || (args.includes('--contended') && (!comparing || !contention || contention.startsWith('--'))) || (pausing && (!measuring || !pausedAnimation || pausedAnimation.startsWith('--'))) || !capture || (option('--chat') && !['open', 'closed'].includes(option('--chat')))) {
   console.error(captureUsage(views)); app.exit(1)
 } else if (Number(size[1]) < 320 || Number(size[2]) < 240 || Number(size[1]) > 8192 || Number(size[2]) > 8192) {
   console.error('Screenshot size must be between 320x240 and 8192x8192'); app.exit(1)
+} else if (comparing && !process.env.PERKOS_SHOT_DATA) {
+  console.error('Start the window comparison with npm run shot so it uses a temporary profile.'); app.exit(1)
 } else {
   if (process.env.PERKOS_SHOT_DATA) app.setPath('userData', process.env.PERKOS_SHOT_DATA)
   const finish = code => app.exit(code)
@@ -35,8 +42,8 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
   const waitMs = Math.min(120000, Math.max(30000, Number(process.env.PERKOS_SHOT_WAIT_MS) || 30000))
   const timeout = setTimeout(() => {
     if (rendererErrors.length) checkFailure(pageError())
-    else toolFailure(`${measuring ? 'CPU measurement' : 'Screenshot'} timed out waiting for the page or frame`)
-  }, waitMs + (measuring ? seconds * 1000 : 0))
+    else toolFailure(`${comparing ? 'Window comparison' : measuring ? 'CPU measurement' : 'Screenshot'} timed out`)
+  }, waitMs + (comparing ? 6 * (seconds + 4) * 1000 : measuring ? seconds * 1000 : 0))
   // Reports the CPU each process used while the ready page ran, as a share of one
   // core, with the animations that ran throughout. A view's measure entry adds its
   // own query, a check of its fixture and a check of those animations.
@@ -98,11 +105,11 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
     console.log('Animation targets and properties:', JSON.stringify(animations))
   }
   app.commandLine.appendSwitch('force-device-scale-factor', '1')
-  console.log(`Starting ${view} ${measuring ? 'CPU measurement' : 'capture'} at ${size[1]}x${size[2]}`)
+  console.log(`Starting ${view} ${comparing ? 'window comparison' : measuring ? 'CPU measurement' : 'capture'} at ${size[1]}x${size[2]}`)
   app.whenReady().then(async () => {
     let window
     try {
-      window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: !offscreen, webPreferences: { offscreen, contextIsolation: true, sandbox: true, backgroundThrottling: false } })
+      window = new BrowserWindow({ width: Number(size[1]), height: Number(size[2]), useContentSize: true, show: !offscreen, webPreferences: { offscreen, contextIsolation: true, sandbox: true, backgroundThrottling: comparing } })
       window.webContents.on('console-message', details => {
         if (details.level === 'error') rendererErrors.push(details.message)
       })
@@ -125,16 +132,25 @@ if (!size || (measuring ? !Number.isFinite(seconds) || seconds <= 0 || seconds >
       }
       const query = { shot: view, chat: option('--chat') || 'open', team: option('--team') || 'closed', ...(option('--density') ? { density: option('--density') } : {}), ...capture.query, ...(measuring ? capture.measure?.query : {}) }
       await Promise.all([window.loadFile(resolve('out/renderer/index.html'), { query }), ...emulation])
-      if (measuring && !offscreen) {
+      if ((measuring || comparing) && !offscreen) {
         if (process.platform === 'darwin') app.focus({ steal: true })
         window.focus()
       }
       const readySelector = capture.ready ?? '[data-shot-ready]'
       await window.webContents.executeJavaScript(`new Promise(async resolve => { const wait = async () => { if (!document.querySelector(${JSON.stringify(readySelector)})) return setTimeout(wait, 50); await document.fonts.ready; setTimeout(resolve, 1200) }; wait() })`)
-      const out = measuring ? undefined : resolve(option('--out'))
+      const out = measuring ? undefined : resolve(output)
       const context = { contents, view, size, option, out, writeArtifact }
       await capture.prepare?.(context)
       if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
+      if (comparing) {
+        const { compareWindowLoad } = require('./shot-window-load.cjs')
+        const report = await compareWindowLoad({ window, app, seconds, contention, fixture: { view, width: Number(size[1]), height: Number(size[2]), query } })
+        if (rendererErrors.length) throw new Error(pageError())
+        await writeArtifact(out, JSON.stringify(report, null, 2) + '\n')
+        console.log(`${out} (${report.cpuComparable ? 'CPU samples comparable' : 'CPU samples not comparable'})`)
+        clearTimeout(timeout); finish(report.cpuComparable ? 0 : 2)
+        return
+      }
       if (measuring) {
         await measureCpu(context)
         clearTimeout(timeout); finish(0)
