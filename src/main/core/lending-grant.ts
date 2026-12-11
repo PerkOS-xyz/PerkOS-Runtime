@@ -2,7 +2,7 @@ import { LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
-import { LENDING_ACTIONS, type LendingAction, type LendingAudit, type LendingAuditSummary, type LendingGrant, type LendingGrantDraft, type LendingGrantUpdate, type LendingGrantView, type LendingLimits, type LendingSandboxLimits, type LendingTaskRef, type LendingUsage } from '../../shared/contract'
+import { LENDING_ACTIONS, type LendingAction, type LendingAudit, type LendingAuditSummary, type LendingGrant, type LendingGrantDraft, type LendingGrantUpdate, type LendingGrantView, type LendingLimits, type LendingOutcome, type LendingSandboxLimits, type LendingTaskRef, type LendingUsage } from '../../shared/contract'
 import { appendLendingEvent, emptyLendingJournal, lendingReceiptHash, lendingReceipts, sameLendingClaim, verifiesLendingJournal,
   verifiesLendingReceipt, type LendingJournal, type LendingJournalEvent, type LendingReceipt,
   type LendingTaskJournalEvent, type SettledLendingReceipt } from '../plugins/lending/journal'
@@ -152,9 +152,10 @@ function addUsage(before: LendingUsage, delta: LendingUsage): LendingUsage {
   return usage
 }
 
+const claimKey = ({ taskId, counter }: LendingTaskRef): string => JSON.stringify([taskId, counter])
+
 function auditSummary(record: KeptGrant, journal: LendingJournal, receipts: ReturnType<typeof lendingReceipts>): LendingAuditSummary {
   const meteredUsage = usageOf(record.usage)
-  const claimKey = ({ taskId, counter }: LendingTaskRef) => JSON.stringify([taskId, counter])
   const observed = new Set(journal.entries.flatMap(({ event }) => 'task' in event ? [claimKey(event.task)] : []))
   const accepted = new Set<string>()
   const receiptUsage = { tokens: 0, minutes: 0 }
@@ -182,6 +183,97 @@ function auditSummary(record: KeptGrant, journal: LendingJournal, receipts: Retu
         journalSigned: journal.entries.some(({ event }) => event.kind === 'ended' && event.endedAt === at) }
   return { direction: record.direction, acceptedTasks: accepted.size, signedReceipts: receipts.length, countersignedReceipts,
     claimsWithoutReceipt: observed.size, receiptUsage, ...(meteredUsage === undefined ? {} : { meteredUsage }), reconciliation, access }
+}
+
+export type LendingReconciliation =
+  | { state: 'invalid'; invalid: 'lender' | 'borrower' | 'contract' | 'usage' }
+  | {
+      state: 'no-activity' | 'pending' | 'matched' | 'divergent'
+      matchedReceipts: number
+      pendingClaims: number
+      divergentClaims: number
+      observedUsage: LendingUsage
+    }
+
+type ClaimReceipt = Pick<LendingReceipt, 'taskId' | 'tokens' | 'minutes'> & { hash: string; outcome?: LendingOutcome }
+type ClaimEvidence = { receipt?: ClaimReceipt; divergent?: true }
+
+function readAuditCopy(value: unknown, direction: LendingGrantView['direction']) {
+  const { grant, issuerKey, journal } = fields(value)
+  const chain = journal as LendingJournal | undefined
+  try {
+    if (!chain || !Array.isArray(chain.entries) || !verifiesLendingGrant(grant, issuerKey as PublicJwk)) return undefined
+    const author = direction === 'lent' ? grant.issuer : grant.holder
+    if (!verifiesLendingJournal(chain, grant, author)) return undefined
+  } catch {
+    return undefined // A malformed file cannot establish the contract or author.
+  }
+  const claims = new Map<string, ClaimEvidence>()
+  for (const { event } of chain.entries) {
+    const ref = 'task' in event ? event.task : 'receipt' in event ? event.receipt : undefined
+    if (ref === undefined) continue
+    const key = claimKey(ref)
+    const activity = claims.get(key) ?? {}
+    claims.set(key, activity)
+    if (!('receipt' in event)) continue
+    const { receipt } = event
+    if (receipt.modelRoute !== grant.seat.modelRoute || receipt.startedAt < grant.issuedAt) return undefined
+    const hash = lendingReceiptHash(receipt)
+    const outcome = 'outcome' in receipt ? receipt.outcome : undefined
+    const existing = activity.receipt
+    if (existing === undefined) {
+      activity.receipt = { hash, outcome, taskId: receipt.taskId, tokens: receipt.tokens, minutes: receipt.minutes }
+    } else if (existing.hash !== hash || (existing.outcome !== undefined && outcome !== undefined && existing.outcome !== outcome)) {
+      activity.divergent = true
+    } else if (outcome !== undefined) {
+      existing.outcome = outcome
+    }
+  }
+  return { grant, claims, signed: chain.entries.length > 0 }
+}
+
+/** Compare two audit exports against the caller's locally verified grant. Agreement covers the supplied copies. */
+export function reconcileLendingAudits(expectedGrant: LendingGrant, lenderCopy: unknown, borrowerCopy: unknown): LendingReconciliation {
+  const lender = readAuditCopy(lenderCopy, 'lent')
+  if (lender === undefined) return { state: 'invalid', invalid: 'lender' }
+  const borrower = readAuditCopy(borrowerCopy, 'borrowed')
+  if (borrower === undefined) return { state: 'invalid', invalid: 'borrower' }
+  if (!isDeepStrictEqual(lender.grant, expectedGrant) || !isDeepStrictEqual(borrower.grant, expectedGrant)) {
+    return { state: 'invalid', invalid: 'contract' }
+  }
+
+  let matchedReceipts = 0
+  let pendingClaims = 0
+  let divergentClaims = 0
+  let observedUsage = { ...EMPTY_USAGE }
+  const accepted = new Set<string>()
+  for (const claim of new Set([...lender.claims.keys(), ...borrower.claims.keys()])) {
+    const lent = lender.claims.get(claim)
+    const borrowed = borrower.claims.get(claim)
+    const left = lent?.receipt
+    const right = borrowed?.receipt
+    if (lent?.divergent || borrowed?.divergent || (left !== undefined && right !== undefined
+      && (left.hash !== right.hash || (left.outcome !== undefined && right.outcome !== undefined && left.outcome !== right.outcome)))) {
+      divergentClaims++
+      continue
+    }
+    if (left?.outcome === undefined || right?.outcome === undefined) {
+      pendingClaims++
+      continue
+    }
+    matchedReceipts++
+    const newTask = left.outcome === 'accepted' && !accepted.has(left.taskId)
+    if (newTask) accepted.add(left.taskId)
+    try {
+      observedUsage = addUsage(observedUsage, { tasks: newTask ? 1 : 0, tokens: left.tokens, minutes: left.minutes })
+    } catch {
+      return { state: 'invalid', invalid: 'usage' }
+    }
+  }
+  const state = divergentClaims > 0 ? 'divergent'
+    : pendingClaims > 0 || !lender.signed || !borrower.signed ? 'pending'
+      : matchedReceipts === 0 ? 'no-activity' : 'matched'
+  return { state, matchedReceipts, pendingClaims, divergentClaims, observedUsage }
 }
 
 function endClaims(grant: LendingGrant, at: number) {
