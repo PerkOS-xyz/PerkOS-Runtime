@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { checkServerIdentity } from 'node:tls'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { WebSocket } from 'ws'
-import type { KernelAdmissionView, KernelCloudTransferPreview, KernelExecutionView, KernelProjectTarget, KernelRunView } from '../../shared/kernel-execution'
+import type { KernelAdmissionView, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelExecutionView, KernelProjectTarget, KernelRunView } from '../../shared/kernel-execution'
 import { projectScope } from './board'
 import { field } from './json'
 import { readJson, writeJson } from './store'
@@ -15,6 +15,7 @@ declare module '@deepseek-ai/cordis' {
 
 const version = 'perkos.execution/v1alpha1'
 const maxFrame = 256 * 1024
+const cloudPreviewChanged = 'The Cloud preview changed. Open it again before confirming.'
 const states = ['queued', 'running', 'waiting', 'cancelling', 'reconciling', 'interrupted', 'succeeded', 'failed', 'cancelled'] as const
 const terminal: ReadonlySet<KernelRunView['state']> = new Set(['succeeded', 'failed', 'cancelled', 'interrupted'])
 const id = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(value)
@@ -129,6 +130,8 @@ export class KernelExecution extends Service {
   private readonly profile: Profile | undefined
   private readonly file: string
   private readonly bindingFile: string
+  private readonly cloudReceipts: string
+  private readonly cloudConfirmations = new Map<string, Promise<KernelCloudTransferReceipt | null>>()
   private readonly active = new Map<string, { socket?: WebSocket; retry?: ReturnType<typeof setTimeout> }>()
   private readonly starts = new Map<string, Promise<KernelAdmissionView>>()
   private journal: Journal
@@ -137,6 +140,7 @@ export class KernelExecution extends Service {
   constructor(ctx: Context, { dataDir }: { dataDir: string }) {
     super(ctx, 'kernelExecution')
     this.bindingFile = join(dataDir, 'kernel-execution.json')
+    this.cloudReceipts = join(dataDir, 'kernel-cloud-transfer-intents')
     try { this.profile = profileAt(this.bindingFile) }
     catch { this.profile = undefined }
     const profile = this.profile
@@ -216,17 +220,49 @@ export class KernelExecution extends Service {
       scope: destination.scope,
       authority: destination.authority,
     }
-    const key = digest(['cloud-transfer-preview-v1', account, metadata])
-    return { account, projectName: project.name, metadata, key, revision: digest([key, signedIn.signedInAt, project.name]) }
+    const key = digest(['cloud-transfer-intent-v1', account, metadata,
+      binding.scope, binding.authority, binding.principalId, binding.origin, binding.fingerprint])
+    const receipt = this.cloudTransferReceipt(key)
+    return { account, projectName: project.name, metadata, key, revision: digest([key, signedIn.signedInAt, project.name]),
+      ...(receipt && { receipt }) }
   }
 
-  async confirmCloudTransferPreview(projectId: string, expectedRevision: string, confirm: (preview: KernelCloudTransferPreview) => Promise<boolean>): Promise<boolean> {
+  private cloudTransferReceipt(key: string): KernelCloudTransferReceipt | undefined {
+    const saved = readJson(join(this.cloudReceipts, key + '.json'), undefined)
+    if (saved === undefined) return
+    const recordedAt = field(saved, 'recordedAt')
+    if (field(saved, 'intentKey') !== key || field(saved, 'state') !== 'recorded-locally'
+      || typeof recordedAt !== 'string' || !Number.isFinite(Date.parse(recordedAt))) {
+      throw new Error('The local Cloud transfer receipt is invalid.')
+    }
+    return { intentKey: key, state: 'recorded-locally', recordedAt }
+  }
+
+  async confirmCloudTransferPreview(projectId: string, expectedRevision: string,
+    confirm: (preview: KernelCloudTransferPreview) => Promise<boolean>): Promise<KernelCloudTransferReceipt | null> {
     const preview = this.previewCloudTransfer(projectId)
-    const changed = 'The Cloud preview changed. Open it again before confirming.'
-    if (preview.revision !== expectedRevision) throw new Error(changed)
-    if (!await confirm(preview)) return false
-    if (this.previewCloudTransfer(projectId).revision !== expectedRevision) throw new Error(changed)
-    return true
+    if (preview.revision !== expectedRevision) throw new Error(cloudPreviewChanged)
+    if (preview.receipt) return preview.receipt
+    const pending = this.cloudConfirmations.get(expectedRevision)
+    if (pending) return pending
+    const recording = this.recordCloudTransferIntent(projectId, preview, confirm)
+      .finally(() => { this.cloudConfirmations.delete(expectedRevision) })
+    this.cloudConfirmations.set(expectedRevision, recording)
+    return recording
+  }
+
+  private async recordCloudTransferIntent(projectId: string, preview: KernelCloudTransferPreview,
+    confirm: (preview: KernelCloudTransferPreview) => Promise<boolean>): Promise<KernelCloudTransferReceipt | null> {
+    if (!await confirm(preview) || this.stopped) return null
+    const current = this.previewCloudTransfer(projectId)
+    if (current.revision !== preview.revision) throw new Error(cloudPreviewChanged)
+    if (current.receipt) return current.receipt
+    // The key binds the intent to its account and authorities without storing the preview or its contents.
+    const receipt: KernelCloudTransferReceipt = {
+      intentKey: current.key, state: 'recorded-locally', recordedAt: new Date().toISOString(),
+    }
+    writeJson(join(this.cloudReceipts, current.key + '.json'), receipt)
+    return receipt
   }
 
   start(projectId: string, taskId: string, taskRevision: number): Promise<KernelAdmissionView> {

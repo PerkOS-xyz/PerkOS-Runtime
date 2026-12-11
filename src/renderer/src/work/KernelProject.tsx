@@ -66,14 +66,12 @@ export function KernelProject({ projectId }: { projectId: string }) {
 function CloudTransferPreview({ projectId }: { projectId: string }) {
   const [preview, setPreview] = useState<KernelCloudTransferPreview>()
   const [busy, setBusy] = useState(false)
-  const [confirmed, setConfirmed] = useState(false)
   const [error, setError] = useState('')
   const kernel = window.perkos.kernelExecution
 
   async function show(): Promise<void> {
     setBusy(true)
     setError('')
-    setConfirmed(false)
     setPreview(undefined)
     try { setPreview(await kernel.previewCloudTransfer(projectId)) }
     catch (error) { setError(error instanceof Error ? error.message : String(error)) }
@@ -83,7 +81,10 @@ function CloudTransferPreview({ projectId }: { projectId: string }) {
   async function confirm(revision: string): Promise<void> {
     setBusy(true)
     setError('')
-    try { setConfirmed(await kernel.confirmCloudTransferPreview(projectId, revision)) }
+    try {
+      const receipt = await kernel.confirmCloudTransferPreview(projectId, revision)
+      if (receipt) setPreview(current => current?.revision === revision ? { ...current, receipt } : current)
+    }
     catch (error) {
       setPreview(undefined)
       setError(error instanceof Error ? error.message : String(error))
@@ -97,10 +98,13 @@ function CloudTransferPreview({ projectId }: { projectId: string }) {
       <p>{preview.projectName} · {preview.account.chain} · {preview.account.wallet}</p>
       <pre aria-label="Proposed Cloud transfer metadata">{JSON.stringify(preview.metadata, null, 2)}</pre>
       <p>Intent key <code>{preview.key}</code></p>
-      <button type="button" className="ghost" disabled={busy || confirmed}
-        onClick={() => void confirm(preview.revision)}>Confirm preview</button>
+      {preview.receipt
+        ? <p role="status">Transfer intent recorded locally on{' '}
+          <time dateTime={preview.receipt.recordedAt}>{new Date(preview.receipt.recordedAt).toLocaleString()}</time>.
+          Cloud transfer requires a separate flow.</p>
+        : <button type="button" className="ghost" disabled={busy}
+          onClick={() => void confirm(preview.revision)}>Record transfer intent</button>}
     </>}
-    {confirmed && <p role="status">Preview confirmed on this computer.</p>}
     {error && <p role="alert">{error}</p>}
   </section>
 }

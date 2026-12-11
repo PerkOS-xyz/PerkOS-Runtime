@@ -14,6 +14,13 @@ export interface KernelCloudTransferPreview {
   }
   key: string
   revision: string
+  receipt?: KernelCloudTransferReceipt
+}
+
+export interface KernelCloudTransferReceipt {
+  intentKey: string
+  state: 'recorded-locally'
+  recordedAt: string
 }
 
 /** The desktop receives only the identifiers needed to follow a Kernel execution. */
