@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, readdirSync } from 'node:fs'
 import { writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -11,7 +11,7 @@ import { LendingGrants } from '../../core/lending-grant'
 import { readJson, writeJson } from '../../core/store'
 import { BorrowerAttempts, type BorrowerAttemptRecord, type BorrowerClaimAuthority } from './borrower-attempt'
 import { createLendingBundle, lendingCommitId, lendingGit, withLendingObjects } from './bundle'
-import { countersignLendingReceipt, lendingContentHash, lendingReceiptHash, lendingReceipts, sameLendingClaim, verifiedPatchReceipt } from './journal'
+import { countersignLendingReceipt, lendingContentHash, lendingReceiptHash, lendingReceipts, sameLendingClaim, verifiedPatchReceipt, verifiesLendingReceipt } from './journal'
 import { normalizeLendingPatch } from './patch'
 
 const SEAT = 'lending:'
@@ -26,8 +26,27 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-type SavedAttempt = { record: BorrowerAttemptRecord; result?: LendingPatchPayload; bundleHash?: string }
+type ReturnedDelivery = { branch: string; path: string; base: string; tree: string; repository: string; common: string; projectId: string; brief: string }
+type SavedAttempt = { record: BorrowerAttemptRecord; result?: LendingPatchPayload; bundleHash?: string; brief?: string; returned?: ReturnedDelivery }
 type Claim = NonNullable<ReturnType<BorrowerClaimAuthority['currentClaim']>>
+type ReturnedRetry = ReturnedDelivery & { source: Claim; counter: number; grantId: string; receiptHash: string; bundleHash: string; runId: string; runNumber: number; briefAtSelection: string }
+
+function lendingText(task: Task): string {
+  const scope = task.files?.length ? 'Allowed files: ' + JSON.stringify(task.files) : undefined
+  return [task.name, task.prompt, scope].filter(Boolean).join('\n\n')
+}
+
+function lendingAcceptance(task: Task): string {
+  return task.acceptance?.trim() || 'Complete and verify the work described in the task.'
+}
+
+function briefHash(text: string, acceptance: string): string {
+  return lendingContentHash(JSON.stringify([text, acceptance]))
+}
+
+function lendingBrief(task: Task): string {
+  return briefHash(lendingText(task), lendingAcceptance(task))
+}
 
 export class LendingBorrower extends Service {
   static readonly inject = ['nodes', 'projects']
@@ -161,7 +180,8 @@ export class LendingBorrower extends Service {
 
   recordOutcome(task: Task, outcome: LendingOutcome): void {
     const grantId = borrowedSeatGrant(task.agentId)
-    const saved = this.latest(task.id)?.record
+    const entry = this.latest(task.id)
+    const saved = entry?.record
     if (grantId === undefined || saved?.ref.grantId !== grantId || saved.claim.runId !== task.attempt?.runId
       || saved.claim.ownerNode !== task.ownerNode || saved.claim.counter !== task.ownerCounter
       || task.ownerNode !== this.ctx.nodes.self().id) return
@@ -172,10 +192,74 @@ export class LendingBorrower extends Service {
     const key = this.ctx.nodes.key
     if (key === undefined) throw new Error('The lending journal signing key is unavailable.')
     const settled = countersignLendingReceipt(key, record.grant, receipt, outcome)
+    if (outcome === 'sent back' && entry !== undefined && saved.phase === 'finished' && saved.state === 'done' && !saved.recovered
+      && task.branch === 'perkos/borrowed-' + saved.claim.runId && task.worktree && task.diffStart && task.diffBase === task.diffStart && task.reviewTree) {
+      const checkout = this.ctx.projects.readyFolder(task.projectId)
+      const brief = lendingBrief(task)
+      const submission = this.grants.journal(grantId).entries.some(({ event }) => event.kind === 'submitted'
+        && sameLendingClaim(event.task, saved.ref) && event.textHash === lendingContentHash(lendingText(task)))
+      if (checkout?.common && submission && (entry.brief === undefined || entry.brief === brief)) {
+        try {
+          this.save({ ...entry, returned: { branch: task.branch, path: task.worktree, base: task.diffStart,
+            tree: task.reviewTree, repository: checkout.path, common: checkout.common, projectId: task.projectId, brief } })
+        } catch (error) { this.report(task.id, error) }
+      }
+    }
     this.grants.recordReceipt(key, settled)
     const hash = lendingReceiptHash(settled)
     this.pendingOutcomes.set(hash, { grant: record.grant, receipt: settled })
     void this.sendOutcome(hash)
+  }
+
+  private retryFile(id: string): string {
+    return this.file(id).replace(/\.json$/, '-retry.json')
+  }
+
+  private retryReceipt(taskId: string, grant: LendingGrant, saved: SavedAttempt | undefined) {
+    const record = saved?.record
+    if (record?.phase !== 'finished' || record.state !== 'done' || record.recovered || record.ref.taskId !== taskId || record.ref.grantId !== grant.id) return
+    const journal = this.grants.journal(grant.id)
+    const receipt = lendingReceipts(journal).find(each => sameLendingClaim(each, record.ref))
+    if (receipt === undefined || !('outcome' in receipt) || receipt.outcome !== 'sent back' || saved?.bundleHash !== receipt.bundleHash
+      || !verifiesLendingReceipt(receipt, grant)) return
+    return receipt
+  }
+
+  prepareReturnedRetry(task: Task, grant: LendingGrant): void {
+    const existing = this.selectedReturnedRetry(task)
+    if (existing?.grantId === grant.id && task.status === 'Backlog') return
+    const saved = this.latest(task.id)
+    const delivery = saved?.returned
+    const prior = saved?.record
+    const receipt = this.retryReceipt(task.id, grant, saved)
+    const { runId: previousRun, runNumber } = task.attempt ?? {}
+    if (task.status !== 'Backlog' || task.agentId !== undefined || prior === undefined || delivery === undefined || receipt === undefined
+      || prior.claim.ownerNode !== task.ownerNode || prior.claim.counter !== task.ownerCounter || prior.claim.runId !== previousRun
+      || runNumber === undefined || !Number.isSafeInteger(runNumber + 1) || task.pr !== undefined || task.mergeRequest !== undefined
+      || delivery.projectId !== task.projectId || delivery.branch !== task.branch || delivery.path !== task.worktree
+      || delivery.base !== task.diffStart || delivery.base !== task.diffBase || delivery.brief !== lendingBrief(task)) {
+      throw new Error('Choose the same borrowed seat for its unchanged, signed returned delivery.')
+    }
+    const briefAtSelection = lendingContentHash(JSON.stringify([delivery.brief, task.feedback ?? '']))
+    writeJson(this.retryFile(task.id), { ...delivery, source: prior.claim, counter: prior.ref.counter, grantId: grant.id,
+      receiptHash: lendingReceiptHash(receipt), bundleHash: receipt.bundleHash, runId: randomUUID(), runNumber: runNumber + 1,
+      briefAtSelection } satisfies ReturnedRetry)
+  }
+
+  selectedReturnedRetry(task: Task): ReturnedRetry | undefined {
+    if (task.branch === undefined || task.worktree === undefined) return
+    const retry = readJson(this.retryFile(task.id), undefined) as ReturnedRetry | undefined
+    if (retry === undefined || task.ownerNode !== this.ctx.nodes.self().id || task.ownerNode !== retry.source.ownerNode
+      || task.ownerCounter !== retry.source.counter || task.projectId !== retry.projectId || task.worktree !== retry.path
+      || task.branch !== retry.branch || task.diffStart !== retry.base || task.diffBase !== retry.base || task.pr !== undefined
+      || task.mergeRequest !== undefined || borrowedSeatGrant(task.agentId) !== retry.grantId
+      || (task.attempt?.runId !== retry.source.runId && task.attempt?.runId !== retry.runId)
+      || retry.briefAtSelection !== lendingContentHash(JSON.stringify([lendingBrief(task), task.feedback ?? '']))) return
+    const grant = this.grant(task.agentId)?.grant
+    if (grant === undefined) return
+    const prior = this.history(task.id)[retry.counter]
+    const receipt = this.retryReceipt(task.id, grant, prior)
+    if (receipt !== undefined && lendingReceiptHash(receipt) === retry.receiptHash && receipt.bundleHash === retry.bundleHash) return retry
   }
 
   private async sendOutcome(hash: string): Promise<void> {
@@ -247,6 +331,8 @@ export class LendingBorrower extends Service {
       record: record.phase === 'submitting' ? record : { ...record, body: { text: '', acceptance: '', files: [] } },
       result: result ?? previous?.result,
       bundleHash: 'bundleHash' in record.body ? record.body.bundleHash : previous?.bundleHash,
+      brief: record.body.text === '' ? previous?.brief : briefHash(record.body.text, record.body.acceptance),
+      returned: saved.returned ?? previous?.returned,
     }
     writeJson(this.file(taskId), history)
   }
@@ -278,7 +364,7 @@ export class LendingBorrower extends Service {
     this.cancelling.delete(id)
   }
 
-  async patch(task: Task, repository: string, base: string, signal: AbortSignal): Promise<Buffer | undefined> {
+  async patch(task: Task, repository: string, base: string, signal: AbortSignal, retry?: ReturnedRetry): Promise<Buffer | undefined> {
     const claim = this.claim(task)
     if (claim === undefined) return
     const previous = this.latest(task.id)?.record
@@ -293,9 +379,8 @@ export class LendingBorrower extends Service {
       let state
       if (!resume) {
         if (previous !== undefined && previous.phase !== 'finished') await this.cancel(task.id)
-        const scope = task.files?.length ? 'Allowed files: ' + JSON.stringify(task.files) : undefined
-        const text = [task.name, task.prompt, scope].filter(Boolean).join('\n\n')
-        const acceptance = task.acceptance?.trim() || 'Complete and verify the work described in the task.'
+        const text = lendingText(task)
+        const acceptance = lendingAcceptance(task)
         if (text.length > 32_000 || acceptance.length > 16_000 || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(text + acceptance)) {
           throw new Error('The task brief exceeds the lending desk’s text limits.')
         }
@@ -303,7 +388,14 @@ export class LendingBorrower extends Service {
         if (looksSecret([text, acceptance, notes].join('\n'))) throw new Error('The lending task brief contains a secret.')
         const bundle = await createLendingBundle(repository, base, grant.limits.maxBundleBytes)
         signal.throwIfAborted()
-        if (this.match(task.id, claim) === undefined) return
+        const latest = this.match(task.id, claim)
+        if (latest === undefined) return
+        if (retry !== undefined) {
+          this.available(latest.agentId!)
+          if (this.selectedReturnedRetry(latest)?.runId !== retry.runId || bundle.bundleHash !== retry.bundleHash) {
+            throw new Error('The returned lending delivery or its base changed.')
+          }
+        }
         state = await this.attempts.start(grant.id, task.id, { text, acceptance, ...(notes ? { notes } : {}),
           bundleHash: bundle.bundleHash, bundleBytes: bundle.bundleBytes, bundle: bundle.bytes.toString('base64') }).catch(error => {
           this.report(task.id, error)

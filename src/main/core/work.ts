@@ -3295,16 +3295,20 @@ export class Work extends Service {
     const borrower = this.ctx.get('lendingBorrower')
     const self = this.ctx.nodes.self()
     if (!task || !project || !borrower || !this.ctx.projects.owns(task) || task.status !== 'Backlog' || this.runs.has(taskId)
-      || this.ctx.projects.boardColumns(project.id) || !this.ctx.projects.readyFolder(project.id)?.common
-      || task.branch !== undefined || task.worktree !== undefined) {
+      || this.ctx.projects.boardColumns(project.id) || !this.ctx.projects.readyFolder(project.id)?.common) {
       throw new Error('Choose a task in Backlog on a project with a Git checkout on this computer.')
     }
     const agentId = borrowedSeatId(grantId)
     const exclusion = buildNodeExclusion(project, self.id) ?? buildAgentExclusion(project, self.id, agentId)
     if (exclusion !== undefined) throw new Error(exclusion)
     const { grant } = borrower.available(agentId)
+    const returned = task.branch !== undefined || task.worktree !== undefined
+    if (returned) {
+      if (this.editingTask(taskId)) throw new Error('Finish editing the returned delivery before assigning it.')
+      borrower.prepareReturnedRetry(task, grant)
+    }
     return this.ctx.projects.reassign(taskId, { ownerNode: self.id, ownerName: self.name,
-      agentId, agentName: grant.seat.modelRoute, recoverStarted: true })
+      agentId, agentName: grant.seat.modelRoute, recoverStarted: returned ? undefined : true })
   }
 
   takeBackBorrowed(task: Task, reason: string, by?: Initiator): boolean {
@@ -3549,9 +3553,11 @@ export class Work extends Service {
       return
     }
     const borrowed = isBorrowedSeat(agentId)
+    const borrower = borrowed ? this.ctx.get('lendingBorrower') : undefined
+    const retry = borrower?.selectedReturnedRetry(task)
     if (borrowed) {
-      const borrower = this.ctx.get('lendingBorrower')
-      if (!borrower || stage.kind !== 'legacy' || checkout.common === undefined || task.worktree !== undefined || task.branch !== undefined) {
+      if (!borrower || stage.kind !== 'legacy' || checkout.common === undefined
+        || ((task.worktree !== undefined || task.branch !== undefined) && retry === undefined)) {
         throw new Error('This task cannot start in a borrowed seat.')
       }
       if (!resumed) {
@@ -3593,8 +3599,9 @@ export class Work extends Service {
     }
     if (!preflightInBacklog || defer) this.recordQueuedBuild(task, by, resumed, defer)
     if (borrowed && (task.attempt === undefined || task.status === 'Backlog')) {
-      const runNumber = (task.attempt?.runNumber ?? 0) + 1
-      this.ctx.projects.record(taskId, { attempt: { runId: randomUUID(), runNumber, attemptId: `${taskId}:${runNumber}`, agentId }, diffStart: null })
+      const runNumber = retry?.runNumber ?? (task.attempt?.runNumber ?? 0) + 1
+      const runId = retry?.runId ?? randomUUID()
+      this.ctx.projects.record(taskId, { attempt: { runId, runNumber, attemptId: `${taskId}:${runNumber}`, agentId }, diffStart: retry?.base ?? null })
     }
     if (defer) this.noteReady(task, 'updating')
     if (previous?.state.state === 'working') {
@@ -8465,7 +8472,8 @@ export class Work extends Service {
     const running = this.ctx.projects.record(id, { attempt, dispatchState: 'working', waitNotice: 'Waiting for the lending computer.' })
     const claim = borrower.claim(running)
     if (!claim) return
-    if (task.diffStart === undefined) this.ctx.projects.renewTaskLease(running)
+    const retry = borrower.selectedReturnedRetry(running)
+    if (task.diffStart === undefined || retry !== undefined) this.ctx.projects.renewTaskLease(running)
     run.state.attemptId = attempt.attemptId
     run.state.runId = attempt.runId
     this.movement(run, 'Waiting for the lending computer.')
@@ -8475,17 +8483,45 @@ export class Work extends Service {
       const latest = borrower.match(id, claim)
       if (!latest || this.ctx.projects.project(projectId)?.folder !== repository) throw new Error('The borrowed task or its project folder changed.')
       borrower.assertGrantActive(latest.agentId)
+      if (retry !== undefined) {
+        const projectNow = this.ctx.projects.project(projectId)!
+        const blocked = buildNodeExclusion(projectNow, claim.ownerNode) ?? buildAgentExclusion(projectNow, claim.ownerNode, latest.agentId!)
+        if (blocked !== undefined || borrower.selectedReturnedRetry(latest)?.runId !== retry.runId) throw new Error('The returned lending delivery or its permission changed.')
+      }
       return latest
     }
     let checkout: Awaited<ReturnType<typeof worktreeAdd>> | undefined
     let handedIn = false
     let checkoutChanged = false
     try {
-      const base = task.diffStart ? { ref: 'HEAD', commit: task.diffStart } : await gitBuildBase(repository, signal)
+      if ((running.branch !== undefined || running.worktree !== undefined) && retry === undefined) {
+        throw new Error('The returned lending delivery is no longer available for this attempt.')
+      }
+      if (retry !== undefined) {
+        const selected = this.ctx.projects.readyFolder(projectId)
+        const paths = taskWorktreePaths(this.dataDir, projectId, id, this.workFolder, retry.branch)
+        if (retry.runId !== attempt.runId || selected?.path !== retry.repository || selected.common !== retry.common
+          || !paths.includes(retry.path) || !this.workFolderReady(retry.path) || lstatSync(retry.path, { throwIfNoEntry: false })?.isDirectory() !== true
+          || !paths.includes(realpathSync(retry.path)) || folderRepository(retry.path, true)?.common !== retry.common) {
+          throw new Error('The checkout for the returned lending delivery changed.')
+        }
+        const ref = 'refs/heads/' + retry.branch
+        const [head, start, tree] = await Promise.all([
+          gitFresh(retry.path, ['symbolic-ref', '--quiet', 'HEAD'], undefined, signal),
+          gitFresh(repository, ['config', '--local', '--null', '--get-all', 'branch.' + retry.branch + '.perkos-start'], undefined, signal),
+          reviewedTree(retry.path),
+        ])
+        if (head.code !== 0 || head.stdout.trimEnd() !== ref || start.code !== 0 || start.stdout !== retry.base + '\0' || tree !== retry.tree) {
+          throw new Error('The returned lending branch, base, or reviewed files changed.')
+        }
+        current()
+      }
+      const pinnedBase = retry?.base ?? task.diffStart
+      const base = pinnedBase ? { ref: 'HEAD', commit: pinnedBase } : await gitBuildBase(repository, signal)
       if (base === undefined) throw new Error('Could not read the lending base commit.')
       current()
       if (task.diffStart === undefined) this.ctx.projects.record(id, { diffStart: base.commit })
-      const patch = await borrower.patch(current(), repository, base.commit, signal)
+      const patch = await borrower.patch(current(), repository, base.commit, signal, retry)
       if (patch === undefined) return
       current()
       const branch = 'perkos/borrowed-' + attempt.runId
@@ -8521,7 +8557,7 @@ export class Work extends Service {
       const rejected = borrower.match(id, claim)
       if (!signal.aborted && rejected) {
         this.recordBorrowedOutcome(rejected, 'rejected')
-        this.ctx.projects.recordBuild(id, { status: 'Backlog', dispatchState: 'held', diffStart: null,
+        this.ctx.projects.recordBuild(id, { status: 'Backlog', dispatchState: 'held', diffStart: retry?.base ?? null,
           waitNotice: null, error: error instanceof Error ? error.message : String(error) })
       }
     } finally {
