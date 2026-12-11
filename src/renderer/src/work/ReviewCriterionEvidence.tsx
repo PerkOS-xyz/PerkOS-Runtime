@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import type { Task } from '../../../shared/contract'
-import { currentCapture, currentCheck, REVIEW_CRITERION_CAPTURE, type ReviewArtifact, type ReviewCaptureRef, type ReviewCheckState } from '../../../shared/review-criterion-evidence'
+import { currentCapture, currentCheck, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, type ReviewArtifact, type ReviewCaptureRef, type ReviewCheckReceipt, type ReviewCheckRef, type ReviewCheckState } from '../../../shared/review-criterion-evidence'
 import { reviewDeliveryRevision } from '../../../shared/review'
 import { reviewCriteria } from '../../../shared/review-feedback'
 import { useOnDevice } from '../remote/device'
@@ -33,8 +33,41 @@ function SavedScreenshot({ taskId, projectId, capture, origin, label }: {
   </div>
 }
 
-export function ReviewCriterionEvidence({ task, editable, diff, checks, linked = false }: {
-  task: Task; editable: boolean; linked?: boolean; diff?: Extract<ReviewArtifact, { kind: 'diff' }>; checks?: Array<ReviewCheckState | null>
+function SavedCheck({ taskId, projectId, check, origin, linked }: {
+  taskId: string; projectId: string; check: ReviewCheckRef; origin: string | undefined; linked: boolean
+}) {
+  const [open, setOpen] = useState(false)
+  const [result, setResult] = useState<ReviewCheckReceipt | null>()
+  const { runId, revision, line, criterionHash, receipt } = check
+  useEffect(() => {
+    if (!open) return
+    let active = true
+    const ref = { runId, revision, line, criterionHash, receipt }
+    const stop = origin === undefined ? undefined : window.perkos.onEvent(event => {
+      if (event.type === 'node/reset' && event.nodeId === origin) {
+        active = false
+        setResult(null)
+      }
+    })
+    const request = linked && origin !== undefined ? window.perkos.nodes.call<ReviewCheckReceipt>(origin, REVIEW_CRITERION_CHECK, [taskId, projectId, ref])
+      : window.perkos.tasks.reviewCriterionCheck(taskId, projectId, ref)
+    void request.then(data => { if (active) setResult(data) })
+      .catch(() => { if (active) setResult(null) })
+    return () => { active = false; stop?.() }
+  }, [open, taskId, projectId, runId, revision, line, criterionHash, receipt, origin, linked])
+
+  if (!open) return <button type="button" className="ghost" onClick={() => setOpen(true)}>Open check receipt</button>
+  return <div>
+    <button type="button" className="ghost" onClick={() => { setOpen(false); setResult(undefined) }}>Close check receipt</button>
+    {result === undefined ? <p role="status">Opening saved check receipt…</p>
+      : result === null ? <p role="alert">This saved check receipt is unavailable.</p>
+      : <p>{result.status === 'passed' ? 'Passed' : 'Failed'} · {new Date(result.finishedAt).toLocaleString()}
+        {result.durationMs === undefined ? '' : ' · ' + result.durationMs.toLocaleString() + ' ms'}</p>}
+  </div>
+}
+
+export function ReviewCriterionEvidence({ task, editable, diff, checks, linkedNode }: {
+  task: Task; editable: boolean; linkedNode?: string; diff?: Extract<ReviewArtifact, { kind: 'diff' }>; checks?: Array<ReviewCheckState | null>
 }) {
   const onDevice = useOnDevice()
   const [line, setLine] = useState('')
@@ -43,7 +76,7 @@ export function ReviewCriterionEvidence({ task, editable, diff, checks, linked =
   const [message, setMessage] = useState('')
   const [error, setError] = useState(false)
   const history = (task.reviewCriterionEvidence ?? []).flatMap(group => group.links
-    .filter(item => !linked || item.artifact.kind === 'capture')
+    .filter(item => linkedNode === undefined || item.artifact.kind === 'capture' || (!onDevice && item.artifact.kind === 'check'))
     .map(item => ({ group, item })))
   const criteria = reviewCriteria(task.acceptance)
   const artifacts: Array<{ artifact: ReviewArtifact; label: string }> = []
@@ -80,11 +113,14 @@ export function ReviewCriterionEvidence({ task, editable, diff, checks, linked =
   return <section aria-label="Checks and artifact evidence">
     <h4>Checks and artifact evidence</h4>
     {history.length > 0 && <ul>{history.map(({ group, item }) => <li
-      key={JSON.stringify([task.projectId, task.id, group.runId, group.revision, item.line, item.criterionHash, item.label, item.artifact, item.captureComputer])}>
+      key={JSON.stringify([task.projectId, task.id, group.runId, group.revision, item.line, item.criterionHash, item.label, item.artifact, item.captureComputer, item.checkComputer, linkedNode])}>
       Attempt {group.attempt} · {item.criterion} · {item.label}
       {!onDevice && item.artifact.kind === 'capture' && <SavedScreenshot taskId={task.id} projectId={task.projectId}
-        label={item.label} origin={linked ? item.captureComputer : undefined}
+        label={item.label} origin={linkedNode === undefined ? undefined : item.captureComputer}
         capture={{ runId: group.runId, revision: group.revision, line: item.line, criterionHash: item.criterionHash, sha256: item.artifact.sha256 }} />}
+      {!onDevice && item.artifact.kind === 'check' && <SavedCheck taskId={task.id} projectId={task.projectId}
+        origin={item.checkComputer ?? linkedNode} linked={linkedNode !== undefined}
+        check={{ runId: group.runId, revision: group.revision, line: item.line, criterionHash: item.criterionHash, receipt: item.artifact.receipt }} />}
     </li>)}</ul>}
     {canLink && <div className="review-actions">
       <label>Acceptance criterion

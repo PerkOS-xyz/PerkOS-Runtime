@@ -892,7 +892,7 @@ it('links a run check to a criterion and keeps earlier evidence visible in Revie
     evidence.value = JSON.stringify({ kind: 'check', receipt })
     evidence.dispatchEvent(new Event('change', { bubbles: true }))
   })
-  await act(async () => section.querySelector('button').click())
+  await act(async () => [...section.querySelectorAll('button')].find(button => button.textContent === 'Link check or artifact').click())
   expect(window.perkos.tasks.linkReviewCriterionEvidence).toHaveBeenCalledExactlyOnceWith(task.id, reviewDeliveryRevision(task),
     { kind: 'criterion', line: 1, text: 'Show totals' }, { kind: 'check', receipt })
   expect(section.querySelector('[role="status"]').textContent).toBe('Evidence linked.')

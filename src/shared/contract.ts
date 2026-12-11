@@ -2872,6 +2872,7 @@ export interface PerkosApi {
     linkFolderCriterionEvidence(id: string, revision: string, criterion: import('./review-feedback').ReviewFeedbackAnchor,
       file: import('./review-feedback').ReviewFeedbackAnchor): Promise<Task>
     reviewCriterionCapture(id: string, projectId: string, ref: import('./review-criterion-evidence').ReviewCaptureRef): Promise<string>
+    reviewCriterionCheck(id: string, projectId: string, ref: import('./review-criterion-evidence').ReviewCheckRef): Promise<import('./review-criterion-evidence').ReviewCheckReceipt>
     linkReviewCriterionEvidence(id: string, revision: string, criterion: import('./review-feedback').ReviewFeedbackAnchor,
       artifact: import('./review-criterion-evidence').ReviewArtifact): Promise<Task>
     reviewChecks(id: string, revision: string): Promise<Array<import('./review-criterion-evidence').ReviewCheckState | null> | undefined>
