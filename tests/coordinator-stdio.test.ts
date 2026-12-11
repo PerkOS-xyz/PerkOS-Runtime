@@ -33,6 +33,8 @@ const workOrder = { agent: { id: 'agent', name: 'Builder' }, folder: '/work/task
 let pendingOrder: typeof workOrder | null
 let workError: string | undefined
 let stoppingTask: (typeof task & { ownerNode: string; ownerName?: string }) | undefined
+let unavailableStatus: string[]
+let unavailableHome: boolean
 const task = { id: 'task-id', code: 'TASK-1', name: 'Build', status: 'Backlog', projectId: 'project' }
 const movedTask = { ...task, id: 'moved-task', code: 'TASK-2', ownerName: 'Other computer', pin: { nodeId: 'other-id' }, rebalanceNotice: 'Moved to Other computer because its builder is idle.' }
 const draft = { project: 'project', name: 'Next', prompt: 'Do it' }
@@ -76,6 +78,8 @@ beforeEach(async () => {
   pendingOrder = null
   workError = undefined
   stoppingTask = undefined
+  unavailableStatus = []
+  unavailableHome = false
   directory = await mkdtemp(join(tmpdir(), 'coordinator-'))
   server = createServer(async (req, res) => {
     let body = ''
@@ -109,6 +113,11 @@ beforeEach(async () => {
         return
       }
       if (message.method === 'tasks.stop' && message.args[0] === stoppingTask?.id) return
+      if ((message.method === 'projects.sparky.overview' && unavailableStatus.includes(message.args[0]))
+        || (message.method === 'home.summary' && unavailableHome)) {
+        socket.send(JSON.stringify({ id: message.id, error: 'This device can only look.' }))
+        return
+      }
       const results: Record<string, unknown> = {
         'projects.list': [{ id: 'other-project', name: 'Other project', router }, { id: 'project', name: 'Test project', router: projectRouter }],
         'projects.sparky.overview': message.args[0] === 'project' ? {
@@ -126,6 +135,11 @@ beforeEach(async () => {
         } : { merged: [], running: [], groups: [] },
         'nodes.load': { latest: { cores: 4, loadAverage: [2, 1, 0.5] } },
         'nodes.builderStatus': { cores: 4, running: 1, limit: 2, setting: 2 },
+        'home.summary': { projects: [
+          { projectId: 'project', total: 10, done: 7, review: 1 },
+          { projectId: 'other-project', total: 4, done: 3, review: 0 },
+          { projectId: 'hidden-project', total: 55, done: 0, review: 23 },
+        ] },
         'tasks.list': message.args[0] === 'learning-project' ? learningTasks : message.args[0] === 'project' ? [stoppingTask ?? capturedTask, movedTask] : [],
         'tasks.diff': changes,
         'knowledge.notes': message.args[0] === 'project:learning-project' ? learningNotes.map(({ body: _, ...note }) => note) : [],
@@ -540,6 +554,43 @@ it('keeps its startup build and reads the updated installation’s tool catalog'
     await closed
   }
 }, 15_000)
+
+it('uses only visible board progress when a device cannot read any live project status', async () => {
+  await client.pair('123456')
+  unavailableStatus = ['project', 'other-project']
+  const answer = await callTool(client, 'overview', {}) as Record<string, unknown>
+  expect(answer.summary).toContain('Live status is unavailable for 2 of 2 visible projects.')
+  expect(answer.summary).toContain('4 open tasks, including 1 in Review, and 10 Done.')
+  expect(answer.summary).not.toMatch(/(0 tasks are running|Nothing reported needs your decision|There are no merges to report)/)
+  expect(answer).toMatchObject({ running: [], needsPerson: [], boardProgress: [
+    { project: { id: 'other-project', name: 'Other project' }, open: 1, review: 0, done: 3 },
+    { project: { id: 'project', name: 'Test project' }, open: 3, review: 1, done: 7 },
+  ] })
+  expect(calls.filter(call => call.method === 'home.summary')).toHaveLength(1)
+  expect(calls.some(call => call.method === 'tasks.list')).toBe(false)
+
+  unavailableHome = true
+  const unavailable = await callTool(client, 'overview', {}) as Record<string, unknown>
+  expect(unavailable.summary).toContain('Live status is unavailable')
+  expect(unavailable.summary).not.toContain('0 tasks are running')
+  expect(unavailable).not.toHaveProperty('boardProgress')
+})
+
+it('keeps confirmed live details separate from board progress in other projects', async () => {
+  await client.pair('123456')
+  unavailableStatus = ['other-project']
+  const answer = await callTool(client, 'overview', {})
+  expect(answer).toMatchObject({
+    summary: expect.stringContaining('Live details cover 1 of 2 visible projects.'),
+    running: expect.arrayContaining([{ project: { id: 'project', name: 'Test project' }, taskId: 'live',
+      code: 'TASK-4', name: 'Building', state: 'working', computer: 'Other computer', agent: 'Builder', phase: 'build' }]),
+    boardProgress: [{ project: { id: 'other-project', name: 'Other project' }, open: 1, review: 0, done: 3 }],
+  })
+  unavailableStatus = []
+  const complete = await callTool(client, 'overview', {})
+  expect(complete).not.toHaveProperty('boardProgress')
+  expect(calls.filter(call => call.method === 'home.summary')).toHaveLength(1)
+})
 
 it('speaks newline-delimited MCP without printing the token and allows calls while waiting', async () => {
   const input = new PassThrough()
