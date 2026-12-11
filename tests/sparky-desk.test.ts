@@ -11,6 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { sparkyChatId } from '../src/shared/chats'
 import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW, homeProposalBrief, parseProposal, proposalBrief, splitProposal, proposalDecision, taskNameRule, taskScopeRules } from '../src/shared/sparky-proposal'
 import { LINK_ACTIONS, type ChatMessage, type CoreEvent, type ReviewRecord, type RuntimeStatus, type Task } from '../src/shared/contract'
+import { reviewDeliveryRevision } from '../src/shared/review'
 import { buildApi } from '../src/shared/client'
 import { waitingForSparky } from '../src/shared/sparky-recovery'
 import { sparkyOf } from '../src/shared/setup'
@@ -4547,7 +4548,7 @@ describe('Sparky proposals', () => {
         ['tasks.note', task.id, 'Look at the logs'],
         ['tasks.stop', second.id],
         ['tasks.reviewAgain', task.id],
-        ['tasks.sendBack', task.id, 'Fix the checks'],
+        ['tasks.sendBack', task.id, 'Fix the checks', reviewDeliveryRevision(ctx.projects.task(task.id)!)],
       ])
     } finally { await ctx.fiber.dispose() }
   })

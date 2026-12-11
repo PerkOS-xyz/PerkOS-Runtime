@@ -4,6 +4,24 @@ import { BLOCKED_PROOF_NOTICE, CHECKS_OUTSIDE_TEST, commitSecretDetails, isRevie
 import type { Bot, Org, Project, ReviewRecord, Task, TaskNote, TaskReview } from './contract'
 import { missingCaptureSummary } from './proof'
 
+export const SEND_BACK_REVIEW = 'tasks.sendBackReview'
+
+/** Identifies the delivery on both computers using only shared board fields. */
+export function reviewDeliveryRevision(task: Task): string {
+  return JSON.stringify([
+    task.id, task.ownerNode, task.status, task.statusAt, task.attempt?.runId, task.reviewTree,
+    task.editedAt, task.supportDeliveries?.at(-1)?.revision, task.approvedHead,
+    task.mergeRequest?.id, task.mergeRequest?.head, task.mergeRequest?.state,
+    task.notes?.findLast(note => note.kind === 'send-back')?.id,
+  ])
+}
+
+export function reviewDeliveryLabel(task: Task): string | undefined {
+  const delivery = task.supportDeliveries?.at(-1)
+  if (delivery !== undefined) return 'Delivery ' + delivery.revision
+  if (task.attempt !== undefined) return 'Attempt ' + task.attempt.runNumber
+}
+
 export function isPersonTaskNote(note: Pick<TaskNote, 'author'>): boolean {
   return /^(?:computer:[^/]+\/)?person:/.test(note.author)
 }

@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
+import { reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import { BoardStore } from '../src/renderer/src/work/activity-store'
 // @ts-expect-error The Node test tsconfig has no JSX setting. Vitest loads the renderer component.
 import { TaskDialog } from '../src/renderer/src/work/Dialogs'
@@ -27,7 +28,7 @@ function setup(atWindow = true) {
   const api = {
     nodes: { self: vi.fn(async () => ({ id: 'local' })), call: vi.fn() },
     tasks: {
-      list: vi.fn(async () => [task]), approve: vi.fn(), sendBack: vi.fn(), update: vi.fn(), mergeDecision: vi.fn(),
+      list: vi.fn(async () => [task]), approve: vi.fn(), sendBackReview: vi.fn(), update: vi.fn(), mergeDecision: vi.fn(),
     },
     projects: {
       list: vi.fn(async () => [{ id: 'p', merger: { nodeId: 'peer' } }]),
@@ -130,9 +131,9 @@ describe('Inbox decisions', () => {
     expect(api.tasks.approve).toHaveBeenCalledWith('t')
     const back = { ...taskAction(), choice: 'send-back' } as const
     await expect(submit(back, { feedback: '   ' })).rejects.toThrow('Enter feedback')
-    expect(api.tasks.sendBack).not.toHaveBeenCalled()
+    expect(api.tasks.sendBackReview).not.toHaveBeenCalled()
     await submit(back, { feedback: '  Fix the layout.  ' })
-    expect(api.tasks.sendBack).toHaveBeenCalledWith('t', 'Fix the layout.')
+    expect(api.tasks.sendBackReview).toHaveBeenCalledWith('t', 'Fix the layout.', reviewDeliveryRevision(task))
     const merged = { ...task, reviewNotice: 'Merged by Sparky' }
     setTasks([merged])
     await submit({ ...taskAction(merged), choice: 'done' })
@@ -154,8 +155,8 @@ describe('Inbox decisions', () => {
       if (method === 'projects.list') return [{ id: 'p' }]
     })
     await submit({ ...taskAction(owned, 'peer'), choice: 'send-back' }, { feedback: 'Revise' })
-    expect(api.nodes.call).toHaveBeenLastCalledWith('peer', 'tasks.sendBack', ['t', 'Revise'])
-    expect(api.tasks.sendBack).not.toHaveBeenCalled()
+    expect(api.nodes.call).toHaveBeenLastCalledWith('peer', SEND_BACK_REVIEW, ['t', 'Revise', reviewDeliveryRevision(owned)])
+    expect(api.tasks.sendBackReview).not.toHaveBeenCalled()
   })
 
   it('refreshes when a linked read is denied and does not try the decision through another route', async () => {

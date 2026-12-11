@@ -14,7 +14,7 @@ import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useStat
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
-import { editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
+import { reviewDeliveryLabel, reviewDeliveryRevision, editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
 import { BLOCKED_PROOF_NOTICE, isMergeTurnWaiting, MERGE_RUNNING, MERGE_TURN_WAITING, repairsToday } from '../../../shared/review-exits'
 import { CLOSED_WITHOUT_MERGE, resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -397,7 +397,9 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [terminal, setTerminal] = useState(initiallyShowTerminal)
   const reviewedParts = task?.reviews?.findLast(review => review.parts !== undefined)?.parts
   const here = crews.find(crew => crew.local)
-  const [note, setNote] = useState<string | undefined>()
+  const [note, setNote] = useState<{ text: string; revision: string; label?: string }>()
+  const openReviewNote = (delivery: Task) =>
+    setNote({ text: '', revision: reviewDeliveryRevision(delivery), label: reviewDeliveryLabel(delivery) })
   const [agentNote, setAgentNote] = useState('')
   const [name, setName] = useState(task?.name ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
@@ -642,8 +644,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {task !== undefined && offerReviewAgain && (
                 <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.reviewAgain(task.id))} title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>
               )}
-              {inReview && note === undefined && <button type="button" className="ghost" disabled={shipping} onClick={() => setNote('')}>Send back</button>}
-              {merging !== undefined && note === undefined && <button type="button" className="ghost" onClick={() => setNote('')}>Send back</button>}
+              {inReview && note === undefined && <button type="button" className="ghost" disabled={shipping} onClick={() => openReviewNote(task!)}>Send back</button>}
+              {merging !== undefined && note === undefined && <button type="button" className="ghost" onClick={() => openReviewNote(task!)}>Send back</button>}
               {task?.pr !== undefined && merging === undefined && (
                 <button type="button" className="ghost icon-label" onClick={() => void window.perkos.openExternal(task.pr!)}>
                   <GitPullRequest aria-hidden="true" />Open PR #{pullNumber(task.pr)}
@@ -806,10 +808,11 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {(inReview || merging !== undefined) && task !== undefined && note !== undefined && (
                 <div className="field review-note">
                   <label htmlFor="review-note">What should change?</label>
-                  <textarea id="review-note" autoFocus value={note} placeholder="Add prices, and make the descriptions shorter." onChange={event => setNote(event.target.value)} />
+                  {note.label !== undefined && <p className="hint">{note.label}</p>}
+                  <textarea id="review-note" autoFocus value={note.text} placeholder="Add prices, and make the descriptions shorter." onChange={event => setNote({ ...note, text: event.target.value })} />
                   <div className="review-actions">
                     <button type="button" className="ghost" onClick={() => setNote(undefined)}>Cancel</button>
-                    <button type="button" className="primary" disabled={note.trim() === ''} onClick={() => act(window.perkos.tasks.sendBack(task.id, note))}>Send back to {agentName ?? 'the agent'}</button>
+                    <button type="button" className="primary" disabled={note.text.trim() === '' || workflowBusy} onClick={() => void workflowAction(() => window.perkos.tasks.sendBackReview(task.id, note.text, note.revision))}>Send back to {agentName ?? 'the agent'}</button>
                   </div>
                 </div>
               )}

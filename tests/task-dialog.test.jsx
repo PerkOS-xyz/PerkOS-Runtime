@@ -4,6 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { TaskDialog } from '../src/renderer/src/work/Dialogs'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
+import { reviewDeliveryRevision } from '../src/shared/review'
 
 let root
 afterEach(() => { act(() => root?.unmount()); vi.unstubAllGlobals() })
@@ -55,6 +56,27 @@ async function mount(task, tasks = board, crews = []) {
   await act(async () => root.render(<TaskDialog task={task} tasks={tasks} projectId="project" crews={crews} onClose={onClose} />))
   return { node, create, update, onClose }
 }
+
+it('keeps the delivery selected when the send-back note opened', async () => {
+  const first = { ...board[0], status: 'Review', result: 'First delivery', ownerNode: 'studio',
+    reviewTree: 'first', attempt: { runId: 'one', runNumber: 1 } }
+  const { node, onClose } = await mount(first, [first])
+  window.perkos.tasks.sendBackReview = vi.fn(async () => { throw new Error('This delivery changed.') })
+  const button = text => [...node.querySelectorAll('button')].find(each => each.textContent === text)
+  await act(async () => button('Send back').click())
+  const note = node.querySelector('#review-note')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'Fix the labels')
+    note.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const second = { ...first, result: 'Second delivery', reviewTree: 'second', attempt: { runId: 'two', runNumber: 2 } }
+  await act(async () => root.render(<TaskDialog task={second} tasks={[second]} projectId="project" crews={[]} onClose={onClose} />))
+  expect(node.querySelector('.review-note .hint').textContent).toBe('Attempt 1')
+  await act(async () => button('Send back to the agent').click())
+  expect(window.perkos.tasks.sendBackReview).toHaveBeenCalledExactlyOnceWith(first.id, 'Fix the labels', reviewDeliveryRevision(first))
+  expect(node.textContent).toContain('This delivery changed.')
+  expect(onClose).not.toHaveBeenCalled()
+})
 
 const mergePr = 'https://github.com/a/b/pull/1005'
 const approved = { ...board[0], status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', pr: mergePr }
