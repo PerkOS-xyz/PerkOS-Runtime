@@ -144,7 +144,7 @@ export class KnowledgeSanitizer {
     return token
   }
 
-  mask(text: string): string {
+  mask(text: string, onReplacement?: (start: number, end: number, length: number) => void): string {
     const spans = personalDataMatches(text).map(({ kind, start, end }) => ({ label: labels[kind], start, end }))
     // Existing placeholder-shaped note text must stay distinct from tokens issued in this turn.
     for (const { index, 0: match } of text.matchAll(placeholder)) {
@@ -160,7 +160,9 @@ export class KnowledgeSanitizer {
     let end = 0
     let masked = ''
     for (const span of merged) {
-      masked += text.slice(end, span.start) + this.token(span.label, text.slice(span.start, span.end))
+      const token = this.token(span.label, text.slice(span.start, span.end))
+      onReplacement?.(span.start, span.end, token.length)
+      masked += text.slice(end, span.start) + token
       end = span.end
     }
     return masked + text.slice(end)

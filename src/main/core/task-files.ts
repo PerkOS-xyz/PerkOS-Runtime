@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { lstat, open, readdir, realpath } from 'node:fs/promises'
-import { dirname, isAbsolute, relative, resolve, sep, win32 } from 'node:path'
+import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { link, lstat, open, readdir, realpath, rm, unlink, writeFile } from 'node:fs/promises'
+import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
 import type { TaskFileRead, TaskFolderEntry } from '../../shared/contract'
 import { FOLDER_DELIVERY_BYTES, FOLDER_DELIVERY_FILES, isDeliveryPath, type FolderDelivery, type FolderDeliveryFile } from '../../shared/folder-delivery'
 import { changedLinesOf } from '../../shared/diff-lines'
@@ -185,7 +185,7 @@ function writableTarget(folder: string, path: string): string {
   return target
 }
 
-async function fingerprint(folder: string, path: string, signal: AbortSignal): Promise<FolderDeliveryFile | undefined> {
+async function fingerprint(folder: string, path: string, signal: AbortSignal): Promise<{ file: FolderDeliveryFile; bytes: Buffer } | undefined> {
   const target = writableTarget(folder, path)
   const expected = lstatSync(target)
   if (!expected.isFile() || expected.nlink !== 1 || expected.size > FOLDER_DELIVERY_BYTES) return undefined
@@ -194,33 +194,118 @@ async function fingerprint(folder: string, path: string, signal: AbortSignal): P
     const opened = await handle.stat()
     if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== expected.dev || opened.ino !== expected.ino
       || opened.size > FOLDER_DELIVERY_BYTES || writableTarget(folder, path) !== target) return undefined
-    const hash = createHash('sha256')
-    const buffer = Buffer.alloc(64 * 1024)
+    const buffer = Buffer.alloc(opened.size + 1)
     let size = 0
-    while (size <= FOLDER_DELIVERY_BYTES) {
+    while (size < buffer.length) {
       signal.throwIfAborted()
-      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, FOLDER_DELIVERY_BYTES + 1 - size), size)
+      const { bytesRead } = await handle.read(buffer, size, buffer.length - size, size)
       if (bytesRead === 0) break
-      hash.update(buffer.subarray(0, bytesRead))
       size += bytesRead
     }
     const after = lstatSync(writableTarget(folder, path))
     if (size > FOLDER_DELIVERY_BYTES || size !== opened.size || after.size !== size
       || after.dev !== opened.dev || after.ino !== opened.ino
       || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs) return undefined
-    return { path, size, sha256: hash.digest('hex') }
+    const bytes = buffer.subarray(0, size)
+    return { file: { path, size, sha256: hashText(bytes) }, bytes }
   } finally { await handle.close() }
 }
 
-/** The task already shares these declared paths. Capture metadata only, without walking the project folder. */
-export async function captureDeliveryFiles(folder: string, paths: string[], signal: AbortSignal): Promise<Pick<FolderDelivery, 'files' | 'omitted'>> {
+type DeliveryCopyLocation = { dataDir: string; taskId: string; runId: string }
+const copyUnavailable = 'The saved copy of this delivery file is unavailable.'
+const copyParts = (taskId: string, runId: string): readonly string[] => ['folder-deliveries', hashText(taskId), hashText(runId)]
+
+function copyDirectory(location: DeliveryCopyLocation, create = false): string {
+  let parent = realpathSync(location.dataDir)
+  for (const part of copyParts(location.taskId, location.runId)) {
+    parent = join(parent, part)
+    if (create) {
+      try { mkdirSync(parent, { mode: 0o700 }) }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error }
+    }
+    if (!lstatSync(parent).isDirectory() || realpathSync(parent) !== parent) throw new Error(copyUnavailable)
+  }
+  return parent
+}
+
+async function copyBytes(location: DeliveryCopyLocation, file: FolderDeliveryFile): Promise<Buffer> {
+  const folder = copyDirectory(location)
+  const path = join(folder, file.sha256)
+  const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+  try {
+    const stat = await handle.stat()
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== file.size || copyDirectory(location) !== folder) throw new Error(copyUnavailable)
+    const bytes = Buffer.alloc(file.size + 1)
+    let size = 0
+    while (size < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, size, bytes.length - size, size)
+      if (bytesRead === 0) break
+      size += bytesRead
+    }
+    const contents = bytes.subarray(0, size)
+    if (size !== file.size || hashText(contents) !== file.sha256) throw new Error(copyUnavailable)
+    return contents
+  } finally { await handle.close() }
+}
+
+async function storeDeliveryCopy(location: DeliveryCopyLocation, file: FolderDeliveryFile, bytes: Buffer): Promise<boolean> {
+  try {
+    const folder = copyDirectory(location, true)
+    const temporary = join(folder, randomUUID())
+    await writeFile(temporary, bytes, { flag: 'wx', mode: 0o600 })
+    try {
+      if (copyDirectory(location) !== folder) return false
+      try { await link(temporary, join(folder, file.sha256)) }
+      catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+        await copyBytes(location, file)
+      }
+    } finally { await unlink(temporary) }
+    return true
+  } catch { return false }
+}
+
+/** Keep only the attempts that the authoritative board still lists, including any active capture. */
+export async function pruneDeliveryCopies(dataDir: string, taskId: string, keep: () => string[]): Promise<void> {
+  try {
+    const base = realpathSync(dataDir)
+    const [container, task] = copyParts(taskId, '')
+    const folder = join(base, container!, task!)
+    if (realpathSync(folder) !== folder) return
+    for (const entry of await readdir(folder, { withFileTypes: true })) {
+      if (entry.isDirectory() && /^[a-f0-9]{64}$/.test(entry.name) && !keep().some(runId => hashText(runId) === entry.name)
+        && realpathSync(folder) === folder) {
+        await rm(join(folder, entry.name), { recursive: true, force: true })
+      }
+    }
+  } catch { /* Missing or inaccessible storage can be retried on the next hand-in. */ }
+}
+
+export async function readDeliveryCopy(location: DeliveryCopyLocation, file: FolderDeliveryFile): Promise<string> {
+  if (!file.stored || file.size < 0 || file.size > FOLDER_DELIVERY_BYTES || !/^[a-f0-9]{64}$/.test(file.sha256)) throw new Error(copyUnavailable)
+  try { return (await copyBytes(location, file)).toString('base64') }
+  catch { throw new Error(copyUnavailable) }
+}
+
+export function verifiedDeliveryCopy(value: unknown, file: FolderDeliveryFile): string {
+  if (typeof value !== 'string' || value.length !== Math.ceil(file.size / 3) * 4) throw new Error(copyUnavailable)
+  const bytes = Buffer.from(value, 'base64')
+  if (bytes.length !== file.size || hashText(bytes) !== file.sha256) throw new Error(copyUnavailable)
+  return bytes.toString('base64')
+}
+
+/** Save the bytes read while checking each declared path, without walking the project folder. */
+export async function captureDeliveryFiles(folder: string, paths: string[], signal: AbortSignal, location: DeliveryCopyLocation): Promise<Pick<FolderDelivery, 'files' | 'omitted'>> {
   const candidates = [...new Set(paths.map(path => path.replaceAll('\\', '/')))]
   const files: FolderDeliveryFile[] = []
   for (const path of candidates.filter(path => isDeliveryPath(path) && !protectedPath(path)).slice(0, FOLDER_DELIVERY_FILES)) {
     signal.throwIfAborted()
     try {
       const entry = await fingerprint(folder, path, signal)
-      if (entry !== undefined) files.push(entry)
+      if (entry !== undefined) {
+        const stored = await storeDeliveryCopy(location, entry.file, entry.bytes)
+        files.push(stored ? { ...entry.file, stored: true } : entry.file)
+      }
     } catch {
       signal.throwIfAborted()
       // A path can disappear or be unreadable. Report the omission without disclosing owner paths.

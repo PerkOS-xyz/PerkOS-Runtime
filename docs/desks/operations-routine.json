@@ -1,0 +1,68 @@
+{
+  "id": "operations-routine",
+  "format": 1,
+  "version": 1,
+  "tier": "public",
+  "name": "Operations Routine",
+  "description": "Investigate a reported operational anomaly and turn the accepted findings into a reviewable escalation draft in a regular folder.",
+  "sparky": {
+    "greeting": "I watch research memos and escalation drafts. Ask me which tasks are waiting for a decision.",
+    "groups": ["look", "decide", "rounds", "checks", "cancelled", "waiting", "running"]
+  },
+  "home": ["flow", "problems", "open-tasks"],
+  "seats": [
+    {
+      "id": "investigate",
+      "role": "builder",
+      "name": "Operations investigator",
+      "instructions": "Read the approved material cited in the task. Write a Markdown research memo at the task's output path. Include the observation and impact, reference the evidence for each verified finding, separate unknowns, and propose the smallest next check. Use the task's permitted inputs. Leave remediation, publication and contact with other people for the person."
+    },
+    {
+      "id": "escalate",
+      "role": "builder",
+      "name": "Escalation writer",
+      "instructions": "Read the accepted research memo named in the task. Write a Markdown escalation draft at the task's output path with the impact, evidence reference, proposed urgency, suggested owner and the decision needed. Keep the investigator's unknowns visible. Propose any communication as a draft for review. Leave sending and remediation for the person."
+    }
+  ],
+  "steps": [
+    {
+      "id": "project",
+      "title": "Where the team works",
+      "questions": [
+        {
+          "id": "folder",
+          "kind": "folder",
+          "fills": "project.folder",
+          "label": "Choose a regular folder outside a Git repository.",
+          "required": true
+        },
+        { "id": "repository-preview", "kind": "detected", "shows": "repository" },
+        {
+          "id": "name",
+          "kind": "text",
+          "fills": "project.name",
+          "label": "What do we call this project?",
+          "default": "Operations Routine",
+          "required": true
+        },
+        {
+          "id": "goal",
+          "kind": "long-text",
+          "fills": "project.goal",
+          "label": "Which routine or service does this team track?",
+          "default": "Investigate reported anomalies and prepare escalation drafts for the person to review."
+        }
+      ]
+    },
+    {
+      "id": "team",
+      "title": "The Operations team",
+      "questions": [
+        { "id": "choose-investigator", "kind": "seat", "seat": "investigate" },
+        { "id": "choose-escalation-writer", "kind": "seat", "seat": "escalate" },
+        { "id": "review", "kind": "power", "asks": "project.review" },
+        { "id": "auto-run", "kind": "power", "asks": "project.autoRun" }
+      ]
+    }
+  ]
+}
