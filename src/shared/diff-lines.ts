@@ -11,14 +11,23 @@ export interface DiffRowLine {
  * The owner computer (changed lines of a file) and the window (jump from a diff) both use this one count.
  */
 export function diffRowLines(diff: string): Array<DiffRowLine | undefined> {
-  let line = 0
+  let line = 0, before = 0, after = 0
   return diff.split('\n').map((row): DiffRowLine | undefined => {
-    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)/.exec(row)
-    if (hunk) { line = Number(hunk[1]); return undefined }
-    if (!line) return undefined
-    if (row.startsWith('+')) return { kind: 'add', line: line++ }
-    if (row.startsWith(' ')) return { kind: 'context', line: line++ }
-    if (row.startsWith('-')) return { kind: 'remove', line }
+    const hunk = /^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(row)
+    if (hunk) {
+      before = Number(hunk[1] ?? 1)
+      line = Number(hunk[2])
+      after = Number(hunk[3] ?? 1)
+      return undefined
+    }
+    if (row.startsWith('+') && after > 0) { after--; return { kind: 'add', line: line++ } }
+    if (row.startsWith('-') && before > 0) { before--; return { kind: 'remove', line: Math.max(1, line) } }
+    if (row.startsWith(' ') && after > 0 && before > 0) {
+      before--
+      after--
+      return { kind: 'context', line: line++ }
+    }
+    if (!row.startsWith('\\')) { before = 0; after = 0 }
     return undefined
   })
 }

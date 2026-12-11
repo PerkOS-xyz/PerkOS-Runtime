@@ -916,15 +916,23 @@ describe('remote access', () => {
       const audit = local.handlers['remote.lendingAudit']!(grant.id)
       expect(audit).toMatchObject({ grant, journal: { entries: expect.arrayContaining([
         expect.objectContaining({ event: { kind: 'accepted', receipt: outcome } }),
-      ]) }, receiptHashes: [receiptHash] })
+      ]) }, receiptHashes: [receiptHash], summary: {
+        acceptedTasks: 1, signedReceipts: 1, countersignedReceipts: 1, reconciliation: 'difference',
+      } })
       await expect(local.handlers['remote.exportLendingAudit']!(grant.id)).resolves.toBe(true)
       expect(saveAudit).toHaveBeenCalledWith('lending-audit.json', JSON.stringify(audit, null, 2))
-      const phoneApi = createApi(ctx, { local: false, scope: 'act', remote, saveAudit,
-        pickFolder: async () => undefined, openExternal: async () => {} })
-      try {
-        expect(() => phoneApi.handlers['remote.lendingAudit']!(grant.id)).toThrow()
-        expect(() => phoneApi.handlers['remote.exportLendingAudit']!(grant.id)).toThrow()
-      } finally { phoneApi.dispose() }
+      const auditHost = { remote, saveAudit, pickFolder: async () => undefined, openExternal: async () => {} }
+      for (const caller of [
+        { ...auditHost, local: false, scope: 'act' as const },
+        { ...auditHost, local: false, peer: 'linked' },
+        { ...auditHost, local: true, peer: 'linked' },
+      ]) {
+        const otherApi = createApi(ctx, caller)
+        try {
+          expect(() => otherApi.handlers['remote.lendingAudit']!(grant.id)).toThrow()
+          expect(() => otherApi.handlers['remote.exportLendingAudit']!(grant.id)).toThrow()
+        } finally { otherApi.dispose() }
+      }
 
       const methods = ['lend.submit', 'lend.status', 'lend.events', 'lend.ask', 'lend.answer', 'lend.result', 'lend.end'] as const
       const args = { ...task, ...answer }
@@ -936,6 +944,7 @@ describe('remote access', () => {
       remote.lending.recordUsage(another.id, { tasks: 0, tokens: limits.tokenBudget, minutes: 0 })
       await allRefused(method => rawDesk(method, { ...args, grantId: another.id }), 'used its budget')
       await expect(desk('lend.end', ref)).resolves.toEqual({ ended: true })
+      expect(local.handlers['remote.lendingAudit']!(grant.id)).toMatchObject({ summary: { access: { state: 'grant-ended', journalSigned: true } } })
       expect(readJson(join(dataDir, 'lending-seat-sessions', `${grant.id}.json`), null))
         .toEqual({ memory: 'Borrower memory', keepMemory: true })
       await allRefused(method => rawDesk(method, args), 'does not allow')

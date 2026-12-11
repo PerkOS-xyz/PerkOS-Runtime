@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, assert, beforeEach, expect, it, vi } from 'vitest'
 import type { Routine } from '../src/shared/contract'
+import { projectScope, ROUTINE, TASK } from '../src/main/core/board'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Log } from '../src/main/core/log'
@@ -19,9 +20,8 @@ let ctx: Context
 let dataDir: string
 let draft: Omit<Routine, 'id' | 'createdAt'>
 
-beforeEach(async () => {
-  dataDir = mkdtempSync(join(tmpdir(), 'perkos-routine-firing-'))
-  ctx = new Context()
+async function boot(): Promise<Context> {
+  const ctx = new Context()
   await ctx.plugin(Log, { dataDir })
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
@@ -30,6 +30,12 @@ beforeEach(async () => {
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(ProjectChat)
+  return ctx
+}
+
+beforeEach(async () => {
+  dataDir = mkdtempSync(join(tmpdir(), 'perkos-routine-firing-'))
+  ctx = await boot()
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Operations' })
   const agent = ctx.bots.create({ name: 'Builder', role: 'developer', runtime: 'free', model: '', instructions: '' })
   draft = {
@@ -93,4 +99,68 @@ it('disables a routine with a deleted agent and posts one project chat message',
   expect(ctx.projects.routines(draft.projectId)).toEqual([{ ...routine, enabled: false }])
   expect(ctx.projectChat.history(draft.projectId).map(message => message.content))
     .toEqual(['Check status was turned off: its agent no longer exists.'])
+})
+
+it('recovers one delayed occurrence across restart and continues from its original fire time', async () => {
+  const routine = ctx.projects.saveRoutine(draft)
+  vi.setSystemTime(routine.createdAt + 3 * hour)
+  vi.advanceTimersByTime(60_000)
+  const firstRun = Date.now()
+  const [first] = ctx.projects.board(draft.projectId)
+  assert(first)
+  ctx.projects.record(first.id, { status: 'Done' })
+
+  await ctx.fiber.dispose()
+  ctx = await boot()
+  expect(ctx.nodes.self().id).toBe(draft.ownerNode)
+  watchRoutines(ctx)
+  vi.advanceTimersByTime(60_000)
+  expect(ctx.projects.board(draft.projectId).map(task => task.id)).toEqual([first.id])
+
+  // Model a delayed copy of the routine cursor while the completed task is already present.
+  const scope = projectScope(draft.projectId)
+  ctx.oplog.write(scope, ROUTINE, routine.id, { lastRunAt: routine.createdAt })
+  const write = vi.spyOn(ctx.log, 'write')
+  vi.advanceTimersByTime(60_000)
+  expect(ctx.projects.board(draft.projectId).map(task => task.id)).toEqual([first.id])
+  expect(ctx.projects.routines(draft.projectId)).toEqual([{ ...routine, lastRunAt: firstRun, lastTaskId: first.id }])
+  expect(write).not.toHaveBeenCalledWith('info', 'routine.fired', expect.anything())
+
+  vi.advanceTimersByTime(firstRun + hour - Date.now() - 60_000)
+  expect(ctx.projects.board(draft.projectId).map(task => task.id)).toEqual([first.id])
+  vi.advanceTimersByTime(60_000)
+  const [, second] = ctx.projects.board(draft.projectId)
+  assert(second)
+  expect(second.id).not.toBe(first.id)
+  expect(ctx.projects.routines(draft.projectId)).toEqual([{ ...routine, lastRunAt: firstRun + hour, lastTaskId: second.id }])
+})
+
+it('rolls back both the task and cursor if writing the occurrence fails', () => {
+  const routine = ctx.projects.saveRoutine(draft)
+  const writeBatch = ctx.oplog.writeBatch.bind(ctx.oplog)
+  let attemptedTaskId: string | undefined
+  vi.spyOn(ctx.oplog, 'writeBatch').mockImplementationOnce((scope, records) => {
+    attemptedTaskId = records.find(record => record.entity === TASK)?.id
+    writeBatch(scope, [...records, { entity: ROUTINE, id: routine.id, fields: { lastRunAt: 1n } }])
+  })
+  vi.advanceTimersByTime(hour)
+  expect(ctx.projects.board(draft.projectId)).toEqual([])
+  expect(ctx.projects.routines(draft.projectId)).toEqual([routine])
+  vi.advanceTimersByTime(60_000)
+  const [task] = ctx.projects.board(draft.projectId)
+  assert(task)
+  expect(task.id).toBe(attemptedTaskId)
+  expect(ctx.projects.board(draft.projectId)).toHaveLength(1)
+  expect(ctx.projects.routines(draft.projectId)).toEqual([{ ...routine, lastRunAt: Date.now(), lastTaskId: task.id }])
+})
+
+it('checks the persisted owner before firing a stale snapshot', () => {
+  const routine = ctx.projects.saveRoutine(draft)
+  const moved = ctx.projects.saveRoutine({ ...routine, ownerNode: 'other-computer' })
+  const snapshot = vi.spyOn(ctx.projects, 'routines').mockReturnValueOnce([routine])
+  vi.setSystemTime(routine.createdAt + hour)
+  vi.advanceTimersByTime(60_000)
+  expect(snapshot).toHaveBeenCalledWith(draft.projectId)
+  expect(ctx.projects.board(draft.projectId)).toEqual([])
+  expect(ctx.projects.routines(draft.projectId)).toEqual([moved])
 })

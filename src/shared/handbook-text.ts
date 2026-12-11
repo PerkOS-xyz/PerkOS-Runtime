@@ -106,6 +106,8 @@ Topics: desk, template, development, wizard, team, seat
 - Its seats are Builder, Reviewer and Second builder. Reviewer and Second builder may stay empty. Each seat takes an agent of the open business or a new agent. Sparky takes no seat. The Reviewer seat lists only agents with the role Reviewer that can review.
 - The settings on What the team may do start as a blank project has them: Access at Ask first, and the board not running on its own. Review starts at You, and changes to Reviewer agent when someone sits in the Reviewer seat. Look it over shows every setting before the project is made.
 - A desk starts at the computer itself, not from a paired phone or browser.
+- For a receiving seat that uses an on-device chat model, accept the handoff, create the held follow-up and choose Ask recipient in chat. The response appears in the agent's chat inside the project and on the source task.
+- To request a handoff response from an outside agent, pair a Task worker for this project in Settings, Devices. Edit the receiving seat's agent and select that Outside session. Open the source task, offer and accept the handoff, then create the held follow-up. The worker can acknowledge or decline through MCP. Open Desk handoffs on the source task to see the response.
 - This version has no other desk, and a desk cannot be saved, imported or shared. Any other project starts as a Blank project.
 
 ### 6. Agents

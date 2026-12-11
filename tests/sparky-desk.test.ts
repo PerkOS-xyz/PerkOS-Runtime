@@ -2655,7 +2655,7 @@ describe('Sparky proposals', () => {
 
   it.each([
     ['refresh returns a free slot', 2, 'Omarchy: 0 of 1 slots in use; free: Codex.'],
-    ['refresh gets no reply', 2, 'Sparky cannot see Omarchy yet (slots unknown).'],
+    ['refresh gets no reply', 2, 'Sparky cannot see Omarchy yet (slots unknown). The last builder report is out of date.'],
     ['the full report is fresh', 1, 'Omarchy: 1 of 1 slots in use (no free slot).'],
   ] as const)('reports builder availability after restart when %s', async (scenario, statusReads, expected) => {
     const ctx = await core(true)
@@ -2696,6 +2696,62 @@ describe('Sparky proposals', () => {
       expect(lines.filter(line => line.includes(peer.name))).toEqual([expected])
       expect(lines).toContain('Mac Studio: 1 of 1 slots in use (no free slot).')
       expect(lines.includes('Nothing is ready to build.')).toBe(scenario === 'refresh returns a free slot')
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('explains model and memory barriers and only suggests verified eligible builders in chat', async () => {
+    const ctx = await core(true)
+    try {
+      const project = ctx.projects.create({ name: 'Coffee shop', orgId: ctx.orgs.active() })
+      const supported = { ...peer, id: 'supported', name: 'Current node' }
+      const lowMemory = { ...peer, id: 'low-memory', name: 'Memory node' }
+      const stale = { ...peer, id: 'stale', name: 'Stale node' }
+      const excluded = { ...peer, id: 'excluded', name: 'Excluded node' }
+      ctx.projects.update(project.id, { excludedBuildNodes: [excluded.id], excludedBuildAgents: [supported.id + ':skipped'] })
+      const makeBuilder = (name: string, id: string, model: string, modelState?: RouterStatus['builders'][number]['modelState']) => ({
+        name, id, model, modelState, runtime: 'codex', role: 'builder', accessLevels: ['ask' as const], free: true,
+      })
+      const ready = makeBuilder('Ready builder', 'ready', 'fast-model', 'ready')
+      const large = { ...makeBuilder('Local builder', 'large', 'large-model', 'memory'), modelUnavailable: true as const }
+      const missing = { ...makeBuilder('Configured builder', 'missing', 'absent-model', 'not-listed'), modelUnavailable: true as const }
+      const legacy = { ...makeBuilder('Legacy builder', 'legacy', 'unknown-model'), modelUnavailable: true as const }
+      const skipped = { ...makeBuilder('Skipped builder', 'skipped', 'skipped-model', 'memory'), modelUnavailable: true as const }
+      const denied = { ...makeBuilder('Denied builder', 'denied', 'denied-model', 'ready'), accessLevels: ['full' as const] }
+      const outside = makeBuilder('Unshared builder', 'outside', 'unshared-model', 'ready')
+      const oldBuilder = makeBuilder('Stale builder', 'old', 'stale-model', 'ready')
+      const use = (node: typeof peer, builders: RouterStatus['builders'], projectBuilders = builders.map(bot => bot.id)): RouterStatus => ({
+        version: ROUTING_VERSION, at: Date.now(), nodeId: node.id, name: node.name,
+        stopped: false, updating: false, updatePending: false, takes: true, limit: 2, working: 0, queued: 0, builders,
+        projects: { [project.id]: { held: false, folder: true, builders: projectBuilders } },
+      })
+      const reports = {
+        [supported.id]: use(supported, [ready, large, missing, legacy, skipped, denied, outside], ['ready', 'large', 'missing', 'legacy', 'skipped', 'denied']),
+        [lowMemory.id]: { ...use(lowMemory, [makeBuilder('Held builder', 'held', 'held-model', 'ready')]),
+          memory: { freePercent: 12, at: Date.now() } },
+        [stale.id]: { ...use(stale, [oldBuilder]), at: Date.now() - ROUTER_STATUS_MAX_AGE_MS - 1000 },
+        [excluded.id]: use(excluded, [makeBuilder('Excluded builder', 'excluded', 'excluded-model', 'ready')]),
+      }
+      vi.spyOn(ctx.nodes, 'list').mockReturnValue([supported, lowMemory, stale, excluded])
+      const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (id, method) => {
+        if (method === 'router.status') return reports[id]
+        if (method === 'bots.list' || method === 'tasks.work') return []
+        throw new Error('Unavailable in test')
+      })
+
+      answer = 'Choose an unverifiable model.'
+      const { turnId } = ctx.sparkyDesk.send(project.id, '¿Qué modelos pueden usar los agentes con memoria disponible?', false)
+      const reply = () => ctx.sparkyDesk.history(project.id).find(message => message.id === turnId)
+      await until(() => reply() !== undefined)
+      const content = reply()!.content
+      expect(content).toContain('Local builder (large-model): the node reports insufficient memory for this model.')
+      expect(content).toContain('Configured builder (absent-model): the node does not list this model as available.')
+      expect(content).toContain('Legacy builder (unknown-model): the node reports no ready model.')
+      expect(content).toContain('Memory node: 0 of 2 slots in use (no free slot). Memory node had 12% free memory')
+      expect(content).toContain('Sparky cannot see Stale node yet (slots unknown). The last builder report is out of date.')
+      expect(content).toContain('Available builders with confirmed models: Ready builder on Current node (fast-model).')
+      expect(content).not.toMatch(/held-model|stale-model|excluded-model|skipped-model|denied-model|unshared-model|unverifiable/)
+      expect(call.mock.calls.every(([, method]) => !['tasks.start', 'tasks.update', 'router.handover', 'bots.update'].includes(method))).toBe(true)
+      expect(ctx.projects.board(project.id)).toEqual([])
     } finally { await ctx.fiber.dispose() }
   })
 

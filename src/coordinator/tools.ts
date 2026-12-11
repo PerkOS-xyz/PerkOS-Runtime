@@ -37,7 +37,12 @@ export const tools = [
   tool('logs_query', 'Only reads journal lines from one computer or all linked computers.', { computer: string, from: string, to: string, level: { type: 'string', enum: ['debug', 'info', 'warn', 'error'] }, event: string, task: string, project: string, limit: { type: 'integer', minimum: 1, maximum: 2000 } }),
   tool('self_repair', 'Read the self-repair score of a project, per day: repaired alone, handed to the person, moved by hand, the share, stuck times and the reasons handed most often. Adds every linked computer that answers and names those that do not. Days defaults to 7, today included.', { project: string, days: { type: 'integer', minimum: 1, maximum: 31 } }, ['project']),
   tool('pair', 'Pair using the one-time invitation key from Settings → Devices, or a six-digit device code.', { code: string, name: string }, ['code']),
-  tool('work_next', 'Wait for your next task. Requires May work on tasks. Waits 60 seconds by default, up to 600 seconds. Follow the instructions you receive and work only inside the folder you are given. Never commit, push or open a pull request. The app does that. When finished, call work_hand_in with one or two sentences on what changed, then call work_next again.', { wait_seconds: { type: 'integer', minimum: 1, maximum: 600, default: 60 } }),
+  tool('work_next', 'Wait for your next task. Requires May work on tasks. Waits 60 seconds by default, up to 600 seconds. Follow the instructions you receive and work only inside the folder you are given. Never commit, push or open a pull request. The app does that. When finished, call work_hand_in with one or two sentences on what changed, then call work_next again. On a project-scoped Task worker session, include_handoffs also checks for handoff requests. A desk-handoff result asks for work_handoff_respond and leaves its task held.', {
+    wait_seconds: { type: 'integer', minimum: 1, maximum: 600, default: 60 }, include_handoffs: { type: 'boolean' },
+  }),
+  tool('work_handoff_respond', 'Acknowledge or decline an exact Desk handoff returned by work_next. Use its taskId, runId, requestId and followUpTaskId. Repeat the same decision to recover its receipt.', {
+    task: string, run_id: string, request_id: string, follow_up_task: string, decision: { ...string, enum: ['acknowledged', 'declined'] },
+  }, ['task', 'run_id', 'request_id', 'follow_up_task', 'decision']),
   tool('work_hand_in', 'Hand in your finished task with one or two sentences on what changed. The app runs checks and handles review and merge. Call work_next again for the next task.', { summary: string }, ['summary']),
   tool('work_release', 'Give back the task if you cannot finish it. Say why, then call work_next for the next task.', { reason: string }, ['reason']),
   tool('list_projects', 'List project IDs and names.'),
@@ -62,7 +67,7 @@ export const tools = [
   tool('knowledge_search', 'Search Open knowledge notes in a project by title or text.', { project: string, query: string }, ['project', 'query']),
   tool('list_agents', 'List agents on a computer (omit for this computer) and app versions and update status for all linked computers.', { computer: string }),
   tool('computer_update', 'Ask one linked computer to install its pending update now. Use the computer ID from list_agents. Requires May update computers for this device in Settings, Devices. A busy computer reports what it is waiting for without scheduling a restart.', { computer: string }, ['computer']),
-  tool('task_create', 'Create a task. Leave out agent and computer to let the router decide. An agent or a computer given here is a suggestion the router may change; add pin: true to keep it. Waits are task IDs or codes in this project.' + outsideWaitsDescription + taskFilesDescription, { project: string, ...taskFields }, ['project', 'name', 'prompt']),
+  tool('task_create', 'Create a task. Leave out agent and computer to let the router decide. An agent or a computer given here is a suggestion the router may change; add pin: true to keep it. Waits are task IDs or codes in this project. Reuse the same request_id and fields to retry this creation.' + outsideWaitsDescription + taskFilesDescription, { project: string, ...taskFields, request_id: { ...string, maxLength: 128, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$' } }, ['project', 'name', 'prompt']),
   tool('task_update', 'Update task fields. Project identifies its board.' + outsideWaitsDescription + taskFilesDescription, { project: string, task: string, ...taskFields }, ['project', 'task']),
   tool('task_start', 'Start a task and report its resulting state or the reason it cannot start.', { project: string, task: string }, ['project', 'task']),
   tool('task_stop', 'Stop a task.', { project: string, task: string }, ['project', 'task']),
@@ -180,7 +185,14 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     return { project: project.name, from: new Date(range.from).toISOString(), to: new Date(to).toISOString(), total: score?.total ?? empty, days: score?.days ?? [], missing: answers.flatMap(({ node, error }) => error === undefined ? [] : [{ id: node.id, name: node.name, error }]) }
   }
   if (name === 'pair') return client.pair(s('code'), input.name as string | undefined)
+  if (name === 'work_handoff_respond') {
+    return client.call('work.handoffRespond', [s('task'), s('run_id'), s('request_id'), s('follow_up_task'), s('decision')])
+  }
   if (name === 'work_next') {
+    if (input.include_handoffs === true) {
+      const handoff = await client.call('work.handoffNext')
+      if (handoff !== null) return handoff
+    }
     const deadline = performance.now() + ((input.wait_seconds as number | undefined) ?? 60) * 1000
     do {
       const order = await client.call('work.next')
@@ -282,7 +294,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   })
   if (name === 'task_create') {
     if (input.agent && !input.computer) throw new Error('Give the computer of that agent too.')
-    if (!input.agent && !input.computer) {
+    if (!input.agent && !input.computer && input.request_id === undefined) {
       const project = (await client.call<Project[]>('projects.list')).find(p => p.id === input.project)
       if (project === undefined) throw new Error('That project no longer exists.')
       if (project.router?.moves !== true) throw new Error('Choose a computer or an agent. This project has no router that moves tasks.')
@@ -321,7 +333,11 @@ export async function callTool(client: Coordinator, name: string, input: Record<
   })
   if (name === 'board') return tasks.map(compact)
   const patch = Object.fromEntries(Object.entries({ name: input.name, prompt: input.prompt, acceptance: input.acceptance, agentId: input.agent, ownerNode: input.computer, pin: input.pin, priority: input.priority, parents: input.waits, outsideWaits, files: input.files }).filter(([, v]) => v !== undefined))
-  if (name === 'task_create') return compact(await client.call<Task>('tasks.create', [{ projectId: input.project, ...patch }]))
+  if (name === 'task_create') {
+    const draft = { projectId: input.project, ...patch }
+    return compact(await (input.request_id === undefined ? client.call<Task>('tasks.create', [draft])
+      : client.call<Task>('tasks.createOnce', [draft, input.request_id])))
+  }
   if (name === 'task_update') return compact(await client.call<Task>('tasks.update', [input.task, patch, input.project]))
   const task = find(s('task'))
   if (name === 'task_result') return {

@@ -3,7 +3,7 @@ import type { CoordinationMessage, PerkosApi, Project, ProjectPlan, Task } from 
 import { wasMerged } from '../../../shared/leftover'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeCardState } from '../../../shared/merges'
 import { needsYou } from '../../../shared/needs-you'
-import { manualMergeLine, reviewDeliveryRevision, SEND_BACK_REVIEW, sensitiveMergeApproval } from '../../../shared/review'
+import { manualMergeLine, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, sensitiveMergeApproval } from '../../../shared/review'
 import { personApprovalLine } from '../../../shared/review-exits'
 import { sparkyOf } from '../../../shared/setup'
 import { isSparkyAnswer } from '../../../shared/sparky-status'
@@ -138,8 +138,10 @@ export function createInboxActionHandler({
               && (awaitingMerge ? choice === 'send-back' : pendingReview)))
           const send = <T>(method: string, args: unknown[], local: () => Promise<T>): Promise<T> =>
             localProject ? local() : atSource(method, args, local)
-          if (choice === 'approve') await send('tasks.approve', [taskId], () => api.tasks.approve(taskId))
-          else if (choice === 'send-back') {
+          if (choice === 'approve') {
+            if (savedFolderDelivery(task) !== undefined) throw new Error('Open Review to inspect and approve the saved delivery.')
+            await send('tasks.approve', [taskId], () => api.tasks.approve(taskId))
+          } else if (choice === 'send-back') {
             const revision = reviewDeliveryRevision(task)
             await send(SEND_BACK_REVIEW, [taskId, feedback, revision], () => api.tasks.sendBackReview(taskId, feedback!, revision))
           }

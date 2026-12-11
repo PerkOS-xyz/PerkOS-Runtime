@@ -143,7 +143,7 @@ it('reads separate capture groups in filename order with legacy compatibility', 
   await writeFile(join(groups, '01-task-a.json'), group('first'))
   await writeFile(join(dir, '.perkos/proof/shots.json'), group('legacy'))
   const proof = await runShots(dir, dir, captureRun)
-  expect(proof.map(line => line.capture?.shot.view)).toEqual(['first', 'second', 'legacy', 'inherited'])
+  expect(proof.map(line => line.capture?.shot?.view)).toEqual(['first', 'second', 'legacy', 'inherited'])
 })
 
 it('rejects a group symlink that points outside the worktree', async () => {
@@ -170,7 +170,7 @@ it.each(['01-capture-registry.json', '90-inherited-00-capture-registry.json'])(
     const current = entries('current')
     await writeFile(join(groups, '01-next-task.json'), JSON.stringify(current))
     const proof = await runShots(dir, dir, captureRun)
-    expect(proof.map(line => line.capture?.shot.view)).toEqual(current.map(shot => shot.view))
+    expect(proof.map(line => line.capture?.shot?.view)).toEqual(current.map(shot => shot.view))
   },
 )
 

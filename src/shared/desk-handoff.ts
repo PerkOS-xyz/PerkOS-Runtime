@@ -1,0 +1,62 @@
+/** A desktop person's offer between two seats in the same Desk and task attempt. */
+export type DeskHandoffState = 'pending' | 'accepted' | 'refused' | 'cancelled' | 'expired'
+export type DeskHandoffDecision = Exclude<DeskHandoffState, 'pending' | 'expired'>
+
+export interface DeskHandoffSeat {
+  id: string
+  name: string
+  agentId: string
+  agentName: string
+  role: string
+}
+
+export interface DeskHandoffDraft {
+  requestId: string
+  runId: string
+  fromSeat: string
+  toSeat: string
+  brief: string
+  acceptance: string
+  tokenBudget?: number
+}
+
+export interface DeskHandoff extends Omit<DeskHandoffDraft, 'fromSeat' | 'toSeat'> {
+  projectId: string
+  taskId: string
+  attemptId: string
+  ownerCounter?: number
+  permissionDigest: string
+  runNumber: number
+  from: DeskHandoffSeat
+  to: DeskHandoffSeat
+  state: DeskHandoffState
+  createdAt: number
+  expiresAt: number
+  decidedAt?: number
+  decidedBy?: 'person'
+  followUpRevokedAt?: number
+  recipientSession?: string
+  recipientReceipt?: DeskHandoffRecipientReceipt
+}
+
+export type DeskHandoffResponse = 'acknowledged' | 'declined'
+
+export type DeskHandoffAssignment = Pick<DeskHandoff, 'projectId' | 'taskId' | 'runId' | 'requestId' | 'brief' | 'acceptance' | 'expiresAt' | 'tokenBudget'> & {
+  kind: 'desk-handoff'; followUpTaskId: string
+}
+
+export type DeskHandoffRecipientReceipt = Pick<DeskHandoffAssignment, 'projectId' | 'taskId' | 'runId' | 'requestId' | 'followUpTaskId'> & {
+  agentId: string; decision: DeskHandoffResponse; at: number
+}
+
+type DeskHandoffFollowUp = { state: 'ready' | 'unavailable' }
+  | { state: 'created'; taskId: string; taskCode?: string; recipientStatus?: 'waiting' | 'unavailable'; canAskRecipient?: true }
+
+export interface DeskHandoffView {
+  attempt?: { runId: string; runNumber: number }
+  senders: DeskHandoffSeat[]
+  recipients: DeskHandoffSeat[]
+  handoffs: Array<DeskHandoff & { followUp?: DeskHandoffFollowUp }>
+}
+
+export const DESK_HANDOFF_LIMITS = { brief: 2000, acceptance: 1000, tokenBudget: 2_000_000 } as const

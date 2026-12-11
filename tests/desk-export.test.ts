@@ -98,3 +98,17 @@ it('round-trips custom columns and questions with portable seat IDs', () => {
   expect(() => deskFromProject({ project: { ...project, team: filled.slice(1) }, origin: descriptor, agents }))
     .toThrow(/Cannot export Make/)
 })
+
+it('exports a standalone copy without instructions or a private fallback seat identifier', () => {
+  const privateSeat = agents[0]!.id
+  const source = readDesk({
+    ...origin,
+    seats: origin.seats.map(seat => seat.id === 'builder' ? { ...seat, id: privateSeat, instructions: 'Private fallback instructions' } : seat),
+    steps: origin.steps.map(step => ({ ...step, questions: step.questions.map(question =>
+      question.kind === 'seat' && question.seat === 'builder' ? { ...question, seat: privateSeat } : question) })),
+  })
+  const desk = deskFromProject({ project, origin: source, agents, options: {} })
+  expect(desk.seats.every(seat => seat.instructions === undefined)).toBe(true)
+  expect(JSON.stringify(desk)).not.toContain(privateSeat)
+  expect(desk.steps).toEqual(origin.steps)
+})
