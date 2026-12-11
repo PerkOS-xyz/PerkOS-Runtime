@@ -70,12 +70,17 @@ export function failingNames(output: string): string[] {
   return names
 }
 
+export function checkEvidenceDigest(proof: TaskProof): string {
+  return 'sha256:' + createHash('sha256').update(JSON.stringify([proof.executionReceipt, proof.at, proof.tree, proof.label, proof.command, proof.status, proof.note])).digest('hex')
+}
+
 export function checkJournal(log: Log | undefined, fields: LogFields, context: { phase?: CheckPhase; kind?: 'merge'; tree?: string; scope?: 'comparison' } = {}): CheckFinished {
   const phaseStartLoad = log && loadavg()
   return (check, durationMs, output = '', failedFiles, startLoad = phaseStartLoad, _outsideTest, metrics) => log?.write('info', 'check.finished', {
     ...fields,
     data: { phase: context.kind === 'merge' ? 'merge' : 'work', kind: 'build', ...context, ...metrics, ...(check.tree === undefined ? {} : { tree: check.tree }), startLoad, label: check.label.slice(0, 60), command: check.command, status: check.status,
       ...(check.computer === undefined ? {} : { computer: check.computer }),
+      ...(check.executionReceipt === undefined ? {} : { executionReceipt: check.executionReceipt, evidenceDigest: checkEvidenceDigest(check) }),
       ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}),
       ...(check.reusedFrom === undefined ? {} : { reused: true, proofSource: 'local-cache', proofAt: check.reusedFrom, savedMs: check.savedMs, note: check.note }),
       ...(check.timedOut ? { timedOut: true, note: check.note } : {}),
@@ -430,7 +435,7 @@ function testTotals(output: string): string | null {
  * @param options.onCheck - hears each check as it starts.
  * @returns the proof of each check and any passing isolated retry.
  */
-export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; cache?: CheckCache | undefined; proofProducer?: CheckProofProducer; fresh?: boolean; expectedTree?: string; retryUntouchedInPlace?: boolean; diagnoseUntouched?: boolean; full: boolean; checkMinutes?: number | undefined; suiteMinutes?: number | undefined; computer?: string; peerSuite?: (check: Check, stopped?: TaskProof) => Promise<TaskProof[] | undefined>; workers?: number; measureWorkers?: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onExecution?: (check: Check, execution: CheckExecution) => void; onRetried?: CheckRetried; affectedTests?: {
+export async function runChecks(options: { folder: string; projectRoot?: string; base?: string; checks?: Check[]; cache?: CheckCache | undefined; proofProducer?: CheckProofProducer; fresh?: boolean; recordExecution?: boolean; expectedTree?: string; retryUntouchedInPlace?: boolean; diagnoseUntouched?: boolean; full: boolean; checkMinutes?: number | undefined; suiteMinutes?: number | undefined; computer?: string; peerSuite?: (check: Check, stopped?: TaskProof) => Promise<TaskProof[] | undefined>; workers?: number; measureWorkers?: boolean; signal?: AbortSignal; onCheck?: (check: Check) => void; onLine?: (line: string) => void; onFinished?: CheckFinished; onExecution?: (check: Check, execution: CheckExecution) => void; onRetried?: CheckRetried; affectedTests?: {
   plan: () => Promise<AffectedTestPlan | undefined>
   report: (result: AffectedTestResult) => void
 } }): Promise<TaskProof[]> {
@@ -644,7 +649,8 @@ export async function runChecks(options: { folder: string; projectRoot?: string;
     if (before && suitePassed) await cache?.record(before, check.command, stable ? {
       at, durationMs: duration, ...(producer ? { producer } : {}), ...(configuration && { configuration }), ...(execution && { execution }),
     } : undefined)
-    const line = onComputer({ ...check, ...(stable ? { tree: after.tree } : {}), ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}), status: suitePassed ? 'passed' : 'failed', ...(note === '' ? {} : { note }), at })
+    const executionReceipt = options.recordExecution === true && result.code !== null && (options.expectedTree === undefined || stable) ? randomUUID() : undefined
+    const line = onComputer({ ...check, ...(executionReceipt === undefined ? {} : { executionReceipt }), ...(stable ? { tree: after.tree } : {}), ...(failedFiles ? { ownFailedFiles: failedFiles.own, untouchedFailedFiles: failedFiles.untouched } : {}), status: suitePassed ? 'passed' : 'failed', ...(note === '' ? {} : { note }), at })
     proof.push(line)
     // Keep the suite command so running fresh checks replaces both proof lines.
     if (passedAlone) proof.push(onComputer({ ...check, status: 'passed', label: `${check.label} passed alone`, note: passedAlone.join(', '), at }))

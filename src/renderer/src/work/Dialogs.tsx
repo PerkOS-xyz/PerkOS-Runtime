@@ -27,6 +27,7 @@ import { TaskKnowledgeEvidence } from './TaskKnowledgeEvidence'
 import { CodeView } from './CodeView'
 import { FolderDeliveryCopy } from './FolderDeliveryCopy'
 import { FolderCriterionEvidence } from './FolderCriterionEvidence'
+import { ReviewCriterionEvidence } from './ReviewCriterionEvidence'
 import { reviewCriteria, reviewFeedbackLabel, type GitLineAnchor, type ReviewFeedbackAnchor } from '../../../shared/review-feedback'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { useOnDevice } from '../remote/device'
@@ -221,9 +222,10 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
 }
 
 /** What the task's branch changed, read from the computer that has its working copy when asked. */
-export function TaskChanges({ taskId, working = false, editBlocked, conflictFiles, reviewRevision, onReviewLine }: {
+export function TaskChanges({ taskId, working = false, editBlocked, conflictFiles, reviewRevision, onReviewLine, onReviewDiff }: {
   taskId: string; working?: boolean; editBlocked?: string; conflictFiles?: string[]
   reviewRevision?: string; onReviewLine?: (anchor: GitLineAnchor) => void
+  onReviewDiff?: (path: string, sha256: string, revision: string) => void
 }) {
   const [allFiles, setAllFiles] = useState(false)
   const [diff, setDiff] = useState<TaskDiff | undefined>()
@@ -307,6 +309,8 @@ export function TaskChanges({ taskId, working = false, editBlocked, conflictFile
               <button type="button" className="ghost" disabled={rows[Number(row) - 1] === undefined} onClick={() =>
                 onReviewLine({ kind: 'git-line', path: file.path, row: Number(row), patch: reviewPatch.id })}>Request changes on this line</button>
             </>}
+            {reviewPatch !== undefined && onReviewDiff !== undefined && <button type="button" className="ghost"
+              onClick={() => onReviewDiff(file.path, reviewPatch.id, reviewPatch.revision)}>Use this diff as evidence</button>}
             {!canReviewLine && <p className="field-hint">{canOpen ? 'Click an added, unchanged or removed line to open the file at that line.'
               : file.state === 'deleted' && isCurrent ? 'This file was deleted, so there is no file to open. The full file can be read only as it is now in the task’s folder.'
                 : 'The full file can be read only as it is now in the task’s folder.'}</p>}
@@ -433,6 +437,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
       criteria: reviewCriteria(delivery.acceptance), anchor,
     }))
   }
+  const [reviewDiff, setReviewDiff] = useState<{ path: string; sha256: string; revision: string }>()
   const [agentNote, setAgentNote] = useState('')
   const [name, setName] = useState(task?.name ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
@@ -922,10 +927,15 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {task !== undefined && supportDelivery === undefined && <TaskChanges key={task.id} taskId={task.id} conflictFiles={task.conflictFiles} working={run !== undefined || away !== undefined || task.status === 'In progress'}
                 reviewRevision={inReview ? reviewDeliveryRevision(task) : undefined}
                 onReviewLine={inReview && !shipping ? anchor => openReviewNote(task, anchor) : undefined}
+                onReviewDiff={inReview && !onDevice && !shipping && reviewCriteria(task.acceptance).length > 0
+                  ? (path, sha256, revision) => setReviewDiff({ path, sha256, revision }) : undefined}
                 editBlocked={checkingFresh ? 'Wait for the fresh checks to finish.' : shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
                   : merging ? 'This task’s pull request is waiting to merge.'
                     : task.reviewAttempt ? 'This task is being reviewed.'
                       : run !== undefined || away !== undefined || ['queued', 'working', 'after_update'].includes(task.dispatchState ?? '') ? 'Work is in progress.' : undefined} />}
+              {task !== undefined && <ReviewCriterionEvidence key={'criterion-evidence:' + task.id + (reviewDiff?.path ?? '') + (reviewDiff?.sha256 ?? '')}
+                task={task} editable={inReview && !onDevice && !shipping}
+                diff={reviewDiff?.revision === reviewDeliveryRevision(task) ? { kind: 'diff', path: reviewDiff.path, sha256: reviewDiff.sha256 } : undefined} />}
               {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
               {mergeOutput !== undefined && <details>
                 <summary>Failed merge check output</summary>

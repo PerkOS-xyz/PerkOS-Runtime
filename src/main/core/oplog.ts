@@ -402,7 +402,7 @@ const FIELD_WRITERS = {
   taskOwner: new Set([
     'attempt', 'blockedProof', 'branch', 'changeSummary', 'commandAttempt', 'diffBase', 'diffStart', 'editedAt',
     'editedFiles', 'error', 'mergeChecks', 'observedRuntime', 'pr', 'proof', 'pushRepo', 'repairReviewOwners',
-    'result', 'supportDeliveries', 'folderDeliveries', 'folderCriterionEvidence', 'worktree', TASK_LEASE,
+    'result', 'supportDeliveries', 'folderDeliveries', 'folderCriterionEvidence', 'reviewCriterionEvidence', 'worktree', TASK_LEASE,
   ]),
   reviewOwner: new Set(['taskId', 'nodeId', 'parts', 'expiredAt']),
   reviewer: new Set([

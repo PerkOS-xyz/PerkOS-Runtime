@@ -299,6 +299,15 @@ it('limits Desk profile commands to registered desktop main frames', async () =>
   }
 })
 
+it('limits linking Review evidence through IPC to registered desktop main frames', async () => {
+  const { second } = setup(true)
+  const link = handlers.get('perkos:tasks.linkReviewCriterionEvidence')!
+  const args = ['task', 'revision', {}, {}]
+  await expect(link(makeWindow().event, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(link({ ...second.event, senderFrame: {} }, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(link(second.event, ...args)).rejects.toThrow('Choose an acceptance criterion')
+})
+
 it('limits Kernel execution commands to registered desktop main frames', async () => {
   const { second } = setup(true)
   const calls = { view: ['project'], start: ['project', 'task', 1], follow: ['project', 'run'] }

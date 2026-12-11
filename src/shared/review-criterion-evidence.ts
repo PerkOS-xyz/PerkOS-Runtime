@@ -1,0 +1,51 @@
+import type { Task } from './contract'
+import { isDeliveryPath } from './folder-delivery'
+
+export const LINK_REVIEW_CRITERION_EVIDENCE = 'tasks.linkReviewCriterionEvidence'
+export const REVIEW_EVIDENCE_HISTORY = 5
+export const REVIEW_EVIDENCE_LIMIT = 10
+
+export type ReviewArtifact =
+  | { kind: 'check'; receipt: string }
+  | { kind: 'capture'; sha256: string }
+  | { kind: 'diff'; path: string; sha256: string }
+
+export interface ReviewCriterionEvidenceLink {
+  line: number
+  criterion: string
+  criterionHash: string
+  label: string
+  artifact: ReviewArtifact
+}
+
+export interface ReviewCriterionEvidence {
+  runId: string
+  attempt: number
+  revision: string
+  links: ReviewCriterionEvidenceLink[]
+}
+
+const sha256 = /^[a-f0-9]{64}$/
+export function readReviewArtifact(value: unknown): ReviewArtifact | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const input = value as Partial<ReviewArtifact>
+  if (input.kind === 'check' && typeof input.receipt === 'string'
+    && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(input.receipt)) return { kind: input.kind, receipt: input.receipt }
+  if (input.kind === 'capture' && typeof input.sha256 === 'string' && sha256.test(input.sha256)) return { kind: input.kind, sha256: input.sha256 }
+  if (input.kind === 'diff' && isDeliveryPath(input.path) && typeof input.sha256 === 'string' && sha256.test(input.sha256)) {
+    return { kind: input.kind, path: input.path, sha256: input.sha256 }
+  }
+}
+
+export function currentCapture(task: Task, sha: string) {
+  const attempt = task.attempt
+  return attempt === undefined ? undefined : task.proof?.find(line => line.status === 'passed' && line.image?.id === sha
+    && (!task.worktree || line.tree !== undefined) && (task.editedAt === undefined || line.at >= task.editedAt)
+    && line.capture?.taskId === task.id && line.capture.attemptId === attempt.attemptId && line.capture.runId === attempt.runId)
+}
+
+export function currentCheck(task: Task, receipt: string) {
+  return task.proof?.find(line => line.executionReceipt === receipt && (!task.worktree || line.tree !== undefined)
+    && (task.editedAt === undefined || line.at >= task.editedAt)
+    && line.command !== undefined && line.status !== 'skipped' && line.reusedFrom === undefined && !line.timedOut)
+}
