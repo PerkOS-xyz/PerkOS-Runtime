@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { folderDeliveryApprovalRevision } from '../src/shared/review'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -2810,9 +2811,7 @@ it.each([
     }
     if (!labelled) expect(prompt).toBe(original)
     const entries = (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId: builder.id })).entries
-    const titles = ['Open checklist', ...(seesPrivate ? [rule.title, matched.title, fallback.title] : [])]
-    expect(entries.map(entry => entry.data)).toEqual([{ titles: expect.arrayContaining(titles) }])
-    expect((entries[0]?.data as { titles?: string[] })?.titles).toHaveLength(titles.length)
+    expect(entries.map(entry => entry.data)).toEqual([{ sourceCount: seesPrivate ? 4 : 1 }])
   } finally { await ctx.fiber.dispose() }
 })
 
@@ -2904,7 +2903,7 @@ it.each([
       ])
     }
     const entries = (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId: reviewer.id })).entries
-    expect(entries.map(entry => entry.data)).toEqual([{ titles: [open.title] }])
+    expect(entries.map(entry => entry.data)).toEqual([{ sourceCount: 1 }])
     if (protectedRoute) {
       const cut = reviewPrompt({ ...item, result: oldResult }, diff.repeat(1000))
       const readRules = vi.spyOn(ctx.knowledge, 'rules')
@@ -3046,7 +3045,7 @@ it.each([
       expect(prompt).not.toContain(rule.body)
     }
     const entries = (await reviewer.log.query({ eventPrefix: 'knowledge.sent', agentId: agent.id })).entries
-    expect(entries.map(entry => entry.data)).toEqual([{ titles: evidence === 'owner-approved' ? [rule.title] : [] }])
+    expect(entries.map(entry => entry.data)).toEqual([{ sourceCount: evidence === 'owner-approved' ? 1 : 0 }])
   } finally {
     await reviewer.fiber.dispose()
     await owner.fiber.dispose()
@@ -5231,10 +5230,10 @@ describe('agents working their tasks', () => {
       const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex')
       const firstManifest = first.folderDeliveries?.[0]
       expect(firstManifest).toEqual({
-        runId: first.attempt?.runId, attempt: 1, omitted: 5,
+        runId: first.attempt?.runId, attempt: 1, omitted: 5, copiedOn: ctx.nodes.self().id,
         files: [
-          { path: 'menu.txt', size: 14, sha256: digest(menu) },
-          { path: 'report.bin', size: binary.length, sha256: digest(binary) },
+          { path: 'menu.txt', size: 14, sha256: digest(menu), stored: true },
+          { path: 'report.bin', size: binary.length, sha256: digest(binary), stored: true },
         ],
       })
       menu = 'Coffee and cake'
@@ -5245,13 +5244,33 @@ describe('agents working their tasks', () => {
       })
       const second = ctx.projects.task(item.id)!
       expect(second.folderDeliveries).toEqual([firstManifest, {
-        runId: second.attempt?.runId, attempt: 2, omitted: 5,
+        runId: second.attempt?.runId, attempt: 2, omitted: 5, copiedOn: ctx.nodes.self().id,
         files: [
-          { path: 'menu.txt', size: 15, sha256: digest(menu) },
-          { path: 'report.bin', size: binary.length, sha256: digest(binary) },
+          { path: 'menu.txt', size: 15, sha256: digest(menu), stored: true },
+          { path: 'report.bin', size: binary.length, sha256: digest(binary), stored: true },
         ],
       }])
-      const done = await ctx.work.approve(item.id)
+      const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
+      try {
+        const saved = api.handlers['tasks.folderDeliveryFile']!
+        const firstRun = first.attempt!.runId
+        const secondRun = second.attempt!.runId
+        writeFileSync(join(folder, 'menu.txt'), 'Changed in the working folder after review')
+        expect(Buffer.from(await saved(item.id, firstRun, 'menu.txt') as string, 'base64').toString()).toBe('Coffee and tea')
+        expect(Buffer.from(await saved(item.id, secondRun, 'menu.txt') as string, 'base64').toString()).toBe('Coffee and cake')
+        expect(Buffer.from(await saved(item.id, firstRun, 'report.bin') as string, 'base64')).toEqual(binary)
+        await expect(saved(item.id, firstRun, '.env')).rejects.toThrow('saved copy')
+        await expect(saved(item.id, firstRun, '../outside.txt')).rejects.toThrow('saved copy')
+        await expect(saved(item.id, 'unknown-attempt', 'menu.txt')).rejects.toThrow('saved copy')
+        const copy = join(dataDir, 'folder-deliveries', digest(item.id), digest(firstRun), digest('Coffee and tea'))
+        writeFileSync(copy, 'Tea and coffee')
+        await expect(saved(item.id, firstRun, 'menu.txt')).rejects.toThrow('saved copy')
+        const accept = api.handlers['tasks.approveFolderDelivery']!
+        await expect(accept(item.id, folderDeliveryApprovalRevision(first))).rejects.toThrow('delivery changed')
+        await expect(Promise.resolve().then(() => api.handlers['tasks.approve']!(item.id))).rejects.toThrow('updated PerkOS')
+        await expect(accept(item.id, folderDeliveryApprovalRevision(second))).resolves.toMatchObject({ status: 'Done' })
+      } finally { api.dispose() }
+      const done = ctx.projects.task(item.id)!
       expect(done.status).toBe('Done')
       expect(done.folderDeliveries).toEqual(second.folderDeliveries)
       expect([done.branch, done.worktree, done.pr, done.mergeRequest]).toEqual([undefined, undefined, undefined, undefined])

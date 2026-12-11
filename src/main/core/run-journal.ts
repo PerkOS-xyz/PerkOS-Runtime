@@ -26,6 +26,7 @@ export class RunJournal {
   private readonly tools = new Set<string>()
   private firstOutputMs: number | null = null
   runtime = 'unknown'
+  agentProfileVersion?: number
   identity: RuntimeIdentity = { model: '' }
   private finished = false
   private unwatch?: () => void
@@ -91,6 +92,7 @@ export class RunJournal {
       ...this.fields,
       data: {
         kind: this.kind, attemptId, agentId, ...(this.chatId === undefined ? {} : { chatId: this.chatId }), runtime: this.runtime, ...identity,
+        ...(this.agentProfileVersion === undefined ? {} : { agentProfileVersion: this.agentProfileVersion }),
         cliVersion: this.identity.cliVersion ?? null,
         durationMs, firstOutputMs: this.firstOutputMs, outcome,
         ...(turns === undefined ? {} : { turns }),

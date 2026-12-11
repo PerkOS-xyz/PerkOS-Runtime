@@ -12,6 +12,7 @@ import type { Crew } from './crews'
 import { chooseFolder } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
 import { ThemePreview } from '../ThemePreview'
+import { ReuseDeskProfile } from './ReuseDeskProfile'
 import { builtInThemes } from '../../public/theme-palette.js'
 
 const themeMarks = import.meta.glob<string>('../assets/theme-marks/*.{svg,png}', {
@@ -176,6 +177,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
   const changed = (field: Field): boolean =>
     !equal(field, values[field], baseline[field]) || (field === 'allow' && Boolean(command?.trim()))
   const dirty = fields.some(changed)
+  const workspaceChanged = changed('folder') || changed('access') || changed('allow') || changed('sanitizeKnowledge')
   const feedback = (field: Field) => ({ label: labels[field], changed: changed(field), error: errors[field] })
   const clearFeedback = (field: Field): void => {
     setErrors(previous => ({ ...previous, [field]: undefined }))
@@ -508,6 +510,10 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
         <select id={id} aria-describedby={id + '-hint'} disabled={disabled || readOnly} value={values.sanitizeKnowledge ? 'on' : 'off'}
           onChange={event => edit('sanitizeKnowledge', event.target.value === 'on')}><option value="on">On</option><option value="off">Off</option></select>
       }</Setting>
+      {!onDevice && !readOnly && project.desk?.descriptor !== undefined && <Setting label="Reuse an existing agent profile"
+        hint={workspaceChanged ? 'Save workspace changes before previewing access.' : undefined}>{() =>
+        <ReuseDeskProfile key={project.id} projectId={project.id} disabled={disabled || workspaceChanged} />
+      }</Setting>}
       {workspace}
     </section>
     <section hidden={section !== 'Review and merge'} className="project-settings-section"><h2>Review and merge</h2>
