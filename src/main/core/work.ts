@@ -9794,9 +9794,16 @@ export class Work extends Service {
         onTool: tool => { recordSources(); showTool(tool) },
         onCommand: outcome => {
           deadline?.output()
-          if (outcome === 'ran') command(outcome)
+          if (outcome === 'ran') {
+            recordSources()
+            command(outcome)
+          }
         },
-        onApproval: approval => { if (!signal.aborted) deadline?.approval(approval) },
+        onApproval: approval => {
+          if (signal.aborted) return
+          if (approval.state === 'asking') recordSources()
+          deadline?.approval(approval)
+        },
         onUsage: (route, promptTokens, output, cached) => {
           if (signal.aborted) return
           recordSources()
@@ -9820,10 +9827,14 @@ export class Work extends Service {
           throw new Error('The planner attempted to use a tool. Start planning again.')
         }
       }
-      if (chunk.type === 'approval') deadline?.approval(chunk.approval)
+      if (chunk.type === 'approval') {
+        if (chunk.approval.state === 'asking') recordSources()
+        deadline?.approval(chunk.approval)
+      }
       if (chunk.type === 'status' && chunk.text !== '') deadline?.output()
       if (chunk.type === 'identity') observe(chunk.identity)
       if (chunk.type === 'command') {
+        if (chunk.outcome === 'ran') recordSources()
         deadline?.output()
         if (chunk.outcome === 'denied' && picked.runtime.reportsCommandDenials) {
           const command = field(chunk.input, 'command')
