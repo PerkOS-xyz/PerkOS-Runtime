@@ -75,6 +75,7 @@ export interface CoreOptions {
   /** The standalone server has no local window for desktop-only decisions. */
   headless?: boolean
   appLoad?: ((cores: number) => nodeLoad.AppLoad) | undefined
+  windowState?: (() => nodeLoad.RuntimeWindowState) | undefined
   electronMetrics?: (() => nodeLoad.ElectronMetrics) | undefined
   /** Enable the built-in computer load monitor. Defaults to true. */
   nodeLoad?: boolean
@@ -176,7 +177,9 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Chats, { dataDir: options.dataDir })
   await ctx.plugin(Projects, { dataDir: options.dataDir })
   // Work can begin reconciling queued reviews while the other services load.
-  if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics })
+  if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, {
+    dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics, windowState: options.windowState,
+  })
   await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
   // Copies left by a closed app in the work folder's temporary folder, now that Work has chosen it.
   const workTemp = workTempRoot()
