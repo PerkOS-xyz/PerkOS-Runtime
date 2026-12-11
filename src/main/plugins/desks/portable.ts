@@ -1,9 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import { constants } from 'node:fs'
 import { open } from 'node:fs/promises'
-import { parseDownloadedDesk, type Desk } from '../../../shared/desks'
-
-const MAX_DESK_BYTES = 256 * 1024
+import { isPortableDesk, MAX_PORTABLE_DESK_BYTES, parseDownloadedDesk, type Desk } from '../../../shared/desks'
 const MAX_OPEN_IMPORTS = 24
 const IMPORT_ID = /^local-import-[0-9a-f]{24}$/
 
@@ -17,17 +15,17 @@ export class PortableDesks {
     try {
       const status = await file.stat()
       if (!status.isFile()) throw new Error('Choose a regular Desk JSON file.')
-      if (status.size > MAX_DESK_BYTES) throw new Error('Choose a Desk JSON file under 256 KiB.')
-      const data = Buffer.alloc(MAX_DESK_BYTES + 1)
+      if (status.size > MAX_PORTABLE_DESK_BYTES) throw new Error('Choose a Desk JSON file under 256 KiB.')
+      const data = Buffer.alloc(MAX_PORTABLE_DESK_BYTES + 1)
       let size = 0
       while (size < data.length) {
         const { bytesRead } = await file.read(data, size, data.length - size, size)
         if (bytesRead === 0) break
         size += bytesRead
       }
-      if (size > MAX_DESK_BYTES) throw new Error('Choose a Desk JSON file under 256 KiB.')
+      if (size > MAX_PORTABLE_DESK_BYTES) throw new Error('Choose a Desk JSON file under 256 KiB.')
       const desk = parseDownloadedDesk(data.toString('utf8', 0, size))
-      if (desk.tier !== 'public' || desk.repository || desk.release || desk.pluginsLock || desk.seats.some(seat => seat.uses?.length)) {
+      if (!isPortableDesk(desk)) {
         throw new Error('Import a standalone Desk exported from PerkOS. Catalogue releases and plugin locks require their original distribution.')
       }
       const previewId = 'local-import-' + randomBytes(12).toString('hex')

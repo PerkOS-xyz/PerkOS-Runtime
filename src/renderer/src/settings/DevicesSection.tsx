@@ -2,7 +2,7 @@ import { NodeFingerprint } from '../nodes/NodeFingerprint'
 import { encryptionLine } from '../nodes/nodeLine'
 import { SettingRow, SettingSelect, SettingSwitch } from './SettingControls'
 import { useEffect, useState } from 'react'
-import { LENDING_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LendingAudit, type LendingGrantDraft, type LendingGrantView, type LendingRequestView, type LendingSeatView, type RemoteStatus } from '../../../shared/contract'
+import { LENDING_ACTIONS, type CoreEvent, type DeviceScope, type DeviceView, type LendingAudit, type LendingGrantDraft, type LendingGrantView, type LendingReconciliation, type LendingRequestView, type LendingSeatView, type RemoteStatus } from '../../../shared/contract'
 import { ROUTE_CLASS_LABELS } from '../../../shared/model-choice'
 import { ConnectAgent } from './ConnectAgent'
 import { InviteComputer } from './InviteComputer'
@@ -40,8 +40,65 @@ function fingerprintWords(fingerprint: string): string {
   }).join(' · ')
 }
 
+const RECONCILIATION_LABEL = {
+  'no-activity': 'No receipt activity',
+  pending: 'Receipt or outcome missing',
+  difference: 'Usage differs from signed receipts',
+  matched: 'Totals match on this computer',
+  unavailable: 'Metered usage is unreadable',
+} as const
+
+const LENDING_ACCESS_LABEL = {
+  active: 'Active',
+  expired: 'Expired',
+  'grant-ended': 'Grant ended',
+  'link-ended': 'Link ended',
+} as const
+
+const formatLendingCount = (value: number): string => value.toLocaleString(undefined, { maximumFractionDigits: 4 })
+
+function GrantAuditTotals({ summary }: { summary: LendingAudit['summary'] }) {
+  const metered = summary.meteredUsage
+  return <section aria-label="Lending reconciliation">
+    <dl>
+      <dt>Accepted tasks</dt><dd>{summary.acceptedTasks}</dd>
+      <dt>Receipts with both signatures</dt><dd>{summary.countersignedReceipts} / {summary.signedReceipts}</dd>
+      <dt>Known claims without a receipt</dt><dd>{summary.claimsWithoutReceipt}</dd>
+      <dt>Signed receipt usage</dt><dd>{formatLendingCount(summary.receiptUsage.tokens)} tokens · {formatLendingCount(summary.receiptUsage.minutes)} min</dd>
+      <dt>Metered usage</dt><dd>{metered === undefined ? 'Unavailable' : `${metered.tasks} accepted tasks · ${formatLendingCount(metered.tokens)} tokens · ${formatLendingCount(metered.minutes)} min`}</dd>
+      <dt>Reconciliation</dt><dd>{RECONCILIATION_LABEL[summary.reconciliation]}</dd>
+      <dt>Grant lifecycle</dt><dd>{LENDING_ACCESS_LABEL[summary.access.state]}
+        {summary.access.at !== undefined && <> · {new Date(summary.access.at).toLocaleString()}
+          {summary.access.journalSigned ? ' · Signed in this journal' : ' · No signed end in this journal'}</>}</dd>
+    </dl>
+    <p>Each accepted task counts once. Metered usage can include attempts that produced no receipt.
+      {summary.direction === 'borrowed' && ' A countersigned outcome may still be awaiting the granting computer’s acknowledgment.'}</p>
+  </section>
+}
+
+const COPY_COMPARISON_LABEL: Record<LendingReconciliation['state'], string> = {
+  'no-activity': 'Neither copy has receipt activity.',
+  pending: 'More signed evidence is needed.',
+  matched: 'The receipts in both copies agree.',
+  divergent: 'Signed evidence differs between the copies.',
+  invalid: 'The file could not be verified for this lending grant.',
+}
+
+function LendingCopyComparison({ result }: { result: LendingReconciliation }) {
+  return <section aria-label="Lending audit comparison">
+    <p role="status">{COPY_COMPARISON_LABEL[result.state]}</p>
+    {result.state !== 'invalid' && <dl>
+      <dt>Agreed receipts</dt><dd>{result.matchedReceipts}</dd>
+      <dt>Pending claims</dt><dd>{result.pendingClaims}</dd>
+      <dt>Divergent claims</dt><dd>{result.divergentClaims}</dd>
+      <dt>Agreed usage</dt><dd>{result.observedUsage.tasks} accepted tasks · {formatLendingCount(result.observedUsage.tokens)} tokens · {formatLendingCount(result.observedUsage.minutes)} min</dd>
+    </dl>}
+  </section>
+}
+
 function GrantAudit({ grantId }: { grantId: string }) {
   const [audit, setAudit] = useState<LendingAudit>()
+  const [comparison, setComparison] = useState<LendingReconciliation>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
   const remote = window.perkos.remote
@@ -56,11 +113,17 @@ function GrantAudit({ grantId }: { grantId: string }) {
 
   return <details onToggle={event => { if (event.currentTarget.open) void load() }}>
     <summary>Lending audit trail</summary>
+    {audit?.summary !== undefined && <GrantAuditTotals summary={audit.summary} />}
     {audit?.journal.entries.length === 0 && <p>No signed activity has been recorded.</p>}
     {audit !== undefined && audit.journal.entries.length > 0 && <textarea aria-label="Verified lending audit trail"
       readOnly rows={12} value={JSON.stringify(audit, null, 2)} />}
     <button type="button" className="ghost" disabled={busy} onClick={() => { void load() }}>Refresh trail</button>
     <button type="button" className="ghost" disabled={busy} onClick={() => { void run(() => remote.exportLendingAudit(grantId)) }}>Export trail</button>
+    <button type="button" className="ghost" disabled={busy} onClick={() => { void run(async () => {
+      const result = await remote.reconcileLendingAudit(grantId)
+      if (result !== null) setComparison(result)
+    }) }}>Compare audit file</button>
+    {comparison && <LendingCopyComparison result={comparison} />}
     {error !== undefined && <p className="error-line" role="alert">{error}</p>}
   </details>
 }

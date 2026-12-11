@@ -10,6 +10,7 @@ import { chooseFolder } from '../chat/FolderPath'
 import { ThemePreview } from '../ThemePreview'
 import { useOnDevice } from '../remote/device'
 import { BOARD_POLL_MS } from '../work/activity-store'
+import { DeskUsage } from './DeskUsage'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -67,8 +68,9 @@ const TIER: Readonly<Record<DeskCard['tier'], string>> = { public: 'Public', acc
  */
 const loadCatalogue = async (): Promise<DeskPickerCatalogue> => window.perkos.desks.picker()
 
-export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalogue }: {
+export function DeskPicker({ onPick, onBlank, onClose, usageOrgId, getCatalogue = loadCatalogue }: {
   onPick: (deskId: string) => void; onBlank: () => void; onClose: () => void
+  usageOrgId?: string
   getCatalogue?: () => Promise<DeskPickerCatalogue>
 }) {
   const [catalogue, setCatalogue] = useState<DeskPickerCatalogue>()
@@ -148,6 +150,7 @@ export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalo
             </button>
           </li>
         </ul>
+        {usageOrgId !== undefined && <DeskUsage key={usageOrgId} desks={desks} />}
         {importError !== undefined && <p className="error-line" role="alert">{importError}</p>}
         <div className="dialog-actions">
           {!onDevice && <button type="button" className="ghost" disabled={importing} onClick={() => void importFile()}>Import Desk file</button>}

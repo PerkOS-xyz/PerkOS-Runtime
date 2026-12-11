@@ -389,7 +389,7 @@ function personApprovalField(entity: string, field: string, json: string): boole
   return (entity === 'task' && ((field === 'approvalBy' && json === '"person"')
     || (field === 'reviewNotice' && json === JSON.stringify(PERSON_APPROVED))))
     || (entity === 'merge-request' && ((field === 'sensitiveApprovals' && json !== '[]' && json !== 'null')
-      || (field === 'resumeManualMerge' && json === 'true')))
+      || (field === 'resumeManualMerge' && json === 'true') || field === 'submission'))
 }
 
 /**
@@ -401,13 +401,13 @@ function personApprovalField(entity: string, field: string, json: string): boole
 const FIELD_WRITERS = {
   taskOwner: new Set([
     'attempt', 'blockedProof', 'branch', 'changeSummary', 'commandAttempt', 'diffBase', 'diffStart', 'editedAt',
-    'editedFiles', 'error', 'mergeChecks', 'observedRuntime', 'pr', 'proof', 'pushRepo', 'repairReviewOwners',
-    'result', 'supportDeliveries', 'folderDeliveries', 'worktree', TASK_LEASE,
+    'editedFiles', 'error', 'mergeChecks', 'observedRuntime', 'ownerMergeSubmission', 'pr', 'proof', 'pushRepo', 'repairReviewOwners',
+    'result', 'supportDeliveries', 'folderDeliveries', 'folderCriterionEvidence', 'reviewCriterionEvidence', 'reviewComments', 'worktree', TASK_LEASE,
   ]),
   reviewOwner: new Set(['taskId', 'nodeId', 'parts', 'expiredAt']),
   reviewer: new Set([
     'state', 'note', 'reasons', 'look', 'decision', 'scopeReason', 'startedAt', 'starts', 'finishedAt',
-    'observedRuntime', 'firstLineMs', 'read',
+    'observedRuntime', 'firstLineMs', 'read', 'openRulesReceipt',
   ]),
 }
 
@@ -834,6 +834,36 @@ export class OpLog {
       ? claim.counter : nextOwnerCounter(claim?.counter)
   }
 
+  signedHandoverOwner(scope: string, taskId: string, counter: number): boolean {
+    const current = this.ownership(scope, taskId)
+    if (current?.claim.ownerNode !== this.node || current.claim.counter !== counter
+      || this.legacyTaskAssignment(scope, taskId) !== undefined) return false
+    return (this.authenticatedOperation.get(current.id) as OpRow | undefined)?.signature != null
+  }
+
+  routerHandoverReceipt(scope: string, taskId: string, receipt: string, counter: number, destination: string): boolean {
+    const rows = this.database.prepare(`SELECT id FROM ${this.historyTable} o
+      WHERE scope = ? AND entity = 'task' AND entity_id = ? AND node = ? AND field = 'route'
+      AND json_extract(value, '$.last[#-1].receipt') = ? AND ${this.accepted('o')}`)
+      .all(scope, taskId, this.node, receipt) as Array<{ id: string }>
+    const claim = (id: string | null | undefined) => {
+      const op = id ? this.authenticatedOperation.get(id) as OpRow | undefined : undefined
+      if (op?.signature == null || op.scope !== scope || op.entity !== 'task'
+        || op.entity_id !== taskId || op.field !== TASK_OWNERSHIP) return undefined
+      return { op, value: readTaskOwnership(JSON.parse(op.value)) }
+    }
+    return rows.some(({ id }) => {
+      const write = taskWrite(id)
+      const moved = claim(write?.claimId)
+      const previous = claim(moved?.op.base)
+      // A later route may preserve an older log entry. Only its original claim proves this receipt.
+      return (this.authenticatedOperation.get(id) as OpRow | undefined)?.signature != null
+        && write?.counter === nextOwnerCounter(counter) && moved?.op.node === this.node
+        && moved.value?.counter === write.counter && moved.value.ownerNode === destination
+        && previous?.value?.counter === counter && previous.value.ownerNode === this.node
+    })
+  }
+
   private taskCreator(scope: string, id: string): string | undefined {
     return (this.firstCreated.get(scope, id) as { node: string } | undefined)?.node
   }
@@ -1043,6 +1073,10 @@ export class OpLog {
       return 'refused'
     }
     if (!atWindow && personApprovalField(entity, field, json)) return 'refused'
+    if (entity === 'merge-request' && field === 'submission') {
+      const merger = this.current(scope, 'project', scope.slice('project:'.length), 'merger')
+      return merger && (JSON.parse(merger.value) as { nodeId?: string } | null)?.nodeId === node ? 'allowed' : 'refused'
+    }
     const approvesMerge = entity === 'task' && field === 'mergeApproval' && json !== 'null'
     if (approvesMerge && !atWindow) {
       const approval = this.current(scope, entity, entityId, 'approvalBy')
@@ -1077,6 +1111,7 @@ export class OpLog {
       return 'refused'
     }
     if (entity !== 'review') return 'allowed'
+    if (field === 'openRulesReceipt' && (!verifiedOrigin || !/^"[a-f0-9]{64}"$/.test(json))) return 'refused'
     const controlsRequest = FIELD_WRITERS.reviewOwner.has(field)
     if (!controlsRequest && !FIELD_WRITERS.reviewer.has(field)) return 'allowed'
     const request = this.current(scope, entity, entityId, 'taskId')
@@ -1372,9 +1407,25 @@ export class OpLog {
     return { value: JSON.parse(op.value), base: base === undefined ? null : JSON.parse(base.value) }
   }
 
+  /** Return the projected, signed window decision for a manual merge retry. */
+  manualMergeResumeConsent(scope: string, taskId: string): string | undefined {
+    const current = this.current(scope, 'merge-request', taskId, 'resumeManualMerge')
+    if (current?.value !== 'true' || !current.op.endsWith(':window')) return undefined
+    const op = this.authenticatedOperation.get(current.op) as OpRow | undefined
+    return op?.signature ? current.op : undefined
+  }
+
+  authoredField(scope: string, entity: string, entityId: string, node: string, field: string): unknown {
+    const row = this.database.prepare(`SELECT value FROM ${this.historyTable} o
+      WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? AND field = ? AND ${this.accepted('o')}
+      ORDER BY seq DESC LIMIT 1`).get(scope, entity, entityId, node, field) as { value: string } | undefined
+    return row === undefined ? undefined : JSON.parse(row.value) as unknown
+  }
+
   /** Read fields from the designated writer rather than the merged value. */
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
-    const filter = fields === 'all' ? '' : fields === 'summary' ? "AND field NOT IN ('prompt', 'diff', 'promptTrims', 'alternate')" : "AND field IN ('prompt', 'diff', 'promptTrims', 'alternate')"
+    const reviewEvidence = "('prompt', 'diff', 'promptTrims', 'alternate', 'openRulesReceipt')"
+    const filter = fields === 'all' ? '' : `AND field ${fields === 'summary' ? 'NOT IN' : 'IN'} ${reviewEvidence}`
     const rows = this.database.prepare(`SELECT field, value FROM ${this.historyTable} o
       WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? AND value IS NOT NULL AND ${this.accepted('o')} ${filter} ORDER BY seq`)
       .all(scope, entity, entityId, node) as Array<{ field: string; value: string }>
@@ -2335,13 +2386,29 @@ export class Oplog extends Service {
     return this.log.taskLeaseCounter(scope, taskId)
   }
 
+  signedHandoverOwner(scope: string, taskId: string, counter: number): boolean {
+    return this.log.signedHandoverOwner(scope, taskId, counter)
+  }
+
+  routerHandoverReceipt(scope: string, taskId: string, receipt: string, counter: number, destination: string): boolean {
+    return this.log.routerHandoverReceipt(scope, taskId, receipt, counter, destination)
+  }
+
   /** See `OpLog.taskHistory`. */
   taskHistory(scope: string, fields?: readonly string[]): Op[] {
     return this.log.taskHistory(scope, fields)
   }
 
+  manualMergeResumeConsent(scope: string, taskId: string): string | undefined {
+    return this.log.manualMergeResumeConsent(scope, taskId)
+  }
+
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
     return this.log.authored(scope, entity, entityId, node, fields)
+  }
+
+  authoredField(scope: string, entity: string, entityId: string, node: string, field: string): unknown {
+    return this.log.authoredField(scope, entity, entityId, node, field)
   }
 
   /** See `OpLog.replaced`. */

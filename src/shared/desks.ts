@@ -18,6 +18,7 @@ import { parsePluginsLock, PLUGIN_CATALOGUE_SOURCE } from './plugin-api'
 import { hasUnseen, withoutUnseen } from './unseen'
 
 /** The format used by the public catalogue envelope and descriptors without workflow columns. */
+export const MAX_PORTABLE_DESK_BYTES = 256 * 1024
 export const DESK_FORMAT = 1
 export const OPERATIONS_ROUTINE_DESK_ID = 'operations-routine'
 export const OPERATIONS_FOLDER_REQUIRED = 'Choose an Operations folder outside a Git repository.'
@@ -27,6 +28,25 @@ export const DESK_COLUMNS_FORMAT = 2
 /** Who can reach a desk. The app never switches a feature off by tier: a tier only says where a desk comes from. */
 export const DESK_TIERS = ['public', 'account', 'member'] as const
 export type DeskTier = typeof DESK_TIERS[number]
+
+export interface DeskUpdatePreview {
+  name: string
+  from: number
+  to: number
+  description: string
+  changes: Array<'Desk name' | 'Description' | 'Home cards' | 'Sparky greeting and groups'>
+}
+
+export interface DeskExportOptions {
+  includeInstructions?: boolean
+  asUpdate?: boolean
+}
+
+export interface DeskExportPreview {
+  name: string
+  json: string
+  sha256: string
+}
 
 /** What a written answer may fill. */
 export const TEXT_TARGETS = ['project.name', 'project.goal'] as const
@@ -147,6 +167,17 @@ export type DeskCard = Pick<Desk, 'id' | 'version' | 'tier' | 'name' | 'descript
 export interface DeskPickerCatalogue {
   desks: DeskCard[]
   offlineSince?: number
+}
+
+export interface DeskActivationSummary {
+  deskId: string
+  version: number
+  /** Desks with a complete first-task receipt. Denominator for activation. */
+  created: number
+  /** The first task was accepted after a build delivered work. Denominator for repetition. */
+  activated: number
+  /** A later, distinct task created by a person was also accepted. */
+  repeated: number
 }
 
 /** The version and descriptor a project was created with. */
@@ -434,6 +465,10 @@ export function serializeDeskForPublish(value: unknown): string {
   return JSON.stringify(readDesk(value))
 }
 
+export function isPortableDesk(desk: Desk): boolean {
+  return desk.tier === 'public' && !desk.repository && !desk.release && !desk.pluginsLock && !desk.seats.some(seat => seat.uses?.length)
+}
+
 /** Read a downloaded JSON payload before making the desk available. */
 export function parseDownloadedDesk(json: string): Desk {
   let value: unknown
@@ -516,6 +551,33 @@ export interface ProjectSeat {
   agentName: string
   /** The computer the agent lives on. */
   nodeId: string
+}
+
+export interface DeskProfileOption {
+  id: string
+  name: string
+  version?: number
+}
+
+export interface DeskProfileSeat {
+  id: string
+  name: string
+  profiles: DeskProfileOption[]
+}
+
+export interface DeskProfilePreview {
+  revision: string
+  seat: ProjectSeat
+  profile: DeskProfileOption
+  runtime: string
+  model?: string
+  dailyTokens?: number
+  access: import('./contract').AccessMode
+  reviewSeat: boolean
+  workspaceConfigured: boolean
+  sanitizeKnowledge: boolean
+  allowedCommands: number
+  integrations: string[]
 }
 
 const POWER_CHECKS: { [K in PowerTarget]: (value: unknown, desk: Desk) => PowerAnswers[K] | undefined } = {

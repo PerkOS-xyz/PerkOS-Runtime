@@ -59,15 +59,15 @@ export function firstRuntime(seat: DeskSeat, runtimes: readonly RuntimeStatus[])
   return (able.find(runtime => runtime.state === 'ready') ?? able[0])?.id ?? ''
 }
 
-export function seatAcceptsProfile(seat: Pick<DeskSeat, 'role'>, bot: Pick<Bot, 'role' | 'runtime'>): boolean {
-  return isReviewer(seat.role) ? isReviewer(bot.role) && supportsReview(bot.runtime) : !isReviewer(bot.role)
-}
-
 /**
  * The agents that can take a seat: of this business or of none, never Sparky, and not one already seated elsewhere.
  * The reviewer's seat takes only an agent the app would give a review to: its role is reviewer and what it runs on can
  * review. Any other seat takes no reviewer: the app gives a reviewer no task to build.
  */
+export function seatAcceptsProfile(seat: Pick<DeskSeat, 'role'>, bot: Pick<Bot, 'role' | 'runtime'>): boolean {
+  return isReviewer(seat.role) ? isReviewer(bot.role) && supportsReview(bot.runtime) : !isReviewer(bot.role)
+}
+
 export function seatCandidates(seat: DeskSeat, bots: readonly Bot[], orgId: string, state: WizardState): Bot[] {
   const sparky = sparkyOf(bots)
   const taken = new Set(Object.entries(state.seats).flatMap(([id, choice]) => (id !== seat.id && choice.kind === 'agent' ? [choice.agentId] : [])))

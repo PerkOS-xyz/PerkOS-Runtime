@@ -15,7 +15,7 @@ import type { RunAssignment } from '../../../shared/work-assignments'
 import { doneToday, took } from '../../../shared/board-stats'
 import { needsYou } from '../../../shared/needs-you'
 import { wasMerged } from '../../../shared/leftover'
-import { CompactTask, compactTaskState, TaskStatePill, WorkingDot } from './CompactTask'
+import { buildComputerOffline, CompactTask, compactTaskState, TaskStatePill, WorkingDot } from './CompactTask'
 import { SPARKY_PM } from '../../../shared/sparky-roles'
 import { taskModelLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
@@ -35,7 +35,7 @@ import { SettingSelect } from '../settings/SettingControls'
 import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
-import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
+import { doneLine, manualMergeLine, reviewCardLine, savedFolderDelivery } from '../../../shared/review'
 import { BLOCKED_PROOF_NOTICE, isMergeTurnWaiting, isReviewAfterMain, PERSON_STOPPED, personApprovalLine, repairsToday, REVIEW_AGAIN, REVIEW_UPDATE_DRAINING } from '../../../shared/review-exits'
 import { formatMergeTurnWait, mergeCardState, mergeFailureOutput, mergeTurnLine, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
@@ -1210,6 +1210,9 @@ const TaskCard = memo(function TaskCard({
   const proofHandoff = task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && task.reviewNotice?.startsWith(BLOCKED_PROOF_NOTICE)
   const custom = stage.kind !== 'legacy'
   const mayApprove = !readOnly && (!custom || stage.kind === 'approve')
+  const needsSavedReview = savedFolderDelivery(task) !== undefined
+  const approveLabel = needsSavedReview ? 'Open review' : task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'
+  const approveCard = () => { if (needsSavedReview) openTask(task); else void approve(task) }
   const stageMessage = stage.kind === 'legacy' ? undefined
     : stage.kind === 'plan' && task.planning?.state === 'running' ? 'Planning is in progress.' : stage.notice
   const stageNotice = stageMessage && <span className="board-card-waits">{stageMessage}</span>
@@ -1217,7 +1220,7 @@ const TaskCard = memo(function TaskCard({
     role={linkedChange.refused ? 'alert' : 'status'}>{linkedChange.text}</span>
   const proofActions = mayApprove && proofHandoff && <div className="board-card-proof-actions">
     <button type="button" className="ghost" onClick={event => { event.stopPropagation(); openTask(task, true) }}>Run it here</button>
-    <button type="button" className="ghost" disabled={approvalBusy} onClick={event => { event.stopPropagation(); void approve(task) }}>Approve without it</button>
+    <button type="button" className="ghost" disabled={approvalBusy} onClick={event => { event.stopPropagation(); approveCard() }}>{needsSavedReview ? 'Open review' : 'Approve without it'}</button>
     <button type="button" className="ghost" onClick={event => { event.stopPropagation(); openTask(task) }}>Change the task</button>
   </div>
   const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
@@ -1282,15 +1285,21 @@ const TaskCard = memo(function TaskCard({
     <span className="board-card-checks" title={reuseNotes.join('\n')}>{reuseNotes[0]}</span>
   const steps = taskSteps(project.review, task, pendingReview)
   const queuedNotes = task.status === 'Review' ? task.notes?.filter(note => note.state === 'queued') ?? [] : []
-  const buildWaitLine = buildWait !== undefined && buildWait.ownerNode === task.ownerNode
+  const offline = buildComputerOffline(task, owner)
+  const buildWaitLine = !offline && buildWait !== undefined && buildWait.ownerNode === task.ownerNode
     && (task.status === 'Backlog' || task.dispatchState === 'queued' || task.dispatchState === 'after_update')
     && task.dispatchState !== 'working'
     && task.waitNotice !== buildWait.notice
     && <BuildWaitLine taskId={task.id} wait={buildWait} readOnly={readOnly || custom} />
-  const connectionWait = !afterUpdate && task.status === 'In progress' && task.connectionRetry !== undefined && task.waitNotice
-    && <span className="board-card-live" role="status">{task.waitNotice}</span>
-  const running = task.status === 'In progress' && !connectionWait
-    && (run?.state === 'working' || (away === 'working' && owner?.offline !== true))
+  const lastSeen = offline && owner?.lastSeenAt !== undefined && Number.isFinite(owner.lastSeenAt) ? new Date(owner.lastSeenAt) : undefined
+  const connectionWait = offline
+    ? <span className="board-card-waits" role="status">Waiting for {ownerShort(crews, task) ?? 'its computer'} to come online.
+        {lastSeen !== undefined && !Number.isNaN(lastSeen.getTime()) && <> Last seen <time dateTime={lastSeen.toISOString()}>{lastSeen.toLocaleString()}</time>.</>}
+      </span>
+    : !afterUpdate && task.status === 'In progress' && task.connectionRetry !== undefined && task.waitNotice
+      ? <span className="board-card-live" role="status">{task.waitNotice}</span> : undefined
+  const activeBuild = working && !connectionWait
+  const running = task.status === 'In progress' && activeBuild
   const slowStatus = slowLine === undefined ? undefined : <span className="board-slow">{slowLine}</span>
   const noteStatus = queuedNotes.length > 0 && <span className="board-card-review" title={queuedNotes.map(note => note.text).join('\n')}>Note queued for the next run</span>
   const foot = (
@@ -1305,7 +1314,7 @@ const TaskCard = memo(function TaskCard({
           </span>
         : (
           <span className="board-card-agent">
-            <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={run?.state === 'working' || away === 'working'} />
+            <AgentOrb name={agentName} role={agent?.role ?? ''} {...(agent?.avatar === undefined ? {} : { avatar: agent.avatar })} size={24} thinking={activeBuild} />
             {shownReview !== undefined && <AgentOrb name={shownReview.agentName} role="reviewer" {...(reviewer?.avatar === undefined ? {} : { avatar: reviewer.avatar })} size={24} thinking={shownReview.state === 'reviewing'} />}
             {agentName}{task.status === 'In progress' && model ? ` · ${model}` : ''}
           </span>
@@ -1322,11 +1331,10 @@ const TaskCard = memo(function TaskCard({
   const approveAction = !closedWithoutMerge && !proofHandoff && approval === undefined && mayApprove && task.status === 'Review'
     && !['awaiting_merge', 'working', 'queued'].includes(task.dispatchState ?? '') && run === undefined && away === undefined && !wasMerged(task)
     && <button type="button" className="ghost board-card-approve"
-      title={task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}
-      aria-label={task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}
+      title={approveLabel} aria-label={approveLabel}
       aria-busy={approvalBusy} disabled={approvalBusy}
-      onClick={event => { event.stopPropagation(); void approve(task) }}>
-      {approvalBusy ? <LoaderCircle size={14} aria-hidden="true" /> : <Check size={14} aria-hidden="true" />}
+      onClick={event => { event.stopPropagation(); approveCard() }}>
+      {approvalBusy ? <LoaderCircle size={14} aria-hidden="true" /> : needsSavedReview ? <BookOpen size={14} aria-hidden="true" /> : <Check size={14} aria-hidden="true" />}
     </button>
   if (compact) {
     const quiet = run === undefined && away === undefined
@@ -1350,6 +1358,7 @@ const TaskCard = memo(function TaskCard({
       : attention && mergeWaiting !== undefined ? <span className="board-card-live" role="status" title={mergeOutput}>{mergeWaiting}{mergeReason && <span className="board-card-error merge-reason">{mergeReason}</span>}</span>
       : (proofHandoff || showPersonDecision) ? <span className="board-card-review" data-long="true" title={reviewText}>{reviewText}</span>
       : attention && task.status === 'Review' && (project.review !== 'person' || task.result !== undefined) ? <span className="board-card-review" data-sentence={reviewSentence} title={mergeOutput ?? reviewNotice ?? reviewText}>{reviewText}</span>
+      : quiet && task.dispatchState === 'prerequisite_wait' && !task.waitNotice ? <span className="board-card-waits">{stateLabel}</span>
       : quiet && blockers.length > 0 ? <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" data-sentence={reviewSentence} title={mergeOutput ?? reviewNotice ?? reviewText}>{reviewText}</span>
@@ -1363,7 +1372,7 @@ const TaskCard = memo(function TaskCard({
         data-lit={lit || undefined}
         data-needs-you={stateKind === 'attention' || stateKind === 'stopped'}
         data-reviewing={pendingReview !== undefined}
-        data-working={run?.state === 'working' || away === 'working'}
+        data-working={activeBuild}
         data-conflict={task.conflicts !== undefined}
         draggable={!readOnly && !custom}
         onDragStart={readOnly || custom ? undefined : event => { event.dataTransfer.setData('text/plain', task.id); event.dataTransfer.effectAllowed = 'move' }}
@@ -1387,12 +1396,12 @@ const TaskCard = memo(function TaskCard({
         {steps !== undefined && <TaskSteps steps={steps} />}
         {!connectionWait && queuedNotice && <span className="board-card-live" role="status">{queuedNotice}</span>}
         {!connectionWait && !queuedNotice && boardActivityVisible(task.status, run, away) && <CardActivity taskId={task.id} nodeId={task.ownerNode ?? ''} run={run} away={away} online={crewOf(crews, task)?.offline === false} agent={agentName ?? 'The agent'} computer={ownerShort(crews, task) ?? 'its computer'} />}
-        {task.status !== 'In progress' && away !== undefined && (
+        {!connectionWait && task.status !== 'In progress' && away !== undefined && (
           <span className="board-card-live" role="status">
             {away === 'queued' ? `Waiting for ${agentName ?? 'the agent'} on ${ownerShort(crews, task) ?? 'its computer'}` : `${agentName ?? 'The agent'} is working on ${ownerShort(crews, task) ?? 'its computer'}…`}
           </span>
         )}
-        {task.status !== 'In progress' && run !== undefined && (
+        {!connectionWait && task.status !== 'In progress' && run !== undefined && (
           <span className="board-card-live" role="status">
             {run.state === 'queued' ? `Waiting for ${agent?.name ?? 'the agent'} to finish another task` : run.text === '' ? run.activity ?? `${agent?.name ?? 'The agent'} is working…` : run.text.slice(-160)}
             {run.state === 'working' && run.text !== '' && run.activity !== undefined && <span className="board-card-activity">{run.activity}</span>}

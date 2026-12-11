@@ -1,6 +1,18 @@
-import type { Project, Task } from './contract'
+import type { MergeSubmission, Project, Task } from './contract'
 import { manualMergeLine } from './review'
 import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isGithubMergeRetry, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, isMergeTurnWaiting, isMergeTurnRetry, MERGE_TURN_COOLING, MERGE_TURN_LOW_DISK, MERGE_TURN_MEMORY, MERGE_TURN_STOP, MERGE_TURN_WAITING } from './review-exits'
+
+export const MERGE_RESULT_UNCONFIRMED = 'The merge outcome is unconfirmed. PerkOS will keep this merge on hold while it checks the pull request.'
+
+export function hasPendingMergeRequest(request: Task['mergeRequest']): request is NonNullable<Task['mergeRequest']> & { submission: MergeSubmission } {
+  return request?.submission !== undefined && request.state !== 'merged'
+}
+
+export function hasPendingMergeSubmission(task: Pick<Task, 'mergeRequest' | 'ownerMergeSubmission' | 'pr' | 'status'> | undefined): boolean {
+  const owner = task?.ownerMergeSubmission
+  return hasPendingMergeRequest(task?.mergeRequest)
+    || owner !== undefined && owner.commit === undefined && owner.pr === task?.pr && task?.status !== 'Done'
+}
 
 export function mergeElapsed(ms: number): string {
   const seconds = Math.max(0, Math.floor(ms / 1_000))
