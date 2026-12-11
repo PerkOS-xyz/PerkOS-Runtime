@@ -416,6 +416,7 @@ export interface ProofShot {
 
 export interface ProofCaptureRun {
   taskId: string
+  runId?: string
   taskCode?: string
   attemptId: string
   runNumber: number
@@ -441,6 +442,8 @@ export interface TaskMedia {
 }
 
 export interface TaskProof {
+  /** The owner journal's receipt for a completed local command. */
+  executionReceipt?: string
   media?: TaskMedia
   /** Computer that executed this suite. */
   computer?: string
@@ -877,6 +880,7 @@ export interface Task {
   folderDeliveries?: import('./folder-delivery').FolderDelivery[]
   /** Acceptance evidence recorded by the reviewer against saved deliveries. */
   folderCriterionEvidence?: import('./folder-delivery').FolderDeliveryEvidence[]
+  reviewCriterionEvidence?: import('./review-criterion-evidence').ReviewCriterionEvidence[]
   /** Why the last run stopped without a result. */
   error?: string
   /** Up to eight recent send-back notes; emptied once a rule is proposed or matched. */
@@ -2663,6 +2667,8 @@ export interface PerkosApi {
     folderDeliveryFile(id: string, runId: string, path: string): Promise<string>
     linkFolderCriterionEvidence(id: string, revision: string, criterion: import('./review-feedback').ReviewFeedbackAnchor,
       file: import('./review-feedback').ReviewFeedbackAnchor): Promise<Task>
+    linkReviewCriterionEvidence(id: string, revision: string, criterion: import('./review-feedback').ReviewFeedbackAnchor,
+      artifact: import('./review-criterion-evidence').ReviewArtifact): Promise<Task>
     reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>

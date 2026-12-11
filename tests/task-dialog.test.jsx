@@ -600,6 +600,30 @@ it('requests changes from the selected row of the displayed Git review', async (
   expect(button('Request changes on this line')).toBeUndefined()
 })
 
+it('links a run check to a criterion and keeps earlier evidence visible in Review', async () => {
+  const receipt = '12345678-1234-1234-1234-123456789012'
+  const task = { ...reviewTask, acceptance: 'Show totals', attempt: { runId: 'new', runNumber: 2 },
+    proof: [{ label: 'Build', status: 'passed', command: 'npm run build', at: 100, executionReceipt: receipt }],
+    reviewCriterionEvidence: [{ runId: 'old', attempt: 1, revision: 'old-revision',
+      links: [{ line: 1, criterion: 'Show prices', criterionHash: '1'.repeat(64), label: 'Earlier check (passed)', artifact: { kind: 'check', receipt } }] }],
+  }
+  const { node } = await mount(task)
+  window.perkos.tasks.linkReviewCriterionEvidence = vi.fn(async () => task)
+  const section = node.querySelector('[aria-label="Checks and artifact evidence"]')
+  expect(section.textContent).toContain('Attempt 1 · Show prices · Earlier check (passed)')
+  const [criterion, evidence] = section.querySelectorAll('select')
+  await act(async () => {
+    criterion.value = '1'
+    criterion.dispatchEvent(new Event('change', { bubbles: true }))
+    evidence.value = JSON.stringify({ kind: 'check', receipt })
+    evidence.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await act(async () => section.querySelector('button').click())
+  expect(window.perkos.tasks.linkReviewCriterionEvidence).toHaveBeenCalledExactlyOnceWith(task.id, reviewDeliveryRevision(task),
+    { kind: 'criterion', line: 1, text: 'Show totals' }, { kind: 'check', receipt })
+  expect(section.querySelector('[role="status"]').textContent).toBe('Evidence linked.')
+})
+
 it('shows the original check time on the card and requests a fresh run', async () => {
   const note = 'Reused the passing run from 15:02 (same code)'
   const { node } = await mount({ ...reviewTask, worktree: '/project/task', mergeCheckReuse: `Typecheck · ${note}`,

@@ -8821,7 +8821,7 @@ export class Work extends Service {
       // Match evidence from configured checks and captures, with capture metadata for this attempt.
       const checked = await this.check(run, folder, project, checkFields, {
         taskId, ...(finished.code === undefined ? {} : { taskCode: finished.code }),
-        attemptId: attempt.attemptId, runNumber: attempt.runNumber, computer: this.ctx.nodes.self().id,
+        attemptId: attempt.attemptId, runId: attempt.runId, runNumber: attempt.runNumber, computer: this.ctx.nodes.self().id,
       }, worktree !== undefined, mainCommit)
       if (this.gone()) return
       run.controller.signal.throwIfAborted()
@@ -9086,7 +9086,7 @@ export class Work extends Service {
         const tree = await reviewedTree(folder)
         current()
         const checks = await readChecks(folder, project.folder)
-        const proof = await runChecks({ folder, checks, full: project.access === 'full', fresh: true, cache: this.checkCache, proofProducer: 'manual',
+        const proof = await runChecks({ folder, checks, full: project.access === 'full', fresh: true, cache: this.checkCache, proofProducer: 'manual', recordExecution: true,
           expectedTree: tree, workers, signal, checkMinutes: project.checkMinutes, computer: this.ctx.nodes.self().name, onFinished: checkJournal(log, fields) })
         if (await reviewedTree(folder) !== tree) throw new Error('Files changed during checks. Run them again.')
         current()
@@ -9184,6 +9184,7 @@ export class Work extends Service {
             folder: worktree,
             cache: repository ? this.checkCache : undefined,
             proofProducer: 'build' as const,
+            recordExecution: true,
             expectedTree: tree,
             checkMinutes: project.checkMinutes,
             workers,
@@ -9229,7 +9230,10 @@ export class Work extends Service {
           && await reviewedTree(worktree).catch(() => undefined) === tree
         const captures = await runShots(worktree, this.dataDir, captureRun, run.controller.signal, checkJournal(log, fields, { phase: 'proof' }),
           retry => log?.write('info', 'capture.retried', { ...fields, data: { ...retry, attemptId: captureRun.attemptId } }))
-        return [...(stable ? proof.map(check => ({ ...check, tree })) : proof), ...captures]
+        const captureTree = tree !== undefined && captures.some(line => line.image !== undefined)
+          && await reviewedTree(worktree).catch(() => undefined) === tree ? tree : undefined
+        return [...(stable ? proof.map(check => ({ ...check, tree })) : proof),
+          ...captures.map(line => captureTree !== undefined && line.image !== undefined ? { ...line, tree: captureTree } : line)]
       })
     } finally {
       if (this.checkingForUpdate.delete(run.state.taskId)) this.push(true)
