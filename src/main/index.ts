@@ -104,6 +104,11 @@ async function main(): Promise<void> {
     statsWorker,
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
     ...electronLoad(() => app.getAppMetrics()),
+    windowState: () => {
+      if (!primaryWindow || primaryWindow.isDestroyed()) return 'no-window'
+      if (primaryWindow.isMinimized()) return 'minimized'
+      return primaryWindow.isVisible() ? 'visible' : 'hidden'
+    },
     linksReady,
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
     build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__, date: __PERKOS_DATE__ },

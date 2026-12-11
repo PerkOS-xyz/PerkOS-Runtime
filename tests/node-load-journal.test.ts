@@ -52,7 +52,8 @@ it('journals one load sample each minute and attaches indexed database counts on
       reviewSummaries: () => [{ nodeId: 'self', state: 'queued' }, { nodeId: 'remote', state: 'queued' }],
     })
     await ctx.plugin(Db, { dataDir: '.', file: ':memory:' })
-    await ctx.plugin(nodeLoad, options)
+    let windowState: 'visible' | 'minimized' = 'visible'
+    await ctx.plugin(nodeLoad, { ...options, windowState: () => windowState })
     const samples = () => write.mock.calls.filter(([, event]) => event === 'node.load').map(([, , fields]) => fields.data)
     const oplog = new OpLog(ctx.db.database, 'self', ctx.db.transaction)
     oplog.write('global', 'node', 'self', { agents: [] })
@@ -67,6 +68,7 @@ it('journals one load sample each minute and attaches indexed database counts on
       load1: 1, cores: 12, cpuIdlePct: 75, memFreePct: 50,
       main: { cpuPct: expect.any(Number), rssMb: expect.any(Number), heapUsedMb: expect.any(Number) },
       processCpuUnit: 'percentOfOneCore',
+      windowState: 'visible',
       window: { cpuPct: expect.closeTo(85, 1), memoryMb: 4 },
       gpu: { cpuPct: 30, memoryMb: 6 },
       eventLoopLagMs: null, runningAgents: 3, cliProcs: {}, checkLineDepth: 0,
@@ -75,8 +77,10 @@ it('journals one load sample each minute and attaches indexed database counts on
     const peer = new OpLog(ctx.db.database, 'peer', ctx.db.transaction)
     const previous = peer.write('global', 'node', 'peer', { agents: [] })[0]!
     oplog.apply('global', [{ ...previous, id: 'delayed', node: 'delayed-peer', at: '2026-11-16T12:00:00Z' }])
+    windowState = 'minimized'
     vi.advanceTimersByTime(59 * MINUTE_MS - 1)
     expect(samples()).toHaveLength(59)
+    expect(samples().slice(1).every(sample => sample.windowState === 'minimized')).toBe(true)
     expect(samples().every(sample => sample.db === undefined)).toBe(true)
     vi.advanceTimersByTime(1)
     expect(samples()).toHaveLength(60)
