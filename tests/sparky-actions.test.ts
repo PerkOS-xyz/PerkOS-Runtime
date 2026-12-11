@@ -67,6 +67,15 @@ describe('what Sparky proposes from Home', () => {
     expect(read('ACTION: start Development | Site | Fast | and small').action).toMatchObject({ name: 'Site', goal: 'Fast | and small' })
   })
 
+  it('leaves a Desk selection open when its name identifies more than one template', () => {
+    const ambiguous = desks.concat({ ...desks[0]!, id: 'local-development' })
+    const proposed = 'ACTION: start Development | Booking | Help guests book a table'
+    expect(readAction(proposed, projects, ambiguous)).toEqual({ text: '' })
+    expect(readAction(proposed + ' | | seats: {}', projects, ambiguous).action).toMatchObject({ kind: 'create', deskName: '', seed: { name: 'Booking' } })
+    expect(readAction(proposed.replace('start Development', 'start local-development'), projects, ambiguous).action)
+      .toMatchObject({ kind: 'start', deskId: 'local-development' })
+  })
+
   it('proposes nothing from the form repeated with its blanks, and never shows the line', () => {
     // As a small model answered "What can you do?": the form it was shown, not a project anyone agreed on.
     const forms = [

@@ -8,6 +8,8 @@ import { join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { Context } from '@deepseek-ai/cordis'
 import { app } from 'electron'
+import { reviewDeliveryRevision } from '../../src/shared/review'
+import { LINK_REVIEW_CRITERION_EVIDENCE } from '../../src/shared/review-criterion-evidence'
 import { createApi } from '../../src/main/api'
 import { agentPreviewBrowsers, registerPreviewScheme } from '../../src/main/artifact-preview'
 import { Bots } from '../../src/main/core/bots'
@@ -121,7 +123,8 @@ async function run(): Promise<void> {
     ctx.projects.setReview(project.id, 'person')
     const bot = ctx.bots.create({ name: 'Fixture builder', role: 'builder', runtime: runtime.id, model: modelId, instructions: '' })
     const task = ctx.projects.createTask({ projectId: project.id, name: 'Fix the greeting', agentId: bot.id,
-      prompt: 'Click Greet in the browser and fix the handler so it shows Hello instead of Goodbye. Capture the before and after result.' })
+      prompt: 'Click Greet in the browser and fix the handler so it shows Hello instead of Goodbye. Capture the before and after result.',
+      acceptance: 'Clicking Greet shows Hello' })
     ctx.work.start(task.id)
     const deadline = Date.now() + 60_000
     let card = ctx.projects.task(task.id)
@@ -137,6 +140,12 @@ async function run(): Promise<void> {
     assert(fixed?.image && fixed.status === 'passed' && fixed.tree)
     assert.notEqual(initial.tree, fixed.tree)
     assert.notEqual(initial.image.id, fixed.image.id)
+    assert(card.attempt)
+    assert.equal(initial.capture?.browserPhase, 'before')
+    assert.equal(fixed.capture?.browserPhase, 'after')
+    assert.equal(fixed.capture.runId, card.attempt.runId)
+    assert.equal(fixed.capture.attemptId, card.attempt.attemptId)
+    assert.equal(fixed.capture.computer, ctx.nodes.self().id)
     assert.equal(await readFile(join(card.worktree, 'index.html'), 'utf8'), body.replace('Goodbye', 'Hello'))
     const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
     try {
@@ -147,8 +156,17 @@ async function run(): Promise<void> {
         assert.equal(typeof image, 'string')
         assert.equal(Buffer.from(image as string, 'base64').subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
       }
+      const link = api.handlers[LINK_REVIEW_CRITERION_EVIDENCE]
+      assert(link)
+      const revision = reviewDeliveryRevision(card)
+      const criterion = { kind: 'criterion', line: 1, text: 'Clicking Greet shows Hello' }
+      await assert.rejects(async () => link(card.id, revision, criterion, { kind: 'capture', sha256: initial.image!.id }), /could not verify/)
+      await link(card.id, revision, criterion, { kind: 'capture', sha256: fixed.image.id })
+      const linked = ctx.projects.task(card.id)?.reviewCriterionEvidence?.[0]
+      assert.equal(linked?.runId, card.attempt.runId)
+      assert.deepEqual(linked?.links[0]?.artifact, { kind: 'capture', sha256: fixed.image.id })
     } finally { api.dispose() }
-    console.log('Browser review passed at the task board and image API.')
+    console.log('Browser review passed at the task board, image API and criterion evidence.')
   } finally {
     browsers.dispose()
     modelServer.close()
