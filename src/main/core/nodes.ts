@@ -1694,7 +1694,7 @@ export class Nodes extends Service {
         // A failed Cancel can be retried if Start subsequently confirms the same turn.
         void pending.then(async value => {
           if (objectOf(value).status === 200 && !(await cancelUpstream())) await sendCancel()
-        }).catch(() => {})
+        }).catch(() => {}) // Silent: A rejected Start has no confirmed turn for the follow-up cancel.
         throw cancelled()
       }
       throw unavailable()
