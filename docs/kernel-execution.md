@@ -31,3 +31,20 @@ To enable the preview, add a `cloudTransferPreview` object to the binding and re
 In **Workspace → Kernel execution**, open **Preview Cloud transfer** while signed in to the configured account. The project must originate here and its effective knowledge scope must be Open. The preview shows the account, project, source and destination identifiers, intended authority, and a stable intent key. The proposed metadata is limited to the intent and those source, destination and authority identifiers.
 
 **Record transfer intent** verifies the displayed revision against the current account, privacy and binding before and after local confirmation. Runtime saves a local receipt with the intent key and date. Reopen the preview to recover the receipt after restarting. Cloud transfer and grants require a separate flow.
+
+## Enroll a desktop for Cloud reservation
+
+The operator may install a public `kernel-cloud-reservation.json` record in the desktop data directory. Use a regular file of at most 32 KiB and include exactly these fields.
+
+| Field | Value |
+|---|---|
+| `bindingId`, `accountId`, `principalId` | The private issuer's binding ID, lowercase EVM wallet and Kernel principal. |
+| `deviceId`, `deviceEpoch` | The enrolled Runtime device ID and its positive integer epoch from the issuer. |
+| `source`, `destination` | Each contains `scope` with `organizationId` and `projectId`, and `authority` with `authorityId` and positive integer `authorityEpoch`. They must match the local Kernel binding and preview. |
+| `sourceOrigin`, `destinationOrigin` | Canonical HTTPS origins for the local Kernel and Cloud destination. Omit paths and trailing slashes. |
+| `destinationCertificate` | The exact public PEM server certificate for the destination Kernel. |
+| `issuer` | Exactly `origin` (canonical HTTPS origin), `ca` (PEM trust certificates) and `certificate` (PEM client certificate, followed by any intermediates). |
+
+Provision the matching client private key in Runtime's system-keychain-backed secret store at `kernel-cloud-reservation/<bindingId>/issuer-key`. The record contains public transport certificates only. Restart the desktop. Reservation stays unavailable when the keychain, key or matching local Kernel binding is missing.
+
+After recording the intent, choose **Reserve Cloud destination** and confirm on the desktop before approving in the browser. Runtime uses the account sign-in host for the browser approval and the separate enrolled issuer for the grant. Loading the profile makes no reservation requests. Headless Runtime keeps the reservation connector disabled.

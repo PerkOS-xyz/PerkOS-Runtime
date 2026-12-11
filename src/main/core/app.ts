@@ -36,6 +36,7 @@ import { watchRequests } from './sparky-requests'
 import { Projects } from './projects'
 import { KernelExecution } from './kernel-execution'
 import { createCloudReservationGrantClient } from './kernel-cloud-grant'
+import { readCloudReservationEnrollment } from './kernel-cloud-profile'
 import { Work } from './work'
 import { Runtimes } from './runtimes'
 import { type SecretBox, Secrets } from './secrets'
@@ -189,9 +190,10 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Chats, { dataDir: options.dataDir })
   await ctx.plugin(Projects, { dataDir: options.dataDir })
   let cloudReservation: ConstructorParameters<typeof KernelExecution>[1]['cloudReservation']
-  const enrollment = options.headless ? undefined : options.cloudReservationEnrollment
-  if (enrollment) {
-    try {
+  try {
+    const enrollment: CoreOptions['cloudReservationEnrollment'] = options.headless ? undefined : options.cloudReservationEnrollment
+      ?? (options.openUrl ? await readCloudReservationEnrollment(options.dataDir, ctx.secrets, ctx.account.cloudBrowserOrigin()) : undefined)
+    if (enrollment) {
       const { destinationCertificate } = enrollment
       let issuer: CloudGrantIssuer
       if (enrollment.browserApproval === undefined) {
@@ -208,9 +210,9 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
         destination: { origin: issuer.enrollment.destinationOrigin, certificate: new X509Certificate(destinationCertificate).toString() },
         requestGrant: createCloudReservationGrantClient(issuer),
       }
-    } catch { // Silent: Invalid enrollment must not stop the local app or disclose its keys in the log.
-      ctx.log.write('warn', 'kernel.cloud_enrollment_invalid')
     }
+  } catch { // Silent: Invalid enrollment must not stop the local app or disclose its keys in the log.
+    ctx.log.write('warn', 'kernel.cloud_enrollment_invalid')
   }
   await ctx.plugin(KernelExecution, { dataDir: options.dataDir, cloudReservation })
   // Work can begin reconciling queued reviews while the other services load.
