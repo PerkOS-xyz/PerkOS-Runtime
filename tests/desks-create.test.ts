@@ -31,6 +31,7 @@ import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import supportTriage from '../docs/desks/support-triage.json'
 import operationsRoutine from '../docs/desks/operations-routine.json'
 import { sharedData, testCheckout } from './shared-data'
+import * as review from '../src/shared/review'
 
 const folders: string[] = []
 const supportCard = deskCard(readDesk(supportTriage))
@@ -1093,7 +1094,11 @@ describe('first-use recommendation from Sparky', () => {
       } else {
         expect(delivery.supportDeliveries?.at(-1)?.summary).toContain('Low priority')
       }
-      const approved = await api.tasks.approve(task.id, delivery.supportDeliveries?.at(-1)?.revision)
+      const exactDelivery = 'folderDeliveryApprovalRevision' in review && typeof review.folderDeliveryApprovalRevision === 'function'
+        ? review.folderDeliveryApprovalRevision(delivery) : undefined
+      const approved = exactDelivery === undefined
+        ? await api.tasks.approve(task.id, delivery.supportDeliveries?.at(-1)?.revision)
+        : await local.handlers['tasks.approveFolderDelivery']!(task.id, exactDelivery) as Task
       expect(approved, JSON.stringify({ status: approved.status, notice: approved.reviewNotice, error: approved.error, dispatch: approved.dispatchState }))
         .toMatchObject({ status: 'Done' })
       if (deskId === 'development') expect(approved.completion).toMatchObject({ kind: 'branch-in-main' })
@@ -1504,13 +1509,21 @@ it('runs both seats of the portable Operations Desk through human Review in a fo
       }] })
       return task.folderDeliveries
     }
+    const approve = (taskId: string) => {
+      const approveDelivery = local.handlers['tasks.approveFolderDelivery']
+      if (approveDelivery === undefined) return local.handlers['tasks.approve']!(taskId)
+      const deliveryRevision = 'folderDeliveryApprovalRevision' in review && typeof review.folderDeliveryApprovalRevision === 'function'
+        ? review.folderDeliveryApprovalRevision(ctx.projects.task(taskId)) : undefined
+      expect(deliveryRevision).toEqual(expect.any(String))
+      return approveDelivery(taskId, deliveryRevision)
+    }
     const researchReceipt = verify(analysis.id, researchPath, research, investigator!.id)
-    await expect(local.handlers['tasks.approve']!(analysis.id)).resolves.toMatchObject({ status: 'Done', folderDeliveries: researchReceipt })
+    await expect(approve(analysis.id)).resolves.toMatchObject({ status: 'Done', folderDeliveries: researchReceipt })
     expect(ctx.projects.task(draft.id)).toMatchObject({ status: 'Backlog' })
     await local.handlers['tasks.start']!(draft.id)
     await vi.waitFor(() => expect(ctx.projects.task(draft.id)).toMatchObject({ status: 'Review' }))
     const escalationReceipt = verify(draft.id, escalationPath, escalation, writer!.id)
-    await expect(local.handlers['tasks.approve']!(draft.id)).resolves.toMatchObject({ status: 'Done', folderDeliveries: escalationReceipt })
+    await expect(approve(draft.id)).resolves.toMatchObject({ status: 'Done', folderDeliveries: escalationReceipt })
     expect(builds).toEqual(['Operations investigator', 'Escalation writer'])
     expect(readFileSync(join(folder, escalationPath), 'utf8')).toBe(escalation)
     expect(existsSync(join(folder, '.git'))).toBe(false)
