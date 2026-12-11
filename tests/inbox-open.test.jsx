@@ -296,6 +296,41 @@ it('opens a linked criterion screenshot from its recorded computer', async () =>
   expect(host.querySelector('[aria-label="Checks and artifact evidence"]')).toBeNull()
 })
 
+it('opens a check receipt from the earlier delivery linked to a criterion', async () => {
+  const ref = { runId: 'old-run', revision: 'old-review', line: 1, criterionHash: 'a'.repeat(64),
+    receipt: 'cec8881f-1418-4920-8024-55bc122d0b29' }
+  const evidence = [{
+    runId: ref.runId, revision: ref.revision, attempt: 1, links: [
+      { line: ref.line, criterionHash: ref.criterionHash, criterion: 'Confirm prices', label: 'Smoke check (passed)',
+        checkComputer: other.id, artifact: { kind: 'check', receipt: ref.receipt } },
+    ],
+  }]
+  await click(button('Open task', row('Remote review')))
+  await act(async () => emit({ type: 'node/event', nodeId: peer.id, event: {
+    type: 'tasks/delta', version: 1, projectId: remote.id, revision: 2,
+    added: [], removed: [], changed: [{ id: remoteTask.id, fields: { reviewCriterionEvidence: evidence }, unset: [] }],
+  } }))
+  const panel = host.querySelector('[aria-label="Checks and artifact evidence"]')
+  expect(panel?.textContent).toContain('Attempt 1')
+  call.mockResolvedValueOnce({ status: 'passed', finishedAt: 1765476000000, durationMs: 241 })
+  await click(button('Open check receipt', panel))
+  expect(call).toHaveBeenCalledWith(other.id, 'tasks.reviewCriterionCheck', [remoteTask.id, remote.id, ref])
+  expect(panel.textContent).toContain('Passed')
+  expect(panel.textContent).toContain('241 ms')
+
+  await click(button('Close check receipt', panel))
+  let finish
+  call.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+  await click(button('Open check receipt', panel))
+  await act(async () => emit({ type: 'node/reset', nodeId: other.id, sharingChanged: true }))
+  await act(async () => finish({ status: 'passed', finishedAt: 1765476000000, durationMs: 241 }))
+  expect(panel.textContent).toContain('This saved check receipt is unavailable.')
+  expect(panel.textContent).not.toContain('241 ms')
+
+  await act(async () => emit({ type: 'node/reset', nodeId: peer.id, sharingChanged: true }))
+  expect(host.querySelector('[aria-label="Checks and artifact evidence"]')).toBeNull()
+})
+
 it('opens the historical file linked to a criterion in linked Inbox Review', async () => {
   const path = 'report.txt'
   const older = { runId: 'earlier-run', attempt: 1, copiedOn: other.id, omitted: 0, files: [

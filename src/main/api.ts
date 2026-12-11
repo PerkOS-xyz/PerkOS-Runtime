@@ -61,8 +61,8 @@ import { updateOutputTail } from './core/auto-update'
 import { LINK_ACTIONS, MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
-import { artifactProof, CAPTURE_UNAVAILABLE, readVerifiedCapture, reviewCheckStates, verifiedCaptureData, verifiedReviewArtifact } from './core/review-criterion-evidence'
-import { LINK_REVIEW_CRITERION_EVIDENCE, readReviewArtifact, readReviewCaptureRef, REVIEW_CHECKS, reviewChecksRevision, REVIEW_CRITERION_CAPTURE, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT, type ReviewCaptureRef } from '../shared/review-criterion-evidence'
+import { artifactProof, CAPTURE_UNAVAILABLE, CHECK_RECEIPT_UNAVAILABLE, readVerifiedCapture, reviewCheckStates, savedReviewCheck, verifiedCaptureData, verifiedReviewArtifact } from './core/review-criterion-evidence'
+import { LINK_REVIEW_CRITERION_EVIDENCE, readReviewArtifact, readReviewCaptureRef, readReviewCheckReceipt, readReviewCheckRef, REVIEW_CHECKS, reviewChecksRevision, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT, type ReviewCaptureRef, type ReviewCheckRef } from '../shared/review-criterion-evidence'
 import { gitReviewLineMatches, gitReviewPatch } from './core/git-review-feedback'
 import { LinkUnavailable } from './core/node-link'
 import type {} from './core/account'
@@ -281,7 +281,7 @@ const PROJECT_DECISIONS = 'projects.sparky.decisions'
 const DECISIONS_DESKTOP_ONLY = 'Open project decisions in a PerkOS Runtime desktop window.'
 
 /** Agent runs may not read this evidence or the person's decisions. */
-const READS_CLOSED_TO_AGENTS: ReadonlySet<string> = new Set(['logs.query', 'logs.queryAll', TASK_RUN_EVIDENCE, PROJECT_DECISIONS, FOLDER_DELIVERY_FILE, REVIEW_CRITERION_CAPTURE])
+const READS_CLOSED_TO_AGENTS: ReadonlySet<string> = new Set(['logs.query', 'logs.queryAll', TASK_RUN_EVIDENCE, PROJECT_DECISIONS, FOLDER_DELIVERY_FILE, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK])
 /** The calls of `VIEW_CALLS` that change something small for a person who is looking: not for an agent's run. */
 const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh', 'projects.sparky.read', 'recap.seen', 'recap.markSeen'])
 
@@ -308,7 +308,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'routines.list',
   'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.folderReady', 'projects.folderReadiness', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', PROJECT_DECISIONS, 'plans.get', 'coordination.get', 'brakes.get',
-  'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', REVIEW_CHECKS, TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'proof.image', REVIEW_CRITERION_CAPTURE, 'checks.list', 'checks.slots',
+  'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', REVIEW_CHECKS, TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'proof.image', REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, 'checks.list', 'checks.slots',
   'inbox.proposals', 'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.search', 'knowledge.overview', 'knowledge.export', 'knowledge.privacy', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.cleanupStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
@@ -705,6 +705,13 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const data = await ctx.nodes.call(computer, REVIEW_CRITERION_CAPTURE, [id, projectId, ref], through())
       return verifiedCaptureData(data, ref.sha256)
     } catch { throw new Error(CAPTURE_UNAVAILABLE) }
+  }
+  const linkedReviewCheck = async (computer: string, id: string, projectId: string, ref: ReviewCheckRef) => {
+    try {
+      const receipt = readReviewCheckReceipt(await ctx.nodes.call(computer, REVIEW_CRITERION_CHECK, [id, projectId, ref], through()))
+      if (receipt === undefined) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
+      return receipt
+    } catch { throw new Error(CHECK_RECEIPT_UNAVAILABLE) }
   }
   const desktopPeer = host.peer !== undefined && behind?.for.kind === 'person' && behind.for.device === undefined && !device
   const windowCaller = host.local && host.peer === undefined
@@ -2495,6 +2502,35 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         return image
       } catch { throw new Error(CAPTURE_UNAVAILABLE) }
     },
+    [REVIEW_CRITERION_CHECK]: async (taskId, projectId, value) => {
+      const ref = readReviewCheckRef(value)
+      if ((!windowCaller && !desktopPeer) || ref === undefined || typeof taskId !== 'string' || !taskId
+        || typeof projectId !== 'string' || !projectId) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
+      const lookup = () => {
+        const task = ctx.projects.task(taskId, projectId)
+        if (task?.id !== taskId || task.projectId !== projectId || !visibleToCaller(projectId)) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
+        if (host.peer !== undefined) {
+          const grant = linkGrants.get(ctx.root)?.(host.peer)
+          if (grant === undefined || !linkCall(ctx, grant, REVIEW_CRITERION_CHECK, [taskId, projectId, ref]).allowed) {
+            throw new Error(CHECK_RECEIPT_UNAVAILABLE)
+          }
+        }
+        const entry = task.reviewCriterionEvidence?.find(group => group.runId === ref.runId && group.revision === ref.revision)
+        const link = entry?.links.find(item => item.line === ref.line && item.criterionHash === ref.criterionHash
+          && item.artifact.kind === 'check' && item.artifact.receipt === ref.receipt)
+        if (entry === undefined || link === undefined) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
+        return { link, attempt: entry.attempt }
+      }
+      const saved = lookup()
+      const origin = saved.link.checkComputer
+      const here = origin === undefined || origin === ctx.nodes.self().id
+      if (host.peer !== undefined && !here) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
+      try {
+        const receipt = here ? await savedReviewCheck(ctx, taskId, projectId, saved.attempt, ref) : await linkedReviewCheck(origin, taskId, projectId, ref)
+        if (receipt === undefined || !isDeepStrictEqual(lookup(), saved)) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
+        return receipt
+      } catch { throw new Error(CHECK_RECEIPT_UNAVAILABLE) }
+    },
     [LINK_FOLDER_CRITERION_EVIDENCE]: (id, value, criterionValue, fileValue) => {
       requireWindowApproval()
       const taskId = text(id, 'task')
@@ -2577,10 +2613,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
           line: criterion.line, criterion: criterion.text.slice(0, FOLDER_CRITERION_LABEL_LIMIT),
           criterionHash: createHash('sha256').update(criterion.text).digest('hex'), label: label.slice(0, 260), artifact,
         }
-        if (links.some(({ captureComputer: _, ...link }) => isDeepStrictEqual(link, next))) return task
+        if (links.some(({ captureComputer: _, checkComputer: __, ...link }) => isDeepStrictEqual(link, next))) return task
         if (links.length >= REVIEW_EVIDENCE_LIMIT) throw new Error('This review already has ten evidence links.')
         const captureComputer = artifact.kind === 'capture' ? artifactProof(before.task, artifact)?.capture?.computer : undefined
-        const linked = captureComputer === undefined ? next : { ...next, captureComputer }
+        const linked = artifact.kind === 'check' ? { ...next, checkComputer: ctx.nodes.self().id }
+          : captureComputer === undefined ? next : { ...next, captureComputer }
         const recorded = ctx.projects.record(taskId, { reviewCriterionEvidence: [...history.filter(item => item !== same),
           { runId: attempt.runId, revision, attempt: attempt.runNumber, links: [...links, linked] },
         ].slice(-REVIEW_EVIDENCE_HISTORY) }, from)
@@ -3532,6 +3569,15 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
           throw new Error(CAPTURE_UNAVAILABLE)
         }
         return linkedReviewCapture(text(nodeId, 'computer'), taskId, projectId, ref)
+      }
+      if (method === REVIEW_CRITERION_CHECK) {
+        requireWindowSetting()
+        const [taskId, projectId, value] = Array.isArray(args) ? args : []
+        const ref = readReviewCheckRef(value)
+        if (typeof taskId !== 'string' || !taskId || typeof projectId !== 'string' || !projectId || ref === undefined) {
+          throw new Error(CHECK_RECEIPT_UNAVAILABLE)
+        }
+        return linkedReviewCheck(text(nodeId, 'computer'), taskId, projectId, ref)
       }
       if (method === MAIN_TEST_CALL) throw new Error(NOT_FOR_AN_AGENT)
       if (typeof method === 'string' && method.startsWith('listeners.')) throw new Error(NOT_FROM_A_DEVICE)

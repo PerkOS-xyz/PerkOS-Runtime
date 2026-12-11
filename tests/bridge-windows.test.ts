@@ -490,6 +490,20 @@ it('limits linking Review evidence through IPC to registered desktop main frames
   await expect(link(second.event, ...args)).rejects.toThrow('Choose an acceptance criterion')
 })
 
+it('limits saved Review check receipts through IPC to registered desktop main frames', async () => {
+  const { second } = setup(true)
+  const calls = [
+    { method: 'tasks.reviewCriterionCheck', args: ['task', 'project', {}] },
+    { method: 'nodes.call', args: ['computer', 'tasks.reviewCriterionCheck', ['task', 'project', {}]] },
+  ]
+  for (const { method, args } of calls) {
+    const read = handlers.get('perkos:' + method)!
+    await expect(read(makeWindow().event, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(read({ ...second.event, senderFrame: {} }, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(read(second.event, ...args)).rejects.toThrow('This saved check receipt is unavailable.')
+  }
+})
+
 it('limits Kernel execution commands to registered desktop main frames', async () => {
   const { second } = setup(true)
   const calls = {

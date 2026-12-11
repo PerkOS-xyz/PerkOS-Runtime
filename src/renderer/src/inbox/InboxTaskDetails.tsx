@@ -41,7 +41,7 @@ export function InboxTaskDetails({ boards, target, node, onBack }: {
           <p className="inbox-copy">{task.prompt}</p>
           {task.acceptance && <><h3>Acceptance criteria</h3><p className="inbox-copy">{task.acceptance}</p></>}
           {task.result && <><h3>Result</h3><p className="inbox-copy">{task.result}</p></>}
-          <ReviewCriterionEvidence task={task} editable={false} linked />
+          <ReviewCriterionEvidence task={task} editable={false} linkedNode={nodeId} />
           {task.folderDeliveries?.slice().reverse().map(delivery => <details key={delivery.runId}>
             <summary>Files at hand-in · Attempt {delivery.attempt}</summary>
             <ul>{delivery.files.map(file => <li key={file.path}>

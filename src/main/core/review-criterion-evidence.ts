@@ -4,7 +4,7 @@ import { open } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Task, TaskProof } from '../../shared/contract'
-import { currentCapture, currentCheck, reviewCheckState, type ReviewArtifact, type ReviewCheckState } from '../../shared/review-criterion-evidence'
+import { currentCapture, currentCheck, readReviewCheckReceipt, reviewCheckState, type ReviewArtifact, type ReviewCheckRef, type ReviewCheckState } from '../../shared/review-criterion-evidence'
 import { gitReviewPatch } from './git-review-feedback'
 import { reviewedTree } from './reviewer-merge'
 import { field } from './json'
@@ -13,6 +13,7 @@ import type { LogEntry } from '../../shared/logs'
 
 const MAX_CAPTURE_BYTES = 8 * 1024 * 1024
 export const CAPTURE_UNAVAILABLE = 'This saved screenshot is unavailable.'
+export const CHECK_RECEIPT_UNAVAILABLE = 'This saved check receipt is unavailable.'
 
 function validCapture(bytes: Buffer, sha: string): boolean {
   return bytes.length >= 24 && bytes.length <= MAX_CAPTURE_BYTES
@@ -55,6 +56,23 @@ export function artifactProof(task: Task, artifact: ReviewArtifact): TaskProof |
 function recordedReceipt(entry: LogEntry, proof: TaskProof, owner: string): boolean {
   return entry.event === 'check.finished' && entry.nodeId === owner && proof.executionReceipt !== undefined
     && field(entry.data, 'executionReceipt') === proof.executionReceipt && field(entry.data, 'evidenceDigest') === checkEvidenceDigest(proof)
+}
+
+/** Return the retained receipt metadata. Neither the command nor its private journal data leaves this computer. */
+export async function savedReviewCheck(ctx: Context, taskId: string, projectId: string, attempt: number, ref: ReviewCheckRef) {
+  const attemptId = `${taskId}:${attempt}`
+  const log = await ctx.get('log')?.query({ eventPrefix: 'check.finished', taskId, projectId, attemptId, limit: 200 })
+  const owner = ctx.nodes.self().id
+  const entry = log?.entries.find(row => {
+    const digest = field(row.data, 'evidenceDigest')
+    return row.event === 'check.finished' && row.nodeId === owner && row.projectId === projectId && row.taskId === taskId
+      && row.runId === ref.runId && row.attemptId === attemptId && field(row.data, 'executionReceipt') === ref.receipt
+      && typeof digest === 'string' && /^sha256:[a-f0-9]{64}$/.test(digest)
+  })
+  if (entry === undefined) return undefined
+  return readReviewCheckReceipt({
+    status: field(entry.data, 'status'), finishedAt: Date.parse(entry.ts), durationMs: field(entry.data, 'durationMs'),
+  })
 }
 
 function sameRecordedCheck(entry: LogEntry, proof: TaskProof, owner: string): boolean {

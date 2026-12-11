@@ -3,6 +3,7 @@ import { isDeliveryPath } from './folder-delivery'
 import { reviewDeliveryRevision } from './review'
 
 export const REVIEW_CRITERION_CAPTURE = 'tasks.reviewCriterionCapture'
+export const REVIEW_CRITERION_CHECK = 'tasks.reviewCriterionCheck'
 export const LINK_REVIEW_CRITERION_EVIDENCE = 'tasks.linkReviewCriterionEvidence'
 export const REVIEW_EVIDENCE_HISTORY = 5
 export const REVIEW_EVIDENCE_LIMIT = 10
@@ -19,6 +20,7 @@ export interface ReviewCriterionEvidenceLink {
   label: string
   artifact: ReviewArtifact
   captureComputer?: string
+  checkComputer?: string
 }
 
 export interface ReviewCriterionEvidence {
@@ -30,24 +32,60 @@ export interface ReviewCriterionEvidence {
 
 const sha256 = /^[a-f0-9]{64}$/
 
-export interface ReviewCaptureRef {
+interface ReviewCriterionRef {
   runId: string
   revision: string
   line: number
   criterionHash: string
+}
+
+export interface ReviewCaptureRef extends ReviewCriterionRef {
   sha256: string
 }
 
-export function readReviewCaptureRef(value: unknown): ReviewCaptureRef | undefined {
+export interface ReviewCheckRef extends ReviewCriterionRef {
+  receipt: string
+}
+
+export interface ReviewCheckReceipt {
+  status: 'passed' | 'failed'
+  finishedAt: number
+  durationMs?: number
+}
+
+function readReviewCriterionRef(value: unknown): ReviewCriterionRef | undefined {
   if (typeof value !== 'object' || value === null) return undefined
-  const { runId, revision, line, criterionHash, sha256: hash } = value as Partial<ReviewCaptureRef>
+  const { runId, revision, line, criterionHash } = value as Partial<ReviewCriterionRef>
   if (typeof runId !== 'string' || runId.length === 0 || runId.length > 100
     || typeof revision !== 'string' || revision.length === 0 || revision.length > 4096
     || typeof line !== 'number' || !Number.isSafeInteger(line) || line <= 0
-    || typeof criterionHash !== 'string' || !sha256.test(criterionHash)
-    || typeof hash !== 'string' || !sha256.test(hash)) return undefined
-  return { runId, revision, line, criterionHash, sha256: hash }
+    || typeof criterionHash !== 'string' || !sha256.test(criterionHash)) return undefined
+  return { runId, revision, line, criterionHash }
 }
+
+export function readReviewCaptureRef(value: unknown): ReviewCaptureRef | undefined {
+  const criterion = readReviewCriterionRef(value)
+  if (criterion === undefined) return undefined
+  const hash = (value as Partial<ReviewCaptureRef>).sha256
+  return typeof hash === 'string' && sha256.test(hash) ? { ...criterion, sha256: hash } : undefined
+}
+
+export function readReviewCheckRef(value: unknown): ReviewCheckRef | undefined {
+  const criterion = readReviewCriterionRef(value)
+  if (criterion === undefined) return undefined
+  const artifact = readReviewArtifact({ kind: 'check', receipt: (value as Partial<ReviewCheckRef>).receipt })
+  return artifact?.kind === 'check' ? { ...criterion, receipt: artifact.receipt } : undefined
+}
+
+export function readReviewCheckReceipt(value: unknown): ReviewCheckReceipt | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const { status, finishedAt, durationMs } = value as Partial<ReviewCheckReceipt>
+  if ((status !== 'passed' && status !== 'failed') || typeof finishedAt !== 'number'
+    || !Number.isSafeInteger(finishedAt) || finishedAt <= 0 || finishedAt > 8.64e15
+    || (durationMs !== undefined && (!Number.isSafeInteger(durationMs) || durationMs < 0))) return undefined
+  return { status, finishedAt, ...(durationMs === undefined ? {} : { durationMs }) }
+}
+
 export function readReviewArtifact(value: unknown): ReviewArtifact | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const input = value as Partial<ReviewArtifact>
