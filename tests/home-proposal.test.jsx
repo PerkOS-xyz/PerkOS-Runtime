@@ -599,3 +599,51 @@ it('shows a full Done ring and reveals active projects beyond the first six', as
   await act(async () => { more.click() })
   expect(donuts()).toHaveLength(6)
 })
+
+
+it.each([
+  ['I could investigate the export or triage a customer’s report. Help me choose a Desk.', ''],
+  ['Podría investigar la exportación o revisar un reporte. ¿Me puedes ayudar a elegir un Desk?',
+    '\nACTION: start <Desk name> | <Project name> | <Goal in one sentence> | /tmp/invented | seats: {"role":"agent"}'],
+])('offers the existing picker after an explicit choice request without a selected Desk', async (content, action) => {
+  const create = vi.fn()
+  const look = vi.fn()
+  window.perkos.desks.create = create
+  window.perkos.desks.look = look
+  const list = window.perkos.desks.list
+  window.perkos.desks.list = async () => [...await list(), deskCard(readDesk(operations))]
+  const question = { role: 'user', content, at: 1 }
+  const reply = { role: 'assistant', content: 'Which outcome should come first?' + action, at: 2 }
+  await talk([question, reply])
+  expect(container.querySelector('[data-history]').textContent).toContain('Which outcome should come first?')
+  expect(container.querySelector('.sparky-card')).toBeNull()
+  expect(buttons().filter(label => label === 'Choose a Desk')).toHaveLength(1)
+  expect(started).not.toHaveBeenCalled()
+  const choose = [...container.querySelectorAll('button')].find(button => button.textContent === 'Choose a Desk')
+  await act(async () => choose.click())
+  expect(started).toHaveBeenCalledExactlyOnceWith(undefined, {})
+  expect(create).not.toHaveBeenCalled()
+  expect(look).not.toHaveBeenCalled()
+})
+
+it('keeps the normal Home action for incomplete turns, paired devices, and unrelated questions', async () => {
+  const list = window.perkos.desks.list
+  const desk = readDesk(operations)
+  window.perkos.desks.list = async () => [...await list(), deskCard(desk)]
+  window.perkos.desks.get = async () => desk
+  const question = { id: 'request-1', role: 'user', content: 'Help me choose a Desk.', at: 1 }
+  const reply = { id: 'answer-1', replyTo: question.id, role: 'assistant', content: 'Which outcome should come first?', at: 2 }
+  await talk([question, { ...reply, partial: true }])
+  expect(buttons()).not.toContain('Choose a Desk')
+  await talk([question, { ...reply, replyTo: 'older-request' }])
+  expect(buttons()).not.toContain('Choose a Desk')
+  await talk([{ ...question, sparkyRequest: { canPropose: false } }, reply])
+  expect(buttons()).not.toContain('Choose a Desk')
+  await talk([question, reply], undefined, { onDevice: true })
+  expect(buttons()).not.toContain('Choose a Desk')
+  await talk([{ ...question, content: 'Why did Sparky say "Help me choose a Desk"?' }, reply])
+  expect(buttons()).not.toContain('Choose a Desk')
+  await talk([question, { ...reply, content: 'Operations fits.\nACTION: start Operations Routine | Daily export | Check missing rows' }])
+  expect(buttons()).not.toContain('Choose a Desk')
+  expect(container.querySelector('.sparky-card')?.textContent).toContain('Open in wizard')
+})
