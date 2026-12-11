@@ -726,6 +726,20 @@ export type TaskCompletion =
   | { kind: 'branch-in-main'; branch: string; head: string }
   | { kind: 'closed-without-merge' }
 
+export interface RepairedMergeChecks {
+  consent: string
+  approval: string
+  failedKey: string
+  failedBase: string
+  failedAt: number
+  labels: string[]
+  checkedBase: string
+  checkedAt: number
+}
+
+type ManualMergeResume = { repository: string; branch: string; base: string; approvalAt?: number; approvalBy?: string; runId?: string }
+  & ({ retryAt: number; repairedChecks?: never } | { retryAt?: never; repairedChecks: RepairedMergeChecks })
+
 /** The selected merger recorded the exact request before sending it to the provider. */
 export interface MergeSubmission {
   receiptId: string
@@ -736,8 +750,8 @@ export interface MergeSubmission {
   actor: string
   at: number
   automatic?: { approvalAt: number; repository: string; branch: string }
-  /** The protected rate-limit wait that permitted resumption. Base is the tip checked before sending. */
-  resumedManual?: { retryAt: number; repository: string; branch: string; base: string; approvalAt?: number; approvalBy?: string; runId?: string }
+  /** The protected manual wait that permitted resumption. Base is the tip checked before sending. */
+  resumedManual?: ManualMergeResume
   train?: {
     repository: string
     base: string
