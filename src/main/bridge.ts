@@ -300,6 +300,15 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     }))
   }
   const stop = forwardEvents(ctx, send, { gatherForWindow: true })
+  const stopKernelView = ctx.on('kernel-execution/view-changed', projectId => {
+    const notice: CoreEvent = { type: 'kernel-execution/view-changed', projectId }
+    for (const target of windows?.all() ?? [window]) {
+      try {
+        if (!target.isDestroyed() && !target.webContents.isDestroyed()) target.webContents.send(EVENT_CHANNEL, notice)
+      } catch { /* A desktop window can close before an already saved change reaches it. */ }
+    }
+    countWindowEvent(notice)
+  })
   if (load !== undefined) {
     window.webContents.on('did-start-loading', load.dispose)
     window.webContents.on('render-process-gone', load.dispose)
@@ -315,6 +324,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     // Terminals belong to the window that opened them.
     api.dispose()
     stop()
+    stopKernelView()
   }
 }
 

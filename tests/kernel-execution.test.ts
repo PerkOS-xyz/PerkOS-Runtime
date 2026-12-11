@@ -522,6 +522,11 @@ it.skipIf(kernelModule === undefined)('admits once in real TLS Kernel, retakes a
       configurationRef: 'fixture', origin, token, certificate }
     writeJson(join(dir, 'kernel-execution.json'), binding)
     await ctx.plugin(KernelExecution, { dataDir: dir })
+    const notices = vi.fn()
+    ctx.on('kernel-execution/view-changed', projectId => {
+      const file = join(dir, 'kernel-executions', readdirSync(join(dir, 'kernel-executions'))[0]!)
+      notices(projectId, ctx.kernelExecution.view(projectId), readJson(file, {}))
+    })
     expect(ctx.kernelExecution.view('other_project').available).toBe(false)
     const desktop = createApi(ctx, { ...address, local: true })
     const paired = createApi(ctx, { ...address, local: false, scope: 'act' })
@@ -533,13 +538,29 @@ it.skipIf(kernelModule === undefined)('admits once in real TLS Kernel, retakes a
     expect(ctx.projects.board(project.id)).toEqual([])
     const stateOf = (runId: string) => ctx.kernelExecution.view(project.id).runs.find(run => run.runId === runId)
     await vi.waitFor(() => expect(stateOf(original.runId)?.state).toBe('running'), { timeout: 6_000 })
+    const attemptId = stateOf(original.runId)?.attemptId
+    expect(attemptId).toEqual(expect.any(String))
+    const running = { runId: original.runId, attemptId, state: 'running' }
+    expect(notices).toHaveBeenCalledWith(project.id, expect.objectContaining({ runs: [expect.objectContaining(running)] }),
+      expect.objectContaining({ runs: { [original.runId]: expect.objectContaining(running) } }))
+
+    notices.mockClear()
+    const journal = join(dir, 'kernel-executions', readdirSync(join(dir, 'kernel-executions'))[0]!)
+    const readJournal = () => JSON.parse(readFileSync(journal, 'utf8'))
+    const lastCursor = readJournal().runs[original.runId].cursor
+    await invoke('tasks.create', { title: 'Unrelated event while tracking a Run', description: '' })
+    await vi.waitFor(() => expect(readJournal().runs[original.runId].cursor).not.toBe(lastCursor))
+    expect(notices).not.toHaveBeenCalled()
+
     subscriptionAllowed = false
     await vi.waitFor(() => expect(stateOf(original.runId)?.problem).toBe('access'))
+    expect(notices).toHaveBeenCalledWith(project.id,
+      expect.objectContaining({ runs: [expect.objectContaining({ ...running, problem: 'access' })] }),
+      expect.objectContaining({ runs: { [original.runId]: expect.objectContaining({ ...running, problem: 'access' }) } }))
     subscriptionAllowed = true
     ctx.kernelExecution.follow(project.id, original.runId)
     await vi.waitFor(() => expect(stateOf(original.runId)?.problem).toBeUndefined())
-    const journal = join(dir, 'kernel-executions', readdirSync(join(dir, 'kernel-executions'))[0]!)
-    const durable = JSON.parse(readFileSync(journal, 'utf8'))
+    const durable = readJournal()
     expect(JSON.stringify(durable)).not.toContain(token)
     expect(durable.runs[original.runId].cursor).toEqual(expect.any(String))
     desktop.dispose()
@@ -554,7 +575,7 @@ it.skipIf(kernelModule === undefined)('admits once in real TLS Kernel, retakes a
     ctx = await boot(dir)
     await ctx.plugin(KernelExecution, { dataDir: dir })
     expect(await ctx.kernelExecution.start(project.id, taskId, 1)).toEqual(original)
-    await vi.waitFor(() => expect(ctx.kernelExecution.view(project.id).runs).toContainEqual(expect.objectContaining({ runId: original.runId, state: 'succeeded' })), { timeout: 6_000 })
+    await vi.waitFor(() => expect(stateOf(original.runId)).toMatchObject({ runId: original.runId, attemptId, state: 'succeeded' }), { timeout: 6_000 })
     expect(readFileSync(workerMarker, 'utf8').trim().split('\n')).toEqual(['started'])
 
     const other = await invoke('tasks.create', { title: 'Admitted from another client', description: '' })
@@ -562,8 +583,9 @@ it.skipIf(kernelModule === undefined)('admits once in real TLS Kernel, retakes a
     const independent = await invoke('runs.start', { taskId: otherTask, expectedTaskRevision: 1, configurationRef: 'fixture',
       inputRefs: [], retryOfRunId: null, retryPolicy: { mode: 'manual', maxAttempts: 1 } })
     const externalRun = independent.receipt.resources.find(item => item.kind === 'Run')!.id
+    const externalAttempt = independent.receipt.resources.find(item => item.kind === 'Attempt')!.id
     ctx.kernelExecution.follow(project.id, externalRun)
-    await vi.waitFor(() => expect(ctx.kernelExecution.view(project.id).runs).toContainEqual(expect.objectContaining({ runId: externalRun, state: 'succeeded' })), { timeout: 6_000 })
+    await vi.waitFor(() => expect(stateOf(externalRun)).toMatchObject({ runId: externalRun, attemptId: externalAttempt, state: 'succeeded' }), { timeout: 6_000 })
     expect(readFileSync(workerMarker, 'utf8').trim().split('\n')).toEqual(['started', 'started'])
 
     await ctx.fiber.dispose()
@@ -574,7 +596,7 @@ it.skipIf(kernelModule === undefined)('admits once in real TLS Kernel, retakes a
     await ctx.plugin(KernelExecution, { dataDir: dir })
     await vi.waitFor(() => expect(stateOf(externalRun)?.problem).toBe('cursor'))
     ctx.kernelExecution.follow(project.id, externalRun, true)
-    await vi.waitFor(() => expect(stateOf(externalRun)).toMatchObject({ runId: externalRun, state: 'succeeded' }))
+    await vi.waitFor(() => expect(stateOf(externalRun)).toMatchObject({ runId: externalRun, attemptId: externalAttempt, state: 'succeeded' }))
   } finally {
     if (!existsSync(releaseFile)) writeFileSync(releaseFile, 'release')
     await ctx.fiber.dispose()

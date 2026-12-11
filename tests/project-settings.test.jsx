@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { ProjectSettings, reviewMergeSummary } from '../src/renderer/src/work/ProjectSettings'
 import { OnDevice } from '../src/renderer/src/remote/device'
 import { CloseCycleConfirm } from '../src/renderer/src/work/CloseCycleConfirm'
+import { KernelProject } from '../src/renderer/src/work/KernelProject'
 
 let root, container, api, close
 const project = { id: 'p', key: 'TASK', folder: '/work', review: 'person', mergeSensitivePaths: ['a/**', 'b/**', 'c/**', 'd/**', 'e/**'], mergeMaxLines: 600 }
@@ -51,6 +52,52 @@ it('starts and follows Kernel runs through the project Workspace panel', async (
   await change(field('Kernel run ID'), 'from-other-client')
   await click('Follow run')
   expect(follow).toHaveBeenCalledExactlyOnceWith('p', 'from-other-client')
+})
+
+it('refreshes the active Kernel project and ignores older reads and events after leaving it', async () => {
+  const initial = Promise.withResolvers()
+  const delayFromOldProject = Promise.withResolvers()
+  const nextProject = Promise.withResolvers()
+  const result = (runId, attemptId, state) => ({ available: true, admissions: [], runs: [{ runId, attemptId, state }] })
+  const view = vi.fn()
+    .mockReturnValueOnce(initial.promise)
+    .mockResolvedValueOnce(result('run-p', 'attempt-p', 'running'))
+    .mockReturnValueOnce(delayFromOldProject.promise)
+    .mockReturnValueOnce(nextProject.promise)
+  const listeners = new Set()
+  window.perkos.kernelExecution = { view }
+  window.perkos.onEvent = listener => {
+    listeners.add(listener)
+    return () => listeners.delete(listener)
+  }
+  const notify = async projectId => {
+    await act(async () => {
+      for (const listener of listeners) listener({ type: 'kernel-execution/view-changed', projectId })
+    })
+  }
+
+  await act(async () => root.render(<KernelProject projectId="p" />))
+  await notify('other')
+  expect(view).toHaveBeenCalledExactlyOnceWith('p')
+  await notify('p')
+  expect(container.textContent).toContain('run-p · running · Attempt attempt-p')
+  await act(async () => initial.resolve(result('run-p', 'older-attempt', 'queued')))
+  expect(container.textContent).not.toContain('older-attempt')
+
+  await notify('p')
+  await act(async () => root.render(<KernelProject projectId="q" />))
+  expect(container.textContent).not.toContain('run-p')
+  await notify('p')
+  expect(view.mock.calls).toEqual([['p'], ['p'], ['p'], ['q']])
+  await act(async () => nextProject.resolve(result('run-q', 'attempt-q', 'succeeded')))
+  await act(async () => delayFromOldProject.resolve(result('run-p', 'attempt-p', 'succeeded')))
+  expect(container.textContent).toContain('run-q · succeeded · Attempt attempt-q')
+  expect(container.textContent).not.toContain('run-p')
+
+  await act(async () => root.render(null))
+  expect(listeners.size).toBe(0)
+  await notify('q')
+  expect(view).toHaveBeenCalledTimes(4)
 })
 
 it('records a Cloud transfer intent from Workspace and displays the recovered local receipt', async () => {

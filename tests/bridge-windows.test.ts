@@ -507,6 +507,22 @@ it('limits Kernel execution commands to registered desktop main frames', async (
   })
 })
 
+it('sends only the Kernel project invalidation to registered desktop windows', () => {
+  const { ctx, first, second } = setup(true)
+  const shared = vi.fn()
+  const stopShared = forwardEvents(ctx, shared)
+  try {
+    ctx.emit('kernel-execution/view-changed', 'project')
+    const notice = { type: 'kernel-execution/view-changed', projectId: 'project' }
+    expect(first.event.sender.send).toHaveBeenCalledExactlyOnceWith(EVENT_CHANNEL, notice)
+    expect(second.event.sender.send).toHaveBeenCalledExactlyOnceWith(EVENT_CHANNEL, notice)
+    first.event.sender.send.mockImplementationOnce(() => { throw new Error('Window was destroyed') })
+    expect(() => ctx.emit('kernel-execution/view-changed', 'project')).not.toThrow()
+    expect(second.event.sender.send).toHaveBeenCalledTimes(2)
+    expect(shared).not.toHaveBeenCalled()
+  } finally { stopShared() }
+})
+
 it('creates a Desk handoff follow-up only from a registered desktop main frame', async () => {
   const { ctx, second } = setup(true)
   const created = { id: 'follow-up' }

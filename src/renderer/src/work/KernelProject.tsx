@@ -1,9 +1,10 @@
-import { useEffect, useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import type { KernelCloudTransferPreview, KernelExecutionView } from '../../../shared/kernel-execution'
 
 export function KernelProject({ projectId }: { projectId: string }) {
   const id = useId()
-  const [view, setView] = useState<KernelExecutionView>()
+  const [projectView, setProjectView] = useState<{ projectId: string; view: KernelExecutionView }>()
+  const readView = useRef<() => Promise<void>>(undefined)
   const [task, setTask] = useState('')
   const [revision, setRevision] = useState('1')
   const [runId, setRunId] = useState('')
@@ -12,16 +13,38 @@ export function KernelProject({ projectId }: { projectId: string }) {
   const kernel = window.perkos.kernelExecution
 
   useEffect(() => {
+    if (!kernel) return
     let live = true
-    if (kernel) void kernel.view(projectId).then(result => { if (live) setView(result) }, () => undefined)
-    return () => { live = false }
+    let latest = 0
+    const read = async (): Promise<void> => {
+      if (!live) return
+      const sequence = ++latest
+      try {
+        const next = await kernel.view(projectId)
+        if (live && sequence === latest) setProjectView({ projectId, view: next })
+      } catch (error) {
+        if (live && sequence === latest) throw error
+      }
+    }
+    readView.current = read
+    const stop = window.perkos.onEvent?.(event => {
+      if (event.type === 'kernel-execution/view-changed' && event.projectId === projectId) void read().catch(() => undefined)
+    })
+    void read().catch(() => undefined)
+    return () => {
+      live = false
+      readView.current = undefined
+      stop?.()
+    }
   }, [kernel, projectId])
 
+  const view = projectView?.projectId === projectId ? projectView.view : undefined
   if (!view?.available) return null
   function run(action: () => Promise<void>): void {
     setBusy(true)
     setMessage('')
-    void action().then(() => kernel.view(projectId)).then(setView, (error: unknown) => {
+    const read = readView.current
+    void action().then(() => read?.()).catch((error: unknown) => {
       setMessage(error instanceof Error ? error.message : String(error))
     }).finally(() => setBusy(false))
   }
@@ -52,6 +75,7 @@ export function KernelProject({ projectId }: { projectId: string }) {
     </ul>}
     {view.runs.length > 0 && <ul aria-label="Tracked Kernel runs">
       {view.runs.map(item => <li key={item.runId}>{item.runId} · {item.state ?? 'Waiting for Kernel history'}
+        {item.attemptId && <> · Attempt <code>{item.attemptId}</code></>}
         {item.problem === 'access' && ' · Access refused'}
         {item.problem === 'cursor' && <> · Event cursor requires reconciliation <button type="button" className="ghost" disabled={busy}
           onClick={() => run(() => kernel.follow(projectId, item.runId, true))}>Replay Kernel history</button></>}

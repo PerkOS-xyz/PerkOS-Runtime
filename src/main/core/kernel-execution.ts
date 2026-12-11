@@ -13,6 +13,7 @@ import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
   interface Context { kernelExecution: KernelExecution }
+  interface Events { 'kernel-execution/view-changed'(projectId: string): void }
 }
 
 const version = 'perkos.execution/v1alpha1'
@@ -243,9 +244,11 @@ export class KernelExecution extends Service {
     return profile
   }
 
-  private save(journal: Journal): void {
+  private save(journal: Journal, viewChanged: boolean): void {
     writeJson(this.file, journal)
     this.journal = journal
+    const projectId = this.profile?.runtimeProjectId
+    if (viewChanged && projectId !== undefined && this.enabled(projectId)) this.ctx.emit('kernel-execution/view-changed', projectId)
   }
 
   view(projectId: string): KernelExecutionView {
@@ -443,9 +446,10 @@ export class KernelExecution extends Service {
     const key = digest([profile.scope, profile.authority, profile.principalId, profile.configurationRef, taskId, taskRevision])
     const running = this.starts.get(key)
     if (running) return running
-    const before = this.journal.admissions[key] ?? { taskId, taskRevision, state: 'pending' }
+    const current = this.journal.admissions[key]
+    const before = current ?? { taskId, taskRevision, state: 'pending' }
     if (before.state !== 'pending') return Promise.resolve(before)
-    this.save({ ...this.journal, admissions: { ...this.journal.admissions, [key]: before } })
+    this.save({ ...this.journal, admissions: { ...this.journal.admissions, [key]: before } }, current === undefined)
     const result = this.admit(profile, key, before).finally(() => { this.starts.delete(key) })
     this.starts.set(key, result)
     return result
@@ -479,7 +483,7 @@ export class KernelExecution extends Service {
       run = Object.hasOwn(this.journal.runs, runId) ? this.journal.runs[runId]! : { runId, attemptId, state: 'queued', cursor: after }
     }
     this.save({ admissions: { ...this.journal.admissions, [key]: settled },
-      runs: run === undefined ? this.journal.runs : { ...this.journal.runs, [run.runId]: run } })
+      runs: run === undefined ? this.journal.runs : { ...this.journal.runs, [run.runId]: run } }, true)
     if (run) this.watch(profile, run.runId)
     return settled
   }
@@ -489,12 +493,15 @@ export class KernelExecution extends Service {
     if (!id(runId)) throw new Error('Enter a Kernel run ID.')
     const current = Object.hasOwn(this.journal.runs, runId) ? this.journal.runs[runId]! : { runId, cursor: null }
     const next = replay && current.problem === 'cursor' ? { runId, cursor: null } : { ...current, problem: undefined }
-    this.save({ ...this.journal, runs: { ...this.journal.runs, [runId]: next } })
+    this.updateRun(next)
     this.watch(profile, runId)
   }
 
   private updateRun(run: Run): void {
-    this.save({ ...this.journal, runs: { ...this.journal.runs, [run.runId]: run } })
+    const previous = Object.hasOwn(this.journal.runs, run.runId) ? this.journal.runs[run.runId] : undefined
+    const viewChanged = previous === undefined || previous.attemptId !== run.attemptId
+      || previous.state !== run.state || previous.problem !== run.problem
+    this.save({ ...this.journal, runs: { ...this.journal.runs, [run.runId]: run } }, viewChanged)
   }
 
   private watch(profile: Profile, runId: string): void {
