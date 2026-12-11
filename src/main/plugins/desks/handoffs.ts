@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto'
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { AccessMode, Bot, Task } from '../../../shared/contract'
-import { DESK_HANDOFF_LIMITS, LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT, LINKED_DESK_HANDOFF_RESULT, type LinkedDeskHandoffPreview, type LinkedDeskOfferReceipt, type LinkedDeskOfferResult, type DeskHandoff, type DeskHandoffAssignment, type DeskHandoffDecision, type DeskHandoffDraft, type DeskHandoffRecipientReceipt, type DeskHandoffResponse, type DeskHandoffSeat, type DeskHandoffView } from '../../../shared/desk-handoff'
+import type { AccessMode, Bot, Project, Task } from '../../../shared/contract'
+import { DESK_HANDOFF_LIMITS, LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT, LINKED_DESK_HANDOFF_RESULT, type LinkedDeskHandoffClaim, type LinkedDeskHandoffDestination, type LinkedDeskHandoffPreview, type LinkedDeskOfferReceipt, type LinkedDeskOfferResult, type DeskHandoff, type DeskHandoffAssignment, type DeskHandoffDecision, type DeskHandoffDraft, type DeskHandoffRecipientReceipt, type DeskHandoffResponse, type DeskHandoffSeat, type DeskHandoffView } from '../../../shared/desk-handoff'
 import { AT_THE_WINDOW } from '../../../shared/initiator'
 import { projectChatId } from '../../../shared/chats'
 import { buildAgentExclusion } from '../../../shared/routing'
@@ -21,6 +21,7 @@ const MAX_HANDOFFS = 24
 const REPLY_TOKENS = 24
 
 type RecipientActor = { session: string } | Pick<Bot, 'id' | 'runtime' | 'model' | 'effort'>
+type LinkedDecision = Extract<LinkedDeskOfferResult, { status: 'decided' }>
 
 function readDraft(value: unknown): DeskHandoffDraft {
   const bounded = (key: string, max: number) => {
@@ -65,8 +66,10 @@ export class DeskHandoffs {
     const handoffs = this.records(scope).map(record => this.withFollowUp(scope, record))
     const project = this.ctx.projects.project(projectId)
     const linked = project && senders.length > 0 ? linkedHandoffDestinations(this.ctx, project) : []
+    const sent = project ? this.sentLinkedDecisions(task, project, linked) : []
     return { ...(task.attempt === undefined ? {} : { attempt: { runId: task.attempt.runId, runNumber: task.attempt.runNumber } }),
-      ...linkedOffersView(this.ctx, projectId, taskId), ...(linked.length === 0 ? {} : { linkedRecipients: linked }), senders, recipients, handoffs }
+      ...linkedOffersView(this.ctx, projectId, taskId), ...(linked.length === 0 ? {} : { linkedRecipients: linked }),
+      ...(sent.length ? { sentLinkedDecisions: sent } : {}), senders, recipients, handoffs }
   }
 
   async previewLinkedRecipient(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string): Promise<LinkedDeskHandoffPreview> {
@@ -100,7 +103,50 @@ export class DeskHandoffs {
     const result = await this.ctx.nodes.call(nodeId, LINKED_DESK_HANDOFF_RESULT, [projectId, claim, proof, id], AT_THE_WINDOW)
     const { claim: current } = this.linkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
     if (linkedHandoffKey(projectId, owner, nodeId, current) !== key) throw new Error('The linked Desk proposal changed during the lookup.')
-    return readLinkedOfferResult(result, id, current)
+    const verified = readLinkedOfferResult(result, id, current)
+    if (verified.status === 'decided') this.recordLinkedDecision(projectId, taskId, key, current, verified)
+    return verified
+  }
+
+  private linkedDecisionFile(projectId: string, taskId: string): string {
+    const key = createHash('sha256').update(JSON.stringify([projectId, taskId])).digest('hex')
+    return join(this.directory, 'desk-sent-decisions', key + '.json')
+  }
+
+  private storedLinkedDecisions(projectId: string, taskId: string): unknown[] {
+    const records = readJson(this.linkedDecisionFile(projectId, taskId), [])
+    if (!Array.isArray(records) || records.length > MAX_HANDOFFS) throw new Error('Could not read the sent Desk decisions.')
+    return records
+  }
+
+  private recordLinkedDecision(projectId: string, taskId: string, key: string,
+    claim: LinkedDeskHandoffClaim, decision: LinkedDecision): void {
+    const records = this.storedLinkedDecisions(projectId, taskId)
+    const saved = records.find(record => field(field(record, 'result'), 'id') === decision.id)
+    if (saved !== undefined) {
+      if (JSON.stringify(readLinkedOfferResult(field(saved, 'result'), decision.id, claim)) !== JSON.stringify(decision)) {
+        throw new Error('The linked computer returned a different decision for the same proposal.')
+      }
+      if (field(saved, 'key') === key) return
+    }
+    writeJson(this.linkedDecisionFile(projectId, taskId), [...records.filter(record => record !== saved),
+      { key, result: decision }].slice(-MAX_HANDOFFS))
+  }
+
+  private sentLinkedDecisions(task: Task, project: Project, linked: LinkedDeskHandoffDestination[]): LinkedDecision['receipt'][] {
+    const owner = this.ctx.nodes.self().id
+    const { attempt } = task
+    if (task.ownerNode !== owner || !attempt || linked.length === 0) return []
+    const records = this.storedLinkedDecisions(project.id, task.id)
+    return linked.flatMap(destination => {
+      const claim = linkedHandoffClaim(project, { ...task, attempt }, destination)
+      const id = linkedOfferId(project.id, owner, destination.nodeId, claim)
+      const key = linkedHandoffKey(project.id, owner, destination.nodeId, claim)
+      const saved = records.find(record => field(field(record, 'result'), 'id') === id && field(record, 'key') === key)
+      if (saved === undefined) return []
+      const result = readLinkedOfferResult(field(saved, 'result'), id, claim)
+      return result.status === 'decided' ? [result.receipt] : []
+    })
   }
 
   private linkedRecipient(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string) {

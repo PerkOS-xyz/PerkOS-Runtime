@@ -28,6 +28,7 @@ import { Work } from '../src/main/core/work'
 import { startSeatCommandServer } from '../src/main/plugins/tool-plugins/command-server'
 import { Runtimes } from '../src/main/core/runtimes'
 import { AT_THE_COMPUTER, Desks } from '../src/main/plugins/desks'
+import { DeskHandoffs } from '../src/main/plugins/desks/handoffs'
 import { readLinkedOffers } from '../src/main/plugins/desks/linked-offer'
 import { PLUGIN_CATALOGUE_SOURCE } from '../src/shared/plugin-api'
 import sdk from './fixtures/tool-plugins/sdk-required-tools.json'
@@ -314,7 +315,8 @@ describe('the desks this computer has', () => {
   })
 
   it.each(['revoked', 'expired', 'stale', 'accepted', 'declined', 'foreign-folder', 'prepared'] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
-    const owner = await core()
+    const ownerDir = catalogueFolder()
+    const owner = await core(ownerDir)
     const otherDir = catalogueFolder()
     const other = await core(otherDir)
     const port = await freePort()
@@ -395,6 +397,7 @@ describe('the desks this computer has', () => {
       expect(receipt.id).toBe(proof.offerId)
       await expect(submit()).resolves.toEqual(receipt)
       await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'pending' })
+      expect(owner.desks.handoffs?.view(project.id, task.id).sentLinkedDecisions).toBeUndefined()
       await expect(submit({ ...offer, brief: 'A different brief.' })).rejects.toThrow('different held proposal')
       expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toEqual([expect.objectContaining(offer)])
       const sent = calls.mock.calls.find(([, method]) => method === LINKED_DESK_HANDOFF_OFFER)![2]
@@ -448,6 +451,7 @@ describe('the desks this computer has', () => {
         expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')
         const { followUp, ...peerReceipt } = prepared
         await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'decided', receipt: peerReceipt })
+        expect(new DeskHandoffs(owner, ownerDir).view(project.id, task.id).sentLinkedDecisions).toEqual([peerReceipt])
         expect(followUp?.taskId).toBeDefined()
         const follow = other.projects.task(followUp!.taskId)!
         expect(follow).toMatchObject({
@@ -481,6 +485,12 @@ describe('the desks this computer has', () => {
         expect(view().linkedOffers).toBeUndefined()
         expect(owner.desks.handoffs?.view(project.id, task.id).linkedDecisions).toBeUndefined()
         await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'decided', receipt: decisionReceipt })
+        const reopened = new DeskHandoffs(owner, ownerDir)
+        const requests = calls.mock.calls.length
+        const confirmed = reopened.view(project.id, task.id).sentLinkedDecisions
+        expect(confirmed).toEqual([decisionReceipt])
+        expect(JSON.stringify(confirmed)).not.toContain(offer.brief)
+        expect(calls.mock.calls).toHaveLength(requests)
       }
       if (outcome === 'expired') {
         const clock = vi.spyOn(Date, 'now').mockReturnValue(receipt.expiresAt)
@@ -530,10 +540,17 @@ describe('the desks this computer has', () => {
       await expect(lookup()).resolves.toEqual(decisionReceipt ? { id: receipt.id, status: 'decided', receipt: decisionReceipt }
         : { id: receipt.id, status: 'unavailable' })
       expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toBeUndefined()
+      if (decisionReceipt) {
+        expect(owner.desks.handoffs?.view(project.id, task.id).sentLinkedDecisions).toEqual([decisionReceipt])
+        owner.projects.setAccess(project.id, 'full')
+        expect(owner.desks.handoffs?.view(project.id, task.id).sentLinkedDecisions).toBeUndefined()
+        owner.projects.setAccess(project.id, 'ask')
+      }
       owner.projects.recordBuild(task.id, { status: 'Review', attempt: { ...task.attempt!, runId: 'later-run', attemptId: task.id + ':2', runNumber: 2 } })
       await expect(check('later-run')).rejects.toThrow('cannot confirm the current project and task attempt')
       expect(other.projects.task(task.id)?.attempt?.runId).toBe(draft.runId)
       expect(owner.desks.handoffs?.view(project.id, task.id).handoffs).toEqual([])
+      expect(owner.desks.handoffs?.view(project.id, task.id).sentLinkedDecisions).toBeUndefined()
       expect(other.projects.board(project.id)).toHaveLength(1)
     } finally {
       desktop.dispose()
