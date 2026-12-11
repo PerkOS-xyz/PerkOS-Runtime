@@ -1,12 +1,13 @@
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { AccessMode, Task } from '../../../shared/contract'
+import type { AccessMode, Bot, Task } from '../../../shared/contract'
 import { DESK_HANDOFF_LIMITS, type DeskHandoff, type DeskHandoffDecision, type DeskHandoffDraft, type DeskHandoffSeat, type DeskHandoffView } from '../../../shared/desk-handoff'
 import { supportsReview } from '../../../shared/review'
 import { runtimeAccess } from '../../../shared/setup'
 import { hasUnseen } from '../../../shared/unseen'
 import { field } from '../../core/json'
+import type {} from '../../core/usage'
 import { readJson, writeJson } from '../../core/store'
 
 const LIFETIME = 30 * 60_000
@@ -33,14 +34,24 @@ type Scope = { task: Task; senders: DeskHandoffSeat[]; recipients: DeskHandoffSe
 const sameSeat = (actual: DeskHandoffSeat, expected: DeskHandoffSeat) => actual.id === expected.id
   && actual.agentId === expected.agentId && actual.role === expected.role
 
-/** Local-only task history. An acceptance records a person's decision, with no dispatch or permission change. */
+function receiptFor(record: DeskHandoff) {
+  const identity = ['desk-handoff-follow-up', record.projectId, record.taskId, record.requestId]
+  return {
+    taskId: createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 32),
+    fingerprint: createHash('sha256').update(JSON.stringify([...identity, record.attemptId, record.ownerCounter,
+      record.from.agentId, record.from.id, record.to.agentId, record.to.id, record.permissionDigest,
+      record.brief, record.acceptance, record.tokenBudget])).digest('hex'),
+  }
+}
+
+/** Offers stay local. A person can create one held follow-up for an accepted offer. */
 export class DeskHandoffs {
   constructor(private readonly ctx: Context, private readonly directory: string) {}
 
   view(projectId: string, taskId: string): DeskHandoffView {
     const scope = this.scope(projectId, taskId)
     const { task, senders, recipients } = scope
-    const handoffs = this.records(scope)
+    const handoffs = this.records(scope).map(record => this.withFollowUp(scope, record))
     return { ...(task.attempt === undefined ? {} : { attempt: { runId: task.attempt.runId, runNumber: task.attempt.runNumber } }),
       senders, recipients, handoffs }
   }
@@ -86,10 +97,65 @@ export class DeskHandoffs {
     const record = records.find(item => item.requestId === requestId)
     if (record === undefined) throw new Error('That handoff does not belong to this task.')
     if (record.state === decision) return record
+    if (record.state === 'accepted' && decision === 'cancelled') {
+      if (this.ctx.projects.taskForCreationRequest(projectId, receiptFor(record)) !== undefined) {
+        throw new Error('This handoff already has a follow-up task.')
+      }
+      if (record.followUpRevokedAt !== undefined) return record
+      const revoked = { ...record, followUpRevokedAt: Date.now() }
+      writeJson(this.file(task), records.map(item => item === record ? revoked : item))
+      return revoked
+    }
     if (record.state !== 'pending') throw new Error('This handoff has already been decided or expired.')
     const decided: DeskHandoff = { ...record, state: decision, decidedAt: Date.now(), decidedBy: 'person' }
     writeJson(this.file(task), records.map(item => item === record ? decided : item))
     return decided
+  }
+
+  createFollowUp(projectId: string, taskId: string, requestId: string): Task {
+    const scope = this.scope(projectId, taskId)
+    const { task } = scope
+    this.requireOwner(task)
+    const record = this.records(scope).find(item => item.requestId === requestId)
+    if (record?.state !== 'accepted') throw new Error('Accept this handoff before creating its follow-up.')
+    const receipt = receiptFor(record)
+    const previous = this.ctx.projects.taskForCreationRequest(projectId, receipt)
+    if (previous !== undefined) return previous
+    const recipient = this.recipient(scope, record)
+    if (recipient === undefined) throw new Error('This follow-up expired or its recipient no longer qualifies.')
+    const limit = recipient.dailyTokens
+    if (limit !== undefined && limit > 0) {
+      const usage = this.ctx.get('usage')
+      if (usage === undefined) throw new Error('Could not check the recipient’s daily token limit.')
+      const left = limit - usage.today(recipient.id)
+      if (left <= 0 || record.tokenBudget !== undefined && record.tokenBudget > left) {
+        throw new Error('The recipient has too few tokens remaining today for this handoff.')
+      }
+    }
+    return this.ctx.projects.createTask({
+      projectId, name: `Follow up ${task.code ?? task.name} with ${record.to.name}`,
+      prompt: record.brief, acceptance: record.acceptance, agentId: recipient.id, ownerNode: this.ctx.nodes.self().id,
+      status: 'Backlog', holdForStart: true, pin: true,
+    }, { kind: 'person' }, receipt)
+  }
+
+  private recipient(scope: Scope, record: DeskHandoff): Bot | undefined {
+    if (record.followUpRevokedAt !== undefined || !this.stillCurrent(record, scope)
+      || record.to.role.trim().toLowerCase() === 'reviewer' || this.ctx.projects.boardColumns(record.projectId) !== undefined) return
+    return this.ctx.bots.get(record.to.agentId)
+  }
+
+  private withFollowUp(scope: Scope, record: DeskHandoff): DeskHandoffView['handoffs'][number] {
+    if (record.state !== 'accepted') return record
+    try {
+      const task = this.ctx.projects.taskForCreationRequest(record.projectId, receiptFor(record))
+      if (task !== undefined) {
+        return { ...record, followUp: { state: 'created', taskId: task.id, ...(task.code ? { taskCode: task.code } : {}) } }
+      }
+      return { ...record, followUp: { state: this.recipient(scope, record) === undefined ? 'unavailable' : 'ready' } }
+    } catch {
+      return { ...record, followUp: { state: 'unavailable' } }
+    }
   }
 
   private scope(projectId: string, taskId: string): Scope {
@@ -126,13 +192,17 @@ export class DeskHandoffs {
     return runtime !== undefined && runtimeAccess(id, runtime.accessLevels).includes(access)
   }
 
-  private current(record: DeskHandoff, { task, senders, recipients, permissionDigest }: Scope): DeskHandoff {
-    if (record.state !== 'pending') return record
-    if (record.expiresAt > Date.now() && record.runId === task.attempt?.runId && record.attemptId === task.attempt?.attemptId
+  private stillCurrent(record: DeskHandoff, { task, senders, recipients, permissionDigest }: Scope): boolean {
+    return record.expiresAt > Date.now() && record.runId === task.attempt?.runId && record.attemptId === task.attempt?.attemptId
       && record.ownerCounter === task.ownerCounter && record.permissionDigest === permissionDigest
       && senders.some(seat => sameSeat(seat, record.from)) && recipients.some(seat => sameSeat(seat, record.to))
-      && !this.overBudget(record.to, record.tokenBudget)) return record
-    return { ...record, state: 'expired' }
+      && !this.overBudget(record.to, record.tokenBudget)
+  }
+
+  private current(record: DeskHandoff, scope: Scope): DeskHandoff {
+    if (record.state !== 'pending' && (record.state !== 'accepted' || record.followUpRevokedAt !== undefined)) return record
+    if (this.stillCurrent(record, scope)) return record
+    return record.state === 'pending' ? { ...record, state: 'expired' } : { ...record, followUpRevokedAt: Date.now() }
   }
 
   private overBudget(recipient: DeskHandoffSeat, proposed?: number): boolean {

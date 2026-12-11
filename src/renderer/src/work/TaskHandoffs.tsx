@@ -13,7 +13,7 @@ const DECISIONS: ReadonlyArray<readonly [DeskHandoffDecision, string]> = [
 export function TaskHandoffs({ task }: { task: Task }) {
   const { id, projectId, status, ownerNode, ownerCounter, attempt } = task
   const [view, setView] = useState<DeskHandoffView>()
-  const [error, setError] = useState<string>()
+  const [error, setError] = useState<{ message: string; followUpRequest?: string }>()
   const [refresh, setRefresh] = useState(0)
   const [busy, setBusy] = useState(false)
   const saving = useRef(false)
@@ -32,10 +32,13 @@ export function TaskHandoffs({ task }: { task: Task }) {
     void window.perkos.tasks.deskHandoffs(projectId, id).then(found => {
       if (!alive) return
       setView(found)
-      const next = Math.min(...(found?.handoffs ?? []).filter(item => item.state === 'pending').map(item => item.expiresAt))
+      setError(previous => previous?.followUpRequest !== undefined && found?.handoffs.some(item =>
+        item.requestId === previous.followUpRequest && item.followUp?.state === 'created') ? undefined : previous)
+      const next = Math.min(...(found?.handoffs ?? [])
+        .filter(item => item.state === 'pending' || item.followUp?.state === 'ready').map(item => item.expiresAt))
       if (Number.isFinite(next)) expiry = setTimeout(() => setRefresh(count => count + 1), Math.max(1, next - Date.now()))
     }, (failure: unknown) => {
-      if (alive) setError(failure instanceof Error ? failure.message : String(failure))
+      if (alive) setError({ message: failure instanceof Error ? failure.message : String(failure) })
     })
     return () => { alive = false; clearTimeout(expiry) }
   }, [projectId, id, status, ownerNode, ownerCounter, runId, refresh])
@@ -45,13 +48,13 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const toSeat = view.recipients.find(seat => seat.id === recipient)?.id ?? ''
   const tokenBudget = budget === '' ? undefined : Number(budget)
   const budgetValid = tokenBudget === undefined || Number.isSafeInteger(tokenBudget) && tokenBudget > 0 && tokenBudget <= DESK_HANDOFF_LIMITS.tokenBudget
-  const save = (action: () => Promise<unknown>, after?: () => void) => {
+  const save = (action: () => Promise<unknown>, after?: () => void, followUpRequest?: string) => {
     if (saving.current) return
     saving.current = true
     setBusy(true)
     setError(undefined)
     void action().then(() => after?.(), (failure: unknown) => {
-      setError(failure instanceof Error ? failure.message : String(failure))
+      setError({ message: failure instanceof Error ? failure.message : String(failure), ...(followUpRequest ? { followUpRequest } : {}) })
     }).finally(() => { saving.current = false; setBusy(false); setRefresh(count => count + 1) })
   }
   const offer = () => {
@@ -68,12 +71,20 @@ export function TaskHandoffs({ task }: { task: Task }) {
   }
   return <section className="field" aria-label="Desk handoffs">
     <h3>Desk handoffs</h3>
-    {error !== undefined && <p className="error-line" role="alert">{error}</p>}
+    {error !== undefined && <p className="error-line" role="alert">{error.message}</p>}
     {view.handoffs.map(record => <details key={record.requestId}>
       <summary>{record.from.name} to {record.to.name} · Attempt {record.runNumber} · {LABELS[record.state]}</summary>
       <p>{record.brief}</p>
       <p>Accept when {record.acceptance}</p>
       {record.tokenBudget !== undefined && <p>Proposed token budget {record.tokenBudget.toLocaleString()}</p>}
+      {record.followUp?.state === 'ready' && <div className="dialog-actions">
+        <button type="button" className="primary" disabled={busy}
+          onClick={() => save(() => window.perkos.tasks.createDeskHandoffFollowUp(projectId, id, record.requestId), undefined, record.requestId)}>Create follow-up in Backlog</button>
+        <button type="button" className="ghost" disabled={busy}
+          onClick={() => save(() => window.perkos.tasks.decideDeskHandoff(projectId, id, record.requestId, 'cancelled'))}>Revoke follow-up</button>
+      </div>}
+      {record.followUp?.state === 'created' && <p>Follow-up task {record.followUp.taskCode ?? record.followUp.taskId}</p>}
+      {record.followUp?.state === 'unavailable' && <p className="field-hint">Follow-up unavailable for this handoff.</p>}
       {record.state === 'pending' && <div className="dialog-actions">
         {DECISIONS.map(([decision, label]) => <button key={decision} type="button" className={decision === 'accepted' ? 'primary' : 'ghost'}
           disabled={busy} onClick={() => save(() => window.perkos.tasks.decideDeskHandoff(projectId, id, record.requestId, decision))}>{label}</button>)}

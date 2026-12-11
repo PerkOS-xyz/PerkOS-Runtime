@@ -106,6 +106,7 @@ it('preserves the protected call lists', () => {
     'terminal.open', 'terminal.openProject', 'terminal.openTask',
     'terminal.write', 'terminal.resize', 'terminal.close',
     'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile',
+    'tasks.createDeskHandoffFollowUp',
   ])
   expect([...PERSON_APPROVALS]).toEqual([
     'tasks.approve', 'tasks.approveFolderDelivery', 'tasks.linkFolderCriterionEvidence', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',

@@ -299,6 +299,20 @@ it('limits Desk profile commands to registered desktop main frames', async () =>
   }
 })
 
+it('creates a Desk handoff follow-up only from a registered desktop main frame', async () => {
+  const { ctx, second } = setup(true)
+  const created = { id: 'follow-up' }
+  const createFollowUp = vi.fn(() => created)
+  ctx.provide('desks')
+  ctx.set('desks', { handoffs: { createFollowUp } } as unknown as import('../src/main/plugins/desks').Desks)
+  const create = handlers.get('perkos:tasks.createDeskHandoffFollowUp')!
+  const args = ['project', 'task', 'request']
+  await expect(create(makeWindow().event, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(create({ ...second.event, senderFrame: {} }, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  expect(createFollowUp).not.toHaveBeenCalled()
+  await expect(create(second.event, ...args)).resolves.toEqual(created)
+})
+
 it('allows only a registered desktop main frame to read and export lending audit data', async () => {
   const trail = { receiptHashes: ['test-hash'] }
   const auditTrail = vi.fn(() => trail)

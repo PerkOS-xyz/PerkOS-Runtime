@@ -190,6 +190,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'desks.importFile', 'desks.updateFromFile', 'projects.previewDeskExport', 'projects.saveDeskExport',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
   'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile',
+  'tasks.createDeskHandoffFollowUp',
 ])
 
 /**
@@ -2076,6 +2077,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const handoffs = ctx.get('desks')?.handoffs
       if (handoffs === undefined) throw new Error('This Runtime cannot record Desk handoffs.')
       return handoffs.decide(text(project, 'project'), text(id, 'task'), text(requestId, 'request'), decision)
+    },
+    'tasks.createDeskHandoffFollowUp': (project, id, requestId) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      const handoffs = ctx.get('desks')?.handoffs
+      if (handoffs === undefined) throw new Error('This Runtime cannot record Desk handoffs.')
+      return handoffs.createFollowUp(text(project, 'project'), text(id, 'task'), text(requestId, 'request'))
     },
     'tasks.sendBack': (id, note, request) => sendBack(id, note, startsBy(),
       host.peer === undefined ? sendBackRequestId(request) : undefined,
