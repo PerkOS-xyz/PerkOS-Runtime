@@ -139,7 +139,7 @@ it('offers and records a decision for a Desk handoff on this task attempt', asyn
     handoffs[0].followUp = { state: 'ready' }
   })
   const createDeskHandoffFollowUp = vi.fn(async () => {
-    handoffs[0].followUp = { state: 'created', taskId: 'follow-up', taskCode: 'TASK-77' }
+    handoffs[0].followUp = { state: 'created', taskId: 'follow-up', taskCode: 'TASK-77', recipientStatus: 'waiting' }
     throw new Error('Lost response')
   })
   const update = vi.fn()
@@ -176,6 +176,11 @@ it('offers and records a decision for a Desk handoff on this task attempt', asyn
   expect(handoff.textContent).toContain('Follow-up task TASK-77')
   expect(handoff.textContent).not.toContain('Lost response')
   expect(button('Create follow-up in Backlog')).toBeUndefined()
+  expect(handoff.textContent).toContain('Waiting for Target agent to respond.')
+  handoffs[0].followUp.recipientStatus = undefined
+  handoffs[0].recipientReceipt = { decision: 'acknowledged', at: Date.now() }
+  await act(async () => button('Refresh handoffs').click())
+  expect(handoff.textContent).toContain('Target agent acknowledged this handoff')
   expect(update).not.toHaveBeenCalled()
 
   await act(async () => {

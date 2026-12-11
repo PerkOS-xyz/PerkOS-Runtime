@@ -35,7 +35,8 @@ export function TaskHandoffs({ task }: { task: Task }) {
       setError(previous => previous?.followUpRequest !== undefined && found?.handoffs.some(item =>
         item.requestId === previous.followUpRequest && item.followUp?.state === 'created') ? undefined : previous)
       const next = Math.min(...(found?.handoffs ?? [])
-        .filter(item => item.state === 'pending' || item.followUp?.state === 'ready').map(item => item.expiresAt))
+        .filter(item => item.state === 'pending' || item.followUp?.state === 'ready'
+          || item.followUp?.state === 'created' && item.followUp.recipientStatus === 'waiting').map(item => item.expiresAt))
       if (Number.isFinite(next)) expiry = setTimeout(() => setRefresh(count => count + 1), Math.max(1, next - Date.now()))
     }, (failure: unknown) => {
       if (alive) setError({ message: failure instanceof Error ? failure.message : String(failure) })
@@ -84,6 +85,12 @@ export function TaskHandoffs({ task }: { task: Task }) {
           onClick={() => save(() => window.perkos.tasks.decideDeskHandoff(projectId, id, record.requestId, 'cancelled'))}>Revoke follow-up</button>
       </div>}
       {record.followUp?.state === 'created' && <p>Follow-up task {record.followUp.taskCode ?? record.followUp.taskId}</p>}
+      {record.recipientReceipt && <p>{record.to.agentName} {record.recipientReceipt.decision === 'acknowledged' ? 'acknowledged' : 'declined'}
+        {' this handoff · '}{new Date(record.recipientReceipt.at).toLocaleString()}</p>}
+      {record.followUp?.state === 'created' && record.followUp.recipientStatus && <div className="dialog-actions">
+        <span>{record.followUp.recipientStatus === 'waiting' ? 'Waiting for ' + record.to.agentName + ' to respond.' : 'Recipient response unavailable.'}</span>
+        <button type="button" className="ghost" onClick={() => setRefresh(count => count + 1)}>Refresh handoffs</button>
+      </div>}
       {record.followUp?.state === 'unavailable' && <p className="field-hint">Follow-up unavailable for this handoff.</p>}
       {record.state === 'pending' && <div className="dialog-actions">
         {DECISIONS.map(([decision, label]) => <button key={decision} type="button" className={decision === 'accepted' ? 'primary' : 'ghost'}

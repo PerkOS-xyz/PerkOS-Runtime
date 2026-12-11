@@ -208,6 +208,7 @@ export const journalEvents = {
   'task.done': ['mergedVia', 'createdAt', 'firstStartedAt', 'approvedAt', 'mergedAt', 'leadMs', 'workMs', 'reviewMs', 'waitedForPersonMs', 'runs', 'rounds'],
   'task.edited': ['files'],
   'task.finished': runtimeFields,
+  'task.handoff_response': ['followUpTaskId', 'decision'],
   'task.merge_finished': ['kind', 'files'],
   'task.merge_main_unavailable': [],
   'task.checkout_not_moved': ['from', 'to'],

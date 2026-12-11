@@ -35,9 +35,22 @@ export interface DeskHandoff extends Omit<DeskHandoffDraft, 'fromSeat' | 'toSeat
   decidedAt?: number
   decidedBy?: 'person'
   followUpRevokedAt?: number
+  recipientSession?: string
+  recipientReceipt?: DeskHandoffRecipientReceipt
 }
 
-type DeskHandoffFollowUp = { state: 'ready' | 'unavailable' } | { state: 'created'; taskId: string; taskCode?: string }
+export type DeskHandoffResponse = 'acknowledged' | 'declined'
+
+export type DeskHandoffAssignment = Pick<DeskHandoff, 'projectId' | 'taskId' | 'runId' | 'requestId' | 'brief' | 'acceptance' | 'expiresAt' | 'tokenBudget'> & {
+  kind: 'desk-handoff'; followUpTaskId: string
+}
+
+export type DeskHandoffRecipientReceipt = Pick<DeskHandoffAssignment, 'projectId' | 'taskId' | 'runId' | 'requestId' | 'followUpTaskId'> & {
+  agentId: string; decision: DeskHandoffResponse; at: number
+}
+
+type DeskHandoffFollowUp = { state: 'ready' | 'unavailable' }
+  | { state: 'created'; taskId: string; taskCode?: string; recipientStatus?: 'waiting' | 'unavailable' }
 
 export interface DeskHandoffView {
   attempt?: { runId: string; runNumber: number }

@@ -10,8 +10,13 @@ import { buildApi, type Call } from '../src/shared/client'
 import { answersOf, firstTaskSeat, startState, withLook, type DeskSetupOutcome } from '../src/shared/desk-wizard'
 import { readAction } from '../src/shared/sparky-actions'
 import type { Task } from '../src/shared/contract'
-import { type ApiHost, COMPUTER_ONLY, createApi, NOT_FROM_A_DEVICE, VIEW_CALLS } from '../src/main/api'
+import { type ApiHost, COMPUTER_ONLY, createApi, NOT_FROM_A_DEVICE, VIEW_CALLS, WORK_PERMISSION } from '../src/main/api'
 import { PERSON_APPROVED } from '../src/shared/review-exits'
+import { Coordinator as CoordinatorClient } from '../src/coordinator/client'
+import { callTool } from '../src/coordinator/tools'
+import { RemoteAccess } from '../src/main/remote'
+import * as runtimeSession from '../src/main/plugins/runtime-session'
+import { freePort } from './free-port'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { findCli } from '../src/main/core/cli'
@@ -32,7 +37,7 @@ import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import supportTriage from '../docs/desks/support-triage.json'
 import operationsRoutine from '../docs/desks/operations-routine.json'
 import { sharedData, testCheckout } from './shared-data'
-import type { DeskHandoff } from '../src/shared/desk-handoff'
+import type { DeskHandoff, DeskHandoffRecipientReceipt } from '../src/shared/desk-handoff'
 import { projectScope } from '../src/main/core/board'
 import { Usage } from '../src/main/core/usage'
 
@@ -516,6 +521,117 @@ describe('the desks this computer has', () => {
         expect(ctx.desks.handoffs?.view(project.id, task.id).handoffs[0]?.followUp).toMatchObject({ state: 'created', taskId: created.id })
       } finally { clock.mockRestore() }
       expect(ctx.projects.board(project.id)).toHaveLength(2)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('records only the assigned Task worker response through MCP and replays it after restart', async () => {
+    const dataDir = catalogueFolder()
+    let ctx = await core(dataDir)
+    await ctx.plugin(Usage, { dataDir })
+    const port = await freePort()
+    const remote = new RemoteAccess(ctx, { dataDir, webRoot: dataDir, port })
+    const client = new CoordinatorClient(port, join(dataDir, 'handoff-worker.json'))
+    const unrelated = new CoordinatorClient(port, join(dataDir, 'another-worker.json'))
+    let serving = true
+    try {
+      await remote.setReach('local')
+      await remote.enable()
+      await ctx.plugin(runtimeSession, { devices: () => remote.status().devices })
+      const { project, task, draft } = await handedWork(ctx, true)
+      await client.pair(remote.pairAgent('work', project.id).code, 'Recipient')
+      await unrelated.pair(remote.pairAgent('work', project.id).code, 'Other worker')
+      const session = remote.status().devices.find(device => device.name === 'Recipient')!.id
+      const agent = project.team!.find(seat => seat.seat === draft.toSeat)!.agentId
+      ctx.bots.update(agent, { runtime: 'session', model: session })
+      const handoffs = ctx.desks.handoffs!
+      const offered = handoffs.offer(project.id, task.id, draft)
+      const args = [project.id, task.id, draft.requestId] as const
+      await expect(client.call('work.handoffNext')).resolves.toBeNull()
+      handoffs.decide(...args, 'accepted')
+      await expect(client.call('work.handoffNext')).resolves.toBeNull()
+      const held = handoffs.createFollowUp(...args)
+      const input = { task: task.id, run_id: draft.runId, request_id: draft.requestId, follow_up_task: held.id, decision: 'acknowledged' }
+      const respond = () => callTool(client, 'work_handoff_respond', input)
+      const next = () => callTool(client, 'work_next', { include_handoffs: true, wait_seconds: 1 })
+      await expect(next()).resolves.toEqual({ kind: 'desk-handoff', projectId: project.id, taskId: task.id, followUpTaskId: held.id,
+        runId: draft.runId, requestId: draft.requestId, brief: draft.brief, acceptance: draft.acceptance,
+        tokenBudget: draft.tokenBudget, expiresAt: offered.expiresAt })
+      await expect(unrelated.call('work.handoffNext')).resolves.toBeNull()
+      await expect(callTool(unrelated, 'work_handoff_respond', input)).rejects.toThrow('unavailable to this worker')
+      await expect(callTool(client, 'work_handoff_respond', { ...input, run_id: 'older-attempt' })).rejects.toThrow('unavailable')
+      await expect(callTool(client, 'work_handoff_respond', { ...input, follow_up_task: 'another-task' })).rejects.toThrow('unavailable')
+
+      ctx.usage.record({ at: Date.now(), botId: agent, runtime: 'session', route: 'test', model: 'test', prompt: 46_000, output: 0 })
+      await expect(respond()).rejects.toThrow('token allowance changed')
+      ctx.bots.update(agent, { dailyTokens: 60_000 })
+      remote.setBuildTasks(session, false)
+      await vi.waitFor(async () => { await expect(respond()).rejects.toThrow(WORK_PERMISSION) })
+      remote.setBuildTasks(session, true)
+      await vi.waitFor(async () => { await expect(client.call('work.handoffNext')).resolves.toMatchObject({ kind: 'desk-handoff' }) })
+
+      const receipt = await respond() as DeskHandoffRecipientReceipt
+      expect(receipt).toMatchObject({ projectId: project.id, taskId: task.id, followUpTaskId: held.id, runId: draft.runId,
+        requestId: draft.requestId, agentId: agent, decision: 'acknowledged', at: expect.any(Number) })
+      await expect(respond()).resolves.toEqual(receipt)
+      await expect(callTool(client, 'work_handoff_respond', { ...input, decision: 'declined' })).rejects.toThrow('already has a recipient response')
+      expect(handoffs.view(project.id, task.id).handoffs[0]).toMatchObject({ state: 'accepted', decidedBy: 'person', recipientReceipt: receipt })
+      expect(ctx.projects.task(held.id)).toEqual(held)
+      expect(ctx.projects.task(task.id)).toEqual(task)
+      expect(ctx.projects.board(project.id)).toHaveLength(2)
+      expect((await ctx.log.query({ eventPrefix: 'task.handoff_response', taskId: task.id })).entries).toHaveLength(1)
+
+      client.close()
+      unrelated.close()
+      await remote.dispose()
+      serving = false
+      await ctx.fiber.dispose()
+      ctx = await core(dataDir)
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(offered.expiresAt + 1)
+      try {
+        expect(ctx.desks.handoffs?.respond(project.id, task.id, session, draft.runId, draft.requestId, held.id, 'acknowledged')).toEqual(receipt)
+        expect(ctx.desks.handoffs?.view(project.id, task.id).handoffs[0]?.recipientReceipt).toEqual(receipt)
+        expect(ctx.projects.task(held.id)?.dispatchState).toBe('held')
+      } finally { clock.mockRestore() }
+    } finally {
+      client.close()
+      unrelated.close()
+      if (serving) await remote.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('refuses new recipient decisions after expiry or a change of Desk permissions', async () => {
+    const ctx = await core()
+    const dir = ctx.db.dataDir
+    await ctx.plugin(Usage, { dataDir: dir })
+    try {
+      ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'session' }))
+      const { project, task, draft } = await handedWork(ctx)
+      const session = 'worker'
+      const agent = project.team!.find(seat => seat.seat === draft.toSeat)!.agentId
+      ctx.bots.update(agent, { runtime: 'session', model: session })
+      const handoffs = ctx.desks.handoffs!
+      const offer = (requestId: string) => {
+        const record = handoffs.offer(project.id, task.id, { ...draft, requestId })
+        handoffs.decide(project.id, task.id, requestId, 'accepted')
+        return { record, followUp: handoffs.createFollowUp(project.id, task.id, requestId) }
+      }
+      const decline = (assigned: ReturnType<typeof offer>) =>
+        handoffs.respond(project.id, task.id, session, draft.runId, assigned.record.requestId, assigned.followUp.id, 'declined')
+      const first = offer(draft.requestId)
+      expect(decline(first)).toMatchObject({ decision: 'declined', agentId: agent })
+      expect(ctx.projects.task(first.followUp.id)?.dispatchState).toBe('held')
+
+      const expired = offer('bf6d065b-0c53-4be4-994f-354aeddfc4d1')
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(expired.record.expiresAt)
+      try { expect(() => decline(expired)).toThrow('handoff expired') }
+      finally { clock.mockRestore() }
+
+      const changed = offer('71926917-34fb-49c7-8fe7-04beac7aa6fb')
+      ctx.projects.setAllowed(project.id, ['npm run check'])
+      expect(() => decline(changed)).toThrow('permissions')
+      expect(handoffs.nextForSession(project.id, session)).toBeNull()
+      expect(handoffs.view(project.id, task.id).handoffs.map(record => record.recipientReceipt?.decision)).toEqual(['declined', undefined, undefined])
     } finally { await ctx.fiber.dispose() }
   })
 
