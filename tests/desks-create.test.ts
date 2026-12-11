@@ -11,6 +11,8 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { findCli } from '../src/main/core/cli'
 import { Log } from '../src/main/core/log'
+import { SparkyDesk } from '../src/main/core/sparky-desk'
+import { sparkyOf } from '../src/shared/setup'
 import { Home } from '../src/main/core/home'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -159,6 +161,98 @@ describe('the desks this computer has', () => {
       await expect(ctx.desks.create(input)).rejects.toThrow('Setup was interrupted.')
       expect(ctx.projects.list()).toHaveLength(1)
     } finally { await ctx.fiber.dispose() }
+  })
+
+  it('creates a reviewed desk and held task only from its local Sparky confirmation', async () => {
+    const ctx = await core()
+    await ctx.plugin(Chats, { dataDir: ctx.db.dataDir })
+    await ctx.plugin(SparkyDesk, { dataDir: ctx.db.dataDir, headless: true })
+    const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+    const local = createApi(ctx, { ...host, local: true })
+    const paired = createApi(ctx, { ...host, local: false, scope: 'view' })
+    try {
+      const input = {
+        deskId: 'development', orgId: ctx.orgs.active(),
+        answers: answers(repository()),
+        firstTask: { requestId: '654c4766-1a73-47d2-9bb2-348c3b607891',
+          name: 'Improve booking', prompt: 'Guests can book.', acceptance: 'One valid booking is accepted.' },
+      }
+      expect(() => paired.handlers['home.stageDeskConfirmation']!(input)).toThrow()
+      await local.handlers['home.stageDeskConfirmation']!(input)
+      await local.handlers['home.stageDeskConfirmation']!(input)
+      const chat = sparkyOf(ctx.bots.list())!.id
+      const cards = ctx.sparkyDesk.chatHistory(chat, true).filter(message => message.card?.kind === 'proposal')
+      expect(cards).toHaveLength(1)
+      const confirmation = cards[0]!
+      expect(confirmation.card).toMatchObject({ kind: 'proposal', deskSetup: true, buttonOnly: true, available: true })
+      expect(confirmation.card?.kind === 'proposal' && confirmation.card.rows).toContainEqual(expect.objectContaining({
+        label: 'First task · Improve booking', details: expect.arrayContaining(['Acceptance criteria: One valid booking is accepted.']),
+      }))
+      expect(ctx.sparkyDesk.chatHistory(chat, false, true)).toEqual([])
+      expect(ctx.sparkyDesk.pendingProposals(false)).toEqual([])
+      expect(ctx.projects.list()).toEqual([])
+      expect(() => paired.handlers['home.decideProposal']!(confirmation.id, true, 'button')).toThrow()
+      await expect(local.handlers['home.decideProposal']!(confirmation.id, true, 'voice')).rejects.toThrow('proposal card')
+
+      // The actual prepared draft does not share references with the caller.
+      input.firstTask.prompt = 'Replace the objective after review.'
+      const post = ctx.chats.postOnce.bind(ctx.chats)
+      let missingReply = true
+      vi.spyOn(ctx.chats, 'postOnce').mockImplementation((...args) => {
+        if (missingReply && args[1].id === 'result-' + confirmation.id) {
+          missingReply = false
+          throw new Error('The chat reply could not be written.')
+        }
+        post(...args)
+      })
+      await expect(local.handlers['home.decideProposal']!(confirmation.id, true, 'button')).rejects.toThrow('The chat reply could not be written.')
+      expect(ctx.projects.list()).toHaveLength(1)
+      const complete = await local.handlers['home.decideProposal']!(confirmation.id, true, 'button') as { projectId: string; taskId: string }
+      expect(ctx.projects.list()).toHaveLength(1)
+      expect(ctx.projects.board(complete.projectId)).toMatchObject([{ id: complete.taskId, prompt: 'Guests can book.',
+        acceptance: 'One valid booking is accepted.', status: 'Backlog', dispatchState: 'held' }])
+      expect(ctx.sparkyDesk.chatHistory(chat, true).at(-1)?.content).toBe('Desk created. The first task is in Backlog.')
+      await expect(local.handlers['home.decideProposal']!(confirmation.id, true, 'button')).rejects.toThrow('new review')
+      expect(ctx.projects.list()).toHaveLength(1)
+    } finally {
+      paired.dispose()
+      local.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('refuses a desk confirmation whose assignment changed or whose review expired', async () => {
+    const ctx = await core()
+    await ctx.plugin(Chats, { dataDir: ctx.db.dataDir })
+    await ctx.plugin(SparkyDesk, { dataDir: ctx.db.dataDir, headless: true })
+    const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+    try {
+      const orgId = ctx.orgs.active()
+      const builder = ctx.bots.create({ name: 'Original builder', role: 'builder', orgId, runtime: 'fake', model: 'm', instructions: '' })
+      const input = {
+        deskId: 'development', orgId,
+        answers: answers(repository(), { seats: { builder: { agentId: builder.id } } }),
+        firstTask: { requestId: 'ff728a67-d8ff-4ada-9a48-4c2819937d0a',
+          name: 'Improve booking', prompt: 'Guests can book.', acceptance: 'One valid booking is accepted.' },
+      }
+      const chat = sparkyOf(ctx.bots.list())!.id
+      await api.handlers['home.stageDeskConfirmation']!(input)
+      const reviewed = ctx.sparkyDesk.chatHistory(chat, true).at(-1)!
+      ctx.bots.update(builder.id, { name: 'Renamed builder' })
+      await expect(api.handlers['home.decideProposal']!(reviewed.id, true, 'button')).rejects.toThrow('changed')
+      expect(ctx.projects.list()).toEqual([])
+      await api.handlers['home.stageDeskConfirmation']!(input)
+      const pending = ctx.sparkyDesk.chatHistory(chat, true).at(-1)!
+      const time = vi.spyOn(Date, 'now').mockReturnValue(pending.at + 11 * 60_000)
+      try {
+        expect(ctx.sparkyDesk.chatHistory(chat, true).at(-1)?.card).toMatchObject({ available: false })
+        await expect(api.handlers['home.decideProposal']!(pending.id, true, 'button')).rejects.toThrow('new review')
+      } finally { time.mockRestore() }
+      expect(ctx.projects.list()).toEqual([])
+    } finally {
+      api.dispose()
+      await ctx.fiber.dispose()
+    }
   })
 
   it('installs Support Triage in a plain folder for a person to review', async () => {

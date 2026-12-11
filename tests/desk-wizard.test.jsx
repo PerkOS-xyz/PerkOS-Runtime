@@ -453,6 +453,27 @@ describe('the wizard in the window', () => {
     expect(created).toHaveBeenCalledExactlyOnceWith({ id: 'p9' }, task)
   })
 
+  it('sends a first task reviewed with Sparky to chat without creating the project', async () => {
+    const staged = vi.fn()
+    const created = vi.fn()
+    const prepare = vi.fn(async () => {})
+    window.perkos.home = { stageDeskConfirmation: prepare }
+    await toTeam({ onCreated: created, onStageConfirmation: staged })
+    await click('Next'); await click('Next'); await read()
+    await act(async () => { container.querySelector('[aria-label="First task"] input[type="checkbox"]').click() })
+    await type('#desk-first-task-name', 'First task')
+    await type('#desk-first-task-acceptance', 'A valid booking is accepted.')
+    await click('Review with Sparky')
+    expect(create).not.toHaveBeenCalled()
+    expect(created).not.toHaveBeenCalled()
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      deskId: 'development', orgId: 'o1', firstTask: {
+        requestId: expect.any(String), name: 'First task', prompt: 'Guests can book a table.', acceptance: 'A valid booking is accepted.',
+      },
+    }))
+    expect(staged).toHaveBeenCalledOnce()
+  })
+
   it('shows a reviewer the desk proposes instructions for, and sends only what is shown', async () => {
     const told = { ...desk, seats: desk.seats.map(seat => (seat.id === 'reviewer' ? { ...seat, instructions: 'Read the whole diff before you answer.' } : seat)) }
     window.perkos.desks.get = async () => told

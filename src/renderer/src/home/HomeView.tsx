@@ -4,7 +4,7 @@ import { ArrowRight, BookOpen, MessageSquare, Network, PanelRightClose, PanelRig
 import { HomeDecisions, type HomeDecision } from './HomeDecisions'
 import type { Bot, ChatMessage, CoreEvent, GraphNode, HomeSummary, HomeWorkload, KnowledgeScope, Org, Profile, RuntimeStatus } from '../../../shared/contract'
 import { checkAnswers, type Desk, type DeskAnswers, type DeskCard, type DeskLook } from '../../../shared/desks'
-import { answersOf, reviewerSeated, seatCandidates, startState, withLook, type WizardState } from '../../../shared/desk-wizard'
+import { answersOf, reviewerSeated, seatCandidates, startState, withLook, type DeskSetupOutcome, type WizardState } from '../../../shared/desk-wizard'
 import type { LivePhase } from '../../../shared/live-talk'
 import { agoText } from '../../../shared/recap'
 import { actionLabel, readAction, withoutAction, type ProjectSeed, type SparkyAction } from '../../../shared/sparky-actions'
@@ -53,7 +53,7 @@ function homeAuthorLabel(message?: ChatMessage): string {
   return project === undefined ? SPARKY_ADMIN : `${SPARKY_PM} · ${project}`
 }
 
-export function HomeView({ profile, sparky, summary, approvalCount, approvalStatus, approvalItems, onOpenInbox, firstDay, bots, orgs, activeOrgId, runtimes, modelProblem, sparkyRecovery, updateNotice, mergeUpdateNotice, history, live, completed, notice, confirmedProjects, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk }: {
+export function HomeView({ profile, sparky, summary, approvalCount, approvalStatus, approvalItems, onOpenInbox, firstDay, bots, orgs, activeOrgId, runtimes, modelProblem, sparkyRecovery, updateNotice, mergeUpdateNotice, history, live, completed, notice, confirmedProjects, onModel, onOpenChat, onOpenProject, onOpenNeedsYou, onOpenProjectKnowledge, onOpenNodes, onPickNode, onSend, onNewProject, onNewAgent, onStartDesk, onOpenFirstDeskTask }: {
   profile: Profile
   sparky: Bot | undefined
   summary: HomeSummary | undefined
@@ -102,6 +102,7 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
   onNewAgent: () => void
   /** Start a project from a desk, with a name and a goal already talked through with Sparky. */
   onStartDesk: (deskId: string | undefined, seed: Omit<ProjectSeed, 'seats'>) => void
+  onOpenFirstDeskTask?: (outcome: DeskSetupOutcome) => void
 }) {
   // What Sparky may propose is read against what this computer really has.
   const [deskList, setDesks] = useState<DeskCard[]>()
@@ -183,6 +184,7 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
     setPendingDecision(id)
     setDecisionError(undefined)
     void window.perkos.home.decideProposal(id, accept, 'button')
+      .then(outcome => { if (outcome) onOpenFirstDeskTask?.(outcome) })
       .catch((error: unknown) => setDecisionError(error instanceof Error ? error.message : String(error)))
       .finally(() => { deciding.current = false; setPendingDecision(undefined) })
     return true

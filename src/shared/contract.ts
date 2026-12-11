@@ -2684,8 +2684,9 @@ export interface PerkosApi {
   home: {
     retrySparky(chatId: string, requestId: string): Promise<void>
     retryProject(proposalId: string, projectId: string): Promise<void>
+    stageDeskConfirmation(input: Parameters<PerkosApi['desks']['create']>[0]): Promise<void>
     send(text: string, spokenProposalId?: string): Promise<{ turnId: string }>
-    decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void>
+    decideProposal(proposalId: string, accept: boolean, via: 'button' | 'voice'): Promise<void | import('./desk-wizard').DeskSetupOutcome>
     summary(): Promise<HomeSummary>
     workload(projectId?: string): Promise<HomeWorkload>
   }
