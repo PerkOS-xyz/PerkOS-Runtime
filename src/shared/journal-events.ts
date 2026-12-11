@@ -219,6 +219,7 @@ export const journalEvents = {
   'task.needs_person': ['reasonKind', 'notice'],
   'task.person_decided': ['decision', 'waitedMs', 'by'],
   'task.note': ['noteId', 'text'],
+  'task.review_comment': ['noteId'],
   'task.note_delivered': ['noteId', 'via'],
   'task.outside_wait_done': ['label'],
   'task.pr_merged': ['pr', 'mergedAt', 'mergedBy'],

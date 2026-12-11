@@ -1,3 +1,4 @@
+import { COMMENT_ON_REVIEW, REVIEW_COMMENT_CHARS, REVIEW_COMMENT_LIMIT, reviewCommentRevision, type ReviewComment } from '../shared/review-comments'
 import { criterionEvidenceRevision, folderEvidenceFor, readReviewFeedbackAnchor, reviewFeedbackAnchorMatches, reviewFeedbackText, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../shared/review-feedback'
 import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
 import { sparkyChatId } from '../shared/chats'
@@ -70,7 +71,7 @@ import { SparkyDesk } from './core/sparky-desk'
 import { grantedTaskChat, guestGrant, linkCall, linkGrants, sharesScope, type LinkReachChange } from './link-permission'
 import { sparkyOf } from '../shared/setup'
 import { assignments, buildWaits, checkCycleClose, checkSetting, currentOpenCycle, type CheckedAction, type SettingCall } from './core/sparky-proposals'
-import { CHECKPOINT_SYNC, cleanVector, type MarkerSource } from './core/oplog'
+import { CHECKPOINT_SYNC, cleanVector, MAX_VALUE, type MarkerSource } from './core/oplog'
 import { checkpointOps, isSharedScope, lentBy, sharedOps } from './core/oplog-sync'
 import { ownComputerLink, ownedListeners } from './core/nodes'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
@@ -83,11 +84,11 @@ import type { WorkOrders } from './core/work-orders'
 import type { ApprovalInitiator } from './core/work'
 import type {} from './plugins/runtime-session'
 import { journalHandover } from './plugins/router/hand'
-import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
+import { AT_THE_WINDOW, type Asking, type Initiator, initiatorText, sayable } from '../shared/initiator'
 import { plainFolderReason, type RouterStatus } from '../shared/routing'
 import { AT_THE_COMPUTER } from './plugins/desks'
 import { isLinkedRequestId } from '../shared/linked-timeout'
-import { APPROVE_FOLDER_DELIVERY, folderDeliveryApprovalRevision, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewSendBackReceipt } from '../shared/review'
+import { APPROVE_FOLDER_DELIVERY, folderDeliveryApprovalRevision, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryLabel, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewNoteReceipt, type ReviewSendBackReceipt } from '../shared/review'
 import { isPrivacyLabel } from '../shared/knowledge-privacy'
 import { setKnowledgeScopePrivacy } from './core/knowledge-keys'
 
@@ -196,7 +197,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
  * Any future coordination method that approves or merges belongs in this list.
  */
 export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
-  'tasks.approve', APPROVE_FOLDER_DELIVERY, LINK_FOLDER_CRITERION_EVIDENCE, 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
+  'tasks.approve', APPROVE_FOLDER_DELIVERY, LINK_FOLDER_CRITERION_EVIDENCE, COMMENT_ON_REVIEW, 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
   'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy', FINISH_LINKED_REPLACEMENT,
 ])
 export const COORDINATOR_CANNOT_APPROVE = 'A coordinator cannot approve: the person approves.'
@@ -740,7 +741,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   // A linked person's Knowledge view gets only the effective labels on the rows its grant lets it read.
   const includeKnowledgePrivacy = (asked: unknown): boolean => asked === true && host.peer !== undefined && behind?.for.kind === 'person'
   // The caller's statement restricts a linked call. Only a grant stored here gives it approval authority.
-  const approvalBy = (method: 'tasks.approve' | typeof APPROVE_FOLDER_DELIVERY | typeof LINK_FOLDER_CRITERION_EVIDENCE | 'tasks.windowMergeDecision', args: unknown[]): ApprovalInitiator => {
+  const approvalBy = (method: 'tasks.approve' | typeof APPROVE_FOLDER_DELIVERY | typeof LINK_FOLDER_CRITERION_EVIDENCE | typeof COMMENT_ON_REVIEW | 'tasks.windowMergeDecision', args: unknown[]): ApprovalInitiator => {
     if (!desktopPeer || host.peer === undefined) return by
     const grant = linkGrants.get(ctx.root)?.(host.peer)
     return grant !== undefined && linkCall(ctx, grant, method, args).allowed ? { ...by, approvalGranted: true } : by
@@ -1152,6 +1153,13 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     return onOwner(taskId, PR_RETRY, [token], id => ctx.oplog.approveAtWindow(id, () =>
       ctx.work.retryPullRequest(id, token, approvalBy('tasks.approve', [id]))))
   }
+  const reviewNoteId = (kind: 'review-send-back' | 'review-comment', task: Task, revision: string, note: string, anchor?: ReviewFeedbackAnchor): string => {
+    const actor = host.peer !== undefined ? ['link', host.peer, behind?.for]
+      : host.local ? ['window', ctx.nodes.self().id]
+        : ['device', host.deviceId ?? by]
+    return kind + ':' + createHash('sha256')
+      .update(JSON.stringify([task.projectId, task.id, actor, revision, note, anchor])).digest('hex')
+  }
   const sendBack = (id: unknown, note: unknown, from: Initiator, requestId?: string, delivery?: SendBackDelivery, revision?: string,
     anchor?: ReviewFeedbackAnchor, receiptOnly = false) => {
     const taskId = text(id, 'task')
@@ -1189,13 +1197,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (revision === undefined) cancelReview(task)
     }
     return onOwner(taskId, method, args, async taskId => {
-      const actor = host.peer !== undefined ? ['link', host.peer, behind?.for]
-        : host.local ? ['window', ctx.nodes.self().id]
-          : ['device', host.deviceId ?? by]
       // The note and the decision are stored together. A lost response or a
       // restart can recover the receipt without repeating the task transition.
-      const noteId = revision === undefined ? undefined : 'review-send-back:' + createHash('sha256')
-        .update(JSON.stringify([task.projectId, taskId, actor, revision, feedback, anchor])).digest('hex')
+      const noteId = revision === undefined ? undefined : reviewNoteId('review-send-back', task, revision, feedback, anchor)
       const receipt = (current: Task | undefined): ReviewSendBackReceipt | undefined => {
         if (noteId === undefined || current?.projectId !== task.projectId) return undefined
         const note = current.notes?.find(note => note.id === noteId && note.kind === 'send-back' && note.reviewRevision === revision)
@@ -1984,6 +1988,68 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const anchor = readReviewFeedbackAnchor(value)
       if (anchor === undefined) throw new Error('Choose a file or acceptance criterion, or a diff line from this review.')
       return sendBack(id, note, startsBy(), undefined, undefined, text(revision, 'review revision'), anchor)
+    },
+    [COMMENT_ON_REVIEW]: (id, value, revisionValue, anchorValue, receiptOnly) => {
+      requireWindowApproval()
+      const taskId = text(id, 'task')
+      const message = text(value, 'comment').trim()
+      if (message === '' || message.length > REVIEW_COMMENT_CHARS) throw new Error('Write a comment up to 2,000 characters.')
+      const revision = text(revisionValue, 'review revision')
+      const anchor = readReviewFeedbackAnchor(anchorValue)
+      if ((anchorValue != null && anchor === undefined) || (anchor && anchor.kind !== 'criterion' && protectedPath(anchor.path))) {
+        throw new Error('Choose a review reference from this delivery.')
+      }
+      const task = ctx.projects.task(taskId)
+      if (task === undefined) throw new Error('That task no longer exists.')
+      const changed = 'This delivery changed. Open the current review before commenting.'
+      const isCurrent = (current: Task) => current.status === 'Review' && reviewCommentRevision(current) === revision
+      const querying = receiptOnly === true || (!ctx.projects.owns(task) && !isCurrent(task))
+      const args = [message, revision, anchor ?? null, querying]
+      return onOwner(taskId, COMMENT_ON_REVIEW, args, async currentId => {
+        const lookup = () => {
+          const current = ctx.projects.task(currentId)
+          if (current === undefined || current.projectId !== task.projectId || !ctx.projects.owns(current)) throw new Error(changed)
+          const from = approvalBy(COMMENT_ON_REVIEW, [currentId, ...args])
+          if (desktopPeer && from.approvalGranted !== true) throw new Error('This linked computer may not comment on this review.')
+          return { current, from }
+        }
+        const noteId = reviewNoteId('review-comment', task, revision, message, anchor)
+        const recorded = ({ id, at }: ReviewComment): ReviewNoteReceipt => ({ status: 'recorded', noteId: id, at })
+        const find = (current: Task) => current.reviewComments?.find(comment => comment.id === noteId && comment.revision === revision)
+        const requireCurrent = (current: Task) => {
+          if (!isCurrent(current) || (anchor !== undefined && !reviewFeedbackAnchorMatches(current, anchor))) throw new Error(changed)
+          if (anchor?.kind !== 'file') return undefined
+          const delivery = savedFolderDelivery(current)
+          const file = delivery?.files.find(item => item.path === anchor.path && item.sha256 === anchor.sha256 && item.stored)
+          if (delivery?.copiedOn !== ctx.nodes.self().id || file === undefined) throw new Error(changed)
+          return file
+        }
+        const initial = lookup().current
+        const saved = find(initial)
+        if (saved !== undefined) return recorded(saved)
+        if (querying) throw new Error(changed)
+        const file = requireCurrent(initial)
+        const valid = anchor?.kind === 'git-line' ? await gitReviewLineMatches(initial, anchor)
+          : anchor?.kind === 'file' && file !== undefined
+            ? await readDeliveryCopy({ dataDir: ctx.db.dataDir, taskId, runId: anchor.runId }, file).then(() => true, () => false) : true
+        const { current, from } = lookup()
+        const duplicate = find(current)
+        if (duplicate !== undefined) return recorded(duplicate)
+        const latestFile = requireCurrent(current)
+        if (!valid || (anchor?.kind === 'git-line' && initial.worktree !== current.worktree) || !isDeepStrictEqual(file, latestFile)) {
+          throw new Error('The owner could not verify this review reference.')
+        }
+        const delivery = reviewDeliveryLabel(current)
+        const comment: ReviewComment = { id: noteId, text: message, author: initiatorText(from), at: Date.now(), revision,
+          ...(anchor === undefined ? {} : { anchor }), ...(delivery === undefined ? {} : { delivery }) }
+        const comments = [...(current.reviewComments ?? []), comment]
+        if (comments.length > REVIEW_COMMENT_LIMIT || JSON.stringify(comments).length > MAX_VALUE) {
+          throw new Error('This task has reached its review comment limit.')
+        }
+        ctx.projects.record(currentId, { reviewComments: comments }, from)
+        ctx.get('log')?.write('info', 'task.review_comment', { taskId, projectId: current.projectId, by: from, data: { noteId } })
+        return recorded(comment)
+      })
     },
     [REVIEW_SEND_BACK_RECEIPT]: (id, note, revision, value) => {
       const anchor = readReviewFeedbackAnchor(value)

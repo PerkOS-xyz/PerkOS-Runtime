@@ -9,8 +9,8 @@ function previewText(bytes: Uint8Array): string | undefined {
   } catch { return undefined }
 }
 
-export function FolderDeliveryCopy({ taskId, runId, file, origin, onRequestChanges }: {
-  taskId: string; runId: string; file: FolderDeliveryFile; origin?: string; onRequestChanges?: () => void
+export function FolderDeliveryCopy({ taskId, runId, file, origin, onRequestChanges, onComment }: {
+  taskId: string; runId: string; file: FolderDeliveryFile; origin?: string; onRequestChanges?: () => void; onComment?: () => void
 }) {
   const [open, setOpen] = useState(false)
   const [copy, setCopy] = useState<{ text?: string; url: string }>()
@@ -45,6 +45,7 @@ export function FolderDeliveryCopy({ taskId, runId, file, origin, onRequestChang
       {copy.text !== undefined && <pre className="work-text">{copy.text}</pre>}
       <a href={copy.url} download={name}>Download saved copy of {name}</a>
       {onRequestChanges && <button type="button" className="ghost" onClick={onRequestChanges}>Request changes to {name}</button>}
+      {onComment && <button type="button" className="ghost" onClick={onComment}>Comment on {name}</button>}
     </>}
   </div>
 }

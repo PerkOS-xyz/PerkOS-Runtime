@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { reviewCommentRevision } from '../src/shared/review-comments'
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
@@ -420,6 +421,29 @@ it('binds a send-back to the selected criterion from the displayed delivery', as
   await act(async () => button('Send back to the agent').click())
   expect(window.perkos.tasks.sendBackReviewAnchor).toHaveBeenCalledExactlyOnceWith(current.id, 'Please fix this.', reviewDeliveryRevision(current),
     { kind: 'criterion', line: 3, text: 'Include tax' })
+})
+
+it('saves an anchored review comment without sending the work back or closing the view', async () => {
+  const task = { ...reviewTask, acceptance: 'Include tax', attempt: { runId: 'current', runNumber: 2 } }
+  const { node, onClose } = await mount(task)
+  window.perkos.tasks.commentOnReview = vi.fn(async () => ({ status: 'recorded', noteId: 'receipt', at: 100 }))
+  window.perkos.tasks.sendBackReview = vi.fn()
+  const button = text => [...node.querySelectorAll('button')].find(each => each.textContent === text)
+  await act(async () => button('Add review comment').click())
+  const note = node.querySelector('#review-note')
+  const choice = node.querySelector('.review-note select')
+  await act(async () => {
+    choice.value = '1'
+    choice.dispatchEvent(new Event('change', { bubbles: true }))
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'The total is legible.')
+    note.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => button('Save comment').click())
+  expect(window.perkos.tasks.commentOnReview).toHaveBeenCalledExactlyOnceWith(task.id, 'The total is legible.',
+    reviewCommentRevision(task), { kind: 'criterion', line: 1, text: 'Include tax' })
+  expect(node.querySelector('[aria-label="Review comments"]').textContent).toContain('Review comment saved.')
+  expect(window.perkos.tasks.sendBackReview).not.toHaveBeenCalled()
+  expect(onClose).not.toHaveBeenCalled()
 })
 
 it('targets a saved file only from its current attempt', async () => {

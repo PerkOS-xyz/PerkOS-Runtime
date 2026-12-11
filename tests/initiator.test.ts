@@ -1,3 +1,4 @@
+import { COMMENT_ON_REVIEW, reviewCommentRevision } from '../src/shared/review-comments'
 import { legacyComputer } from './link-fixture'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -815,6 +816,12 @@ it('verifies a Git diff line against the exact snapshot on its linked owner', as
 
     const refreshed = await open()
     expect(refreshed.patch).not.toBe(anchor.patch)
+    const comment = (reference: ReviewFeedbackAnchor) => call(windowHost, COMMENT_ON_REVIEW, task.id, 'The added line is clear.', reviewCommentRevision(seen), reference)
+    await expect(comment(anchor)).rejects.toThrow('could not verify this review reference')
+    const receipt = await comment(refreshed)
+    await expect(comment(refreshed)).resolves.toEqual(receipt)
+    expect(ctx.projects.task(task.id)?.reviewComments).toEqual([expect.objectContaining({ anchor: refreshed })])
+    expect(ctx.projects.task(task.id)?.notes).toBeUndefined()
     permission = { ...permission, may: ['see state'] }
     await expect(send(refreshed)).rejects.toThrow('This link may not send this review back')
     permission = { ...permission, may: ['see state', 'approve and merge'] }
@@ -913,6 +920,9 @@ it('records criterion evidence on the authorized owner and rejects stale deliver
     await expect(link({ ...artifact, path: '../outside.txt' })).rejects.toThrow('Choose an acceptance criterion')
     await expect(link(artifact, { ...criterion, text: 'Include tips' })).rejects.toThrow('This review changed')
     writeFileSync(join(folder, 'menu.txt'), 'Changed in the working folder')
+    await expect(call(windowHost, COMMENT_ON_REVIEW, task.id, 'The saved menu has tax.', reviewCommentRevision(seen), artifact))
+      .resolves.toMatchObject({ status: 'recorded' })
+    expect(ctx.projects.task(task.id)?.reviewComments).toEqual([expect.objectContaining({ anchor: artifact })])
     await expect(link()).resolves.toMatchObject({ status: 'Review', folderCriterionEvidence: [{
       runId, links: [{ line: 2, criterion: 'Include tax', path: 'menu.txt', sha256: artifact.sha256 }],
     }] })

@@ -1,3 +1,4 @@
+import { readReviewComments } from '../../shared/review-comments'
 import { readReviewFeedbackAnchor } from '../../shared/review-feedback'
 import { readTaskAttempt } from './attempt-journal'
 import { readProofMedia, readProofShot, validProofImage } from '../../shared/proof'
@@ -337,6 +338,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     }
     if (evidence.length) optional.folderCriterionEvidence = evidence
   }
+  const reviewComments = readReviewComments(fields.reviewComments)
+  if (reviewComments.length) optional.reviewComments = reviewComments
   const approval = fields.mergeApproval as Task['mergeApproval'] | undefined
   if (typeof approval?.at === 'number' && Number.isFinite(approval.at)) {
     optional.mergeApproval = { at: approval.at, attempt: readTaskAttempt(id, approval.attempt) }

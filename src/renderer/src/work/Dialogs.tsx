@@ -24,6 +24,7 @@ import { TaskChip } from './TaskChip'
 import { CodeView } from './CodeView'
 import { FolderDeliveryCopy } from './FolderDeliveryCopy'
 import { FolderCriterionEvidence } from './FolderCriterionEvidence'
+import { REVIEW_COMMENT_CHARS, reviewCommentRevision } from '../../../shared/review-comments'
 import { reviewCriteria, reviewFeedbackLabel, type GitLineAnchor, type ReviewFeedbackAnchor } from '../../../shared/review-feedback'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { useOnDevice } from '../remote/device'
@@ -218,9 +219,9 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
 }
 
 /** What the task's branch changed, read from the computer that has its working copy when asked. */
-export function TaskChanges({ taskId, working = false, editBlocked, conflictFiles, reviewRevision, onReviewLine }: {
+export function TaskChanges({ taskId, working = false, editBlocked, conflictFiles, reviewRevision, onReviewLine, onCommentLine }: {
   taskId: string; working?: boolean; editBlocked?: string; conflictFiles?: string[]
-  reviewRevision?: string; onReviewLine?: (anchor: GitLineAnchor) => void
+  reviewRevision?: string; onReviewLine?: (anchor: GitLineAnchor) => void; onCommentLine?: (anchor: GitLineAnchor) => void
 }) {
   const [allFiles, setAllFiles] = useState(false)
   const [diff, setDiff] = useState<TaskDiff | undefined>()
@@ -254,7 +255,7 @@ export function TaskChanges({ taskId, working = false, editBlocked, conflictFile
   const canOpen = file !== undefined && isCurrent && file.state !== 'deleted'
   const rows = useMemo(() => file ? diffRowLines(file.diff) : [], [file])
   const reviewPatch = version?.reviewPatch?.revision === reviewRevision ? version?.reviewPatch : undefined
-  const canReviewLine = reviewPatch !== undefined && onReviewLine !== undefined
+  const canReviewLine = reviewPatch !== undefined && (onReviewLine !== undefined || onCommentLine !== undefined)
   const row = lineChoice?.path === file?.path && lineChoice?.patch === reviewPatch?.id ? lineChoice?.row ?? '' : ''
   return <section className="task-changes" aria-label="Task changes">
     {!working && resolved.size > 0 && <section aria-label="Resolved after a conflict with main">
@@ -301,8 +302,10 @@ export function TaskChanges({ taskId, working = false, editBlocked, conflictFile
               <p className="field-hint">Click a diff line or enter its number to attach your feedback.</p>
               <label>Diff line <input type="number" min={1} max={rows.length} value={row} onChange={event =>
                 setLineChoice({ path: file.path, patch: reviewPatch.id, row: event.target.value })} /></label>
-              <button type="button" className="ghost" disabled={rows[Number(row) - 1] === undefined} onClick={() =>
-                onReviewLine({ kind: 'git-line', path: file.path, row: Number(row), patch: reviewPatch.id })}>Request changes on this line</button>
+              {onReviewLine && <button type="button" className="ghost" disabled={rows[Number(row) - 1] === undefined} onClick={() =>
+                onReviewLine({ kind: 'git-line', path: file.path, row: Number(row), patch: reviewPatch.id })}>Request changes on this line</button>}
+              {onCommentLine && <button type="button" className="ghost" disabled={rows[Number(row) - 1] === undefined} onClick={() =>
+                onCommentLine({ kind: 'git-line', path: file.path, row: Number(row), patch: reviewPatch.id })}>Comment on this line</button>}
             </>}
             {!canReviewLine && <p className="field-hint">{canOpen ? 'Click an added, unchanged or removed line to open the file at that line.'
               : file.state === 'deleted' && isCurrent ? 'This file was deleted, so there is no file to open. The full file can be read only as it is now in the task’s folder.'
@@ -421,11 +424,14 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const here = crews.find(crew => crew.local)
   const [note, setNote] = useState<{
     text: string; revision: string; label?: string; anchor?: ReviewFeedbackAnchor; criteria: ReturnType<typeof reviewCriteria>
+    mode: 'send-back' | 'comment'
   }>()
-  const openReviewNote = (delivery: Task, anchor?: ReviewFeedbackAnchor) => {
-    const revision = reviewDeliveryRevision(delivery)
+  const [commentSaved, setCommentSaved] = useState(false)
+  const openReviewNote = (delivery: Task, anchor?: ReviewFeedbackAnchor, mode: 'send-back' | 'comment' = 'send-back') => {
+    const revision = mode === 'comment' ? reviewCommentRevision(delivery) : reviewDeliveryRevision(delivery)
+    setCommentSaved(false)
     setNote(previous => ({
-      text: previous?.revision === revision ? previous.text : '', revision, label: reviewDeliveryLabel(delivery),
+      mode, text: previous?.revision === revision && previous.mode === mode ? previous.text : '', revision, label: reviewDeliveryLabel(delivery),
       criteria: reviewCriteria(delivery.acceptance), anchor,
     }))
   }
@@ -529,10 +535,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     setError(undefined)
     action.then(onClose, (failure: unknown) => setError(reason(failure)))
   }
-  const workflowAction = async (action: () => Promise<unknown>) => {
+  const workflowAction = async (action: () => Promise<unknown>, close = true) => {
     setWorkflowBusy(true)
     setError(undefined)
-    try { await action(); onClose() }
+    try { await action(); if (close) onClose() }
     catch (failure) { setError(reason(failure)) }
     finally { setWorkflowBusy(false) }
   }
@@ -674,6 +680,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {task !== undefined && offerReviewAgain && (
                 <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.reviewAgain(task.id))} title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>
               )}
+              {inReview && !onDevice && note === undefined && <button type="button" className="ghost" disabled={shipping} onClick={() => openReviewNote(task!, undefined, 'comment')}>Add review comment</button>}
               {inReview && note === undefined && <button type="button" className="ghost" disabled={shipping} onClick={() => openReviewNote(task!)}>Send back</button>}
               {merging !== undefined && note === undefined && <button type="button" className="ghost" onClick={() => openReviewNote(task!)}>Send back</button>}
               {task?.pr !== undefined && merging === undefined && (
@@ -791,7 +798,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                         {file.stored && <FolderDeliveryCopy taskId={task.id} runId={delivery.runId} file={file}
                           onRequestChanges={inReview && !shipping && task.attempt?.runId === delivery.runId ? () => openReviewNote(task, {
                             kind: 'file', runId: delivery.runId, attempt: delivery.attempt, path: file.path, sha256: file.sha256,
-                          }) : undefined} />}
+                          }) : undefined}
+                          onComment={inReview && !onDevice && !shipping && task.attempt?.runId === delivery.runId ? () => openReviewNote(task, {
+                            kind: 'file', runId: delivery.runId, attempt: delivery.attempt, path: file.path, sha256: file.sha256,
+                          }, 'comment') : undefined} />}
                       </li>)}
                     </ul>}
                     <FolderCriterionEvidence task={task} delivery={delivery} editable={inReview && !onDevice && !shipping} />
@@ -851,14 +861,27 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 </section>
               )}
 
+              {task !== undefined && ((task.reviewComments?.length ?? 0) > 0 || commentSaved) && <section aria-label="Review comments">
+                <h3>Review comments</h3>
+                {commentSaved && <p role="status">Review comment saved.</p>}
+                {task.reviewComments?.toReversed().map(comment => <div className="work-box" key={comment.id}>
+                  <div className="work-head" title={comment.author}>
+                    {comment.delivery ?? (comment.revision === reviewCommentRevision(task) ? 'Current delivery' : 'Previous delivery')}
+                    {' · '}{new Date(comment.at).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' })}
+                  </div>
+                  {comment.anchor && <p className="field-hint">{reviewFeedbackLabel(comment.anchor)}</p>}
+                  <pre className="work-text">{comment.text}</pre>
+                </div>)}
+              </section>}
+
               {(inReview || merging !== undefined) && task !== undefined && note !== undefined && (
                 <div className="field review-note">
-                  <label htmlFor="review-note">What should change?</label>
+                  <label htmlFor="review-note">{note.mode === 'comment' ? 'Review comment' : 'What should change?'}</label>
                   {note.label !== undefined && <p className="hint">{note.label}</p>}
                   {note.anchor !== undefined && note.anchor.kind !== 'criterion'
                     ? <p className="hint">{reviewFeedbackLabel(note.anchor)}</p> : note.criteria.length > 0 && (
                     <label>
-                      Apply feedback to
+                      {note.mode === 'comment' ? 'Attach comment to' : 'Apply feedback to'}
                       <select value={note.anchor?.kind === 'criterion' ? note.anchor.line : ''} onChange={event => setNote({
                         ...note, anchor: note.criteria.find(criterion => criterion.line === Number(event.target.value)),
                       })}>
@@ -867,12 +890,23 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                       </select>
                     </label>
                   )}
-                  <textarea id="review-note" autoFocus value={note.text} placeholder="Add prices, and make the descriptions shorter." onChange={event => setNote({ ...note, text: event.target.value })} />
+                  <textarea id="review-note" autoFocus value={note.text}
+                    maxLength={note.mode === 'comment' ? REVIEW_COMMENT_CHARS : undefined}
+                    placeholder={note.mode === 'send-back' ? 'Add prices, and make the descriptions shorter.' : undefined}
+                    onChange={event => setNote({ ...note, text: event.target.value })} />
                   <div className="review-actions">
-                    <button type="button" className="ghost" onClick={() => setNote(undefined)}>Cancel</button>
-                    <button type="button" className="primary" disabled={note.text.trim() === '' || workflowBusy} onClick={() => void workflowAction(() => note.anchor === undefined
-                      ? window.perkos.tasks.sendBackReview(task.id, note.text, note.revision)
-                      : window.perkos.tasks.sendBackReviewAnchor(task.id, note.text, note.revision, note.anchor))}>Send back to {agentName ?? 'the agent'}</button>
+                    <button type="button" className="ghost" disabled={workflowBusy} onClick={() => setNote(undefined)}>Cancel</button>
+                    {note.mode === 'comment'
+                      ? <button type="button" className="primary" disabled={note.text.trim() === '' || workflowBusy}
+                        onClick={() => void workflowAction(async () => {
+                          await window.perkos.tasks.commentOnReview(task.id, note.text, note.revision, note.anchor)
+                          setNote(undefined)
+                          setCommentSaved(true)
+                        }, false)}>Save comment</button>
+                      : <button type="button" className="primary" disabled={note.text.trim() === '' || workflowBusy}
+                        onClick={() => void workflowAction(() => note.anchor === undefined
+                          ? window.perkos.tasks.sendBackReview(task.id, note.text, note.revision)
+                          : window.perkos.tasks.sendBackReviewAnchor(task.id, note.text, note.revision, note.anchor))}>Send back to {agentName ?? 'the agent'}</button>}
                   </div>
                 </div>
               )}
@@ -889,6 +923,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {task !== undefined && supportDelivery === undefined && <TaskChanges key={task.id} taskId={task.id} conflictFiles={task.conflictFiles} working={run !== undefined || away !== undefined || task.status === 'In progress'}
                 reviewRevision={inReview ? reviewDeliveryRevision(task) : undefined}
                 onReviewLine={inReview && !shipping ? anchor => openReviewNote(task, anchor) : undefined}
+                onCommentLine={inReview && !onDevice && !shipping ? anchor => openReviewNote(task, anchor, 'comment') : undefined}
                 editBlocked={checkingFresh ? 'Wait for the fresh checks to finish.' : shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
                   : merging ? 'This task’s pull request is waiting to merge.'
                     : task.reviewAttempt ? 'This task is being reviewed.'

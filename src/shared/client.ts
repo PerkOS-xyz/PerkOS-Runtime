@@ -1,3 +1,4 @@
+import { COMMENT_ON_REVIEW } from './review-comments'
 import { SEND_BACK_REVIEW_ANCHOR } from './review-feedback'
 import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from './folder-delivery'
 import { APPROVE_FOLDER_DELIVERY } from './review'
@@ -222,6 +223,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       runFreshChecks: id => call('tasks.runFreshChecks', id),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
+      commentOnReview: (id, text, revision, anchor) => call(COMMENT_ON_REVIEW, id, text, revision, ...(anchor === undefined ? [] : [anchor])),
       sendBackReview: (id, note, revision) => call('tasks.sendBackReview', id, note, revision),
       sendBackReviewAnchor: (id, note, revision, anchor) => call(SEND_BACK_REVIEW_ANCHOR, id, note, revision, anchor),
       reviewAgain: id => call('tasks.reviewAgain', id),

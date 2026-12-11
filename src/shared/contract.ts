@@ -877,6 +877,8 @@ export interface Task {
   folderDeliveries?: import('./folder-delivery').FolderDelivery[]
   /** Acceptance evidence recorded by the reviewer against saved deliveries. */
   folderCriterionEvidence?: import('./folder-delivery').FolderDeliveryEvidence[]
+  /** Comments are tied to a delivery and are never instructions for the agent. */
+  reviewComments?: import('./review-comments').ReviewComment[]
   /** Why the last run stopped without a result. */
   error?: string
   /** Up to eight recent send-back notes; emptied once a rule is proposed or matched. */
@@ -2673,6 +2675,7 @@ export interface PerkosApi {
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string, requestId?: string): Promise<void | QueuedLinkedCall>
+    commentOnReview(id: string, text: string, revision: string, anchor?: import('./review-feedback').ReviewFeedbackAnchor): Promise<import('./review').ReviewNoteReceipt>
     sendBackReview(id: string, note: string, revision: string): Promise<import('./review').ReviewSendBackReceipt | void>
     sendBackReviewAnchor(id: string, note: string, revision: string, anchor: import('./review-feedback').ReviewFeedbackAnchor): Promise<import('./review').ReviewSendBackReceipt | void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */
