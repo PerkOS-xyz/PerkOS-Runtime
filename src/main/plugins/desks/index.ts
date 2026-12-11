@@ -16,7 +16,7 @@ import { modelName } from '../../../shared/model-choice'
 import { ACCESS_LABEL, runtimeAccess, runtimeAccessNotice } from '../../../shared/setup'
 import { hasUnseen } from '../../../shared/unseen'
 import { field } from '../../core/json'
-import { DESK_CONTEXT_PREFIX, OPERATIONS_FOLDER_REQUIRED, OPERATIONS_ROUTINE_DESK_ID, type Desk, type DeskActivationSummary, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, type DeskRelease, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
+import { DESK_CONTEXT_PREFIX, OPERATIONS_FOLDER_REQUIRED, OPERATIONS_ROUTINE_DESK_ID, THEME_STUDIO_DESK_ID, THEME_STUDIO_FOLDER_TOOLS_REQUIRED, type Desk, type DeskActivationSummary, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, type DeskRelease, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
 import { projectChatId } from '../../../shared/chats'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
@@ -485,13 +485,19 @@ export class Desks extends Service {
       const choice = firstSeat === undefined ? undefined : answers.seats[firstSeat.id]
       const existing = choice !== undefined && 'agentId' in choice ? this.ctx.bots.get(choice.agentId) : undefined
       const agent = choice !== undefined && 'create' in choice ? choice.create : existing
-      if (!agent || !firstSeat || existing?.role.trim().toLowerCase() === 'reviewer') {
+      const theme = desk.id === THEME_STUDIO_DESK_ID
+      const role = existing?.role.trim().toLowerCase()
+      if (!agent || !firstSeat || role === 'reviewer'
+        || (theme && existing !== undefined && (role !== 'builder' || existing.id === sparkyOf(bots)?.id))) {
         throw new Error('Choose a builder in the team step before confirming a first task.')
       }
       if (folder === undefined) throw new Error('Choose the working folder before confirming a first task.')
       const runtime = this.ctx.runtimes.get(agent.runtime)
       const notice = runtimeAccessNotice(agent.runtime, runtimeAccess(agent.runtime, runtime?.accessLevels), power['project.access'] ?? 'ask')
       if (notice !== undefined) throw new Error(notice)
+      if (theme && (runtime === undefined || (!runtime.worksInFolders && !this.ctx.get('engine')?.serves(runtime)))) {
+        throw new Error(THEME_STUDIO_FOLDER_TOOLS_REQUIRED)
+      }
     }
 
     return { desk, answers, folder, firstSeat }

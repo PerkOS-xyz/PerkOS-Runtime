@@ -12,6 +12,7 @@ import { readAction } from '../src/shared/sparky-actions'
 import type { Task } from '../src/shared/contract'
 import { type ApiHost, COMPUTER_ONLY, createApi, NOT_FROM_A_DEVICE, VIEW_CALLS, WORK_PERMISSION } from '../src/main/api'
 import { PERSON_APPROVED } from '../src/shared/review-exits'
+import { parseThemeTemplateFile } from '../src/shared/theme-template-file'
 import { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { callTool } from '../src/coordinator/tools'
 import { RemoteAccess } from '../src/main/remote'
@@ -1802,11 +1803,25 @@ describe('first-use recommendation from Sparky', () => {
       objective: 'Inspect and explain the booking behavior in the synthetic checkout.', criterion: 'Identify the rule and its source in the review result.' },
     { deskId: 'operations-routine', deskName: 'Operations Routine', reason: 'It investigates an anomaly, then drafts an escalation from accepted findings.',
       objective: 'Read case-input.txt and write a research memo for the short daily export.', criterion: 'Record the evidence, impact, unknown cause and next check.' },
+    { deskId: 'theme-studio', deskName: 'Theme Studio', reason: 'It makes a portable theme and checks contrast, previews and mark terms.',
+      objective: 'Make a neutral, dark portable theme for our operations Desk, without a logo.',
+      criterion: 'Deliver a version 2 .perkos-theme.json, board and chat previews, contrast results and the decision to leave the network header off.' },
   ])('recommends $deskName and accepts its first task with a new team', async ({ deskId, deskName, reason, objective, criterion }) => {
     const profile = catalogueFolder()
     const folder = deskId === 'development' ? testCheckout(profile) : plainFolder()
     const content = '# Booking behavior\nA valid booking has an available time and a guest name.\n'
     const operations = deskId === operationsRoutine.id
+    const theme = deskId === 'theme-studio'
+    const themeFiles = {
+      'studio.perkos-theme.json': JSON.stringify({
+        version: 2, name: 'Synthetic Studio', scheme: 'dark',
+        colors: { background: '#111', surface: '#222', text: '#fff', primary: '#369',
+          secondary: '#379', success: '#383', warning: '#970', danger: '#a33' },
+      }),
+      'board-preview.svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 90"><rect width="200" height="90" fill="#111"/><rect x="12" y="12" width="80" height="40" fill="#222"/><text x="18" y="35" fill="#fff">Review</text></svg>',
+      'chat-preview.svg': '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 200 90"><rect width="200" height="90" fill="#111"/><rect x="22" y="18" width="120" height="30" fill="#222"/><text x="27" y="39" fill="#fff">Theme ready</text></svg>',
+      'review.md': 'White text on the #222 surface has contrast 15.91:1. No marks used. Network header off.',
+    }
     if (operations) writeFileSync(join(folder, 'case-input.txt'), 'The daily export contained 12 of 20 rows.')
     if (deskId === 'development') {
       execFileSync('git', ['remote', 'remove', 'origin'], { cwd: folder })
@@ -1868,14 +1883,21 @@ describe('first-use recommendation from Sparky', () => {
           expect(readFileSync(join(request.workspace!.folder, 'case-input.txt'), 'utf8')).toContain('12 of 20 rows')
           writeFileSync(join(request.workspace!.folder, 'research.md'), '12 of 20 rows. Cause unknown. Compare the source export.')
         }
+        if (theme) {
+          expect(request.bot).toMatchObject({ name: 'Theme designer', role: 'builder', instructions: expect.stringContaining('one portable PerkOS theme template') })
+          for (const [file, data] of Object.entries(themeFiles)) writeFileSync(join(request.workspace!.folder, file), data)
+        }
         const summary = deskId === 'development' ? 'booking.md specifies an available time and a guest name.'
-          : operations ? 'The research memo is ready for review.' : 'The sample suggests a transient setup error. Low priority. Reproduce once before escalating.'
+          : operations ? 'The research memo is ready for review.'
+            : theme ? 'The portable theme, previews and contrast report are ready.' : 'The sample suggests a transient setup error. Low priority. Reproduce once before escalating.'
         yield { type: 'text', delta: summary }
       },
     }
     ctx.effect(() => ctx.runtimes.add(runtime))
     ctx.effect(() => ctx.runtimes.add({ ...fake, id: otherRuntime, accessLevels: ['full'],
       status: async () => ({ ...await fake.status(), id: otherRuntime, label: 'Full access only', accessLevels: ['full'] }) }))
+    if (theme) ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'ollama', accessLevels: ['ask'],
+      status: async () => ({ ...await fake.status(), id: 'ollama', label: 'Text-only fixture', accessLevels: ['ask'] }) }))
     ctx.bots.update(sparky.id, { runtime: permitted })
     try {
       await ctx.runtimes.refresh()
@@ -1900,9 +1922,14 @@ describe('first-use recommendation from Sparky', () => {
 
       const desk = await api.desks.get(picked.action.deskId)
       const orgId = ctx.orgs.active()
-      const available = ctx.runtimes.known().filter(item => item.id === permitted)
+      const available = ctx.runtimes.known().filter(item => item.id === permitted || theme && item.id === 'ollama')
       const setup = withLook(desk, startState(desk, ctx.bots.list(), available, orgId, picked.action.seed), await api.desks.look(folder), true)
       const seat = firstTaskSeat(desk)!
+      if (theme) {
+        expect(seat?.id).toBe('designer')
+        expect(setup.seats.reviewer).toMatchObject({ kind: 'new', runtime: 'ollama' })
+        setup.power.review = 'person'
+      }
       expect(setup.seats[seat.id]).toMatchObject({ kind: 'new', runtime: permitted })
       expect(ctx.bots.list()).toHaveLength(1)
       const answer = answersOf(desk, setup, true)
@@ -1935,6 +1962,20 @@ describe('first-use recommendation from Sparky', () => {
         expect(ctx.projects.list()).toEqual([])
       }
 
+      if (theme) {
+        await expect(api.home.stageDeskConfirmation({ ...input, answers: { ...answer, seats: {
+          ...answer.seats, designer: { create: { ...selected.create, runtime: 'ollama' } },
+        } } })).rejects.toThrow('Choose a runtime that can work in the Theme Studio folder.')
+        const other = ctx.bots.create({ name: 'Fixture analyst', role: 'analyst', runtime: permitted, model: '', instructions: '', orgId })
+        for (const agentId of [sparky.id, other.id]) {
+          await expect(api.home.stageDeskConfirmation({ ...input, answers: { ...answer, seats: {
+            ...answer.seats, designer: { agentId },
+          } } })).rejects.toThrow('Choose a builder')
+        }
+        expect(ctx.projects.list()).toEqual([])
+        expect(sentBuilds).toEqual([])
+      }
+
       await api.home.stageDeskConfirmation(input)
       const card = ctx.sparkyDesk.chatHistory(sparky.id, true).at(-1)!
       expect(card.card).toMatchObject({ kind: 'proposal', deskSetup: true, buttonOnly: true,
@@ -1956,9 +1997,13 @@ describe('first-use recommendation from Sparky', () => {
           { seat: 'investigate', agentId: task.agentId, role: 'builder' }, { seat: 'escalate', role: 'builder' },
         ] })
       }
+      if (theme) expect(project).toMatchObject({ review: 'person', team: [
+        { seat: 'designer', agentId: task.agentId, role: 'builder' }, { seat: 'reviewer', role: 'reviewer' },
+      ] })
       expect(ctx.bots.list().find(bot => bot.id === task.agentId)?.id).not.toBe(sparky.id)
       expect(sentBuilds).toEqual([])
       expect(() => paired.handlers['tasks.start']!(task.id)).toThrow()
+      if (theme) await api.tasks.update(task.id, { files: Object.keys(themeFiles) })
 
       await api.tasks.start(task.id)
       await vi.waitFor(() => {
@@ -1976,6 +2021,15 @@ describe('first-use recommendation from Sparky', () => {
         expect(readFileSync(join(folder, 'research.md'), 'utf8')).toContain('12 of 20 rows')
         expect(existsSync(join(folder, '.git'))).toBe(false)
         expect([delivery.branch, delivery.pr, delivery.mergeRequest]).toEqual([undefined, undefined, undefined])
+      } else if (theme) {
+        expect(delivery.folderDeliveries?.at(-1)).toMatchObject({
+          runId: delivery.attempt?.runId,
+          files: expect.arrayContaining(Object.entries(themeFiles).map(([path, data]) => expect.objectContaining({
+            path, sha256: createHash('sha256').update(data).digest('hex'),
+          }))),
+        })
+        await expect(parseThemeTemplateFile(readFileSync(join(folder, 'studio.perkos-theme.json'))))
+          .resolves.toMatchObject({ version: 2, name: 'Synthetic Studio' })
       } else {
         expect(delivery.supportDeliveries?.at(-1)?.summary).toContain('Low priority')
       }

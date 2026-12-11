@@ -4,7 +4,7 @@
  */
 import type { Bot, RuntimeStatus } from './contract'
 import type { Desk, DeskAnswers, DeskLook, DeskQuestion, DeskSeat, PowerAnswers, PowerTarget, SeatAnswer } from './desks'
-import { DESK_CONTEXT_PREFIX, OPERATIONS_FOLDER_REQUIRED, OPERATIONS_ROUTINE_DESK_ID } from './desks'
+import { DESK_CONTEXT_PREFIX, OPERATIONS_FOLDER_REQUIRED, OPERATIONS_ROUTINE_DESK_ID, THEME_STUDIO_DESK_ID, THEME_STUDIO_FOLDER_TOOLS_REQUIRED } from './desks'
 import { supportsReview } from './review'
 import { modelName } from './model-choice'
 import { ACCESS_LABEL, runtimeAccess, runtimeAccessNotice } from './setup'
@@ -216,9 +216,10 @@ export const DESK_FIRST_TASK_LIMITS = { name: 120, prompt: 8000, acceptance: 400
 /** First tasks go to the designated builder seat of a supported Desk. */
 export function firstTaskSeat(desk: Desk): DeskSeat | undefined {
   if (desk.columns !== undefined) return undefined
+  const theme = desk.id === THEME_STUDIO_DESK_ID
   const seatId = desk.id === 'development' ? 'builder' : desk.id === SUPPORT_TRIAGE_DESK_ID ? 'triage'
-    : desk.id === OPERATIONS_ROUTINE_DESK_ID ? 'investigate' : undefined
-  return desk.seats.find(seat => seat.id === seatId && seat.role.trim().toLowerCase() === 'builder')
+    : desk.id === OPERATIONS_ROUTINE_DESK_ID ? 'investigate' : theme ? 'designer' : undefined
+  return desk.seats.find(seat => seat.id === seatId && seat.role.trim().toLowerCase() === 'builder' && (!theme || seat.optional !== true))
 }
 
 export function firstTaskPreview(desk: Desk, state: WizardState, bots: readonly Bot[], runtimes: readonly RuntimeStatus[]): {
@@ -227,14 +228,18 @@ export function firstTaskPreview(desk: Desk, state: WizardState, bots: readonly 
   const seat = firstTaskSeat(desk)
   const choice = seat === undefined ? undefined : state.seats[seat.id]
   const agent = choice?.kind === 'new' ? choice : choice?.kind === 'agent' ? bots.find(bot => bot.id === choice.agentId) : undefined
-  if (!agent || !seat) return { lines: [], problem: 'Choose the builder in the team step.' }
+  const theme = desk.id === THEME_STUDIO_DESK_ID
+  if (!agent || !seat || (theme && 'role' in agent && (agent.role.trim().toLowerCase() !== 'builder' || agent.id === sparkyOf(bots)?.id))) {
+    return { lines: [], problem: 'Choose the builder in the team step.' }
+  }
   const runtime = runtimes.find(each => each.id === agent.runtime)
   const power = answersOf(desk, state, true).power
   const access = power['project.access'] ?? 'ask'
   const incompatible = runtimeAccessNotice(runtime?.label ?? agent.runtime, runtimeAccess(agent.runtime, runtime?.accessLevels), access)
   const allowed = power['project.allow']
   const problem = state.look === undefined ? 'Choose the working folder first.'
-    : desk.id === OPERATIONS_ROUTINE_DESK_ID && state.look.repo ? OPERATIONS_FOLDER_REQUIRED : incompatible
+    : desk.id === OPERATIONS_ROUTINE_DESK_ID && state.look.repo ? OPERATIONS_FOLDER_REQUIRED
+      : incompatible ?? (theme && runtime !== undefined && runtime.tools !== true ? THEME_STUDIO_FOLDER_TOOLS_REQUIRED : undefined)
   return {
     lines: [
       { label: 'Builder', value: agent.name.trim() + ' · ' + seat.name },
