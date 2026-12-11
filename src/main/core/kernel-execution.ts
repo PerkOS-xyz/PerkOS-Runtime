@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { checkServerIdentity } from 'node:tls'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { WebSocket } from 'ws'
-import type { KernelAdmissionView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelExecutionView, KernelProjectTarget, KernelRunView } from '../../shared/kernel-execution'
+import type { KernelAdmissionView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudReservationStatus, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelExecutionView, KernelProjectTarget, KernelRunView } from '../../shared/kernel-execution'
 import { projectScope } from './board'
 import { field } from './json'
 import { reserveKernelCloudTransfer } from './kernel-cloud-reservation'
@@ -135,6 +135,29 @@ function post(profile: Profile, body: object): Promise<unknown> {
   })
 }
 
+function reservationJournal(file: string): unknown {
+  try { return readJson(file, undefined) }
+  // Silent: parser errors can disclose file contents. The operator can restore the local record.
+  catch { throw new Error('The Cloud reservation record is unreadable.') }
+}
+
+function checkedReservation(journal: unknown, intentKey: string, binding: string):
+  KernelCloudReservationReceipt | { state: 'request-started' } {
+  if (field(journal, 'binding') !== binding || field(journal, 'intentKey') !== intentKey) {
+    throw new Error('This Cloud reservation has a different binding. Recover it using the original enrolled authorities.')
+  }
+  const state = field(journal, 'state')
+  if (state === 'request-started') return { state }
+  const receiptId = field(journal, 'receiptId')
+  const sourceReceiptId = field(journal, 'sourceReceiptId')
+  const recordedAt = field(journal, 'recordedAt')
+  if (state === 'pending-import' && id(receiptId) && id(sourceReceiptId)
+    && typeof recordedAt === 'string' && Number.isFinite(Date.parse(recordedAt))) {
+    return { state, intentKey, receiptId, sourceReceiptId, recordedAt }
+  }
+  throw new Error('The Cloud reservation record is invalid. Recover it before trying again.')
+}
+
 export class KernelExecution extends Service {
   static readonly inject = ['projects']
   private readonly profile: Profile | undefined
@@ -215,7 +238,22 @@ export class KernelExecution extends Service {
   previewCloudTransfer(projectId: string): KernelCloudTransferPreview {
     const profile = this.require(projectId)
     // Re-read the binding so the operator can revoke it during a confirmation.
-    return this.cloudTransferPreview(profile, profileAt(this.bindingFile))
+    const binding = profileAt(this.bindingFile)
+    const preview = this.cloudTransferPreview(profile, binding)
+    const reservation = this.reservationStatus(preview, binding)
+    return reservation ? { ...preview, reservation } : preview
+  }
+
+  private reservationStatus(preview: KernelCloudTransferPreview, profile: Profile | undefined): KernelCloudReservationStatus | undefined {
+    try {
+      const saved = reservationJournal(join(this.reservationDirectory, preview.key + '.json'))
+      if (saved === undefined) return
+      if (!preview.receipt || !profile?.cloudTransferTarget || !this.cloudReservation) return { state: 'needs-recovery' }
+      const { binding } = this.prepareReservation(preview, profile, this.cloudReservation)
+      return checkedReservation(saved, preview.key, binding)
+    } catch { // Silent: Preserve the preview and ask the operator to restore a matching reservation record.
+      return { state: 'needs-recovery' }
+    }
   }
 
   private cloudTransferPreview(profile: Profile, binding: Profile | undefined): KernelCloudTransferPreview {
@@ -294,19 +332,10 @@ export class KernelExecution extends Service {
     if (!connector) throw new Error('Cloud transfer requires an enrolled reservation connector.')
     const { preview, plan, binding } = this.reservationPlan(projectId, expectedRevision, connector)
     const file = join(this.reservationDirectory, preview.key + '.json')
-    const journal = readJson(file, undefined)
-    if (journal !== undefined && (field(journal, 'binding') !== binding || field(journal, 'intentKey') !== preview.key)) {
-      throw new Error('This Cloud reservation has a different binding. Recover it using the original enrolled authorities.')
-    }
-    const receiptId = field(journal, 'receiptId')
-    const sourceReceiptId = field(journal, 'sourceReceiptId')
-    const recordedAt = field(journal, 'recordedAt')
-    if (field(journal, 'state') === 'pending-import' && id(receiptId) && id(sourceReceiptId)
-      && typeof recordedAt === 'string' && Number.isFinite(Date.parse(recordedAt))) {
-      return { state: 'pending-import' as const, intentKey: preview.key, receiptId, sourceReceiptId, recordedAt }
-    }
-    if (journal !== undefined && field(journal, 'state') !== 'request-started') {
-      throw new Error('The Cloud reservation record is invalid. Recover it before trying again.')
+    const journal = reservationJournal(file)
+    if (journal !== undefined) {
+      const existing = checkedReservation(journal, preview.key, binding)
+      if (existing.state === 'pending-import') return existing
     }
     const active = this.reservations.get(preview.key)
     if (active) return active
@@ -339,6 +368,11 @@ export class KernelExecution extends Service {
     if (preview.revision !== expectedRevision) throw new Error(cloudPreviewChanged)
     if (!preview.receipt) throw new Error('Record the Cloud transfer intent before reserving a destination.')
     if (!profile?.cloudTransferTarget) throw new Error(cloudPreviewChanged)
+    return { preview, ...this.prepareReservation(preview, profile, connector) }
+  }
+
+  private prepareReservation(preview: KernelCloudTransferPreview, profile: Profile, connector: CloudReservationConnector) {
+    if (!profile.cloudTransferTarget) throw new Error(cloudPreviewChanged)
     const destination = { ...connector.destination, origin: new URL(connector.destination.origin).origin }
     if (destination.origin !== connector.destination.origin || !destination.origin.startsWith('https://') ||
       destination.origin === profile.origin || preview.account.chain !== 'evm' || !/^0x[a-f0-9]{40}$/.test(preview.account.wallet)) {
@@ -355,7 +389,7 @@ export class KernelExecution extends Service {
       accountId: preview.account.wallet, principalId: profile.principalId,
     }
     const binding = digest([preview.key, destination.origin, new X509Certificate(destination.certificate).fingerprint256])
-    return { preview, plan, binding }
+    return { plan, binding }
   }
 
   start(projectId: string, taskId: string, taskRevision: number): Promise<KernelAdmissionView> {

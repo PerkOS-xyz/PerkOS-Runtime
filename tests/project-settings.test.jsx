@@ -97,8 +97,39 @@ it('reserves Cloud only from an enrolled Workspace and displays the pending impo
   expect(container.textContent).not.toContain('Import pending')
   await click('Reserve Cloud destination')
   expect(reserveCloudTransfer.mock.calls).toEqual([['p', 'current'], ['p', 'current']])
-  expect(container.textContent).toContain('Cloud destination reserved. Import pending. Receipt cloud-receipt')
+  expect(container.textContent).toContain('Cloud destination reserved. Import pending in the last receipt. Receipt cloud-receipt')
   expect(buttons('Reserve Cloud destination')).toHaveLength(0)
+})
+
+it('recovers an uncertain Cloud reservation and restores the last receipt when refreshing', async () => {
+  const view = async () => ({ available: true, cloudTransferPreview: true, cloudTransferReservation: true, admissions: [], runs: [] })
+  const recordedAt = '2026-12-10T12:00:00.000Z'
+  const receipt = { intentKey: 'cloud-intent', state: 'recorded-locally', recordedAt }
+  const preview = { metadata: {}, projectName: 'Support', account: { chain: 'evm', wallet: 'fixture' },
+    key: receipt.intentKey, revision: 'current', receipt }
+  const confirmed = { state: 'pending-import', intentKey: receipt.intentKey, receiptId: 'cloud-receipt', sourceReceiptId: 'source', recordedAt }
+  const previewCloudTransfer = vi.fn().mockResolvedValueOnce(preview)
+    .mockResolvedValueOnce({ ...preview, reservation: { state: 'request-started' } })
+    .mockResolvedValueOnce({ ...preview, reservation: confirmed })
+    .mockResolvedValue({ ...preview, reservation: { state: 'needs-recovery' } })
+  const reserveCloudTransfer = vi.fn().mockRejectedValueOnce(new Error('The destination did not confirm.'))
+    .mockResolvedValueOnce(confirmed)
+  window.perkos.kernelExecution = { view, previewCloudTransfer, reserveCloudTransfer }
+  await render()
+  await click('Preview Cloud transfer')
+  await click('Reserve Cloud destination')
+  expect(container.textContent).toContain('The source may already be closed to new work.')
+  expect(buttons('Reserve Cloud destination')).toHaveLength(0)
+  expect(reserveCloudTransfer).toHaveBeenCalledTimes(1)
+  await click('Recover Cloud reservation')
+  await click('Refresh Cloud preview')
+  expect(container.textContent).toContain('Import pending in the last receipt. Receipt cloud-receipt')
+  expect(buttons('Recover Cloud reservation')).toHaveLength(0)
+  await click('Refresh Cloud preview')
+  expect(container.textContent).toContain('Restore the enrolled connection and matching reservation record')
+  expect(container.textContent).not.toContain('cloud-receipt')
+  expect(buttons('Reserve Cloud destination')).toHaveLength(0)
+  expect(reserveCloudTransfer.mock.calls).toEqual([['p', 'current'], ['p', 'current']])
 })
 
 it('discloses file and note access under the Full access selection', async () => {

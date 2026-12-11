@@ -15,6 +15,7 @@ export interface KernelCloudTransferPreview {
   key: string
   revision: string
   receipt?: KernelCloudTransferReceipt
+  reservation?: KernelCloudReservationStatus
 }
 
 export interface KernelCloudTransferReceipt {
@@ -38,6 +39,8 @@ export interface KernelCloudReservationReceipt {
   sourceReceiptId: string
   recordedAt: string
 }
+
+export type KernelCloudReservationStatus = KernelCloudReservationReceipt | { state: 'request-started' | 'needs-recovery' }
 
 /** The desktop receives only the identifiers needed to follow a Kernel execution. */
 export interface KernelRunView {
