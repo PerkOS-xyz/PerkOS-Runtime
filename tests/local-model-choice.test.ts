@@ -383,6 +383,7 @@ describe('what the screen is told about this computer and its models', () => {
     ])
     expect(model(seen, LARGE.id)).toEqual({
       id: LARGE.id, label: 'Qwen3-Coder 30B A3B', section: 'regular', source: LARGE.source, tested: true, sizeGb: LARGE.bytes / GB, thinks: false, usesGb: 20.9,
+      quantization: 'Q4_K_M',
       // The rule's own numbers: the file plus 3 GB of memory, and the file plus 2 GB of disk.
       needMemoryGb: LARGE.bytes / GB + 3, needDiskGb: LARGE.bytes / GB + 2, haveGb: 0,
       onDisk: false, inUse: false, recommended: true, fitsMemory: true, fitsDisk: true,
@@ -578,13 +579,14 @@ const value = flag => args[args.indexOf(flag) + 1]
 if (value('-m').includes('never')) setInterval(() => {}, 1000)
 else http.createServer((request, response) => {
   if (request.url === '/health') response.end('{"status":"ok"}')
-  else response.end(JSON.stringify({ alias: value('--alias'), file: value('-m'), key: value('--api-key') }))
+  else response.end(JSON.stringify({ alias: value('--alias'), file: value('-m'), authorized: request.headers.authorization === 'Bearer ' + value('--api-key') }))
 }).listen(Number(value('--port')), '127.0.0.1')
 `
 
 describe.skipIf(process.platform === 'win32')('the engine, one model at a time', () => {
-  const who = async (baseURL: string): Promise<{ alias: string; file: string; key: string } | undefined> =>
-    fetch(baseURL.replace(/\/v1$/, '/who')).then(async answer => answer.json() as Promise<{ alias: string; file: string; key: string }>).catch(() => undefined)
+  const who = async ({ baseURL, apiKey }: { baseURL: string; apiKey: string }) =>
+    fetch(baseURL + '/models', { headers: { authorization: 'Bearer ' + apiKey } })
+      .then(async answer => answer.json()).catch(() => undefined)
 
   it('starts the model it is told to, and makes room before starting another', async () => {
     putEngine(FAKE_SERVER)
@@ -598,17 +600,20 @@ describe.skipIf(process.platform === 'win32')('the engine, one model at a time',
 
       const small = await engine.start(SMALL)
       expect(small.model.id).toBe(SMALL.id)
-      expect(await who(small.baseURL)).toMatchObject({ alias: SMALL.id, file: modelFile(SMALL), key: small.apiKey })
+      expect(await who(small)).toMatchObject({ alias: SMALL.id, file: modelFile(SMALL), authorized: true })
       // Asked again for the same one: the same server, not a new start.
       expect(await engine.start(SMALL)).toBe(small)
+      const slot = engine.reserve(small)
+      await expect(engine.start(MIDDLE)).rejects.toThrow('different local model is in use')
+      slot.release()
 
       const middle = await engine.start(MIDDLE)
       expect(engine.running()).toBe(middle)
-      expect(await who(middle.baseURL)).toMatchObject({ alias: MIDDLE.id, file: modelFile(MIDDLE) })
+      expect(await who(middle)).toMatchObject({ alias: MIDDLE.id, file: modelFile(MIDDLE) })
       expect(middle.apiKey).not.toBe(small.apiKey)
       // The first one is gone: one model in memory, not two.
-      for (let tries = 0; tries < 40 && (await who(small.baseURL)) !== undefined; tries++) await new Promise(resolve => setTimeout(resolve, 50))
-      expect(await who(small.baseURL)).toBeUndefined()
+      for (let tries = 0; tries < 40 && (await who(small)) !== undefined; tries++) await new Promise(resolve => setTimeout(resolve, 50))
+      expect(await who(small)).toBeUndefined()
 
       // The one that runs cannot be deleted from under itself; the other can.
       expect(() => engine.remove(MIDDLE)).toThrow('GPT-OSS 20B is running. Stop it before deleting it.')
@@ -633,9 +638,9 @@ describe.skipIf(process.platform === 'win32')('the engine, one model at a time',
       expect(second.model.id).toBe(MIDDLE.id)
       expect(third).toBe(second)
       expect(engine.running()).toBe(second)
-      for (let tries = 0; tries < 40 && (await who(first.baseURL)) !== undefined; tries++) await new Promise(resolve => setTimeout(resolve, 50))
-      expect(await who(first.baseURL)).toBeUndefined()
-      expect(await who(second.baseURL)).toMatchObject({ alias: MIDDLE.id })
+      for (let tries = 0; tries < 40 && (await who(first)) !== undefined; tries++) await new Promise(resolve => setTimeout(resolve, 50))
+      expect(await who(first)).toBeUndefined()
+      expect(await who(second)).toMatchObject({ alias: MIDDLE.id })
     } finally {
       await engine.close()
     }

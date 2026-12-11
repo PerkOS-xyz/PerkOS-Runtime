@@ -1,0 +1,570 @@
+import { createHash, randomUUID, X509Certificate } from 'node:crypto'
+import { Agent, request } from 'node:https'
+import { join } from 'node:path'
+import { checkServerIdentity } from 'node:tls'
+import { isDeepStrictEqual } from 'node:util'
+import { type Context, Service } from '@deepseek-ai/cordis'
+import { WebSocket } from 'ws'
+import type { KernelAdmissionView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudReservationStatus, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelExecutionView, KernelProjectTarget, KernelRunView } from '../../shared/kernel-execution'
+import { projectScope } from './board'
+import { field } from './json'
+import { reserveKernelCloudTransfer } from './kernel-cloud-reservation'
+import { readJson, writeJson } from './store'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context { kernelExecution: KernelExecution }
+}
+
+const version = 'perkos.execution/v1alpha1'
+const maxFrame = 256 * 1024
+const cloudPreviewChanged = 'The Cloud preview changed. Open it again before confirming.'
+const states = ['queued', 'running', 'waiting', 'cancelling', 'reconciling', 'interrupted', 'succeeded', 'failed', 'cancelled'] as const
+const terminal: ReadonlySet<KernelRunView['state']> = new Set(['succeeded', 'failed', 'cancelled', 'interrupted'])
+const id = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(value)
+const revision = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+const cursor = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 512
+const digest = (parts: readonly unknown[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex')
+
+interface CloudTransferTarget extends KernelProjectTarget {
+  account: KernelCloudTransferPreview['account']
+}
+type ReservationRequest = Parameters<typeof reserveKernelCloudTransfer>[0]
+type ReservationPlan = Omit<ReservationRequest, 'grant'>
+interface CloudReservationConnector {
+  destination: ReservationPlan['destination']
+  requestGrant(plan: Pick<ReservationPlan, 'intent' | 'accountId' | 'principalId'> &
+    { sourceOrigin: string; destinationOrigin: string }, signal: AbortSignal): Promise<ReservationRequest['grant']>
+}
+type ReservationConfirmation = (details: KernelCloudReservationConfirmation) => Promise<boolean>
+
+type ActiveReservation = {
+  projectId: string
+  revision: string
+  approval: { controller: AbortController; awaiting: boolean }
+  run: Promise<KernelCloudReservationReceipt | null>
+}
+
+interface Profile extends KernelProjectTarget {
+  runtimeProjectId: string; runtimeOrgId: string; principalId: string; configurationRef: string
+  origin: string; certificate: string; token: string; fingerprint: string
+  cloudTransferTarget?: CloudTransferTarget
+}
+interface Run extends KernelRunView {
+  cursor: string | null
+  streamId?: string
+  sequence?: string
+}
+interface Journal {
+  admissions: Record<string, KernelAdmissionView>
+  runs: Record<string, Run>
+}
+
+function targetFrom(value: unknown): KernelProjectTarget | undefined {
+  const scope = field(value, 'scope')
+  const authority = field(value, 'authority')
+  const organizationId = field(scope, 'organizationId')
+  const projectId = field(scope, 'projectId')
+  const authorityId = field(authority, 'authorityId')
+  const authorityEpoch = field(authority, 'authorityEpoch')
+  if (id(organizationId) && id(projectId) && id(authorityId) && revision(authorityEpoch)) {
+    return { scope: { organizationId, projectId }, authority: { authorityId, authorityEpoch } }
+  }
+}
+
+function cloudTransferTargetFrom(value: unknown): CloudTransferTarget | undefined {
+  const target = targetFrom(value)
+  const account = field(value, 'account')
+  const chain = field(account, 'chain')
+  const wallet = field(account, 'wallet')
+  if (target && (chain === 'evm' || chain === 'solana' || chain === 'stellar') && id(wallet)) {
+    return { ...target, account: { chain, wallet: chain === 'evm' ? wallet.toLowerCase() : wallet } }
+  }
+}
+
+function profileAt(file: string): Profile | undefined {
+  const value = readJson(file, null)
+  if (value === null) return
+  const record = value as Record<string, unknown>
+  const { runtimeProjectId, runtimeOrgId, principalId, configurationRef, certificate, token } = record
+  const target = targetFrom(record)
+  if (!id(runtimeProjectId) || !id(runtimeOrgId) || !id(principalId) || !id(configurationRef) || !target
+    || typeof certificate !== 'string' || typeof token !== 'string' || !/^[!-~]{1,4096}$/.test(token)
+    || typeof record.origin !== 'string') throw new Error('The local Kernel binding is invalid.')
+  const origin = new URL(record.origin)
+  if (origin.protocol !== 'https:' || !['127.0.0.1', '[::1]'].includes(origin.hostname) || origin.pathname !== '/'
+    || origin.username || origin.password || origin.search || origin.hash) throw new Error('The local Kernel origin is invalid.')
+  return { runtimeProjectId, runtimeOrgId, principalId, configurationRef, origin: origin.origin, certificate, token,
+    fingerprint: new X509Certificate(certificate).fingerprint256, ...target,
+    cloudTransferTarget: cloudTransferTargetFrom(record.cloudTransferPreview) }
+}
+
+export function localCloudReservationBinding(dataDir: string, enrollment: {
+  accountId: string; principalId: string; sourceOrigin: string; source: KernelProjectTarget; destination: KernelProjectTarget
+}, project?: { id: string; orgId: string }): string | undefined {
+  const profile = profileAt(join(dataDir, 'kernel-execution.json'))
+  const destination = profile?.cloudTransferTarget
+  if (profile && destination && destination.account.chain === 'evm' && destination.account.wallet === enrollment.accountId
+    && (project === undefined || (profile.runtimeProjectId === project.id && profile.runtimeOrgId === project.orgId))
+    && profile.principalId === enrollment.principalId && profile.origin === enrollment.sourceOrigin
+    && isDeepStrictEqual({ scope: profile.scope, authority: profile.authority }, enrollment.source)
+    && isDeepStrictEqual({ scope: destination.scope, authority: destination.authority }, enrollment.destination)) {
+    return digest([profile])
+  }
+}
+
+function matchesTarget(value: unknown, profile: Profile): boolean {
+  const scope = field(value, 'scope')
+  const authority = field(value, 'authority')
+  return field(scope, 'organizationId') === profile.scope.organizationId && field(scope, 'projectId') === profile.scope.projectId
+    && field(authority, 'authorityId') === profile.authority.authorityId && field(authority, 'authorityEpoch') === profile.authority.authorityEpoch
+}
+
+function tls(profile: Profile) {
+  return {
+    ca: profile.certificate,
+    minVersion: 'TLSv1.3' as const,
+    checkServerIdentity: (host: string, certificate: Parameters<typeof checkServerIdentity>[1]) =>
+      checkServerIdentity(host, certificate) ?? (certificate.fingerprint256 === profile.fingerprint ? undefined
+        : new Error('Kernel certificate does not match its binding.')),
+  }
+}
+
+function post(profile: Profile, body: object): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const outgoing = request(new URL('/v1alpha1/runs.start', profile.origin), {
+      ...tls(profile), method: 'POST', signal: AbortSignal.timeout(8_000),
+      headers: { authorization: 'Bearer ' + profile.token, 'content-type': 'application/json' },
+    }, response => {
+      if (response.statusCode !== 200) {
+        response.resume()
+        reject(new Error('Kernel did not return an admission receipt.'))
+        return
+      }
+      void (async () => {
+        const chunks: Buffer[] = []
+        let size = 0
+        for await (const chunk of response) {
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          size += bytes.length
+          if (size > maxFrame) throw new Error('Kernel reply exceeded the limit.')
+          chunks.push(bytes)
+        }
+        return JSON.parse(Buffer.concat(chunks, size).toString('utf8')) as unknown
+      })().then(resolve, reject)
+    })
+    outgoing.once('error', reject)
+    outgoing.end(JSON.stringify(body))
+  })
+}
+
+function reservationJournal(file: string): unknown {
+  try { return readJson(file, undefined) }
+  // Silent: parser errors can disclose file contents. The operator can restore the local record.
+  catch { throw new Error('The Cloud reservation record is unreadable.') }
+}
+
+function checkedReservation(journal: unknown, intentKey: string, binding: string):
+  KernelCloudReservationReceipt | { state: 'request-started' } {
+  if (field(journal, 'binding') !== binding || field(journal, 'intentKey') !== intentKey) {
+    throw new Error('This Cloud reservation has a different binding. Recover it using the original enrolled authorities.')
+  }
+  const state = field(journal, 'state')
+  if (state === 'request-started') return { state }
+  const receiptId = field(journal, 'receiptId')
+  const sourceReceiptId = field(journal, 'sourceReceiptId')
+  const recordedAt = field(journal, 'recordedAt')
+  if (state === 'pending-import' && id(receiptId) && id(sourceReceiptId)
+    && typeof recordedAt === 'string' && Number.isFinite(Date.parse(recordedAt))) {
+    return { state, intentKey, receiptId, sourceReceiptId, recordedAt }
+  }
+  throw new Error('The Cloud reservation record is invalid. Recover it before trying again.')
+}
+
+export class KernelExecution extends Service {
+  static readonly inject = ['projects']
+  private readonly profile: Profile | undefined
+  private readonly file: string
+  private readonly bindingFile: string
+  private readonly cloudReceipts: string
+  private readonly cloudReservation?: CloudReservationConnector
+  private readonly reservationDirectory: string
+  private readonly reservationAbort = new AbortController()
+  private readonly reservations = new Map<string, ActiveReservation>()
+  private readonly cloudConfirmations = new Map<string, Promise<KernelCloudTransferReceipt | null>>()
+  private readonly active = new Map<string, { socket?: WebSocket; retry?: ReturnType<typeof setTimeout> }>()
+  private readonly starts = new Map<string, Promise<KernelAdmissionView>>()
+  private journal: Journal
+  private stopped = false
+
+  constructor(ctx: Context, { dataDir, cloudReservation }: { dataDir: string; cloudReservation?: CloudReservationConnector }) {
+    super(ctx, 'kernelExecution')
+    this.bindingFile = join(dataDir, 'kernel-execution.json')
+    this.cloudReceipts = join(dataDir, 'kernel-cloud-transfer-intents')
+    this.reservationDirectory = join(dataDir, 'kernel-cloud-reservations')
+    this.cloudReservation = cloudReservation
+    try { this.profile = profileAt(this.bindingFile) }
+    catch { this.profile = undefined }
+    const profile = this.profile
+    const binding = profile && digest([profile.runtimeProjectId, profile.runtimeOrgId, profile.scope, profile.authority,
+      profile.principalId, profile.configurationRef, profile.origin, profile.fingerprint])
+    this.file = join(dataDir, 'kernel-executions', (binding ?? 'disabled') + '.json')
+    const empty = { admissions: {}, runs: {} }
+    try {
+      const saved = readJson(this.file, empty) as Journal
+      if (!saved?.admissions || !saved.runs) throw new Error('Invalid Kernel journal')
+      this.journal = saved
+    } catch {
+      // Preserve unreadable admission records for recovery and avoid issuing new requests.
+      this.profile = undefined
+      this.journal = empty
+    }
+    ctx.effect(() => () => {
+      this.stopped = true
+      this.reservationAbort.abort()
+      for (const { socket, retry } of this.active.values()) {
+        clearTimeout(retry)
+        socket?.terminate()
+      }
+    })
+    if (profile && this.enabled(profile.runtimeProjectId)) {
+      for (const run of Object.values(this.journal.runs)) if (!terminal.has(run.state) && run.problem !== 'access' && run.problem !== 'cursor') this.watch(profile, run.runId)
+    }
+  }
+
+  private enabled(projectId: string): Profile | undefined {
+    const profile = this.profile
+    return profile?.runtimeProjectId === projectId && this.ctx.projects.projectMadeHere(projectId)
+      && this.ctx.projects.project(projectId)?.orgId === profile.runtimeOrgId ? profile : undefined
+  }
+
+  private require(projectId: string): Profile {
+    const profile = this.enabled(projectId)
+    if (!profile) throw new Error('Set up a local Kernel binding for this project.')
+    return profile
+  }
+
+  private save(journal: Journal): void {
+    writeJson(this.file, journal)
+    this.journal = journal
+  }
+
+  view(projectId: string): KernelExecutionView {
+    const profile = this.enabled(projectId)
+    if (!profile) return { available: false, admissions: [], runs: [] }
+    const runs = Object.values(this.journal.runs).map(({ runId, attemptId, state, problem }) => ({ runId, attemptId, state, problem }))
+    return { available: true, runs, admissions: Object.values(this.journal.admissions),
+      ...(profile.cloudTransferTarget ? { cloudTransferPreview: true,
+        ...(this.cloudReservation ? { cloudTransferReservation: true } : {}) } : {}) }
+  }
+
+  previewCloudTransfer(projectId: string): KernelCloudTransferPreview {
+    const profile = this.require(projectId)
+    // Re-read the binding so the operator can revoke it during a confirmation.
+    const binding = profileAt(this.bindingFile)
+    const preview = this.cloudTransferPreview(profile, binding)
+    const reservation = this.reservationStatus(preview, binding)
+    const active = this.reservations.get(preview.key)
+    const approvalPending = active?.revision === preview.revision &&
+      active.approval.awaiting && !active.approval.controller.signal.aborted
+    return { ...preview, ...(reservation && { reservation }), ...(approvalPending && { approvalPending: true }) }
+  }
+
+  private reservationStatus(preview: KernelCloudTransferPreview, profile: Profile | undefined): KernelCloudReservationStatus | undefined {
+    try {
+      const saved = reservationJournal(join(this.reservationDirectory, preview.key + '.json'))
+      if (saved === undefined) return
+      if (!preview.receipt || !profile?.cloudTransferTarget || !this.cloudReservation) return { state: 'needs-recovery' }
+      const { binding } = this.prepareReservation(preview, profile, this.cloudReservation)
+      return checkedReservation(saved, preview.key, binding)
+    } catch { // Silent: Preserve the preview and ask the operator to restore a matching reservation record.
+      return { state: 'needs-recovery' }
+    }
+  }
+
+  private cloudTransferPreview(profile: Profile, binding: Profile | undefined): KernelCloudTransferPreview {
+    const projectId = profile.runtimeProjectId
+    const project = this.ctx.projects.project(projectId)
+    if (!project || this.ctx.projects.isLocalOnly(projectId)) throw new Error('This project stays on this computer.')
+    const destination = binding?.cloudTransferTarget
+    if (!destination || binding.runtimeProjectId !== projectId || binding.runtimeOrgId !== profile.runtimeOrgId) {
+      throw new Error('Set up a Cloud preview destination for this project.')
+    }
+    const signedIn = this.ctx.get('account')?.get()
+    const wallet = signedIn?.chain === 'evm' ? signedIn.wallet.toLowerCase() : signedIn?.wallet
+    const account = destination.account
+    if (!signedIn || signedIn.chain !== account.chain || wallet !== account.wallet) {
+      throw new Error('Sign in with the PerkOS account configured for this Cloud preview.')
+    }
+    const privacy = this.ctx.get('knowledge')?.syncPolicy(projectScope(projectId))
+    if (!privacy || privacy.orgId !== project.orgId || (privacy.scopeLabel ?? 'open') !== 'open') {
+      throw new Error('This Cloud preview requires an Open project scope.')
+    }
+    const metadata: KernelCloudTransferPreview['metadata'] = {
+      intent: 'transfer-project',
+      source: { organizationId: project.orgId, projectId },
+      scope: destination.scope,
+      authority: destination.authority,
+    }
+    const key = digest(['cloud-transfer-intent-v1', account, metadata,
+      binding.scope, binding.authority, binding.principalId, binding.origin, binding.fingerprint])
+    const receipt = this.cloudTransferReceipt(key)
+    return { account, projectName: project.name, metadata, key, revision: digest([key, signedIn.signedInAt, project.name]),
+      ...(receipt && { receipt }) }
+  }
+
+  private cloudTransferReceipt(key: string): KernelCloudTransferReceipt | undefined {
+    const saved = readJson(join(this.cloudReceipts, key + '.json'), undefined)
+    if (saved === undefined) return
+    const recordedAt = field(saved, 'recordedAt')
+    if (field(saved, 'intentKey') !== key || field(saved, 'state') !== 'recorded-locally'
+      || typeof recordedAt !== 'string' || !Number.isFinite(Date.parse(recordedAt))) {
+      throw new Error('The local Cloud transfer receipt is invalid.')
+    }
+    return { intentKey: key, state: 'recorded-locally', recordedAt }
+  }
+
+  async confirmCloudTransferPreview(projectId: string, expectedRevision: string,
+    confirm: (preview: KernelCloudTransferPreview) => Promise<boolean>): Promise<KernelCloudTransferReceipt | null> {
+    const preview = this.previewCloudTransfer(projectId)
+    if (preview.revision !== expectedRevision) throw new Error(cloudPreviewChanged)
+    if (preview.receipt) return preview.receipt
+    const pending = this.cloudConfirmations.get(expectedRevision)
+    if (pending) return pending
+    const recording = this.recordCloudTransferIntent(projectId, preview, confirm)
+      .finally(() => { this.cloudConfirmations.delete(expectedRevision) })
+    this.cloudConfirmations.set(expectedRevision, recording)
+    return recording
+  }
+
+  private async recordCloudTransferIntent(projectId: string, preview: KernelCloudTransferPreview,
+    confirm: (preview: KernelCloudTransferPreview) => Promise<boolean>): Promise<KernelCloudTransferReceipt | null> {
+    if (!await confirm(preview) || this.stopped) return null
+    const current = this.previewCloudTransfer(projectId)
+    if (current.revision !== preview.revision) throw new Error(cloudPreviewChanged)
+    if (current.receipt) return current.receipt
+    // The key binds the intent to its account and authorities without storing the preview or its contents.
+    const receipt: KernelCloudTransferReceipt = {
+      intentKey: current.key, state: 'recorded-locally', recordedAt: new Date().toISOString(),
+    }
+    writeJson(join(this.cloudReceipts, current.key + '.json'), receipt)
+    return receipt
+  }
+
+  /** Separately authorizes a reservation that can close the source to new work. */
+  async reserveCloudTransfer(projectId: string, expectedRevision: string,
+    confirm: ReservationConfirmation): Promise<KernelCloudReservationReceipt | null> {
+    const connector = this.cloudReservation
+    if (!connector) throw new Error('Cloud transfer requires an enrolled reservation connector.')
+    const { preview, plan, binding } = this.reservationPlan(projectId, expectedRevision, connector)
+    const file = join(this.reservationDirectory, preview.key + '.json')
+    const journal = reservationJournal(file)
+    if (journal !== undefined) {
+      const existing = checkedReservation(journal, preview.key, binding)
+      if (existing.state === 'pending-import') return existing
+    }
+    const active = this.reservations.get(preview.key)
+    if (active) return active.run
+    const approval = { controller: new AbortController(), awaiting: true }
+    const run = (async () => {
+      const shutdown = this.reservationAbort.signal
+      const signal = AbortSignal.any([shutdown, approval.controller.signal])
+      const { intent, accountId, principalId, source, destination } = plan
+      let grant: ReservationRequest['grant']
+      const check = () => {
+        signal.throwIfAborted()
+        if (this.reservationPlan(projectId, expectedRevision, connector).binding !== binding) throw new Error(cloudPreviewChanged)
+      }
+      try {
+        if (signal.aborted || !await confirm({ account: { ...preview.account }, projectName: preview.projectName,
+          intent: structuredClone(intent), sourceOrigin: source.origin, destinationOrigin: destination.origin }) || signal.aborted) return null
+        check()
+        grant = await connector.requestGrant({ intent: structuredClone(intent), accountId, principalId,
+          sourceOrigin: source.origin, destinationOrigin: destination.origin }, signal)
+        check()
+      } catch (error) {
+        if (approval.controller.signal.aborted) return null
+        throw error
+      }
+      // Finish the cancellable approval before Kernel can fence the source.
+      approval.awaiting = false
+      writeJson(file, { state: 'request-started', intentKey: preview.key, binding })
+      const result = await reserveKernelCloudTransfer({ ...plan, grant }, shutdown)
+      writeJson(file, { ...result, binding })
+      return result
+    })().finally(() => this.reservations.delete(preview.key))
+    this.reservations.set(preview.key, { projectId, revision: expectedRevision, approval, run })
+    return run
+  }
+
+  cancelCloudTransferApproval(projectId: string, revision: string): boolean {
+    for (const active of this.reservations.values()) {
+      const { controller, awaiting } = active.approval
+      if (active.projectId !== projectId || active.revision !== revision || !awaiting || controller.signal.aborted) continue
+      controller.abort()
+      return true
+    }
+    return false
+  }
+
+  private reservationPlan(projectId: string, expectedRevision: string, connector: CloudReservationConnector) {
+    const enabled = this.require(projectId)
+    const profile = profileAt(this.bindingFile)
+    const preview = this.cloudTransferPreview(enabled, profile)
+    if (preview.revision !== expectedRevision) throw new Error(cloudPreviewChanged)
+    if (!preview.receipt) throw new Error('Record the Cloud transfer intent before reserving a destination.')
+    if (!profile?.cloudTransferTarget) throw new Error(cloudPreviewChanged)
+    return { preview, ...this.prepareReservation(preview, profile, connector) }
+  }
+
+  private prepareReservation(preview: KernelCloudTransferPreview, profile: Profile, connector: CloudReservationConnector) {
+    if (!profile.cloudTransferTarget) throw new Error(cloudPreviewChanged)
+    const destination = { ...connector.destination, origin: new URL(connector.destination.origin).origin }
+    if (destination.origin !== connector.destination.origin || !destination.origin.startsWith('https://') ||
+      destination.origin === profile.origin || preview.account.chain !== 'evm' || !/^0x[a-f0-9]{40}$/.test(preview.account.wallet)) {
+      throw new Error('The enrolled Cloud reservation connector is invalid.')
+    }
+    const { scope, authority } = profile.cloudTransferTarget
+    if (scope.organizationId !== profile.scope.organizationId || scope.projectId !== profile.scope.projectId ||
+      (authority.authorityId === profile.authority.authorityId && authority.authorityEpoch === profile.authority.authorityEpoch)) {
+      throw new Error('The Cloud reservation must transfer the same project to a different authority.')
+    }
+    const plan: ReservationPlan = {
+      intent: { intentKey: preview.key, source: { scope: profile.scope, authority: profile.authority }, destination: { scope, authority } },
+      source: { origin: profile.origin, certificate: profile.certificate }, destination,
+      accountId: preview.account.wallet, principalId: profile.principalId,
+    }
+    const binding = digest([preview.key, destination.origin, new X509Certificate(destination.certificate).fingerprint256])
+    return { plan, binding }
+  }
+
+  start(projectId: string, taskId: string, taskRevision: number): Promise<KernelAdmissionView> {
+    const profile = this.require(projectId)
+    if (!id(taskId) || !revision(taskRevision)) throw new Error('Enter a Kernel task ID and its current revision.')
+    const key = digest([profile.scope, profile.authority, profile.principalId, profile.configurationRef, taskId, taskRevision])
+    const running = this.starts.get(key)
+    if (running) return running
+    const before = this.journal.admissions[key] ?? { taskId, taskRevision, state: 'pending' }
+    if (before.state !== 'pending') return Promise.resolve(before)
+    this.save({ ...this.journal, admissions: { ...this.journal.admissions, [key]: before } })
+    const result = this.admit(profile, key, before).finally(() => { this.starts.delete(key) })
+    this.starts.set(key, result)
+    return result
+  }
+
+  private async admit(profile: Profile, key: string, before: KernelAdmissionView): Promise<KernelAdmissionView> {
+    const requestId = randomUUID()
+    let response: unknown
+    try {
+      response = await post(profile, { apiVersion: version, requestId, clientRequestId: key, command: 'runs.start',
+        scope: profile.scope, authority: profile.authority, params: { taskId: before.taskId, expectedTaskRevision: before.taskRevision,
+          configurationRef: profile.configurationRef, inputRefs: [], retryOfRunId: null, retryPolicy: { mode: 'manual', maxAttempts: 1 } } })
+    } catch { return before }
+    const receipt = field(response, 'receipt')
+    if (field(response, 'apiVersion') !== version || field(response, 'requestId') !== requestId || !matchesTarget(receipt, profile)
+      || field(receipt, 'kind') !== 'ExecutionCommandReceipt' || field(receipt, 'command') !== 'runs.start'
+      || field(receipt, 'clientRequestId') !== key || field(receipt, 'actorPrincipalId') !== profile.principalId) return before
+    const status = field(receipt, 'status')
+    let settled: KernelAdmissionView
+    let run: Run | undefined
+    if (status === 'rejected') settled = { ...before, state: 'rejected' }
+    else {
+      const resources = field(receipt, 'resources')
+      const after = field(receipt, 'eventCursor')
+      if (status !== 'committed' || !Array.isArray(resources) || !cursor(after)
+        || !resources.some(item => field(item, 'kind') === 'Task' && field(item, 'id') === before.taskId)) return before
+      const runId = field(resources.find(item => field(item, 'kind') === 'Run'), 'id')
+      const attemptId = field(resources.find(item => field(item, 'kind') === 'Attempt'), 'id')
+      if (!id(runId) || !id(attemptId)) return before
+      settled = { ...before, state: 'committed', runId }
+      run = Object.hasOwn(this.journal.runs, runId) ? this.journal.runs[runId]! : { runId, attemptId, state: 'queued', cursor: after }
+    }
+    this.save({ admissions: { ...this.journal.admissions, [key]: settled },
+      runs: run === undefined ? this.journal.runs : { ...this.journal.runs, [run.runId]: run } })
+    if (run) this.watch(profile, run.runId)
+    return settled
+  }
+
+  follow(projectId: string, runId: string, replay = false): void {
+    const profile = this.require(projectId)
+    if (!id(runId)) throw new Error('Enter a Kernel run ID.')
+    const current = Object.hasOwn(this.journal.runs, runId) ? this.journal.runs[runId]! : { runId, cursor: null }
+    const next = replay && current.problem === 'cursor' ? { runId, cursor: null } : { ...current, problem: undefined }
+    this.save({ ...this.journal, runs: { ...this.journal.runs, [runId]: next } })
+    this.watch(profile, runId)
+  }
+
+  private updateRun(run: Run): void {
+    this.save({ ...this.journal, runs: { ...this.journal.runs, [run.runId]: run } })
+  }
+
+  private watch(profile: Profile, runId: string): void {
+    if (this.stopped || this.active.has(runId) || terminal.has(this.journal.runs[runId]?.state)) return
+    const run = this.journal.runs[runId]!
+    const endpoint = new URL('/v1alpha1/events', profile.origin)
+    endpoint.protocol = 'wss:'
+    const socket = new WebSocket(endpoint, { agent: new Agent(tls(profile)), maxPayload: maxFrame, handshakeTimeout: 8_000 })
+    this.active.set(runId, { socket })
+    const subscriptionTimeout = setTimeout(() => socket.terminate(), 8_000).unref()
+    const requestId = randomUUID()
+    let streamId: string | undefined
+    socket.on('open', () => socket.send(JSON.stringify({ apiVersion: version, type: 'subscribe', requestId,
+      scope: profile.scope, authority: profile.authority, token: profile.token, afterCursor: run.cursor })))
+    socket.on('error', () => socket.terminate())
+    socket.on('message', (data, binary) => {
+      try {
+        if (!this.enabled(profile.runtimeProjectId)) { socket.close(); return }
+        if (binary) throw new Error('Invalid Kernel frame')
+        const message: unknown = JSON.parse(data.toString())
+        const code = field(field(message, 'error'), 'code')
+        const type = field(message, 'type')
+        const current = this.journal.runs[runId]!
+        if (field(message, 'kind') === 'ExecutionProtocolError' && field(message, 'requestId') === requestId) {
+          const problem = code === 'CURSOR_EXPIRED' || code === 'AUTHORITY_EPOCH_STALE' ? 'cursor'
+            : code === 'UNAUTHENTICATED' || code === 'FORBIDDEN' ? 'access' : 'connection'
+          this.updateRun({ ...current, problem })
+          socket.close()
+          return
+        }
+        if (streamId === undefined && type === 'subscribed' && field(message, 'apiVersion') === version
+          && field(message, 'requestId') === requestId && field(message, 'cursor') === run.cursor) {
+          const value = field(message, 'streamId')
+          if (!id(value) || (current.streamId !== undefined && current.streamId !== value)) throw new Error('Unexpected Kernel stream')
+          streamId = value
+          clearTimeout(subscriptionTimeout)
+          if (current.problem) this.updateRun({ ...current, problem: undefined })
+          return
+        }
+        const event = field(message, 'event')
+        const after = field(event, 'cursor')
+        const sequence = field(event, 'sequence')
+        if (type !== 'event' || streamId === undefined || field(event, 'streamId') !== streamId || !matchesTarget(event, profile)
+          || field(event, 'apiVersion') !== version || !cursor(after) || typeof sequence !== 'string' || !/^\d{1,32}$/.test(sequence)) throw new Error('Invalid Kernel event')
+        if (current.sequence !== undefined && BigInt(sequence) <= BigInt(current.sequence)) return
+        const eventType = field(event, 'type')
+        const state = field(field(event, 'payload'), 'state') as KernelRunView['state']
+        const attemptId = field(event, 'attemptId')
+        const relevant = field(event, 'runId') === runId && (eventType === 'run.created' || eventType === 'run.state_changed') && state !== undefined && states.includes(state)
+        const next = { ...current, cursor: after, streamId, sequence, problem: undefined,
+          ...(relevant ? { state, ...(id(attemptId) ? { attemptId } : {}) } : {}) }
+        this.updateRun(next)
+        if (terminal.has(next.state)) socket.close()
+      } catch {
+        try { this.updateRun({ ...this.journal.runs[runId]!, problem: 'cursor' }) }
+        catch { /* Leave the last durable cursor available after a storage failure. */ }
+        socket.terminate()
+      }
+    })
+    socket.on('close', () => {
+      clearTimeout(subscriptionTimeout)
+      this.active.delete(runId)
+      const current = this.journal.runs[runId]
+      if (this.stopped || !this.enabled(profile.runtimeProjectId) || !current || terminal.has(current.state) || current.problem === 'access' || current.problem === 'cursor') return
+      try { this.updateRun({ ...current, problem: 'connection' }) } catch { return }
+      const retry = setTimeout(() => {
+        this.active.delete(runId)
+        if (this.enabled(profile.runtimeProjectId)) this.watch(profile, runId)
+      }, 2_000).unref()
+      this.active.set(runId, { retry })
+    })
+  }
+}

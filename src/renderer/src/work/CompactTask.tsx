@@ -11,10 +11,18 @@ const pillLabels = {
   reviewing: 'Reviewing', merging: 'Merging', attention: 'Needs you', stopped: 'Stopped',
 } as const
 
+export function buildComputerOffline(task: Pick<Task, 'status' | 'dispatchState'>, crew: Crew | undefined): boolean {
+  return crew?.offline === true && task.status !== 'Done' && (task.dispatchState === 'working' || task.dispatchState === 'queued'
+    || task.status === 'In progress' && task.dispatchState !== 'failed' && task.dispatchState !== 'held')
+}
+
 /** Shared state vocabulary for cards and column counts. */
 export function compactTaskState(project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger'>, task: Task, crews: Crew[], run?: Pick<WorkState, 'state'>, blockers: Pick<Task, 'code' | 'name'>[] = [], attention?: boolean, today?: number): { kind: keyof typeof pillLabels; label: string } {
   const pr = task.pr ?? task.mergeRequest?.pr
-  if (task.status === 'Done') return { kind: 'done', label: pr && !task.reviewClosed ? `merged PR #${pullNumber(pr)}` : 'done' }
+  if (task.status === 'Done') {
+    const merged = pr && !task.reviewClosed && task.completion?.kind !== 'closed-without-merge'
+    return { kind: 'done', label: merged ? `merged PR #${pullNumber(pr)}` : 'done' }
+  }
   attention ??= needsYou(project, [task], [], { waitingIds: new Set(blockers.length ? [task.id] : []), activeIds: new Set(run ? [task.id] : []), repairsToday: today }).length > 0
   if (task.dispatchState === 'failed') return { kind: 'stopped', label: 'stopped' }
   if (attention) return { kind: 'attention', label: 'needs you' }
@@ -23,13 +31,17 @@ export function compactTaskState(project: Pick<Project, 'id' | 'review' | 'selfR
   const ownerMerge = ownerMergeLine(project, task)
   if (ownerMerge !== undefined) return { kind: 'merging', label: ownerMerge }
   const merge = task.mergeRequest?.state
+  const owner = crewOf(crews, task)
+  if (buildComputerOffline(task, owner)) return { kind: 'waiting', label: 'Computer offline' }
+  if (run === undefined && task.connectionRetry?.at != null) return { kind: 'queued', label: 'queued' }
   if (run || task.dispatchState === 'working' || task.dispatchState === 'queued') {
     const queued = (run?.state ?? task.dispatchState) === 'queued'
     const agent = (agentOf(crews, task)?.name ?? task.agentName ?? 'Agent').match(/^\S+(?:\s+\d+)?/)?.[0] ?? 'Agent'
-    const computer = crewOf(crews, task)?.short ?? task.ownerName ?? 'This computer'
+    const computer = owner?.short ?? task.ownerName ?? 'This computer'
     return { kind: queued ? 'queued' : 'working', label: queued ? `queued · ${agent}` : `${agent} · ${computer}` }
   }
   if (blockers.length) return { kind: 'waiting', label: `Waiting for ${blockers[0]!.code ?? blockers[0]!.name}${blockers.length > 1 ? ` +${blockers.length - 1}` : ''}` }
+  if (task.dispatchState === 'prerequisite_wait') return { kind: 'waiting', label: 'Waiting for a prerequisite' }
   if (task.status === 'Review') {
     if (task.reviewNotice === REVIEW_AGAIN) return { kind: 'reviewing', label: 'review queued' }
     const pending = task.reviews?.find(review => review.id === task.reviewAttempt && ['queued', 'reviewing'].includes(review.state))

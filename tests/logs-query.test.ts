@@ -37,6 +37,14 @@ it('reports answered, offline and older computers and continues each source inde
   expect(call).toHaveBeenCalledWith('remote', 'logs.query', [expect.objectContaining({ positions: true })], expect.anything())
 })
 
+it('removes older Knowledge titles from aggregated reads and exports', async () => {
+  const previous = { ...entry(1), event: 'knowledge.sent', data: { titles: ['Old confidential title'] } }
+  const { ctx } = fixture([], [previous])
+  const result = await queryAll(ctx, {}, ['remote'])
+  expect(result.entries).toEqual([expect.objectContaining({ data: { sourceCount: 1 } })])
+  expect(JSON.stringify(result)).not.toContain('Old confidential title')
+})
+
 it('reports a never answering computer after fifteen seconds', async () => {
   vi.useFakeTimers()
   const { ctx, call } = fixture()

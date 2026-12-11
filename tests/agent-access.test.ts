@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { expect, it, vi } from 'vitest'
@@ -115,14 +115,80 @@ it.each([true, false])('makes the agent free to take a plain-folder task only wh
     ctx.bots.saveAccessCheck(agent.id, saved!)
     const builder = ctx.router.status().builders.find(each => each.id === agent.id)
     expect(builder?.free).toBe(canEdit)
-    expect(builder?.buildAccessNotice).toBe(canEdit ? undefined : 'Access check failed for editing files.')
+    const blocked = 'Access check failed for editing files. The check file stayed unchanged and no edit was observed.'
+    expect(builder?.buildAccessNotice).toBe(canEdit ? undefined : blocked)
     expect(ctx.router.pick(task)?.builder.id).toBe(canEdit ? agent.id : undefined)
+    if (!canEdit) {
+      expect(() => ctx.projects.createTask({ name: 'Assign explicit work', projectId: project.id, agentId: agent.id,
+        ownerNode: ctx.nodes.self().id })).toThrow(blocked)
+    }
     expect(readFileSync(join(original, page), 'utf8')).toBe('Original theme')
     expect(readdirSync(copies)).toEqual([])
   } finally {
     await ctx.fiber.dispose()
     dispose()
   }
+})
+
+it.each([
+  ['reported failure', 'tool-failed', 'An edit tool reported a failure on the check file.'],
+  ['unrelated failure', 'not-observed', 'The check file stayed unchanged and no edit was observed.'],
+  ['attempt with no change', 'unchanged', 'An edit was attempted, but the check file stayed unchanged.'],
+  ['wrong edit', 'unexpected-content', 'The check file contains a different change than requested.'],
+  ['missing probe', 'unavailable', 'Runtime could not verify the check file.'],
+] as const)('reports the observed probe outcome for %s without sharing tool details', async (scenario, resultCode, detail) => {
+  const { original, copies, dispose } = accessProbeFolders()
+  const privateText = 'internal-only-fixture'
+  try {
+    const result = await runAgentAccess({ folder: original } as Project, copies, new AbortController().signal,
+      async (prompt, workspace, _signal, onTool) => {
+        const file = accessProbeFile(prompt)
+        const path = join(workspace.folder, file)
+        const nonce = readFileSync(path, 'utf8')
+        const tool = { id: 'edit', name: 'Write', title: './' + file, output: privateText, state: 'failed' as const }
+        if (scenario === 'reported failure') onTool(tool)
+        if (scenario === 'unrelated failure') onTool({ ...tool, title: join('other', file) })
+        if (scenario === 'attempt with no change') onTool({ ...tool, state: 'done' })
+        if (scenario === 'wrong edit') writeFileSync(path, privateText)
+        if (scenario === 'missing probe') unlinkSync(path)
+        return nonce
+      }, async () => true)
+    expect(result).toMatchObject({ folderReady: true, passed: { read: true, edit: false }, editFailure: resultCode })
+    const reloaded = readAgentAccess(JSON.parse(JSON.stringify(result)))
+    expect(reloaded).toEqual(result)
+    expect(agentAccessBlock(reloaded)).toBe('Access check failed for editing files. ' + detail)
+    const lines = agentAccessLines(result)
+    expect(lines).toContain('Edit a file · Failed. ' + detail)
+    expect(JSON.stringify({ lines, result })).not.toMatch(/internal-only-fixture|perkos-access-[a-f0-9-]+\.txt/)
+  } finally {
+    dispose()
+  }
+})
+
+it.skipIf(process.platform === 'win32')('does not prove an edit through a symlink to a file with the requested contents', async () => {
+  const { original, copies, dispose } = accessProbeFolders()
+  try {
+    const outside = join(original, 'outside.txt')
+    writeFileSync(outside, 'PerkOS access check complete\n')
+    const result = await runAgentAccess({ folder: original } as Project, copies, new AbortController().signal,
+      async (prompt, workspace) => {
+        const path = join(workspace.folder, accessProbeFile(prompt))
+        const nonce = readFileSync(path, 'utf8')
+        unlinkSync(path)
+        symlinkSync(outside, path)
+        return nonce
+      }, async () => true)
+    expect(result).toMatchObject({ passed: { read: true, edit: false }, editFailure: 'unavailable' })
+    expect(readFileSync(outside, 'utf8')).toBe('PerkOS access check complete\n')
+  } finally {
+    dispose()
+  }
+})
+
+it('drops unknown stored diagnostics and keeps the existing message for prior results', () => {
+  const legacy = { at: 1, folderReady: true, passed: { read: true, edit: false, run: true, commit: true, github: true } }
+  expect(readAgentAccess({ ...legacy, editFailure: '/private/caller-supplied-output' })).toEqual(legacy)
+  expect(agentAccessBlock(readAgentAccess(legacy))).toBe('Access check failed for editing files.')
 })
 
 it.each([

@@ -41,6 +41,7 @@ import { ES256, P256, LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
 import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:crypto'
 import { existsSync, rmSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
+import { request as httpsRequest } from 'node:https'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
@@ -54,6 +55,7 @@ import { readJson, writeJson } from './store'
 
 /** The public client this app is to the sign-in service. It has no secret: a desktop app cannot keep one. */
 export const ACCOUNT_CLIENT = 'perkos-runtime'
+export const DEFAULT_ACCOUNT_ISSUER = 'https://oauth.perkos.xyz'
 /** How long the browser has to come back before the sign-in is given up. */
 export const SIGN_IN_WAIT_MS = 5 * 60_000
 /** Where the refresh token is kept in the keychain. */
@@ -295,6 +297,57 @@ function described(body: unknown): string | undefined {
   return typeof text === 'string' && text.length > 0 && text.length <= 200 ? text : undefined
 }
 
+type CloudBrowserAction = 'start' | 'collect'
+const maxCloudBrowserBytes = 8 * 1024
+const cloudBrowserUnavailable = () => new Error('PerkOS could not confirm this Cloud reservation request.')
+
+function cloudBrowserFields(value: unknown, fields: readonly string[]): boolean {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) &&
+    Object.keys(value).length === fields.length && fields.every(name => Object.hasOwn(value, name))
+}
+
+function sendCloudBrowserRequest(url: URL, headers: Record<string, string>, body: string, signal: AbortSignal): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const outgoing = httpsRequest(url, {
+      agent: false, rejectUnauthorized: true, minVersion: 'TLSv1.3', method: 'POST', signal,
+      headers: { ...headers, 'content-type': 'application/json', accept: 'application/json', 'content-length': Buffer.byteLength(body) },
+    }, response => {
+      void (async () => {
+        if (response.statusCode !== 200 || Number(response.headers['content-length']) > maxCloudBrowserBytes ||
+          !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(response.headers['content-type'] ?? '')) {
+          response.destroy()
+          throw cloudBrowserUnavailable()
+        }
+        const chunks: Buffer[] = []
+        let bytes = 0
+        for await (const chunk of response as AsyncIterable<Buffer>) {
+          bytes += chunk.length
+          if (bytes > maxCloudBrowserBytes) throw cloudBrowserUnavailable()
+          chunks.push(chunk)
+        }
+        return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes))) as unknown
+      })().then(resolve, reject)
+    })
+    outgoing.once('error', reject)
+    outgoing.end(body)
+  })
+}
+
+function checkedCloudBrowserReply(action: CloudBrowserAction, reply: unknown): unknown {
+  const status = field(reply, 'status')
+  if (action === 'collect' && (status === 'pending' || status === 'collected') && cloudBrowserFields(reply, ['status'])) return reply
+  const approved = action === 'collect'
+  const handle = field(reply, 'handle')
+  const expiresAt = field(reply, 'expiresAt')
+  const expiry = typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN
+  const now = Date.now()
+  if (!cloudBrowserFields(reply, approved ? ['status', 'handle', 'expiresAt'] : ['expiresAt']) ||
+    (approved && (status !== 'approved' || typeof handle !== 'string' || !/^pcra_[A-Za-z0-9_-]{43}$/.test(handle))) ||
+    !Number.isFinite(expiry) || new Date(expiry).toISOString() !== expiresAt || expiry <= now ||
+    expiry > now + (approved ? 60_000 : 300_000)) throw cloudBrowserUnavailable()
+  return reply
+}
+
 export class Account extends Service {
   static readonly inject = ['secrets']
   private readonly file: string
@@ -342,7 +395,7 @@ export class Account extends Service {
     this.file = join(config.dataDir, 'account.json')
     this.deviceFile = join(config.dataDir, 'account-device.json')
     this.keysFile = join(config.dataDir, 'account-keys.json')
-    this.issuer = (config.issuer ?? 'https://oauth.perkos.xyz').replace(/\/+$/, '')
+    this.issuer = (config.issuer ?? DEFAULT_ACCOUNT_ISSUER).replace(/\/+$/, '')
     this.current = this.read()
     ctx.effect(() => () => this.closing.abort())
     const every = config.renewEveryMs ?? RENEW_EVERY_MS
@@ -927,6 +980,77 @@ export class Account extends Service {
     const url = `${this.issuer}/oauth2/runtime-support/session`
     return key === undefined ? { authorization: `Bearer ${access.token}` }
       : { authorization: `DPoP ${access.token}`, dpop: key.proof({ method, url, accessToken: access.token }) }
+  }
+
+  /** Cloud approval shares the pinned production or explicitly configured trial sign-in host. */
+  cloudBrowserOrigin(): string {
+    if (this.issuer === DEFAULT_ACCOUNT_ISSUER) return 'https://auth.perkos.xyz'
+    const issuer = URL.parse(this.issuer)
+    const page = URL.parse(this.config.authorizeUrl ?? this.issuer)
+    if (issuer?.protocol !== 'https:' || issuer.origin !== this.issuer ||
+      page?.protocol !== 'https:' || page.username || page.password) throw cloudBrowserUnavailable()
+    return page.origin
+  }
+
+  /** Start or collect an approval with this desktop's live DPoP session. Credentials remain in the main process. */
+  async cloudBrowserReservation(action: CloudBrowserAction, expectedWallet: string, body: object, signal: AbortSignal): Promise<unknown> {
+    signal = AbortSignal.any([signal, this.closing.signal])
+    signal.throwIfAborted()
+    const denied = new Error('Sign in to the matching PerkOS wallet on this Runtime computer to approve a Cloud reservation.')
+    const mine = this.current
+    const accountId = expectedWallet.toLowerCase()
+    const deviceId = this.device()?.deviceId
+    if (mine?.chain !== 'evm' || !/^0x[a-f0-9]{40}$/.test(accountId) || mine.wallet.toLowerCase() !== accountId || !deviceId) throw denied
+    const issuer = URL.parse(this.issuer)
+    if (issuer?.protocol !== 'https:' || issuer.origin !== this.issuer || (action !== 'start' && action !== 'collect')) throw cloudBrowserUnavailable()
+    const url = new URL(`/oauth2/runtime-transfer/approval/${action}`, issuer)
+    const start = action === 'start'
+    const invalid = new Error('The Cloud reservation approval request is invalid.')
+    let encoded: string
+    let value: unknown
+    try {
+      encoded = JSON.stringify(body)
+      if (Buffer.byteLength(encoded) > maxCloudBrowserBytes) throw invalid
+      value = JSON.parse(encoded)
+    } catch { throw invalid }
+    const collector = field(value, 'collectorSecret')
+    const code = field(value, 'code')
+    const subject = field(value, 'subject')
+    const epoch = field(subject, 'deviceEpoch')
+    if (!cloudBrowserFields(value, start ? ['subject', 'code', 'collectorSecret'] : ['collectorSecret']) ||
+      typeof collector !== 'string' || !/^crs_[A-Za-z0-9_-]{43}$/.test(collector) ||
+      (start && (typeof code !== 'string' || !/^crb_[A-Za-z0-9_-]{43}$/.test(code) || code.slice(4) === collector.slice(4) ||
+        field(subject, 'accountId') !== accountId || field(subject, 'deviceId') !== deviceId || typeof epoch !== 'number' ||
+        !Number.isSafeInteger(epoch) || epoch < 1))) throw invalid
+
+    if (this.access === undefined || this.access.expiresAt - Date.now() < 30_000) await this.renew()
+    signal.throwIfAborted()
+    const access = this.access
+    const key = await this.proving(false)
+    if (!access?.tied || !key || access.token.length > 8_192 - 'DPoP '.length ||
+      !/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(access.token)) throw denied
+    let claims: unknown
+    try { ({ claims } = await this.signed(access.token)) } catch { throw denied }
+    const expiry = field(claims, 'exp')
+    const session = field(claims, 'sid')
+    const subjectWallet = field(claims, 'sub')
+    const sameAccount = () => this.current === mine && this.device()?.deviceId === deviceId
+    // The token names the account session and key. OAuth checks the current device epoch from its registry.
+    if (!sameAccount() || access.expiresAt <= Date.now() || typeof expiry !== 'number' || !Number.isSafeInteger(expiry) ||
+      expiry * 1000 <= Date.now() || field(claims, 'iss') !== this.issuer || field(claims, 'aud') !== this.issuer ||
+      field(claims, 'typ') !== 'account' || field(claims, 'client_id') !== ACCOUNT_CLIENT || field(claims, 'wallet_chain') !== 'evm' ||
+      typeof subjectWallet !== 'string' || subjectWallet.toLowerCase() !== accountId || typeof session !== 'string' || !session ||
+      field(field(claims, 'cnf'), 'jkt') !== key.thumbprint) throw denied
+    signal.throwIfAborted()
+    const headers = { authorization: `DPoP ${access.token}`, dpop: key.proof({ method: 'POST', url: url.href, accessToken: access.token }) }
+    // Silent: TLS and decoding errors can contain private request details. Keep only a safe error or the cancellation.
+    const reply = await sendCloudBrowserRequest(url, headers, encoded, AbortSignal.any([signal, AbortSignal.timeout(8_000)])).catch(() => {
+      signal.throwIfAborted()
+      throw cloudBrowserUnavailable()
+    })
+    signal.throwIfAborted()
+    if (!sameAccount()) throw denied
+    return checkedCloudBrowserReply(action, reply)
   }
 
   /**

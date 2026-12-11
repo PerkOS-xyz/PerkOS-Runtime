@@ -1,0 +1,226 @@
+import { useEffect, useRef, useState } from 'react'
+import type { Task } from '../../../shared/contract'
+import { DESK_HANDOFF_LIMITS, type DeskHandoffDecision, type DeskHandoffState, type DeskHandoffView, type LinkedDeskHandoffDestination, type LinkedDeskHandoffPreview, type LinkedDeskOfferDecisionReceipt, type LinkedDeskOfferResult } from '../../../shared/desk-handoff'
+
+const LABELS: Record<DeskHandoffState, string> = {
+  pending: 'Pending', accepted: 'Accepted', refused: 'Refused', cancelled: 'Cancelled', expired: 'Expired',
+}
+
+const DECISIONS: ReadonlyArray<readonly [DeskHandoffDecision, string]> = [
+  ['accepted', 'Accept'], ['refused', 'Refuse'], ['cancelled', 'Cancel handoff'],
+]
+
+const destinationKey = ({ id, nodeId, agentId }: LinkedDeskHandoffDestination) => JSON.stringify([id, nodeId, agentId])
+
+export function TaskHandoffs({ task }: { task: Task }) {
+  const { id, projectId, status, ownerNode, ownerCounter, attempt } = task
+  const [view, setView] = useState<DeskHandoffView>()
+  const [error, setError] = useState<{ message: string; followUpRequest?: string }>()
+  const [refresh, setRefresh] = useState(0)
+  const [busy, setBusy] = useState(false)
+  const saving = useRef(false)
+  const decisionView = useRef(0)
+  const requestId = useRef<string | undefined>(undefined)
+  const [sender, setSender] = useState('')
+  const [recipient, setRecipient] = useState('')
+  const [linked, setLinked] = useState('')
+  const [verified, setVerified] = useState<LinkedDeskHandoffPreview>()
+  const [sentKey, setSentKey] = useState<string>()
+  const [linkedResult, setLinkedResult] = useState<LinkedDeskOfferResult>()
+  const [brief, setBrief] = useState('')
+  const [acceptance, setAcceptance] = useState('')
+  const [budget, setBudget] = useState('')
+  const runId = attempt?.runId
+
+  useEffect(() => {
+    let alive = true
+    let expiry: ReturnType<typeof setTimeout> | undefined
+    let checkingOffers = true
+    const refreshSafely = () => {
+      alive = false
+      decisionView.current += 1
+      setView(current => current && { ...current, linkedOffers: [], sentLinkedDecisions: [] })
+      setLinkedResult(undefined)
+      setRefresh(count => count + 1)
+    }
+    if (window.perkos.tasks.deskHandoffs === undefined) return
+    const stop = window.perkos.onEvent?.(event => {
+      if (checkingOffers && (event.type === 'nodes' || event.type === 'remote' || event.type === 'projects'
+        || event.type === 'bots' || event.type === 'runtimes')) refreshSafely()
+    })
+    void window.perkos.tasks.deskHandoffs(projectId, id).then(found => {
+      if (!alive) return
+      checkingOffers = Boolean(found?.linkedOffers?.length || found?.sentLinkedDecisions?.length || found?.linkedRecipients?.length)
+      setView(found)
+      setError(previous => previous?.followUpRequest !== undefined && found?.handoffs.some(item =>
+        item.requestId === previous.followUpRequest && item.followUp?.state === 'created') ? undefined : previous)
+      const next = Math.min(...(found?.linkedOffers ?? []).map(item => item.expiresAt),
+        ...(found?.sentLinkedDecisions ?? []).map(item => item.authorityExpiresAt ?? Infinity), ...(found?.handoffs ?? [])
+        .filter(item => item.state === 'pending' || item.followUp?.state === 'ready'
+          || item.followUp?.state === 'created' && item.followUp.recipientStatus === 'waiting').map(item => item.expiresAt))
+      if (Number.isFinite(next)) expiry = setTimeout(refreshSafely, Math.min(2_147_483_647, Math.max(1, next - Date.now())))
+    }, (failure: unknown) => {
+      if (alive) setError({ message: failure instanceof Error ? failure.message : String(failure) })
+    })
+    return () => { alive = false; clearTimeout(expiry); stop?.() }
+  }, [projectId, id, status, ownerNode, ownerCounter, runId, refresh])
+
+  const linkedRecipients = view?.linkedRecipients ?? []
+  const held = view?.linkedOffers?.filter(record => record.expiresAt > Date.now()) ?? []
+  const linkedDecisions = view?.linkedDecisions ?? []
+  const sent = view?.sentLinkedDecisions?.filter(record => record.authorityExpiresAt === undefined || record.authorityExpiresAt > Date.now()) ?? []
+  if (view === undefined || view.handoffs.length === 0 && linkedRecipients.length === 0 && held.length === 0 &&
+    linkedDecisions.length === 0 && sent.length === 0
+    && (view.senders.length === 0 || view.recipients.length === 0)) return null
+  const fromSeat = view.senders.find(seat => seat.id === sender)?.id ?? view.senders[0]?.id ?? ''
+  const toSeat = view.recipients.find(seat => seat.id === recipient)?.id ?? ''
+  const tokenBudget = budget === '' ? undefined : Number(budget)
+  const budgetValid = tokenBudget === undefined || Number.isSafeInteger(tokenBudget) && tokenBudget > 0 && tokenBudget <= DESK_HANDOFF_LIMITS.tokenBudget
+  const save = (action: () => Promise<unknown>, after?: () => void, followUpRequest?: string) => {
+    if (saving.current) return
+    saving.current = true
+    setBusy(true)
+    setError(undefined)
+    void action().then(() => after?.(), (failure: unknown) => {
+      setError({ message: failure instanceof Error ? failure.message : String(failure), ...(followUpRequest ? { followUpRequest } : {}) })
+    }).finally(() => { saving.current = false; setBusy(false); setRefresh(count => count + 1) })
+  }
+  const recordLinkedDecision = (action: () => Promise<LinkedDeskOfferDecisionReceipt>) => save(async () => {
+    const receipt = await action()
+    setView(current => current && { ...current, linkedOffers: current.linkedOffers?.filter(offer => offer.id !== receipt.id),
+      linkedDecisions: [...(current.linkedDecisions ?? []).filter(item => item.id !== receipt.id), receipt] })
+  })
+  const offer = () => {
+    const active = view.attempt
+    if (!active || !fromSeat || !toSeat || !brief.trim() || !acceptance.trim() || !budgetValid) return
+    const request = requestId.current ??= crypto.randomUUID()
+    save(() => window.perkos.tasks.offerDeskHandoff(projectId, id, {
+      requestId: request, runId: active.runId, fromSeat, toSeat, brief, acceptance,
+      ...(tokenBudget === undefined ? {} : { tokenBudget }),
+    }), () => {
+      requestId.current = undefined
+      setRecipient(''); setBrief(''); setAcceptance(''); setBudget('')
+    })
+  }
+  const offerFields = <>
+      <label className="field">Brief<textarea value={brief} disabled={busy} maxLength={DESK_HANDOFF_LIMITS.brief} onChange={event => setBrief(event.currentTarget.value)} /></label>
+      <label className="field">Acceptance criteria<textarea value={acceptance} disabled={busy} maxLength={DESK_HANDOFF_LIMITS.acceptance} onChange={event => setAcceptance(event.currentTarget.value)} /></label>
+      <label className="field">Proposed token budget <span className="field-hint">(optional)</span>
+        <input type="number" min="1" max={DESK_HANDOFF_LIMITS.tokenBudget} value={budget} disabled={busy} onChange={event => setBudget(event.currentTarget.value)}
+          onKeyDown={event => { if (event.key === 'Enter') event.preventDefault() }} /></label>
+  </>
+  return <section className="field" aria-label="Desk handoffs">
+    <h3>Desk handoffs</h3>
+    {error !== undefined && <p className="error-line" role="alert">{error.message}</p>}
+    {held.map(record => <details key={record.id}>
+      <summary>Held Desk proposal · {record.seatId}</summary>
+      <p>{record.brief}</p>
+      <p>Accept when {record.acceptance}</p>
+      {record.tokenBudget !== undefined && <p>Proposed token budget {record.tokenBudget.toLocaleString()}</p>}
+      <p>Expires {new Date(record.expiresAt).toLocaleString()}</p>
+      <p className="field-hint">Preparing leaves a held task in Backlog. This computer needs an authorized project folder to prepare and start it.</p>
+      <div className="dialog-actions">
+        <button type="button" className="primary" disabled={busy}
+          onClick={() => recordLinkedDecision(() => window.perkos.tasks.prepareLinkedDeskFollowUp(projectId, id, record.id))}>Accept and prepare</button>
+        {(['accepted', 'declined'] as const).map(decision => <button key={decision} type="button" className="ghost" disabled={busy}
+          onClick={() => recordLinkedDecision(() => window.perkos.tasks.decideLinkedDeskOffer(projectId, id, record.id, decision))}>
+          {decision === 'accepted' ? 'Accept proposal' : 'Decline proposal'}
+        </button>)}
+      </div>
+    </details>)}
+    {linkedDecisions.map(record => <p key={record.id}>{record.decision === 'accepted' ? 'Accepted' : 'Declined'} linked proposal · {record.seatId}
+      {' · '}{new Date(record.decidedAt).toLocaleString()}
+      {record.followUp && <> · Follow-up {record.followUp.taskCode ?? record.followUp.taskId} prepared in Backlog</>}</p>)}
+    {sent.filter(record => linkedResult?.status !== 'decided' || linkedResult.id !== record.id).map(record =>
+      <p key={record.id}>Recipient {record.decision === 'accepted' ? 'accepted' : 'declined'} the linked proposal for {record.seatId}.
+      {' '}Last verified decision · {new Date(record.decidedAt).toLocaleString()}</p>)}
+    {view.handoffs.map(record => <details key={record.requestId}>
+      <summary>{record.from.name} to {record.to.name} · Attempt {record.runNumber} · {LABELS[record.state]}</summary>
+      <p>{record.brief}</p>
+      <p>Accept when {record.acceptance}</p>
+      {record.tokenBudget !== undefined && <p>Proposed token budget {record.tokenBudget.toLocaleString()}</p>}
+      {record.followUp?.state === 'ready' && <div className="dialog-actions">
+        <button type="button" className="primary" disabled={busy}
+          onClick={() => save(() => window.perkos.tasks.createDeskHandoffFollowUp(projectId, id, record.requestId), undefined, record.requestId)}>Create follow-up in Backlog</button>
+        <button type="button" className="ghost" disabled={busy}
+          onClick={() => save(() => window.perkos.tasks.decideDeskHandoff(projectId, id, record.requestId, 'cancelled'))}>Revoke follow-up</button>
+      </div>}
+      {record.followUp?.state === 'created' && <p>Follow-up task {record.followUp.taskCode ?? record.followUp.taskId}</p>}
+      {record.recipientReceipt && <p>{record.to.agentName} {record.recipientReceipt.decision === 'acknowledged' ? 'acknowledged' : 'declined'}
+        {' this handoff · '}{new Date(record.recipientReceipt.at).toLocaleString()}</p>}
+      {record.followUp?.state === 'created' && record.followUp.recipientStatus && <div className="dialog-actions">
+        {record.followUp.canAskRecipient ? <button type="button" className="primary" disabled={busy}
+          onClick={() => save(() => window.perkos.tasks.askDeskHandoffRecipient(projectId, id, record.requestId))}>Ask recipient in chat</button>
+          : <span>{record.followUp.recipientStatus === 'waiting' ? 'Waiting for ' + record.to.agentName + ' to respond.' : 'Recipient response unavailable.'}</span>}
+        <button type="button" className="ghost" disabled={busy} onClick={() => setRefresh(count => count + 1)}>Refresh handoffs</button>
+      </div>}
+      {record.followUp?.state === 'unavailable' && <p className="field-hint">Follow-up unavailable for this handoff.</p>}
+      {record.state === 'pending' && <div className="dialog-actions">
+        {DECISIONS.map(([decision, label]) => <button key={decision} type="button" className={decision === 'accepted' ? 'primary' : 'ghost'}
+          disabled={busy} onClick={() => save(() => window.perkos.tasks.decideDeskHandoff(projectId, id, record.requestId, decision))}>{label}</button>)}
+      </div>}
+    </details>)}
+    {view.attempt !== undefined && linkedRecipients.length > 0 && <details>
+      <summary>Verify a linked Desk recipient</summary>
+      <label className="field">Linked seat<select value={linked} disabled={busy} onChange={event => {
+        setLinked(event.currentTarget.value); setVerified(undefined); setLinkedResult(undefined)
+      }}>
+        <option value="">Choose a linked seat</option>
+        {linkedRecipients.map(seat => <option key={destinationKey(seat)} value={destinationKey(seat)}>
+          {seat.name} · {seat.agentName} · {seat.nodeName}
+        </option>)}
+      </select></label>
+      <button type="button" className="ghost" disabled={busy || !linkedRecipients.some(seat => destinationKey(seat) === linked)}
+        onClick={() => {
+          setVerified(undefined)
+          setLinkedResult(undefined)
+          const target = linkedRecipients.find(seat => destinationKey(seat) === linked)
+          if (target && runId) save(async () => {
+            setVerified(await window.perkos.tasks.previewLinkedDeskHandoff(projectId, id, runId, target.nodeId, target.id, target.agentId))
+          })
+        }}>Check linked seat</button>
+      {verified && verified.runId === runId && destinationKey(verified.destination) === linked
+        && linkedRecipients.some(seat => destinationKey(seat) === linked)
+        && <>
+          <p role="status">Seat and permissions verified on {verified.destination.nodeName} for this attempt.</p>
+          <button type="button" className="ghost" disabled={busy} onClick={() => {
+            setLinkedResult(undefined)
+            const checked = decisionView.current
+            save(async () => {
+              const target = verified.destination
+              const result = await window.perkos.tasks.getLinkedDeskOfferResult(projectId, id, verified.runId,
+                target.nodeId, target.id, target.agentId, verified.key, verified.offerId)
+              if (decisionView.current === checked) setLinkedResult(result)
+            })
+          }}>Check linked decision</button>
+          {linkedResult && linkedResult.id === verified.offerId && <p role="status">{linkedResult.status === 'decided'
+            ? linkedResult.receipt.decision === 'accepted' ? 'Recipient accepted the proposal.' : 'Recipient declined the proposal.'
+            : linkedResult.status === 'pending' ? 'Waiting for the recipient’s decision.' : 'No proposal is available for this attempt and seat.'}</p>}
+          {sentKey === verified.key && sentKey !== undefined ? <p role="status">Held proposal received.</p> : <>
+            {offerFields}
+            <button type="button" className="primary" disabled={busy || !brief.trim() || !acceptance.trim() || !budgetValid}
+              onClick={() => save(async () => {
+                const target = verified.destination
+                await window.perkos.tasks.sendLinkedDeskOffer(projectId, id, verified.runId, target.nodeId, target.id, target.agentId,
+                  verified.key, { brief, acceptance, ...(tokenBudget === undefined ? {} : { tokenBudget }) })
+                setSentKey(verified.key)
+                setLinkedResult(undefined)
+              })}>Send held proposal</button>
+          </>}
+        </>}
+    </details>}
+    {view.attempt !== undefined && view.senders.length > 0 && view.recipients.length > 0 && <details>
+      <summary>Offer a handoff for attempt {view.attempt.runNumber}</summary>
+      <label className="field">From<select value={fromSeat} disabled={busy} onChange={event => setSender(event.currentTarget.value)}>
+        {view.senders.map(seat => <option key={seat.id} value={seat.id}>{seat.name} · {seat.agentName}</option>)}
+      </select></label>
+      <label className="field">To<select value={toSeat} disabled={busy} onChange={event => setRecipient(event.currentTarget.value)}>
+        <option value="">Choose the recipient</option>
+        {view.recipients.map(seat => <option key={seat.id} value={seat.id}>{seat.name} · {seat.agentName}</option>)}
+      </select></label>
+      {offerFields}
+      <p className="field-hint">The offer expires after 30 minutes. Accepting records your decision for this attempt.</p>
+      <button type="button" className="primary" disabled={busy || !fromSeat || !toSeat || !brief.trim() || !acceptance.trim() || !budgetValid} onClick={offer}>Offer handoff</button>
+    </details>}
+  </section>
+}

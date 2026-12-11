@@ -1,0 +1,166 @@
+import { createHash, randomUUID, X509Certificate } from 'node:crypto'
+import { request } from 'node:https'
+import { checkServerIdentity } from 'node:tls'
+import { isDeepStrictEqual } from 'node:util'
+import type { KernelProjectTarget } from '../../shared/kernel-execution'
+import { field } from './json'
+
+const apiVersion = 'perkos.execution/v1alpha1'
+const proofType = 'perkos.source-transfer-proof/v1'
+const maxReplySize = 32 * 1024
+const replyKinds = {
+  'transfers.source.fence': 'SourceTransferFenceReceipt',
+  'transfers.source.prove': 'SourceTransferProof',
+  'transfers.destination.receive': 'DestinationTransferReceipt',
+} as const
+type Command = keyof typeof replyKinds
+
+interface Intent {
+  intentKey: string
+  source: KernelProjectTarget
+  destination: KernelProjectTarget
+}
+
+interface Endpoint {
+  origin: string
+  certificate: string
+}
+
+interface Reservation {
+  intent: Intent
+  accountId: string
+  principalId: string
+  source: Endpoint
+  destination: Endpoint
+  grant: { token: string; expiresAt: string; intent: Intent }
+}
+
+function endpoint({ origin, certificate }: Endpoint) {
+  const url = new URL(origin)
+  if (url.protocol !== 'https:' || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
+    throw new Error('The Kernel transfer endpoint is invalid.')
+  }
+  const fingerprint = new X509Certificate(certificate).fingerprint256
+  return {
+    origin: url.origin,
+    ca: certificate,
+    checkServerIdentity: (host: string, peer: Parameters<typeof checkServerIdentity>[1]) =>
+      checkServerIdentity(host, peer) ?? (peer.fingerprint256 === fingerprint ? undefined :
+        new Error('The Kernel transfer certificate changed.')),
+  }
+}
+
+function identifier(value: unknown): value is string {
+  return typeof value === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(value)
+}
+
+function validTarget({ scope, authority }: KernelProjectTarget) {
+  return identifier(scope.organizationId) && identifier(scope.projectId) && identifier(authority.authorityId) &&
+    Number.isSafeInteger(authority.authorityEpoch) && authority.authorityEpoch > 0
+}
+
+function timestamp(value: unknown): value is string {
+  return typeof value === 'string' && Number.isFinite(Date.parse(value))
+}
+
+// Kernel hashes the signed receipt as JSON with recursively sorted object keys.
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']'
+  if (typeof value !== 'object' || value === null) return JSON.stringify(value)
+  const record = value as Record<string, unknown>
+  return '{' + Object.keys(record).sort().map(key => JSON.stringify(key) + ':' + canonical(record[key])).join(',') + '}'
+}
+
+function digest(value: unknown) {
+  return 'sha256:' + createHash('sha256').update(canonical(value)).digest('hex')
+}
+
+function post(target: ReturnType<typeof endpoint>, command: Command, token: string, body: object, signal?: AbortSignal) {
+  return new Promise<unknown>((resolve, reject) => {
+    const timeout = AbortSignal.timeout(8_000)
+    const outgoing = request(new URL('/v1alpha1/' + command, target.origin), {
+      ca: target.ca, checkServerIdentity: target.checkServerIdentity, agent: false, minVersion: 'TLSv1.3',
+      method: 'POST', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
+    }, response => {
+      void (async () => {
+        if (response.statusCode !== 200) {
+          response.destroy()
+          throw new Error('The Kernel did not accept the request.')
+        }
+        const chunks: Buffer[] = []
+        let size = 0
+        for await (const chunk of response) {
+          const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
+          size += bytes.length
+          if (size > maxReplySize) throw new Error('The Kernel transfer reply exceeded the limit.')
+          chunks.push(bytes)
+        }
+        return JSON.parse(Buffer.concat(chunks, size).toString('utf8')) as unknown
+      })().then(resolve, reject)
+    })
+    outgoing.once('error', reject)
+    outgoing.end(JSON.stringify(body))
+  })
+}
+
+function requireReceipt(matches: boolean, command: Command): asserts matches {
+  if (!matches) throw new Error('Kernel returned an unexpected transfer receipt for ' + command + '.')
+}
+
+/** Executes an already approved transfer reservation, leaving the destination pending import. */
+export async function reserveKernelCloudTransfer(options: Reservation, signal?: AbortSignal) {
+  const { accountId, principalId, grant: { token, expiresAt, intent: grantedIntent } } = options
+  const intent = structuredClone(options.intent)
+  const source = endpoint(options.source)
+  const destination = endpoint(options.destination)
+  const expires = Date.parse(expiresAt)
+  if (!identifier(intent.intentKey) || !validTarget(intent.source) || !validTarget(intent.destination) ||
+    !isDeepStrictEqual(intent.source.scope, intent.destination.scope) ||
+    isDeepStrictEqual(intent.source, intent.destination) || source.origin === destination.origin ||
+    !isDeepStrictEqual(grantedIntent, intent) || !/^0x[a-f0-9]{40}$/.test(accountId) ||
+    !identifier(principalId) || !/^pt_[a-f0-9]{32}_[A-Za-z0-9_-]{43}$/.test(token) ||
+    !Number.isFinite(expires) || expires > Date.now() + 120_000) {
+    throw new Error('The approved Kernel transfer reservation is invalid.')
+  }
+
+  async function send(target: ReturnType<typeof endpoint>, command: Command, extra: object = {}) {
+    signal?.throwIfAborted()
+    if (Date.now() >= expires) throw new Error('The transfer grant expired before ' + command + '.')
+    const requestId = randomUUID()
+    // Silent: transport errors can include upstream details. The caller needs the phase that must be reconciled.
+    const response = await post(target, command, token, { apiVersion, requestId, command, intent, ...extra }, signal)
+      .catch(() => { throw new Error('The Kernel did not confirm ' + command + '.') })
+    requireReceipt(field(response, 'apiVersion') === apiVersion && field(response, 'requestId') === requestId &&
+      field(response, 'kind') === replyKinds[command], command)
+    return response
+  }
+
+  const fence = 'transfers.source.fence'
+  const prove = 'transfers.source.prove'
+  const receive = 'transfers.destination.receive'
+  const matchesIntent = (receipt: unknown) => field(receipt, 'intentKey') === intent.intentKey &&
+    isDeepStrictEqual(field(receipt, 'source'), intent.source) && isDeepStrictEqual(field(receipt, 'destination'), intent.destination)
+
+  const fenced = field(await send(source, fence), 'receipt')
+  const sourceReceiptId = field(fenced, 'receiptId')
+  const binding = field(fenced, 'authorityBindingDigest')
+  requireReceipt(matchesIntent(fenced) && identifier(sourceReceiptId) && field(fenced, 'actorPrincipalId') === principalId &&
+    timestamp(field(fenced, 'recordedAt')) && typeof binding === 'string' && /^sha256:[a-f0-9]{64}$/.test(binding) &&
+    field(fenced, 'payloadDigest') === digest({ intent, actorPrincipalId: principalId }), fence)
+
+  // The destination independently verifies the source's signature against its enrolled public key.
+  const proof = field(await send(source, prove), 'proof')
+  const signature = field(proof, 'signature')
+  requireReceipt(field(proof, 'type') === proofType && field(proof, 'accountId') === accountId &&
+    isDeepStrictEqual(field(proof, 'receipt'), fenced) && typeof signature === 'string' &&
+    /^[A-Za-z0-9_-]{86}$/.test(signature), prove)
+
+  const received = field(await send(destination, receive, { proof }), 'receipt')
+  const receiptId = field(received, 'receiptId')
+  const recordedAt = field(received, 'recordedAt')
+  requireReceipt(matchesIntent(received) && field(received, 'accountId') === accountId &&
+    field(received, 'status') === 'pending-import' && field(received, 'sourceReceiptId') === sourceReceiptId &&
+    field(received, 'sourceReceiptDigest') === digest(fenced) && identifier(receiptId) && timestamp(recordedAt), receive)
+  return { state: 'pending-import' as const, intentKey: intent.intentKey, receiptId, sourceReceiptId, recordedAt }
+}

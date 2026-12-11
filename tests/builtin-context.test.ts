@@ -74,6 +74,32 @@ describe('built-in context allocation', () => {
     }
   })
 
+  it('keeps a different model that is already starting or loaded when a reservation asks for a route', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'perkos-reservation-model-'))
+    const engineDir = join(dir, 'engine', 'b11671')
+    mkdirSync(engineDir, { recursive: true })
+    writeFileSync(join(engineDir, process.platform === 'win32' ? 'llama-server.exe' : 'llama-server'), '')
+    mkdirSync(join(dir, 'models'))
+    writeFileSync(join(dir, 'models', SMALLEST_MODEL.file), '')
+    const child = Object.assign(new EventEmitter(), { exitCode: null, signalCode: null, kill: vi.fn(() => child.emit('exit')) })
+    mocks.spawn.mockReturnValue(child)
+    mocks.memory.mockReturnValue(32 * 1024 ** 3)
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true }))
+    const engine = new BuiltinEngine(dir)
+    const other = { ...SMALLEST_MODEL, id: 'another-model' }
+    try {
+      const starting = engine.start(SMALLEST_MODEL)
+      await expect(engine.start(other, { replaceModel: false })).rejects.toThrow('different local model is in use')
+      const running = await starting
+      await expect(engine.start(other, { replaceModel: false })).rejects.toThrow('different local model is in use')
+      expect(await engine.start(SMALLEST_MODEL, { replaceModel: false })).toBe(running)
+      expect(child.kill).not.toHaveBeenCalled()
+    } finally {
+      await engine.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   it.each([...cases.map(scenario => ({ ...scenario, profile: 'balanced' })), { gb: 96, slots: 1, context: 32768, profile: 'low-memory' }])('launches a pool for every slot and reports one window at $gb GiB', async (scenario) => {
     const { gb, slots, context } = scenario
     const dir = mkdtempSync(join(tmpdir(), 'perkos-context-'))
@@ -103,6 +129,8 @@ describe('built-in context allocation', () => {
         expect((await runtime.status()).builtin?.execution).toMatchObject({ profile: 'balanced', pending: true })
       }
       expect(route?.contextWindow).toBe(context)
+      const reservation = await runtime.reservationRoute?.(SMALLEST_MODEL.id)
+      expect(reservation?.baseURL).toBe(route?.baseURL)
       const args = mocks.spawn.mock.lastCall?.[1] as string[]
       expect(args).toEqual(expect.arrayContaining([
         '-c', String(slots * context), '--parallel', String(slots),

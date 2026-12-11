@@ -224,6 +224,7 @@ it('uses short labels for waiting, working, queued, reviewing, merging, attentio
   expect(state({}, undefined, [], true).kind).toBe('attention')
   expect(state({ status: 'Done', pr: 'https://github.com/a/b/pull/288' }).label).toBe('merged PR #288')
   expect(state({ status: 'Done', reviewClosed: true, pr: 'https://github.com/a/b/pull/288' }).label).toBe('done')
+  expect(state({ status: 'Done', completion: { kind: 'closed-without-merge' }, pr: 'https://github.com/a/b/pull/288' }).label).toBe('done')
   expect(state({ status: 'Done', dispatchState: 'failed', reviewNotice: 'Waiting for you: checks: Tests' }, undefined, [], true))
     .toEqual({ kind: 'done', label: 'done' })
   expect(state({ status: 'Review', reviewNotice: 'Merged by Sparky', pr: 'https://github.com/a/b/pull/288' }).label).toBe('merged PR #288')
@@ -328,7 +329,7 @@ it('marks only active local and connected remote builds in both board views', as
   const computers = [
     ...crews,
     { nodeId: 'mini', short: 'Mac mini', agents: [], offline: false },
-    { nodeId: 'offline', short: 'Offline computer', agents: [], offline: true },
+    { nodeId: 'offline', short: 'Offline computer', agents: [], offline: true, lastSeenAt: Date.UTC(2026, 11, 11, 13) },
   ]
   const inProgress = { ...task, status: 'In progress' }
   const tasks = [
@@ -344,10 +345,20 @@ it('marks only active local and connected remote builds in both board views', as
   const markedTitles = () => [...host.querySelectorAll('.board-card-name [aria-label="Running now"]')]
     .map(dot => dot.parentElement.textContent.split(' ')[0])
 
+  const offlineCard = () => [...host.querySelectorAll('.board-card')].find(card => card.textContent.includes('TASK-45'))
+  const assertOfflineWait = () => {
+    expect(offlineCard().textContent).toContain('Waiting for Offline computer to come online.')
+    expect(offlineCard().querySelector('time').dateTime).toBe('2026-12-11T13:00:00.000Z')
+  }
+
   await render(work)
   expect(markedTitles()).toEqual(['TASK-41', 'TASK-42'])
+  expect(offlineCard().querySelector('.board-state-pill').textContent).toBe('Computer offline')
+  expect(offlineCard().dataset.working).toBe('false')
+  assertOfflineWait()
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   expect(markedTitles()).toEqual(['TASK-41', 'TASK-42'])
+  assertOfflineWait()
   await render([{ ...work[0], state: 'queued' }])
   expect(markedTitles()).toEqual(['TASK-42'])
 })
@@ -1149,6 +1160,11 @@ it('shows the zero-slot notice and offers a move in both board layouts', async (
     expect(moveWaitingBuild).toHaveBeenLastCalledWith(waiting.id, 'mini', 'b')
     expect(host.querySelector('[role="dialog"]')).toBeNull()
   }
+})
+
+it('keeps a build with an unmet prerequisite out of the ready state', () => {
+  const waiting = { ...task, dispatchState: 'prerequisite_wait', waitNotice: 'The builder does not have access.' }
+  expect(compactTaskState(project, waiting, crews)).toEqual({ kind: 'waiting', label: 'Waiting for a prerequisite' })
 })
 
 it('shows a moved build’s destination wait in both board layouts', async () => {

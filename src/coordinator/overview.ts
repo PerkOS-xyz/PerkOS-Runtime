@@ -1,5 +1,5 @@
 import { buildNumber } from '../shared/build-version'
-import type { Project } from '../shared/contract'
+import type { HomeSummary, Project } from '../shared/contract'
 import type { SparkyStatus } from '../shared/sparky-status'
 import type { Coordinator } from './client'
 import { readComputers } from './workload'
@@ -8,6 +8,23 @@ export interface CoordinatorBuild {
   version: string | undefined
   toolNames: readonly string[]
   readAppToolNames(version: string): Promise<readonly string[] | undefined>
+}
+
+async function visibleBoardProgress(client: Pick<Coordinator, 'call'>, unavailable: readonly { id: string; name: string }[]) {
+  if (unavailable.length === 0) return []
+  try {
+    const { projects } = await client.call<Pick<HomeSummary, 'projects'>>('home.summary')
+    const byId = new Map(projects.map(project => [project.projectId, project]))
+    return unavailable.flatMap(({ id, name }) => {
+      const progress = byId.get(id)
+      return progress === undefined ? [] : [{
+        project: { id, name }, open: progress.total - progress.done, review: progress.review, done: progress.done,
+      }]
+    })
+  } catch {
+    // Older or disconnected apps may have no readable board summary.
+    return []
+  }
 }
 
 async function updateNotice(build: CoordinatorBuild | undefined, appVersion: string | undefined): Promise<string | undefined> {
@@ -38,9 +55,9 @@ export async function overview(client: Pick<Coordinator, 'call'>, build?: Coordi
         }
       }))),
   ])
-  const notice = await updateNotice(build, nodes[0]?.version)
   const statuses = projectResults.flatMap(({ project, status }) => status === undefined ? [] : [{ project, status }])
   const unavailableProjects = projectResults.flatMap(({ project, reason }) => reason === undefined ? [] : [{ ...project, reason }])
+  const [notice, boardProgress] = await Promise.all([updateNotice(build, nodes[0]?.version), visibleBoardProgress(client, unavailableProjects)])
   const computers = readings.map(({ id, name, online, lastSeenAt, loadPerCorePercent, builderSlots, reason, errors }) => ({
     id, name, online, lastSeenAt, loadPerCorePercent, builderSlots, reason, errors,
   }))
@@ -64,16 +81,25 @@ export async function overview(client: Pick<Coordinator, 'call'>, build?: Coordi
   const decisions = needsPerson.slice(0, 3).map(item => `${item.code ?? item.name} (${item.action.replace(/\.$/, '')})`).join(', ')
   const locations = [...new Set(running.filter(run => run.state === 'working').map(run => run.computer))]
   const where = locations.length === 0 ? '' : ` on ${locations.slice(0, 3).join(', ')}${locations.length > 3 ? ' and other computers' : ''}`
-  const summary = [
-    unavailableProjects.length === 0 ? '' : `Status is unavailable for ${unavailableProjects.length} projects.`,
+  const live = unavailableProjects.length === 0 || statuses.length > 0 ? [
     needsPerson.length === 0 ? 'Nothing reported needs your decision.' : `${needsPerson.length} items need you, including ${decisions}${needsPerson.length > 3 ? ' and more listed below' : ''}.`,
     `${working} tasks are running${where} and ${queued} are queued.`,
     idle === 0 ? '' : idle === 1 ? '1 task is idle in In progress.' : `${idle} tasks are idle in In progress.`,
     `${stuck.length} items are stuck. The app is handling ${fixing} of them on its own.`,
-    offline.length === 0 ? (computers.length === 0 ? 'There are no computers to report.' : 'All computers are online.') : `Offline computers include ${offline.slice(0, 3).map(({ name }) => name).join(', ')}${offline.length > 3 ? ` and ${offline.length - 3} more` : ''}.`,
     lastMerges.length === 0 ? 'There are no merges to report.' : `The latest merge was ${lastMerges[0]!.code ?? lastMerges[0]!.name}.`,
+  ] : []
+  const closed = boardProgress.reduce((total, project) => total + project.done, 0)
+  const open = boardProgress.reduce((total, project) => total + project.open, 0)
+  const inReview = boardProgress.reduce((total, project) => total + project.review, 0)
+  const summary = [
+    unavailableProjects.length === 0 ? '' : `Live status is unavailable for ${unavailableProjects.length} of ${projectResults.length} visible projects.`,
+    boardProgress.length === 0 ? '' : `Visible board progress for ${boardProgress.length} of those projects shows ${open} open tasks, including ${inReview} in Review, and ${closed} Done.`,
+    unavailableProjects.length > 0 && statuses.length > 0 ? `Live details cover ${statuses.length} of ${projectResults.length} visible projects.` : '',
+    ...live,
+    offline.length === 0 ? (computers.length === 0 ? 'There are no computers to report.' : 'All computers are online.') : `Offline computers include ${offline.slice(0, 3).map(({ name }) => name).join(', ')}${offline.length > 3 ? ` and ${offline.length - 3} more` : ''}.`,
   ].filter(Boolean).join(' ').replace(/\s+/g, ' ').trim()
   return { summary: notice === undefined ? summary : `${notice}\n\n${summary}`, needsPerson, running, stuck, computers, lastMerges, unavailableProjects,
+    ...(boardProgress.length === 0 ? {} : { boardProgress }),
     failures: statuses.map(({ project, status }) => ({ project, summary: status.failures })),
   }
 }

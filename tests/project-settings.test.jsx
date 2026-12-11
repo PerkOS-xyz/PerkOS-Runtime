@@ -33,6 +33,127 @@ function buttons(text) { return [...container.querySelectorAll('button')].filter
 async function click(text, index = 0) { await act(async () => buttons(text)[index].click()) }
 function expectNoWrites() { for (const mock of Object.values(api)) expect(mock).not.toHaveBeenCalled() }
 
+it('starts and follows Kernel runs through the project Workspace panel', async () => {
+  const started = { taskId: 'task-1', taskRevision: 2, state: 'committed', runId: 'kernel-run' }
+  const view = vi.fn().mockResolvedValue({ available: true, admissions: [], runs: [] })
+  const start = vi.fn(async () => {
+    view.mockResolvedValue({ available: true, admissions: [started], runs: [{ runId: 'kernel-run', state: 'queued' }] })
+    return started
+  })
+  const follow = vi.fn().mockResolvedValue(undefined)
+  window.perkos.kernelExecution = { view, start, follow }
+  await render()
+  await change(field('Existing Kernel task ID'), 'task-1')
+  await change(field('Task revision'), '2')
+  await click('Start in Kernel')
+  expect(start).toHaveBeenCalledExactlyOnceWith('p', 'task-1', 2)
+  expect(container.querySelector('[aria-label="Tracked Kernel runs"]').textContent).toContain('kernel-run · queued')
+  await change(field('Kernel run ID'), 'from-other-client')
+  await click('Follow run')
+  expect(follow).toHaveBeenCalledExactlyOnceWith('p', 'from-other-client')
+})
+
+it('records a Cloud transfer intent from Workspace and displays the recovered local receipt', async () => {
+  const metadata = { intent: 'transfer-project', source: { organizationId: 'local', projectId: 'p' },
+    scope: { organizationId: 'cloud', projectId: 'destination' }, authority: { authorityId: 'cloud-authority', authorityEpoch: 1 } }
+  const view = vi.fn().mockResolvedValue({ available: true, cloudTransferPreview: true, admissions: [], runs: [] })
+  const preview = { metadata, account: { wallet: 'synthetic-wallet', chain: 'solana' }, projectName: 'Support', key: 'intent-key', revision: 'current' }
+  const receipt = { intentKey: preview.key, state: 'recorded-locally', recordedAt: '2026-12-10T12:00:00.000Z' }
+  const previewCloudTransfer = vi.fn().mockResolvedValueOnce(preview).mockResolvedValue({ ...preview, receipt })
+  const confirmCloudTransferPreview = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(receipt)
+  window.perkos.kernelExecution = { view, previewCloudTransfer, confirmCloudTransferPreview }
+  await render()
+  expect(confirmCloudTransferPreview).not.toHaveBeenCalled()
+  await click('Preview Cloud transfer')
+  expect(previewCloudTransfer).toHaveBeenCalledExactlyOnceWith('p')
+  expect(JSON.parse(container.querySelector('[aria-label="Proposed Cloud transfer metadata"]').textContent)).toEqual(metadata)
+  expect(container.textContent).toContain('Support · solana · synthetic-wallet')
+  await click('Record transfer intent')
+  expect(container.textContent).not.toContain('Transfer intent recorded locally')
+  await click('Record transfer intent')
+  expect(confirmCloudTransferPreview.mock.calls).toEqual([['p', 'current'], ['p', 'current']])
+  expect(container.querySelector('[role="status"]').textContent).toContain('Transfer intent recorded locally')
+  await click('Refresh Cloud preview')
+  expect(container.querySelector('time').dateTime).toBe(receipt.recordedAt)
+  expect(buttons('Record transfer intent')).toHaveLength(0)
+  expect(buttons('Reserve Cloud destination')).toHaveLength(0)
+})
+
+it('reserves Cloud only from an enrolled Workspace and displays the pending import receipt', async () => {
+  const view = vi.fn().mockResolvedValue({ available: true, cloudTransferPreview: true, cloudTransferReservation: true,
+    admissions: [], runs: [] })
+  const recordedAt = '2026-12-10T12:00:00.000Z'
+  const receipt = { intentKey: 'cloud-intent', state: 'recorded-locally', recordedAt }
+  const previewCloudTransfer = vi.fn().mockResolvedValue({ metadata: {}, projectName: 'Support',
+    account: { chain: 'evm', wallet: 'fixture' }, key: receipt.intentKey, revision: 'current', receipt })
+  const reserveCloudTransfer = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({
+    intentKey: receipt.intentKey, state: 'pending-import', receiptId: 'cloud-receipt', sourceReceiptId: 'source', recordedAt,
+  })
+  window.perkos.kernelExecution = { view, previewCloudTransfer, reserveCloudTransfer }
+  await render()
+  await click('Preview Cloud transfer')
+  expect(reserveCloudTransfer).not.toHaveBeenCalled()
+  await click('Reserve Cloud destination')
+  expect(container.textContent).not.toContain('Import pending')
+  await click('Reserve Cloud destination')
+  expect(reserveCloudTransfer.mock.calls).toEqual([['p', 'current'], ['p', 'current']])
+  expect(container.textContent).toContain('Cloud destination reserved. Import pending in the last receipt. Receipt cloud-receipt')
+  expect(buttons('Reserve Cloud destination')).toHaveLength(0)
+})
+
+it('cancels the current approval from Workspace and allows a new attempt', async () => {
+  const view = async () => ({ available: true, cloudTransferPreview: true, cloudTransferReservation: true, admissions: [], runs: [] })
+  const receipt = { intentKey: 'cloud-intent', state: 'recorded-locally', recordedAt: '2026-12-10T12:00:00.000Z' }
+  const previewCloudTransfer = vi.fn().mockResolvedValue({ metadata: {}, projectName: 'Support',
+    account: { chain: 'evm', wallet: 'fixture' }, key: receipt.intentKey, revision: 'current', receipt })
+  const pending = Promise.withResolvers()
+  const reserveCloudTransfer = vi.fn(() => pending.promise)
+  const cancelCloudTransferApproval = vi.fn().mockResolvedValue(true)
+  window.perkos.kernelExecution = { view, previewCloudTransfer, reserveCloudTransfer, cancelCloudTransferApproval }
+  await render()
+  await click('Preview Cloud transfer')
+  await click('Reserve Cloud destination')
+  expect(buttons('Reserve Cloud destination')).toHaveLength(0)
+  await click('Cancel approval')
+  expect(cancelCloudTransferApproval).toHaveBeenCalledExactlyOnceWith('p', 'current')
+  expect(container.textContent).toContain('Cloud reservation approval cancelled.')
+  expect(buttons('Cancel approval')).toHaveLength(0)
+  await act(async () => pending.resolve(null))
+  expect(reserveCloudTransfer).toHaveBeenCalledTimes(1)
+  expect(buttons('Reserve Cloud destination')[0].disabled).toBe(false)
+})
+
+it('recovers an uncertain Cloud reservation and restores the last receipt when refreshing', async () => {
+  const view = async () => ({ available: true, cloudTransferPreview: true, cloudTransferReservation: true, admissions: [], runs: [] })
+  const recordedAt = '2026-12-10T12:00:00.000Z'
+  const receipt = { intentKey: 'cloud-intent', state: 'recorded-locally', recordedAt }
+  const preview = { metadata: {}, projectName: 'Support', account: { chain: 'evm', wallet: 'fixture' },
+    key: receipt.intentKey, revision: 'current', receipt }
+  const confirmed = { state: 'pending-import', intentKey: receipt.intentKey, receiptId: 'cloud-receipt', sourceReceiptId: 'source', recordedAt }
+  const previewCloudTransfer = vi.fn().mockResolvedValueOnce(preview)
+    .mockResolvedValueOnce({ ...preview, reservation: { state: 'request-started' } })
+    .mockResolvedValueOnce({ ...preview, reservation: confirmed })
+    .mockResolvedValue({ ...preview, reservation: { state: 'needs-recovery' } })
+  const reserveCloudTransfer = vi.fn().mockRejectedValueOnce(new Error('The destination did not confirm.'))
+    .mockResolvedValueOnce(confirmed)
+  window.perkos.kernelExecution = { view, previewCloudTransfer, reserveCloudTransfer }
+  await render()
+  await click('Preview Cloud transfer')
+  await click('Reserve Cloud destination')
+  expect(container.textContent).toContain('The source may already be closed to new work.')
+  expect(buttons('Reserve Cloud destination')).toHaveLength(0)
+  expect(reserveCloudTransfer).toHaveBeenCalledTimes(1)
+  await click('Recover Cloud reservation')
+  await click('Refresh Cloud preview')
+  expect(container.textContent).toContain('Import pending in the last receipt. Receipt cloud-receipt')
+  expect(buttons('Recover Cloud reservation')).toHaveLength(0)
+  await click('Refresh Cloud preview')
+  expect(container.textContent).toContain('Restore the enrolled connection and matching reservation record')
+  expect(container.textContent).not.toContain('cloud-receipt')
+  expect(buttons('Reserve Cloud destination')).toHaveLength(0)
+  expect(reserveCloudTransfer.mock.calls).toEqual([['p', 'current'], ['p', 'current']])
+})
+
 it('discloses file and note access under the Full access selection', async () => {
   await render()
   const access = field('Access')
@@ -45,6 +166,33 @@ it('discloses file and note access under the Full access selection', async () =>
   await change(access, 'ask')
   expect(hint()).not.toContain(disclosure)
   expectNoWrites()
+})
+
+it('shows project permissions before assigning a reusable local profile', async () => {
+  const assignment = { seat: 'support', role: 'builder', agentId: 'worker', agentName: 'Assistant', nodeId: 'local' }
+  window.perkos.desks = {
+    reusableProfiles: vi.fn().mockResolvedValue([{ id: 'support', name: 'Support', profiles: [{ id: 'worker', name: 'Assistant', version: 2 }] }]),
+    profilePreview: vi.fn().mockResolvedValue({
+      revision: 'reviewed', seat: assignment, profile: { id: 'worker', name: 'Assistant', version: 2 },
+      runtime: 'local', access: 'full', workspaceConfigured: true, allowedCommands: 2, integrations: ['ticket-read'],
+    }),
+    assignProfile: vi.fn().mockResolvedValue(assignment),
+  }
+  await render({ project: { ...project, desk: { descriptor: {} } } })
+  await change(field('Access'), 'full')
+  expect(buttons('Reuse an agent profile')[0].disabled).toBe(true)
+  await change(field('Access'), 'ask')
+  await click('Reuse an agent profile')
+  await change(field('Vacant desk seat'), 'support')
+  await change(field('Agent profile'), 'worker')
+  expect(buttons('Assign profile')).toHaveLength(0)
+  await click('Preview access')
+  expect(container.querySelector('[aria-label="Project permission preview"]').textContent).toContain('Any command on this computer')
+  expect(container.textContent).toContain('Integrations require their own review: ticket-read')
+  expect(window.perkos.desks.assignProfile).not.toHaveBeenCalled()
+  await click('Assign profile')
+  expect(window.perkos.desks.assignProfile).toHaveBeenCalledExactlyOnceWith('p', 'support', 'worker', 'reviewed')
+  expect(container.querySelector('[role="status"]').textContent).toBe('Assistant assigned to Support.')
 })
 
 it('defaults to cleaning up finished tasks after 24 hours and saves both settings', async () => {
@@ -105,25 +253,47 @@ it('exports the project audit and reports a saved file', async () => {
   expect(container.textContent).toContain('Audit trail saved.')
 })
 
-it('exports the current project as a desk, reports success and clears it on cancellation', async () => {
-  api.exportDesk = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+it('previews the exact Desk file before saving and keeps instructions excluded by default', async () => {
+  const preview = { name: 'shared.desk.json', json: JSON.stringify({ id: 'shared', seats: ['Builder'] }, null, 2), sha256: 'sample-hash' }
+  api.previewDeskExport = vi.fn().mockResolvedValue(preview)
+  api.saveDeskExport = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
   await render({ project: { ...project, id: 'desk-project' } })
   await click('Audit')
   await click('Export as desk')
-  expect(api.exportDesk).toHaveBeenCalledExactlyOnceWith('desk-project')
+  expect(api.previewDeskExport).toHaveBeenCalledExactlyOnceWith('desk-project', {})
   const row = field('Export as desk').closest('.project-setting')
-  expect(row.querySelector('[role="status"]').textContent).toBe('Desk file saved.')
+  expect(row.querySelector('input').checked).toBe(false)
+  expect(row.querySelector('pre').textContent).toBe(preview.json)
+  expect(api.saveDeskExport).not.toHaveBeenCalled()
+  await click('Cancel export')
+  expect(row.querySelector('pre')).toBeNull()
+  expect(api.saveDeskExport).not.toHaveBeenCalled()
+
   await click('Export as desk')
+  await act(async () => row.querySelector('input').click())
+  expect(api.previewDeskExport).toHaveBeenLastCalledWith('desk-project', { includeInstructions: true })
+  await click('Save Desk file')
+  expect(api.saveDeskExport).toHaveBeenLastCalledWith('desk-project', { includeInstructions: true }, preview.sha256)
   expect(row.querySelector('[role="status"]')).toBeNull()
+  expect(row.querySelector('pre').textContent).toBe(preview.json)
+  await click('Save Desk file')
+  expect(row.querySelector('[role="status"]').textContent).toBe('Desk file saved.')
+  expect(row.querySelector('pre')).toBeNull()
 })
 
-it('shows the error sentence when the desk export fails', async () => {
-  api.exportDesk = vi.fn().mockRejectedValue(new Error('The desk file could not be saved.'))
+it('requires refreshing the preview after the Desk changes', async () => {
+  api.previewDeskExport = vi.fn().mockResolvedValue({ name: 'shared.desk.json', json: '{}', sha256: 'sample-hash' })
+  api.saveDeskExport = vi.fn().mockRejectedValue(new Error('The Desk changed after preview. Refresh the preview before saving.'))
   await render()
   await click('Audit')
   await click('Export as desk')
-  expect(field('Export as desk').closest('.project-setting').querySelector('[role="status"]').textContent)
-    .toBe('The desk file could not be saved.')
+  await click('Save Desk file')
+  expect(field('Export as desk').closest('.project-setting').querySelector('[role="alert"]').textContent)
+    .toBe('The Desk changed after preview. Refresh the preview before saving.')
+  expect(buttons('Save Desk file')[0].disabled).toBe(true)
+  await click('Refresh preview')
+  expect(api.previewDeskExport).toHaveBeenCalledTimes(2)
+  expect(buttons('Save Desk file')[0].disabled).toBe(false)
 })
 
 it.each([
@@ -602,4 +772,23 @@ it('shows commands another computer allowed, waiting or declined, with Approve a
 
   await render({ project })
   expect(container.querySelector('[aria-label="Commands allowed on another computer"]')).toBeNull()
+})
+
+it('requires a separate confirmation before applying a previewed Desk version', async () => {
+  const next = { from: 1, to: 2, name: 'Support', description: 'Updated Desk', changes: ['Description'] }
+  window.perkos.desks = {
+    importFile: vi.fn().mockResolvedValue('preview-1'),
+    updateFromFile: vi.fn().mockResolvedValue(next),
+  }
+  await render({ project: { ...project, desk: { id: 'support', version: 1, descriptor: {} } } })
+  await click('Audit')
+  await click('Choose Desk update file')
+  expect(container.querySelector('[aria-label="Desk version"]').textContent).toContain('Version 1 → 2')
+  expect(window.perkos.desks.updateFromFile).toHaveBeenCalledExactlyOnceWith('p', 'preview-1')
+  await click('Cancel Desk update')
+  expect(window.perkos.desks.updateFromFile).toHaveBeenCalledOnce()
+  await click('Choose Desk update file')
+  await click('Apply Desk update')
+  expect(window.perkos.desks.updateFromFile).toHaveBeenLastCalledWith('p', 'preview-1', 1)
+  expect(container.querySelector('[aria-label="Desk version"] [role="status"]').textContent).toContain('version 2')
 })

@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { existsSync, lstatSync } from 'node:fs'
-import { cp, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises'
-import { basename, join } from 'node:path'
-import type { AgentAccessResult } from '../../shared/agent-access'
+import { constants, existsSync, lstatSync } from 'node:fs'
+import { cp, lstat, mkdir, mkdtemp, open, realpath, rm, stat, writeFile } from 'node:fs/promises'
+import { basename, dirname, join, resolve } from 'node:path'
+import type { AgentAccessResult, AgentEditFailure } from '../../shared/agent-access'
 import type { AccessMode, Project, ToolView } from '../../shared/contract'
+import { isFileEditTool } from './activity'
 import { unwrapShell } from '../plugins/runtime-subscriptions/vendors'
 import { git, gitFresh } from './git'
 import { isSafeCheck, readChecks } from './proof'
@@ -30,6 +31,33 @@ export function buildWorkspace(project: Project, folder: string, taskId: string,
   return { folder, taskId, access: project.access ?? 'ask', ...(allow.length ? { allow } : {}) }
 }
 
+async function checkProbeEdit(path: string, original: string, expected: string,
+  observed: boolean, failed: boolean): Promise<AgentEditFailure | undefined> {
+  try {
+    const before = await lstat(path)
+    if (!before.isFile() || before.nlink !== 1 || await realpath(dirname(path)) !== dirname(path)) return 'unavailable'
+    const limit = Math.max(original.length, expected.length + 2)
+    if (before.size > limit) return 'unexpected-content'
+    const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+    try {
+      const opened = await handle.stat()
+      if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== before.dev || opened.ino !== before.ino || opened.size > limit) return 'unavailable'
+      const buffer = Buffer.alloc(limit + 1)
+      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0)
+      const after = await lstat(path)
+      if (bytesRead !== opened.size || !after.isFile() || after.nlink !== 1 || after.dev !== opened.dev || after.ino !== opened.ino
+        || after.mtimeMs !== opened.mtimeMs || after.size !== opened.size || await realpath(dirname(path)) !== dirname(path)) return 'unavailable'
+      const content = buffer.subarray(0, bytesRead).toString('utf8')
+      if (bytesRead <= expected.length + 2 && content.trim() === expected) return undefined
+      if (content !== original) return 'unexpected-content'
+      return failed ? 'tool-failed' : observed ? 'unchanged' : 'not-observed'
+    } finally { await handle.close() }
+  } catch {
+    // Only the verification status is shared with the board.
+    return 'unavailable'
+  }
+}
+
 export async function runAgentAccess(
   project: Project | undefined, root: string, stop: AbortSignal, turn: AccessTurn, reachGithub = githubReachable,
 ): Promise<AgentAccessResult> {
@@ -37,6 +65,7 @@ export async function runAgentAccess(
   const skipped: NonNullable<AgentAccessResult['skipped']> = {}
   const github = reachGithub(stop)
   let folderReady = false
+  let editFailure: AgentEditFailure | undefined
   let temporary: string | undefined
   try {
     stop.throwIfAborted()
@@ -79,8 +108,10 @@ export async function runAgentAccess(
         skipped.commit = true
       }
       folderReady = true
-      const path = join(folder, file)
-      await writeFile(path, nonce + '\n', { flag: 'wx' })
+      editFailure = 'unavailable'
+      const path = join(await realpath(folder), file)
+      const original = nonce + '\n'
+      await writeFile(path, original, { flag: 'wx' })
       if (repository) {
         try {
           await runWorktreeSetup({ projectRoot: project.folder, worktreePath: folder, signal: prepare, implicitNpm: true,
@@ -102,8 +133,17 @@ export async function runAgentAccess(
         'Stay in the supplied folder. Do not access credentials, contact GitHub, push, or print tool output.',
       ].join('\n')
       const signal = AbortSignal.any([stop, AbortSignal.timeout(90_000)])
+      let triedEdit = false
+      let reportedEditFailure = false
       try {
         const reply = await turn(prompt, buildWorkspace(project, folder, id, checks ?? []), signal, tool => {
+          if (isFileEditTool(tool.name)) {
+            const target = resolve(folder, tool.title)
+            if (target === resolve(folder, file) || target === path) {
+              triedEdit = true
+              reportedEditFailure ||= tool.state === 'failed'
+            }
+          }
           if (tool.state !== 'done') return
           if (tool.name.toLowerCase() === 'read' && tool.output?.includes(nonce)) passed.read = true
           if (check && tool.name.toLowerCase() === 'bash'
@@ -115,8 +155,8 @@ export async function runAgentAccess(
         // Only evidence and fixed result text leave this turn, even on runtime failure.
       }
       if (!stop.aborted) {
-        const info = await lstat(path).catch(() => undefined) // Silent: A missing or unreadable probe file fails the edit row.
-        passed.edit = !!info?.isFile() && info.size <= edited.length + 2 && (await readFile(path, 'utf8')).trim() === edited
+        editFailure = await checkProbeEdit(path, original, edited, triedEdit, reportedEditFailure)
+        passed.edit = editFailure === undefined
         if (base !== undefined) {
           const verify = (args: string[]) => gitFresh(folder, args, 5_000, stop)
           const [head, current, content] = await Promise.all([
@@ -133,5 +173,5 @@ export async function runAgentAccess(
     if (temporary !== undefined) await rm(temporary, { recursive: true, force: true }).catch(() => undefined) // Silent: Cleanup is best effort.
   }
   passed.github = await github
-  return { at: Date.now(), folderReady, passed, ...(skipped.run || skipped.commit ? { skipped } : {}) }
+  return { at: Date.now(), folderReady, passed, ...(editFailure && { editFailure }), ...(skipped.run || skipped.commit ? { skipped } : {}) }
 }

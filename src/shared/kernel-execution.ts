@@ -1,0 +1,67 @@
+import type { WalletChain } from './contract'
+
+export interface KernelProjectTarget {
+  scope: { organizationId: string; projectId: string }
+  authority: { authorityId: string; authorityEpoch: number }
+}
+
+export interface KernelCloudTransferPreview {
+  account: { chain: WalletChain; wallet: string }
+  projectName: string
+  metadata: KernelProjectTarget & {
+    intent: 'transfer-project'
+    source: { organizationId: string; projectId: string }
+  }
+  key: string
+  revision: string
+  receipt?: KernelCloudTransferReceipt
+  reservation?: KernelCloudReservationStatus
+  approvalPending?: true
+}
+
+export interface KernelCloudTransferReceipt {
+  intentKey: string
+  state: 'recorded-locally'
+  recordedAt: string
+}
+
+export interface KernelCloudReservationConfirmation {
+  account: KernelCloudTransferPreview['account']
+  projectName: string
+  intent: { intentKey: string; source: KernelProjectTarget; destination: KernelProjectTarget }
+  sourceOrigin: string
+  destinationOrigin: string
+}
+
+export interface KernelCloudReservationReceipt {
+  state: 'pending-import'
+  intentKey: string
+  receiptId: string
+  sourceReceiptId: string
+  recordedAt: string
+}
+
+export type KernelCloudReservationStatus = KernelCloudReservationReceipt | { state: 'request-started' | 'needs-recovery' }
+
+/** The desktop receives only the identifiers needed to follow a Kernel execution. */
+export interface KernelRunView {
+  runId: string
+  attemptId?: string
+  state?: 'queued' | 'running' | 'waiting' | 'cancelling' | 'reconciling' | 'interrupted' | 'succeeded' | 'failed' | 'cancelled'
+  problem?: 'access' | 'cursor' | 'connection'
+}
+
+export interface KernelAdmissionView {
+  taskId: string
+  taskRevision: number
+  state: 'pending' | 'committed' | 'rejected'
+  runId?: string
+}
+
+export interface KernelExecutionView {
+  available: boolean
+  cloudTransferPreview?: true
+  cloudTransferReservation?: true
+  runs: KernelRunView[]
+  admissions: KernelAdmissionView[]
+}

@@ -7,6 +7,7 @@ import { RemoteAccess, type RemoteOptions } from '../remote'
  * built-in plugins in a fixed order. Person-installed plugins and settings
  * will load after the built-ins so they win.
  */
+import { X509Certificate } from 'node:crypto'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import * as runtimeBuiltin from '../plugins/runtime-builtin'
@@ -33,6 +34,9 @@ import { ProjectChat } from './project-chat'
 import { SparkyDesk } from './sparky-desk'
 import { watchRequests } from './sparky-requests'
 import { Projects } from './projects'
+import { KernelExecution } from './kernel-execution'
+import { createCloudReservationGrantClient } from './kernel-cloud-grant'
+import { readCloudReservationEnrollment } from './kernel-cloud-profile'
 import { Work } from './work'
 import { Runtimes } from './runtimes'
 import { type SecretBox, Secrets } from './secrets'
@@ -55,7 +59,8 @@ import { linkGrants, sharesLog } from '../link-permission'
 import { Stats, type StatsWorker } from './stats'
 import { Plans } from './plan'
 import { Roster } from './roster'
-import { Account } from './account'
+import { Account, DEFAULT_ACCOUNT_ISSUER } from './account'
+import { createCloudBrowserApproval, type CloudBrowserApproval } from './kernel-cloud-browser-approval'
 import { Log } from './log'
 import { journalPerformance } from './perf'
 import type { ListenerMailProvider } from './listener-mail'
@@ -66,15 +71,24 @@ import { watchOutsideWaits } from './outside-waits'
 import { recoverUpdate } from './update-restore'
 import { BEAT_MS, beatRun, endRun, startRun } from './run-marker'
 
+type CloudGrantIssuer = Parameters<typeof createCloudReservationGrantClient>[0]
+
 export interface CoreOptions {
   statsWorker?: StatsWorker
   /** Supplied by a compatible provider with pre-provisioned inbox credentials. */
   mailProvider?: ListenerMailProvider
+  /** A desktop host supplies its enrolled transport and its separate source of human approval. */
+  cloudReservationEnrollment?: { destinationCertificate: string } & (
+    | { issuer: CloudGrantIssuer; browserApproval?: never }
+    | { issuer: Omit<Extract<CloudGrantIssuer, { mode: 'approval-handle' }>, 'mode' | 'resolveApprovalHandle'>
+      browserApproval: Omit<CloudBrowserApproval, 'request'> & { request?: CloudBrowserApproval['request'] } }
+  )
   /** Folder for bots, chats and settings. */
   dataDir: string
   /** The standalone server has no local window for desktop-only decisions. */
   headless?: boolean
   appLoad?: ((cores: number) => nodeLoad.AppLoad) | undefined
+  windowState?: (() => nodeLoad.RuntimeWindowState) | undefined
   electronMetrics?: (() => nodeLoad.ElectronMetrics) | undefined
   /** Enable the built-in computer load monitor. Defaults to true. */
   nodeLoad?: boolean
@@ -145,8 +159,11 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(Secrets, { dataDir: options.dataDir, box: options.box })
   // The person's PerkOS account, when they sign in. The app works the same without one.
   // PERKOS_ACCOUNT_ISSUER points the sign-in at another service, such as one running on this computer for a trial.
-  const issuer = process.env['PERKOS_ACCOUNT_ISSUER']?.trim()
-  await ctx.plugin(Account, { dataDir: options.dataDir, ...(options.openUrl === undefined ? {} : { openUrl: options.openUrl }), ...(issuer ? { issuer } : {}) })
+  const issuer = process.env['PERKOS_ACCOUNT_ISSUER']?.trim().replace(/\/+$/, '') || undefined
+  const signIn = URL.parse(process.env['PERKOS_ACCOUNT_AUTHORIZE_URL']?.trim() ?? '')
+  const authorizeUrl = issuer && issuer !== DEFAULT_ACCOUNT_ISSUER && signIn?.protocol === 'https:' &&
+    !signIn.username && !signIn.password ? signIn.href : undefined
+  await ctx.plugin(Account, { dataDir: options.dataDir, openUrl: options.openUrl, issuer, authorizeUrl })
   await ctx.plugin(Nodes, { dataDir: options.dataDir, linksReady: options.linksReady })
   if (options.build !== undefined) {
     const { version, commit, date } = options.build
@@ -175,8 +192,36 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(LiveTurns)
   await ctx.plugin(Chats, { dataDir: options.dataDir })
   await ctx.plugin(Projects, { dataDir: options.dataDir })
+  let cloudReservation: ConstructorParameters<typeof KernelExecution>[1]['cloudReservation']
+  try {
+    const enrollment: CoreOptions['cloudReservationEnrollment'] = options.headless ? undefined : options.cloudReservationEnrollment
+      ?? (options.openUrl ? await readCloudReservationEnrollment(options.dataDir, ctx.secrets, ctx.account.cloudBrowserOrigin()) : undefined)
+    if (enrollment) {
+      const { destinationCertificate } = enrollment
+      let issuer: CloudGrantIssuer
+      if (enrollment.browserApproval === undefined) {
+        issuer = enrollment.issuer
+      } else {
+        if (!options.openUrl) throw new Error('Cloud browser approval requires a desktop browser.')
+        const browser = enrollment.browserApproval
+        const request: CloudBrowserApproval['request'] = browser.request
+          ?? (({ action, body }, wallet, signal) => ctx.account.cloudBrowserReservation(action, wallet, body, signal))
+        issuer = { ...enrollment.issuer, mode: 'approval-handle',
+          resolveApprovalHandle: createCloudBrowserApproval({ ...browser, request }, enrollment.issuer.enrollment.bindingId, options.openUrl) }
+      }
+      cloudReservation = {
+        destination: { origin: issuer.enrollment.destinationOrigin, certificate: new X509Certificate(destinationCertificate).toString() },
+        requestGrant: createCloudReservationGrantClient(issuer),
+      }
+    }
+  } catch { // Silent: Invalid enrollment must not stop the local app or disclose its keys in the log.
+    ctx.log.write('warn', 'kernel.cloud_enrollment_invalid')
+  }
+  await ctx.plugin(KernelExecution, { dataDir: options.dataDir, cloudReservation })
   // Work can begin reconciling queued reviews while the other services load.
-  if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, { dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics })
+  if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, {
+    dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics, windowState: options.windowState,
+  })
   await ctx.plugin(Work, { dataDir: options.dataDir, runtimeGraceMs: 90_000 })
   // Copies left by a closed app in the work folder's temporary folder, now that Work has chosen it.
   const workTemp = workTempRoot()
