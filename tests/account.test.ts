@@ -1,14 +1,17 @@
+import { execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, type KeyObject, sign } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer, request as httpRequest, type Server } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { getCACertificates, setDefaultCACertificates, TLSSocket } from 'node:tls'
 import { Context } from '@deepseek-ai/cordis'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { Account, ACCOUNT_CLIENT, CONFIRM_WALLET_MS, readCodeAnswer, shownName, type AccountView } from '../src/main/core/account'
 import { fileBox } from '../src/main/core/file-box'
-import { proofKey, signedBy } from '../src/main/core/node-key'
+import { proofKey, signedBy, thumbprintOf } from '../src/main/core/node-key'
 import { Secrets } from '../src/main/core/secrets'
 
 const EVM = '0x52908400098527886e0f7030069857d2e4169ee7'
@@ -24,6 +27,7 @@ let jwk: Record<string, unknown>
 /** What the fake service puts in the identity it signs; a test changes it to try a bad one. */
 let identity: Record<string, unknown>
 let supportTokenSubject: string | undefined
+let cloudTokens: ((proof: string | undefined) => Record<string, unknown>) | undefined
 /** The key the fake service signs with; a test swaps it for one the service never published. */
 let signer: KeyObject
 /** What the fake service says about itself; a test changes it to a service with no sign-in page. */
@@ -133,7 +137,8 @@ beforeEach(async () => {
         if (renewals === 'no-token') return send(200, { access_token: 'access', expires_in: 900 })
         minted += 1
         live.add(`refresh-${minted}`)
-        return send(200, { id_token: idToken(identity), access_token: 'access', refresh_token: `refresh-${minted}`, expires_in: 900 })
+        return send(200, { id_token: idToken(identity), access_token: 'access', refresh_token: `refresh-${minted}`, expires_in: 900,
+          ...cloudTokens?.(typeof request.headers.dpop === 'string' ? request.headers.dpop : undefined) })
       }
       exchanged.push(body)
       const challenge = codes.get(body['code'] ?? '')
@@ -146,13 +151,15 @@ beforeEach(async () => {
       const access = supportTokenSubject === undefined ? { access_token: 'access' } : {
         access_token: idToken({ ...identity, sub: supportTokenSubject }), token_type: 'DPoP',
       }
-      send(200, { id_token: idToken(identity), ...access, refresh_token: 'refresh-token-kept-in-the-keychain', expires_in: 900 })
+      send(200, { id_token: idToken(identity), ...access, refresh_token: 'refresh-token-kept-in-the-keychain', expires_in: 900,
+        ...cloudTokens?.(typeof request.headers.dpop === 'string' ? request.headers.dpop : undefined) })
     })
   })
   await new Promise<void>(resolve => service.listen(0, '127.0.0.1', () => resolve()))
   issuer = `http://127.0.0.1:${(service.address() as AddressInfo).port}`
   identity = { iss: issuer, aud: ACCOUNT_CLIENT, sub: EVM, wallet_chain: 'evm', exp: Math.floor(Date.now() / 1000) + 600 }
   supportTokenSubject = undefined
+  cloudTokens = undefined
   metadata = { issuer, authorization_endpoint: `${issuer}/authorize`, grant_types_supported: ['refresh_token', 'authorization_code'] }
   asked.length = 0
   ended.length = 0
@@ -287,6 +294,109 @@ it('binds each Support request to the live session, HTTP method, and verificatio
   expect(submitted.dpop).not.toBe(listed.dpop)
   await service.signOut()
   await expect(service.supportHeaders('GET', owner)).rejects.toThrow('Sign in')
+})
+
+it('sends Cloud browser reservations only over TLS with a fresh proof for the exact action', async () => {
+  const keyFile = join(dataDir, 'cloud-oauth-key.pem')
+  const certFile = join(dataDir, 'cloud-oauth-cert.pem')
+  execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-sha256',
+    '-days', '1', '-subj', '/CN=Runtime Cloud Fixture', '-addext', 'subjectAltName=IP:127.0.0.1', '-keyout', keyFile, '-out', certFile],
+  { stdio: 'ignore', timeout: 10_000 })
+  const cert = readFileSync(certFile)
+  const trusted = getCACertificates('default')
+  const calls: Array<{ url: string; method: string; protocol: string | null; authorization: string; dpop: string; body: unknown }> = []
+  const handle = 'pcra_' + 'h'.repeat(43)
+  let mode: 'ok' | 'redirect' | 'oversize' | 'secret-error' | 'wait' = 'ok'
+  const tls = createHttpsServer({ cert, key: readFileSync(keyFile), minVersion: 'TLSv1.3' }, (request, response) => {
+    let raw = ''
+    request.setEncoding('utf8').on('data', chunk => { raw += chunk }).on('end', () => {
+      calls.push({ url: request.url!, method: request.method!, protocol: (request.socket as TLSSocket).getProtocol(), authorization: request.headers.authorization!,
+        dpop: request.headers.dpop as string, body: JSON.parse(raw) })
+      const expiresAt = new Date(Date.now() + 10_000).toISOString()
+      if (mode === 'wait') return
+      if (mode === 'redirect') return response.writeHead(307, { location: '/redirected' }).end()
+      if (mode === 'oversize') return response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify('x'.repeat(9_000)))
+      response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
+      if (mode === 'secret-error') return response.end(JSON.stringify({ rejected: handle }))
+      return response.end(JSON.stringify(request.url?.endsWith('/start') ? { expiresAt } : { status: 'approved', handle, expiresAt }))
+    })
+  })
+  const fakeIssuer = issuer
+  const actualFetch = globalThis.fetch
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
+    // The existing sign-in and token fixture uses loopback HTTP. Reservation requests below use real TLS.
+    const address = typeof input === 'string' && input.startsWith(issuer + '/') ? fakeIssuer + input.slice(issuer.length) : input
+    return actualFetch(address, init)
+  })
+  setDefaultCACertificates([...trusted, cert])
+  try {
+    await new Promise<void>(resolve => tls.listen(0, '127.0.0.1', () => resolve()))
+    issuer = `https://127.0.0.1:${(tls.address() as AddressInfo).port}`
+    identity = { ...identity, iss: issuer, sid: 'session-1' }
+    metadata = { ...metadata, issuer, authorization_endpoint: `${issuer}/authorize` }
+    let claimsOverride: Record<string, unknown> = {}
+    let tokenType = 'DPoP'
+    cloudTokens = proof => ({
+      access_token: idToken({ ...identity, aud: issuer, typ: 'account', client_id: ACCOUNT_CLIENT,
+        cnf: { jkt: thumbprintOf(proofKey(proof)!) }, ...claimsOverride }),
+      token_type: tokenType, device_id: 'registered-device', expires_in: renewAsks === 0 ? 1 : 900,
+    })
+    const service = await account(signsIn)
+    await service.signIn()
+    const signal = new AbortController().signal
+    const collectorSecret = 'crs_' + 'c'.repeat(43)
+    const start = { subject: { accountId: EVM, deviceId: 'registered-device', deviceEpoch: 1 }, code: 'crb_' + 'b'.repeat(43), collectorSecret }
+    const collect = { collectorSecret }
+    const prefix = '/oauth2/runtime-transfer/approval/'
+    await expect(service.cloudBrowserReservation('start', EVM, { ...start, subject: { ...start.subject, deviceEpoch: 0 } }, signal)).rejects.toThrow('invalid')
+    await expect(service.cloudBrowserReservation('start', EVM, { ...start, subject: { ...start.subject, deviceId: 'another' } }, signal)).rejects.toThrow('invalid')
+    await expect(service.cloudBrowserReservation('collect', '0x' + 'a'.repeat(40), collect, signal)).rejects.toThrow('matching PerkOS wallet')
+    await expect(service.cloudBrowserReservation('collect', EVM, { collectorSecret: 'x'.repeat(9_000) }, signal)).rejects.toThrow('invalid')
+    expect(calls).toHaveLength(0)
+    await expect(service.cloudBrowserReservation('start', '0x' + EVM.slice(2).toUpperCase(), start, signal)).resolves.toEqual({ expiresAt: expect.any(String) })
+    await expect(service.cloudBrowserReservation('collect', EVM, collect, signal)).resolves.toMatchObject({ status: 'approved', handle })
+    expect(renewAsks).toBe(1)
+    expect(calls.map(({ url, method, body }) => ({ url, method, body }))).toEqual([
+      { method: 'POST', url: prefix + 'start', body: start }, { method: 'POST', url: prefix + 'collect', body: collect },
+    ])
+    for (const call of calls) {
+      expect(call.protocol).toBe('TLSv1.3')
+      expect(call.authorization).toMatch(/^DPoP /)
+      expect(signedBy(call.dpop, proofKey(call.dpop)!, 'dpop+jwt')).toMatchObject({ htm: 'POST', htu: issuer + call.url,
+        ath: createHash('sha256').update(call.authorization.slice(5)).digest('base64url') })
+    }
+    expect(calls[0]!.dpop).not.toBe(calls[1]!.dpop)
+    for (const failure of ['redirect', 'oversize', 'secret-error'] as const) {
+      mode = failure
+      const before = calls.length
+      await expect(service.cloudBrowserReservation('collect', EVM, collect, signal)).rejects.toThrow('could not confirm')
+      expect(calls).toHaveLength(before + 1)
+      expect(calls.at(-1)?.url).toBe(prefix + 'collect')
+    }
+    mode = 'wait'
+    const abort = new AbortController()
+    const wait = service.cloudBrowserReservation('collect', EVM, collect, abort.signal)
+    const failed = expect(wait).rejects.toThrow(/aborted/i)
+    await vi.waitFor(() => expect(calls).toHaveLength(6))
+    abort.abort()
+    await failed
+    expect(calls).toHaveLength(6)
+    tokenType = 'Bearer'
+    await expect(service.renew()).resolves.toBe('renewed')
+    await expect(service.cloudBrowserReservation('collect', EVM, collect, signal)).rejects.toThrow('matching PerkOS wallet')
+    tokenType = 'DPoP'
+    claimsOverride = { sid: undefined }
+    await expect(service.renew()).resolves.toBe('renewed')
+    await expect(service.cloudBrowserReservation('collect', EVM, collect, signal)).rejects.toThrow('matching PerkOS wallet')
+    await service.signOut()
+    await expect(service.cloudBrowserReservation('collect', EVM, collect, signal)).rejects.toThrow('matching PerkOS wallet')
+    expect(calls).toHaveLength(6)
+  } finally {
+    fetch.mockRestore()
+    tls.closeAllConnections()
+    await new Promise<void>(resolve => tls.close(() => resolve()))
+    setDefaultCACertificates(trusted)
+  }
 })
 
 it('only finishes with the answer to its own sign-in, reached by this computer\'s number', async () => {

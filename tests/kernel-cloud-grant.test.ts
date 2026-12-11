@@ -122,8 +122,10 @@ it('issues the exact approved reservation with independent human and enrolled mT
   }
 })
 
-it.each(['human session', 'browser approval'])('enables the %s through desktop core and keeps headless and malformed enrollment inactive', async mode => {
-  const throughBrowser = mode === 'browser approval'
+it.each(['human session', 'provided browser approval', 'account browser approval'])(
+  'enables the %s through desktop core and keeps headless and malformed enrollment inactive', async mode => {
+  const throughBrowser = mode !== 'human session'
+  const throughAccount = mode === 'account browser approval'
   const dir = mkdtempSync(join(tmpdir(), 'perkos-cloud-core-enrollment-'))
   const serverIdentity = tlsIdentity(dir, 'core-issuer', 'serverAuth')
   const identity = tlsIdentity(dir, 'core-desktop', 'clientAuth')
@@ -182,7 +184,7 @@ it.each(['human session', 'browser approval'])('enables the %s through desktop c
       : { status: 'approved', handle, expiresAt: new Date(Date.now() + 40_000).toISOString() })
     const cloudReservationEnrollment: NonNullable<CoreOptions['cloudReservationEnrollment']> = throughBrowser
       ? { destinationCertificate: certificate, issuer, browserApproval: { browserOrigin: 'https://signin.fixture.invalid',
-        deviceId: 'enrolled-desktop', deviceEpoch: 2, request: browserRequest } }
+        deviceId: 'enrolled-desktop', deviceEpoch: 2, ...(throughAccount ? {} : { request: browserRequest }) } }
       : { destinationCertificate: certificate, issuer: { ...issuer, resolveHumanConsent } }
     core = await boot()
     const project = core.ctx.projects.create({ orgId: core.ctx.orgs.active(), name: 'Enrolled desktop project' })
@@ -202,6 +204,10 @@ it.each(['human session', 'browser approval'])('enables the %s through desktop c
 
     core = await boot({ cloudReservationEnrollment })
     vi.spyOn(core.ctx.account, 'get').mockReturnValue(account)
+    const fromAccount = vi.spyOn(core.ctx.account, 'cloudBrowserReservation').mockImplementation(async (action, wallet, body) => {
+      expect(wallet).toBe(accountId)
+      return browserRequest({ action, body } as CloudBrowserRequest)
+    })
     expect(core.ctx.kernelExecution.view(project.id).cloudTransferReservation).toBe(true)
     const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
     const api = createApi(core.ctx, {
@@ -215,6 +221,7 @@ it.each(['human session', 'browser approval'])('enables the %s through desktop c
       await expect(reserve()).resolves.toBeNull()
       expect(resolveHumanConsent).not.toHaveBeenCalled()
       expect(browserRequest).not.toHaveBeenCalled()
+      expect(fromAccount).not.toHaveBeenCalled()
       expect(openUrl).not.toHaveBeenCalled()
       expect(issue).not.toHaveBeenCalled()
       await expect(reserve()).resolves.toMatchObject({ state: 'pending-import', receiptId: 'destination_receipt' })
@@ -223,6 +230,7 @@ it.each(['human session', 'browser approval'])('enables the %s through desktop c
         expect(resolveHumanConsent).not.toHaveBeenCalled()
         expect(openUrl).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('https://signin.fixture.invalid/cloud-reservation#crb_'))
         expect(browserRequest).toHaveBeenCalledTimes(2)
+        expect(fromAccount).toHaveBeenCalledTimes(throughAccount ? 2 : 0)
         expect(browserRequest.mock.calls[0]![0]).toMatchObject({ action: 'start', body: {
           subject: { accountId, principalId, sourceOrigin, destinationOrigin, intent, bindingId: enrollment.bindingId,
             deviceId: 'enrolled-desktop', deviceEpoch: 2 },

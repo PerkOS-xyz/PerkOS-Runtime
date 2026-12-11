@@ -80,7 +80,7 @@ export interface CoreOptions {
   cloudReservationEnrollment?: { destinationCertificate: string } & (
     | { issuer: CloudGrantIssuer; browserApproval?: never }
     | { issuer: Omit<Extract<CloudGrantIssuer, { mode: 'approval-handle' }>, 'mode' | 'resolveApprovalHandle'>
-      browserApproval: CloudBrowserApproval }
+      browserApproval: Omit<CloudBrowserApproval, 'request'> & { request?: CloudBrowserApproval['request'] } }
   )
   /** Folder for bots, chats and settings. */
   dataDir: string
@@ -197,8 +197,11 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
         issuer = enrollment.issuer
       } else {
         if (!options.openUrl) throw new Error('Cloud browser approval requires a desktop browser.')
+        const browser = enrollment.browserApproval
+        const request: CloudBrowserApproval['request'] = browser.request
+          ?? (({ action, body }, wallet, signal) => ctx.account.cloudBrowserReservation(action, wallet, body, signal))
         issuer = { ...enrollment.issuer, mode: 'approval-handle',
-          resolveApprovalHandle: createCloudBrowserApproval(enrollment.browserApproval, enrollment.issuer.enrollment.bindingId, options.openUrl) }
+          resolveApprovalHandle: createCloudBrowserApproval({ ...browser, request }, enrollment.issuer.enrollment.bindingId, options.openUrl) }
       }
       cloudReservation = {
         destination: { origin: issuer.enrollment.destinationOrigin, certificate: new X509Certificate(destinationCertificate).toString() },
