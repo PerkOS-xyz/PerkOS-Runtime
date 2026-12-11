@@ -447,3 +447,45 @@ it('issues, copies and revokes a separate local inference reservation from Model
     else Object.defineProperty(navigator, 'clipboard', previous)
   }
 })
+
+it('estimates the cost of a closed reservation from Models and clears rates for the next receipt', async () => {
+  const observed = (id, state = 'ended', tokenUsage = { counted: 1, unreported: 0, input: 250_000, output: 125_000 }) => ({
+    sha256: 'a'.repeat(64), receipt: { version: 1, pendingRequests: 0, usage: {
+      id, model: small().id, state, admitted: 3, completed: 1, failed: 1, cancelled: 1, upstreamRequests: 3,
+      upstreamElapsedMs: 50, tokenUsage,
+    } },
+  })
+  const first = observed('first-reservation')
+  const original = JSON.stringify(first)
+  const reservationUsage = vi.fn().mockResolvedValueOnce(first)
+    .mockResolvedValueOnce(observed('new-reservation'))
+    .mockResolvedValueOnce(observed('partial', 'ended', { counted: 0, unreported: 1, input: 0, output: 0 }))
+  vi.stubGlobal('runtimeInference', { status: async () => null, reservation: async () => null, reservationUsage })
+  await render({ computer: computer(), busy: false, models: [small({ inUse: true, ...onDisk(2.7) })] })
+  const panel = [...container.querySelectorAll('details')].find(each => each.querySelector('summary')?.textContent === 'Last reservation usage')
+  await press(panel.querySelector('summary'))
+  const fields = () => [...panel.querySelectorAll('fieldset input')]
+  const enter = (input, value) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  expect(panel.querySelector('legend').textContent).toBe('Cost estimate for completed generations')
+  expect(panel.textContent).toContain('Failed or cancelled requests may also consume resources.')
+  expect(fields().map(input => input.value)).toEqual(['', '', ''])
+  const [currency, input, output] = fields()
+  await enter(currency, 'USD')
+  await enter(input, '.40')
+  expect(panel.querySelector('output').textContent).toBe('')
+  await enter(output, '1.20')
+  expect(panel.querySelector('output').textContent).toBe('USD 0.25')
+  expect(JSON.stringify(first)).toBe(original)
+
+  const refresh = [...panel.querySelectorAll('button')].find(button => button.textContent === 'Refresh reservation usage')
+  await press(refresh)
+  expect(panel.textContent).toContain('new-reservation')
+  expect(fields().map(input => input.value)).toEqual(['', '', ''])
+  expect(panel.querySelector('output').textContent).toBe('')
+  await press(refresh)
+  expect(panel.textContent).toContain('Input and output token counts are required for every completed generation.')
+  expect(panel.querySelector('output')).toBeNull()
+})

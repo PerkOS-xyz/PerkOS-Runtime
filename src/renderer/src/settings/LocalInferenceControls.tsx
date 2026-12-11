@@ -1,6 +1,33 @@
 import { useEffect, useState } from 'react'
 import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation, type LocalInferenceReceiptExport, type LocalInferenceReservationUsage } from '../../../shared/contract'
 
+import { estimateInferenceCost, inferenceEstimateBasis, MAX_RATE_LENGTH } from './inference-estimate'
+
+function ReservationCostEstimate({ receipt }: { receipt: LocalInferenceReceiptExport | undefined }) {
+  const [currency, setCurrency] = useState('')
+  const [inputRate, setInputRate] = useState('')
+  const [outputRate, setOutputRate] = useState('')
+  const basis = inferenceEstimateBasis(receipt)
+  if ('unavailable' in basis) return <p className="hint">Cost estimate unavailable. {basis.unavailable}</p>
+  const estimate = estimateInferenceCost(basis.tokens, currency, inputRate, outputRate)
+  return <fieldset className="field">
+    <legend>Cost estimate for completed generations</legend>
+    <p className="hint">Uses engine-reported tokens. Failed or cancelled requests may also consume resources.</p>
+    <label className="field">Currency code
+      <input value={currency} onChange={event => setCurrency(event.target.value)} maxLength={3} spellCheck={false} />
+    </label>
+    <label className="field">Input rate per million tokens
+      <input inputMode="decimal" value={inputRate} onChange={event => setInputRate(event.target.value)} maxLength={MAX_RATE_LENGTH} />
+    </label>
+    <label className="field">Output rate per million tokens
+      <input inputMode="decimal" value={outputRate} onChange={event => setOutputRate(event.target.value)} maxLength={MAX_RATE_LENGTH} />
+    </label>
+    <output aria-label="Estimated cost">{estimate}</output>
+    {estimate === undefined && [currency, inputRate, outputRate].every(value => value.trim() !== '') &&
+      <p className="hint">Enter a supported currency code and nonnegative rates with up to nine whole digits and six decimal places.</p>}
+  </fieldset>
+}
+
 export function LocalInferenceControls({ model }: { model?: string }) {
   const api = window.runtimeInference
   const [connection, setConnection] = useState<LocalInferenceConnection | null>(null)
@@ -38,6 +65,7 @@ export function LocalInferenceControls({ model }: { model?: string }) {
   }
   const receipt = observed !== null && 'receipt' in observed ? observed : undefined
   const usage = observed && ('receipt' in observed ? observed.receipt.usage : observed)
+  const estimateReceipt = reservation !== null && reservation.id !== receipt?.receipt.usage.id ? undefined : receipt
   const unresolved = receipt?.receipt.pendingRequests ?? (usage === null ? 0 : usage.admitted - usage.completed - usage.failed - usage.cancelled)
   const base = connection === null ? '' : connection.origin + (protocol === 'messages' ? '' : '/v1')
   const run = async (operation: () => Promise<string>) => {
@@ -92,6 +120,7 @@ export function LocalInferenceControls({ model }: { model?: string }) {
               const { key, origin: _origin, ...current } = await api.reserve()
               setReservation(current)
               setReservedKey({ id: current.id, key })
+              setObserved(null)
               await refreshUsage().catch(() => {})
               return 'Reservation created.'
             })}>Reserve local capacity</button> : <>
@@ -142,6 +171,7 @@ export function LocalInferenceControls({ model }: { model?: string }) {
             </>}
             {receipt && <><dt>SHA-256</dt><dd><code>{receipt.sha256}</code></dd></>}
           </dl>}
+          <ReservationCostEstimate key={estimateReceipt?.receipt.usage.id} receipt={estimateReceipt} />
         </details>}
         {feedback && <p className={failed ? 'error-line' : 'hint'} role={failed ? 'alert' : 'status'}>{feedback}</p>}
       </div>
