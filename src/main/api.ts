@@ -20,7 +20,7 @@ import { scopePath } from './core/task-scope'
 import type { DeskAction } from '../shared/sparky-status'
 import { deskFromProject } from '../shared/desk-export'
 import { DESK_SETUP_PROPOSAL_PREFIX } from '../shared/desk-wizard'
-import { answerFor, checkAnswers, serializeDeskForPublish } from '../shared/desks'
+import { answerFor, checkAnswers, MAX_PORTABLE_DESK_BYTES, serializeDeskForPublish, type DeskExportOptions, type DeskExportPreview } from '../shared/desks'
 import { canRetryOwnerMerge } from '../shared/merges'
 import { modelRouteClass } from '../shared/model-choice'
 import { businessScope, noteLabel, strictestLabel, type PrivacyNote } from '../shared/knowledge-privacy'
@@ -187,7 +187,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
-  'desks.importFile', 'desks.updateFromFile',
+  'desks.importFile', 'desks.updateFromFile', 'projects.previewDeskExport', 'projects.saveDeskExport',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
   'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile',
 ])
@@ -1090,6 +1090,24 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     if (project === undefined) throw new Error('That project no longer exists.')
     return project
   }
+  const deskExport = (id: unknown, options?: DeskExportOptions) => {
+    const project = projectForAction(id)
+    const origin = ctx.desks.forProject(project.desk)
+    const desk = deskFromProject({ project, origin, agents: ctx.bots.list(), options })
+    const json = JSON.stringify(JSON.parse(serializeDeskForPublish(desk)), null, 2)
+    return { desk, json }
+  }
+  const previewDeskExport = (id: unknown, value: unknown): DeskExportPreview => {
+    if (!windowCaller || !host.saveDesk) throw new Error(NOT_FROM_A_DEVICE)
+    const includeInstructions = field(value, 'includeInstructions')
+    const asUpdate = field(value, 'asUpdate')
+    if ((includeInstructions !== undefined && typeof includeInstructions !== 'boolean')
+      || (asUpdate !== undefined && typeof asUpdate !== 'boolean')) throw new Error('Choose valid Desk export options.')
+    const { desk, json } = deskExport(id, { includeInstructions, asUpdate })
+    if (Buffer.byteLength(json) > MAX_PORTABLE_DESK_BYTES) throw new Error('Choose a Desk file under 256 KiB for sharing.')
+    const name = desk.id + (asUpdate === true ? '-v' + desk.version : '') + '.desk.json'
+    return { name, json, sha256: createHash('sha256').update(json).digest('hex') }
+  }
   const setProjectFolder = (id: string, folder: string): Project => {
     const firstFolder = ctx.projects.project(id)?.folder === undefined
     const updated = ctx.projects.setFolder(id, folder)
@@ -1457,11 +1475,15 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     },
     'projects.exportDesk': async id => {
       if (!host.local || !host.saveDesk) throw new Error(NOT_FROM_A_DEVICE)
-      const project = projectForAction(id)
-      const origin = ctx.desks.forProject(project.desk)
-      const desk = deskFromProject({ project, ...(origin === undefined ? {} : { origin }), agents: ctx.bots.list() })
-      const json = JSON.stringify(JSON.parse(serializeDeskForPublish(desk)), null, 2)
+      const { desk, json } = deskExport(id)
       return host.saveDesk(desk.id + '.desk.json', json)
+    },
+    'projects.previewDeskExport': previewDeskExport,
+    'projects.saveDeskExport': async (id, value, digest) => {
+      if (!windowCaller || !host.saveDesk) throw new Error(NOT_FROM_A_DEVICE)
+      const preview = previewDeskExport(id, value)
+      if (digest !== preview.sha256) throw new Error('The Desk changed after preview. Refresh the preview before saving.')
+      return host.saveDesk(preview.name, preview.json)
     },
     'listeners.list': id => ctx.listeners.list(text(id, 'project')),
     'listeners.save': (id, value) => {

@@ -4,6 +4,8 @@ import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, REVIEW_ROUND_CAP, MAX_REVIEW_ROUND_LIMIT } from '../../../shared/review'
 import { ArrowDown, ArrowUp, X } from 'lucide-react'
 import { DeskVersionUpdate } from './DeskVersionUpdate'
+import { DeskExport } from './DeskExport'
+import { isPortableDesk } from '../../../shared/desks'
 import type { Project, RouterSettings, Task } from '../../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../../shared/contract'
 import { BUILD_AGENT_EXCLUDED } from '../../../shared/routing'
@@ -140,7 +142,6 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
   const content = useRef<HTMLDivElement>(null)
   const reviewLimit = useRef<HTMLInputElement>(null)
   const [auditMessage, setAuditMessage] = useState('')
-  const [deskMessage, setDeskMessage] = useState('')
   const [repositoryMessage, setRepositoryMessage] = useState('')
   const [exporting, setExporting] = useState(false)
   const [typing, setTyping] = useState<string>()
@@ -419,11 +420,10 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
           onClick={() => void exportFile(() => window.perkos.projects.exportAudit(project.id), 'Audit trail saved.', setAuditMessage)}>Export audit trail</button>
         {auditMessage && <p role="status">{auditMessage}</p>}
       </div>}</Setting>
-      <Setting label="Export as desk" hint="Save this project's team, questions and look as a desk file, to publish it or share it. It carries no folders, keys, knowledge, chats or tasks.">{id => <div>
-        <button id={id} type="button" className="ghost" disabled={exporting} aria-describedby={id + '-hint'}
-          onClick={() => void exportFile(() => window.perkos.projects.exportDesk(project.id), 'Desk file saved.', setDeskMessage)}>Export as desk</button>
-        {deskMessage && <p role="status">{deskMessage}</p>}
-      </div>}</Setting>
+      <Setting label="Export as desk" hint="Preview the team, setup questions and appearance in the file you’ll share. Project folders, keys, knowledge, chats and tasks are excluded.">{id =>
+        <DeskExport key={project.id} projectId={project.id} fieldId={id} disabled={exporting}
+          canUpdate={project.desk?.descriptor !== undefined && isPortableDesk(project.desk.descriptor)} />}
+      </Setting>
       {project.desk?.descriptor !== undefined && <DeskVersionUpdate key={project.id} projectId={project.id} disabled={disabled || readOnly} />}
     </section>}
     <section hidden={section !== 'Appearance'} className="project-settings-section"><h2>Appearance</h2>

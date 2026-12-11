@@ -18,6 +18,7 @@ import { parsePluginsLock, PLUGIN_CATALOGUE_SOURCE } from './plugin-api'
 import { hasUnseen, withoutUnseen } from './unseen'
 
 /** The format used by the public catalogue envelope and descriptors without workflow columns. */
+export const MAX_PORTABLE_DESK_BYTES = 256 * 1024
 export const DESK_FORMAT = 1
 /** The descriptor format introduced for workflow columns. */
 export const DESK_COLUMNS_FORMAT = 2
@@ -32,6 +33,17 @@ export interface DeskUpdatePreview {
   to: number
   description: string
   changes: Array<'Desk name' | 'Description' | 'Home cards' | 'Sparky greeting and groups'>
+}
+
+export interface DeskExportOptions {
+  includeInstructions?: boolean
+  asUpdate?: boolean
+}
+
+export interface DeskExportPreview {
+  name: string
+  json: string
+  sha256: string
 }
 
 /** What a written answer may fill. */
@@ -449,6 +461,10 @@ export function readDesk(value: unknown): Desk {
 /** Check the descriptor, including its theme, before producing a publish payload. */
 export function serializeDeskForPublish(value: unknown): string {
   return JSON.stringify(readDesk(value))
+}
+
+export function isPortableDesk(desk: Desk): boolean {
+  return desk.tier === 'public' && !desk.repository && !desk.release && !desk.pluginsLock && !desk.seats.some(seat => seat.uses?.length)
 }
 
 /** Read a downloaded JSON payload before making the desk available. */

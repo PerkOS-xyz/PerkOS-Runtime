@@ -2557,6 +2557,8 @@ export interface PerkosApi {
   projects: {
     exportAudit(id: string): Promise<boolean>
     exportDesk(projectId: string): Promise<boolean>
+    previewDeskExport(projectId: string, options: import('./desks').DeskExportOptions): Promise<import('./desks').DeskExportPreview>
+    saveDeskExport(projectId: string, options: import('./desks').DeskExportOptions, sha256: string): Promise<boolean>
     list(): Promise<Project[]>
     create(draft: Pick<Project, 'orgId' | 'name'> & Partial<Pick<Project, 'goal'>>): Promise<Project>
     update(id: string, patch: Partial<Pick<Project, 'name' | 'goal' | 'key' | 'excludedBuildNodes' | 'excludedBuildAgents' | 'excludedReviewAgents' | 'fixStoppedTasks' | 'routingOrder' | 'mergingOrder' | 'cleanupFinishedTasks' | 'cleanupGraceHours' | 'sanitizeKnowledge' | 'mergeTrain'>> & { theme?: ProjectTheme | null }): Promise<Project>

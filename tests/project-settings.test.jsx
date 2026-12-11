@@ -132,25 +132,47 @@ it('exports the project audit and reports a saved file', async () => {
   expect(container.textContent).toContain('Audit trail saved.')
 })
 
-it('exports the current project as a desk, reports success and clears it on cancellation', async () => {
-  api.exportDesk = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false)
+it('previews the exact Desk file before saving and keeps instructions excluded by default', async () => {
+  const preview = { name: 'shared.desk.json', json: JSON.stringify({ id: 'shared', seats: ['Builder'] }, null, 2), sha256: 'sample-hash' }
+  api.previewDeskExport = vi.fn().mockResolvedValue(preview)
+  api.saveDeskExport = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
   await render({ project: { ...project, id: 'desk-project' } })
   await click('Audit')
   await click('Export as desk')
-  expect(api.exportDesk).toHaveBeenCalledExactlyOnceWith('desk-project')
+  expect(api.previewDeskExport).toHaveBeenCalledExactlyOnceWith('desk-project', {})
   const row = field('Export as desk').closest('.project-setting')
-  expect(row.querySelector('[role="status"]').textContent).toBe('Desk file saved.')
+  expect(row.querySelector('input').checked).toBe(false)
+  expect(row.querySelector('pre').textContent).toBe(preview.json)
+  expect(api.saveDeskExport).not.toHaveBeenCalled()
+  await click('Cancel export')
+  expect(row.querySelector('pre')).toBeNull()
+  expect(api.saveDeskExport).not.toHaveBeenCalled()
+
   await click('Export as desk')
+  await act(async () => row.querySelector('input').click())
+  expect(api.previewDeskExport).toHaveBeenLastCalledWith('desk-project', { includeInstructions: true })
+  await click('Save Desk file')
+  expect(api.saveDeskExport).toHaveBeenLastCalledWith('desk-project', { includeInstructions: true }, preview.sha256)
   expect(row.querySelector('[role="status"]')).toBeNull()
+  expect(row.querySelector('pre').textContent).toBe(preview.json)
+  await click('Save Desk file')
+  expect(row.querySelector('[role="status"]').textContent).toBe('Desk file saved.')
+  expect(row.querySelector('pre')).toBeNull()
 })
 
-it('shows the error sentence when the desk export fails', async () => {
-  api.exportDesk = vi.fn().mockRejectedValue(new Error('The desk file could not be saved.'))
+it('requires refreshing the preview after the Desk changes', async () => {
+  api.previewDeskExport = vi.fn().mockResolvedValue({ name: 'shared.desk.json', json: '{}', sha256: 'sample-hash' })
+  api.saveDeskExport = vi.fn().mockRejectedValue(new Error('The Desk changed after preview. Refresh the preview before saving.'))
   await render()
   await click('Audit')
   await click('Export as desk')
-  expect(field('Export as desk').closest('.project-setting').querySelector('[role="status"]').textContent)
-    .toBe('The desk file could not be saved.')
+  await click('Save Desk file')
+  expect(field('Export as desk').closest('.project-setting').querySelector('[role="alert"]').textContent)
+    .toBe('The Desk changed after preview. Refresh the preview before saving.')
+  expect(buttons('Save Desk file')[0].disabled).toBe(true)
+  await click('Refresh preview')
+  expect(api.previewDeskExport).toHaveBeenCalledTimes(2)
+  expect(buttons('Save Desk file')[0].disabled).toBe(false)
 })
 
 it.each([
