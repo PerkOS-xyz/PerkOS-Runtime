@@ -32,7 +32,7 @@ interface Reservation {
   principalId: string
   source: Endpoint
   destination: Endpoint
-  grant: { token: string; expiresAt: string }
+  grant: { token: string; expiresAt: string; intent: Intent }
 }
 
 function endpoint({ origin, certificate }: Endpoint) {
@@ -110,14 +110,16 @@ function requireReceipt(matches: boolean, command: Command): asserts matches {
 
 /** Executes an already approved transfer reservation, leaving the destination pending import. */
 export async function reserveKernelCloudTransfer(options: Reservation, signal?: AbortSignal) {
-  const { accountId, principalId, grant: { token, expiresAt } } = options
+  const { accountId, principalId, grant: { token, expiresAt, intent: grantedIntent } } = options
   const intent = structuredClone(options.intent)
   const source = endpoint(options.source)
   const destination = endpoint(options.destination)
   const expires = Date.parse(expiresAt)
   if (!identifier(intent.intentKey) || !validTarget(intent.source) || !validTarget(intent.destination) ||
+    !isDeepStrictEqual(intent.source.scope, intent.destination.scope) ||
     isDeepStrictEqual(intent.source, intent.destination) || source.origin === destination.origin ||
-    !identifier(accountId) || !identifier(principalId) || !/^pt_[a-f0-9]{32}_[A-Za-z0-9_-]{43}$/.test(token) ||
+    !isDeepStrictEqual(grantedIntent, intent) || !/^0x[a-f0-9]{40}$/.test(accountId) ||
+    !identifier(principalId) || !/^pt_[a-f0-9]{32}_[A-Za-z0-9_-]{43}$/.test(token) ||
     !Number.isFinite(expires) || expires > Date.now() + 120_000) {
     throw new Error('The approved Kernel transfer reservation is invalid.')
   }

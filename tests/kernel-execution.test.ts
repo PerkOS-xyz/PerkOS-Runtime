@@ -231,12 +231,12 @@ it.skipIf(kernelModule === undefined)('reserves the exact destination across two
     return { port: 0, tls: { cert: certificate, key: readFileSync(keyFile, 'utf8') } }
   }
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
-  const destination = { scope: { ...target.scope, projectId: 'cloud_project' },
+  const destination = { scope: target.scope,
     authority: { authorityId: 'cloud_kernel', authorityEpoch: 2 } }
   const intent = { intentKey: 'transfer-fixture', source: target, destination }
   const accountId = '0x' + 'd'.repeat(40)
   const authority = { source: target, destination, accountId, principalId: actor.principalId }
-  const grant = { token: 'pt_' + randomBytes(16).toString('hex') + '_' + randomBytes(32).toString('base64url'),
+  const grant = { intent, token: 'pt_' + randomBytes(16).toString('hex') + '_' + randomBytes(32).toString('base64url'),
     expiresAt: new Date(Date.now() + 45_000).toISOString() }
   const authenticateSourceTransfer = vi.fn((credential: string) => credential === grant.token ? actor : null)
   let receiveGranted = true
@@ -264,9 +264,14 @@ it.skipIf(kernelModule === undefined)('reserves the exact destination across two
       .rejects.toThrow('did not confirm transfers.source.fence')
     await expect(reserveKernelCloudTransfer({ ...options, grant: { ...grant, expiresAt: new Date(0).toISOString() } }))
       .rejects.toThrow('expired before transfers.source.fence')
+    await expect(reserveKernelCloudTransfer({ ...options, grant: { ...grant, intent: { ...intent, intentKey: 'other' } } }))
+      .rejects.toThrow('reservation is invalid')
+    const otherScope = { ...intent, destination: { ...intent.destination, scope: { ...target.scope, projectId: 'other' } } }
+    await expect(reserveKernelCloudTransfer({ ...options, intent: otherScope, grant: { ...grant, intent: otherScope } }))
+      .rejects.toThrow('reservation is invalid')
     expect(authenticateSourceTransfer).not.toHaveBeenCalled()
 
-    await expect(reserveKernelCloudTransfer({ ...options, accountId: 'different-account' }))
+    await expect(reserveKernelCloudTransfer({ ...options, accountId: '0x' + 'e'.repeat(40) }))
       .rejects.toThrow('unexpected transfer receipt for transfers.source.prove')
     await expect(reserveKernelCloudTransfer({ ...options, destination: bound(receiver, sourceListen.tls.cert) }))
       .rejects.toThrow('did not confirm transfers.destination.receive')
