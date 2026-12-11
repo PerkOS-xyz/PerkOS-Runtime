@@ -3,6 +3,7 @@ import { useEffect, useId, useImperativeHandle, useRef, useState, type ReactNode
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, REVIEW_ROUND_CAP, MAX_REVIEW_ROUND_LIMIT } from '../../../shared/review'
 import { ArrowDown, ArrowUp, X } from 'lucide-react'
+import { DeskVersionUpdate } from './DeskVersionUpdate'
 import type { Project, RouterSettings, Task } from '../../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../../shared/contract'
 import { BUILD_AGENT_EXCLUDED } from '../../../shared/routing'
@@ -11,7 +12,6 @@ import type { Crew } from './crews'
 import { chooseFolder } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
 import { ThemePreview } from '../ThemePreview'
-import { DeskVersionUpdate } from './DeskVersionUpdate'
 import { builtInThemes } from '../../public/theme-palette.js'
 
 const themeMarks = import.meta.glob<string>('../assets/theme-marks/*.{svg,png}', {

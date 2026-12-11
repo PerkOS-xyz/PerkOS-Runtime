@@ -26,6 +26,14 @@ export const DESK_COLUMNS_FORMAT = 2
 export const DESK_TIERS = ['public', 'account', 'member'] as const
 export type DeskTier = typeof DESK_TIERS[number]
 
+export interface DeskUpdatePreview {
+  name: string
+  from: number
+  to: number
+  description: string
+  changes: Array<'Desk name' | 'Description' | 'Home cards' | 'Sparky greeting and groups'>
+}
+
 /** What a written answer may fill. */
 export const TEXT_TARGETS = ['project.name', 'project.goal'] as const
 export type TextTarget = typeof TEXT_TARGETS[number]
@@ -145,14 +153,6 @@ export type DeskCard = Pick<Desk, 'id' | 'version' | 'tier' | 'name' | 'descript
 export interface DeskPickerCatalogue {
   desks: DeskCard[]
   offlineSince?: number
-}
-
-export interface DeskUpdatePreview {
-  name: string
-  from: number
-  to: number
-  description: string
-  changes: Array<'Desk name' | 'Description' | 'Home cards' | 'Sparky greeting and groups'>
 }
 
 /** The version and descriptor a project was created with. */
