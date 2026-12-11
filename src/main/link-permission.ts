@@ -1,5 +1,5 @@
 import { SEND_BACK_REVIEW_ANCHOR } from '../shared/review-feedback'
-import { FOLDER_DELIVERY_FILE } from '../shared/folder-delivery'
+import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../shared/folder-delivery'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ComputerVersion } from '../shared/contract'
 import { LINK_ACTIONS, type CoreEvent, type ChatMessage, type InboxProposal, type KnowledgeScope, type HomeSummary, type Bot, type LinkShare, type WorkState, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
@@ -463,7 +463,7 @@ function filterLocalResult(ctx: Context, method: string, result: unknown): unkno
 
 const TASK_CALLS = new Set([
   'tasks.remove', 'tasks.start', 'tasks.stop', 'tasks.note', 'tasks.moveWaitingBuild', 'tasks.resolve',
-  'tasks.reviewAgain', 'tasks.sendBack', SEND_BACK_REVIEW, SEND_BACK_REVIEW_ANCHOR, 'tasks.approve', APPROVE_FOLDER_DELIVERY, 'tasks.mergeDecision', 'tasks.windowMergeDecision',
+  'tasks.reviewAgain', 'tasks.sendBack', SEND_BACK_REVIEW, SEND_BACK_REVIEW_ANCHOR, 'tasks.approve', APPROVE_FOLDER_DELIVERY, LINK_FOLDER_CRITERION_EVIDENCE, 'tasks.mergeDecision', 'tasks.windowMergeDecision',
   'tasks.writeFile', 'tasks.finishEditing', 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'tasks.diff', 'tasks.reviewEvidence',
   'proof.image', TASK_RUN_EVIDENCE, 'router.handover', FINISH_LINKED_REPLACEMENT,
 ])

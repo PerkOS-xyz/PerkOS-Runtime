@@ -1,4 +1,4 @@
-import { readReviewFeedbackAnchor, reviewFeedbackAnchorMatches, reviewFeedbackText, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../shared/review-feedback'
+import { criterionEvidenceRevision, folderEvidenceFor, readReviewFeedbackAnchor, reviewFeedbackAnchorMatches, reviewFeedbackText, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../shared/review-feedback'
 import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
 import { sparkyChatId } from '../shared/chats'
 import { REVIEW_LIMIT } from '../shared/review-limit'
@@ -14,7 +14,7 @@ import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW, type ReplacementReviewDecisio
 import type { UpdateRelease } from '../shared/contract'
 import { readUpdateRelease } from '../shared/update-release'
 import { projectFile, projectFolder, taskFolder, taskFile, readDeliveryCopy, verifiedDeliveryCopy, protectedPath } from './core/task-files'
-import { FOLDER_DELIVERY_FILE } from '../shared/folder-delivery'
+import { FOLDER_CRITERION_EVIDENCE_LIMIT, FOLDER_CRITERION_LABEL_LIMIT, FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../shared/folder-delivery'
 import { mediaSettings, readTaskMedia, saveMediaSettings } from './core/project-media'
 import { scopePath } from './core/task-scope'
 import type { DeskAction } from '../shared/sparky-status'
@@ -86,7 +86,7 @@ import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/i
 import { plainFolderReason, type RouterStatus } from '../shared/routing'
 import { AT_THE_COMPUTER } from './plugins/desks'
 import { isLinkedRequestId } from '../shared/linked-timeout'
-import { APPROVE_FOLDER_DELIVERY, folderDeliveryApprovalRevision, reviewDeliveryRevision, SEND_BACK_REVIEW } from '../shared/review'
+import { APPROVE_FOLDER_DELIVERY, folderDeliveryApprovalRevision, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW } from '../shared/review'
 import { isPrivacyLabel } from '../shared/knowledge-privacy'
 import { setKnowledgeScopePrivacy } from './core/knowledge-keys'
 
@@ -195,7 +195,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
  * Any future coordination method that approves or merges belongs in this list.
  */
 export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
-  'tasks.approve', APPROVE_FOLDER_DELIVERY, 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
+  'tasks.approve', APPROVE_FOLDER_DELIVERY, LINK_FOLDER_CRITERION_EVIDENCE, 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
   'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy', FINISH_LINKED_REPLACEMENT,
 ])
 export const COORDINATOR_CANNOT_APPROVE = 'A coordinator cannot approve: the person approves.'
@@ -739,7 +739,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   // A linked person's Knowledge view gets only the effective labels on the rows its grant lets it read.
   const includeKnowledgePrivacy = (asked: unknown): boolean => asked === true && host.peer !== undefined && behind?.for.kind === 'person'
   // The caller's statement restricts a linked call. Only a grant stored here gives it approval authority.
-  const approvalBy = (method: 'tasks.approve' | typeof APPROVE_FOLDER_DELIVERY | 'tasks.windowMergeDecision', args: unknown[]): ApprovalInitiator => {
+  const approvalBy = (method: 'tasks.approve' | typeof APPROVE_FOLDER_DELIVERY | typeof LINK_FOLDER_CRITERION_EVIDENCE | 'tasks.windowMergeDecision', args: unknown[]): ApprovalInitiator => {
     if (!desktopPeer || host.peer === undefined) return by
     const grant = linkGrants.get(ctx.root)?.(host.peer)
     return grant !== undefined && linkCall(ctx, grant, method, args).allowed ? { ...by, approvalGranted: true } : by
@@ -2039,6 +2039,53 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       await mkdir(folder, { recursive: true })
       await writeFile(path, png)
       return png.toString('base64')
+    },
+    [LINK_FOLDER_CRITERION_EVIDENCE]: (id, value, criterionValue, fileValue) => {
+      requireWindowApproval()
+      const taskId = text(id, 'task')
+      const revision = text(value, 'review revision')
+      const criterion = readReviewFeedbackAnchor(criterionValue)
+      const anchor = readReviewFeedbackAnchor(fileValue)
+      if (criterion?.kind !== 'criterion' || anchor?.kind !== 'file' || protectedPath(anchor.path)) {
+        throw new Error('Choose an acceptance criterion and a saved file from this delivery.')
+      }
+      const args = [revision, criterion, anchor]
+      return onOwner(taskId, LINK_FOLDER_CRITERION_EVIDENCE, args, async currentId => {
+        const lookup = () => {
+          const task = ctx.projects.task(currentId)
+          const delivery = savedFolderDelivery(task)
+          const file = delivery?.files.find(item => item.stored && item.path === anchor.path && item.sha256 === anchor.sha256)
+          if (task === undefined || !ctx.projects.owns(task) || criterionEvidenceRevision(task) !== revision
+            || !reviewFeedbackAnchorMatches(task, criterion) || !reviewFeedbackAnchorMatches(task, anchor) || !delivery || !file) {
+            throw new Error('This review changed. Open the current delivery before linking evidence.')
+          }
+          const from = approvalBy(LINK_FOLDER_CRITERION_EVIDENCE, [currentId, ...args])
+          if (desktopPeer && from.approvalGranted !== true) throw new Error('This linked computer may not link review evidence.')
+          if (delivery.copiedOn !== ctx.nodes.self().id) throw new Error('Open the review on the computer that saved its files.')
+          return { task, delivery, file, from }
+        }
+        const selected = lookup()
+        await readDeliveryCopy({ dataDir: ctx.db.dataDir, taskId: currentId, runId: anchor.runId }, selected.file)
+        const { task, delivery, from } = lookup()
+        const prior = folderEvidenceFor(task, delivery.runId)
+        const next = {
+          line: criterion.line, criterion: criterion.text.slice(0, FOLDER_CRITERION_LABEL_LIMIT),
+          criterionHash: createHash('sha256').update(criterion.text).digest('hex'), path: anchor.path, sha256: anchor.sha256,
+        }
+        const previous = prior.find(entry => entry.line === next.line)
+        if (previous?.criterionHash === next.criterionHash && previous.path === next.path && previous.sha256 === next.sha256) return task
+        if (previous === undefined && prior.length >= FOLDER_CRITERION_EVIDENCE_LIMIT) {
+          throw new Error('This delivery already has ten linked criteria. Choose an existing criterion to update it.')
+        }
+        const links = [...prior.filter(entry => entry.line !== next.line), next].sort((a, b) => a.line - b.line)
+        const history = task.folderCriterionEvidence?.filter(each => each.runId !== delivery.runId) ?? []
+        const recorded = ctx.projects.record(currentId, { folderCriterionEvidence: [...history, { runId: delivery.runId, links }] }, from)
+        ctx.get('log')?.write('info', 'task.criterion_evidence', {
+          taskId: currentId, taskCode: task.code, projectId: task.projectId, by: from,
+          data: { runId: delivery.runId, criterionLine: next.line },
+        })
+        return recorded
+      })
     },
     [FOLDER_DELIVERY_FILE]: async (id, run, value) => {
       const taskId = text(id, 'task')

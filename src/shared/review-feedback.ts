@@ -1,6 +1,6 @@
 import type { Task } from './contract'
-import { isDeliveryPath } from './folder-delivery'
-import { savedFolderDelivery } from './review'
+import { isDeliveryPath, type FolderCriterionEvidence } from './folder-delivery'
+import { folderDeliveryApprovalRevision, savedFolderDelivery } from './review'
 
 export const SEND_BACK_REVIEW_ANCHOR = 'tasks.sendBackReviewAnchor'
 
@@ -42,6 +42,16 @@ export function reviewFeedbackAnchorMatches(task: Task, anchor: ReviewFeedbackAn
 
 export const reviewFeedbackLabel = (anchor: ReviewFeedbackAnchor): string => anchor.kind === 'file'
   ? `Attempt ${anchor.attempt} · ${anchor.path}` : `Done when · ${anchor.text}`
+
+export function folderEvidenceFor(task: Task, runId: string): readonly FolderCriterionEvidence[] {
+  return task.folderCriterionEvidence?.find(delivery => delivery.runId === runId)?.links ?? []
+}
+
+export function criterionEvidenceRevision(task: Task): string | undefined {
+  const revision = folderDeliveryApprovalRevision(task)
+  const delivery = savedFolderDelivery(task)
+  return revision === undefined || delivery === undefined ? undefined : JSON.stringify([revision, folderEvidenceFor(task, delivery.runId)])
+}
 
 export function reviewFeedbackText(text: string, anchor?: ReviewFeedbackAnchor): string {
   if (anchor === undefined) return text
