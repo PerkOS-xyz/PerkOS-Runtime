@@ -13,7 +13,7 @@ import { statfsSync } from 'node:fs'
 import { cpus, totalmem } from 'node:os'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
-import type { BuiltinModelView, BuiltinView, RuntimeAction, RuntimeStatus } from '../../../shared/contract'
+import type { BuiltinModelView, BuiltinView, NodeLoadSample, RuntimeAction, RuntimeStatus } from '../../../shared/contract'
 import { field, usageOf } from '../../core/json'
 import type { BotRuntime, EngineRoute, RuntimeChatRequest, RuntimeChunk } from '../../core/runtime'
 import { LOCAL_MODELS, MEMORY_SHARE, SMALLEST_MODEL, diskNeededGb, fitsDisk, neededGb, offerFor, runsOn, sizeLabel, type Computer, type LocalModel, type Offer } from './catalog'
@@ -22,6 +22,7 @@ import { CustomModels } from './custom'
 import { ModelSections, SECTION_IDS } from './sections'
 import { BuiltinEngine, contextPlan, defaultMemoryProfile, unsupportedReason } from './engine'
 import { sse } from '../../core/sse'
+import type {} from '../node-load/sampler'
 
 export const name = 'runtime-builtin'
 export const inject = ['runtimes']
@@ -75,6 +76,7 @@ class BuiltinRuntime implements BotRuntime {
     private readonly catalog: readonly LocalModel[],
     private readonly custom: CustomModels,
     private readonly computer: () => Computer,
+    private readonly load: () => NodeLoadSample | undefined,
     private readonly onChange: () => void,
   ) {}
 
@@ -111,11 +113,13 @@ class BuiltinRuntime implements BotRuntime {
     const profile = this.engine.profile
     const memoryGb = computer.memory / GIB
     const running = this.engine.running()
+    const sample = this.load()
     const inUse = current !== undefined && this.engine.installed(current) ? current.id : undefined
     const models = visible.toSorted((one, other) => other.bytes - one.bytes).map((model): BuiltinModelView => {
       const have = computer.have?.[model.id] ?? 0
       const here = this.engine.has(model)
       const fits = runnable.some(each => each.id === model.id)
+      const quantization = /(?:^|[-.])((?:I?Q[1-8](?:_[A-Z0-9]+)*|BF16|F16|F32|MXFP4))\.gguf$/i.exec(model.file)?.[1]?.toUpperCase()
       const percent = Math.floor((have / model.bytes) * 100)
       const stopped = this.failure?.model.id === model.id ? this.failure : undefined
       const download: BuiltinModelView['download'] =
@@ -131,6 +135,7 @@ class BuiltinRuntime implements BotRuntime {
         section: model.section,
         source: model.source,
         ...(model.base === undefined ? {} : { base: model.base }),
+        ...(quantization === undefined ? {} : { quantization }),
         tested: model.proven,
         sizeGb: model.bytes / GB,
         thinks: model.thinks,
@@ -157,6 +162,7 @@ class BuiltinRuntime implements BotRuntime {
         appleSilicon,
         memoryGb,
         budgetGb: memoryGb * MEMORY_SHARE,
+        ...(sample?.memoryFreeBytes === undefined ? {} : { freeMemory: { gb: sample.memoryFreeBytes / GIB, at: sample.at } }),
         ...(computer.freeDisk === undefined ? {} : { freeDiskGb: Math.round(computer.freeDisk / GB) }),
         ...(blocked === undefined ? {} : { blocked }),
       },
@@ -455,7 +461,7 @@ export function apply(ctx: Context, config: Config): void {
     }
   }, 10 * 60_000).unref()
   ctx.effect(() => () => clearInterval(sweepTimer))
-  const runtime = new BuiltinRuntime(engine, new ModelChoice(join(root, 'choice.json')), new ModelSections(join(root, 'sections.json')), config.models ?? LOCAL_MODELS, new CustomModels(join(root, 'custom-models.json')), computer, () => {
+  const runtime = new BuiltinRuntime(engine, new ModelChoice(join(root, 'choice.json')), new ModelSections(join(root, 'sections.json')), config.models ?? LOCAL_MODELS, new CustomModels(join(root, 'custom-models.json')), computer, () => ctx.get('nodeLoad')?.latest, () => {
     void ctx.runtimes.refresh()
   })
   ctx.effect(() => ctx.runtimes.add(runtime))

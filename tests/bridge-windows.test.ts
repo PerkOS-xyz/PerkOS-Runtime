@@ -18,7 +18,7 @@ type Sender = { sender: unknown; senderFrame?: unknown }
 const { handlers, save, open } = vi.hoisted(() => ({
   handlers: new Map<string, (event: Sender, ...args: unknown[]) => Promise<unknown>>(),
   save: vi.fn(async (): Promise<{ canceled: boolean; filePath?: string }> => ({ canceled: true })),
-  open: vi.fn(async () => ({ canceled: true })),
+  open: vi.fn(async (): Promise<{ canceled: boolean; filePaths?: string[] }> => ({ canceled: true })),
 }))
 vi.mock('electron', () => ({
   dialog: { showSaveDialog: save, showOpenDialog: open },
@@ -237,4 +237,37 @@ it('refuses a paired device before reading project data or saving a desk', () =>
   const { handlers } = createApi({} as Context, { local: false, pickFolder: async () => undefined, openExternal: async () => {}, saveDesk })
   expect(() => handlers['projects.exportDesk']!('p')).toThrow(NOT_FROM_A_DEVICE)
   expect(saveDesk).not.toHaveBeenCalled()
+})
+
+it('limits Desk profile commands to registered desktop main frames', async () => {
+  const { ctx, second } = setup(true)
+  const desks = {
+    reusableProfiles: vi.fn(() => []),
+    profilePreview: vi.fn(() => ({ revision: 'preview' })),
+    assignProfile: vi.fn(() => ({ agentId: 'agent' })),
+  }
+  Object.assign(ctx, { desks })
+  for (const [name, run] of Object.entries(desks)) {
+    const call = handlers.get('perkos:desks.' + name)!
+    const args = ['project', 'seat', 'agent', 'preview']
+    await expect(call(makeWindow().event, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(call({ ...second.event, senderFrame: {} }, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    expect(run).not.toHaveBeenCalled()
+    await call(second.event, ...args)
+    expect(run).toHaveBeenCalledTimes(1)
+  }
+})
+
+it('opens the Desk file picker only in its registered desktop window and ignores caller paths', async () => {
+  const { ctx, second } = setup(true)
+  const importFile = vi.fn(async () => 'local-preview')
+  Object.assign(ctx, { desks: { importFile } })
+  const pick = handlers.get('perkos:desks.importFile')!
+  await expect(pick(makeWindow().event)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(pick(second.event)).resolves.toBeUndefined()
+  expect(importFile).not.toHaveBeenCalled()
+  open.mockResolvedValueOnce({ canceled: false, filePaths: ['/chosen.desk.json'] })
+  await expect(pick(second.event, '/caller-supplied.json')).resolves.toBe('local-preview')
+  expect(open).toHaveBeenLastCalledWith(second.window, expect.objectContaining({ title: 'Import a Desk' }))
+  expect(importFile).toHaveBeenCalledExactlyOnceWith('/chosen.desk.json')
 })

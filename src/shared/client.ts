@@ -1,3 +1,6 @@
+import { SEND_BACK_REVIEW_ANCHOR } from './review-feedback'
+import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from './folder-delivery'
+import { APPROVE_FOLDER_DELIVERY } from './review'
 /**
  * The client half of the contract: `window.perkos` built from one generic
  * call and one event subscription, so the window's IPC and other devices'
@@ -78,6 +81,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
         ? call('desks.pluginReviews', id, lock)
         : call('desks.pluginReviews', id, lock, action),
       get: async (id, version) => parseDownloadedDesk(JSON.stringify(await call('desks.get', ...(version === undefined ? [id] : [id, version])))),
+      importFile: () => call('desks.importFile'),
       pickFolder: () => call('desks.pickFolder'),
       look: path => call('desks.look', path),
       create: input => call('desks.create', input),
@@ -200,7 +204,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       moveWaitingBuild: (taskId, ownerNode, agentId) => call('tasks.moveWaitingBuild', taskId, ownerNode, agentId),
       list: projectId => call('tasks.list', projectId),
       snapshot: projectId => call('tasks.snapshot', projectId),
-      create: draft => call('tasks.create', draft),
+      create: (draft, requestId) => requestId === undefined ? call('tasks.create', draft) : call('tasks.createOnce', draft, requestId),
       confirmSplit: (id, attemptId, revision) => call('tasks.confirmSplit', id, attemptId, revision),
       update: (id, patch) => call('tasks.update', id, patch),
       remove: (id, freeWaiters) => freeWaiters === undefined ? call('tasks.remove', id) : call('tasks.remove', id, freeWaiters),
@@ -208,8 +212,11 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       start: id => call('tasks.start', id),
       stop: id => call('tasks.stop', id),
       mergeDecision: (id, requestId, accept) => call('tasks.mergeDecision', id, requestId, accept),
+      approveFolderDelivery: (id, revision) => call(APPROVE_FOLDER_DELIVERY, id, revision),
       approve: (id, supportRevision) => supportRevision === undefined ? call('tasks.approve', id) : call('tasks.approve', id, supportRevision),
       diff: id => call('tasks.diff', id),
+      folderDeliveryFile: (id, run, path) => call(FOLDER_DELIVERY_FILE, id, run, path),
+      linkFolderCriterionEvidence: (id, revision, criterion, file) => call(LINK_FOLDER_CRITERION_EVIDENCE, id, revision, criterion, file),
       reviewEvidence: (id, reviewId) => call('tasks.reviewEvidence', id, reviewId),
       folder: (id, path) => call('tasks.folder', id, path),
       file: (id, path) => call('tasks.file', id, path),
@@ -218,8 +225,12 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       finishEditing: id => call('tasks.finishEditing', id),
       runFreshChecks: id => call('tasks.runFreshChecks', id),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
+      deskHandoffs: (projectId, taskId) => call('tasks.deskHandoffs', projectId, taskId),
+      offerDeskHandoff: (projectId, taskId, draft) => call('tasks.offerDeskHandoff', projectId, taskId, draft),
+      decideDeskHandoff: (projectId, taskId, requestId, decision) => call('tasks.decideDeskHandoff', projectId, taskId, requestId, decision),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
       sendBackReview: (id, note, revision) => call('tasks.sendBackReview', id, note, revision),
+      sendBackReviewAnchor: (id, note, revision, anchor) => call(SEND_BACK_REVIEW_ANCHOR, id, note, revision, anchor),
       reviewAgain: id => call('tasks.reviewAgain', id),
       resolve: (id, conflictId, choice) => call('tasks.resolve', id, conflictId, choice),
     },
@@ -232,6 +243,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       retrySparky: (chatId, requestId) => call('home.retrySparky', chatId, requestId),
       retryProject: (proposalId, projectId) => call('home.retryProject', proposalId, projectId),
       send: (text, proposalId) => call('home.send', text, ...(proposalId === undefined ? [] : [proposalId])),
+      stageDeskConfirmation: input => call('home.stageDeskConfirmation', input),
       decideProposal: (proposalId, accept, via) => call('home.decideProposal', proposalId, accept, via),
       summary: () => call('home.summary'),
       workload: projectId => projectId === undefined ? call('home.workload') : call('home.workload', projectId),

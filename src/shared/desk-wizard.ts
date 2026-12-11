@@ -6,6 +6,8 @@ import type { Bot, RuntimeStatus } from './contract'
 import type { Desk, DeskAnswers, DeskLook, DeskQuestion, DeskSeat, PowerAnswers, PowerTarget, SeatAnswer } from './desks'
 import { DESK_CONTEXT_PREFIX } from './desks'
 import { supportsReview } from './review'
+import { modelName } from './model-choice'
+import { ACCESS_LABEL, runtimeAccess, runtimeAccessNotice } from './setup'
 import { sparkyOf } from './setup'
 import { SUPPORT_TRIAGE_DESK_ID } from './support'
 
@@ -195,6 +197,53 @@ export function answersOf(desk: Desk, state: WizardState, atTheWindow: boolean):
   }
   const values = Object.fromEntries(Object.entries(state.values).filter(([, value]) => value.trim() !== ''))
   return { values, seats, power }
+}
+
+/** An optional first task the person confirms with a supported Desk. */
+export interface DeskFirstTask {
+  requestId: string
+  name: string
+  prompt: string
+  acceptance: string
+}
+
+export const DESK_SETUP_PROPOSAL_PREFIX = 'desk-setup-'
+
+export type DeskSetupOutcome = { projectId: string; orgId: string; taskId: string }
+
+export const DESK_FIRST_TASK_LIMITS = { name: 120, prompt: 8000, acceptance: 4000 } as const
+
+/** These templates have a documented first builder and are exercised with both kinds of project folder. */
+export function firstTaskSeat(desk: Desk): DeskSeat | undefined {
+  if (desk.columns !== undefined) return undefined
+  const seatId = desk.id === 'development' ? 'builder' : desk.id === SUPPORT_TRIAGE_DESK_ID ? 'triage' : undefined
+  return desk.seats.find(seat => seat.id === seatId && seat.role.trim().toLowerCase() === 'builder')
+}
+
+export function firstTaskPreview(desk: Desk, state: WizardState, bots: readonly Bot[], runtimes: readonly RuntimeStatus[]): {
+  lines: SummaryLine[]; problem?: string; notice?: string
+} {
+  const seat = firstTaskSeat(desk)
+  const choice = seat === undefined ? undefined : state.seats[seat.id]
+  const agent = choice?.kind === 'new' ? choice : choice?.kind === 'agent' ? bots.find(bot => bot.id === choice.agentId) : undefined
+  if (!agent || !seat) return { lines: [], problem: 'Choose the builder in the team step.' }
+  const runtime = runtimes.find(each => each.id === agent.runtime)
+  const power = answersOf(desk, state, true).power
+  const access = power['project.access'] ?? 'ask'
+  const incompatible = runtimeAccessNotice(runtime?.label ?? agent.runtime, runtimeAccess(agent.runtime, runtime?.accessLevels), access)
+  const allowed = power['project.allow']
+  return {
+    lines: [
+      { label: 'Builder', value: agent.name.trim() + ' · ' + seat.name },
+      { label: 'Computer', value: 'This computer' },
+      { label: agent.model === '' ? 'Advertised default' : 'Requested model', value: modelName(runtime, agent.runtime, agent.model) },
+      { label: 'Access', value: ACCESS_LABEL[access] },
+      ...(allowed?.length ? [{ label: 'Allowed commands', value: allowed.join(', ') }] : []),
+      ...(seat.uses?.length ? [{ label: 'Required capabilities', value: seat.uses.join(', ') }] : []),
+    ],
+    ...(state.look === undefined ? { problem: 'Choose the working folder first.' } : incompatible ? { problem: incompatible } : {}),
+    ...(runtime?.state !== 'ready' ? { notice: runtime?.detail ?? 'Check the builder’s runtime before starting this task.' } : {}),
+  }
 }
 
 /** One line of the last screen: what will be true, and whether the person moved it from where it started. */

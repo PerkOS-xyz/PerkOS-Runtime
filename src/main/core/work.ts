@@ -1,8 +1,10 @@
+import { reviewFeedbackText, type ReviewFeedbackAnchor } from '../../shared/review-feedback'
 import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
 import { backtickedScopeFiles, explicitMissingFileReply, MOST_SCOPE_FILES, readMissingFilePaths, requestedTestImports, scopeExpansion, scopePathList, scopeWithAdditions, taskScope } from './task-scope'
 import { searchBuilderScope } from './scope-search'
-import { captureDeliveryFiles, readText } from './task-files'
+import { captureDeliveryFiles, pruneDeliveryCopies, readText } from './task-files'
+import { folderDeliveryApprovalRevision } from '../../shared/review'
 import { FOLDER_DELIVERY_HISTORY } from '../../shared/folder-delivery'
 import { setTimeout as delay } from 'node:timers/promises'
 import { BY_ITSELF } from '../../shared/initiator'
@@ -801,6 +803,16 @@ export class Work extends Service {
       const leaseTasks = new Set(touched.filter(change => change.entity === TASK
         && (change.field === 'status' || change.field === 'ownerNode' || change.field === 'agentId' || change.field === 'deleted')).map(change => change.entityId))
       for (const id of leaseTasks) this.watchTaskLease(projectId, id)
+      const deliveries = new Set(touched.filter(change => change.entity === TASK
+        && (change.field === 'folderDeliveries' || change.field === 'deleted')).map(change => change.entityId))
+      if (deliveries.size) queueMicrotask(() => {
+        for (const id of deliveries) void pruneDeliveryCopies(this.dataDir, id, () => {
+          const task = this.ctx.projects.task(id, projectId)
+          const keep = task?.folderDeliveries?.map(each => each.runId) ?? []
+          if (task?.attempt !== undefined) keep.push(task.attempt.runId)
+          return keep
+        })
+      })
       const ids = new Set(touched.filter(change => change.entity === TASK && change.field === BUILD_MOVE).map(change => change.entityId))
       for (const id of ids) {
         const move = this.buildMove(projectId, id)
@@ -3744,7 +3756,8 @@ export class Work extends Service {
    * @param by - who accepts it, for the journal; the reviewer agent when `reviewer` is true.
    * @returns the task.
    */
-  async approve(taskId: string, reviewer = false, by: ApprovalInitiator | undefined = reviewer ? { kind: 'reviewer' } : undefined): Promise<Task> {
+  async approve(taskId: string, reviewer = false, by: ApprovalInitiator | undefined = reviewer ? { kind: 'reviewer' } : undefined,
+    expectedDelivery?: string): Promise<Task> {
     if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     if (this.gone()) throw new Error('Work stopped.')
     this.available()
@@ -3762,7 +3775,7 @@ export class Work extends Service {
       const editing = this.finishTaskEditing(taskId)
       if (editing) await editing
       previousNotice = this.ctx.projects.task(taskId)?.reviewNotice
-      const shipped = await this.ship(taskId, reviewer, by)
+      const shipped = await this.ship(taskId, reviewer, by, expectedDelivery)
       if (task?.status === 'Review' && (shipped.dispatchState === 'awaiting_merge' || shipped.status === 'Done')) {
         this.recordBorrowedOutcome(task, shipped.completion?.kind === 'closed-without-merge' ? 'rejected' : 'accepted')
       }
@@ -3866,7 +3879,7 @@ export class Work extends Service {
     }
   }
 
-  private async ship(taskId: string, reviewer: boolean, by?: Initiator): Promise<Task> {
+  private async ship(taskId: string, reviewer: boolean, by?: Initiator, expectedDelivery?: string): Promise<Task> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (task.dispatchState === 'after_update') throw new Error('This task starts after the update. Wait for it to finish, or stop it.')
@@ -3879,6 +3892,9 @@ export class Work extends Service {
       }
     } : undefined
     checkWorkflow?.()
+    if (expectedDelivery !== undefined && folderDeliveryApprovalRevision(this.ctx.projects.task(taskId)) !== expectedDelivery) {
+      throw new Error('This delivery changed. Open the current review before approving.')
+    }
     const approval = { at: reviewer ? task.reviewedAt ?? Date.now() : Date.now(), attempt: task.attempt }
     const shippingStartedAt = performance.now()
     const worktree = task.worktree
@@ -7377,7 +7393,7 @@ export class Work extends Service {
    * @param conflictFiles - files left for the builder by repair of a person-approved merge card.
    */
   sendBack(taskId: string, note: string, by: FeedbackBy = 'sparky', from: StartInitiator = { kind: by }, conflictFiles?: string[],
-    delivery?: { requestId?: string; noteId?: string; reviewRevision?: string }): void {
+    delivery?: { requestId?: string; noteId?: string; reviewRevision?: string; reviewAnchor?: ReviewFeedbackAnchor }): void {
     if (this.freshChecks.has(taskId)) throw new Error('Wait for the fresh checks to finish.')
     if (this.editingTask(taskId)) throw new Error('Finish editing before sending this task back.')
     const trimmed = note.trim()
@@ -7400,16 +7416,18 @@ export class Work extends Service {
     }
     const borrowedReview = previous?.status === 'Review' && isBorrowedSeat(previous.agentId)
     const legacyNote = previous && legacyPersonSendBack(previous)
+    const feedback = reviewFeedbackText(trimmed, delivery?.reviewAnchor)
     const sendBackNote = by === 'person' ? {
       id: delivery?.noteId ?? randomUUID(), text: trimmed.slice(0, 4000), author: initiatorText(from),
       at: Date.now(), state: 'recorded' as const, kind: 'send-back' as const,
       ...(delivery?.reviewRevision === undefined ? {} : { reviewRevision: delivery.reviewRevision }),
+      ...(delivery?.reviewAnchor === undefined ? {} : { reviewAnchor: delivery.reviewAnchor }),
     } : undefined
     const patch: WorkRecord = { journalDecision: 'sent-back', mergeAgain: null, dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null,
       ...(from.projectOnlyKnowledge ? { projectOnlyKnowledge: true } : {}),
       ...(legacyNote || sendBackNote ? { notes: [...(previous?.notes ?? []), ...(legacyNote ? [legacyNote] : []), ...(sendBackNote ? [sendBackNote] : [])] } : {}),
       ...(conflictFiles === undefined ? {} : { conflictFiles }),
-      ...(by === 'person' || conflictFiles !== undefined ? { reviewRounds: null, catchUps: null, uncountedReviews: null, checksWithout: null } : {}), ...(by === 'person' ? { catchUp: null } : {}), sendBackNotes: [...(previous?.sendBackNotes ?? []), trimmed.slice(0, 4000)].slice(-8), feedback: by === 'reviewer' && previous?.reviews?.at(-1)?.part !== undefined ? trimmed : trimmed.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: by === 'person' ? PERSON_SENT_BACK : null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null }
+      ...(by === 'person' || conflictFiles !== undefined ? { reviewRounds: null, catchUps: null, uncountedReviews: null, checksWithout: null } : {}), ...(by === 'person' ? { catchUp: null } : {}), sendBackNotes: [...(previous?.sendBackNotes ?? []), feedback.slice(0, 4000)].slice(-8), feedback: by === 'reviewer' && previous?.reviews?.at(-1)?.part !== undefined ? feedback : feedback.slice(0, 4000), feedbackBy: by, reviewAttempt: null, reviewNotice: by === 'person' ? PERSON_SENT_BACK : null, reviewedBy: null, reviewedOn: null, reviewedAt: null, lookAfterMerge: null, reviewTree: null, reviewDiffCut: null, reviewDiffSize: null }
     if (workflow && previous.status === 'Review') {
       this.ctx.projects.recordWorkflowDecision(taskId, { ...patch, status: 'Backlog' }, from)
     } else this.ctx.projects.record(taskId, borrowedReview ? { ...patch, status: 'Backlog', agentId: null, agentName: null } : patch, from)
@@ -7424,7 +7442,8 @@ export class Work extends Service {
       taskId, taskCode: task.code, projectId: task.projectId, by: from,
       data: { note: trimmed.slice(0, 300),
         ...(delivery?.requestId === undefined ? {} : { requestId: delivery.requestId }),
-        ...(delivery?.reviewRevision === undefined ? {} : { reviewRevision: delivery.reviewRevision }) },
+        ...(delivery?.reviewRevision === undefined ? {} : { reviewRevision: delivery.reviewRevision }),
+        ...(delivery?.reviewAnchor === undefined ? {} : { reviewAnchor: delivery.reviewAnchor }) },
     })
     if (borrowedReview) return
     const agent = this.ctx.bots.get(task.agentId ?? '')
@@ -8853,7 +8872,7 @@ export class Work extends Service {
         || submitting.agentId !== agent.id || !this.ctx.projects.owns(submitting)) return
       const declaredFiles = submitting.files
       const delivery = worktree === undefined && declaredFiles?.length
-        ? await captureDeliveryFiles(folder, declaredFiles, run.controller.signal) : undefined
+        ? await captureDeliveryFiles(folder, declaredFiles, run.controller.signal, { dataDir: this.dataDir, taskId, runId: attempt.runId }) : undefined
       if (this.gone() || run.restart !== undefined) return
       run.controller.signal.throwIfAborted()
       const ready = this.ctx.projects.task(taskId)
@@ -8861,7 +8880,8 @@ export class Work extends Service {
       const folderDeliveries = delivery !== undefined && JSON.stringify(declaredFiles) === JSON.stringify(ready.files)
         && this.ctx.projects.project(ready.projectId)?.folder === project.folder
         ? [...(ready.folderDeliveries ?? []).filter(item => item.runId !== attempt.runId),
-          { runId: attempt.runId, attempt: attempt.runNumber, ...delivery }].slice(-FOLDER_DELIVERY_HISTORY)
+          { runId: attempt.runId, attempt: attempt.runNumber, ...delivery,
+            ...(delivery.files.some(file => file.stored) ? { copiedOn: this.ctx.nodes.self().id } : {}) }].slice(-FOLDER_DELIVERY_HISTORY)
         : undefined
       const blockedProof: BlockedProof[] = neededProof.map(issue => ({
         ...issue,
@@ -9902,7 +9922,7 @@ export function reviewPrompt(task: ReviewEvidence & { reviewNotes?: ReviewNote[]
   const untouched = typeof task.proof === 'string' ? [] : task.proof?.find(check => check.label === 'Tests')?.untouchedFailedFiles ?? []
   const previousReasons = [uncounted?.reasons?.includes('commit-pr') ? 'a commit or pull request' : '', uncounted?.reasons?.includes('untouched-tests') ? `untouched test files (${untouched.join(', ')})` : '', uncounted?.reasons?.includes('suite-limit') ? 'the app’s suite time limit' : ''].filter(Boolean).join(' and ')
   const budget = diffBudget(contextWindow)
-  const reviewNotes = task.reviewNotes ?? taskReviewNotes(task).map(({ text, author, kind }) => ({ text, author, kind }))
+  const reviewNotes = task.reviewNotes ?? taskReviewNotes(task).map(({ text, author, kind, reviewAnchor }) => ({ text: reviewFeedbackText(text, reviewAnchor), author, kind }))
   const proofHandoff = task.blockedProof?.some(issue => issue.path === 'person') === true
   const stoppedSuite = Array.isArray(task.proof) && task.proof.some(check => check.label.toLowerCase() === 'tests' && check.status === 'skipped' && check.timedOut)
   const missingCaptures = Array.isArray(task.proof) ? task.proof.flatMap(line => line.captureToolFailure
