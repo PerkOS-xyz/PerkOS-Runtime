@@ -7,7 +7,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { TLSSocket } from 'node:tls'
 import { expect, it, vi } from 'vitest'
+import { createApi } from '../src/main/api'
+import { startCore, type CoreOptions } from '../src/main/core/app'
 import { createCloudReservationGrantClient, type CloudReservationRequest } from '../src/main/core/kernel-cloud-grant'
+import * as CloudReservation from '../src/main/core/kernel-cloud-reservation'
+import { fileBox } from '../src/main/core/file-box'
+import { writeJson } from '../src/main/core/store'
 
 const scope = { organizationId: 'org', projectId: 'project' }
 const plan: CloudReservationRequest = {
@@ -112,6 +117,105 @@ it('issues the exact approved reservation with independent human and enrolled mT
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
   } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+it('enables the enrolled grant client through desktop core and keeps headless and malformed enrollment inactive', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-cloud-core-enrollment-'))
+  const serverIdentity = tlsIdentity(dir, 'core-issuer', 'serverAuth')
+  const identity = tlsIdentity(dir, 'core-desktop', 'clientAuth')
+  const human = humanToken()
+  const grantId = randomBytes(16).toString('hex')
+  const token = 'pt_' + grantId + '_' + randomBytes(32).toString('base64url')
+  const issue = vi.fn()
+  const server = createServer({ ...serverIdentity, ca: identity.cert, minVersion: 'TLSv1.3',
+    requestCert: true, rejectUnauthorized: true }, (req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', chunk => chunks.push(chunk))
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
+      issue(req.headers.authorization === 'Bearer ' + human, body)
+      res.writeHead(201, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ grantId, token, intent: body.intent, expiresAt: new Date(Date.now() + 40_000).toISOString() }))
+    })
+  })
+  const boot = (extra: Partial<CoreOptions> = {}) => startCore({
+    dataDir: dir, defaultName: 'Test Cloud desktop', box: fileBox(dir), remote: { webRoot: dir },
+    nodeLoad: false, router: false, ...extra,
+  })
+  let core: Awaited<ReturnType<typeof boot>> | undefined
+  const closeCore = async () => {
+    const current = core
+    core = undefined
+    if (current) {
+      await current.remote.dispose()
+      await current.ctx.fiber.dispose()
+    }
+  }
+  const simulateReservation = vi.spyOn(CloudReservation, 'reserveKernelCloudTransfer').mockImplementation(async input => ({
+    intentKey: input.intent.intentKey, state: 'pending-import', receiptId: 'destination_receipt', sourceReceiptId: 'source_receipt',
+    recordedAt: new Date().toISOString(),
+  }))
+  try {
+    server.listen(0, '127.0.0.1')
+    await once(server, 'listening')
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Missing enrolled issuer fixture.')
+    const sourceOrigin = 'https://127.0.0.1:1'
+    const destinationOrigin = 'https://127.0.0.1:2'
+    const { accountId, principalId } = plan
+    const { source, destination } = plan.intent
+    const resolveHumanConsent = vi.fn(async () => human)
+    const enrollment = { bindingId: 'desktop-binding', accountId, principalId, sourceOrigin, destinationOrigin, source, destination }
+    const certificate = serverIdentity.cert.toString()
+    const account = { chain: 'evm' as const, wallet: accountId, signedInAt: 1 }
+    const cloudReservationEnrollment = { destinationCertificate: certificate,
+      issuer: { origin: 'https://127.0.0.1:' + address.port, ...identity, ca: serverIdentity.cert, enrollment, resolveHumanConsent } }
+    core = await boot()
+    const project = core.ctx.projects.create({ orgId: core.ctx.orgs.active(), name: 'Enrolled desktop project' })
+    await closeCore()
+    writeJson(join(dir, 'kernel-execution.json'), { ...source, runtimeProjectId: project.id, runtimeOrgId: project.orgId,
+      principalId, configurationRef: 'fixture', origin: sourceOrigin, token: 'fixture-kernel', certificate,
+      cloudTransferPreview: { ...destination, account } })
+
+    core = await boot({ headless: true, cloudReservationEnrollment })
+    expect(core.ctx.kernelExecution.view(project.id)).toMatchObject({ available: true, cloudTransferPreview: true })
+    expect(core.ctx.kernelExecution.view(project.id).cloudTransferReservation).toBeUndefined()
+    await closeCore()
+    core = await boot({ cloudReservationEnrollment: { ...cloudReservationEnrollment, destinationCertificate: 'invalid' } })
+    expect(core.ctx.kernelExecution.view(project.id).cloudTransferReservation).toBeUndefined()
+    expect(issue).not.toHaveBeenCalled()
+    await closeCore()
+
+    core = await boot({ cloudReservationEnrollment })
+    vi.spyOn(core.ctx.account, 'get').mockReturnValue(account)
+    expect(core.ctx.kernelExecution.view(project.id).cloudTransferReservation).toBe(true)
+    const confirm = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    const api = createApi(core.ctx, {
+      local: true, pickFolder: async () => undefined, openExternal: async () => undefined,
+      confirmCloudTransferPreview: async () => true, confirmCloudTransferReservation: confirm,
+    })
+    try {
+      const preview = core.ctx.kernelExecution.previewCloudTransfer(project.id)
+      await api.handlers['kernelExecution.confirmCloudTransferPreview']!(project.id, preview.revision)
+      const reserve = () => api.handlers['kernelExecution.reserveCloudTransfer']!(project.id, preview.revision)
+      await expect(reserve()).resolves.toBeNull()
+      expect(resolveHumanConsent).not.toHaveBeenCalled()
+      expect(issue).not.toHaveBeenCalled()
+      await expect(reserve()).resolves.toMatchObject({ state: 'pending-import', receiptId: 'destination_receipt' })
+      expect(resolveHumanConsent).toHaveBeenCalledExactlyOnceWith({ accountId, principalId, sourceOrigin, destinationOrigin,
+        intent: { intentKey: preview.key, source, destination } }, expect.any(AbortSignal))
+      expect(issue).toHaveBeenCalledExactlyOnceWith(true, { bindingId: enrollment.bindingId,
+        intent: { intentKey: preview.key, source, destination } })
+      expect(simulateReservation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        destination: { origin: destinationOrigin, certificate }, grant: expect.objectContaining({ token }),
+      }), expect.any(AbortSignal))
+    } finally { api.dispose() }
+  } finally {
+    await closeCore()
+    simulateReservation.mockRestore()
+    await new Promise<void>(resolve => server.close(() => resolve()))
     rmSync(dir, { recursive: true, force: true })
   }
 })

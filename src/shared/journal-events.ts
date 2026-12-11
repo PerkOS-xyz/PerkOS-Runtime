@@ -23,6 +23,7 @@ export const journalEvents = {
   'project.proof_tidied': ['count', 'bytes'],
   'agents.environment': ['names'],
   'app.started': ['version', 'commit', 'pid', 'bootId', 'previousExit', 'previousUptimeMs'],
+  'kernel.cloud_enrollment_invalid': [],
   'app.stopping': ['reason', 'bootId', 'uptimeMs'],
   'app.terminal_lost': ['stream', 'code', 'version', 'commit'],
   'brakes.resumed': ['resumed'],
