@@ -21,6 +21,8 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Desks } from '../src/main/plugins/desks'
 import { sharedData } from './shared-data'
 
+const supportDesk = readDesk(JSON.parse(readFileSync(join(__dirname, '../docs/desks/support-triage.json'), 'utf8')))
+
 const bundledDesks = JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/public-snapshot.json'), 'utf8')).desks.map(readDesk)
 const desk = bundledDesks.find(desk => desk.id === 'development')
 const runtime = (id, more = {}) => ({ id, label: id === 'claude-code' ? 'Claude Code' : id === 'codex' ? 'Codex' : 'Ollama', where: 'On this computer', local: true, state: 'ready', detail: 'Ready.', models: ['m1', 'm2'], defaultModel: 'm1', actions: [], ...more })
@@ -194,7 +196,15 @@ describe('the wizard in the window', () => {
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
     create = vi.fn(async input => ({ project: { id: 'p9', orgId: input.orgId, name: 'cafe-site', goal: '', createdAt: 1, updatedAt: 1 }, agents: [] }))
     window.perkos = {
-      desks: { picker: async () => ({ desks: bundledDesks.map(deskCard), offlineSince: new Date(2026, 10, 20).getTime() }), get: async () => desk, pickFolder: async () => look, look: async () => look, create },
+      desks: {
+        picker: async () => ({
+          desks: bundledDesks.map(template => ({
+            ...deskCard(template), ...(template.repository === undefined ? {} : { unavailable: 'Offline' }),
+          })),
+          offlineSince: new Date(2026, 10, 20).getTime(),
+        }),
+        get: async () => desk, pickFolder: async () => look, look: async () => look, create,
+      },
       folders: { info: async () => ({ picker: true, home: '/Users/me', example: '/Users/me/Projects' }) },
     }
     container = document.createElement('div'); document.body.append(container); root = createRoot(container)
@@ -223,14 +233,42 @@ describe('the wizard in the window', () => {
     const picked = vi.fn(); const blank = vi.fn()
     await act(async () => { root.render(<DeskPicker onPick={picked} onBlank={blank} onClose={() => {}} />) })
     await act(async () => {})
-    expect([...container.querySelectorAll('.desk-card b')].map(each => each.textContent)).toEqual(['Development', 'Theme Studio', 'Blank project'])
+    const cards = [...container.querySelectorAll('.desk-card')]
+    const card = name => cards.find(each => each.querySelector('b')?.textContent === name)
+    expect(cards.map(each => each.querySelector('b').textContent)).toEqual(['Development', 'Social Video', 'Theme Studio', 'Blank project'])
     expect(container.querySelector('.desk-card small').textContent).toBe('Public')
-    expect(button('Browse Social Video releases')).toBeUndefined()
+    expect(card('Social Video').disabled).toBe(true)
     expect(container.querySelector('[role="status"]').textContent).toBe(`Showing the desks from ${new Date(2026, 10, 20).toLocaleDateString()}. Could not reach PerkOS just now.`)
-    await act(async () => { container.querySelectorAll('.desk-card')[1].click() })
+    await act(async () => { card('Theme Studio').click() })
     expect(picked).toHaveBeenCalledExactlyOnceWith('theme-studio')
-    await act(async () => { container.querySelectorAll('.desk-card')[2].click() })
+    await act(async () => { card('Blank project').click() })
     expect(blank).toHaveBeenCalledOnce()
+  })
+
+  it('loads the local template cohorts on demand and shows both denominators', async () => {
+    const activationSummary = vi.fn(async () => [{ deskId: 'development', version: 2, created: 5, activated: 3, repeated: 1 }])
+    window.perkos.desks.activationSummary = activationSummary
+    await act(async () => root.render(<DeskPicker usageOrgId="o1" onPick={() => {}} onBlank={() => {}} onClose={() => {}} />))
+    expect(activationSummary).not.toHaveBeenCalled()
+    await click('Desk usage on this computer')
+    expect(activationSummary).toHaveBeenCalledOnce()
+    const row = container.querySelector('[aria-label="Desk usage by version"] tbody tr')
+    expect(row.querySelector('th').textContent).toBe('Development')
+    expect([...row.querySelectorAll('td')].map(cell => cell.textContent)).toEqual(['2', '5', '3 / 5', '1 / 3'])
+  })
+
+  it('opens a Desk preview only when the native file picker returns an import', async () => {
+    const picked = vi.fn()
+    const importFile = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Choose a Desk JSON file.')).mockResolvedValueOnce('local-preview')
+    window.perkos.desks.importFile = importFile
+    await act(async () => root.render(<DeskPicker onPick={picked} onBlank={() => {}} onClose={() => {}} />))
+    await click('Import Desk file')
+    expect(picked).not.toHaveBeenCalled()
+    await click('Import Desk file')
+    expect(container.querySelector('[role="alert"]').textContent).toBe('Choose a Desk JSON file.')
+    await click('Import Desk file')
+    expect(picked).toHaveBeenCalledExactlyOnceWith('local-preview')
+    expect(container.querySelector('[role="alert"]')).toBeNull()
   })
 
   it('checks the desk catalogue every ten seconds while the picker is open', async () => {
@@ -417,6 +455,88 @@ describe('the wizard in the window', () => {
     await act(async () => {})
     await click('Next'); await click('Next')
   }
+
+  it('previews the first task and retries confirmation with the same request', async () => {
+    const created = vi.fn()
+    const task = { id: 'task-1', projectId: 'p9', status: 'Backlog', dispatchState: 'held' }
+    create.mockRejectedValueOnce(new Error('Connection was interrupted.'))
+    create.mockRejectedValueOnce(new Error('These answers changed.'))
+    create.mockResolvedValueOnce({ project: { id: 'p9' }, agents: [], firstTask: task })
+    await toTeam({ onCreated: created })
+    await click('Next'); await click('Next'); await read()
+    const option = container.querySelector('[aria-label="First task"] input[type="checkbox"]')
+    expect(option.checked).toBe(false)
+    await act(async () => { option.click() })
+    expect(button('Create project and task').disabled).toBe(true)
+    expect(container.querySelector('#desk-first-task-objective').value).toBe('Guests can book a table.')
+    expect(container.querySelector('[aria-label="First task"]').textContent).toContain('This computer')
+    expect(container.querySelector('[aria-label="First task"]').textContent).toContain('Codex · m1')
+    expect(container.querySelector('[aria-label="First task"]').textContent).toContain('Ask first')
+    await type('#desk-first-task-name', 'Add a booking form')
+    await type('#desk-first-task-acceptance', 'A visitor can book a table.')
+    expect(container.querySelector('.desk-makes').textContent).toContain('waits in Backlog')
+    await click('Create project and task')
+    expect(container.querySelector('.error-line').textContent).toBe('Connection was interrupted.')
+    expect(created).not.toHaveBeenCalled()
+    await type('#desk-first-task-name', 'Edited booking form')
+    await click('Create project and task')
+    expect(create.mock.calls[1][0].firstTask.requestId).toBe(create.mock.calls[0][0].firstTask.requestId)
+    expect(container.querySelector('.error-line').textContent).toBe('These answers changed.')
+    await type('#desk-first-task-name', 'Add a booking form')
+    await click('Create project and task')
+    expect(create).toHaveBeenCalledTimes(3)
+    expect(create.mock.calls[2][0]).toEqual(create.mock.calls[0][0])
+    expect(create.mock.calls[0][0].firstTask).toMatchObject({ requestId: expect.any(String),
+      name: 'Add a booking form', prompt: 'Guests can book a table.', acceptance: 'A visitor can book a table.' })
+    expect(created).toHaveBeenCalledExactlyOnceWith({ id: 'p9' }, task)
+  })
+
+  it('sends a first task reviewed with Sparky to chat without creating the project', async () => {
+    const staged = vi.fn()
+    const created = vi.fn()
+    const prepare = vi.fn(async () => {})
+    window.perkos.home = { stageDeskConfirmation: prepare }
+    await toTeam({ onCreated: created, onStageConfirmation: staged })
+    await click('Next'); await click('Next'); await read()
+    await act(async () => { container.querySelector('[aria-label="First task"] input[type="checkbox"]').click() })
+    await type('#desk-first-task-name', 'First task')
+    await type('#desk-first-task-acceptance', 'A valid booking is accepted.')
+    await click('Review with Sparky')
+    expect(create).not.toHaveBeenCalled()
+    expect(created).not.toHaveBeenCalled()
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      deskId: 'development', orgId: 'o1', firstTask: {
+        requestId: expect.any(String), name: 'First task', prompt: 'Guests can book a table.', acceptance: 'A valid booking is accepted.',
+      },
+    }))
+    expect(staged).toHaveBeenCalledOnce()
+  })
+
+  it('brings a Support objective from Sparky into the first-task review', async () => {
+    const prepare = vi.fn(async () => {})
+    const goal = 'Triage a synthetic report about a blank panel.'
+    window.perkos.home = { stageDeskConfirmation: prepare }
+    window.perkos.desks.get = async () => supportDesk
+    window.perkos.desks.pickFolder = async () => ({ folder: '/tmp/support', repo: false, changed: 0, checks: [] })
+    await act(async () => {
+      root.render(<DeskWizard deskId="support-triage" org={{ id: 'o1', name: 'Cafe' }} bots={[sparky]}
+        runtimes={runtimes} seed={{ name: 'Synthetic support Desk', goal }}
+        onCreated={() => {}} onStageConfirmation={() => {}} onClose={() => {}} />)
+    })
+    await click('Choose folder')
+    await click('Next')
+    await click('Next')
+    await read()
+    await act(async () => { container.querySelector('[aria-label="First task"] input[type="checkbox"]').click() })
+    expect(container.querySelector('#desk-first-task-objective').value).toBe(goal)
+    await type('#desk-first-task-name', 'Review the test report')
+    await type('#desk-first-task-acceptance', 'Record diagnosis and next action.')
+    await click('Review with Sparky')
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      deskId: 'support-triage', firstTask: expect.objectContaining({ prompt: goal }),
+    }))
+    expect(create).not.toHaveBeenCalled()
+  })
 
   it('shows a reviewer the desk proposes instructions for, and sends only what is shown', async () => {
     const told = { ...desk, seats: desk.seats.map(seat => (seat.id === 'reviewer' ? { ...seat, instructions: 'Read the whole diff before you answer.' } : seat)) }

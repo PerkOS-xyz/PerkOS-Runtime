@@ -178,6 +178,10 @@ describe('chats on the agent engine', () => {
         })
       }
       await send('First Quasar question.')
+      const firstAnswer = root.chats.history(bot.id).at(-1)!
+      expect(root.chats.knowledgeEvidence(bot.id, [firstAnswer.id!])).toEqual({
+        [firstAnswer.id!]: [{ kind: 'match', state: 'restricted' }],
+      })
       await send('Continue Quasar with the folder.')
       expect(opens).toEqual([undefined])
       expect(requests[0]?.persona).toContain(body)
@@ -190,6 +194,9 @@ describe('chats on the agent engine', () => {
       root.knowledge.setPrivacy({ kind: 'note', id: note.id }, 'trusted')
       await root.fiber.dispose()
       root = await boot()
+      expect(root.chats.knowledgeEvidence(bot.id, [firstAnswer.id!])).toEqual({
+        [firstAnswer.id!]: [{ kind: 'match', state: 'restricted' }],
+      })
       await send('Continue Quasar after restart.')
       expect(opens).toEqual([undefined, 'session-1'])
       expect(requests[2]?.text).toBe('Continue Quasar after restart.')

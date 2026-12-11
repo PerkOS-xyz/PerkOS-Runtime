@@ -20,7 +20,7 @@ import { checkLine } from '../src/main/core/check-line'
 import { Log } from '../src/main/core/log'
 import { projectScope, TASK } from '../src/main/core/board'
 import { sharedData } from './shared-data'
-import { taskSummary } from '../src/shared/review'
+import { reviewDeliveryRevision, SEND_BACK_REVIEW, taskSummary } from '../src/shared/review'
 import { MERGE_TURN_WAIT_MS, type MergeTurnStore } from '../src/main/core/merge-turn'
 import { MERGE_TURN_RETRY_MS, MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
 import { mergeTurnLine } from '../src/shared/merges'
@@ -60,11 +60,15 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic send-back during checks', 'automatic waiting for turn', 'automatic turn overruns', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move', 'manual GitHub rate limit', 'automatic GitHub rate limit', 'automatic GitHub rate limit during preparation', 'reviewer GitHub rate limit', 'automatic unstable checks'])('Approved changes respect merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic lost response', 'automatic send-back during checks', 'automatic waiting for turn', 'automatic turn overruns', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'scheduled manual base failure with lost response', 'scheduled manual base failure without signed decision', 'automatic unhandled error', 'saved manual base move', 'manual GitHub rate limit', 'manual GitHub rate limit with lost response', 'automatic GitHub rate limit', 'automatic GitHub rate limit during preparation', 'reviewer GitHub rate limit', 'automatic unstable checks'])('Approved changes respect merge gates: %s', async scenario => {
   const linkedChecks = scenario === 'automatic linked check computer'
   const legacyChecks = scenario === 'automatic legacy check computer'
   const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
+  const resumedLostResponse = scenario === 'manual GitHub rate limit with lost response'
+  const lostRepairedResponse = scenario === 'scheduled manual base failure with lost response'
+  const unsignedRepair = scenario === 'scheduled manual base failure without signed decision'
+  const lostResponse = scenario === 'automatic lost response' || resumedLostResponse || lostRepairedResponse
   const rateLimited = scenario.includes('GitHub rate limit')
   const limitedDuringPrep = scenario.endsWith('during preparation')
   const byReviewer = scenario.startsWith('reviewer')
@@ -77,7 +81,7 @@ it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', '
   const unhandled = 'cannot get required service "runtimes" in inactive context'
   const originFile = 'tests/router-status.test.ts'
   const outsideNotice = "Checks failed outside any test: " + unhandled + " in " + originFile + ". This is not this task's change."
-  const baseFailure = scenario.endsWith('base failure')
+  const baseFailure = scenario.includes('base failure')
   const error = 'error TS2688: Cannot find type definition file'
   const failedChecks = scenario.endsWith('failed checks')
   const isolatedRetry = scenario === 'automatic isolated retry'
@@ -157,6 +161,7 @@ if (!process.argv.includes('./${ownFile}') && !fs.existsSync(marker)) {
   if (failedChecks || isolatedRetry) writeFileSync(join(worktree, ownFile), '// Added by the task\n')
   scratchPush(dir, origin)
   const calls = join(dir, 'gh.jsonl'), merged = join(dir, 'merged')
+  const mergeVisible = join(dir, 'merge-visible'), mergeCommit = join(dir, 'merge-commit')
   const limited = join(dir, 'limited')
   const reset = Math.ceil(Date.now() / 1000) + 600
   // Read the remote head, so a late real push changes the API response too.
@@ -171,16 +176,17 @@ const head = fs.readFileSync(${JSON.stringify(join(origin, 'refs/heads/task'))},
 const route = args[1] === '--method' ? args[3] : args[1];
 if (${rateLimited} && (${limitedDuringPrep} ? route.endsWith('/files?per_page=100') : args.includes('PUT')) && !fs.existsSync(${JSON.stringify(limited)})) {
   fs.writeFileSync(${JSON.stringify(limited)}, '');
-  fs.writeSync(1, 'HTTP/2.0 403 Forbidden\\r\\nX-RateLimit-Remaining: 0\\r\\nX-RateLimit-Reset: ${reset}\\r\\n\\r\\n{}');
-  fs.writeSync(2, 'gh: API rate limit exceeded (HTTP 403)\\n');
+  fs.writeSync(1, 'HTTP/2.0 ${resumedLostResponse ? '429 Too Many Requests' : '403 Forbidden'}\\r\\nX-RateLimit-Remaining: 0\\r\\nX-RateLimit-Reset: ${reset}\\r\\n\\r\\n{}');
+  fs.writeSync(2, 'gh: API rate limit exceeded (HTTP ${resumedLostResponse ? 429 : 403})\\n');
   process.exit(1);
 }
 let value;
+const reported = fs.existsSync(${JSON.stringify(merged)}) && (!${lostResponse} || fs.existsSync(${JSON.stringify(mergeVisible)}));
 if (args.length === 8 && JSON.stringify(args) === JSON.stringify(['api','--method','PUT','repos/a/b/pulls/1/merge','-f','merge_method=merge','-f','sha=' + head])) {
   fs.writeFileSync(${JSON.stringify(merged)}, head); value = {merged:true};
 } else if (args.length === 2 && args[0] === 'api') {
   if (route === 'repos/a/b') value = {default_branch:'main'};
-  else if (route === 'repos/a/b/pulls/1') value = {number:1, title:'Add feature', body:'Adds a feature.', state:fs.existsSync(${JSON.stringify(merged)}) ? 'closed' : 'open', merged:fs.existsSync(${JSON.stringify(merged)}), mergeable:true, additions:1, deletions:0, head:{sha:head,ref:'task',repo:{full_name:'a/b'}},base:{ref:'main',repo:{full_name:'a/b'}}};
+  else if (route === 'repos/a/b/pulls/1') value = {number:1, title:'Add feature', body:'Adds a feature.', state:reported ? 'closed' : 'open', merged:reported, merge_commit_sha:fs.existsSync(${JSON.stringify(mergeCommit)}) ? fs.readFileSync(${JSON.stringify(mergeCommit)}, 'utf8') : undefined, mergeable:true, additions:1, deletions:0, head:{sha:head,ref:'task',repo:{full_name:'a/b'}},base:{ref:'main',repo:{full_name:'a/b'}}};
   else if (route === 'repos/a/b/pulls/1/files?per_page=100') value = [{filename:${JSON.stringify(scenario === 'automatic sensitive' ? 'package.json' : 'feature.txt')},patch:'@@ -0,0 +1 @@\\n+A feature'}];
   else if (route === 'repos/a/b/commits/' + head + '/check-runs?per_page=100') value = {total_count:1,check_runs:[{name:'Tests',conclusion:'success'}]};
   else if (route === 'repos/a/b/commits/' + head + '/status') value = {total_count:1,state:'success',statuses:[{context:'Tests',state:'success'}]};
@@ -193,19 +199,12 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
   vi.stubEnv('PATH', `${dir}:${process.env.PATH}`)
   // Seed the existing PR's branch; Approve must commit and push the unfinished file.
   git(worktree, 'push', '-qu', 'origin', 'task')
+  let closedWithoutMerge = false
   const readPr = async () => {
     const pr = JSON.parse(await hostGithub(['api', 'repos/a/b/pulls/1']))
-    return { number: pr.number, url: 'https://github.com/a/b/pull/1', title: pr.title, state: pr.merged ? 'MERGED' : 'OPEN', headRefOid: pr.head.sha }
+    return { number: pr.number, url: 'https://github.com/a/b/pull/1', title: pr.title,
+      state: pr.merged ? 'MERGED' : closedWithoutMerge ? 'CLOSED' : 'OPEN', headRefOid: pr.head.sha, baseRefName: pr.base.ref }
   }
-  ctx = new Context()
-  await ctx.plugin(Log, { dataDir: dir })
-  await ctx.plugin(Runtimes)
-  await ctx.plugin(Orgs, { dataDir: dir })
-  await ctx.plugin(Bots, { dataDir: dir })
-  await ctx.plugin(Chats, { dataDir: dir })
-  await sharedData(ctx, dir)
-  await ctx.plugin(Projects, { dataDir: dir })
-  await ctx.plugin(ProjectChat)
   // Only PR discovery/observation uses an adapter: every read still crosses hostGithub and gh.
   const budgets: number[] = []
   let nextBase = base
@@ -224,12 +223,25 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
     },
     release: async () => {},
   }
-  await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
-    ...(overrunsTurn ? { mergeTurnStore: () => shortLease } : {}),
-    pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } },
-  })
-  // The optional summary must not depend on a runtime installed on the host.
-  vi.spyOn(ctx.work, 'reviewAnswer').mockResolvedValue('')
+  const startContext = async () => {
+    const runtime = new Context()
+    await runtime.plugin(Log, { dataDir: dir })
+    await runtime.plugin(Runtimes)
+    await runtime.plugin(Orgs, { dataDir: dir })
+    await runtime.plugin(Bots, { dataDir: dir })
+    await runtime.plugin(Chats, { dataDir: dir })
+    await sharedData(runtime, dir)
+    await runtime.plugin(Projects, { dataDir: dir })
+    await runtime.plugin(ProjectChat)
+    await runtime.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
+      ...(overrunsTurn ? { mergeTurnStore: () => shortLease } : {}),
+      pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } },
+    })
+    // The optional summary must not depend on a runtime installed on the host.
+    vi.spyOn(runtime.work, 'reviewAnswer').mockResolvedValue('')
+    return runtime
+  }
+  ctx = await startContext()
   watchMilestones(ctx, dir)
   const merger = ctx.bots.create({ name: 'Test merger', role: '', runtime: 'codex', model: '', instructions: '' })
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge test' })
@@ -263,6 +275,140 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
   expect(approvedHead).not.toBe(base)
   expect(git(origin, 'rev-parse', 'refs/heads/task')).toBe(approvedHead)
   expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', approvedHead })
+  const publishFixtureMerge = () => {
+    const previous = git(origin, 'rev-parse', 'refs/heads/main')
+    const tree = git(repo, 'merge-tree', '--write-tree', previous, approvedHead)
+    const commit = git(repo, 'commit-tree', tree, '-p', previous, '-p', approvedHead, '-m', 'Approved merge')
+    git(repo, 'push', '-q', 'origin', `${commit}:refs/heads/main`)
+    writeFileSync(mergeCommit, commit)
+    return commit
+  }
+  if (lostResponse && !lostRepairedResponse) {
+    const current = () => ctx!.projects.task(task.id)!
+    const approval = current().mergeApproval!
+    const retryAt = reset * 1000
+    let resumeId: string | undefined
+    let clock: ReturnType<typeof vi.spyOn> | undefined
+    if (resumedLostResponse) {
+      await ctx.work.checkMerges()
+      resumeId = current().mergeRequest!.id
+      await window['tasks.mergeDecision']!(task.id, resumeId, true)
+      expect(current().mergeRequest).toMatchObject({ id: resumeId, state: 'retry', retryAt, resumeManualMerge: true })
+      expect(current().mergeRequest?.submission).toBeUndefined()
+      expect(ctx.oplog.since(projectScope(project.id), {}).find(op => op.entityId === task.id
+        && op.field === 'resumeManualMerge' && op.value === true)?.id).toMatch(/:window$/)
+      const firstCalls = readFileSync(calls, 'utf8')
+      await ctx.fiber.dispose()
+      ctx = await startContext()
+      await ctx.work.checkMerges()
+      expect(current().mergeRequest).toMatchObject({ id: resumeId, state: 'retry', retryAt, resumeManualMerge: true })
+      expect(readFileSync(calls, 'utf8')).toBe(firstCalls)
+      const now = Date.now.bind(Date)
+      const offset = retryAt - now()
+      clock = vi.spyOn(Date, 'now').mockImplementation(() => now() + offset)
+    }
+    let observedBase = 'main'
+    let observedBranch = 'task'
+    let observedHead = approvedHead
+    let observedRepository = 'a/b'
+    let observedTip: string | undefined
+    const installTransport = () => Object.assign(ctx!.work, { github: async (args: string[]) => {
+      const route = args[1]!
+      if (args.includes('PUT')) {
+        const evidence = resumedLostResponse ? {
+          actor: 'unrecorded', requestId: resumeId,
+          resumedManual: { retryAt, base, repository: 'a/b', branch: 'task', approvalAt: approval.at, approvalBy: 'person', runId: attempt.runId },
+        } : { actor: 'sparky', automatic: { approvalAt: approval.at, repository: 'a/b', branch: 'task' } }
+        expect(current()).toMatchObject({ approvalBy: 'person', mergeApproval: approval, mergeRequest: { submission: {
+          pr: 'https://github.com/a/b/pull/1', head: approvedHead, baseRef: 'main', ...evidence,
+        } } })
+        publishFixtureMerge()
+        await hostGithub(args)
+        throw new Error('Response lost after the merge')
+      }
+      if (route === 'repos/a/b/pulls/1' && (observedBase !== 'main' || observedBranch !== 'task'
+        || observedHead !== approvedHead || observedRepository !== 'a/b')) {
+        const pr = JSON.parse(await hostGithub(args))
+        return JSON.stringify({ ...pr, head: { sha: observedHead, ref: observedBranch, repo: { full_name: observedRepository } },
+          base: { ...pr.base, ref: observedBase } })
+      }
+      if (route === 'repos/a/b/git/ref/heads/main' && observedTip !== undefined) {
+        return JSON.stringify({ object: { sha: observedTip } })
+      }
+      if (route.startsWith('repos/a/b/compare/')) {
+        const [commit, tip] = route.slice('repos/a/b/compare/'.length).split('...') as [string, string]
+        const ancestor = git(origin, 'merge-base', commit, tip)
+        return JSON.stringify({ status: ancestor === commit ? 'ahead' : 'behind', merge_base_commit: { sha: ancestor } })
+      }
+      return hostGithub(args)
+    } })
+    try {
+      installTransport()
+      await ctx.work.checkMerges()
+      const receipt = current().mergeRequest?.submission
+      expect(current()).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked', reason: expect.stringContaining('unconfirmed') } })
+      expect(resumedLostResponse ? receipt?.resumedManual : receipt?.automatic).toMatchObject({ approvalAt: approval.at })
+
+      await ctx.fiber.dispose()
+      ctx = await startContext()
+      installTransport()
+      expect(current().mergeRequest?.submission).toEqual(receipt)
+      const before = current()
+      const card = before.mergeRequest!
+      const editing = vi.spyOn(ctx.work, 'finishTaskEditing')
+      const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+      try {
+        await expect(api.handlers[SEND_BACK_REVIEW]!(task.id, 'Revise the requested change.', reviewDeliveryRevision(before)))
+          .rejects.toThrow('merge outcome is unconfirmed')
+        await expect(api.handlers['tasks.sendBack']!(task.id, 'Revise the requested change.')).rejects.toThrow('merge outcome is unconfirmed')
+        expect(editing).not.toHaveBeenCalled()
+        await expect(api.handlers['tasks.remove']!(task.id)).rejects.toThrow('merge outcome is unconfirmed')
+        await expect(api.handlers['tasks.mergeDecision']!(task.id, card.id, false)).rejects.toThrow('merge outcome is unconfirmed')
+        expect(() => ctx!.projects.removeTask(task.id)).toThrow('merge outcome is unconfirmed')
+        await expect(ctx.work.finishReplacedReview(task.id, 'Close this review', { kind: 'person' })).rejects.toThrow('merge outcome is unconfirmed')
+        for (const replacement of [{ ...card, id: 'another-request' }, { ...card, state: 'dismissed' }]) {
+          expect(() => ctx!.projects.recordMerge(before, replacement)).toThrow('merge outcome is unconfirmed')
+        }
+        expect(current()).toEqual(before)
+      } finally { api.dispose(); editing.mockRestore() }
+      closedWithoutMerge = true
+      await ctx.work.checkMerges()
+      expect(current()).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', mergeRequest: { state: 'blocked' } })
+      closedWithoutMerge = false
+
+      writeFileSync(mergeVisible, '')
+      observedBase = 'other'
+      await ctx.work.checkMerges()
+      expect(current().status).toBe('Review')
+      observedBase = 'main'
+      if (resumedLostResponse) {
+        observedBranch = 'other-branch'
+        await ctx.work.checkMerges()
+        expect(current().status).toBe('Review')
+        observedBranch = 'task'
+        observedHead = base
+        await ctx.work.checkMerges()
+        expect(current().status).toBe('Review')
+        observedHead = approvedHead
+        observedRepository = 'a/other'
+        const retry = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+        try { await retry.handlers['tasks.mergeDecision']!(task.id, resumeId!, true) } finally { retry.dispose() }
+        expect(current().status).toBe('Review')
+        expect(current().mergeRequest?.submission).toEqual(receipt)
+        await expect(ctx.work.taskCompletion(current())).rejects.toThrow('outcome is unconfirmed')
+        observedRepository = 'a/b'
+      }
+      observedTip = base
+      await ctx.work.checkMerges()
+      expect(current().status).toBe('Review')
+      observedTip = undefined
+      await ctx.work.checkMerges()
+      expect(current()).toMatchObject({ status: 'Done', mergeApproval: approval, mergeRequest: { state: 'merged', submission: receipt } })
+      expect(readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(args => args.includes('PUT')))
+        .toHaveLength(resumedLostResponse ? 2 : 1)
+    } finally { clock?.mockRestore() }
+    return
+  }
   if (overrunsTurn) {
     const self = ctx.nodes.self()
     const current = () => ctx!.projects.task(task.id)!
@@ -473,6 +619,10 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
     const realNow = Date.now.bind(Date)
     const offset = retryAt - realNow()
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset)
+    if (byReviewer || scenario === 'manual GitHub rate limit') Object.assign(ctx.work, { github: async (args: string[]) => {
+      const result = await hostGithub(args)
+      return args.includes('PUT') ? JSON.stringify({ ...JSON.parse(result), sha: publishFixtureMerge() }) : result
+    } })
     try {
       await ctx.work.checkMerges()
       await expect.poll(() => current().status, { timeout: 30_000 }).toBe('Done')
@@ -482,6 +632,13 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
     }
     if (!byReviewer) expect(current().mergeRequest).toMatchObject({ state: 'merged', mergedBy: `Merged by Test merger ${automatic ? 'after your approval' : 'after you clicked Merge'}` })
     expect(current().mergeRequest?.retryAt).toBeUndefined()
+    if (automatic) expect(current().mergeRequest?.submission).toMatchObject({
+      actor: 'sparky', head: approvedHead, baseRef: 'main',
+      automatic: { approvalAt: current().mergeApproval?.at, repository: 'a/b', branch: 'task' },
+    })
+    if (!automatic && !byReviewer) expect(current().mergeRequest?.submission).toMatchObject({
+      actor: 'unrecorded', resumedManual: { retryAt, repository: 'a/b', branch: 'task', base },
+    })
     expect(current().mergeAgain).toBeUndefined()
     return
   }
@@ -606,16 +763,83 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
     if (scenario === 'automatic legacy base failure') {
       ctx.projects.recordMerge(task, { ...card, checksWithout: undefined })
     }
+    const current = () => ctx!.projects.task(task.id)!
+    const scope = projectScope(project.id)
+    let observedTip: string | undefined
+    const recoveredBase = git(origin, 'rev-parse', 'refs/heads/main')
+    const approval = current().mergeApproval
+    const consent = ctx.oplog.manualMergeResumeConsent(scope, task.id)
+    const installRepairTransport = () => Object.assign(ctx!.work, { github: async (args: string[]) => {
+      const route = args[1]!
+      if (args.includes('PUT')) {
+        expect(current().mergeRequest?.submission).toMatchObject({ actor: 'unrecorded', requestId: card.id, pr: card.pr,
+          head: approvedHead, baseRef: 'main', resumedManual: { approvalAt: approval?.at, runId: attempt.runId, approvalBy: 'person',
+            repository: 'a/b', branch: 'task', base: recoveredBase, repairedChecks: { consent, failedKey: card.checksWithout?.key,
+              failedBase: base, failedAt: card.checksWithout?.at, checkedBase: recoveredBase, checkedAt: expect.any(Number),
+              approval: expect.stringMatching(/^[0-9a-f]{64}$/), labels: ['Typecheck'] },
+          } })
+        const sha = publishFixtureMerge()
+        const result = await hostGithub(args)
+        if (lostRepairedResponse) throw new Error('Response lost after the merge')
+        return JSON.stringify({ ...JSON.parse(result), sha })
+      }
+      if (observedTip !== undefined && route === 'repos/a/b/git/ref/heads/main') return JSON.stringify({ object: { sha: observedTip } })
+      if (route.startsWith('repos/a/b/compare/')) {
+        const [commit, tip] = route.slice('repos/a/b/compare/'.length).split('...') as [string, string]
+        const ancestor = git(origin, 'merge-base', commit, tip)
+        return JSON.stringify({ status: ancestor === commit ? 'ahead' : 'behind', merge_base_commit: { sha: ancestor } })
+      }
+      return hostGithub(args)
+    } })
     if (scenario === 'manual base failure') {
       await window['tasks.mergeDecision']!(task.id, card.id, true)
     } else {
+      if (unsignedRepair) {
+        ctx.oplog.write(scope, 'merge-request', task.id, { resumeManualMerge: null })
+        ctx.oplog.write(scope, 'merge-request', task.id, { resumeManualMerge: true })
+        expect(current().mergeRequest?.resumeManualMerge).toBe(true)
+        expect(ctx.oplog.manualMergeResumeConsent(scope, task.id)).toBeUndefined()
+      }
+      if (scenario === 'scheduled manual base failure' || lostRepairedResponse) {
+        expect(consent).toMatch(/:window$/)
+        installRepairTransport()
+      }
       vi.useFakeTimers({ toFake: ['Date'], now: card.blockedAt! + 10 * 60_000 })
       try {
         await ctx.work.recheckBase(project.id)
+        if (lostRepairedResponse) {
+          const receipt = current().mergeRequest?.submission
+          expect(receipt?.resumedManual?.repairedChecks).toMatchObject({ consent, checkedBase: recoveredBase })
+          expect(current()).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked', reason: expect.stringContaining('unconfirmed') } })
+          await ctx.fiber.dispose()
+          ctx = await startContext()
+          installRepairTransport()
+          await ctx.work.checkMerges()
+          expect(current().mergeRequest?.submission).toEqual(receipt)
+
+          writeFileSync(mergeVisible, '')
+          observedTip = recoveredBase
+          await ctx.work.checkMerges()
+          expect(current().status).toBe('Review')
+          observedTip = undefined
+          ctx.projects.record(task.id, { attempt: { ...attempt, runNumber: 2, attemptId: task.id + ':2' } })
+          await ctx.work.checkMerges()
+          expect(current().status).toBe('Review')
+          ctx.projects.record(task.id, { attempt })
+          await ctx.work.checkMerges()
+          expect(current()).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged', submission: receipt } })
+          expect(readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(args => args.includes('PUT'))).toHaveLength(1)
+        }
       } finally { vi.useRealTimers() }
     }
-    expect(ctx.projects.task(task.id)?.mergeRequest?.state).toBe('merged')
-    expect(ctx.projects.task(task.id)?.mergeRequest?.checksWithout).toBeUndefined()
+    if (unsignedRepair) {
+      expect(current().mergeRequest).toMatchObject({ state: 'blocked', reason: card.reason })
+      expect(current().mergeRequest?.submission).toBeUndefined()
+      expect(existsSync(merged)).toBe(false)
+      return
+    }
+    expect(current().mergeRequest?.state).toBe('merged')
+    expect(current().mergeRequest?.checksWithout).toBeUndefined()
   } else if (sensitive) {
     expect(card).toMatchObject({ state: 'blocked', reason: 'Needs a manual merge on GitHub: changes package.json (a sensitive path)' })
     expect(ctx.projects.task(task.id)!.dispatchState).toBe('awaiting_merge')
@@ -658,7 +882,9 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
     expect(card).toMatchObject({ state: 'ready', head: approvedHead, summary: 'Add feature · 1 files, +1/-0', reason: '' })
     ctx.projects.record(task.id, { attempt: { ...attempt, attemptId: `${task.id}:2`, runNumber: 2, runId: 'later-run' } })
     await window['tasks.mergeDecision']!(task.id, card.id, true)
-    expect(ctx.projects.board(project.id).find(t => t.id === task.id)).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged', checksPassed: 1 } })
+    expect(ctx.projects.board(project.id).find(t => t.id === task.id)).toMatchObject({
+      status: 'Done', mergeRequest: { state: 'merged', checksPassed: 1, submission: { head: approvedHead, baseRef: 'main' } },
+    })
     expect(existsSync(worktree)).toBe(true)
   }
   if (!baseFailure && ctx.projects.task(task.id)?.status === 'Done') {

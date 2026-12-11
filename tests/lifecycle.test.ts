@@ -18,9 +18,11 @@ import { app, ipcMain, type BrowserWindow } from 'electron'
 import { keepRunning } from '../src/main/lifecycle'
 
 function setup(count = 1, places?: Array<{ label: string }>) {
+  let visible = true
   const window = Object.assign(new EventEmitter(), {
-    webContents: { send: vi.fn() }, hide: vi.fn(), show: vi.fn(), focus: vi.fn(),
-    isMinimized: () => false, restore: vi.fn(),
+    webContents: { send: vi.fn(), isDestroyed: () => false }, focus: vi.fn(),
+    hide: vi.fn(() => { visible = false }), show: vi.fn(() => { visible = true }),
+    isDestroyed: () => false, isVisible: () => visible, isMinimized: () => false, restore: vi.fn(),
   })
   const dispose = vi.fn(async () => {})
   const stopServer = vi.fn(async () => {})
@@ -51,10 +53,12 @@ describe('desktop background lifecycle', () => {
     app.emit('window-all-closed')
     expect(event.preventDefault).toHaveBeenCalled()
     expect(window.hide).toHaveBeenCalled()
+    expect(window.webContents.send).toHaveBeenLastCalledWith('perkos:window-visible', false)
     expect(dispose).not.toHaveBeenCalled()
     expect(app.quit).not.toHaveBeenCalled()
     app.emit('activate')
     expect(window.show).toHaveBeenCalled()
+    expect(window.webContents.send).toHaveBeenLastCalledWith('perkos:window-visible', true)
   })
   it('asks for local work, ignores foreign replies, and Cancel leaves the core alive', () => {
     const { window, dispose } = setup(2)

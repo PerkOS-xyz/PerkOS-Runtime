@@ -2608,6 +2608,8 @@ export class RemoteAccess {
       if (peer !== undefined && NOT_TO_LINKED_COMPUTERS.has(event.type)) return undefined
       if (event.type === 'link/joined') return peer !== undefined && event.recipients?.includes(deviceId)
         ? { type: event.type, id: event.id, name: event.name } : undefined
+      if ((event.type === 'turn/done' || event.type === 'turn/revised')
+        && event.message.card?.kind === 'proposal' && event.message.card.deskSetup === true) return undefined
       if (peer === undefined && event.type === 'turn/done' && (event.message.sparkyFolderJob !== undefined
         || event.message.card?.kind === 'proposal' && event.message.card.folderProjectId !== undefined)) return undefined
       return peer === undefined ? event : grant === undefined ? undefined : linkEvent(this.ctx, grant, event)
@@ -2730,7 +2732,7 @@ export class RemoteAccess {
       this.peerLinks.set(client, journal)
       if (peerHandshake) {
         const nodes = this.ctx.get('nodes')
-        enqueuePayload({ peerLink: { at: startedAt, version: nodes?.version?.version, queuedCalls: true,
+        enqueuePayload({ peerLink: { at: startedAt, version: nodes?.version?.version, queuedCalls: true, exactReviewSendBack: true,
           encryptionKey: tls && key !== undefined ? nodes?.encryptionKey : undefined,
           encryptionKeySignature: tls && key !== undefined ? nodes?.encryptionKeySignature() : undefined } })
         handshakeTimer = setTimeout(() => journal.connect(), 5_000).unref()

@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
+import type { DesktopVisibility } from './visible-polling'
 
 declare global {
   interface Window {
-    runtimeLifecycle?: {
+    runtimeLifecycle?: DesktopVisibility & {
       onQuit: (listener: (count: number | null) => void) => () => void
       answer: (accepted: boolean) => void
       /** A menu of the app asked for a place in the window: `settings` or `help`. */

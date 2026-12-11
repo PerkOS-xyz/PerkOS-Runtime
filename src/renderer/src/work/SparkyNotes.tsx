@@ -4,6 +4,7 @@ import type { Bot, CoordinationMessage, Task } from '../../../shared/contract'
 import { groupNotices, noticeParts, noticeSummary, plainNote, type NoticeKind } from '../../../shared/sparky-notes'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { wasMerged } from '../../../shared/leftover'
+import { savedFolderDelivery } from '../../../shared/review'
 import { latestSendBackReason } from '../../../shared/review-reasons'
 
 const ICON: Record<NoticeKind, typeof CircleAlert> = { computer: MonitorSmartphone, wait: Hourglass, rounds: Undo2, attention: CircleAlert }
@@ -63,7 +64,7 @@ function Note({ projectId, message, same, task, index, onOpen, onError, decision
       <div className="sparky-note-actions">
         {decisions}
         {message.action !== undefined && <button type="button" className="sparky-note-primary" disabled={busy} onClick={() => run(() => window.perkos.coordination.act(projectId, message.id))}>{message.action.label}</button>}
-        {task !== undefined && <button type="button" className="ghost" onClick={() => onOpen(task)}>Open</button>}
+        {task !== undefined && <button type="button" className="ghost" onClick={() => onOpen(task)}>{savedFolderDelivery(task) ? 'Open review' : 'Open'}</button>}
         <button type="button" className="ghost sparky-note-done" disabled={busy} aria-label={message.action?.kind === 'accept-rule' ? 'Dismiss' : 'Done'} title={message.action?.kind === 'accept-rule' ? 'Dismiss' : 'Done: I dealt with it'} onClick={() => run(async () => { for (const each of same) await window.perkos.coordination.done(projectId, each.id) })}><Check aria-hidden="true" /></button>
       </div>
     </li>
@@ -103,7 +104,7 @@ export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOp
   const summary = noticeSummary(visible)
   const eligible = (task: Task | undefined): task is Task => task !== undefined && (task.status === 'Review' || (task.status !== 'Done' && wasMerged(task))) && task.dispatchState !== 'working' && task.dispatchState !== 'queued'
   const chosen = tasks.filter(task => eligible(task) && rows.some(row => row.message.taskId === task.id && selected.includes(row.message.id)))
-  const approve = chosen.filter(task => !wasMerged(task) && task.dispatchState !== 'awaiting_merge')
+  const approve = chosen.filter(task => !wasMerged(task) && task.dispatchState !== 'awaiting_merge' && savedFolderDelivery(task) === undefined)
   const done = chosen.filter(wasMerged)
   const back = chosen.filter(task => !wasMerged(task))
   const decide = async (targets: Task[], action: 'approve' | 'back' | 'done', bulk = false): Promise<void> => {
@@ -174,7 +175,7 @@ export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOp
                 <input type="checkbox" aria-label={`Select ${task?.name ?? 'Computer health'}`} disabled={busy} checked={selected.includes(message.id)} onChange={event => setSelected(previous => event.target.checked ? [...previous, message.id] : previous.filter(id => id !== message.id))} />
                 {eligible(task) && <>
                   {wasMerged(task) ? <button className="sparky-note-primary" disabled={busy} onClick={() => void decide([task], 'done')}>Mark done</button> : <>
-                    {task.dispatchState !== 'awaiting_merge' && <button className="sparky-note-primary" disabled={busy} onClick={() => void decide([task], 'approve')}>{task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>}
+                    {task.dispatchState !== 'awaiting_merge' && savedFolderDelivery(task) === undefined && <button className="sparky-note-primary" disabled={busy} onClick={() => void decide([task], 'approve')}>{task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>}
                     {editing === message.id ? noteForm([task]) : <button className="ghost" disabled={busy} onClick={() => { setEditing(message.id); setNote('') }}>Send back</button>}
                   </>}
                 </>}

@@ -1,6 +1,6 @@
 import { readTheme } from './theme'
 import { CheckAccess } from './agents/CheckAccess'
-import { RuntimeModelOptions } from './RuntimeModelOptions'
+import { BuiltinModelReadiness, RuntimeModelOptions } from './RuntimeModelOptions'
 import { agentModel, modelEffort, modelEffortLevels, usesAutomaticCodexEffort } from '../../shared/model'
 import { useEffect, useRef, useState, type CSSProperties } from 'react'
 import { ImagePlus } from 'lucide-react'
@@ -57,8 +57,8 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
   onClose: () => void
   onSaved: (bot: Bot) => void
 }) {
-  const [remoteRuntimes, setRemoteRuntimes] = useState<RuntimeStatus[]>()
-  const runtimes = computer === undefined ? localRuntimes : remoteRuntimes ?? []
+  const [remoteRuntimes, setRemoteRuntimes] = useState<{ nodeId: string; items: RuntimeStatus[] }>()
+  const runtimes = computer === undefined ? localRuntimes : remoteRuntimes?.nodeId === computer.id ? remoteRuntimes.items : []
   const [draft, setDraft] = useState<BotDraft>(() => bot ?? {
     name: '',
     role: 'researcher',
@@ -96,7 +96,8 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
     let active = true
     let loaded = false
     const update = (items: RuntimeStatus[]): void => {
-      setRemoteRuntimes(items)
+      if (!active) return
+      setRemoteRuntimes({ nodeId: computerId, items })
       if (!loaded && !editing) setDraft(current => ({ ...current, runtime: items.find(item => item.state === 'ready')?.id ?? items[0]?.id ?? '' }))
       loaded = true
     }
@@ -150,6 +151,7 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
     <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }} onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
       <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="bot-dialog-title">
         <h2 id="bot-dialog-title"><AgentOrb name={draft.name.trim() === '' ? 'New agent' : draft.name} role={draft.role} avatar={avatar} size={64} />{bot === undefined ? 'New agent' : `Edit ${bot.name}`}{computer !== undefined && ` on ${computer.name}`}</h2>
+        {bot?.profileVersion !== undefined && <p className="hint">Saved profile v{bot.profileVersion}</p>}
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
         <div className="field">
           <label htmlFor="bot-name">Name</label>
@@ -231,6 +233,7 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
           <select id="bot-model" value={draft.model} onChange={event => set({ model: event.target.value })}>
             <RuntimeModelOptions runtime={runtime} runtimeId={draft.runtime} value={draft.model} />
           </select>
+          {draft.runtime === 'builtin' && <BuiltinModelReadiness runtime={runtime} computer={computer?.name} />}
         </div>
         {!!effortLevels?.length && <div className="field">
           <label htmlFor="bot-effort">Reasoning effort</label>

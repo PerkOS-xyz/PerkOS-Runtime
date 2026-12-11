@@ -43,6 +43,8 @@ import { grantId, heardLinkEnd, LINK_ENDED, LINK_END_ACK, LINK_END_DELIVERY, LIN
 import type {} from './lending-grant'
 import { LinkUnavailable, NodeLink, type BorrowedTaskCall, type LinkOptions } from './node-link'
 import { linkedQueued } from '../../shared/linked-timeout'
+import { SEND_BACK_REVIEW, type ReviewSendBackReceipt } from '../../shared/review'
+import { readReviewFeedbackAnchor, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../../shared/review-feedback'
 import { projectScope } from './board'
 import { CHECKPOINT_SYNC, cleanVector } from './oplog'
 import { isSharedScope } from './oplog-sync'
@@ -103,6 +105,11 @@ const AFTER_TURN_MS = 250
 const TASK_CALL_REPLY_MS = 1_000
 const TASK_CALL_RETRY_MS = 2_000
 
+interface ExactReviewSendBack {
+  revision: string
+  anchor?: ReviewFeedbackAnchor
+}
+
 interface PendingSendBack {
   id: string
   taskId: string
@@ -110,6 +117,8 @@ interface PendingSendBack {
   asking: Asking
   projectId?: string
   grant?: string
+  review?: ExactReviewSendBack
+  queuedAt?: number
   error?: string
 }
 
@@ -502,7 +511,7 @@ export class Nodes extends Service {
   private readonly busyRetry = new Map<string, NodeJS.Timeout>()
   private readonly sendingTaskCalls = new Set<string>()
   private readonly taskCallRetries = new Map<string, NodeJS.Timeout>()
-  private readonly taskCallWaiters = new Map<string, (error?: string) => void>()
+  private readonly taskCallWaiters = new Map<string, (error?: string, receipt?: ReviewSendBackReceipt) => void>()
   /** Links made by the account that are paused: the account's list could not be read for too long. */
   private readonly paused = new Set<string>()
   private ownedTimer?: NodeJS.Timeout
@@ -674,12 +683,22 @@ export class Nodes extends Service {
     this.changed()
   }
 
-  private taskCalls(nodeId: string): PendingSendBack[] {
-    return readJson(join(this.folder(nodeId), 'task-calls.json'), []) as PendingSendBack[]
+  private taskCallFile(nodeId: string, exact: boolean): string {
+    // An older Runtime can replay its original queue without seeing exact review notes.
+    return join(this.folder(nodeId), exact ? 'review-send-backs.json' : 'task-calls.json')
   }
 
-  private writeTaskCalls(nodeId: string, items: PendingSendBack[]): void {
-    writeJson(join(this.folder(nodeId), 'task-calls.json'), items)
+  private storedTaskCalls(nodeId: string, exact: boolean): PendingSendBack[] {
+    return readJson(this.taskCallFile(nodeId, exact), []) as PendingSendBack[]
+  }
+
+  private taskCalls(nodeId: string): PendingSendBack[] {
+    return [...this.storedTaskCalls(nodeId, false), ...this.storedTaskCalls(nodeId, true)]
+      .sort((first, second) => (first.queuedAt ?? 0) - (second.queuedAt ?? 0))
+  }
+
+  private writeTaskCalls(nodeId: string, items: PendingSendBack[], exact: boolean): void {
+    writeJson(this.taskCallFile(nodeId, exact), items)
     this.changed()
   }
 
@@ -1575,6 +1594,13 @@ export class Nodes extends Service {
     if (method === 'tasks.sendBack' && typeof args[0] === 'string' && typeof args[1] === 'string') {
       return this.sendBack(nodeId, args[0], args[1], asking, delivery)
     }
+    // Only the task-owner route supplies the local project scope of the reviewed delivery.
+    if ((method === SEND_BACK_REVIEW || method === SEND_BACK_REVIEW_ANCHOR) && delivery?.projectId !== undefined
+      && typeof args[0] === 'string' && typeof args[1] === 'string' && typeof args[2] === 'string') {
+      const anchor = method === SEND_BACK_REVIEW_ANCHOR ? readReviewFeedbackAnchor(args[3]) : undefined
+      if (method === SEND_BACK_REVIEW_ANCHOR && anchor === undefined) throw new Error('The review reference is invalid.')
+      return this.sendBack(nodeId, args[0], args[1], asking, delivery, { revision: args[2], anchor })
+    }
     return timed('nodes.call', async () => this.callPeer(nodeId, method, args, asking))
   }
 
@@ -1591,7 +1617,7 @@ export class Nodes extends Service {
       return receipt.error === undefined ? Promise.resolve() : Promise.reject(new Error(receipt.error))
     }
     for (const node of this.linked()) {
-      const item = this.taskCalls(node.id).find(each => each.id === id)
+      const item = this.storedTaskCalls(node.id, false).find(each => each.id === id)
       if (item === undefined) continue
       if (sendBackPayload(item.taskId, item.note, item.asking) !== payload) throw new Error('This request ID already belongs to another send-back.')
       return Promise.resolve(this.queuedCall(node, id))
@@ -1604,36 +1630,40 @@ export class Nodes extends Service {
 
   /** Keep a send-back before syncing or sending it, so a lost connection can only delay its delivery. */
   private async sendBack(nodeId: string, taskId: string, note: string, asking: Asking,
-    { requestId, projectId }: { requestId?: string; projectId?: string } = {}): Promise<void | QueuedLinkedCall> {
+    { requestId, projectId }: { requestId?: string; projectId?: string } = {},
+    review?: ExactReviewSendBack): Promise<void | QueuedLinkedCall | ReviewSendBackReceipt> {
     const node = this.find(nodeId)
+    const exact = review !== undefined
     if (requestId !== undefined) {
       const replay = this.replaySendBack(requestId, taskId, note, asking)
       if (replay !== undefined) return replay
     }
-    const items = this.taskCalls(nodeId)
-    const previous = requestId === undefined ? items.find(item => item.error === undefined && item.grant === node.grant
-      && item.taskId === taskId && item.note === note && JSON.stringify(item.asking) === JSON.stringify(asking)) : undefined
-    if (previous !== undefined) return this.queuedCall(node, previous.id)
     if (node.permissionEnded != null) throw new Error(`The link’s permission from ${node.name} ended.`)
+    const items = this.storedTaskCalls(nodeId, exact)
+    const previous = requestId === undefined ? items.find(item => item.error === undefined && item.grant === node.grant
+      && item.taskId === taskId && item.note === note && JSON.stringify(item.asking) === JSON.stringify(asking)
+      && (!exact || (item.projectId === projectId && JSON.stringify(item.review) === JSON.stringify(review)))) : undefined
+    if (previous !== undefined) return this.queuedCall(node, previous.id)
     const link = this.links.get(nodeId)
     if (link === undefined && !this.paused.has(nodeId) && this.problems.has(nodeId)) throw new Error(this.problems.get(nodeId))
-    if (link?.supportsQueuedCalls === false && requestId === undefined) {
+    if (link?.supportsQueuedCalls === false && requestId === undefined && !exact) {
       await this.syncSendBack(node, projectId)
       await link.call('tasks.sendBack', [taskId, note], asking)
       return
     }
     const id = requestId ?? randomUUID()
     const queued = this.queuedCall(node, id)
-    const item: PendingSendBack = { id, taskId, note, asking, grant: node.grant, projectId }
-    this.writeTaskCalls(nodeId, [...items.filter(each => each.taskId !== taskId || each.error === undefined), item])
+    const queuedAt = Math.max(Date.now(), (this.taskCalls(nodeId).at(-1)?.queuedAt ?? 0) + 1)
+    const item: PendingSendBack = { id, taskId, note, asking, grant: node.grant, projectId, review, queuedAt }
+    this.writeTaskCalls(nodeId, [...items.filter(each => each.taskId !== taskId || each.error === undefined), item], exact)
     if (link?.supportsQueuedCalls !== true || this.sendingTaskCalls.has(nodeId)) {
       this.deliverTaskCalls(nodeId)
       return queued
     }
     const key = `${nodeId}/${id}`
     const timer = new AbortController()
-    const outcome = new Promise<void>((resolve, reject) => {
-      this.taskCallWaiters.set(key, error => error === undefined ? resolve() : reject(new Error(error)))
+    const outcome = new Promise<void | ReviewSendBackReceipt>((resolve, reject) => {
+      this.taskCallWaiters.set(key, (error, receipt) => error === undefined ? resolve(receipt) : reject(new Error(error)))
     })
     try {
       this.deliverTaskCalls(nodeId)
@@ -1651,11 +1681,12 @@ export class Nodes extends Service {
     }
   }
 
-  private finishTaskCall(nodeId: string, item: PendingSendBack, error?: string): void {
-    const items = this.taskCalls(nodeId)
-    writeJson(this.taskCallReceipt(item.id), { payload: sendBackPayload(item.taskId, item.note, item.asking), error })
-    this.writeTaskCalls(nodeId, items.flatMap(each => each.id !== item.id ? [each] : error === undefined ? [] : [{ ...each, error }]))
-    this.taskCallWaiters.get(`${nodeId}/${item.id}`)?.(error)
+  private finishTaskCall(nodeId: string, item: PendingSendBack, error?: string, receipt?: ReviewSendBackReceipt): void {
+    const exact = item.review !== undefined
+    const items = this.storedTaskCalls(nodeId, exact)
+    if (!exact) writeJson(this.taskCallReceipt(item.id), { payload: sendBackPayload(item.taskId, item.note, item.asking), error })
+    this.writeTaskCalls(nodeId, items.flatMap(each => each.id !== item.id ? [each] : error === undefined ? [] : [{ ...each, error }]), exact)
+    this.taskCallWaiters.get(`${nodeId}/${item.id}`)?.(error, receipt)
     if (error !== undefined) this.ctx.get('log')?.write('warn', 'link.refused', {
       taskId: item.taskId, projectId: item.projectId, data: { nodeId, requestId: item.id, error },
     })
@@ -1681,21 +1712,36 @@ export class Nodes extends Service {
       if (item.error !== undefined) continue
       const node = this.find(nodeId)
       let error: string | undefined
+      let receipt: ReviewSendBackReceipt | undefined
       let sending = false
       try {
-        if (node.grant !== item.grant) throw new Error('This computer was linked again. Send the change on the new link.')
+        if (node.grant !== item.grant || node.permissionEnded != null) throw new Error('The original link can no longer send this change.')
         if (link.supportsQueuedCalls !== true) throw new Error(`Update ${node.name} before sending a queued change.`)
+        if (item.review !== undefined && !link.supportsExactReviewSendBack) {
+          throw new Error(`Update ${node.name} before sending this exact review note.`)
+        }
         await this.syncSendBack(node, item.projectId)
         if (!link.open || this.links.get(nodeId) !== link || link.supportsQueuedCalls !== true) return
         sending = true
-        await link.call('tasks.sendBack', [item.taskId, item.note], item.asking, item.id)
+        if (item.review === undefined) await link.call('tasks.sendBack', [item.taskId, item.note], item.asking, item.id)
+        else receipt = await this.deliverExactReview(link, item, item.review)
       } catch (failure) {
         if (failure instanceof LinkUnavailable || (!sending && !link.open)) return
         error = reasonOf(failure)
       }
       if (this.links.get(nodeId) !== link) return
-      this.finishTaskCall(nodeId, item, error)
+      this.finishTaskCall(nodeId, item, error, receipt)
     }
+  }
+
+  private async deliverExactReview(link: NodeLink, item: PendingSendBack, review: ExactReviewSendBack): Promise<ReviewSendBackReceipt> {
+    const method = review.anchor === undefined ? SEND_BACK_REVIEW : SEND_BACK_REVIEW_ANCHOR
+    const args = review.anchor === undefined ? [item.taskId, item.note, review.revision] : [item.taskId, item.note, review.revision, review.anchor]
+    const receipt = await link.call<ReviewSendBackReceipt | undefined>(method, args, item.asking)
+    if (receipt?.status !== 'recorded' || !/^review-send-back:[0-9a-f]{64}$/.test(receipt.noteId) || !Number.isFinite(receipt.at)) {
+      throw new Error('The owner did not confirm this exact review note. Update it and try again.')
+    }
+    return receipt
   }
 
   private async callPeer(nodeId: string, method: string, args: unknown[], asking: Asking): Promise<unknown> {

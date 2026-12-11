@@ -22,7 +22,7 @@ import * as gitModule from '../src/main/core/git'
 import { disks } from '../src/main/core/run-temp'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Log } from '../src/main/core/log'
-import { CATCH_UP_NOTICE, CHECKS_WITHOUT_CHANGE } from '../src/main/core/reviewer-merge'
+import { CATCH_UP_NOTICE, CHECKS_WITHOUT_CHANGE, MERGE_RESULT_UNCONFIRMED } from '../src/main/core/reviewer-merge'
 import type { Task } from '../src/shared/contract'
 import { canRetryOwnerMerge, mergeCardState, mergeTurnLine, ownerMergeLine } from '../src/shared/merges'
 import { reviewCardLine } from '../src/shared/review'
@@ -385,7 +385,8 @@ const OLD_CONFLICT = 'Needs a manual merge on GitHub: the pull request has confl
  * A reviewer-approved task with a real bare origin, whose main moved after the approval: in another file, or in the
  * same line the task changed. GitHub reads as not mergeable while main is not in the task's branch.
  */
-async function approved(options: { conflict?: boolean; notice?: string; approvedHead?: 'head' | 'earlier'; viaReview?: boolean; rebuiltBranch?: string; find?: PullRequests['find']; untouchedTests?: 'passes on main' | 'fails on main' | 'different files'; onMerge?: () => void } = {}) {
+async function approved(options: { conflict?: boolean; notice?: string; approvedHead?: 'head' | 'earlier'; viaReview?: boolean; rebuiltBranch?: string; find?: PullRequests['find']; untouchedTests?: 'passes on main' | 'fails on main' | 'different files'; onMerge?: () => void
+  github?: (args: string[], fallback: () => Promise<string>) => Promise<string> } = {}) {
   dir = mkdtempSync(join(tmpdir(), 'perkos-catch-up-'))
   vi.stubEnv('TMPDIR', dir); vi.stubEnv('GIT_CONFIG_GLOBAL', '/dev/null'); vi.stubEnv('GIT_CONFIG_NOSYSTEM', '1')
   const origin = join(dir, 'origin.git'), repo = join(dir, 'repo'), other = join(dir, 'other'), ran = join(dir, 'ran')
@@ -437,37 +438,102 @@ async function approved(options: { conflict?: boolean; notice?: string; approved
   writeFileSync(transport, readFileSync(transport, 'utf8').replace('const {execFileSync}=require', 'import { createRequire } from "node:module"; const require = createRequire(import.meta.url); const {execFileSync}=require'))
   const puts: string[][] = []
   const mainIn = () => { try { git(origin, 'merge-base', '--is-ancestor', 'main', branch); return true } catch { return false } }
-  ctx = new Context()
-  await ctx.plugin(Log, { dataDir: dir })
-  const journal = vi.spyOn(ctx.log, 'write')
-  await ctx.plugin(Runtimes); await ctx.plugin(Orgs, { dataDir: dir }); await ctx.plugin(Bots, { dataDir: dir }); await ctx.plugin(Chats, { dataDir: dir })
-  await sharedData(ctx, dir); await ctx.plugin(Projects, { dataDir: dir })
   const pr = { number: 1, url: 'https://github.com/a/b/pull/1', title: 'Feature', state: 'OPEN', headRefOid: previousRemote }
-  await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
-    pullRequests: { find: options.find ?? (async () => pr), view: async () => pr, open: async () => pr },
-    github: async args => {
-      if (args.includes('PUT')) { puts.push(args); options.onMerge?.(); return JSON.stringify({ merged: true }) }
-      if (args[1] === 'repos/a/b') return JSON.stringify({ default_branch: 'main' })
-      if (args[1] === 'repos/a/b/pulls/1') return JSON.stringify({ number: 1, state: 'open', mergeable: options.onMerge !== undefined || mainIn(), head: { sha: git(origin, 'rev-parse', branch), ref: branch, repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } })
-      if (args[1] === 'repos/a/b/git/ref/heads/main') return JSON.stringify({ object: { sha: git(origin, 'rev-parse', 'main') } })
-      throw new Error(`Unexpected GitHub call ${args}`)
-    },
-  })
-  const author = ctx.bots.create({ name: 'Author', role: '', runtime: 'fake', model: '', instructions: '' })
-  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Catch up' })
-  ctx.projects.setFolder(project.id, repo); ctx.projects.setAccess(project.id, 'full'); ctx.projects.setReview(project.id, 'reviewer')
-  const task = ctx.projects.createTask({ projectId: project.id, name: 'Feature', agentId: author.id })
+  const fallback = async (args: string[]) => {
+    if (args.includes('PUT')) { puts.push(args); options.onMerge?.(); return JSON.stringify({ merged: true }) }
+    if (args[1] === 'repos/a/b') return JSON.stringify({ default_branch: 'main' })
+    if (args[1] === 'repos/a/b/pulls/1') return JSON.stringify({ number: 1, state: 'open', mergeable: options.onMerge !== undefined || mainIn(), head: { sha: git(origin, 'rev-parse', branch), ref: branch, repo: { full_name: 'a/b' } }, base: { ref: 'main', repo: { full_name: 'a/b' } } })
+    if (args[1] === 'repos/a/b/git/ref/heads/main') return JSON.stringify({ object: { sha: git(origin, 'rev-parse', 'main') } })
+    throw new Error(`Unexpected GitHub call ${args}`)
+  }
+  const boot = async () => {
+    const work = new Context()
+    ctx = work
+    await work.plugin(Log, { dataDir: dir })
+    const journal = vi.spyOn(work.log, 'write')
+    await work.plugin(Runtimes); await work.plugin(Orgs, { dataDir: dir }); await work.plugin(Bots, { dataDir: dir }); await work.plugin(Chats, { dataDir: dir })
+    await sharedData(work, dir); await work.plugin(Projects, { dataDir: dir })
+    await work.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
+      pullRequests: { find: options.find ?? (async () => pr), view: async () => pr, open: async () => pr },
+      github: args => options.github?.(args, () => fallback(args)) ?? fallback(args),
+    })
+    return { work, journal }
+  }
+  const { work, journal } = await boot()
+  const author = work.bots.create({ name: 'Author', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = work.projects.create({ orgId: work.orgs.active(), name: 'Catch up' })
+  work.projects.setFolder(project.id, repo); work.projects.setAccess(project.id, 'full'); work.projects.setReview(project.id, 'reviewer')
+  const task = work.projects.createTask({ projectId: project.id, name: 'Feature', agentId: author.id })
   const finishedAt = Date.now()
-  ctx.projects.record(task.id, { status: 'Review', worktree: repo, branch, pushRepo: 'a/b', pr: pr.url, reviewTree: tree,
+  work.projects.record(task.id, { status: 'Review', worktree: repo, branch, pushRepo: 'a/b', pr: pr.url, reviewTree: tree,
     ...(options.viaReview ? { reviewAttempt: 'review' } : { dispatchState: 'awaiting_merge', approvalBy: 'reviewer', approvedHead: options.approvedHead === 'earlier' ? earlier : head, reviewedBy: 'Reviewer', reviewedAt: finishedAt, reviewNotice: options.notice ?? CATCH_UP_NOTICE }) })
-  const record = { id: 'review', projectId: project.id, taskId: task.id, round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: ctx.nodes.self().id, nodeName: 'Here', source: reviewSource(ctx.projects.task(task.id)!), prompt: 'Review', state: 'queued' as const, note: '', createdAt: Date.now() }
-  ctx.projects.createReview(record); ctx.projects.recordReview(record, { state: 'approved', finishedAt })
+  const record = { id: 'review', projectId: project.id, taskId: task.id, round: 1, agentId: 'reviewer', agentName: 'Reviewer', nodeId: work.nodes.self().id, nodeName: 'Here', source: reviewSource(work.projects.task(task.id)!), prompt: 'Review', state: 'queued' as const, note: '', createdAt: Date.now() }
+  work.projects.createReview(record); work.projects.recordReview(record, { state: 'approved', finishedAt })
   const now = () => ctx!.projects.task(task.id)!
-  return { ctx, project, task, repo, origin, head, tree, previousRemote, earlier, journal, puts, now, runs: () => existsSync(ran) ? readFileSync(ran, 'utf8').length : 0, mainSha: () => git(origin, 'rev-parse', 'main') }
+  const restart = async () => { await ctx!.fiber.dispose(); return (await boot()).work }
+  return { ctx: work, restart, project, task, repo, origin, head, tree, previousRemote, earlier, journal, puts, now, runs: () => existsSync(ran) ? readFileSync(ran, 'utf8').length : 0, mainSha: () => git(origin, 'rev-parse', 'main') }
 }
 
 const caught = (journal: { mock: { calls: unknown[][] } }, event: string) => journal.mock.calls.filter(call => call[1] === event)
 const noRepairTry = (task: Task) => { expect(task.repair?.count ?? 0).toBe(0); expect(task.repair?.times ?? []).toEqual([]) }
+
+it.each(['lost', 'refused'])('fences the reviewer-owned merge submission after a %s response', async outcome => {
+  let sent = 0
+  let landed: string | undefined
+  let destination = 'other'
+  let recorded: Task['ownerMergeSubmission']
+  let fixture: Awaited<ReturnType<typeof approved>>
+  fixture = await approved({
+    onMerge: () => {},
+    github: async (args, fallback) => {
+      if (args.includes('PUT')) {
+        sent += 1
+        recorded = fixture.now().ownerMergeSubmission
+        if (outcome === 'refused') return JSON.stringify({ merged: false })
+        const { repo, origin, now, mainSha } = fixture
+        const base = mainSha(), head = now().approvedHead!
+        const tree = git(repo, 'merge-tree', '--write-tree', base, head)
+        landed = git(repo, 'commit-tree', tree, '-p', base, '-p', head, '-m', 'Fixture merge')
+        git(repo, 'push', origin, `${landed}:refs/heads/receipt-fixture`)
+        throw new Error('The provider reply was lost after committing the merge.')
+      }
+      if (landed && args[1] === 'repos/a/b/pulls/1') {
+        const open = JSON.parse(await fallback())
+        return JSON.stringify({ ...open, state: 'closed', merged: true, merge_commit_sha: landed,
+          base: { ...open.base, ref: destination } })
+      }
+      if (args[1]?.startsWith('repos/a/b/compare/')) return JSON.stringify({ status: 'behind' })
+      return fallback()
+    },
+  })
+  const { task, now, origin, restart } = fixture
+  await fixture.ctx.work.catchUp(task.id)
+  expect(sent).toBe(1)
+  expect(recorded).toMatchObject({ pr: now().pr, head: now().approvedHead, baseRef: 'main', base: fixture.mainSha(),
+    repository: 'a/b', branch: 'task', receiptId: expect.stringMatching(/^[0-9a-f]{64}$/) })
+  if (outcome === 'refused') {
+    expect(now().ownerMergeSubmission).toBeUndefined()
+    expect(now().reviewNotice).toContain('GitHub refused the merge')
+    return
+  }
+
+  expect(now().reviewNotice).toContain(MERGE_RESULT_UNCONFIRMED)
+  const restarted = await restart()
+  expect(now().ownerMergeSubmission).toEqual(recorded)
+  const before = now()
+  expect(() => restarted.work.sendBack(task.id, 'Revise the requested change.', 'person')).toThrow(MERGE_RESULT_UNCONFIRMED)
+  expect(now()).toEqual(before)
+  await restarted.work.checkMerges()
+  expect(now().status).toBe('Review')
+  destination = 'main'
+  await restarted.work.checkMerges()
+  expect(now().status).toBe('Review')
+  await expect(restarted.work.taskCompletion(now())).rejects.toThrow(MERGE_RESULT_UNCONFIRMED)
+  git(origin, 'update-ref', 'refs/heads/main', landed!)
+  await restarted.work.checkMerges()
+  expect(now()).toMatchObject({ status: 'Done', ownerMergeSubmission: { ...recorded, commit: landed }, completion: { kind: 'pull-request' } })
+  expect(sent).toBe(1)
+}, 30_000)
 
 it('shows Waiting for you on the task only after the last GitHub retry fails', async () => {
   let release!: () => void
