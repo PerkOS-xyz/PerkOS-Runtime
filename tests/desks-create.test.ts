@@ -33,7 +33,7 @@ import operationsRoutine from '../docs/desks/operations-routine.json'
 import { sharedData, testCheckout } from './shared-data'
 
 const folders: string[] = []
-const supportCard = deskCard(readDesk(supportTriage))
+const bundledCards = [supportTriage, operationsRoutine].map(value => deskCard(readDesk(value)))
 afterEach(() => {
   for (const dir of folders.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
@@ -105,7 +105,7 @@ describe('the desks this computer has', () => {
     expect(ctx.desks.list()).toEqual([
       expect.objectContaining({ id: 'development', name: 'Development', tier: 'public', version: 1, seats: 3 }),
       expect.objectContaining({ id: 'theme-studio', name: 'Theme Studio', tier: 'public', version: 1, seats: 3 }),
-      supportCard,
+      ...bundledCards,
     ])
     expect(ctx.desks.get('development').steps.map(step => step.id)).toEqual(['code', 'project', 'team', 'reach'])
     expect(() => ctx.desks.get('trading')).toThrow('This computer does not have that desk.')
@@ -456,7 +456,7 @@ it('runs the Social Video desk from a brief to network posts and a captioned exp
     ctx.effect(() => ctx.runtimes.add(runtime))
     await ctx.plugin(Chats, { dataDir })
     await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
-    expect((await ctx.desks.picker()).desks).toEqual([expect.objectContaining({ id: deskId, name: 'Social Video' }), supportCard])
+    expect((await ctx.desks.picker()).desks).toEqual([expect.objectContaining({ id: deskId, name: 'Social Video' }), ...bundledCards])
     const desk = await ctx.desks.chosenDesk(deskId)
     const { project } = await ctx.desks.create({ deskId, orgId: ctx.orgs.active(), atTheWindow: true,
       answers: {
@@ -578,7 +578,7 @@ describe('reading the PerkOS catalogue', () => {
     const call: Call = async <T>(name: string, ...args: unknown[]) => await windowApi.handlers[name]!(...args) as T
     const client = buildApi(call, () => () => {})
     try {
-      expect(await client.desks.picker()).toEqual({ desks: [deskCard(listing), { ...deskCard(empty), unavailable: 'No published release.' }, supportCard] })
+      expect(await client.desks.picker()).toEqual({ desks: [deskCard(listing), { ...deskCard(empty), unavailable: 'No published release.' }, ...bundledCards] })
       expect(journal).toHaveBeenCalledWith('warn', 'desks.rejected', { data: { id: invalid.id, reason: expect.stringContaining('repository') } })
       expect(fetcher.mock.calls.every(([url]) => !String(url).includes('/repos/Other/'))).toBe(true)
       await expect(client.desks.get(empty.id)).rejects.toThrow('No published release.')
@@ -679,7 +679,7 @@ esac
       ctx.effect(() => ctx.runtimes.add(runtime))
       await ctx.plugin(Chats, { dataDir })
       await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
-      expect((await ctx.desks.picker()).desks).toEqual([expect.objectContaining({ id: descriptor.id, name: descriptor.name }), supportCard])
+      expect((await ctx.desks.picker()).desks).toEqual([expect.objectContaining({ id: descriptor.id, name: descriptor.name }), ...bundledCards])
       const selector = descriptor.id
       expect(await ctx.desks.chosenDesk(selector)).toMatchObject({ release: { tag, commit }, pluginsLock: lock })
       const { project } = await ctx.desks.create({ deskId: selector, version: 1, orgId: ctx.orgs.active(), atTheWindow: true,
@@ -738,7 +738,7 @@ esac
     const ctx = await core(undefined, fetcher)
     const journal = vi.spyOn(ctx.log, 'write')
     try {
-      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(development), supportCard] })
+      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(development), ...bundledCards] })
       expect(ctx.desks.get(development.id)).toEqual(development)
       expect(() => ctx.desks.get(invalid.id)).toThrow()
       expect(journal).toHaveBeenCalledWith('warn', 'desks.rejected', { data: { id: invalid.id, reason: expect.stringContaining('seats') } })
@@ -860,7 +860,7 @@ esac
     const ctx = await core(undefined, failedFetch)
     const journal = vi.spyOn(ctx.log, 'write')
     try {
-      expect(await ctx.desks.picker()).toEqual({ desks: [...snapshot.desks.map(desk => deskCard(readDesk(desk))), supportCard], offlineSince: snapshot.readAt })
+      expect(await ctx.desks.picker()).toEqual({ desks: [...snapshot.desks.map(desk => deskCard(readDesk(desk))), ...bundledCards], offlineSince: snapshot.readAt })
       expect(journal).toHaveBeenCalledWith('warn', 'desks.read_failed', { data: { reason: 'Offline' } })
       expect(journal).toHaveBeenCalledWith('info', 'desks.read', { data: { count: snapshot.desks.length, from: 'kept' } })
       expect((await make(ctx, answers(repository()))).project.desk?.descriptor).toEqual(development)
@@ -882,15 +882,15 @@ esac
     try {
       const legacy = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Existing project' })
       ctx.projects.setDesk(legacy.id, { id: development.id, name: development.name, version: development.version }, [])
-      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(first), supportCard] })
+      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(first), ...bundledCards] })
       expect(ctx.desks.forProject(ctx.projects.project(legacy.id)?.desk)).toEqual(development)
       const { project } = await make(ctx, answers(repository()))
       active[0] = second
       clock.mockReturnValue(readAt + interval - 1)
-      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(first), supportCard] })
+      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(first), ...bundledCards] })
       expect(fetcher).toHaveBeenCalledTimes(2)
       clock.mockReturnValue(readAt + interval)
-      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(second), supportCard] })
+      expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(second), ...bundledCards] })
       expect(ctx.projects.project(project.id)?.desk?.descriptor).toEqual(first)
       expect(ctx.desks.get(first.id, first.version)).toEqual(first)
     } finally {
@@ -900,7 +900,7 @@ esac
     const now = vi.spyOn(Date, 'now').mockReturnValue(readAt + 2 * interval)
     const restarted = await core(dataDir, failedFetch)
     try {
-      expect(await restarted.desks.picker()).toEqual({ desks: [deskCard(second), supportCard], offlineSince: readAt + interval })
+      expect(await restarted.desks.picker()).toEqual({ desks: [deskCard(second), ...bundledCards], offlineSince: readAt + interval })
     } finally {
       await restarted.fiber.dispose()
       now.mockRestore()
@@ -929,7 +929,7 @@ esac
       clock.mockReturnValue(now + 600_000)
       await ctx.desks.picker()
       expect(fetcher).toHaveBeenCalledTimes(2)
-      await vi.waitFor(async () => expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(development), supportCard] }))
+      await vi.waitFor(async () => expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(development), ...bundledCards] }))
     } finally {
       await ctx.fiber.dispose()
       clock.mockRestore()
@@ -970,10 +970,14 @@ describe('first-use recommendation from Sparky', () => {
       objective: 'Triage the synthetic report about a blank bookings panel.', criterion: 'Record the likely cause, priority and next action.' },
     { deskId: 'development', deskName: 'Development', reason: 'It builds software in a local repository.',
       objective: 'Inspect and explain the booking behavior in the synthetic checkout.', criterion: 'Identify the rule and its source in the review result.' },
+    { deskId: 'operations-routine', deskName: 'Operations Routine', reason: 'It investigates an anomaly, then drafts an escalation from accepted findings.',
+      objective: 'Read case-input.txt and write a research memo for the short daily export.', criterion: 'Record the evidence, impact, unknown cause and next check.' },
   ])('recommends $deskName and accepts its first task with a new team', async ({ deskId, deskName, reason, objective, criterion }) => {
     const profile = catalogueFolder()
     const folder = deskId === 'development' ? testCheckout(profile) : plainFolder()
     const content = '# Booking behavior\nA valid booking has an available time and a guest name.\n'
+    const operations = deskId === operationsRoutine.id
+    if (operations) writeFileSync(join(folder, 'case-input.txt'), 'The daily export contained 12 of 20 rows.')
     if (deskId === 'development') {
       writeFileSync(join(folder, 'booking.md'), content)
       execFileSync('git', ['add', 'booking.md'], { cwd: folder })
@@ -993,8 +997,13 @@ describe('first-use recommendation from Sparky', () => {
     const permitted = 'desk-pilot-ask'
     const otherRuntime = 'desk-pilot-full'
     const sentBuilds: Array<{ access: string; botId: string }> = []
-    const ambiguous = 'I could triage a support report or change our booking code. Help me choose a Desk.'
-    const declared = `Start a new Desk for the first outcome we chose. ${objective}`
+    const ambiguous = operations
+      ? 'I could investigate the export or triage a customer’s report. Help me choose a Desk.'
+      : 'I could triage a support report or change our booking code. Help me choose a Desk.'
+    const question = operations ? 'Should we start with the internal export or the customer report?' : 'Should we triage first or change the code first?'
+    const declared = operations
+      ? 'I need a Desk to investigate a daily export with 12 of 20 rows, write a research memo, and draft an escalation from accepted findings in a regular folder. What Desk should I choose? Recommend the existing Desk that fits and open its setup for my review without creating anything.'
+      : `Start a new Desk for the first outcome we chose. ${objective}`
     const seedName = 'Synthetic desk pilot'
     const response = `${reason}\nACTION: start ${deskName} | ${seedName} | ${objective} | | seats: {}`
     const runtime: BotRuntime = {
@@ -1006,9 +1015,12 @@ describe('first-use recommendation from Sparky', () => {
           expect(request.bot.instructions).toContain('Leave the desk field blank')
           expect(request.bot.instructions).toContain('Support Triage')
           expect(request.bot.instructions).toContain('Development')
+          expect(request.bot.instructions).toContain('Operations Routine: Investigate a reported operational anomaly')
+          expect(request.bot.instructions).toContain('Support Triage fits an incoming customer report')
+          expect(request.bot.instructions).toContain('If they ask to open its setup, use ACTION: start.')
           const said = request.messages.at(-1)?.content
           if (said === ambiguous) {
-            yield { type: 'text', delta: 'Should we triage first or change the code first?\nACTION: start | | | | seats: {}' }
+            yield { type: 'text', delta: question + '\nACTION: start | | | | seats: {}' }
             return
           }
           expect(said).toBe(declared)
@@ -1020,7 +1032,14 @@ describe('first-use recommendation from Sparky', () => {
         expect(request.messages.at(-1)?.content).toContain(criterion)
         sentBuilds.push({ access: request.workspace!.access, botId: request.bot.id })
         if (deskId === 'development') expect(readFileSync(join(request.workspace!.folder, 'booking.md'), 'utf8')).toBe(content)
-        yield { type: 'text', delta: deskId === 'development' ? 'booking.md specifies an available time and a guest name.' : 'The sample suggests a transient setup error. Low priority. Reproduce once before escalating.' }
+        if (operations) {
+          expect(request.bot).toMatchObject({ name: 'Operations investigator', role: 'builder' })
+          expect(readFileSync(join(request.workspace!.folder, 'case-input.txt'), 'utf8')).toContain('12 of 20 rows')
+          writeFileSync(join(request.workspace!.folder, 'research.md'), '12 of 20 rows. Cause unknown. Compare the source export.')
+        }
+        const summary = deskId === 'development' ? 'booking.md specifies an available time and a guest name.'
+          : operations ? 'The research memo is ready for review.' : 'The sample suggests a transient setup error. Low priority. Reproduce once before escalating.'
+        yield { type: 'text', delta: summary }
       },
     }
     ctx.effect(() => ctx.runtimes.add(runtime))
@@ -1037,13 +1056,15 @@ describe('first-use recommendation from Sparky', () => {
         return readAction(ctx.chats.history(sparky.id).at(-1)!.content, [], ctx.desks.list())
       }
       const undecided = await send(ambiguous)
-      expect(undecided).toMatchObject({ text: 'Should we triage first or change the code first?', action: { kind: 'create', deskName: '' } })
+      expect(undecided).toMatchObject({ text: question, action: { kind: 'create', deskName: '' } })
       expect(undecided.action).not.toHaveProperty('deskId')
       expect(ctx.projects.list()).toEqual([])
       const picked = await send(declared)
       expect(picked).toMatchObject({ text: reason, action: { kind: 'create', deskId, deskName, seed: { name: seedName, goal: objective } } })
       if (picked.action?.kind !== 'create' || picked.action.deskId === undefined) throw new Error('The recommendation did not identify a Desk.')
       expect(picked.action.seed.seats).toEqual({})
+      expect(readAction('ACTION: open ' + deskName, [], ctx.desks.list()).action).toBeUndefined()
+      expect(readAction('ACTION: start Imaginary Desk | | | | seats: {}', [], ctx.desks.list()).action).not.toHaveProperty('deskId')
       expect(ctx.projects.list()).toEqual([])
 
       const desk = await api.desks.get(picked.action.deskId)
@@ -1064,6 +1085,24 @@ describe('first-use recommendation from Sparky', () => {
       expect(ctx.projects.list()).toEqual([])
       expect(sentBuilds).toEqual([])
       expect(() => paired.handlers['home.stageDeskConfirmation']!(input)).toThrow()
+      if (operations) {
+        const reviewAgent = ctx.bots.create({ name: 'Fixture reviewer', role: 'reviewer', runtime: permitted, model: '', instructions: '', orgId })
+        const otherOrg = ctx.orgs.create('Elsewhere').id
+        const outside = ctx.bots.create({ name: 'Outside investigator', role: 'builder', runtime: permitted, model: '', instructions: '', orgId: otherOrg })
+        const invalidSeats = [[reviewAgent.id, 'can build tasks'], [sparky.id, 'can build tasks'], [outside.id, 'another business']] as const
+        for (const [agentId, reason] of invalidSeats) {
+          await expect(api.home.stageDeskConfirmation({ ...input, answers: { ...answer,
+            seats: { ...answer.seats, [seat.id]: { agentId } },
+          } })).rejects.toThrow(reason)
+        }
+        await expect(api.home.stageDeskConfirmation({ ...input, answers: { ...answer,
+          values: { ...answer.values, folder: testCheckout(profile) },
+        } })).rejects.toThrow('Operations folder outside a Git repository')
+        await expect(api.home.stageDeskConfirmation({ ...input, answers: { ...answer,
+          power: { ...answer.power, 'project.review': 'reviewer' },
+        } })).rejects.toThrow('Review the first Operations task yourself.')
+        expect(ctx.projects.list()).toEqual([])
+      }
 
       await api.home.stageDeskConfirmation(input)
       const card = ctx.sparkyDesk.chatHistory(sparky.id, true).at(-1)!
@@ -1079,7 +1118,13 @@ describe('first-use recommendation from Sparky', () => {
       const outcome = await api.home.decideProposal(card.id, true, 'button') as DeskSetupOutcome
       const task = ctx.projects.task(outcome.taskId, outcome.projectId)!
       expect(task).toMatchObject({ status: 'Backlog', dispatchState: 'held', prompt: objective, acceptance: criterion })
-      expect(ctx.projects.project(outcome.projectId)?.desk).toMatchObject({ id: deskId, version: desk.version })
+      const project = ctx.projects.project(outcome.projectId)!
+      expect(project.desk).toMatchObject({ id: deskId, version: desk.version })
+      if (operations) {
+        expect(project).toMatchObject({ review: 'person', team: [
+          { seat: 'investigate', agentId: task.agentId, role: 'builder' }, { seat: 'escalate', role: 'builder' },
+        ] })
+      }
       expect(ctx.bots.list().find(bot => bot.id === task.agentId)?.id).not.toBe(sparky.id)
       expect(sentBuilds).toEqual([])
       expect(() => paired.handlers['tasks.start']!(task.id)).toThrow()
@@ -1090,6 +1135,10 @@ describe('first-use recommendation from Sparky', () => {
       const delivery = ctx.projects.task(task.id)!
       if (deskId === 'development') {
         expect(delivery.result).toContain('booking.md specifies an available time and a guest name.')
+      } else if (operations) {
+        expect(readFileSync(join(folder, 'research.md'), 'utf8')).toContain('12 of 20 rows')
+        expect(existsSync(join(folder, '.git'))).toBe(false)
+        expect([delivery.branch, delivery.pr, delivery.mergeRequest]).toEqual([undefined, undefined, undefined])
       } else {
         expect(delivery.supportDeliveries?.at(-1)?.summary).toContain('Low priority')
       }

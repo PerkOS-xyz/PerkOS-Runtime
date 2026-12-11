@@ -209,20 +209,26 @@ it('starts a desk with the name and goal that were talked through', async () => 
   expect(opened).not.toHaveBeenCalled()
 })
 
-it('shows the Desk catalogue description for a Sparky recommendation in a new team', async () => {
-  const support = { id: 'support-triage', version: 1, tier: 'public', name: 'Support Triage',
-    description: 'Turn approved support summaries into a diagnosis and a next action in a regular folder.', seats: [] }
-  window.perkos.desks.list = async () => [support]
-  window.perkos.desks.get = async id => {
-    expect(id).toBe(support.id)
-    return { ...support, steps: [] }
+it.each([
+  ['support-triage', 'Support Triage', 'Turn approved support summaries into a diagnosis and a next action.', 'Triage a test report'],
+  ['operations-routine', 'Operations Routine', 'Investigate a reported operational anomaly.', 'Investigate a short export'],
+])('shows the catalogue description and opens %s for setup', async (id, name, description, goal) => {
+  const desk = { id, version: 1, tier: 'public', name, description, seats: [] }
+  const create = vi.fn(async () => {})
+  window.perkos.desks.list = async () => [desk]
+  window.perkos.desks.create = create
+  window.perkos.desks.get = async wanted => {
+    expect(wanted).toBe(id)
+    return { ...desk, steps: [] }
   }
-  await talk(said('Support Triage fits this goal.\nACTION: start Support Triage | Support test | Triage a test report | | seats: {}'))
+  await talk(said(`${name} fits this goal.\nACTION: start ${name} | Desk test | ${goal} | | seats: {}`))
   const card = container.querySelector('.sparky-card')
-  expect(card.textContent).toContain(support.description)
+  expect(card.textContent).toContain(description)
   const button = [...card.querySelectorAll('button')].find(each => each.textContent.trim() === 'Open in wizard')
   await act(async () => button.click())
-  expect(started).toHaveBeenCalledExactlyOnceWith('support-triage', { name: 'Support test', goal: 'Triage a test report' })
+  expect(started).toHaveBeenCalledExactlyOnceWith(id, { name: 'Desk test', goal })
+  expect(opened).not.toHaveBeenCalled()
+  expect(create).not.toHaveBeenCalled()
 })
 
 it('routes an undecided Desk recommendation to the picker for the person to choose', async () => {

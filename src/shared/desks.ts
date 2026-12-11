@@ -19,6 +19,8 @@ import { hasUnseen, withoutUnseen } from './unseen'
 
 /** The format used by the public catalogue envelope and descriptors without workflow columns. */
 export const DESK_FORMAT = 1
+export const OPERATIONS_ROUTINE_DESK_ID = 'operations-routine'
+export const OPERATIONS_FOLDER_REQUIRED = 'Choose an Operations folder outside a Git repository.'
 /** The descriptor format introduced for workflow columns. */
 export const DESK_COLUMNS_FORMAT = 2
 
