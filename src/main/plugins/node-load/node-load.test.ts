@@ -209,11 +209,11 @@ async function macSampler(output: string, fails = false) {
   return ctx
 }
 
-it('takes macOS memory from the memory-free level, not free pages', async () => {
+it('reports macOS memory pressure and free pages separately', async () => {
   const ctx = await macSampler('58')
   try {
     await vi.advanceTimersByTimeAsync(2000)
-    expect(ctx.nodeLoad.read().latest).toMatchObject({ memoryFreePercent: 58, memoryUsedBytes: totalmem() * 42 / 100 })
+    expect(ctx.nodeLoad.read().latest).toMatchObject({ memoryFreePercent: 58, memoryUsedBytes: totalmem() * 42 / 100, memoryFreeBytes: freemem() })
     expect(execFile).toHaveBeenCalledWith('/usr/sbin/sysctl', ['-n', 'kern.memorystatus_level'], { timeout: 5000 }, expect.any(Function))
   } finally { await ctx.fiber.dispose() }
 })

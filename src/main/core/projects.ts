@@ -20,7 +20,7 @@ import { reviewJournal, mergeJournal, mergeSummary, type MergeSummary } from './
  * agents on this computer or a linked one, or to Sparky, who works for every
  * business.
  */
-import { type DeskOrigin, readDesk } from '../../shared/desks'
+import { type DeskOrigin, type DeskUpdatePreview, readDesk } from '../../shared/desks'
 import { cycleId } from '../../shared/cycles'
 import { isDeepStrictEqual } from 'node:util'
 import { currentReviewApproval, resolveBoardColumn, type BoardColumn } from '../../shared/board-columns'
@@ -91,6 +91,14 @@ export function isFolderWait(notice: string | undefined): boolean {
 }
 
 export { TASK_PRIORITIES, TASK_STATUSES }
+
+interface RoutineOccurrence {
+  routineId: string
+  scheduledAt: number
+  firedAt: number
+}
+
+type TaskCreationIdentity = string | { taskId: string; fingerprint: string } | { taskId: string; occurrence: RoutineOccurrence }
 
 /** One change to a project's allowed commands from another computer, and what that computer added in it. */
 export interface AllowWriter {
@@ -1106,6 +1114,34 @@ export class Projects extends Service {
     return this.project(id)!
   }
 
+  deskUpdate(id: string, next: unknown, approvedVersion?: number): DeskUpdatePreview {
+    const scope = projectScope(id)
+    const current = this.project(id)?.desk?.descriptor
+    if (!current || !this.projectMadeHere(id)) {
+      throw new Error('Open the project on the computer that created it to update its Desk.')
+    }
+    const desk = readDesk(next)
+    if (desk.id !== current.id) throw new Error('Choose a newer file for this Desk.')
+    if (approvedVersion !== undefined && approvedVersion !== current.version) {
+      throw new Error('The installed Desk changed. Review the update again.')
+    }
+    if (desk.version <= current.version) throw new Error('Choose a Desk file with a newer version.')
+    const adjustable = new Set(['name', 'description', 'home', 'sparky', 'version'])
+    const pinned = (value: typeof desk) => Object.fromEntries(Object.entries(value).filter(([key]) => !adjustable.has(key)))
+    if (!isDeepStrictEqual(pinned(current), pinned(desk))) {
+      throw new Error('This file changes the workflow, seats, setup, theme or distribution. Create a separate Desk to review those changes.')
+    }
+    const changes: DeskUpdatePreview['changes'] = []
+    if (current.name !== desk.name) changes.push('Desk name')
+    if (current.description !== desk.description) changes.push('Description')
+    if (!isDeepStrictEqual(current.home, desk.home)) changes.push('Home cards')
+    if (!isDeepStrictEqual(current.sparky, desk.sparky)) changes.push('Sparky greeting and groups')
+    if (approvedVersion !== undefined) {
+      this.ctx.oplog.write(scope, PROJECT, id, { desk: { id: desk.id, name: desk.name, version: desk.version, descriptor: desk } })
+    }
+    return { name: desk.name, from: current.version, to: desk.version, description: desk.description, changes }
+  }
+
   addTeamAgents(id: string, seats: import('../../shared/desks').ProjectSeat[]): void {
     if (!this.items.some(item => item.id === id)) throw new Error('That project no longer exists.')
     this.ctx.oplog.write(projectScope(id), PROJECT, id, { team: [...(this.desk(id).team ?? []), ...seats] })
@@ -1538,8 +1574,7 @@ export class Projects extends Service {
     if (!this.ctx.orgs.has(draft.orgId)) throw new Error('That business no longer exists.')
     const now = Date.now()
     const project: SavedProject = { ...(localWorkflow ? { localWorkflow: true } : {}), id: randomUUID(), orgId: draft.orgId, name: cleanName(draft.name, 'project'), goal: (draft.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
-    this.items.push(project)
-    this.saveProjects()
+    this.saveProjects([...this.items, project])
     this.seedMergePolicy(project.id)
     const { id: nodeId, name } = this.ctx.nodes.self()
     this.ctx.oplog.writeBatch(projectScope(project.id), [
@@ -2256,14 +2291,35 @@ export class Projects extends Service {
     }
   }
 
+  /** Only this computer's own creation receipt can acknowledge a request it accepted. */
+  taskForCreationRequest(projectId: string, request: { taskId: string; fingerprint: string }): Task | undefined {
+    if (!this.items.some(item => item.id === projectId)) throw new Error('That project no longer exists.')
+    const scope = projectScope(projectId)
+    const saved = this.ctx.oplog.authoredField(scope, TASK, request.taskId, this.ctx.nodes.self().id, 'creationReceipt')
+    if (saved === undefined && !this.ctx.oplog.has(scope, TASK, request.taskId)) return undefined
+    if (saved !== request.fingerprint) throw new Error('This task creation request was already used with different details.')
+    const task = this.task(request.taskId, projectId)
+    if (task === undefined) throw new Error('The task created by this request no longer exists.')
+    return task
+  }
+
   /**
    * @param draft - the task to create, with the original task id when this is a fix.
-   * @param sharedId - optional identity for a task that linked computers may create independently.
-   * @returns the new task.
+   * @param identity - a shared task ID, a creation request, or a scheduled routine occurrence.
+   * @returns the new task or the task already created for the same request.
    */
-  createTask(draft: TaskDraft & { fixesTaskId?: string }, by?: Initiator, sharedId?: string, routerStatus?: RouterStatus): Task {
+  createTask(draft: TaskDraft & { fixesTaskId?: string; holdForStart?: true }, by?: Initiator,
+    identity?: TaskCreationIdentity, routerStatus?: RouterStatus): Task {
     const project = this.items.find(item => item.id === draft.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
+    const receipt = typeof identity === 'object' && 'fingerprint' in identity ? identity : undefined
+    const occurrence = typeof identity === 'object' && 'occurrence' in identity ? identity.occurrence : undefined
+    if (receipt !== undefined) {
+      // Recheck after any asynchronous admission step in the API.
+      const replay = this.taskForCreationRequest(project.id, receipt)
+      if (replay !== undefined) return replay
+    }
+    const sharedId = typeof identity === 'string' ? identity : identity?.taskId
     const columns = this.boardColumns(project.id)
     if (columns && ((draft.status !== undefined && draft.status !== 'Backlog') || draft.agentId || draft.ownerNode !== undefined || draft.pin === true)) {
       throw new Error('Tasks on this board start in its entry column and use its assigned seats.')
@@ -2298,6 +2354,7 @@ export class Projects extends Service {
       prompt: (draft.prompt ?? '').trim().slice(0, 8000),
       status: draft.status ?? 'Backlog',
       ...(draft.status === 'In progress' ? { firstStartedAt: now } : {}),
+      ...(draft.holdForStart ? { dispatchState: 'held' } : {}),
       statusAt: now,
       priority: draft.priority ?? 'Medium',
       ...(draft.healthCause === undefined ? {} : { healthCause: draft.healthCause }),
@@ -2307,11 +2364,20 @@ export class Projects extends Service {
       ...assignee,
       ...(place ? { placement: { at: now } } : pinFields(draft.pin, !unassigned, assignee, by)),
       createdAt: now,
+      // Store receipts atomically with the new task.
+      ...(receipt === undefined ? {} : { creationReceipt: receipt.fingerprint }),
+      ...(occurrence === undefined ? {} : { routineOccurrence: occurrence }),
       // Kept with the task on every computer that works on the project.
       ...(by === undefined ? {} : { createdBy: initiatorText(by) }),
     }
     const scope = projectScope(project.id)
-    if (miss) this.ctx.oplog.writeBatch(scope, [{ entity: TASK, id, fields }, miss])
+    if (miss || occurrence) this.ctx.oplog.writeBatch(scope, [
+      { entity: TASK, id, fields },
+      ...(miss ? [miss] : []),
+      ...(occurrence ? [{
+        entity: ROUTINE, id: occurrence.routineId, fields: { lastRunAt: occurrence.firedAt, lastTaskId: id },
+      }] : []),
+    ])
     else this.ctx.oplog.write(scope, TASK, id, fields)
     const created = this.task(id, project.id)!
     this.step(created, 'task.created', by)
@@ -3363,8 +3429,11 @@ export class Projects extends Service {
     }
   }
 
-  private saveProjects(): void {
-    timed('board.write', () => writeJson(this.projectsFile, this.items), { thresholdMs: 100 })
+  private saveProjects(projects = this.items): void {
+    timed('board.write', () => {
+      writeJson(this.projectsFile, projects)
+      this.items = projects
+    }, { thresholdMs: 100 })
     outsideTaskStep(() => this.ctx.emit('projects/changed', this.list()))
   }
 }

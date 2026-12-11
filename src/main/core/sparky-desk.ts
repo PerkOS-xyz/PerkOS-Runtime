@@ -18,6 +18,7 @@ import { isTaskStopProposal, projectChatId, sparkyChatId, sparkyChatProject } fr
 import type { Bot, RuntimeStatus, BuilderStatus, ChatMessage, ComputerVersion, CoordinationMessage, CoreEvent, InboxProposal, ListenerEvent, MergeStall, NodeLoad, Project, ProjectDecisions, ProjectFolderJob, Task, WorkState } from '../../shared/contract'
 import type { PrivacyNote } from '../../shared/knowledge-privacy'
 import { deskSparky } from '../../shared/desks'
+import { DESK_SETUP_PROPOSAL_PREFIX, type DeskSetupOutcome } from '../../shared/desk-wizard'
 import { statedWaitReason } from '../../shared/file-waits'
 import { AT_THE_WINDOW, type Asking, type Initiator } from '../../shared/initiator'
 import { wasMerged } from '../../shared/leftover'
@@ -36,10 +37,10 @@ import { actionLine, computerStatusText, type DeskAction, mergeBlock, type NewsI
 import { mainThreadWarningText } from '../../shared/main-thread'
 import { mainThreadWarnings } from './main-thread'
 import { activeMergeStalls, mergeStallForBoard } from '../merge-stall'
-import { builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
+import { builderModelQuestion, builderQuestion, dashboardRequested, splitWorkload, workloadBrief, type WorkloadCharts } from '../../shared/sparky-workload'
 import { CLOSED_WITHOUT_MERGE, pullLabel, taskLabel, waitingFor, type TaskBlocker } from '../../shared/tasks'
 import { reviewHoldNotice } from '../../shared/review-limit'
-import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, isMergingComputer, isRouterWait, readyToRoute, reportedBuildAccessNotice, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, type RouterOverview, type RouterStatus } from '../../shared/routing'
+import { BUILD_AGENT_EXCLUDED, buildAvailability, buildNodeExclusion, BUILD_NODE_EXCLUDED, capacityBlockText, hasFreshRouterStatus, isMergingComputer, isRouterWait, moveAvailability, readyToRoute, reportedBuildAccessNotice, ROUTER_STATUS_MAX_AGE_MS, ROUTING_VERSION, skippedBuilders, unavailableBuilderModels, type RouterOverview, type RouterStatus } from '../../shared/routing'
 import { withoutUnseen } from '../../shared/unseen'
 import { updateOutputTail } from './auto-update'
 import { projectScope, TASK } from './board'
@@ -68,7 +69,7 @@ import type {} from './orgs'
 import type {} from './projects'
 import type {} from './work'
 import type {} from '../milestones'
-import type {} from '../plugins/desks'
+import type { CreateDesk } from '../plugins/desks'
 import type {} from '../plugins/router/hand'
 
 declare module '@deepseek-ai/cordis' {
@@ -541,6 +542,10 @@ type ProposalWindow = {
 }
 
 const STOP_FIX = 'sparky-stop-fix'
+const DESK_SETUP_LIFETIME = 10 * 60_000
+const DESK_SETUP_STALE = 'This desk setup needs a new review. Open the desk again in PerkOS Runtime.'
+type DeskConfirmation = { id: string; chatId: string; expires: number; input: CreateDesk; revision: string; outcome?: DeskSetupOutcome }
+
 const COORDINATOR_MESSAGE = '[Sent from the coordinator]\n'
 
 type StopProposal = { taskId: string; key: string; snapshot?: string }
@@ -569,6 +574,7 @@ export class SparkyDesk extends Service {
   private readonly seen = new Set<string>()
   private readonly completedBoards = new Map<string, Set<string>>()
   private readonly executing = new Set<string>()
+  private deskConfirmation: DeskConfirmation | undefined
   private readonly idleBlocks = new Map<string, { key: string; looks: number; look: number; since: number; said: boolean }>()
   private readonly linkedStops = new Map<string, { projectId: string; stop: StopProposal }>()
   private readonly startedAt = Date.now()
@@ -913,8 +919,9 @@ export class SparkyDesk extends Service {
 
   chatHistory(chatId: string, canConfirm: boolean, canConfirmFolder = false): ChatMessage[] {
     const history = this.ctx.chats.history(chatId).filter(message =>
-      canConfirm || canConfirmFolder || message.sparkyFolderJob === undefined
-        && (message.card?.kind !== 'proposal' || message.card.folderProjectId === undefined))
+      (canConfirm || message.card?.kind !== 'proposal' || message.card.deskSetup !== true)
+      && (canConfirm || canConfirmFolder || message.sparkyFolderJob === undefined
+        && (message.card?.kind !== 'proposal' || message.card.folderProjectId === undefined)))
     if (chatId !== sparkyOf(this.ctx.bots.list())?.id) return history
 
     const proposals = this.homeProposals('home:' + chatId, history)
@@ -933,7 +940,7 @@ export class SparkyDesk extends Service {
     const summaries: InboxProposal[] = []
     const append = (chatId: string, history: ChatMessage[], pending: (id: string) => boolean, projectId?: string) => {
       for (const { id, at, card } of history) {
-        if (id === undefined || card?.kind !== 'proposal' || !pending(id) || !atWindow && card.folderProjectId !== undefined) continue
+        if (id === undefined || card?.kind !== 'proposal' || !pending(id) || !atWindow && (card.folderProjectId !== undefined || card.deskSetup === true)) continue
         summaries.push({
           proposalId: id, chatId, at, label: 'Sparky proposal pending',
           ...(sparky === undefined ? {} : { botId: sparky.id }),
@@ -977,6 +984,12 @@ export class SparkyDesk extends Service {
       if (message.card?.kind !== 'proposal' || message.id === undefined) continue
       const { id } = message
       message.card.replaces?.forEach(earlier => replaced.add(earlier))
+      if (message.card.deskSetup === true) {
+        if (!results.has('result-' + id)) states.set(id, replaced.has(id) ? { reason: REPLACED_PROPOSAL }
+          : this.currentDeskConfirmation(id) !== undefined ? { proposal: { id, actions: [], checked: [] } }
+          : { reason: DESK_SETUP_STALE })
+        continue
+      }
       const slot = stored[scope]?.id === id ? scope : scope + ':' + id
       const proposal = stored[slot]
       if (replaced.has(id)) {
@@ -1284,7 +1297,7 @@ export class SparkyDesk extends Service {
     const board = this.ctx.projects.board(projectId)
     const named = taskWaitQuestion.test(text) ? namedTasks(board, text).map(task => task.id) : []
     const start = canPropose ? requestedStart(board, text) : undefined
-    const wantsBuilders = named.length === 0 && (builderQuestion.test(text) || whyBuildsWait.test(text)
+    const wantsBuilders = named.length === 0 && (builderQuestion.test(text) || builderModelQuestion.test(text) || whyBuildsWait.test(text)
       || /\bpor qu[eé]\s+(?=.*\b(?:tareas?|tasks?)\b).*\b(?:esperan?|detenidas?|bloqueadas?)\b/i.test(text))
     const wantsDashboard = dashboardRequested.test(text)
     const wantsGeneralStatus = generalStatus.test(text.trim())
@@ -1556,12 +1569,78 @@ export class SparkyDesk extends Service {
     return { turnId }
   }
 
+  async stageDeskConfirmation(input: CreateDesk): Promise<void> {
+    const sparky = sparkyOf(this.ctx.bots.list())
+    const desks = this.ctx.get('desks')
+    if (!sparky || !desks) throw new Error('Sparky must be available to review a desk here.')
+    const scope = 'home:' + sparky.id
+    if (this.executing.has(scope) || this.ctx.chats.answeringIn(id => id === sparky.id)) throw new Error('Wait for Sparky to finish.')
+    const saved = structuredClone(input)
+    const { rows, revision } = await desks.reviewFirstTask(saved)
+    if (this.executing.has(scope) || this.ctx.chats.answeringIn(id => id === sparky.id)) throw new Error('Wait for Sparky to finish.')
+    const previous = this.deskConfirmation
+    if (previous && previous.chatId === sparky.id && previous.expires > Date.now()
+      && previous.revision === revision && JSON.stringify(previous.input) === JSON.stringify(saved)) return
+    const id = DESK_SETUP_PROPOSAL_PREFIX + randomUUID()
+    this.deskConfirmation = { id, chatId: sparky.id, expires: Date.now() + DESK_SETUP_LIFETIME, input: saved, revision }
+    const intro = 'Review the desk and first task, then choose Do it to create them. This review is available for 10 minutes.'
+    try {
+      this.ctx.chats.postOnce(sparky.id, { id, botId: sparky.id, role: 'assistant', source: 'PerkOS Runtime', at: Date.now(), content: intro,
+        card: { kind: 'proposal', intro, rows, available: true, deskSetup: true, buttonOnly: true,
+          ...(previous?.chatId === sparky.id ? { replaces: [previous.id] } : {}) } })
+    } catch (error) {
+      this.deskConfirmation = previous
+      throw error
+    }
+  }
+
+  private currentDeskConfirmation(id: string): DeskConfirmation | undefined {
+    const proposal = this.deskConfirmation
+    return proposal?.id === id && proposal.expires > Date.now() ? proposal : undefined
+  }
+
+  private async finishDeskConfirmation(chatId: string, id: string, accept: boolean, via: 'button' | 'voice', by: Initiator): Promise<DeskSetupOutcome | void> {
+    if (via !== 'button' || by.kind !== 'person' || by.device !== undefined) throw new Error('Confirm the desk on the proposal card in the PerkOS Runtime window.')
+    const proposal = this.currentDeskConfirmation(id)
+    if (proposal?.chatId !== chatId || !this.ctx.chats.history(chatId).some(message =>
+      message.id === id && message.card?.kind === 'proposal' && message.card.deskSetup === true)) throw new Error(DESK_SETUP_STALE)
+    const scope = 'home:' + chatId
+    const desks = this.ctx.get('desks')
+    if (!desks || this.executing.has(scope) || this.ctx.chats.answeringIn(key => key === chatId)) throw new Error('Wait for Sparky to finish.')
+    this.executing.add(scope)
+    const record = (content: string) => this.ctx.chats.postOnce(chatId, { id: 'result-' + id, replyTo: id,
+      role: 'assistant', botId: chatId, source: 'PerkOS Runtime', at: Date.now(), content })
+    try {
+      if (proposal.outcome === undefined) {
+        if (!accept) {
+          record('Desk setup cancelled.')
+          this.deskConfirmation = undefined
+          return
+        }
+        const { project, firstTask } = await desks.create(proposal.input, proposal.revision).catch((error: unknown) => {
+          this.deskConfirmation = undefined
+          record('Desk setup needs your attention. Review the setup again before trying again.')
+          throw error
+        })
+        if (firstTask === undefined) throw new Error(DESK_SETUP_STALE)
+        proposal.outcome = { projectId: project.id, orgId: project.orgId, taskId: firstTask.id }
+      }
+      // Recover the accepted outcome if writing the chat reply failed.
+      record('Desk created. The first task is in Backlog.')
+      this.deskConfirmation = undefined
+      return proposal.outcome
+    } finally {
+      this.executing.delete(scope)
+    }
+  }
+
   async decideHomeProposal(
     id: string, accept: boolean, via: 'button' | 'voice', by: Initiator,
     invoke: (...call: CheckedAction['call']) => unknown,
-  ): Promise<void> {
+  ): Promise<DeskSetupOutcome | void> {
     const sparky = sparkyOf(this.ctx.bots.list())
     if (sparky === undefined) throw new Error('Sparky is no longer available.')
+    if (id.startsWith(DESK_SETUP_PROPOSAL_PREFIX)) return this.finishDeskConfirmation(sparky.id, id, accept, via, by)
     await this.decide('home:' + sparky.id, sparky.id, id, accept, via, by, invoke, true)
   }
 
@@ -1724,10 +1803,17 @@ export class SparkyDesk extends Service {
     if (local !== undefined) statuses[self.id] = local
     const input = { project, settings: project.router?.settings, statuses, now, board: this.ctx.projects.board(project.id), promised: {} }
     const available = [{ ...self, state: 'online' }, ...this.ctx.nodes.list()].map(node => {
-      if (node.state === 'offline') return { node, status: undefined, builders: undefined, reason: buildNodeExclusion(project, node.id) ?? 'not answering' as const, freeOnTrial: false }
+      const exclusion = buildNodeExclusion(project, node.id)
       const status = Object.hasOwn(statuses, node.id) ? statuses[node.id] : undefined
-      const result = buildAvailability(node.id, input)
-      const freeOnTrial = result.reason === 'on trial' && buildAvailability(node.id, { ...input, board: [] }).builders !== undefined
+      if (node.state !== 'online') {
+        return { node, status: undefined, builders: undefined, blocked: undefined, reason: exclusion ?? 'not answering' as const, freeOnTrial: false }
+      }
+      if (status !== undefined && !hasFreshRouterStatus(status, node.id, now)) {
+        const reason = exclusion ?? (statuses[node.id]?.version !== ROUTING_VERSION ? 'other version' : 'old status')
+        return { node, status, builders: undefined, blocked: undefined, reason, freeOnTrial: false }
+      }
+      const result = moveAvailability(node.id, input)
+      const freeOnTrial = result.reason === 'on trial' && moveAvailability(node.id, { ...input, board: [] }).builders !== undefined
       return { node, status, ...result, freeOnTrial }
     })
     const freeElsewhere = available.some(({ node, builders }) => builders !== undefined && !isMergingComputer(project, node.id))
@@ -1750,6 +1836,16 @@ export class SparkyDesk extends Service {
       name: builder.name, buildAccessNotice: reportedBuildAccessNotice(status, project.id, builder),
     })) ?? [])
     if (skipped.length > 0) notices.unshift(BUILD_AGENT_EXCLUDED + ': ' + skipped.map(bot => bot.name).join(', ') + '.')
+    const reasons = {
+      memory: 'the node reports insufficient memory for this model',
+      'not-listed': 'the node does not list this model as available',
+      'runtime-unavailable': 'the runtime is unavailable',
+    }
+    if (status !== undefined) for (const builder of unavailableBuilderModels({ project, settings: project.router?.settings }, status).slice(0, 8)) {
+      const reason = builder.modelState === undefined || builder.modelState === 'ready' ? undefined : reasons[builder.modelState]
+      const name = builder.name + (builder.model === undefined ? '' : ' (' + builder.model + ')')
+      notices.push(name + ': ' + (reason ?? 'the node reports no ready model') + '.')
+    }
     return notices.length === 0 ? '' : ' ' + notices.join(' ')
   }
 
@@ -1757,14 +1853,14 @@ export class SparkyDesk extends Service {
     const now = Date.now()
     const capacity: BuilderIdleComputer[] = []
     const available = this.liveBuilders(project, peers, now)
-    const lines = available.map(({ node, status, builders, reason }) => {
+    const lines = available.map(({ node, status, builders, reason, blocked }) => {
       if (node.state === 'offline') {
         return node.name + ': offline (slots unknown).' + (reason === BUILD_NODE_EXCLUDED ? ' ' + reason + '.' : '')
       }
-      if (status !== undefined && now - status.at > ROUTER_STATUS_MAX_AGE_MS) {
-        return 'Sparky cannot see ' + node.name + ' yet (slots unknown).'
+      if (reason === 'old status') {
+        return 'Sparky cannot see ' + node.name + ' yet (slots unknown). The last builder report is out of date.'
       }
-      if (status === undefined || status.version !== ROUTING_VERSION) {
+      if (!hasFreshRouterStatus(status, node.id, now)) {
         return node.name + ': slots unknown (' + reason + ').'
       }
       capacity.push({
@@ -1772,11 +1868,16 @@ export class SparkyDesk extends Service {
         used: status.working, allowed: status.limit, queued: status.queued,
       })
       const slots = (status.working + status.queued) + ' of ' + status.limit + ' slots in use'
-      const notes = this.builderNotes(project, status)
+      const notes = reason === BUILD_NODE_EXCLUDED || reason === 'excluded' ? '' : this.builderNotes(project, status)
+      const room = blocked === undefined ? '' : ' ' + capacityBlockText(status, blocked)
       return node.name + ': ' + slots + (builders === undefined
         ? ' (' + (reason === 'no builder' && notes ? 'no fitting builder' : reason) + ').'
-        : '; free: ' + builders.map(bot => bot.name).join(', ') + '.') + notes
+        : '; free: ' + builders.map(bot => bot.name).join(', ') + '.') + room + notes
     })
+    const alternatives = available.flatMap(({ node, builders }) =>
+      builders?.flatMap(bot => bot.modelState === 'ready' && bot.model !== undefined
+        ? [bot.name + ' on ' + node.name + ' (' + bot.model + ')'] : []) ?? [])
+    if (alternatives.length > 0) lines.push('Available builders with confirmed models: ' + alternatives.slice(0, 8).join(', ') + '.')
     const idle = this.builderIdle(project, capacity)
     if (idle !== undefined) lines.push(builderIdleText(idle))
     const board = this.ctx.projects.board(project.id)
@@ -1822,9 +1923,10 @@ export class SparkyDesk extends Service {
   }
 
   private buildContext(project: Project, peers: ReadonlyMap<string, PeerStatus>): string {
-    const builders = this.liveBuilders(project, peers).slice(0, 20).map(({ node, status, builders, reason }) => {
+    const now = Date.now()
+    const builders = this.liveBuilders(project, peers, now).slice(0, 20).map(({ node, status, builders, reason }) => {
       const label = node.name + ' [' + node.id + ']: '
-      if (reason === BUILD_NODE_EXCLUDED) return label + reason
+      if (reason === BUILD_NODE_EXCLUDED || reason === 'excluded' || !hasFreshRouterStatus(status, node.id, now)) return label + reason
       const notes = this.builderNotes(project, status)
       return label + (builders?.slice(0, 20)
         .map(bot => bot.name + ' [' + bot.id + ']' + (bot.model ? ' (' + bot.model + ')' : '')).join(', ') ?? (reason === 'no builder' && notes ? 'no fitting builder' : reason)) + notes
@@ -1929,7 +2031,7 @@ export class SparkyDesk extends Service {
     const needed = this.ctx.nodes.list().filter(node => {
       if (node.state !== 'online') return false
       const routing = peers.get(node.id)?.routing
-      return routing === undefined || now - routing.at > ROUTER_STATUS_MAX_AGE_MS
+      return routing === undefined || Math.abs(now - routing.at) > ROUTER_STATUS_MAX_AGE_MS
     })
     if (needed.length === 0) return peers
     const refreshed = await this.peerStatus(asking, { routing: true }, needed)

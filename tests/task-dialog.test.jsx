@@ -41,10 +41,40 @@ it.each(['In progress', 'Done'])('saves a new task with a %s wait and starts onl
   const button = [...node.querySelectorAll('button')].find(each => each.textContent === label)
   expect(button).toBeDefined()
   await act(async () => button.click())
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({ name: 'After', status: 'Backlog', parents: ['parent'] }))
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ name: 'After', status: 'Backlog', parents: ['parent'] }), expect.any(String))
   expect(start).toHaveBeenCalledTimes(status === 'Done' ? 1 : 0)
 })
 
+
+it('declares the output files on a new plain-folder task', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const create = vi.fn(async fields => ({ ...fields, id: 'recorded' }))
+  window.perkos = { tasks: { create } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog plainFolder tasks={[]} projectId="project" crews={[]} onClose={() => {}} />))
+  await act(async () => {
+    const task = node.querySelector('#task-name')
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(task, 'Document the incident')
+    task.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const files = node.querySelector('#task-delivery-files')
+  const setFiles = value => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(files, value)
+    files.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const button = [...node.querySelectorAll('button')].find(each => each.textContent === 'Add task')
+  await setFiles('../outside.md')
+  expect(button.disabled).toBe(true)
+  expect(node.textContent).toContain('Enter paths relative to the project folder.')
+  await setFiles('cases/incident.md\ncases/escalation.md\ncases/incident.md')
+  expect(button.disabled).toBe(false)
+  await act(async () => button.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+  expect(create).toHaveBeenCalledOnce()
+  expect(create.mock.calls[0]?.[0]).toMatchObject({
+    projectId: 'project', name: 'Document the incident', files: ['cases/incident.md', 'cases/escalation.md'],
+  })
+})
 
 const board = [4, 40, 41, 42, 45].map(n => ({ id: String(n), code: 'TASK-' + n, name: 'Title ' + n, projectId: 'project', status: 'Backlog' }))
 async function mount(task, tasks = board, crews = []) {
@@ -58,6 +88,20 @@ async function mount(task, tasks = board, crews = []) {
   await act(async () => root.render(<TaskDialog task={task} tasks={tasks} projectId="project" crews={crews} onClose={onClose} />))
   return { node, create, update, onClose }
 }
+
+it('reuses the request ID when a task creation response is lost', async () => {
+  const { node, create, onClose } = await mount()
+  create.mockRejectedValueOnce(new Error('Connection lost'))
+  await type(node, '#task-name', 'Retryable task')
+  await submit(node)
+  expect(node.textContent).toContain('Connection lost')
+  expect(onClose).not.toHaveBeenCalled()
+  await submit(node)
+  expect(create).toHaveBeenCalledTimes(2)
+  expect(create.mock.calls[0]).toEqual(create.mock.calls[1])
+  expect(create.mock.calls[1][1]).toMatch(/^[a-f0-9]{32}$/)
+  expect(onClose).toHaveBeenCalledOnce()
+})
 
 it('keeps the delivery selected when the send-back note opened', async () => {
   const first = { ...board[0], status: 'Review', result: 'First delivery', ownerNode: 'studio',
@@ -78,6 +122,72 @@ it('keeps the delivery selected when the send-back note opened', async () => {
   expect(window.perkos.tasks.sendBackReview).toHaveBeenCalledExactlyOnceWith(first.id, 'Fix the labels', reviewDeliveryRevision(first))
   expect(node.textContent).toContain('This delivery changed.')
   expect(onClose).not.toHaveBeenCalled()
+})
+
+it('offers and records a decision for a Desk handoff on this task attempt', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const task = { ...board[0], status: 'Review', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 } }
+  const from = { id: 'builder', name: 'Builder', agentId: 'source', agentName: 'Source agent', role: 'builder' }
+  const to = { id: 'second-builder', name: 'Second builder', agentId: 'target', agentName: 'Target agent', role: 'builder' }
+  const handoffs = []
+  const deskHandoffs = vi.fn(async () => ({ attempt: task.attempt, senders: [from], recipients: [to], handoffs: [...handoffs] }))
+  const offerDeskHandoff = vi.fn(async (projectId, taskId, draft) => handoffs.push({
+    ...draft, projectId, taskId, runNumber: 2, from, to, state: 'pending', expiresAt: Date.now() + 3600_000,
+  }))
+  const decideDeskHandoff = vi.fn(async (_projectId, _taskId, _requestId, decision) => {
+    handoffs[0].state = decision
+    handoffs[0].followUp = { state: 'ready' }
+  })
+  const createDeskHandoffFollowUp = vi.fn(async () => {
+    handoffs[0].followUp = { state: 'created', taskId: 'follow-up', taskCode: 'TASK-77' }
+    throw new Error('Lost response')
+  })
+  const update = vi.fn()
+  window.perkos = { tasks: { deskHandoffs, offerDeskHandoff, decideDeskHandoff, createDeskHandoffFollowUp, update } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  const handoff = node.querySelector('[aria-label="Desk handoffs"]')
+  const button = text => [...handoff.querySelectorAll('button')].find(each => each.textContent === text)
+  expect(handoff.textContent).toContain('Offer a handoff for attempt 2')
+  expect(button('Offer handoff').disabled).toBe(true)
+  const recipient = handoff.querySelectorAll('select')[1]
+  const [brief, acceptance] = handoff.querySelectorAll('textarea')
+  await act(async () => {
+    recipient.value = to.id
+    recipient.dispatchEvent(new Event('change', { bubbles: true }))
+    const type = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+    for (const [input, value] of [[brief, 'Check the booking findings'], [acceptance, 'Explain duplicate bookings']]) {
+      type.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+  })
+  await act(async () => button('Offer handoff').click())
+  expect(offerDeskHandoff).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, expect.objectContaining({
+    fromSeat: from.id, toSeat: to.id, runId: task.attempt.runId, brief: 'Check the booking findings', acceptance: 'Explain duplicate bookings',
+  }))
+  const requestId = offerDeskHandoff.mock.calls[0][2].requestId
+  expect(handoff.textContent).toContain('Attempt 2 · Pending')
+  await act(async () => button('Accept').click())
+  expect(decideDeskHandoff).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, requestId, 'accepted')
+  expect(handoff.textContent).toContain('Attempt 2 · Accepted')
+  await act(async () => button('Create follow-up in Backlog').click())
+  expect(createDeskHandoffFollowUp).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, requestId)
+  expect(handoff.textContent).toContain('Follow-up task TASK-77')
+  expect(handoff.textContent).not.toContain('Lost response')
+  expect(button('Create follow-up in Backlog')).toBeUndefined()
+  expect(update).not.toHaveBeenCalled()
+
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(brief, 'Draft for this attempt')
+    brief.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const next = { ...task, attempt: { runId: 'new-run', runNumber: 3 } }
+  deskHandoffs.mockResolvedValue({ attempt: next.attempt, senders: [from], recipients: [to], handoffs })
+  await act(async () => root.render(<TaskDialog task={next} tasks={[next]} projectId={next.projectId} crews={[]} onClose={() => {}} />))
+  const nextHandoff = node.querySelector('[aria-label="Desk handoffs"]')
+  expect(nextHandoff.textContent).toContain('Offer a handoff for attempt 3')
+  expect(nextHandoff.querySelector('textarea').value).toBe('')
 })
 
 const mergePr = 'https://github.com/a/b/pull/1005'
@@ -286,7 +396,7 @@ it.each([
   await type(node, '#task-parents', text)
   expect(node.querySelectorAll('.parent-chip')).toHaveLength(0)
   await submit(node)
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({ parents: ids }))
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ parents: ids }), expect.any(String))
 })
 it('typing TASK-41 creates no partial chips; Enter resolves only the complete number', async () => {
   const { node, create } = await mount()
