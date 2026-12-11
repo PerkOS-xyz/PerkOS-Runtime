@@ -39,9 +39,17 @@ export function readReviewArtifact(value: unknown): ReviewArtifact | undefined {
 
 export function currentCapture(task: Task, sha: string) {
   const attempt = task.attempt
-  return attempt === undefined ? undefined : task.proof?.find(line => line.status === 'passed' && line.image?.id === sha
-    && (!task.worktree || line.tree !== undefined) && (task.editedAt === undefined || line.at >= task.editedAt)
-    && line.capture?.taskId === task.id && line.capture.attemptId === attempt.attemptId && line.capture.runId === attempt.runId)
+  if (attempt === undefined) return undefined
+  return task.proof?.find(line => {
+    const capture = line.capture
+    if (line.status !== 'passed' || line.image?.id !== sha || (task.worktree && line.tree === undefined)
+      || (task.editedAt !== undefined && line.at < task.editedAt) || capture?.taskId !== task.id
+      || capture.attemptId !== attempt.attemptId || capture.runId !== attempt.runId) return false
+    if (capture.browserPhase === undefined) return true
+    return capture.browserPhase === 'after' && task.worktree !== undefined && capture.runNumber === attempt.runNumber
+      && (task.reviewTree === undefined || task.reviewTree === line.tree)
+      && (task.ownerNode === undefined || task.ownerNode === capture.computer)
+  })
 }
 
 export function currentCheck(task: Task, receipt: string) {
