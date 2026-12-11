@@ -110,7 +110,7 @@ it('preserves the protected call lists', () => {
     'tasks.createDeskHandoffFollowUp',
   ])
   expect([...PERSON_APPROVALS]).toEqual([
-    'tasks.approve', 'tasks.approveFolderDelivery', 'tasks.linkFolderCriterionEvidence', 'tasks.linkReviewCriterionEvidence',
+    'tasks.approve', 'tasks.approveFolderDelivery', 'tasks.linkFolderCriterionEvidence', 'tasks.linkReviewCriterionEvidence', 'tasks.commentOnReview',
     'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
     'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy', 'tasks.finishLinkedReplacementReview',
   ])

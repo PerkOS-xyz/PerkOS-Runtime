@@ -1,4 +1,5 @@
 import { readReviewArtifact, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT, type ReviewCriterionEvidence } from '../../shared/review-criterion-evidence'
+import { readReviewComments } from '../../shared/review-comments'
 import { readReviewFeedbackAnchor } from '../../shared/review-feedback'
 import { readTaskAttempt } from './attempt-journal'
 import { readProofMedia, readProofShot, validProofImage } from '../../shared/proof'
@@ -365,6 +366,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   }
   const reviewEvidence = readReviewCriterionEvidence(fields.reviewCriterionEvidence)
   if (reviewEvidence.length) optional.reviewCriterionEvidence = reviewEvidence
+  const reviewComments = readReviewComments(fields.reviewComments)
+  if (reviewComments.length) optional.reviewComments = reviewComments
   const approval = fields.mergeApproval as Task['mergeApproval'] | undefined
   if (typeof approval?.at === 'number' && Number.isFinite(approval.at)) {
     optional.mergeApproval = { at: approval.at, attempt: readTaskAttempt(id, approval.attempt) }

@@ -13,6 +13,7 @@ import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW } from '../shared/sparky-propo
 import { TASK_RUN_EVIDENCE } from './core/task-run-evidence'
 import { APPROVE_FOLDER_DELIVERY, REVIEW_SEND_BACK_RECEIPT, SEND_BACK_REVIEW } from '../shared/review'
 import { LINK_REVIEW_CRITERION_EVIDENCE } from '../shared/review-criterion-evidence'
+import { COMMENT_ON_REVIEW } from '../shared/review-comments'
 
 const [see, assign, talk, approve, agents, settings] = LINK_ACTIONS
 const groups: ReadonlyArray<readonly [LinkAction, string]> = [
@@ -471,7 +472,7 @@ function filterLocalResult(ctx: Context, method: string, result: unknown): unkno
 
 const TASK_CALLS = new Set([
   'tasks.remove', 'tasks.start', 'tasks.stop', 'tasks.note', 'tasks.moveWaitingBuild', 'tasks.resolve',
-  'tasks.reviewAgain', 'tasks.sendBack', SEND_BACK_REVIEW, SEND_BACK_REVIEW_ANCHOR, REVIEW_SEND_BACK_RECEIPT, 'tasks.approve', APPROVE_FOLDER_DELIVERY, LINK_FOLDER_CRITERION_EVIDENCE, LINK_REVIEW_CRITERION_EVIDENCE, 'tasks.mergeDecision', 'tasks.windowMergeDecision',
+  'tasks.reviewAgain', 'tasks.sendBack', SEND_BACK_REVIEW, SEND_BACK_REVIEW_ANCHOR, REVIEW_SEND_BACK_RECEIPT, 'tasks.approve', APPROVE_FOLDER_DELIVERY, LINK_FOLDER_CRITERION_EVIDENCE, LINK_REVIEW_CRITERION_EVIDENCE, COMMENT_ON_REVIEW, 'tasks.mergeDecision', 'tasks.windowMergeDecision',
   'tasks.writeFile', 'tasks.finishEditing', 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'tasks.diff', 'tasks.reviewEvidence',
   'proof.image', TASK_RUN_EVIDENCE, 'router.handover', FINISH_LINKED_REPLACEMENT,
 ])

@@ -299,6 +299,15 @@ it('limits Desk profile commands to registered desktop main frames', async () =>
   }
 })
 
+it('limits Review comments through IPC to registered desktop main frames', async () => {
+  const { second } = setup(true)
+  const comment = handlers.get('perkos:tasks.commentOnReview')!
+  const args = ['task', ' ', 'revision']
+  await expect(comment(makeWindow().event, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(comment({ ...second.event, senderFrame: {} }, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(comment(second.event, ...args)).rejects.toThrow('Write a comment')
+})
+
 it('limits linking Review evidence through IPC to registered desktop main frames', async () => {
   const { second } = setup(true)
   const link = handlers.get('perkos:tasks.linkReviewCriterionEvidence')!

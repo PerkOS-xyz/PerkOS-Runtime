@@ -9,6 +9,7 @@ import { sparkyChatId } from '../src/shared/chats'
 import { sparkyOf } from '../src/shared/setup'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
+import { COMMENT_ON_REVIEW, reviewCommentRevision } from '../src/shared/review-comments'
 import { reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import { reviewCriteria, SEND_BACK_REVIEW_ANCHOR } from '../src/shared/review-feedback'
 import { COORDINATOR_NO_LINK, createApi, NOT_FROM_A_DEVICE, ROUTER_FROM_OWN_COMPUTER } from '../src/main/api'
@@ -179,6 +180,61 @@ it('reconciles an exact send-back over the computer link after the sender board 
     expect(studio.ctx.projects.task(task.id)?.notes).toHaveLength(1)
     expect(start).toHaveBeenCalledOnce()
   } finally { api.dispose() }
+})
+
+it('recovers a review comment receipt on the linked owner without changing work or bypassing revoked permission', async () => {
+  const laptop = await machine()
+  const studio = await machine(true)
+  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Review comments' })
+  laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+  const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Review the menu', acceptance: 'Include tax', ownerNode: owner.id })
+  const original = studio.ctx.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewTree: 'first' })
+  const start = vi.spyOn(studio.ctx.work, 'start')
+  const sendBack = vi.spyOn(studio.ctx.work, 'sendBack')
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'))
+  await laptop.ctx.oplogSync.sync(owner.id)
+  const api = createApi(laptop.ctx, { ...apiHost, local: true })
+  const through = laptop.ctx.nodes.call.bind(laptop.ctx.nodes)
+  let loseReply = true
+  const transport = vi.spyOn(laptop.ctx.nodes, 'call').mockImplementation(async (...args) => {
+    const result = await through(...args)
+    if (loseReply && args[1] === COMMENT_ON_REVIEW) throw new Error('Link lost its reply.')
+    return result
+  })
+  try {
+    const revision = reviewCommentRevision(laptop.ctx.projects.task(task.id)!)
+    const anchor = { kind: 'criterion', line: 1, text: 'Include tax' }
+    const comment = (message: string) => api.handlers[COMMENT_ON_REVIEW]!(task.id, message, revision, anchor)
+    await expect(comment('The tax display is clear.')).rejects.toThrow('Link lost its reply.')
+    loseReply = false
+    const landed = studio.ctx.projects.task(task.id)!
+    expect(landed.reviewComments).toEqual([expect.objectContaining({ text: 'The tax display is clear.', revision, anchor })])
+    expect(landed).toMatchObject({ status: original.status, statusAt: original.statusAt, result: original.result, reviewTree: original.reviewTree })
+    expect(landed.feedback).toBe(original.feedback)
+    expect(landed.reviewAttempt).toBe(original.reviewAttempt)
+    expect(landed.notes).toBeUndefined()
+    expect(start).not.toHaveBeenCalled()
+    expect(sendBack).not.toHaveBeenCalled()
+    const saved = landed.reviewComments![0]!
+
+    studio.ctx.projects.record(task.id, { status: 'Review', result: 'Second delivery', reviewTree: 'second' })
+    await laptop.ctx.oplogSync.sync(owner.id)
+    expect(laptop.ctx.projects.task(task.id)?.reviewComments).toEqual(landed.reviewComments)
+    expect(laptop.ctx.projects.task(task.id)?.reviewTree).toBe('second')
+    await expect(comment('The tax display is clear.')).resolves.toEqual({ status: 'recorded', noteId: saved.id, at: saved.at })
+    expect(transport).toHaveBeenLastCalledWith(owner.id, COMMENT_ON_REVIEW,
+      [task.id, 'The tax display is clear.', revision, anchor, true], expect.anything())
+    await expect(comment('Different comment.')).rejects.toThrow('This delivery changed')
+
+    const link = studio.remote!.status().devices.find(device => device.computer)!
+    studio.remote!.setLinkPermission(link.id, { agents: 'all', projects: 'all', may: ['see state'] })
+    await expect(comment('The tax display is clear.')).rejects.toThrow(/not allowed|may not|permission/i)
+    expect(studio.ctx.projects.task(task.id)?.reviewComments).toHaveLength(1)
+  } finally {
+    transport.mockRestore()
+    api.dispose()
+  }
 })
 
 it('retains an anchored review send-back across sender restart and records it once on the owner', async () => {

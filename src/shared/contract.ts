@@ -885,6 +885,8 @@ export interface Task {
   /** Acceptance evidence recorded by the reviewer against saved deliveries. */
   folderCriterionEvidence?: import('./folder-delivery').FolderDeliveryEvidence[]
   reviewCriterionEvidence?: import('./review-criterion-evidence').ReviewCriterionEvidence[]
+  /** Comments are tied to a delivery and are never instructions for the agent. */
+  reviewComments?: import('./review-comments').ReviewComment[]
   /** Why the last run stopped without a result. */
   error?: string
   /** Up to eight recent send-back notes; emptied once a rule is proposed or matched. */
@@ -2760,6 +2762,7 @@ export interface PerkosApi {
     decideDeskHandoff(projectId: string, taskId: string, requestId: string, decision: import('./desk-handoff').DeskHandoffDecision): Promise<import('./desk-handoff').DeskHandoff>
     createDeskHandoffFollowUp(projectId: string, taskId: string, requestId: string): Promise<Task>
     sendBack(id: string, note: string, requestId?: string): Promise<void | QueuedLinkedCall>
+    commentOnReview(id: string, text: string, revision: string, anchor?: import('./review-feedback').ReviewFeedbackAnchor): Promise<import('./review').ReviewNoteReceipt>
     sendBackReview(id: string, note: string, revision: string): Promise<import('./review').ReviewSendBackReceipt | QueuedLinkedCall | void>
     sendBackReviewAnchor(id: string, note: string, revision: string, anchor: import('./review-feedback').ReviewFeedbackAnchor): Promise<import('./review').ReviewSendBackReceipt | QueuedLinkedCall | void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */
