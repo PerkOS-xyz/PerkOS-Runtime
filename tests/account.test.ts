@@ -296,6 +296,12 @@ it('binds each Support request to the live session, HTTP method, and verificatio
   await expect(service.supportHeaders('GET', owner)).rejects.toThrow('Sign in')
 })
 
+it.each(['http://signin.fixture.invalid/authorize', 'https://user@signin.fixture.invalid/authorize'])(
+  'rejects the Cloud browser page %s', async authorizeUrl => {
+  await ctx.plugin(Account, { dataDir, issuer: 'https://issuer.fixture.invalid', authorizeUrl, renewEveryMs: 0 })
+  expect(() => ctx.account.cloudBrowserOrigin()).toThrow('could not confirm')
+})
+
 it('sends Cloud browser reservations only over TLS with a fresh proof for the exact action', async () => {
   const keyFile = join(dataDir, 'cloud-oauth-key.pem')
   const certFile = join(dataDir, 'cloud-oauth-cert.pem')

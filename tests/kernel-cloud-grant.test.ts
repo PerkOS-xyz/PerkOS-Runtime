@@ -122,10 +122,11 @@ it('issues the exact approved reservation with independent human and enrolled mT
   }
 })
 
-it.each(['human session', 'provided browser approval', 'account browser approval', 'profile browser approval'])(
+it.each(['human session', 'provided browser approval', 'account browser approval', 'profile browser approval', 'trial profile browser approval'])(
   'enables the %s through desktop core and keeps headless and malformed enrollment inactive', async mode => {
   const throughBrowser = mode !== 'human session'
-  const fromProfile = mode === 'profile browser approval'
+  const trialProfile = mode === 'trial profile browser approval'
+  const fromProfile = trialProfile || mode === 'profile browser approval'
   const throughAccount = fromProfile || mode === 'account browser approval'
   const dir = mkdtempSync(join(tmpdir(), 'perkos-cloud-core-enrollment-'))
   const serverIdentity = tlsIdentity(dir, 'core-issuer', 'serverAuth')
@@ -181,7 +182,10 @@ it.each(['human session', 'provided browser approval', 'account browser approval
     recordedAt: new Date().toISOString(),
   }))
   try {
-    if (fromProfile) vi.stubEnv('PERKOS_ACCOUNT_ISSUER', 'https://oauth.perkos.xyz')
+    if (fromProfile) {
+      vi.stubEnv('PERKOS_ACCOUNT_ISSUER', trialProfile ? 'https://issuer.fixture.invalid' : 'https://oauth.perkos.xyz')
+      vi.stubEnv('PERKOS_ACCOUNT_AUTHORIZE_URL', 'https://signin.fixture.invalid/authorize')
+    }
     server.listen(0, '127.0.0.1')
     await once(server, 'listening')
     const address = server.address()
@@ -195,7 +199,7 @@ it.each(['human session', 'provided browser approval', 'account browser approval
     const certificate = serverIdentity.cert.toString()
     const account = { chain: 'evm' as const, wallet: accountId, signedInAt: 1 }
     const issuer = { origin: 'https://127.0.0.1:' + address.port, ...identity, ca: serverIdentity.cert, enrollment }
-    const browserOrigin = fromProfile ? 'https://auth.perkos.xyz' : 'https://signin.fixture.invalid'
+    const browserOrigin = fromProfile && !trialProfile ? 'https://auth.perkos.xyz' : 'https://signin.fixture.invalid'
     const browserRequest = vi.fn(async ({ action }: CloudBrowserRequest): Promise<unknown> => action === 'start'
       ? { expiresAt: new Date(Date.now() + 80_000).toISOString() }
       : { status: 'approved', handle, expiresAt: new Date(Date.now() + 40_000).toISOString() })
@@ -204,6 +208,7 @@ it.each(['human session', 'provided browser approval', 'account browser approval
         deviceId: 'enrolled-desktop', deviceEpoch: 2, ...(throughAccount ? {} : { request: browserRequest }) } }
       : { destinationCertificate: certificate, issuer: { ...issuer, resolveHumanConsent } }
     core = await boot()
+    if (fromProfile) expect(core.ctx.account.cloudBrowserOrigin()).toBe(browserOrigin)
     const project = core.ctx.projects.create({ orgId: core.ctx.orgs.active(), name: 'Enrolled desktop project' })
     await closeCore()
     writeJson(join(dir, 'kernel-execution.json'), { ...source, runtimeProjectId: project.id, runtimeOrgId: project.orgId,
