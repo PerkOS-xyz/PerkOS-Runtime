@@ -1248,16 +1248,19 @@ const TaskCard = memo(function TaskCard({
   const agentName = agent?.name ?? task.agentName
   const excludedAgent = buildAgentExclusion(project, task.ownerNode ?? crewOf(crews, task)?.nodeId, task.agentId)
   const excludedAgentLine = excludedAgent && <span className="board-card-waits">{agentName ?? 'Assigned agent'} · {excludedAgent}</span>
-  const run = useEntry(workStore, liveWork ? task.id : undefined) ?? suppliedRun
-  const working = (run?.state ?? task.dispatchState) === 'working'
+  const done = task.status === 'Done'
+  const live = useEntry(workStore, liveWork && !done ? task.id : undefined)
+  const run = done ? undefined : live ?? suppliedRun
+  const dispatch = done ? undefined : task.dispatchState
+  const working = (run?.state ?? dispatch) === 'working'
   const model = taskModelLabel(agent, working ? task.observedRuntime : undefined)
-  const afterUpdate = task.dispatchState === 'after_update'
+  const afterUpdate = dispatch === 'after_update'
   const owner = crewOf(crews, task)
   const queuedNotice = afterUpdate
     ? task.waitNotice ?? forcedStartLine(owner?.offline ? undefined : owner?.updateForcedUntil) ?? 'Starts after the update'
-    : task.dispatchState === 'queued' ? task.waitNotice : undefined
+    : dispatch === 'queued' ? task.waitNotice : undefined
   // Run on a linked computer: its state arrives with the board, its words stay there.
-  const away = run === undefined && (task.dispatchState === 'queued' || task.dispatchState === 'working') ? task.dispatchState : undefined
+  const away = run === undefined && (dispatch === 'queued' || dispatch === 'working') ? dispatch : undefined
   const linkedPr = run === undefined ? task.pr : undefined
   const checks = checksOf(task.proof).filter(line => line.status !== 'skipped' || line.timedOut)
   const missingCaptures = missingCaptureSummary(task.proof)
@@ -1287,8 +1290,8 @@ const TaskCard = memo(function TaskCard({
   const queuedNotes = task.status === 'Review' ? task.notes?.filter(note => note.state === 'queued') ?? [] : []
   const offline = buildComputerOffline(task, owner)
   const buildWaitLine = !offline && buildWait !== undefined && buildWait.ownerNode === task.ownerNode
-    && (task.status === 'Backlog' || task.dispatchState === 'queued' || task.dispatchState === 'after_update')
-    && task.dispatchState !== 'working'
+    && (task.status === 'Backlog' || dispatch === 'queued' || dispatch === 'after_update')
+    && dispatch !== 'working'
     && task.waitNotice !== buildWait.notice
     && <BuildWaitLine taskId={task.id} wait={buildWait} readOnly={readOnly || custom} />
   const lastSeen = offline && owner?.lastSeenAt !== undefined && Number.isFinite(owner.lastSeenAt) ? new Date(owner.lastSeenAt) : undefined
@@ -1431,7 +1434,7 @@ const TaskCard = memo(function TaskCard({
         {repairNote !== undefined && <span className="board-card-repair" title={repairNote}>{repairNote}</span>}
         {task.conflicts !== undefined && <span className="board-card-conflict"><GitCompareArrows aria-hidden="true" />Changed on two computers</span>}
         {run === undefined && away === undefined && blockers.length > 0 && <span className="board-card-waits" title={blockers.map(each => each.name).join(', ')}>{waitingLabel(blockers)}</span>}
-        {run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{task.dispatchState === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>}
+        {!done && run === undefined && away === undefined && task.error !== undefined && <span className="board-card-error">{dispatch === 'failed' ? `Stopped trying: ${task.error}` : task.error}</span>}
         {approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}
         {proofActions}
         <div className="board-card-footer">
