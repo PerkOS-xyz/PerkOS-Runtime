@@ -1,3 +1,4 @@
+import { SEND_BACK_REVIEW_ANCHOR } from './review-feedback'
 import { FOLDER_DELIVERY_FILE } from './folder-delivery'
 import { APPROVE_FOLDER_DELIVERY } from './review'
 /**
@@ -221,6 +222,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       note: (id, note, restart) => call('tasks.note', id, note, restart),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
       sendBackReview: (id, note, revision) => call('tasks.sendBackReview', id, note, revision),
+      sendBackReviewAnchor: (id, note, revision, anchor) => call(SEND_BACK_REVIEW_ANCHOR, id, note, revision, anchor),
       reviewAgain: id => call('tasks.reviewAgain', id),
       resolve: (id, conflictId, choice) => call('tasks.resolve', id, conflictId, choice),
     },

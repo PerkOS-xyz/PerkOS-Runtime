@@ -402,6 +402,57 @@ it('opens a saved file from the selected attempt while older hash-only records s
   }
 })
 
+it('binds a send-back to the selected criterion from the displayed delivery', async () => {
+  const current = { ...reviewTask, acceptance: 'Show the menu\n\nInclude tax', attempt: { runId: 'saved', runNumber: 2 } }
+  const { node } = await mount(current)
+  window.perkos.tasks.sendBackReviewAnchor = vi.fn(async () => {})
+  const button = text => [...node.querySelectorAll('button')].find(each => each.textContent === text)
+  await act(async () => button('Send back').click())
+  const choice = node.querySelector('.review-note select')
+  const note = node.querySelector('#review-note')
+  await act(async () => {
+    choice.value = '3'
+    choice.dispatchEvent(new Event('change', { bubbles: true }))
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'Please fix this.')
+    note.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => button('Send back to the agent').click())
+  expect(window.perkos.tasks.sendBackReviewAnchor).toHaveBeenCalledExactlyOnceWith(current.id, 'Please fix this.', reviewDeliveryRevision(current),
+    { kind: 'criterion', line: 3, text: 'Include tax' })
+})
+
+it('targets a saved file only from its current attempt', async () => {
+  const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:delivery')
+  const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  const current = { ...reviewTask, attempt: { runId: 'current', runNumber: 2 }, folderDeliveries: [
+    { runId: 'earlier', attempt: 1, copiedOn: 'studio', omitted: 0, files: [{ path: 'report.md', size: 3, sha256: '1'.repeat(64), stored: true }] },
+    { runId: 'current', attempt: 2, copiedOn: 'studio', omitted: 0, files: [{ path: 'report.md', size: 3, sha256: '2'.repeat(64), stored: true }] },
+  ] }
+  const { node } = await mount(current)
+  window.perkos.tasks.folderDeliveryFile = vi.fn(async () => btoa('123'))
+  window.perkos.tasks.sendBackReviewAnchor = vi.fn(async () => {})
+  const button = (scope, text) => [...scope.querySelectorAll('button')].find(each => each.textContent === text)
+  try {
+    const [latest, earlier] = node.querySelectorAll('details.delivery-files')
+    await act(async () => button(earlier, 'Open saved copy of report.md').click())
+    expect(button(earlier, 'Request changes to report.md')).toBeUndefined()
+    await act(async () => button(latest, 'Open saved copy of report.md').click())
+    await act(async () => button(latest, 'Request changes to report.md').click())
+    expect(node.querySelector('.review-note').textContent).toContain('Attempt 2 · report.md')
+    const note = node.querySelector('#review-note')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'Fix this file.')
+      note.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => button(node, 'Send back to the agent').click())
+    expect(window.perkos.tasks.sendBackReviewAnchor).toHaveBeenCalledExactlyOnceWith(current.id, 'Fix this file.', reviewDeliveryRevision(current),
+      { kind: 'file', runId: 'current', attempt: 2, path: 'report.md', sha256: '2'.repeat(64) })
+  } finally {
+    createUrl.mockRestore()
+    revokeUrl.mockRestore()
+  }
+})
+
 it('asks for another review when the attached attempt has ended', async () => {
   const { node } = await mount({ ...reviewTask, reviewAttempt: attempt.id, reviews: [attempt] })
   const reviewAgain = vi.fn(async () => {})
