@@ -117,7 +117,8 @@ it('shows only currently permitted sources from the current local build attempt'
   ctx.knowledge.write(scope, { title: 'Build rule', category: 'Rules', body: 'Save the previous snapshot.' })
   const task = ctx.projects.createTask({ projectId: project.id, agentId: bot.id, name: 'Quasar rollback', prompt: 'Describe the procedure.' })
   ctx.work.start(task.id)
-  await expect.poll(() => ctx.projects.task(task.id)?.status).toBe('Review')
+  // The fixture must prepare its Git checkout before the run can reach Review.
+  await expect.poll(() => ctx.projects.task(task.id)?.status, { timeout: 8_000 }).toBe('Review')
   const prompt = requests.at(-1)?.messages.at(-1)?.content
   expect(prompt).toContain('Quasar rollback restores project snapshots.')
   expect(prompt).not.toContain('Private marker')
