@@ -12,7 +12,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { WebSocket } from 'ws'
 import { type ApiHost, COMPUTER_ONLY, createApi, type Handler, NO_CHAINS, NOT_FOR_AN_AGENT, NOT_FROM_A_DEVICE, VIEW_CALLS, VIEW_ONLY, WINDOW_DECIDES } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
-import { Chats } from '../src/main/core/chats'
+import { Chats, transcript } from '../src/main/core/chats'
 import { Knowledge } from '../src/main/core/knowledge'
 import { LiveTurns } from '../src/main/core/live'
 import { Orgs } from '../src/main/core/orgs'
@@ -27,7 +27,7 @@ import { Terminals } from '../src/main/core/terminals'
 import { Work } from '../src/main/core/work'
 import { NOT_SAID, RemoteAccess } from '../src/main/remote'
 import { ASKING_NAME, AT_THE_WINDOW, type Asking, askingOf, BY_ITSELF, initiatorText, sayable } from '../src/shared/initiator'
-import { LINK_ACTIONS, type CoreEvent, type LinkAction } from '../src/shared/contract'
+import { LINK_ACTIONS, type ChatMessage, type CoreEvent, type LinkAction } from '../src/shared/contract'
 import { projectChatId, sparkyChatId } from '../src/shared/chats'
 import { sparkyOf } from '../src/shared/setup'
 import { freePort } from './free-port'
@@ -482,6 +482,65 @@ describe('over the link itself', () => {
         expect(requests[1]?.messages[0]?.content).toContain('Global rollback instructions.')
       }
     } finally { laptop.socket.close() }
+  })
+
+  it('keeps two task chat receipts on the owner and removes the titles after privacy or ownership changes', async () => {
+    await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+    const { project, task, taskChat, laptop } = await guestChat()
+    const requests: RuntimeChatRequest[] = []
+    ctx.effect(() => ctx.runtimes.add({
+      id: 'echo',
+      status: async () => ({ id: 'echo', label: 'Echo', where: 'In the test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
+      async *chat(request) {
+        requests.push(request)
+        yield { type: 'text', delta: 'Checked the steps.' }
+      },
+    }))
+    const scope = `project:${project.id}`
+    const source = ctx.knowledge.write(scope, { title: 'Task rollback checklist', body: 'Restore the copper tray.' })
+    ctx.knowledge.write('global', { title: 'Global rollback checklist', body: 'Restore the global tray.' })
+    const audit = vi.fn(async (_name: string, _json: string) => true)
+    const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+    const window = createApi(ctx, { ...host, local: true, saveAudit: audit })
+    const coordinator = createApi(ctx, { ...host, local: false, scope: 'coordinate', buildTasks: true })
+    try {
+      const ask = async (words: string) => {
+        const reply = await laptop.ask(AT_THE_WINDOW, 'chats.send', taskChat, words)
+        expect(reply.error).toBeUndefined()
+        const { turnId } = reply.result as { turnId: string }
+        await expect.poll(() => ctx.chats.history(taskChat).at(-1)?.id).toBe(turnId)
+        return turnId
+      }
+      const first = await ask('Which rollback checklist should I use?')
+      ctx.knowledge.write(scope, { id: source.id, title: source.title, body: 'Restore the silver tray.' })
+      const second = await ask('Which rollback checklist should I use now?')
+      expect(requests[0]?.bot.instructions).toContain('Restore the copper tray.')
+      expect(requests[1]?.bot.instructions).toContain('Restore the silver tray.')
+      expect(requests.every(request => !request.bot.instructions.includes('Global rollback checklist'))).toBe(true)
+      const read = () => window.handlers['chats.knowledgeEvidence']!(taskChat, [first, second])
+      expect(read()).toEqual({
+        [first]: [{ title: source.title, kind: 'match', state: 'changed' }],
+        [second]: [{ title: source.title, kind: 'match', state: 'available' }],
+      })
+      expect(() => coordinator.handlers['chats.knowledgeEvidence']!(taskChat, [first, second])).toThrow()
+      expect((await laptop.ask(AT_THE_WINDOW, 'chats.knowledgeEvidence', taskChat, [first])).error).toBeTruthy()
+      const history = (await laptop.ask(AT_THE_WINDOW, 'chats.history', taskChat)).result as ChatMessage[]
+      expect(history.at(-1)).toMatchObject({ id: second, content: 'Checked the steps.' })
+      expect(JSON.stringify(history)).not.toContain('knowledgeReceipt')
+      expect(transcript(history, () => 'Agent', 'Agent')).not.toContain(source.title)
+      await window.handlers['projects.exportAudit']!(project.id)
+      expect(audit).toHaveBeenCalledOnce()
+      expect(audit.mock.calls[0]?.[1]).not.toContain(source.id)
+      expect(audit.mock.calls[0]?.[1]).not.toContain('knowledgeReceipt')
+      ctx.knowledge.setPrivacy({ kind: 'note', id: source.id }, 'private')
+      expect(read()).toEqual({ [first]: [{ kind: 'match', state: 'restricted' }], [second]: [{ kind: 'match', state: 'restricted' }] })
+      ctx.projects.reassign(task.id, { ownerNode: 'different-owner', ownerName: 'Different computer' })
+      expect(read()).toEqual({})
+    } finally {
+      laptop.socket.close()
+      window.dispose()
+      coordinator.dispose()
+    }
   })
 
   it('reads decisions only for an authenticated linked desktop window with project access', async () => {

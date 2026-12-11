@@ -195,7 +195,8 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
   git(worktree, 'push', '-qu', 'origin', 'task')
   const readPr = async () => {
     const pr = JSON.parse(await hostGithub(['api', 'repos/a/b/pulls/1']))
-    return { number: pr.number, url: 'https://github.com/a/b/pull/1', title: pr.title, state: pr.merged ? 'MERGED' : 'OPEN', headRefOid: pr.head.sha }
+    return { number: pr.number, url: 'https://github.com/a/b/pull/1', title: pr.title,
+      state: pr.merged ? 'MERGED' : 'OPEN', headRefOid: pr.head.sha, baseRefName: pr.base.ref }
   }
   ctx = new Context()
   await ctx.plugin(Log, { dataDir: dir })
@@ -658,7 +659,9 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
     expect(card).toMatchObject({ state: 'ready', head: approvedHead, summary: 'Add feature · 1 files, +1/-0', reason: '' })
     ctx.projects.record(task.id, { attempt: { ...attempt, attemptId: `${task.id}:2`, runNumber: 2, runId: 'later-run' } })
     await window['tasks.mergeDecision']!(task.id, card.id, true)
-    expect(ctx.projects.board(project.id).find(t => t.id === task.id)).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged', checksPassed: 1 } })
+    expect(ctx.projects.board(project.id).find(t => t.id === task.id)).toMatchObject({
+      status: 'Done', mergeRequest: { state: 'merged', checksPassed: 1, submission: { head: approvedHead, baseRef: 'main' } },
+    })
     expect(existsSync(worktree)).toBe(true)
   }
   if (!baseFailure && ctx.projects.task(task.id)?.status === 'Done') {

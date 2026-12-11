@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { NodeView } from '../../../shared/contract'
 import type { BoardStore } from '../work/activity-store'
+import { FolderDeliveryCopy } from '../work/FolderDeliveryCopy'
 
 export function InboxTaskDetails({ boards, target, node, onBack }: {
   boards: BoardStore
@@ -38,6 +39,15 @@ export function InboxTaskDetails({ boards, target, node, onBack }: {
           <p className="inbox-copy">{task.prompt}</p>
           {task.acceptance && <><h3>Acceptance criteria</h3><p className="inbox-copy">{task.acceptance}</p></>}
           {task.result && <><h3>Result</h3><p className="inbox-copy">{task.result}</p></>}
+          {task.folderDeliveries?.slice().reverse().map(delivery => <details key={delivery.runId}>
+            <summary>Files at hand-in · Attempt {delivery.attempt}</summary>
+            <ul>{delivery.files.map(file => <li key={file.path}>
+              <span>{file.path}</span>
+              {file.stored && delivery.copiedOn !== undefined && (
+                <FolderDeliveryCopy taskId={task.id} runId={delivery.runId} file={file} origin={delivery.copiedOn} />
+              )}
+            </li>)}</ul>
+          </details>)}
         </article>}
       <p>Open PerkOS Runtime on {node?.name ?? computer} for the full project board.</p>
     </div>
