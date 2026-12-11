@@ -1,5 +1,5 @@
 import { legacyComputer } from './link-fixture'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -17,6 +17,8 @@ import { Log } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { RemoteAccess } from '../src/main/remote'
+import { captureDeliveryFiles } from '../src/main/core/task-files'
+import { FOLDER_DELIVERY_FILE } from '../src/shared/folder-delivery'
 import { linkGrants } from '../src/main/link-permission'
 import { reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import type { BotRuntime } from '../src/main/core/runtime'
@@ -24,7 +26,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { reviewSource, Work } from '../src/main/core/work'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { askingOf, initiatorText } from '../src/shared/initiator'
-import type { Task } from '../src/shared/contract'
+import type { LinkPermission, Task } from '../src/shared/contract'
 import { projectWithCheckout, sharedData } from './shared-data'
 import { freePort } from './free-port'
 
@@ -638,6 +640,47 @@ it('changes only the reviewed delivery on its owner even if the laptop still sho
     forward.mockRestore()
     list.mockRestore()
     self.mockRestore()
+  }
+})
+
+it('opens an original copy from a linked owner only within the granted project and agent', async () => {
+  const owner = ctx.nodes.self()
+  const source = { id: 'node-studio', name: 'Laptop' }
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe' })
+  const another = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: cook.id })
+  const folder = mkdirSync(join(dataDir, 'delivery-source'), { recursive: true })!
+  writeFileSync(join(folder, 'menu.txt'), 'First revision')
+  const runId = 'delivery-run'
+  const captured = await captureDeliveryFiles(folder, ['menu.txt'], new AbortController().signal, { dataDir, taskId: task.id, runId })
+  ctx.projects.record(task.id, { status: 'Review', folderDeliveries: [{ ...captured, runId, attempt: 1, copiedOn: owner.id }] })
+  const self = vi.spyOn(ctx.nodes, 'self').mockReturnValue(source)
+  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...owner, state: 'online', url: 'http://studio.test', linkedAt: 0, queued: [] }])
+  let permission: LinkPermission = {
+    agents: [cook.id], projects: [project.id], may: ['see state'], givenAt: 0, givenBy: owner.id, completed: 0,
+  }
+  linkGrants.set(ctx.root, () => permission)
+  const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args, asking) => {
+    expect(nodeId).toBe(owner.id)
+    self.mockReturnValue(owner)
+    try { return await call({ ...studio, asking }, method, ...args) }
+    finally { self.mockReturnValue(source) }
+  })
+  try {
+    writeFileSync(join(folder, 'menu.txt'), 'The live file changed')
+    await expect(call(windowHost, FOLDER_DELIVERY_FILE, task.id, runId, 'menu.txt'))
+      .resolves.toBe(Buffer.from('First revision').toString('base64'))
+    expect(forward).toHaveBeenCalledWith(owner.id, FOLDER_DELIVERY_FILE, [task.id, runId, 'menu.txt'], expect.anything())
+    permission = { ...permission, projects: [another.id] }
+    await expect(call(windowHost, FOLDER_DELIVERY_FILE, task.id, runId, 'menu.txt')).rejects.toThrow('saved copy')
+    permission = { ...permission, projects: [project.id], agents: [] }
+    await expect(call(windowHost, FOLDER_DELIVERY_FILE, task.id, runId, 'menu.txt')).rejects.toThrow('saved copy')
+  } finally {
+    forward.mockRestore()
+    list.mockRestore()
+    self.mockRestore()
+    linkGrants.delete(ctx.root)
   }
 })
 

@@ -1,3 +1,4 @@
+import { FOLDER_DELIVERY_FILE } from '../shared/folder-delivery'
 import type { Context } from '@deepseek-ai/cordis'
 import type { ComputerVersion } from '../shared/contract'
 import { LINK_ACTIONS, type CoreEvent, type ChatMessage, type InboxProposal, type KnowledgeScope, type HomeSummary, type Bot, type LinkShare, type WorkState, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
@@ -9,7 +10,7 @@ import { MAIN_TEST_CALL } from './core/main-test-call'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW } from '../shared/sparky-proposal'
 import { TASK_RUN_EVIDENCE } from './core/task-run-evidence'
-import { SEND_BACK_REVIEW } from '../shared/review'
+import { APPROVE_FOLDER_DELIVERY, SEND_BACK_REVIEW } from '../shared/review'
 
 const [see, assign, talk, approve, agents, settings] = LINK_ACTIONS
 const groups: ReadonlyArray<readonly [LinkAction, string]> = [
@@ -461,7 +462,7 @@ function filterLocalResult(ctx: Context, method: string, result: unknown): unkno
 
 const TASK_CALLS = new Set([
   'tasks.remove', 'tasks.start', 'tasks.stop', 'tasks.note', 'tasks.moveWaitingBuild', 'tasks.resolve',
-  'tasks.reviewAgain', 'tasks.sendBack', SEND_BACK_REVIEW, 'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision',
-  'tasks.writeFile', 'tasks.finishEditing', 'tasks.folder', 'tasks.file', 'tasks.media', 'tasks.diff', 'tasks.reviewEvidence',
+  'tasks.reviewAgain', 'tasks.sendBack', SEND_BACK_REVIEW, 'tasks.approve', APPROVE_FOLDER_DELIVERY, 'tasks.mergeDecision', 'tasks.windowMergeDecision',
+  'tasks.writeFile', 'tasks.finishEditing', 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'tasks.diff', 'tasks.reviewEvidence',
   'proof.image', TASK_RUN_EVIDENCE, 'router.handover', FINISH_LINKED_REPLACEMENT,
 ])

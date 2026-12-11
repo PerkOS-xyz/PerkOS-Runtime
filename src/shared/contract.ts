@@ -2658,9 +2658,11 @@ export interface PerkosApi {
      * other work moves to Done at once.
      */
     mergeDecision(id: string, requestId: string, accept: boolean): Promise<void>
+    approveFolderDelivery(id: string, revision: string): Promise<Task>
     approve(id: string, supportRevision?: number): Promise<Task>
     /** Read the task’s own working copy on its owner computer, including uncommitted files. */
     diff(id: string): Promise<TaskDiff>
+    folderDeliveryFile(id: string, runId: string, path: string): Promise<string>
     reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>

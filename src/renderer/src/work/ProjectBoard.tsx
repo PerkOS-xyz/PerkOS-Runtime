@@ -35,7 +35,7 @@ import { SettingSelect } from '../settings/SettingControls'
 import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
-import { doneLine, manualMergeLine, reviewCardLine } from '../../../shared/review'
+import { doneLine, manualMergeLine, reviewCardLine, savedFolderDelivery } from '../../../shared/review'
 import { BLOCKED_PROOF_NOTICE, isMergeTurnWaiting, isReviewAfterMain, PERSON_STOPPED, personApprovalLine, repairsToday, REVIEW_AGAIN, REVIEW_UPDATE_DRAINING } from '../../../shared/review-exits'
 import { formatMergeTurnWait, mergeCardState, mergeFailureOutput, mergeTurnLine, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
@@ -1209,6 +1209,9 @@ const TaskCard = memo(function TaskCard({
   const proofHandoff = task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && task.reviewNotice?.startsWith(BLOCKED_PROOF_NOTICE)
   const custom = stage.kind !== 'legacy'
   const mayApprove = !readOnly && (!custom || stage.kind === 'approve')
+  const needsSavedReview = savedFolderDelivery(task) !== undefined
+  const approveLabel = needsSavedReview ? 'Open review' : task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'
+  const approveCard = () => { if (needsSavedReview) openTask(task); else void approve(task) }
   const stageMessage = stage.kind === 'legacy' ? undefined
     : stage.kind === 'plan' && task.planning?.state === 'running' ? 'Planning is in progress.' : stage.notice
   const stageNotice = stageMessage && <span className="board-card-waits">{stageMessage}</span>
@@ -1216,7 +1219,7 @@ const TaskCard = memo(function TaskCard({
     role={linkedChange.refused ? 'alert' : 'status'}>{linkedChange.text}</span>
   const proofActions = mayApprove && proofHandoff && <div className="board-card-proof-actions">
     <button type="button" className="ghost" onClick={event => { event.stopPropagation(); openTask(task, true) }}>Run it here</button>
-    <button type="button" className="ghost" disabled={approvalBusy} onClick={event => { event.stopPropagation(); void approve(task) }}>Approve without it</button>
+    <button type="button" className="ghost" disabled={approvalBusy} onClick={event => { event.stopPropagation(); approveCard() }}>{needsSavedReview ? 'Open review' : 'Approve without it'}</button>
     <button type="button" className="ghost" onClick={event => { event.stopPropagation(); openTask(task) }}>Change the task</button>
   </div>
   const pendingReview = task.reviews?.find(review => review.id === task.reviewAttempt && (review.state === 'queued' || review.state === 'reviewing'))
@@ -1327,11 +1330,10 @@ const TaskCard = memo(function TaskCard({
   const approveAction = !closedWithoutMerge && !proofHandoff && approval === undefined && mayApprove && task.status === 'Review'
     && !['awaiting_merge', 'working', 'queued'].includes(task.dispatchState ?? '') && run === undefined && away === undefined && !wasMerged(task)
     && <button type="button" className="ghost board-card-approve"
-      title={task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}
-      aria-label={task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}
+      title={approveLabel} aria-label={approveLabel}
       aria-busy={approvalBusy} disabled={approvalBusy}
-      onClick={event => { event.stopPropagation(); void approve(task) }}>
-      {approvalBusy ? <LoaderCircle size={14} aria-hidden="true" /> : <Check size={14} aria-hidden="true" />}
+      onClick={event => { event.stopPropagation(); approveCard() }}>
+      {approvalBusy ? <LoaderCircle size={14} aria-hidden="true" /> : needsSavedReview ? <BookOpen size={14} aria-hidden="true" /> : <Check size={14} aria-hidden="true" />}
     </button>
   if (compact) {
     const quiet = run === undefined && away === undefined
