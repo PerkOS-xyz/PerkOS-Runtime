@@ -196,7 +196,15 @@ describe('the wizard in the window', () => {
     Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true })
     create = vi.fn(async input => ({ project: { id: 'p9', orgId: input.orgId, name: 'cafe-site', goal: '', createdAt: 1, updatedAt: 1 }, agents: [] }))
     window.perkos = {
-      desks: { picker: async () => ({ desks: bundledDesks.map(deskCard), offlineSince: new Date(2026, 10, 20).getTime() }), get: async () => desk, pickFolder: async () => look, look: async () => look, create },
+      desks: {
+        picker: async () => ({
+          desks: bundledDesks.map(template => ({
+            ...deskCard(template), ...(template.repository === undefined ? {} : { unavailable: 'Offline' }),
+          })),
+          offlineSince: new Date(2026, 10, 20).getTime(),
+        }),
+        get: async () => desk, pickFolder: async () => look, look: async () => look, create,
+      },
       folders: { info: async () => ({ picker: true, home: '/Users/me', example: '/Users/me/Projects' }) },
     }
     container = document.createElement('div'); document.body.append(container); root = createRoot(container)
@@ -225,13 +233,15 @@ describe('the wizard in the window', () => {
     const picked = vi.fn(); const blank = vi.fn()
     await act(async () => { root.render(<DeskPicker onPick={picked} onBlank={blank} onClose={() => {}} />) })
     await act(async () => {})
-    expect([...container.querySelectorAll('.desk-card b')].map(each => each.textContent)).toEqual(['Development', 'Theme Studio', 'Blank project'])
+    const cards = [...container.querySelectorAll('.desk-card')]
+    const card = name => cards.find(each => each.querySelector('b')?.textContent === name)
+    expect(cards.map(each => each.querySelector('b').textContent)).toEqual(['Development', 'Social Video', 'Theme Studio', 'Blank project'])
     expect(container.querySelector('.desk-card small').textContent).toBe('Public')
-    expect(button('Browse Social Video releases')).toBeUndefined()
+    expect(card('Social Video').disabled).toBe(true)
     expect(container.querySelector('[role="status"]').textContent).toBe(`Showing the desks from ${new Date(2026, 10, 20).toLocaleDateString()}. Could not reach PerkOS just now.`)
-    await act(async () => { container.querySelectorAll('.desk-card')[1].click() })
+    await act(async () => { card('Theme Studio').click() })
     expect(picked).toHaveBeenCalledExactlyOnceWith('theme-studio')
-    await act(async () => { container.querySelectorAll('.desk-card')[2].click() })
+    await act(async () => { card('Blank project').click() })
     expect(blank).toHaveBeenCalledOnce()
   })
 
