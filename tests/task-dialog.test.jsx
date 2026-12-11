@@ -45,6 +45,36 @@ it.each(['In progress', 'Done'])('saves a new task with a %s wait and starts onl
 })
 
 
+it('declares the output files on a new plain-folder task', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const create = vi.fn(async fields => ({ ...fields, id: 'recorded' }))
+  window.perkos = { tasks: { create } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog plainFolder tasks={[]} projectId="project" crews={[]} onClose={() => {}} />))
+  await act(async () => {
+    const task = node.querySelector('#task-name')
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(task, 'Document the incident')
+    task.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const files = node.querySelector('#task-delivery-files')
+  const setFiles = value => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(files, value)
+    files.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const button = [...node.querySelectorAll('button')].find(each => each.textContent === 'Add task')
+  await setFiles('../outside.md')
+  expect(button.disabled).toBe(true)
+  expect(node.textContent).toContain('Enter paths relative to the project folder.')
+  await setFiles('cases/incident.md\ncases/escalation.md\ncases/incident.md')
+  expect(button.disabled).toBe(false)
+  await act(async () => button.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+  expect(create).toHaveBeenCalledOnce()
+  expect(create.mock.calls[0]?.[0]).toMatchObject({
+    projectId: 'project', name: 'Document the incident', files: ['cases/incident.md', 'cases/escalation.md'],
+  })
+})
+
 const board = [4, 40, 41, 42, 45].map(n => ({ id: String(n), code: 'TASK-' + n, name: 'Title ' + n, projectId: 'project', status: 'Backlog' }))
 async function mount(task, tasks = board, crews = []) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)

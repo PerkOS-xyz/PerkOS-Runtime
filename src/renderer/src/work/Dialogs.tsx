@@ -11,6 +11,7 @@ import { canRetryMergeCard, canRetryOwnerMerge, formatMergeTurnWait, mergeFailur
 import { useMergeTurnClock } from './MergeApproval'
 import { ManualMerge } from './ManualMerge'
 import { diffRowLines } from '../../../shared/diff-lines'
+import { FOLDER_DELIVERY_FILES, isDeliveryPath } from '../../../shared/folder-delivery'
 import { TaskFiles, type FileJump } from './TaskFiles'
 import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
@@ -395,7 +396,8 @@ function mergeProgressLine(task: Task, project: Project | undefined, tasks: Task
  * on this computer or on a linked one that works on the project; that
  * computer runs the task.
  */
-export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true, reviewTypical, reviewRoundLimit, router, projectFolder, columns, initiallyShowTerminal = false }: {
+export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen, onClose, sparky = true, reviewTypical, reviewRoundLimit, router, projectFolder, plainFolder = false, columns, initiallyShowTerminal = false }: {
+  plainFolder?: boolean
   columns?: readonly BoardColumn[] | undefined
   projectFolder?: string | undefined
   initiallyShowTerminal?: boolean
@@ -434,6 +436,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [agentNote, setAgentNote] = useState('')
   const [name, setName] = useState(task?.name ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
+  const [deliveryDraft, setDeliveryDraft] = useState<string>()
   const routed = router?.moves === true
   const [awaitingPlacement] = useState(routed && task?.placement !== undefined)
   const [choice, setChoice] = useState(awaitingPlacement ? '' : task?.agentId !== undefined ? pick(task.ownerNode ?? here?.nodeId ?? '', task.agentId) : task?.ownerNode !== undefined ? pick(task.ownerNode, '') : '')
@@ -481,8 +484,15 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const latestPersonNote = task === undefined ? undefined : taskReviewNotes(task).find(isPersonTaskNote)
   const terminalFolder = task?.worktree ?? (proofTerminal && task?.branch === undefined ? projectFolder : undefined)
   const routerChoice = routed && choice === ''
+  const offerDeliveryFiles = plainFolder && !onDevice && columns === undefined && (task === undefined || task.status === 'Backlog')
+  const deliveryFiles = offerDeliveryFiles && deliveryDraft !== undefined
+    ? [...new Set(deliveryDraft.split(/\r?\n/).map(path => path.trim()).filter(Boolean))] : undefined
+  const deliveryProblem = deliveryFiles === undefined ? undefined
+    : deliveryFiles.length > FOLDER_DELIVERY_FILES ? `Enter up to ${FOLDER_DELIVERY_FILES} files.`
+    : !deliveryFiles.every(isDeliveryPath) ? 'Enter paths relative to the project folder.' : undefined
   const fields = columns ? { name, prompt, priority } : {
     name, prompt, priority, status: column,
+    ...(deliveryFiles === undefined ? {} : { files: deliveryFiles }),
     ...(routerChoice && (task === undefined || awaitingPlacement) ? {} : { agentId }),
     ...(ownerNode === '' ? {} : { ownerNode }),
   }
@@ -516,6 +526,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     return window.perkos.tasks.create(draft, creationRequest.current)
   }
   const save = (): void => {
+    if (deliveryProblem !== undefined) return
     setError(undefined)
     const resolved = locked ? [] : commitParents()
     if (resolved === undefined) return
@@ -525,6 +536,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   }
   /** Save what the dialog shows, then hand the task to its agent. */
   const start = (): void => {
+    if (deliveryProblem !== undefined) return
     setError(undefined)
     const resolved = commitParents()
     if (resolved === undefined) return
@@ -673,7 +685,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   () => window.perkos.tasks.confirmSplit(task.id, planning.attemptId, planning.revision),
                 )}>Confirm split</button>
               )}
-              {canStart && <button type="button" className="primary" disabled={name.trim() === ''} onClick={start}>{startLabel}</button>}
+              {canStart && <button type="button" className="primary" disabled={name.trim() === '' || deliveryProblem !== undefined} onClick={start}>{startLabel}</button>}
               {!onDevice && task !== undefined && !terminalAway && terminalFolder !== undefined && (
                 <button type="button" className="ghost icon-label" aria-expanded={terminal} onClick={() => setTerminal(!terminal)}>
                   <SquareTerminal aria-hidden="true" />Terminal
@@ -736,6 +748,15 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   <textarea id="task-prompt" readOnly={locked} value={locked ? task?.prompt : prompt} maxLength={8000} placeholder="Details the agent needs: what good looks like, where to look, what to hand back." onChange={event => setPrompt(event.target.value)} />
                   <AsksTooMuch text={column === 'Done' ? '' : `${prompt}\n${task?.acceptance ?? ''}`} />
                 </div>
+                {offerDeliveryFiles && <div className="field">
+                  <label htmlFor="task-delivery-files">Files to deliver</label>
+                  <textarea id="task-delivery-files" rows={3} value={deliveryDraft ?? task?.files?.join('\n') ?? ''}
+                    aria-invalid={deliveryProblem !== undefined} aria-describedby="task-delivery-files-hint"
+                    onChange={event => setDeliveryDraft(event.target.value)} />
+                  <span className={deliveryProblem ? 'error-line' : 'field-hint'} id="task-delivery-files-hint">
+                    {deliveryProblem ?? 'Enter one project-relative path per line. Review records file size and checksum at hand-in.'}
+                  </span>
+                </div>}
               </EditFields>
 
               {run !== undefined && (
@@ -1037,7 +1058,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {task !== undefined && <button type="button" className="ghost" onClick={() => setConfirmDelete(true)}>Delete task</button>}
               <span className="dialog-spacer" />
               <button type="button" className="ghost" onClick={onClose}>Cancel</button>
-              <button type="submit" className="primary" disabled={name.trim() === ''}>{task === undefined ? 'Add task' : 'Save'}</button>
+              <button type="submit" className="primary" disabled={name.trim() === '' || deliveryProblem !== undefined}>{task === undefined ? 'Add task' : 'Save'}</button>
             </div>}
         </form>
       </div>
