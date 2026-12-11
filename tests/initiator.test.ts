@@ -25,7 +25,7 @@ import { taskJournal } from '../src/main/core/attempt-journal'
 import { captureDeliveryFiles } from '../src/main/core/task-files'
 import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../src/shared/folder-delivery'
 import { linkGrants } from '../src/main/link-permission'
-import { LINK_REVIEW_CRITERION_EVIDENCE, type ReviewArtifact } from '../src/shared/review-criterion-evidence'
+import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, reviewChecksRevision, type ReviewArtifact } from '../src/shared/review-criterion-evidence'
 import { criterionEvidenceRevision, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../src/shared/review-feedback'
 import { REVIEW_SEND_BACK_RECEIPT, reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import type { BotRuntime } from '../src/main/core/runtime'
@@ -975,8 +975,14 @@ it('links only the owner-verified check, capture and diff of the current deliver
   const browser = { ...screenshot, image: browserImage, label: 'Browser after fix',
     capture: { taskId: task.id, attemptId: attempt.attemptId, runId, runNumber: 1, computer: owner.id, browserPhase: 'after' as const } }
   const counterfeit = { ...proof, executionReceipt: '12345678-1234-1234-1234-123456789012', tree }
+  const past = { status: 'failed' as const, label: 'Earlier check', command: 'npm run earlier', at: 99, note: 'Earlier output' }
+  const peer = { status: 'passed' as const, label: 'Peer run', command: 'npm run peer', at: Date.now(), tree, computer: 'Test peer' }
+  ctx.log.write('info', 'check.finished', { ...taskJournal(working), data: {
+    label: peer.label, command: peer.command, status: peer.status, tree, computer: peer.computer, proofSource: 'peer',
+  } })
   const seen = ctx.projects.record(task.id, {
-    status: 'Review', reviewTree: tree, result: 'Checks complete', proof: [{ ...proof, tree }, counterfeit, screenshot, browser],
+    status: 'Review', reviewTree: tree, result: 'Checks complete', editedAt: 100,
+    proof: [past, peer, { ...proof, tree }, counterfeit, screenshot, browser],
   })
   const revision = reviewDeliveryRevision(seen)
   const criterion = { kind: 'criterion', line: 1, text: 'Include tax' }
@@ -992,6 +998,9 @@ it('links only the owner-verified check, capture and diff of the current deliver
   })
   const link = (artifact: ReviewArtifact, exact = revision) => call(windowHost, LINK_REVIEW_CRITERION_EVIDENCE, task.id, exact, criterion, artifact)
   try {
+    expect(await call(windowHost, REVIEW_CHECKS, task.id, reviewChecksRevision(seen)))
+      .toEqual(['historical', 'peer', 'verified', 'unverified', null, null])
+    expect(ctx.projects.task(task.id)?.proof?.[0]).toEqual(past)
     const check = { kind: 'check', receipt: proof.executionReceipt! } as const
     expect(proof.status).toBe('passed')
     await expect(link(check)).rejects.toThrow('may not link review evidence')
@@ -1035,6 +1044,7 @@ it('links only the owner-verified check, capture and diff of the current deliver
     self.mockReturnValue(source)
     await expect(link(check)).rejects.toThrow('This review changed')
     await expect(link(check, reviewDeliveryRevision(next))).rejects.toThrow('could not verify this evidence')
+    expect((await call(windowHost, REVIEW_CHECKS, task.id, reviewChecksRevision(next)) as string[])[2]).toBe('historical')
     await expect(link(browserCapture, reviewDeliveryRevision(next))).rejects.toThrow('could not verify this evidence')
     expect(ctx.projects.task(task.id)?.reviewCriterionEvidence).toEqual(historical)
   } finally {

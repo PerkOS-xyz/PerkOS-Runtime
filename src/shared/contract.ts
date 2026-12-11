@@ -2674,6 +2674,7 @@ export interface PerkosApi {
       file: import('./review-feedback').ReviewFeedbackAnchor): Promise<Task>
     linkReviewCriterionEvidence(id: string, revision: string, criterion: import('./review-feedback').ReviewFeedbackAnchor,
       artifact: import('./review-criterion-evidence').ReviewArtifact): Promise<Task>
+    reviewChecks(id: string, revision: string): Promise<Array<import('./review-criterion-evidence').ReviewCheckState | null> | undefined>
     reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>

@@ -56,8 +56,8 @@ import { updateOutputTail } from './core/auto-update'
 import { LINK_ACTIONS, MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
-import { artifactProof, verifiedReviewArtifact } from './core/review-criterion-evidence'
-import { LINK_REVIEW_CRITERION_EVIDENCE, readReviewArtifact, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT } from '../shared/review-criterion-evidence'
+import { artifactProof, reviewCheckStates, verifiedReviewArtifact } from './core/review-criterion-evidence'
+import { LINK_REVIEW_CRITERION_EVIDENCE, readReviewArtifact, REVIEW_CHECKS, reviewChecksRevision, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT } from '../shared/review-criterion-evidence'
 import { gitReviewLineMatches, gitReviewPatch } from './core/git-review-feedback'
 import { LinkUnavailable } from './core/node-link'
 import type {} from './core/account'
@@ -286,7 +286,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'routines.list',
   'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.folderReady', 'projects.folderReadiness', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', PROJECT_DECISIONS, 'plans.get', 'coordination.get', 'brakes.get',
-  'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'proof.image', 'checks.list', 'checks.slots',
+  'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', REVIEW_CHECKS, TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'proof.image', 'checks.list', 'checks.slots',
   'inbox.proposals', 'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.search', 'knowledge.overview', 'knowledge.export', 'knowledge.privacy', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.cleanupStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
@@ -2343,6 +2343,17 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       }
       check()
       return ctx.work.finishReplacedReview(id, reason, by, replacementPr, check)
+    },
+    [REVIEW_CHECKS]: (id, value) => {
+      const revision = text(value, 'review check revision')
+      return onOwner(id, REVIEW_CHECKS, [revision], async taskId => {
+        const task = ctx.projects.task(taskId)
+        if (task?.status !== 'Review' || !ctx.projects.owns(task) || reviewChecksRevision(task) !== revision) return undefined
+        const checks = await reviewCheckStates(ctx, task)
+        const latest = ctx.projects.task(taskId)
+        return latest && reviewChecksRevision(latest) === revision && ctx.projects.owns(latest)
+          && isDeepStrictEqual(latest.proof, task.proof) ? checks : undefined
+      })
     },
     'tasks.reviewEvidence': (id, reviewId) => {
       const task = ctx.projects.task(text(id, 'task'))
