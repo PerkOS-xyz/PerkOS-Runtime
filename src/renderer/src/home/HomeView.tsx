@@ -1,3 +1,4 @@
+import { watchVisiblePolling } from '../visible-polling'
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowRight, BookOpen, MessageSquare, Network, PanelRightClose, PanelRightOpen, Plus, UserPlus } from 'lucide-react'
 import { HomeDecisions, type HomeDecision } from './HomeDecisions'
@@ -264,9 +265,12 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
         pending = false
       }
     }
-    void refresh()
-    const timer = window.setInterval(() => void refresh(), 15_000)
-    return () => { active = false; window.clearInterval(timer) }
+    const stopPolling = watchVisiblePolling(() => {
+      void refresh()
+      const timer = window.setInterval(() => void refresh(), 15_000)
+      return () => window.clearInterval(timer)
+    })
+    return () => { active = false; stopPolling() }
   }, [])
   const idleNotice = workload === 'failed' ? undefined : workload?.idleNotice
   const showDecisions = !firstDay && approvalItems !== undefined && onOpenInbox !== undefined
