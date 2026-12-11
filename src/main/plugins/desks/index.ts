@@ -26,6 +26,7 @@ import type {} from '../../core/projects'
 import type {} from '../../core/runtimes'
 import type {} from '../../core/log'
 import { DeskCatalogue } from './catalogue'
+import { DeskHandoffs } from './handoffs'
 import { PluginActivations, type PluginExecutor } from '../tool-plugins/activation'
 import { resolveDeskPlugins } from '../tool-plugins/resolver'
 import { PluginReadiness, supportsUse } from '../tool-plugins/readiness'
@@ -47,6 +48,7 @@ export const AT_THE_COMPUTER = 'Choose review mode, allowed commands, who merges
 export class Desks extends Service {
   static readonly inject = ['projects', 'bots', 'orgs', 'runtimes', 'nodes']
 
+  readonly handoffs: DeskHandoffs | undefined
   private readonly fetcher: typeof fetch
   private readonly catalogue: DeskCatalogue
   private readonly activations: PluginActivations
@@ -55,6 +57,7 @@ export class Desks extends Service {
   constructor(ctx: Context, config: { dataDir?: string; fetcher?: typeof fetch } = {}) {
     super(ctx, 'desks')
     this.fetcher = config.fetcher ?? fetch
+    this.handoffs = config.dataDir === undefined ? undefined : new DeskHandoffs(ctx, config.dataDir)
     this.activations = new PluginActivations(ctx)
     ctx.effect(() => () => this.activations.dispose())
     const discard = () => this.activations.discardChanged()

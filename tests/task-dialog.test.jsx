@@ -78,6 +78,60 @@ it('keeps the delivery selected when the send-back note opened', async () => {
   expect(onClose).not.toHaveBeenCalled()
 })
 
+it('offers and records a decision for a Desk handoff on this task attempt', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const task = { ...board[0], status: 'Review', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 } }
+  const from = { id: 'builder', name: 'Builder', agentId: 'source', agentName: 'Source agent', role: 'builder' }
+  const to = { id: 'second-builder', name: 'Second builder', agentId: 'target', agentName: 'Target agent', role: 'builder' }
+  const handoffs = []
+  const deskHandoffs = vi.fn(async () => ({ attempt: task.attempt, senders: [from], recipients: [to], handoffs: [...handoffs] }))
+  const offerDeskHandoff = vi.fn(async (projectId, taskId, draft) => handoffs.push({
+    ...draft, projectId, taskId, runNumber: 2, from, to, state: 'pending', expiresAt: Date.now() + 3600_000,
+  }))
+  const decideDeskHandoff = vi.fn(async (_projectId, _taskId, _requestId, decision) => { handoffs[0].state = decision })
+  const update = vi.fn()
+  window.perkos = { tasks: { deskHandoffs, offerDeskHandoff, decideDeskHandoff, update } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  const handoff = node.querySelector('[aria-label="Desk handoffs"]')
+  const button = text => [...handoff.querySelectorAll('button')].find(each => each.textContent === text)
+  expect(handoff.textContent).toContain('Offer a handoff for attempt 2')
+  expect(button('Offer handoff').disabled).toBe(true)
+  const recipient = handoff.querySelectorAll('select')[1]
+  const [brief, acceptance] = handoff.querySelectorAll('textarea')
+  await act(async () => {
+    recipient.value = to.id
+    recipient.dispatchEvent(new Event('change', { bubbles: true }))
+    const type = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+    for (const [input, value] of [[brief, 'Check the booking findings'], [acceptance, 'Explain duplicate bookings']]) {
+      type.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+  })
+  await act(async () => button('Offer handoff').click())
+  expect(offerDeskHandoff).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, expect.objectContaining({
+    fromSeat: from.id, toSeat: to.id, runId: task.attempt.runId, brief: 'Check the booking findings', acceptance: 'Explain duplicate bookings',
+  }))
+  const requestId = offerDeskHandoff.mock.calls[0][2].requestId
+  expect(handoff.textContent).toContain('Attempt 2 · Pending')
+  await act(async () => button('Accept').click())
+  expect(decideDeskHandoff).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, requestId, 'accepted')
+  expect(handoff.textContent).toContain('Attempt 2 · Accepted')
+  expect(update).not.toHaveBeenCalled()
+
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(brief, 'Draft for this attempt')
+    brief.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const next = { ...task, attempt: { runId: 'new-run', runNumber: 3 } }
+  deskHandoffs.mockResolvedValue({ attempt: next.attempt, senders: [from], recipients: [to], handoffs })
+  await act(async () => root.render(<TaskDialog task={next} tasks={[next]} projectId={next.projectId} crews={[]} onClose={() => {}} />))
+  const nextHandoff = node.querySelector('[aria-label="Desk handoffs"]')
+  expect(nextHandoff.textContent).toContain('Offer a handoff for attempt 3')
+  expect(nextHandoff.querySelector('textarea').value).toBe('')
+})
+
 const mergePr = 'https://github.com/a/b/pull/1005'
 const approved = { ...board[0], status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', pr: mergePr }
 

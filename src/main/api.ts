@@ -180,6 +180,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease',
+  'tasks.deskHandoffs', 'tasks.offerDeskHandoff', 'tasks.decideDeskHandoff',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
@@ -1924,6 +1925,23 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'tasks.note': (id, note, restart) => {
       const from = startsBy()
       return onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), from, restart === true))
+    },
+    'tasks.deskHandoffs': (project, id) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      return ctx.get('desks')?.handoffs?.view(text(project, 'project'), text(id, 'task'))
+    },
+    'tasks.offerDeskHandoff': (project, id, draft) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      const handoffs = ctx.get('desks')?.handoffs
+      if (handoffs === undefined) throw new Error('This Runtime cannot record Desk handoffs.')
+      return handoffs.offer(text(project, 'project'), text(id, 'task'), draft)
+    },
+    'tasks.decideDeskHandoff': (project, id, requestId, decision) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      if (decision !== 'accepted' && decision !== 'refused' && decision !== 'cancelled') throw new Error('Choose a handoff decision.')
+      const handoffs = ctx.get('desks')?.handoffs
+      if (handoffs === undefined) throw new Error('This Runtime cannot record Desk handoffs.')
+      return handoffs.decide(text(project, 'project'), text(id, 'task'), text(requestId, 'request'), decision)
     },
     'tasks.sendBack': (id, note, request) => sendBack(id, note, startsBy(),
       host.peer === undefined ? sendBackRequestId(request) : undefined,

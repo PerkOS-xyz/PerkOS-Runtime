@@ -105,6 +105,89 @@ describe('the desks this computer has', () => {
     await ctx.fiber.dispose()
   })
 
+  async function handedWork(ctx: Context) {
+    const { project, agents } = await make(ctx, answers(repository(), { seats: {
+      builder: { create: { name: 'Primary builder', runtime: 'fake' } },
+      'second-builder': { create: { name: 'Other builder', runtime: 'fake', dailyTokens: 50_000 } },
+    } }))
+    const builder = agents[0]!
+    const card = ctx.projects.createTask({
+      projectId: project.id, name: 'Review bookings', agentId: builder.id, ownerNode: ctx.nodes.self().id,
+    })
+    const task = ctx.projects.recordBuild(card.id, { status: 'Review', attempt: {
+      attemptId: `${card.id}:1`, runId: 'run-1', runNumber: 1, agentId: builder.id,
+    }, result: 'Booking findings.' })
+    const draft = { requestId: 'd3cc123a-69c4-428a-b381-4dede15d59a3', runId: 'run-1', fromSeat: 'builder',
+      toSeat: 'second-builder', brief: 'Check the booking findings.', acceptance: 'Explain why bookings are duplicated.', tokenBudget: 5000 }
+    return { project, task, draft }
+  }
+
+  it('records a bounded Desk handoff decision for the same task without dispatching or assigning it', async () => {
+    const dataDir = catalogueFolder()
+    let ctx = await core(dataDir)
+    const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+    const local = createApi(ctx, { ...host, local: true })
+    const paired = createApi(ctx, { ...host, local: false, scope: 'view' })
+    try {
+      const { project, task, draft } = await handedWork(ctx)
+      const unrelated = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Unrelated project' })
+      expect(() => paired.handlers['tasks.deskHandoffs']!(project.id, task.id)).toThrow()
+      expect(() => paired.handlers['tasks.offerDeskHandoff']!(project.id, task.id, draft)).toThrow()
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(unrelated.id, task.id, draft)).toThrow('task in this project')
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, { ...draft, fromSeat: 'second-builder' })).toThrow('eligible seats')
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, { ...draft, toSeat: 'another-project' })).toThrow('eligible seats')
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, { ...draft, tokenBudget: 50_001 })).toThrow('daily limit')
+
+      const offered = local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, draft)
+      expect(offered).toMatchObject({ projectId: project.id, taskId: task.id, runId: 'run-1', runNumber: 1, state: 'pending',
+        from: { id: 'builder', agentId: task.agentId }, to: { id: 'second-builder' }, tokenBudget: 5000 })
+      expect(local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, draft)).toEqual(offered)
+      expect(() => local.handlers['tasks.offerDeskHandoff']!(project.id, task.id, { ...draft, brief: 'Different request.' })).toThrow('different details')
+      expect(() => paired.handlers['tasks.decideDeskHandoff']!(project.id, task.id, draft.requestId, 'accepted')).toThrow()
+      const accepted = local.handlers['tasks.decideDeskHandoff']!(project.id, task.id, draft.requestId, 'accepted')
+      expect(accepted).toMatchObject({ state: 'accepted', decidedBy: 'person' })
+      expect(local.handlers['tasks.decideDeskHandoff']!(project.id, task.id, draft.requestId, 'accepted')).toEqual(accepted)
+      expect(ctx.projects.task(task.id, project.id)).toEqual(task)
+
+      local.dispose()
+      paired.dispose()
+      await ctx.fiber.dispose()
+      ctx = await core(dataDir)
+      expect(ctx.desks.handoffs?.view(project.id, task.id).handoffs).toEqual([accepted])
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('expires pending handoffs when the attempt changes or the deadline passes', async () => {
+    const ctx = await core()
+    try {
+      const { project, task, draft } = await handedWork(ctx)
+      const handoffs = ctx.desks.handoffs!
+      const offer = handoffs.offer(project.id, task.id, draft)
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(offer.expiresAt)
+      try { expect(handoffs.view(project.id, task.id).handoffs).toEqual([{ ...offer, state: 'expired' }]) }
+      finally { clock.mockRestore() }
+      expect(() => handoffs.decide(project.id, task.id, offer.requestId, 'accepted')).toThrow('expired')
+
+      const second = handoffs.offer(project.id, task.id, { ...draft, requestId: 'f85fb230-56b3-439b-b1c8-63acabbda0c3' })
+      ctx.projects.recordBuild(task.id, { status: 'Review', attempt: {
+        attemptId: `${task.id}:2`, runId: 'run-2', runNumber: 2, agentId: task.agentId!,
+      } })
+      expect(handoffs.view(project.id, task.id).handoffs).toContainEqual({ ...second, state: 'expired' })
+      expect(() => handoffs.decide(project.id, task.id, second.requestId, 'accepted')).toThrow('expired')
+      expect(() => handoffs.offer(project.id, task.id, { ...draft, requestId: 'e754acc3-9863-48c4-90d9-dfb2dc385cce' })).toThrow('attempt changed')
+
+      const current = { ...draft, runId: 'run-2', requestId: 'ae7d8d18-a82b-444d-a577-783a1275b40f' }
+      handoffs.offer(project.id, task.id, current)
+      expect(handoffs.decide(project.id, task.id, current.requestId, 'refused')).toMatchObject({ state: 'refused', decidedBy: 'person' })
+      const final = handoffs.offer(project.id, task.id, { ...current, requestId: '84082901-d9a9-42fa-81a6-885642dea1db' })
+      expect(handoffs.decide(project.id, task.id, final.requestId, 'cancelled')).toMatchObject({ state: 'cancelled', decidedBy: 'person' })
+      const pinned = handoffs.offer(project.id, task.id, { ...current, requestId: '49c36712-5873-4c70-9ccb-939fba5bfb5f' })
+      ctx.projects.setAllowed(project.id, ['npm test'])
+      expect(handoffs.view(project.id, task.id).handoffs).toContainEqual({ ...pinned, state: 'expired' })
+      expect(() => handoffs.decide(project.id, task.id, pinned.requestId, 'accepted')).toThrow('expired')
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('installs Support Triage in a plain folder for a person to review', async () => {
     const dataDir = catalogueFolder()
     const ctx = await core(dataDir)
