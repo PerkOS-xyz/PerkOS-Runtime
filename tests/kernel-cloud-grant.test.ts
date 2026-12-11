@@ -9,6 +9,7 @@ import type { TLSSocket } from 'node:tls'
 import { expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import { startCore, type CoreOptions } from '../src/main/core/app'
+import type { CloudBrowserRequest } from '../src/main/core/kernel-cloud-browser-approval'
 import { createCloudReservationGrantClient, type CloudReservationRequest } from '../src/main/core/kernel-cloud-grant'
 import * as CloudReservation from '../src/main/core/kernel-cloud-reservation'
 import { fileBox } from '../src/main/core/file-box'
@@ -121,11 +122,13 @@ it('issues the exact approved reservation with independent human and enrolled mT
   }
 })
 
-it('enables the enrolled grant client through desktop core and keeps headless and malformed enrollment inactive', async () => {
+it.each(['human session', 'browser approval'])('enables the %s through desktop core and keeps headless and malformed enrollment inactive', async mode => {
+  const throughBrowser = mode === 'browser approval'
   const dir = mkdtempSync(join(tmpdir(), 'perkos-cloud-core-enrollment-'))
   const serverIdentity = tlsIdentity(dir, 'core-issuer', 'serverAuth')
   const identity = tlsIdentity(dir, 'core-desktop', 'clientAuth')
   const human = humanToken()
+  const handle = 'pcra_' + randomBytes(32).toString('base64url')
   const grantId = randomBytes(16).toString('hex')
   const token = 'pt_' + grantId + '_' + randomBytes(32).toString('base64url')
   const issue = vi.fn()
@@ -135,14 +138,17 @@ it('enables the enrolled grant client through desktop core and keeps headless an
     req.on('data', chunk => chunks.push(chunk))
     req.on('end', () => {
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8'))
-      issue(req.headers.authorization === 'Bearer ' + human, body)
+      const accepted = throughBrowser ? req.url === '/v1alpha1/grants/reserve' && req.headers.authorization === undefined
+        : req.url === '/v1alpha1/grants' && req.headers.authorization === 'Bearer ' + human
+      issue(accepted, body)
       res.writeHead(201, { 'content-type': 'application/json' })
       res.end(JSON.stringify({ grantId, token, intent: body.intent, expiresAt: new Date(Date.now() + 40_000).toISOString() }))
     })
   })
+  const openUrl = vi.fn<(url: string) => void>()
   const boot = (extra: Partial<CoreOptions> = {}) => startCore({
     dataDir: dir, defaultName: 'Test Cloud desktop', box: fileBox(dir), remote: { webRoot: dir },
-    nodeLoad: false, router: false, ...extra,
+    nodeLoad: false, router: false, openUrl, ...extra,
   })
   let core: Awaited<ReturnType<typeof boot>> | undefined
   const closeCore = async () => {
@@ -170,8 +176,14 @@ it('enables the enrolled grant client through desktop core and keeps headless an
     const enrollment = { bindingId: 'desktop-binding', accountId, principalId, sourceOrigin, destinationOrigin, source, destination }
     const certificate = serverIdentity.cert.toString()
     const account = { chain: 'evm' as const, wallet: accountId, signedInAt: 1 }
-    const cloudReservationEnrollment = { destinationCertificate: certificate,
-      issuer: { origin: 'https://127.0.0.1:' + address.port, ...identity, ca: serverIdentity.cert, enrollment, resolveHumanConsent } }
+    const issuer = { origin: 'https://127.0.0.1:' + address.port, ...identity, ca: serverIdentity.cert, enrollment }
+    const browserRequest = vi.fn(async ({ action }: CloudBrowserRequest): Promise<unknown> => action === 'start'
+      ? { expiresAt: new Date(Date.now() + 80_000).toISOString() }
+      : { status: 'approved', handle, expiresAt: new Date(Date.now() + 40_000).toISOString() })
+    const cloudReservationEnrollment: NonNullable<CoreOptions['cloudReservationEnrollment']> = throughBrowser
+      ? { destinationCertificate: certificate, issuer, browserApproval: { browserOrigin: 'https://signin.fixture.invalid',
+        deviceId: 'enrolled-desktop', deviceEpoch: 2, request: browserRequest } }
+      : { destinationCertificate: certificate, issuer: { ...issuer, resolveHumanConsent } }
     core = await boot()
     const project = core.ctx.projects.create({ orgId: core.ctx.orgs.active(), name: 'Enrolled desktop project' })
     await closeCore()
@@ -202,12 +214,26 @@ it('enables the enrolled grant client through desktop core and keeps headless an
       const reserve = () => api.handlers['kernelExecution.reserveCloudTransfer']!(project.id, preview.revision)
       await expect(reserve()).resolves.toBeNull()
       expect(resolveHumanConsent).not.toHaveBeenCalled()
+      expect(browserRequest).not.toHaveBeenCalled()
+      expect(openUrl).not.toHaveBeenCalled()
       expect(issue).not.toHaveBeenCalled()
       await expect(reserve()).resolves.toMatchObject({ state: 'pending-import', receiptId: 'destination_receipt' })
-      expect(resolveHumanConsent).toHaveBeenCalledExactlyOnceWith({ accountId, principalId, sourceOrigin, destinationOrigin,
-        intent: { intentKey: preview.key, source, destination } }, expect.any(AbortSignal))
-      expect(issue).toHaveBeenCalledExactlyOnceWith(true, { bindingId: enrollment.bindingId,
-        intent: { intentKey: preview.key, source, destination } })
+      const intent = { intentKey: preview.key, source, destination }
+      if (throughBrowser) {
+        expect(resolveHumanConsent).not.toHaveBeenCalled()
+        expect(openUrl).toHaveBeenCalledExactlyOnceWith(expect.stringContaining('https://signin.fixture.invalid/cloud-reservation#crb_'))
+        expect(browserRequest).toHaveBeenCalledTimes(2)
+        expect(browserRequest.mock.calls[0]![0]).toMatchObject({ action: 'start', body: {
+          subject: { accountId, principalId, sourceOrigin, destinationOrigin, intent, bindingId: enrollment.bindingId,
+            deviceId: 'enrolled-desktop', deviceEpoch: 2 },
+        } })
+      } else {
+        expect(resolveHumanConsent).toHaveBeenCalledExactlyOnceWith({ accountId, principalId, sourceOrigin, destinationOrigin, intent },
+          expect.any(AbortSignal))
+        expect(browserRequest).not.toHaveBeenCalled()
+        expect(openUrl).not.toHaveBeenCalled()
+      }
+      expect(issue).toHaveBeenCalledExactlyOnceWith(true, { bindingId: enrollment.bindingId, intent, ...(throughBrowser && { handle }) })
       expect(simulateReservation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
         destination: { origin: destinationOrigin, certificate }, grant: expect.objectContaining({ token }),
       }), expect.any(AbortSignal))
