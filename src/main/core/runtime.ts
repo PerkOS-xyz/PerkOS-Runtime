@@ -35,6 +35,8 @@ export interface RuntimeChatRequest {
   reviewOnly?: boolean
   /** When provided, constrain the built-in runtime's reply to this JSON schema. */
   responseSchema?: Record<string, unknown>
+  /** Maximum generated tokens for a bounded chat. Only supplied to a runtime that enforces it. */
+  maxOutputTokens?: number
   /** The model to use, already resolved from the bot or the runtime default. */
   model: string
   /** CLI version already known for this turn. */
@@ -104,6 +106,8 @@ export interface BotRuntime {
   readonly reportsCommandDenials?: boolean
   /** Use native chat even when route metadata is available. */
   readonly chatOnly?: boolean
+  /** This runtime enforces the requested output limit in tool-free chat. */
+  readonly boundedChat?: true
   /** True when one model answers for the whole computer, whatever model an agent has written on it. */
   readonly oneModel?: boolean
   /**

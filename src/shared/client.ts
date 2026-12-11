@@ -246,6 +246,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       offerDeskHandoff: (projectId, taskId, draft) => call('tasks.offerDeskHandoff', projectId, taskId, draft),
       decideDeskHandoff: (projectId, taskId, requestId, decision) => call('tasks.decideDeskHandoff', projectId, taskId, requestId, decision),
       createDeskHandoffFollowUp: (projectId, taskId, requestId) => call('tasks.createDeskHandoffFollowUp', projectId, taskId, requestId),
+      askDeskHandoffRecipient: (projectId, taskId, requestId) => call('tasks.askDeskHandoffRecipient', projectId, taskId, requestId),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
       commentOnReview: (id, text, revision, anchor) => call(COMMENT_ON_REVIEW, id, text, revision, ...(anchor === undefined ? [] : [anchor])),
       sendBackReview: (id, note, revision) => call('tasks.sendBackReview', id, note, revision),

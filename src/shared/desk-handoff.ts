@@ -50,7 +50,7 @@ export type DeskHandoffRecipientReceipt = Pick<DeskHandoffAssignment, 'projectId
 }
 
 type DeskHandoffFollowUp = { state: 'ready' | 'unavailable' }
-  | { state: 'created'; taskId: string; taskCode?: string; recipientStatus?: 'waiting' | 'unavailable' }
+  | { state: 'created'; taskId: string; taskCode?: string; recipientStatus?: 'waiting' | 'unavailable'; canAskRecipient?: true }
 
 export interface DeskHandoffView {
   attempt?: { runId: string; runNumber: number }

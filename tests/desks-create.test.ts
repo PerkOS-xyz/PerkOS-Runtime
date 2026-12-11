@@ -19,6 +19,7 @@ import * as runtimeSession from '../src/main/plugins/runtime-session'
 import { freePort } from './free-port'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
 import { findCli } from '../src/main/core/cli'
 import { Log } from '../src/main/core/log'
 import { SparkyDesk } from '../src/main/core/sparky-desk'
@@ -26,7 +27,7 @@ import { sparkyOf } from '../src/shared/setup'
 import { Home } from '../src/main/core/home'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
-import type { BotRuntime } from '../src/main/core/runtime'
+import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Work } from '../src/main/core/work'
 import { startSeatCommandServer } from '../src/main/plugins/tool-plugins/command-server'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -598,6 +599,116 @@ describe('the desks this computer has', () => {
       if (serving) await remote.dispose()
       await ctx.fiber.dispose()
     }
+  })
+
+  function boundedRuntime(answer: (request: RuntimeChatRequest) => Promise<string> | string): BotRuntime {
+    return {
+      ...fake, id: 'desk-local', boundedChat: true,
+      status: async () => ({ ...await fake.status(), id: 'desk-local', routeClass: 'local', models: ['m', 'cloud'],
+        modelRouteClasses: { m: 'local', cloud: 'free' } }),
+      async *chat(request) { yield { type: 'text', delta: await answer(request) } },
+    }
+  }
+
+  it('asks the exact Desk recipient through its project chat and recovers the receipt after a restart', async () => {
+    const dataDir = catalogueFolder()
+    let ctx = await core(dataDir)
+    const requests: RuntimeChatRequest[] = []
+    const runtime = boundedRuntime(request => { requests.push(request); return 'acknowledged' })
+    const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+    const start = async () => {
+      ctx.effect(() => ctx.runtimes.add(runtime))
+      await ctx.plugin(Chats, { dataDir })
+      await ctx.plugin(ProjectChat)
+    }
+    await start()
+    await ctx.plugin(Usage, { dataDir })
+    try {
+      const { project, task, draft } = await handedWork(ctx, true)
+      const agent = project.team!.find(seat => seat.seat === draft.toSeat)!.agentId
+      ctx.bots.update(agent, { runtime: runtime.id, model: 'm' })
+      const handoffs = ctx.desks.handoffs!
+      const args = [project.id, task.id, draft.requestId] as const
+      const offered = handoffs.offer(project.id, task.id, draft)
+      await expect(handoffs.askRecipient(...args)).rejects.toThrow('no available local chat recipient')
+      handoffs.decide(...args, 'accepted')
+      await expect(handoffs.askRecipient(...args)).rejects.toThrow('assignment')
+      const held = handoffs.createFollowUp(...args)
+      const chatId = projectChatId(project.id, agent)
+      ctx.chats.post(chatId, agent, 'Private history marker')
+      const desktop = createApi(ctx, { ...host, local: true })
+      const paired = createApi(ctx, { ...host, local: false, scope: 'coordinate', mcp: true })
+      const ask = () => desktop.handlers['tasks.askDeskHandoffRecipient']!(...args)
+      let receipt: DeskHandoffRecipientReceipt
+      try {
+        expect(() => paired.handlers['tasks.askDeskHandoffRecipient']!(...args)).toThrow()
+        expect(handoffs.view(project.id, task.id).handoffs[0]?.followUp).toMatchObject({ canAskRecipient: true })
+        const [first, retried] = await Promise.all([ask(), ask()]) as DeskHandoffRecipientReceipt[]
+        expect(first).toEqual(retried)
+        receipt = first!
+        expect(receipt).toMatchObject({ projectId: project.id, taskId: task.id, requestId: draft.requestId, runId: draft.runId,
+          followUpTaskId: held.id, agentId: agent, decision: 'acknowledged' })
+      } finally { desktop.dispose(); paired.dispose() }
+      expect(requests).toHaveLength(1)
+      expect(requests[0]).toMatchObject({ bot: { id: agent }, model: 'm', maxOutputTokens: 24 })
+      expect(requests[0]?.workspace).toBeUndefined()
+      expect(JSON.stringify(requests[0]?.messages)).not.toContain('Private history marker')
+      expect(JSON.parse(requests[0]!.messages[0]!.content)).toEqual({ brief: draft.brief, acceptance: draft.acceptance,
+        tokenBudget: draft.tokenBudget, expiresAt: offered.expiresAt })
+      const recorded = ctx.projectChat.history(project.id, agent)
+      expect(recorded.slice(-2).map(({ role, content }) => ({ role, content }))).toEqual([
+        { role: 'user', content: expect.stringContaining(held.code ?? held.id) },
+        { role: 'assistant', content: expect.stringContaining('acknowledged the Desk handoff') },
+      ])
+      expect(ctx.projects.task(task.id)).toEqual(task)
+      expect(ctx.projects.task(held.id)).toEqual(held)
+
+      await ctx.fiber.dispose()
+      ctx = await core(dataDir)
+      await start()
+      await expect(ctx.desks.handoffs?.askRecipient(...args)).resolves.toEqual(receipt)
+      expect(ctx.projectChat.history(project.id, agent)).toEqual(recorded)
+      expect(requests).toHaveLength(1)
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('checks the internal handoff route, budget and revision before recording a decision', async () => {
+    const ctx = await core()
+    const dataDir = ctx.db.dataDir
+    await ctx.plugin(Usage, { dataDir })
+    await ctx.plugin(Chats, { dataDir })
+    const answer = vi.fn<(_request: RuntimeChatRequest) => Promise<string> | string>(() => 'declined')
+    const runtime = boundedRuntime(answer)
+    ctx.effect(() => ctx.runtimes.add(runtime))
+    try {
+      const { project, task, draft } = await handedWork(ctx)
+      const agent = project.team!.find(seat => seat.seat === draft.toSeat)!.agentId
+      ctx.bots.update(agent, { runtime: runtime.id, model: 'cloud' })
+      const handoffs = ctx.desks.handoffs!
+      const offer = (requestId: string, tokenBudget = draft.tokenBudget) => {
+        handoffs.offer(project.id, task.id, { ...draft, requestId, tokenBudget })
+        handoffs.decide(project.id, task.id, requestId, 'accepted')
+        handoffs.createFollowUp(project.id, task.id, requestId)
+        return () => handoffs.askRecipient(project.id, task.id, requestId)
+      }
+      const ask = offer(draft.requestId)
+      await expect(ask()).rejects.toThrow('did not return a decision')
+      ctx.bots.update(agent, { model: 'm' })
+      await expect(offer('bf6d065b-0c53-4be4-994f-354aeddfc4d1', 1)()).rejects.toThrow('did not return a decision')
+      expect(answer).not.toHaveBeenCalled()
+      await expect(ask()).resolves.toMatchObject({ decision: 'declined' })
+
+      let complete!: (reply: string) => void
+      const gate = new Promise<string>(resolve => { complete = resolve })
+      answer.mockReturnValueOnce(gate)
+      const late = offer('71926917-34fb-49c7-8fe7-04beac7aa6fb')()
+      await vi.waitFor(() => expect(answer).toHaveBeenCalledTimes(2))
+      ctx.projects.recordBuild(task.id, { status: 'Review', attempt: { attemptId: task.id + ':2', runId: 'later', runNumber: 2, agentId: task.agentId! } })
+      const refusal = expect(late).rejects.toThrow('assignment')
+      complete('acknowledged')
+      await refusal
+      expect(handoffs.view(project.id, task.id).handoffs.map(record => record.recipientReceipt?.decision)).toEqual(['declined', undefined, undefined])
+    } finally { await ctx.fiber.dispose() }
   })
 
   it('refuses new recipient decisions after expiry or a change of Desk permissions', async () => {

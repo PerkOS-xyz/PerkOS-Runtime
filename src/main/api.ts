@@ -192,7 +192,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow',
   'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview',
-  'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation',
+  'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient',
   'chats.knowledgeEvidence', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'desks.importFile', 'desks.updateFromFile', 'projects.previewDeskExport', 'projects.saveDeskExport',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
@@ -2135,6 +2135,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const handoffs = ctx.get('desks')?.handoffs
       if (handoffs === undefined) throw new Error('This Runtime cannot record Desk handoffs.')
       return handoffs.createFollowUp(text(project, 'project'), text(id, 'task'), text(requestId, 'request'))
+    },
+    'tasks.askDeskHandoffRecipient': (project, id, requestId) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      const handoffs = ctx.get('desks')?.handoffs
+      if (handoffs === undefined) throw new Error('This Runtime cannot ask a Desk handoff recipient.')
+      return handoffs.askRecipient(text(project, 'project'), text(id, 'task'), text(requestId, 'request'))
     },
     'tasks.sendBack': (id, note, request) => sendBack(id, note, startsBy(),
       host.peer === undefined ? sendBackRequestId(request) : undefined,
