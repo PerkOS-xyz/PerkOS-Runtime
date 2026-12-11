@@ -15,7 +15,7 @@ import type { RunAssignment } from '../../../shared/work-assignments'
 import { doneToday, took } from '../../../shared/board-stats'
 import { needsYou } from '../../../shared/needs-you'
 import { wasMerged } from '../../../shared/leftover'
-import { BUILDER_WAIT_STATE, buildComputerOffline, CompactTask, compactTaskState, TaskStatePill, WorkingDot } from './CompactTask'
+import { type BoardOwnerLink, BUILDER_WAIT_STATE, buildConnectionWait, CompactTask, compactTaskState, TaskStatePill, WorkingDot } from './CompactTask'
 import { SPARKY_PM } from '../../../shared/sparky-roles'
 import { taskModelLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
@@ -71,6 +71,7 @@ import { clampWidth, SPARKY_WIDTH, useDeskLayout } from './useDeskLayout'
 export interface DeskAsk { projectId: string; open: 'chat' | 'sparky' }
 /** The asks already answered, so a board opened again does not answer one twice. */
 const ANSWERED = new WeakSet<DeskAsk>()
+const NO_LINKED_NODES: readonly BoardOwnerLink[] = []
 
 /** Whether the project chat is hidden, remembered on this computer. */
 const CHAT_HIDDEN = 'perkos.projectChat.hidden'
@@ -271,7 +272,7 @@ function useBuilderRouting(projectId: string, routerNode: string | undefined, lo
  * the columns and can be hidden. Every computer that works on the project
  * shows the same board; each card says which computer's agent does it.
  */
-export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, boards, mergeStall, notificationsHost, updateNotice, agents, crews, localId = '', linkedNodes = [], work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
+export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused, leaveSettings, tasks, boards, mergeStall, notificationsHost, updateNotice, agents, crews, localId = '', linkedNodes = NO_LINKED_NODES, work, liveWork = false, chat, chatHidden = false, maximized = false, onMaximized, knowledge = false, onToggleChat, onToggleKnowledge, onEdit, onOpenNodes, desk }: {
   project: Project & { boardColumns?: readonly BoardColumn[] }
   mergeStall?: MergeStall | undefined
   notificationsHost?: HTMLDivElement | null
@@ -290,7 +291,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   /** The agents on this computer and on each linked one that works on the project, this one first. */
   crews: Crew[]
   localId?: string
-  linkedNodes?: readonly { id: string }[]
+  linkedNodes?: readonly BoardOwnerLink[]
   work: Array<RunAssignment | WorkState>
   liveWork?: boolean
   chat?: ReactNode
@@ -742,8 +743,10 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
     attention.sort((a, b) => a.since - b.since)
   }
   const attentionTasks = new Set(attention.map(item => item.taskId))
+  const ownerLinks = useMemo(() => new Map(linkedNodes.map(node => [node.id, node])), [linkedNodes])
   const states = new Map((selectedGroup === undefined ? visible : [...new Set([...visible, ...cards])]).map(task => [task.id,
-    compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id) || marked.has(task.id), today)]))
+    compactTaskState(project, task, crews, runs.get(task.id), waiting.get(task.id), attentionTasks.has(task.id) || marked.has(task.id), today,
+      task.ownerNode === undefined ? undefined : ownerLinks.get(task.ownerNode))]))
   const progressInput = { project, tasks: visible, states, needsYou: attention }
   const workProgressInput = { ...progressInput, runs: work,
     computers: [...crews.filter(crew => crew.local), ...crews.filter(crew => !crew.local)] }
@@ -982,7 +985,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
                     rows={rows.map(task => {
                       const { kind, label } = states.get(task.id)!
                       return {
-                        task, boards, project: cardProject, crews, compact, liveWork, today, approve, openTask,
+                        task, boards, project: cardProject, crews, ownerLinks, compact, liveWork, today, approve, openTask,
                         linkedChange: linkedChanges.get(task.id),
                         stage: cardStage(task), readOnly: readOnly || (task.cycleId ?? cycleId(project.id, 1)) !== current,
                         mergeHolder: task.id !== holder?.id && task.status === 'Review' && task.dispatchState === 'awaiting_merge'
@@ -1175,6 +1178,7 @@ interface TaskCardProps {
   index: number
   project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger' | 'reviewRoundLimit' | 'excludedBuildAgents' | 'mergeTrain'>
   crews: Crew[]
+  ownerLinks: ReadonlyMap<string, BoardOwnerLink>
   compact: boolean
   stage: ReturnType<typeof resolveBoardColumn>
   readOnly: boolean
@@ -1200,7 +1204,7 @@ interface TaskCardProps {
 }
 
 const TaskCard = memo(function TaskCard({
-  task: fallback, boards, index, project, crews, compact, readOnly, liveWork, run: suppliedRun, blockers: waiting, asked, attention, marked, stateKind, stateLabel,
+  task: fallback, boards, index, project, crews, ownerLinks, compact, readOnly, liveWork, run: suppliedRun, blockers: waiting, asked, attention, marked, stateKind, stateLabel,
   approvalBusy, approvalError, approve, openTask, slowLine, today, lit, buildWait, builderAssignment, stage, mergeHolder, linkedChange,
 }: TaskCardProps) {
   const { projectId, id } = fallback
@@ -1244,7 +1248,10 @@ const TaskCard = memo(function TaskCard({
   const finishedStatus = finished !== undefined && <span className={closedWithoutMerge ? 'board-card-review' : 'board-card-done'} title={finished}>{finished}</span>
   const shownReview = pendingReview ?? (task.reviewedBy === undefined ? undefined : task.reviews?.findLast(review => review.state === 'approved'))
   const reviewer = crews.flatMap(crew => crew.agents).find(agent => agent.id === shownReview?.agentId)
-  const agent = agentOf(crews, task)
+  const owner = crewOf(crews, task)
+  const ownerLink = task.ownerNode === undefined ? undefined : ownerLinks.get(task.ownerNode)
+  const permissionEnded = ownerLink === undefined ? owner?.permissionEnded : ownerLink.permissionEnded
+  const agent = permissionEnded === undefined ? agentOf(crews, task) : undefined
   const agentName = agent?.name ?? task.agentName
   const excludedAgent = buildAgentExclusion(project, task.ownerNode ?? crewOf(crews, task)?.nodeId, task.agentId)
   const excludedAgentLine = excludedAgent && <span className="board-card-waits">{agentName ?? 'Assigned agent'} · {excludedAgent}</span>
@@ -1253,9 +1260,7 @@ const TaskCard = memo(function TaskCard({
   const run = done ? undefined : live ?? suppliedRun
   const dispatch = done ? undefined : task.dispatchState
   const working = (run?.state ?? dispatch) === 'working'
-  const model = taskModelLabel(agent, working ? task.observedRuntime : undefined)
   const afterUpdate = dispatch === 'after_update'
-  const owner = crewOf(crews, task)
   const queuedNotice = afterUpdate
     ? task.waitNotice ?? forcedStartLine(owner?.offline ? undefined : owner?.updateForcedUntil) ?? 'Starts after the update'
     : dispatch === 'queued' ? task.waitNotice : undefined
@@ -1288,22 +1293,29 @@ const TaskCard = memo(function TaskCard({
     <span className="board-card-checks" title={reuseNotes.join('\n')}>{reuseNotes[0]}</span>
   const steps = taskSteps(project.review, task, pendingReview)
   const queuedNotes = task.status === 'Review' ? task.notes?.filter(note => note.state === 'queued') ?? [] : []
-  const offline = buildComputerOffline(task, owner)
-  const buildWaitLine = !offline && buildWait !== undefined && buildWait.ownerNode === task.ownerNode
+  const connection = buildConnectionWait(task, owner, ownerLink)
+  const buildWaitLine = connection === undefined && permissionEnded === undefined && buildWait !== undefined && buildWait.ownerNode === task.ownerNode
     && (task.status === 'Backlog' || dispatch === 'queued' || dispatch === 'after_update')
     && dispatch !== 'working'
     && task.waitNotice !== buildWait.notice
     && <BuildWaitLine taskId={task.id} wait={buildWait} readOnly={readOnly || custom} />
-  const lastSeen = offline && owner?.lastSeenAt !== undefined && Number.isFinite(owner.lastSeenAt) ? new Date(owner.lastSeenAt) : undefined
-  const connectionWait = offline
-    ? <span className="board-card-waits" role="status">Waiting for {ownerShort(crews, task) ?? 'its computer'} to come online.
+  const lastSeenAt = ownerLink?.lastSeenAt ?? owner?.lastSeenAt
+  const lastSeen = connection === 'offline' && lastSeenAt !== undefined ? new Date(lastSeenAt) : undefined
+  const computer = ownerShort(crews, task) ?? (ownerLink === undefined ? 'its computer' : shortNodeName(ownerLink.name))
+  const permissionWait = 'This link’s permission ended.'
+  const connectionWait = connection === 'offline'
+    ? <span className="board-card-waits" role="status">Waiting for {computer} to come online.
         {lastSeen !== undefined && !Number.isNaN(lastSeen.getTime()) && <> Last seen <time dateTime={lastSeen.toISOString()}>{lastSeen.toLocaleString()}</time>.</>}
+        {permissionEnded !== undefined && <> {permissionWait}</>}
       </span>
+    : connection === 'permission-ended' ? <span className="board-card-waits" role="status">{permissionWait}</span>
     : !afterUpdate && task.status === 'In progress' && task.connectionRetry !== undefined && task.waitNotice
       ? <span className="board-card-live" role="status">{task.waitNotice}</span> : undefined
   const activeBuild = working && !connectionWait
   const running = task.status === 'In progress' && activeBuild
-  const accessCheckAt = owner?.offline === false && owner.permissionEnded === undefined
+  const model = taskModelLabel(agent, activeBuild ? task.observedRuntime : undefined)
+  const ownerOnline = ownerLink === undefined ? owner?.offline === false : ownerLink.state === 'online'
+  const accessCheckAt = ownerOnline && permissionEnded === undefined
     && buildWait?.ownerNode === task.ownerNode && buildWait?.notice === task.waitNotice
     ? buildWait?.accessCheckRetryAt : undefined
   const nextAccessCheck = accessCheckAt === undefined ? undefined : new Date(accessCheckAt)

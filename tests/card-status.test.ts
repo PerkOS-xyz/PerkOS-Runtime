@@ -12,7 +12,7 @@ it('offers a repair only while the project has tries left today', () => {
   expect(noticeLine(notice, true, undefined, undefined, 3)).toBe('The reviewer timed out. Sparky tries again by itself.')
   expect(noticeLine(notice, true, undefined, undefined, 20)).toBe('The reviewer timed out. Needs you: review it yourself or send it back.')
 })
-import type { Project, Task } from '../src/shared/contract'
+import type { NodeView, Project, Task } from '../src/shared/contract'
 
 it.each([false, true])('marks a closed task in the existing Review column (compact: %s)', async compact => {
   const project = { id: 'p', name: 'Runtime', review: 'person' } as Project
@@ -43,6 +43,78 @@ it.each([false, true])('marks a closed task in the existing Review column (compa
     act(() => root.unmount())
     host.remove()
     localStorage.removeItem(key)
+    vi.unstubAllGlobals()
+  }
+})
+
+it.each([false, true])('keeps the last build from looking live when its owner loses access (compact: %s)', async compact => {
+  const project = { id: 'p', name: 'Runtime', review: 'person' } as Project
+  const active = { id: 'active', projectId: 'p', name: 'Remote build', status: 'In progress', dispatchState: 'working',
+    ownerNode: 'owner', ownerName: 'Build Mac', agentName: 'Builder', priority: 'Medium', createdAt: 1, updatedAt: 1 } as Task
+  const local = { ...active, id: 'local', name: 'Local build', ownerNode: 'here', ownerName: undefined }
+  const owner: NodeView = {
+    id: 'owner', name: 'Build Mac', url: 'https://127.0.0.1:3171', linkedAt: 1, state: 'online', queued: [],
+  }
+  const localCrew = { nodeId: 'here', name: 'Here', short: 'Here', local: true, offline: false, agents: [] }
+  const ownerCrew = { nodeId: owner.id, name: owner.name, short: owner.name, local: false, offline: false, agents: [] }
+  const key = 'perkos.projectBoard.compact.p'
+  if (compact) localStorage.setItem(key, 'true')
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.stubGlobal('ResizeObserver', class { observe() {} disconnect() {} })
+  const fonts = Object.getOwnPropertyDescriptor(document, 'fonts')
+  Object.defineProperty(document, 'fonts', { configurable: true, value: { ready: Promise.resolve() } })
+  const canvas = vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null)
+  vi.stubGlobal('perkos', { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} })
+  const host = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(host)
+  const render = (nodes: NodeView[], crews = [localCrew, ownerCrew]) => act(async () => root.render(createElement(ProjectBoard, {
+    project, tasks: [active, local], crews, linkedNodes: nodes, localId: 'here', agents: [], work: [], onEdit: () => {},
+  })))
+  const card = (name: string) => [...host.querySelectorAll('.board-card')]
+    .find(element => element.querySelector('.board-card-name')?.textContent?.includes(name))!
+  const remote = () => card('Remote build')
+  const dot = (element: Element) => element.querySelector('.board-working-dot')
+  const pill = () => remote().querySelector('.board-state-pill')?.textContent
+
+  try {
+    await render([])
+    expect(dot(remote())).not.toBeNull()
+    await render([], [localCrew, { ...ownerCrew, offline: true }])
+    expect(dot(remote())).toBeNull()
+    expect(remote().textContent).toContain('Waiting for Build Mac to come online.')
+
+    await render([owner, { ...owner, id: 'other', state: 'offline', permissionEnded: 2 }])
+    expect(dot(remote())).not.toBeNull()
+    expect(dot(card('Local build'))).not.toBeNull()
+
+    const expired = { ...owner, permissionEnded: 2 }
+    // The sharing reset removes the owner's project overview. The replicated task stays in the local Desk.
+    await render([expired], [localCrew])
+    expect(dot(remote())).toBeNull()
+    expect(remote().textContent).toContain('This link’s permission ended.')
+    if (!compact) expect(pill()).toBe('Link permission ended')
+
+    await render([expired])
+    expect(dot(remote())).toBeNull()
+    expect(remote().textContent).toContain('This link’s permission ended.')
+
+    await render([{ ...expired, state: 'offline', lastSeenAt: 3 }], [localCrew])
+    expect(dot(remote())).toBeNull()
+    expect(remote().textContent).toContain('Waiting for Build Mac to come online.')
+    expect(remote().querySelector('time')?.dateTime).toBe(new Date(3).toISOString())
+    if (!compact) expect(pill()).toBe('Computer offline')
+    expect(dot(card('Local build'))).not.toBeNull()
+
+    await render([owner])
+    expect(dot(remote())).not.toBeNull()
+    if (!compact) expect(pill()).toBe('Working')
+  } finally {
+    act(() => root.unmount())
+    host.remove()
+    localStorage.removeItem(key)
+    if (fonts === undefined) Reflect.deleteProperty(document, 'fonts')
+    else Object.defineProperty(document, 'fonts', fonts)
+    canvas.mockRestore()
     vi.unstubAllGlobals()
   }
 })

@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import type { Project, Task, WorkState } from '../../../shared/contract'
+import type { NodeView, Project, Task, WorkState } from '../../../shared/contract'
 import { needsYou } from '../../../shared/needs-you'
 import { REVIEW_AGAIN } from '../../../shared/review-exits'
 import { pullNumber } from '../../../shared/proof'
@@ -14,13 +14,24 @@ const pillLabels = {
   reviewing: 'Reviewing', merging: 'Merging', attention: 'Needs you', stopped: 'Stopped',
 } as const
 
-export function buildComputerOffline(task: Pick<Task, 'status' | 'dispatchState'>, crew: Crew | undefined): boolean {
-  return crew?.offline === true && task.status !== 'Done' && (task.dispatchState === 'working' || task.dispatchState === 'queued'
-    || task.status === 'In progress' && task.dispatchState !== 'failed' && task.dispatchState !== 'held')
+export type BoardOwnerLink = Pick<NodeView, 'id' | 'name' | 'state' | 'permissionEnded' | 'lastSeenAt'>
+
+export function buildConnectionWait(task: Pick<Task, 'status' | 'dispatchState'>, crew: Crew | undefined,
+  link: BoardOwnerLink | undefined): 'offline' | 'permission-ended' | undefined {
+  if (crew?.local === true || task.status === 'Done'
+    || (task.dispatchState !== 'working' && task.dispatchState !== 'queued'
+      && (task.status !== 'In progress' || task.dispatchState === 'failed' || task.dispatchState === 'held'))) return
+  if (link !== undefined) {
+    if (link.state === 'offline') return 'offline'
+    if (link.permissionEnded !== undefined) return 'permission-ended'
+  } else {
+    if (crew?.offline === true) return 'offline'
+    if (crew?.permissionEnded !== undefined) return 'permission-ended'
+  }
 }
 
 /** Shared state vocabulary for cards and column counts. */
-export function compactTaskState(project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger'>, task: Task, crews: Crew[], run?: Pick<WorkState, 'state'>, blockers: Pick<Task, 'code' | 'name'>[] = [], attention?: boolean, today?: number): { kind: keyof typeof pillLabels; label: string } {
+export function compactTaskState(project: Pick<Project, 'id' | 'review' | 'selfRepair' | 'merger'>, task: Task, crews: Crew[], run?: Pick<WorkState, 'state'>, blockers: Pick<Task, 'code' | 'name'>[] = [], attention?: boolean, today?: number, ownerLink?: BoardOwnerLink): { kind: keyof typeof pillLabels; label: string } {
   const pr = task.pr ?? task.mergeRequest?.pr
   if (task.status === 'Done') {
     const merged = pr && !task.reviewClosed && task.completion?.kind !== 'closed-without-merge'
@@ -35,7 +46,10 @@ export function compactTaskState(project: Pick<Project, 'id' | 'review' | 'selfR
   if (ownerMerge !== undefined) return { kind: 'merging', label: ownerMerge }
   const merge = task.mergeRequest?.state
   const owner = crewOf(crews, task)
-  if (buildComputerOffline(task, owner)) return { kind: 'waiting', label: 'Computer offline' }
+  const connection = buildConnectionWait(task, owner, ownerLink)
+  if (connection !== undefined) {
+    return { kind: 'waiting', label: connection === 'offline' ? 'Computer offline' : 'Link permission ended' }
+  }
   if (run === undefined && task.connectionRetry?.at != null) return { kind: 'queued', label: 'queued' }
   if (run || task.dispatchState === 'working' || task.dispatchState === 'queued') {
     const queued = (run?.state ?? task.dispatchState) === 'queued'
