@@ -1585,6 +1585,13 @@ export interface LocalInferenceReceiptExport {
   sha256: string
 }
 
+export interface LinkedInferenceDeskView {
+  enabled: boolean
+  seats: Array<{ id: string; name: string; agentName: string }>
+  providers: Array<{ id: string; name: string }>
+  reservation?: { nodeId: string; seatId: string; model: string; expiresAt: number; requestsLeft: number; contextWindow: number; releasePending?: true }
+}
+
 export interface LocalInferenceApi {
   status(): Promise<LocalInferenceConnection | null>
   start(): Promise<LocalInferenceConnection>
@@ -1595,6 +1602,10 @@ export interface LocalInferenceApi {
   exportReservationUsage(sha256: string): Promise<boolean>
   reserve(): Promise<LocalInferenceReservedConnection>
   revokeReservation(id: string): Promise<boolean>
+  linkedDesk(projectId: string): Promise<LinkedInferenceDeskView>
+  requestLinkedDesk(projectId: string, seatId: string, nodeId: string): Promise<LinkedInferenceDeskView>
+  checkLinkedDesk(projectId: string): Promise<LinkedInferenceDeskView>
+  releaseLinkedDesk(projectId: string): Promise<LinkedInferenceDeskView>
 }
 
 export interface RuntimeStatus {
