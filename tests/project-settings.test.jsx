@@ -53,14 +53,14 @@ it('starts and follows Kernel runs through the project Workspace panel', async (
   expect(follow).toHaveBeenCalledExactlyOnceWith('p', 'from-other-client')
 })
 
-it('shows the proposed Cloud metadata and confirms its exact revision from Workspace', async () => {
+it('records a Cloud transfer intent from Workspace and displays the recovered local receipt', async () => {
   const metadata = { intent: 'transfer-project', source: { organizationId: 'local', projectId: 'p' },
     scope: { organizationId: 'cloud', projectId: 'destination' }, authority: { authorityId: 'cloud-authority', authorityEpoch: 1 } }
   const view = vi.fn().mockResolvedValue({ available: true, cloudTransferPreview: true, admissions: [], runs: [] })
-  const previewCloudTransfer = vi.fn().mockResolvedValue({
-    metadata, account: { wallet: 'synthetic-wallet', chain: 'solana' }, projectName: 'Support', key: 'intent-key', revision: 'current',
-  })
-  const confirmCloudTransferPreview = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+  const preview = { metadata, account: { wallet: 'synthetic-wallet', chain: 'solana' }, projectName: 'Support', key: 'intent-key', revision: 'current' }
+  const receipt = { intentKey: preview.key, state: 'recorded-locally', recordedAt: '2026-12-10T12:00:00.000Z' }
+  const previewCloudTransfer = vi.fn().mockResolvedValueOnce(preview).mockResolvedValue({ ...preview, receipt })
+  const confirmCloudTransferPreview = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(receipt)
   window.perkos.kernelExecution = { view, previewCloudTransfer, confirmCloudTransferPreview }
   await render()
   expect(confirmCloudTransferPreview).not.toHaveBeenCalled()
@@ -68,11 +68,14 @@ it('shows the proposed Cloud metadata and confirms its exact revision from Works
   expect(previewCloudTransfer).toHaveBeenCalledExactlyOnceWith('p')
   expect(JSON.parse(container.querySelector('[aria-label="Proposed Cloud transfer metadata"]').textContent)).toEqual(metadata)
   expect(container.textContent).toContain('Support · solana · synthetic-wallet')
-  await click('Confirm preview')
-  expect(container.textContent).not.toContain('Preview confirmed on this computer.')
-  await click('Confirm preview')
+  await click('Record transfer intent')
+  expect(container.textContent).not.toContain('Transfer intent recorded locally')
+  await click('Record transfer intent')
   expect(confirmCloudTransferPreview.mock.calls).toEqual([['p', 'current'], ['p', 'current']])
-  expect(container.textContent).toContain('Preview confirmed on this computer.')
+  expect(container.querySelector('[role="status"]').textContent).toContain('Transfer intent recorded locally')
+  await click('Refresh Cloud preview')
+  expect(container.querySelector('time').dateTime).toBe(receipt.recordedAt)
+  expect(buttons('Record transfer intent')).toHaveLength(0)
 })
 
 it('discloses file and note access under the Full access selection', async () => {

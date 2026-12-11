@@ -80,14 +80,14 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     })).response === 1,
     confirmCloudTransferPreview: async preview => (await dialog.showMessageBox(dialogWindow(), {
       type: 'question',
-      message: 'Confirm this Cloud transfer preview?',
+      message: 'Record this Cloud transfer intent locally?',
       detail: [
         JSON.stringify(preview.projectName) + ' · ' + preview.account.chain + ' · ' + preview.account.wallet,
         JSON.stringify(preview.metadata, null, 2),
         'Intent key ' + preview.key,
-        'This confirms the preview on this computer only.',
+        'This saves a local receipt. Cloud transfer requires a separate flow.',
       ].join('\n\n'),
-      buttons: ['Cancel', 'Confirm preview'], defaultId: 0, cancelId: 0,
+      buttons: ['Cancel', 'Record intent'], defaultId: 0, cancelId: 0,
     })).response === 1,
     confirmPrivateKnowledge: async warning => (await dialog.showMessageBox(dialogWindow(), {
       type: 'warning', detail: warning,

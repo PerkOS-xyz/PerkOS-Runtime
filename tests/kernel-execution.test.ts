@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
-import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { request } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -60,20 +60,22 @@ it('does not offer admission without a local operator binding', async () => {
   }
 })
 
-it('previews and confirms only the current local account, open project and selected Cloud scope', async () => {
+it('records an explicit local Cloud intent and revalidates its scope and authority on retry after restart', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-cloud-preview-'))
-  const ctx = await boot(dir)
+  let ctx = await boot(dir)
   const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
   const confirm = vi.fn(async (_preview: KernelCloudTransferPreview) => true)
-  const desktop = createApi(ctx, { ...host, local: true, confirmCloudTransferPreview: confirm })
-  const agent = createApi(ctx, { ...host, local: false, scope: 'coordinate', mcp: true, confirmCloudTransferPreview: confirm })
-  try {
-    const { certificate } = disposableCertificate(dir)
-    const signedIn: AccountView = { chain: 'evm', wallet: '0xA123', signedInAt: 1 }
-    let account: AccountView | undefined = signedIn
+  let desktop = createApi(ctx, { ...host, local: true, confirmCloudTransferPreview: confirm })
+  const signedIn: AccountView = { chain: 'evm', wallet: '0xA123', signedInAt: 1 }
+  let account: AccountView | undefined = signedIn
+  async function configureAccountAndPrivacy() {
     ctx.provide('account')
     ctx.set('account', { get: () => account } as unknown as Account)
     await ctx.plugin(Knowledge, { dir: join(dir, 'knowledge') })
+  }
+  try {
+    const { certificate } = disposableCertificate(dir)
+    await configureAccountAndPrivacy()
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Local project name', goal: 'Project goal remains local' })
     const other = ctx.projects.create({ orgId: project.orgId, name: 'Other project' })
     const saved = {
@@ -106,18 +108,21 @@ it('previews and confirms only the current local account, open project and selec
       revision: expect.stringMatching(/^[a-f0-9]{64}$/),
     })
     const { scope, authority } = saved.cloudTransferPreview
-    expect(() => agent.handlers['kernelExecution.previewCloudTransfer']!(project.id)).toThrow()
-    expect(() => agent.handlers['kernelExecution.confirmCloudTransferPreview']!(project.id, first.revision)).toThrow()
+    const receiptDir = join(dir, 'kernel-cloud-transfer-intents')
+    const agent = createApi(ctx, { ...host, local: false, scope: 'coordinate', mcp: true, confirmCloudTransferPreview: confirm })
+    try {
+      expect(() => agent.handlers['kernelExecution.previewCloudTransfer']!(project.id)).toThrow()
+      expect(() => agent.handlers['kernelExecution.confirmCloudTransferPreview']!(project.id, first.revision)).toThrow()
+    } finally { agent.dispose() }
     expect(() => ctx.kernelExecution.previewCloudTransfer(other.id)).toThrow('local Kernel binding')
     expect(confirm).not.toHaveBeenCalled()
 
     writeJson(bindingFile, { ...saved, token: 'rotated-token' })
     expect(preview()).toEqual(first)
     confirm.mockResolvedValueOnce(false)
-    expect(await approve(first.revision)).toBe(false)
-    expect(await approve(first.revision)).toBe(true)
+    expect(await approve(first.revision)).toBeNull()
     expect(confirm).toHaveBeenLastCalledWith(first)
-    expect(existsSync(join(dir, 'kernel-executions'))).toBe(false)
+    expect(existsSync(receiptDir)).toBe(false)
 
     account = { ...signedIn, wallet: '0xOTHER' }
     expect(() => preview()).toThrow('Sign in')
@@ -150,12 +155,64 @@ it('previews and confirms only the current local account, open project and selec
     expect(() => preview()).toThrow('Open project scope')
     saveKnowledgePrivacy(dir, business, 'trusted')
     expect(() => preview()).toThrow('Open project scope')
+    saveKnowledgePrivacy(dir, business, 'open')
+    expect(existsSync(receiptDir)).toBe(false)
+
+    confirm.mockClear()
+    let accept!: (value: boolean) => void
+    confirm.mockImplementationOnce(() => new Promise(resolve => { accept = resolve }))
+    const pending = approve(first.revision)
+    const duplicate = approve(first.revision)
+    expect(existsSync(receiptDir)).toBe(false)
+    accept(true)
+    const receipt = await pending
+    expect(receipt).toEqual({ intentKey: first.key, state: 'recorded-locally', recordedAt: expect.any(String) })
+    expect(await duplicate).toEqual(receipt)
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(first)
+    const receiptFile = join(receiptDir, first.key + '.json')
+    expect(readdirSync(receiptDir)).toEqual([first.key + '.json'])
+    expect(JSON.parse(readFileSync(receiptFile, 'utf8'))).toEqual(receipt)
+    expect(statSync(receiptFile).mode & 0o777).toBe(0o600)
+    expect(existsSync(join(dir, 'kernel-executions'))).toBe(false)
+
+    desktop.dispose()
+    await ctx.fiber.dispose()
+    ctx = await boot(dir)
+    await configureAccountAndPrivacy()
+    await ctx.plugin(KernelExecution, { dataDir: dir })
+    desktop = createApi(ctx, { ...host, local: true, confirmCloudTransferPreview: confirm })
+    confirm.mockClear()
+    expect(preview()).toEqual({ ...first, receipt })
+    expect(await approve(first.revision)).toEqual(receipt)
+    await expect(desktop.handlers['kernelExecution.confirmCloudTransferPreview']!(other.id, first.revision))
+      .rejects.toThrow('local Kernel binding')
+    account = { ...signedIn, signedInAt: 2 }
+    await expect(approve(first.revision)).rejects.toThrow('preview changed')
+    expect(await approve(preview().revision)).toEqual(receipt)
+    account = signedIn
+    expect(confirm).not.toHaveBeenCalled()
+
+    writeJson(bindingFile, { ...saved, authority: { ...saved.authority, authorityEpoch: 2 } })
+    expect(preview().receipt).toBeUndefined()
+    await expect(approve(first.revision)).rejects.toThrow('preview changed')
+    writeJson(bindingFile, { ...saved, cloudTransferPreview: { ...saved.cloudTransferPreview, authority: { ...authority, authorityEpoch: 4 } } })
+    expect(preview().receipt).toBeUndefined()
+    await expect(approve(first.revision)).rejects.toThrow('preview changed')
+    writeJson(bindingFile, { ...saved, cloudTransferPreview: { ...saved.cloudTransferPreview, scope: { ...scope, projectId: 'new_destination' } } })
+    expect(preview().receipt).toBeUndefined()
+    await expect(approve(first.revision)).rejects.toThrow('preview changed')
+    writeJson(bindingFile, saved)
+    account = { ...signedIn, wallet: '0xOTHER' }
+    await expect(approve(first.revision)).rejects.toThrow('Sign in')
+    account = signedIn
+    saveKnowledgePrivacy(dir, business, 'private')
+    await expect(approve(first.revision)).rejects.toThrow('Open project scope')
     writeFileSync(join(dir, KNOWLEDGE_PRIVACY_FILE), 'broken settings')
     expect(() => preview()).toThrow('privacy settings are invalid')
-    expect(existsSync(join(dir, 'kernel-executions'))).toBe(false)
+    expect(confirm).not.toHaveBeenCalled()
+    expect(JSON.parse(readFileSync(receiptFile, 'utf8'))).toEqual(receipt)
   } finally {
     desktop.dispose()
-    agent.dispose()
     await ctx.fiber.dispose()
     rmSync(dir, { recursive: true, force: true })
   }
