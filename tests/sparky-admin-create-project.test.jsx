@@ -66,8 +66,11 @@ it('shows the checked project and creates it once after an explicit click', asyn
   window.perkos.desks.create.mockImplementation(() => new Promise(resolve => { finishCreate = resolve }))
   await act(async () => root.render(home(historyFor(), { onOpenProject: openProject, onStartDesk: startDesk })))
 
-  expect([...card().querySelectorAll('li')].map(row => row.textContent)).toEqual([
-    'Desk: Development', 'Business: Cafe', 'Project: Booking site', 'Goal: Take bookings.',
+  const [recommendation, ...details] = card().querySelectorAll('li')
+  expect(recommendation.textContent).toContain('Desk: Development')
+  expect(recommendation.textContent).toContain(desk.description)
+  expect(details.map(row => row.textContent)).toEqual([
+    'Business: Cafe', 'Project: Booking site', 'Goal: Take bookings.',
     `Folder: ${folder}`, 'Repository: example/cafe-site', 'Builder: River', 'Reviewer: Ash', 'Second builder: Scout',
   ])
   expect(buttons()).toEqual(['Create', 'Open in wizard'])

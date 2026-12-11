@@ -2,6 +2,7 @@ export type WorkloadCharts = Awaited<ReturnType<typeof import('../coordinator/wo
 
 const markers = ['WORKLOAD:', 'BUILDERS:', 'BUILDERS WITH WORKLOAD:']
 
+export const builderModelQuestion = /(?=.*\b(?:models?|modelos?|memory|memoria)\b)(?=.*\b(?:builders?|builds?|agents?|nodes?|agentes?|nodos?)\b).*\b(?:available|ready|fit|can|why|alternatives?|disponibles?|listos?|pueden?|alternativas?)\b/i
 export const builderQuestion = /\b(?:(?:which|what) (?:\w+ ){0,3}(?:builders?|agents?) (?:are |is )?(?:free|available|idle)|who (?:can (?:take|pick up|handle)|is free to (?:take|build))|(?:are there|do we have) any (?:free|available|idle) (?:builders?|agents?))\b/i
 export const dashboardRequested = /\b(?:dashboard|charts?)\b/i
 
