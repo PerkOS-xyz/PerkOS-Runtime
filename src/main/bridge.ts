@@ -23,6 +23,7 @@ import { agentLaunch } from './agent-launch'
 import { agentPreviewBrowsers, ArtifactPreview } from './artifact-preview'
 import { LocalInference } from './local-inference'
 import { inferenceReceiptExport } from './inference-receipt'
+import { LinkedInferenceClient } from './core/linked-inference-client'
 
 async function writePrivateExport(path: string, contents: string | AsyncIterable<string>): Promise<void> {
   const file = await open(path, constants.O_WRONLY | constants.O_CREAT, 0o600)
@@ -60,6 +61,34 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     return { model, route: () => runtime.route!(model),
       reservationRoute: runtime.reservationRoute === undefined ? undefined : () => runtime.reservationRoute!(model) }
   }, inferenceReceipt, error => ctx.get('log')?.error('io.step', 'Could not save local inference usage', error, { expected: true }))
+  const linkedInference = new LinkedInferenceClient(ctx)
+  const stopLinkedProvider = remote?.configureLinkedInference(inference, async (peer, binding, offer, signal) => {
+    signal.throwIfAborted()
+    const owner = windows?.all().find(candidate => candidate.isFocused()) ?? windows?.all()[0] ?? window
+    if (owner.isDestroyed()) return false
+    const { response } = await dialog.showMessageBox(owner, {
+      type: 'question',
+      message: 'Reserve this model for a linked Desk?',
+      detail: [
+        `Computer ${peer.name} · ${peer.fingerprint}`,
+        `Model ${JSON.stringify(offer.model)}`,
+        `Desk ${binding.projectId} · Build seat ${binding.seatId} · Agent ${binding.agentId}`,
+        `${offer.requestsLeft} requests, up to ${offer.maxOutputTokens} output tokens per request.`,
+        `Ends by ${new Date(offer.expiresAt).toLocaleTimeString()}.`,
+      ].join('\n'),
+      buttons: ['Cancel', 'Reserve capacity'], defaultId: 0, cancelId: 0, signal,
+    })
+    return response === 1 && !signal.aborted && !owner.isDestroyed()
+  })
+  const refreshLinkedInference = () => linkedInference.revalidate()
+  const stopLinkedWatch = [
+    ctx.on('projects/changed', refreshLinkedInference), ctx.on('bots/changed', refreshLinkedInference),
+    ctx.on('nodes/changed', refreshLinkedInference),
+  ]
+  const linkedDeskId = (value: unknown): string => {
+    if (typeof value !== 'string' || !value || value.length > 128) throw new Error('Choose a Desk.')
+    return value
+  }
   const currentInferenceReceipt = () => {
     const usage = inference.reservationUsage()
     return usage === null ? null : inferenceReceiptExport(usage)
@@ -234,6 +263,13 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       if (typeof id !== 'string') throw new Error('Choose a reservation.')
       return inference.revokeReservation(id)
     },
+    'inference.linkedDesk': id => linkedInference.view(linkedDeskId(id)),
+    'inference.requestLinkedDesk': (id, seat, node) => {
+      if (typeof seat !== 'string' || typeof node !== 'string') throw new Error('Choose a builder seat and a linked computer.')
+      return linkedInference.request(linkedDeskId(id), seat, node)
+    },
+    'inference.checkLinkedDesk': id => linkedInference.check(linkedDeskId(id)),
+    'inference.releaseLinkedDesk': id => linkedInference.release(linkedDeskId(id)),
     'inference.test': protocol => {
       if (protocol !== 'chat' && protocol !== 'responses' && protocol !== 'messages') throw new Error('Choose a client API.')
       return inference.test(protocol)
@@ -317,6 +353,9 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   return () => {
     preview?.close()
     browsers.dispose()
+    for (const stopWatch of stopLinkedWatch) stopWatch()
+    linkedInference.dispose()
+    stopLinkedProvider?.()
     inference.stop()
     if (engine?.projectBrowser === browsers.create) engine.projectBrowser = undefined
     load?.dispose()

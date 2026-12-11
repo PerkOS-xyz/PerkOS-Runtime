@@ -47,7 +47,7 @@ function makeWindow() {
   const state = { visible: true, minimized: false }
   const sender = { send: vi.fn(), mainFrame: {}, isDestroyed: () => false }
   const window = Object.assign(new EventEmitter(), { webContents: sender, isDestroyed: () => false,
-    isVisible: () => state.visible, isMinimized: () => state.minimized })
+    isFocused: () => false, isVisible: () => state.visible, isMinimized: () => state.minimized })
   return { window: window as unknown as BrowserWindow, event: { sender, senderFrame: sender.mainFrame }, state }
 }
 
@@ -540,7 +540,7 @@ it('creates a Desk handoff follow-up only from a registered desktop main frame',
 it('allows only a registered desktop main frame to read and export lending audit data', async () => {
   const trail = { receiptHashes: ['test-hash'] }
   const auditTrail = vi.fn(() => trail)
-  const { second } = setup(true, { lending: { auditTrail } } as unknown as RemoteAccess)
+  const { second } = setup(true, { lending: { auditTrail }, configureLinkedInference: () => () => {} } as unknown as RemoteAccess)
   const read = handlers.get('perkos:remote.lendingAudit')!
   const exportAudit = handlers.get('perkos:remote.exportLendingAudit')!
   await expect(read(makeWindow().event, 'grant')).rejects.toThrow(NOT_FROM_A_DEVICE)
@@ -550,6 +550,30 @@ it('allows only a registered desktop main frame to read and export lending audit
   await expect(read(second.event, 'grant')).resolves.toEqual(trail)
   await expect(exportAudit(second.event, 'grant')).resolves.toBe(false)
   expect(save).toHaveBeenCalledWith(second.window, expect.objectContaining({ title: 'Export audit trail' }))
+})
+
+it('asks for an exact linked inference reservation in a registered desktop', async () => {
+  const configure = vi.fn<RemoteAccess['configureLinkedInference']>(() => () => {})
+  const { first, second } = setup(true, { configureLinkedInference: configure } as unknown as RemoteAccess)
+  const request = handlers.get('perkos:inference.requestLinkedDesk')!
+  await expect(request(makeWindow().event, 'desk', 'builder', 'peer')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(request({ ...second.event, senderFrame: {} }, 'desk', 'builder', 'peer')).rejects.toThrow(NOT_FROM_A_DEVICE)
+
+  const confirm = configure.mock.calls[0]![1]
+  const peer = { id: 'peer', name: 'Linked Mac', fingerprint: 'ABCD' }
+  const binding = { projectId: 'desk', seatId: 'builder', agentId: 'agent', revision: 'a'.repeat(64) }
+  const offer = { model: 'local-model', expiresAt: Date.now() + 60_000, requestsLeft: 8, maxBodyBytes: 32768, maxOutputTokens: 512 }
+  const controller = new AbortController()
+  message.mockResolvedValueOnce({ response: 1 })
+  await expect(confirm(peer, binding, offer, controller.signal)).resolves.toBe(true)
+  expect(message).toHaveBeenCalledExactlyOnceWith(first.window, expect.objectContaining({
+    message: 'Reserve this model for a linked Desk?',
+    detail: expect.stringContaining('Desk desk · Build seat builder · Agent agent'),
+    defaultId: 0, cancelId: 0, signal: controller.signal,
+  }))
+  controller.abort()
+  await expect(confirm(peer, binding, offer, controller.signal)).rejects.toThrow('aborted')
+  expect(message).toHaveBeenCalledOnce()
 })
 
 it('previews and applies Desk updates only from a registered desktop main frame', async () => {

@@ -36,6 +36,10 @@ contextBridge.exposeInMainWorld('runtimeInference', {
   exportReservationUsage: sha256 => call('inference.exportReservationUsage', sha256),
   reserve: () => call('inference.reserve'),
   revokeReservation: id => call('inference.revokeReservation', id),
+  linkedDesk: id => call('inference.linkedDesk', id),
+  requestLinkedDesk: (id, seat, node) => call('inference.requestLinkedDesk', id, seat, node),
+  checkLinkedDesk: id => call('inference.checkLinkedDesk', id),
+  releaseLinkedDesk: id => call('inference.releaseLinkedDesk', id),
 } satisfies LocalInferenceApi)
 
 contextBridge.exposeInMainWorld('runtimeThemeCatalogue', {
