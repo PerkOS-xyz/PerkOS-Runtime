@@ -58,6 +58,10 @@ export function KernelProject({ projectId }: { projectId: string }) {
         {item.problem === 'connection' && ' · Reconnecting'}</li>)}
     </ul>}
     <button type="button" className="ghost" disabled={busy} onClick={() => run(async () => {})}>Refresh Kernel status</button>
+    {view.cloudTransferPreview && window.runtimeLifecycle && <button type="button" className="ghost" disabled={busy}
+      onClick={() => run(async () => {
+        if (await kernel.provisionCloudReservationKey(projectId)) setMessage('Cloud reservation key saved. Restart Runtime to load it.')
+      })}>Install Cloud reservation key</button>}
     {message && <p role="status">{message}</p>}
     {view.cloudTransferPreview && <CloudTransferPreview key={projectId} projectId={projectId}
       reservationAvailable={view.cloudTransferReservation === true} />}

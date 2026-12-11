@@ -1,10 +1,11 @@
-import { createPrivateKey, X509Certificate } from 'node:crypto'
+import { createHash, createPrivateKey, X509Certificate } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, open } from 'node:fs/promises'
 import { join } from 'node:path'
+import { isDeepStrictEqual } from 'node:util'
 import type { KernelProjectTarget } from '../../shared/kernel-execution'
 import { field } from './json'
-import { matchesLocalCloudReservation } from './kernel-execution'
+import { localCloudReservationBinding } from './kernel-execution'
 import type { Secrets } from './secrets'
 
 const maxBytes = 32 * 1024
@@ -39,15 +40,12 @@ function certificates(value: unknown): X509Certificate[] {
   return blocks.map(block => new X509Certificate(block))
 }
 
-/** Read only the operator's bounded, public enrollment record. No credentials travel at startup. */
-export async function readCloudReservationEnrollment(dataDir: string, secrets: Secrets, browserOrigin: string) {
-  const file = join(dataDir, 'kernel-cloud-reservation.json')
+async function readLocalFile(file: string) {
   const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: unknown) => {
     if (field(error, 'code') === 'ENOENT') return undefined
     throw error
   })
   if (!handle) return
-  let value: unknown
   try {
     const info = await handle.stat()
     const named = await lstat(file)
@@ -60,10 +58,16 @@ export async function readCloudReservationEnrollment(dataDir: string, secrets: S
       size += bytesRead
     }
     if (size !== info.size) throw invalid()
-    value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, size)))
+    return bytes.subarray(0, size)
   } finally {
     await handle.close()
   }
+}
+
+async function readCloudProfile(dataDir: string, browserOrigin: string, project?: { id: string; orgId: string }) {
+  const bytes = await readLocalFile(join(dataDir, 'kernel-cloud-reservation.json'))
+  if (!bytes) return
+  const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
   if (!fields(value, 'bindingId', 'accountId', 'principalId', 'deviceId', 'deviceEpoch', 'sourceOrigin', 'destinationOrigin',
     'source', 'destination', 'issuer', 'destinationCertificate')) throw invalid()
   const { bindingId, accountId, principalId, deviceId, deviceEpoch, sourceOrigin, destinationOrigin, issuer } = value
@@ -72,16 +76,60 @@ export async function readCloudReservationEnrollment(dataDir: string, secrets: S
     || !fields(issuer, 'origin', 'ca', 'certificate') || !origin(issuer.origin)) throw invalid()
   const enrollment = { bindingId, accountId, principalId, sourceOrigin, destinationOrigin,
     source: target(value.source), destination: target(value.destination) }
-  if (!matchesLocalCloudReservation(dataDir, enrollment)) throw invalid()
+  const binding = localCloudReservationBinding(dataDir, enrollment, project)
+  if (sourceOrigin === destinationOrigin || !isDeepStrictEqual(enrollment.source.scope, enrollment.destination.scope)
+    || isDeepStrictEqual(enrollment.source, enrollment.destination) || !binding) throw invalid()
   const ca = certificates(issuer.ca)
   const client = certificates(issuer.certificate)
   const destination = certificates(value.destinationCertificate)
-  if (destination.length !== 1 || secrets.storesKeyOnSameDisk() || !(await secrets.available())) throw invalid()
-  const key = await secrets.get(`kernel-cloud-reservation/${bindingId}/issuer-key`)
-  if (!key || !client[0]?.checkPrivateKey(createPrivateKey(key))) throw invalid()
+  if (destination.length !== 1) throw invalid()
   return {
+    revision: createHash('sha256').update(binding).update(bytes).digest('hex'),
+    ref: `kernel-cloud-reservation/${bindingId}/issuer-key`,
+    clientCertificate: client[0]!,
     destinationCertificate: destination[0]!.toString(),
-    issuer: { origin: issuer.origin, ca: ca.join('\n'), cert: client.join('\n'), key, enrollment },
+    issuer: { origin: issuer.origin, ca: ca.join('\n'), cert: client.join('\n'), enrollment },
     browserApproval: { browserOrigin, deviceId, deviceEpoch },
+  }
+}
+
+/** Read the operator's public record and retrieve the protected key without contacting the issuer. */
+export async function readCloudReservationEnrollment(dataDir: string, secrets: Secrets, browserOrigin: string) {
+  const profile = await readCloudProfile(dataDir, browserOrigin)
+  if (!profile) return
+  if (secrets.storesKeyOnSameDisk() || !(await secrets.available())) throw invalid()
+  const { ref, clientCertificate, issuer, browserApproval, destinationCertificate } = profile
+  const key = await secrets.get(ref)
+  if (!key || !clientCertificate.checkPrivateKey(createPrivateKey(key))) throw invalid()
+  return { destinationCertificate, issuer: { ...issuer, key }, browserApproval }
+}
+
+export async function provisionCloudReservationKey(dataDir: string, secrets: Secrets, browserOrigin: string,
+  project: { id: string; orgId: string }, dialogs: {
+    authorized(): boolean
+    pick(): Promise<string | undefined>
+    confirm(bindingId: string, issuerOrigin: string, replacing: boolean): Promise<boolean>
+  }): Promise<boolean> {
+  try {
+    if (!dialogs.authorized() || secrets.storesKeyOnSameDisk() || !(await secrets.available())) throw invalid()
+    const profile = await readCloudProfile(dataDir, browserOrigin, project)
+    if (!profile) throw invalid()
+    const current = () => readCloudProfile(dataDir, browserOrigin, project)
+    const selected = await dialogs.pick()
+    if (!selected) return false
+    if ((await current())?.revision !== profile.revision || !dialogs.authorized()) throw invalid()
+    const bytes = await readLocalFile(selected)
+    if (!bytes) throw invalid()
+    const pem = new TextDecoder('utf-8', { fatal: true }).decode(bytes).trim()
+    if (!/^-----BEGIN ((?:(?:EC|RSA) )?PRIVATE KEY)-----\r?\n[A-Za-z0-9+/=\r\n]+-----END \1-----$/.test(pem)) throw invalid()
+    const key = createPrivateKey(pem)
+    if (!profile.clientCertificate.checkPrivateKey(key)) throw invalid()
+    const replacing = secrets.has(profile.ref)
+    if (!await dialogs.confirm(profile.issuer.enrollment.bindingId, profile.issuer.origin, replacing)) return false
+    if ((await current())?.revision !== profile.revision || !dialogs.authorized() || replacing !== secrets.has(profile.ref)) throw invalid()
+    await secrets.set(profile.ref, pem)
+    return true
+  } catch { // The picker, parser or keychain error may include a path or credential.
+    throw new Error('Could not save the Cloud reservation key. Check the local enrollment, matching PEM and system keychain.')
   }
 }

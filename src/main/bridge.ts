@@ -12,6 +12,7 @@ import { agentClients, agentInvitationPrompt, type AgentClient, type AgentPermis
 import type { CoreEvent } from '../shared/contract'
 import { createApi, NOT_FROM_A_DEVICE, type Handler } from './api'
 import { nativeWindowVisible, type AppWindows } from './app-windows'
+import { provisionCloudReservationKey } from './core/kernel-cloud-profile'
 import { PRIVATE_EXIT_WARNING } from './core/knowledge-keys'
 import { countWindowEvent, timed } from './core/perf'
 import { forwardEvents } from './events'
@@ -71,6 +72,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   }
   const engine = ctx.get('engine')
   if (engine !== undefined) engine.projectBrowser = browsers.create
+  let provisioningCloudKey = false
   const api = createApi(ctx, {
     local: true,
     confirmUpdateRelease: async (release, computers) => (await dialog.showMessageBox(dialogWindow(), {
@@ -101,6 +103,32 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       ].join('\n\n'),
       buttons: ['Cancel', 'Reserve destination'], defaultId: 0, cancelId: 0,
     })).response === 1,
+    provisionCloudReservationKey: async projectId => {
+      if (provisioningCloudKey) return false
+      const project = ctx.projects.project(projectId)
+      if (!project) throw new Error('This project does not have a local Cloud enrollment.')
+      const scope = { id: project.id, orgId: project.orgId }
+      const owner = dialogWindow()
+      provisioningCloudKey = true
+      try {
+        return await provisionCloudReservationKey(ctx.db.dataDir, ctx.secrets, ctx.account.cloudBrowserOrigin(), scope, {
+          authorized: () => !owner.isDestroyed() && ctx.kernelExecution.view(projectId).cloudTransferPreview === true,
+          pick: async () => {
+            const result = await dialog.showOpenDialog(owner, {
+              title: 'Choose the Cloud reservation key', properties: ['openFile'],
+              filters: [{ name: 'Private key', extensions: ['pem', 'key'] }],
+            })
+            return result.canceled ? undefined : result.filePaths[0]
+          },
+          confirm: async (bindingId, origin, replacing) => (await dialog.showMessageBox(owner, {
+            type: 'warning',
+            message: replacing ? 'Replace this Cloud reservation key?' : 'Save this Cloud reservation key?',
+            detail: ['Enrollment ' + bindingId, 'Issuer ' + origin, 'Restart Runtime to load this key.'].join('\n'),
+            buttons: ['Cancel', replacing ? 'Replace key' : 'Save key'], defaultId: 0, cancelId: 0,
+          })).response === 1,
+        })
+      } finally { provisioningCloudKey = false }
+    },
     confirmPrivateKnowledge: async warning => (await dialog.showMessageBox(dialogWindow(), {
       type: 'warning', detail: warning,
       message: warning === PRIVATE_EXIT_WARNING ? 'Turn off Private for this knowledge scope?' : 'Make this knowledge scope Private?',
@@ -257,7 +285,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile', 'tasks.knowledgeEvidence', 'chats.knowledgeEvidence', 'desks.activationSummary', 'desks.updateFromFile',
     'projects.previewDeskExport', 'projects.saveDeskExport',
     'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow', 'tasks.linkReviewCriterionEvidence', 'tasks.commentOnReview',
-    'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer', 'kernelExecution.cancelCloudTransferApproval', 'windows.visible'])
+    'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer', 'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.provisionCloudReservationKey', 'windows.visible'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
       if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || protectedWindowCalls.has(name)) {

@@ -98,15 +98,18 @@ function profileAt(file: string): Profile | undefined {
     cloudTransferTarget: cloudTransferTargetFrom(record.cloudTransferPreview) }
 }
 
-export function matchesLocalCloudReservation(dataDir: string, enrollment: {
+export function localCloudReservationBinding(dataDir: string, enrollment: {
   accountId: string; principalId: string; sourceOrigin: string; source: KernelProjectTarget; destination: KernelProjectTarget
-}): boolean {
+}, project?: { id: string; orgId: string }): string | undefined {
   const profile = profileAt(join(dataDir, 'kernel-execution.json'))
   const destination = profile?.cloudTransferTarget
-  return !!profile && !!destination && destination.account.chain === 'evm' && destination.account.wallet === enrollment.accountId
+  if (profile && destination && destination.account.chain === 'evm' && destination.account.wallet === enrollment.accountId
+    && (project === undefined || (profile.runtimeProjectId === project.id && profile.runtimeOrgId === project.orgId))
     && profile.principalId === enrollment.principalId && profile.origin === enrollment.sourceOrigin
     && isDeepStrictEqual({ scope: profile.scope, authority: profile.authority }, enrollment.source)
-    && isDeepStrictEqual({ scope: destination.scope, authority: destination.authority }, enrollment.destination)
+    && isDeepStrictEqual({ scope: destination.scope, authority: destination.authority }, enrollment.destination)) {
+    return digest([profile])
+  }
 }
 
 function matchesTarget(value: unknown, profile: Profile): boolean {

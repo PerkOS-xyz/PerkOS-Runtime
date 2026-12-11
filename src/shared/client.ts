@@ -115,6 +115,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       confirmCloudTransferPreview: (id, revision) => call('kernelExecution.confirmCloudTransferPreview', id, revision),
       reserveCloudTransfer: (id, revision) => call('kernelExecution.reserveCloudTransfer', id, revision),
       cancelCloudTransferApproval: (id, revision) => call('kernelExecution.cancelCloudTransferApproval', id, revision),
+      provisionCloudReservationKey: id => call('kernelExecution.provisionCloudReservationKey', id),
     },
     projects: {
       exportAudit: id => call('projects.exportAudit', id),
