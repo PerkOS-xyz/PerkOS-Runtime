@@ -5,6 +5,7 @@ import { backtickedScopeFiles, explicitMissingFileReply, MOST_SCOPE_FILES, readM
 import { searchBuilderScope } from './scope-search'
 import { captureDeliveryFiles, pruneDeliveryCopies, readText } from './task-files'
 import { folderDeliveryApprovalRevision } from '../../shared/review'
+import { borrowedWorktreeTask } from './git'
 import { FOLDER_DELIVERY_HISTORY } from '../../shared/folder-delivery'
 import { setTimeout as delay } from 'node:timers/promises'
 import { BY_ITSELF } from '../../shared/initiator'
@@ -1242,6 +1243,15 @@ export class Work extends Service {
       // Silent: the root may disappear or become unreadable before it is listed.
       try { return localRoot(root) ? readdirSync(root, { withFileTypes: true }).filter(entry => entry.isDirectory()).map(entry => entry.name) : [] } catch { return [] }
     }))
+    const borrowed = new Map<string, Set<string>>()
+    for (const name of folders) {
+      const attempt = borrowedWorktreeTask(name)
+      if (attempt === undefined) continue
+      const branches = borrowed.get(attempt.taskId) ?? new Set<string>()
+      branches.add(attempt.branch)
+      borrowed.set(attempt.taskId, branches)
+      folders.delete(name)
+    }
     const scope = projectScope(project.id)
     const history = new Map<string, Set<string>>()
     if (whole && this.workFolder.available()) {
@@ -1255,11 +1265,11 @@ export class Work extends Service {
         history.set(entityId, branches)
       }
     }
-    for (const taskId of new Set([...folders, ...tasks.keys(), ...history.keys()])) {
+    for (const taskId of new Set([...folders, ...borrowed.keys(), ...tasks.keys(), ...history.keys()])) {
       if (!projectCurrent()) break
       if (basename(taskId) !== taskId || taskId === '.' || taskId === '..') continue
       const task = tasks.get(taskId)
-      if (task?.branch === undefined && !folders.has(taskId) && !history.has(taskId)) continue
+      if (task?.branch === undefined && !folders.has(taskId) && !borrowed.has(taskId) && !history.has(taskId)) continue
       const sameKind = (latest: Task | undefined): TidyTask | undefined => this.tidyTask(project, taskId, latest, now, noGrace, whole)
       const kind = sameKind(task)
       if (kind === undefined) continue
@@ -1270,7 +1280,9 @@ export class Work extends Service {
       const recorded = whole && !owned ? undefined : task?.worktree
       const savedCheckout = recorded === legacyAlias ? legacy : recorded
       if (!this.workFolder.available(savedCheckout)) continue
-      const paths = [fresh, legacy, ...previous]
+      const paths = [...new Set([fresh, legacy, ...previous,
+        ...[...(borrowed.get(taskId) ?? []), ...(task?.branch === undefined ? [] : [task.branch])].flatMap(branch =>
+          taskWorktreePaths(this.dataDir, project.id, taskId, this.workFolder, branch).slice(3))])]
       const present = paths.filter(path => this.workFolder.available(path) && localRoot(dirname(path)) && lstatSync(path, { throwIfNoEntry: false }))
       const checkout = present.find(path => path === savedCheckout) ?? present[0]
       if (checkout === undefined && (!checkBranches || (!task?.branch && !history.has(taskId)))) continue
@@ -1305,7 +1317,7 @@ export class Work extends Service {
           const reported = path === legacy && task?.worktree !== legacy ? legacyAlias : path
           const result = await removePublishedWorktree({ repoPath, worktreePath: path, mergedHead,
             current: () => current() && this.workFolder.available(path) && localRoot(dirname(path)),
-            expectedBranch: owned && path === checkout ? task.branch : undefined,
+            expectedBranch: borrowedWorktreeTask(basename(path))?.branch ?? (owned && path === checkout ? task.branch : undefined),
             pushRepo: task?.pushRepo ?? (typeof saved?.pushRepo === 'string' ? saved.pushRepo : undefined),
             kept: reason => kept(reported, reason), dryRun, measure: preview })
           if (!result) continue
@@ -7714,8 +7726,13 @@ export class Work extends Service {
     if ((await git(folder, ['check-ref-format', ref])).code !== 0) return
     const options = { repoPath: folder, dataDir: this.dataDir, workFolder: this.workFolder, projectId: task.projectId, taskId: task.id,
       shortId: task.id.slice(0, 8), branch, savedStart: task.diffStart }
-    const retained = taskWorktreePaths(this.dataDir, task.projectId, task.id, this.workFolder)
-      .find(path => this.workFolderReady(path) && existsSync(path))
+    const paths = taskWorktreePaths(this.dataDir, task.projectId, task.id, this.workFolder, branch)
+    let retained: string | undefined
+    for (const path of new Set([task.worktree, ...paths])) {
+      if (path === undefined || !paths.includes(path) || !this.workFolderReady(path) || !existsSync(path)) continue
+      const head = await gitFresh(path, ['symbolic-ref', '--quiet', 'HEAD'])
+      if (head.code === 0 && head.stdout.trimEnd() === ref) { retained = path; break }
+    }
     if (retained !== undefined && task.pr === undefined) {
       const { worktreePath } = await worktreeAdd({ ...options, savedPath: retained })
       if ((await gitFresh(worktreePath, ['rev-parse', '--verify', 'MERGE_HEAD'])).code !== 0
@@ -8473,7 +8490,7 @@ export class Work extends Service {
       current()
       const branch = 'perkos/borrowed-' + attempt.runId
       checkout = await worktreeAdd({ repoPath: repository, dataDir: this.dataDir, workFolder: this.workFolder,
-        projectId, taskId: id, shortId: id.slice(0, 8), branch, startAt: base })
+        projectId, taskId: id, shortId: id.slice(0, 8), branch, startAt: base, borrowedCheckout: true })
       const folder = checkout.worktreePath
       await this.inTaskStep(id, 'build', async () => {
         await gitExclude(folder, '.perkos/')
@@ -8601,7 +8618,7 @@ export class Work extends Service {
       const readyCheckout = this.ctx.projects.readyFolder(projectId)
       if (readyCheckout?.path !== folder || readyCheckout.common !== projectCheckout.common) return wait(this.ctx.projects.folderWait(projectId))
       // A task folder saved by another computer (the task moved here) does not exist on this one: start a fresh folder here.
-      const foreign = latest.worktree !== undefined && !taskWorktreePaths(this.dataDir, projectId, id, this.workFolder).includes(latest.worktree) && !existsSync(latest.worktree)
+      const foreign = latest.worktree !== undefined && !taskWorktreePaths(this.dataDir, projectId, id, this.workFolder, latest.branch).includes(latest.worktree) && !existsSync(latest.worktree)
       if (foreign) this.ctx.get('log')?.write('info', 'task.folder_elsewhere', { ...taskJournal(latest), msg: 'Its folder was on another computer: starting a fresh one here.' })
       const recovering = latest.worktree === undefined && latest.route?.last.at(-1)?.rule === EXPIRED_TASK_LEASE_RULE
       const { worktreePath: worktree, branch, startCommit, retained, moved } = await worktreeAdd({

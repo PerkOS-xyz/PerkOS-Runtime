@@ -1953,10 +1953,31 @@ export function projectWorktreeRoots(dataDir: string, projectId: string, workFol
 }
 
 /** The legacy path may have been saved using an alias for the data folder. */
-export function taskWorktreePaths(dataDir: string, projectId: string, taskId: string, workFolder?: WorkFolder): readonly [current: string, legacy: string, legacyAlias: string, ...previous: string[]] {
+function worktreePathsForFolder(dataDir: string, projectId: string, folder: string, workFolder?: WorkFolder): readonly [current: string, legacy: string, legacyAlias: string, ...previous: string[]] {
   const [current, legacy, ...previous] = projectWorktreeRoots(dataDir, projectId, workFolder)
-  const task = safeId(taskId)
-  return [join(current, task), join(legacy, task), resolve(dataDir, 'worktrees', safeId(projectId), task), ...previous.map(root => join(root, task))]
+  return [join(current, folder), join(legacy, folder), resolve(dataDir, 'worktrees', safeId(projectId), folder), ...previous.map(root => join(root, folder))]
+}
+
+const borrowedRunId = '[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}'
+const borrowedBranch = new RegExp('^perkos/borrowed-(' + borrowedRunId + ')$')
+const borrowedFolder = new RegExp('^(.+)--borrowed-(' + borrowedRunId + ')$')
+
+export function borrowedWorktreeTask(folder: string): { taskId: string; branch: string } | undefined {
+  const match = borrowedFolder.exec(folder)
+  const taskId = match?.[1]
+  if (taskId !== undefined && safeId(taskId) === taskId) return { taskId, branch: 'perkos/borrowed-' + match![2] }
+}
+
+function borrowedWorktreePaths(dataDir: string, projectId: string, taskId: string, branch: string, workFolder?: WorkFolder) {
+  const run = borrowedBranch.exec(branch)?.[1]
+  return run === undefined ? undefined : worktreePathsForFolder(dataDir, projectId, `${safeId(taskId)}--borrowed-${run}`, workFolder)
+}
+
+export function taskWorktreePaths(dataDir: string, projectId: string, taskId: string, workFolder?: WorkFolder,
+  branch?: string): readonly [current: string, legacy: string, legacyAlias: string, ...previous: string[]] {
+  const ordinary = worktreePathsForFolder(dataDir, projectId, safeId(taskId), workFolder)
+  const attempt = branch === undefined ? undefined : borrowedWorktreePaths(dataDir, projectId, taskId, branch, workFolder)
+  return attempt === undefined ? ordinary : [...ordinary, ...attempt]
 }
 
 /** A task's name as a branch-name part: lowercase letters, digits and single dashes, at most 40 characters. */
@@ -2002,12 +2023,13 @@ async function pushedTaskCommit(repoPath: string, branch: string, signal: AbortS
  * @param options.startAt - a base commit already fetched and checked before dispatch.
  * @param options.recover - verify a transferred task's starting point against origin.
  * @param options.restart - move a clean legacy checkout when the builder restarts.
+ * @param options.borrowedCheckout - allocate a new lending run a checkout identified by its branch's attempt ID.
  * @returns the worktree's folder, its branch, and the ref it started from.
  */
 export async function worktreeAdd(options: {
   repoPath: string; dataDir: string; projectId: string; taskId: string; shortId: string; name?: string; branch?: string
   savedPath?: string; savedStart?: string; startAt?: { ref: string; commit: string }; recover?: AbortSignal; restart?: AbortSignal
-  workFolder?: WorkFolder
+  workFolder?: WorkFolder; borrowedCheckout?: true
 }): Promise<{ worktreePath: string; branch: string; baseRef: string; startCommit: string; retained: boolean; moved?: true }> {
   const { repoPath, workFolder, savedPath } = options
   ensureFolder(repoPath)
@@ -2019,7 +2041,21 @@ export async function worktreeAdd(options: {
   return serialized(repoPath, () => withGitTiming(options, async () => {
     if (workFolder === undefined) await mkdir(options.dataDir, { recursive: true })
     workFolder?.assertAvailable()
-    const paths = taskWorktreePaths(options.dataDir, options.projectId, options.taskId, workFolder)
+    const ordinary = taskWorktreePaths(options.dataDir, options.projectId, options.taskId, workFolder)
+    const attempt = borrowedWorktreePaths(options.dataDir, options.projectId, options.taskId, branch, workFolder)
+    if (options.borrowedCheckout && attempt === undefined) throw new WorktreeRecoveryError('A lending checkout needs a valid attempt branch.')
+    let paths = ordinary
+    if (savedPath !== undefined && attempt?.includes(savedPath)) paths = attempt
+    else if (savedPath === undefined && options.borrowedCheckout && attempt !== undefined) {
+      // An interrupted run from an earlier version can already own the original task checkout.
+      let legacyAttempt = false
+      for (const path of ordinary) {
+        if (lstatSync(path, { throwIfNoEntry: false })?.isDirectory() !== true || realpathSync(path) !== path) continue
+        const current = await gitFresh(path, ['symbolic-ref', '--quiet', 'HEAD'])
+        if (current.code === 0 && current.stdout.trimEnd() === branchRef) { legacyAttempt = true; break }
+      }
+      if (!legacyAttempt) paths = attempt
+    }
     const [current, legacy, legacyAlias, ...previous] = paths
     if (savedPath !== undefined && !paths.includes(savedPath)) {
       throw new WorktreeRecoveryError('The saved worktree path is outside this task’s app-owned folder.')
