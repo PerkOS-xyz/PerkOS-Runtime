@@ -233,6 +233,32 @@ describe('the wizard in the window', () => {
     expect(blank).toHaveBeenCalledOnce()
   })
 
+  it('loads the local template cohorts on demand and shows both denominators', async () => {
+    const activationSummary = vi.fn(async () => [{ deskId: 'development', version: 2, created: 5, activated: 3, repeated: 1 }])
+    window.perkos.desks.activationSummary = activationSummary
+    await act(async () => root.render(<DeskPicker usageOrgId="o1" onPick={() => {}} onBlank={() => {}} onClose={() => {}} />))
+    expect(activationSummary).not.toHaveBeenCalled()
+    await click('Desk usage on this computer')
+    expect(activationSummary).toHaveBeenCalledOnce()
+    const row = container.querySelector('[aria-label="Desk usage by version"] tbody tr')
+    expect(row.querySelector('th').textContent).toBe('Development')
+    expect([...row.querySelectorAll('td')].map(cell => cell.textContent)).toEqual(['2', '5', '3 / 5', '1 / 3'])
+  })
+
+  it('opens a Desk preview only when the native file picker returns an import', async () => {
+    const picked = vi.fn()
+    const importFile = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Choose a Desk JSON file.')).mockResolvedValueOnce('local-preview')
+    window.perkos.desks.importFile = importFile
+    await act(async () => root.render(<DeskPicker onPick={picked} onBlank={() => {}} onClose={() => {}} />))
+    await click('Import Desk file')
+    expect(picked).not.toHaveBeenCalled()
+    await click('Import Desk file')
+    expect(container.querySelector('[role="alert"]').textContent).toBe('Choose a Desk JSON file.')
+    await click('Import Desk file')
+    expect(picked).toHaveBeenCalledExactlyOnceWith('local-preview')
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+  })
+
   it('checks the desk catalogue every ten seconds while the picker is open', async () => {
     const getCatalogue = vi.fn(async () => ({ desks: [] }))
     const advance = ms => act(async () => vi.advanceTimersByTimeAsync(ms))
@@ -451,6 +477,27 @@ describe('the wizard in the window', () => {
     expect(create.mock.calls[0][0].firstTask).toMatchObject({ requestId: expect.any(String),
       name: 'Add a booking form', prompt: 'Guests can book a table.', acceptance: 'A visitor can book a table.' })
     expect(created).toHaveBeenCalledExactlyOnceWith({ id: 'p9' }, task)
+  })
+
+  it('sends a first task reviewed with Sparky to chat without creating the project', async () => {
+    const staged = vi.fn()
+    const created = vi.fn()
+    const prepare = vi.fn(async () => {})
+    window.perkos.home = { stageDeskConfirmation: prepare }
+    await toTeam({ onCreated: created, onStageConfirmation: staged })
+    await click('Next'); await click('Next'); await read()
+    await act(async () => { container.querySelector('[aria-label="First task"] input[type="checkbox"]').click() })
+    await type('#desk-first-task-name', 'First task')
+    await type('#desk-first-task-acceptance', 'A valid booking is accepted.')
+    await click('Review with Sparky')
+    expect(create).not.toHaveBeenCalled()
+    expect(created).not.toHaveBeenCalled()
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      deskId: 'development', orgId: 'o1', firstTask: {
+        requestId: expect.any(String), name: 'First task', prompt: 'Guests can book a table.', acceptance: 'A valid booking is accepted.',
+      },
+    }))
+    expect(staged).toHaveBeenCalledOnce()
   })
 
   it('shows a reviewer the desk proposes instructions for, and sends only what is shown', async () => {

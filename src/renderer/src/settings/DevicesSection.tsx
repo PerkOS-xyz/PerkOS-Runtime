@@ -40,6 +40,41 @@ function fingerprintWords(fingerprint: string): string {
   }).join(' · ')
 }
 
+const RECONCILIATION_LABEL = {
+  'no-activity': 'No receipt activity',
+  pending: 'Receipt or outcome missing',
+  difference: 'Usage differs from signed receipts',
+  matched: 'Totals match on this computer',
+  unavailable: 'Metered usage is unreadable',
+} as const
+
+const LENDING_ACCESS_LABEL = {
+  active: 'Active',
+  expired: 'Expired',
+  'grant-ended': 'Grant ended',
+  'link-ended': 'Link ended',
+} as const
+
+function GrantAuditTotals({ summary }: { summary: LendingAudit['summary'] }) {
+  const count = (number: number): string => number.toLocaleString(undefined, { maximumFractionDigits: 4 })
+  const metered = summary.meteredUsage
+  return <section aria-label="Lending reconciliation">
+    <dl>
+      <dt>Accepted tasks</dt><dd>{summary.acceptedTasks}</dd>
+      <dt>Receipts with both signatures</dt><dd>{summary.countersignedReceipts} / {summary.signedReceipts}</dd>
+      <dt>Known claims without a receipt</dt><dd>{summary.claimsWithoutReceipt}</dd>
+      <dt>Signed receipt usage</dt><dd>{count(summary.receiptUsage.tokens)} tokens · {count(summary.receiptUsage.minutes)} min</dd>
+      <dt>Metered usage</dt><dd>{metered === undefined ? 'Unavailable' : `${metered.tasks} accepted tasks · ${count(metered.tokens)} tokens · ${count(metered.minutes)} min`}</dd>
+      <dt>Reconciliation</dt><dd>{RECONCILIATION_LABEL[summary.reconciliation]}</dd>
+      <dt>Grant lifecycle</dt><dd>{LENDING_ACCESS_LABEL[summary.access.state]}
+        {summary.access.at !== undefined && <> · {new Date(summary.access.at).toLocaleString()}
+          {summary.access.journalSigned ? ' · Signed in this journal' : ' · No signed end in this journal'}</>}</dd>
+    </dl>
+    <p>Each accepted task counts once. Metered usage can include attempts that produced no receipt.
+      {summary.direction === 'borrowed' && ' A countersigned outcome may still be awaiting the granting computer’s acknowledgment.'}</p>
+  </section>
+}
+
 function GrantAudit({ grantId }: { grantId: string }) {
   const [audit, setAudit] = useState<LendingAudit>()
   const [busy, setBusy] = useState(false)
@@ -56,6 +91,7 @@ function GrantAudit({ grantId }: { grantId: string }) {
 
   return <details onToggle={event => { if (event.currentTarget.open) void load() }}>
     <summary>Lending audit trail</summary>
+    {audit?.summary !== undefined && <GrantAuditTotals summary={audit.summary} />}
     {audit?.journal.entries.length === 0 && <p>No signed activity has been recorded.</p>}
     {audit !== undefined && audit.journal.entries.length > 0 && <textarea aria-label="Verified lending audit trail"
       readOnly rows={12} value={JSON.stringify(audit, null, 2)} />}

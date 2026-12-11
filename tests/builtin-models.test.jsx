@@ -415,3 +415,35 @@ it('says the free disk is unknown when it could not be read', async () => {
   expect(text()).toContain('Free disk could not be read. Downloads are still allowed.')
   expect(buttons(row('Qwen3.5 4B')).map(each => each.textContent)).toEqual(['Download'])
 })
+
+it('issues, copies and revokes a separate local inference reservation from Models', async () => {
+  const connection = { origin: 'http://127.0.0.1:3171', key: 'ordinary-key' }
+  const lease = { id: 'reservation', model: small().id, expiresAt: Date.now() + 60_000, requestsLeft: 8 }
+  const api = {
+    status: vi.fn(async () => connection), reservation: vi.fn(async () => null),
+    reserve: vi.fn(async () => ({ ...lease, origin: connection.origin, key: 'reservation-key' })),
+    revokeReservation: vi.fn(async () => true),
+  }
+  const writeText = vi.fn(async () => {})
+  vi.stubGlobal('runtimeInference', api)
+  const previous = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  try {
+    await render({ computer: computer(), busy: false, models: [small({ inUse: true, ...onDisk(2.7) })] })
+    const control = [...container.querySelectorAll('.bm-row')].find(each => each.querySelector('strong')?.textContent === 'Local inference API')
+    const button = label => [...control.querySelectorAll('button')].find(button => button.textContent === label)
+    await act(async () => control.querySelector('summary').click())
+    await press(button('Reserve local capacity'))
+    expect(control.textContent).toContain('8 requests left')
+    expect(control.textContent).not.toContain('reservation-key')
+    await press(button('Copy reservation key'))
+    expect(writeText).toHaveBeenCalledWith('reservation-key')
+    await press(button('Revoke reservation'))
+    expect(api.revokeReservation).toHaveBeenCalledWith(lease.id)
+    expect(button('Copy reservation key')).toBeUndefined()
+    expect(button('Test connection').disabled).toBe(false)
+  } finally {
+    if (previous === undefined) delete navigator.clipboard
+    else Object.defineProperty(navigator, 'clipboard', previous)
+  }
+})

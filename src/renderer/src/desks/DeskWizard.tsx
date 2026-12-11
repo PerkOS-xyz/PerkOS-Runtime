@@ -10,6 +10,7 @@ import { chooseFolder } from '../chat/FolderPath'
 import { ThemePreview } from '../ThemePreview'
 import { useOnDevice } from '../remote/device'
 import { BOARD_POLL_MS } from '../work/activity-store'
+import { DeskUsage } from './DeskUsage'
 
 const reason = (value: unknown): string => (value instanceof Error ? value.message : String(value))
 
@@ -67,13 +68,34 @@ const TIER: Readonly<Record<DeskCard['tier'], string>> = { public: 'Public', acc
  */
 const loadCatalogue = async (): Promise<DeskPickerCatalogue> => window.perkos.desks.picker()
 
-export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalogue }: {
+export function DeskPicker({ onPick, onBlank, onClose, usageOrgId, getCatalogue = loadCatalogue }: {
   onPick: (deskId: string) => void; onBlank: () => void; onClose: () => void
+  usageOrgId?: string
   getCatalogue?: () => Promise<DeskPickerCatalogue>
 }) {
   const [catalogue, setCatalogue] = useState<DeskPickerCatalogue>()
   const [error, setError] = useState<string>()
   const [search, setSearch] = useState('')
+  const [importing, setImporting] = useState(false)
+  const [importError, setImportError] = useState<string>()
+  const onDevice = useOnDevice()
+  const alive = useRef(false)
+  useEffect(() => {
+    alive.current = true
+    return () => { alive.current = false }
+  }, [])
+  const importFile = async () => {
+    setImporting(true)
+    setImportError(undefined)
+    try {
+      const id = await window.perkos.desks.importFile()
+      if (alive.current && id !== undefined) onPick(id)
+    } catch (failure) {
+      if (alive.current) setImportError(reason(failure))
+    } finally {
+      if (alive.current) setImporting(false)
+    }
+  }
   useEffect(() => {
     let live = true
     let timer: ReturnType<typeof setTimeout>
@@ -128,7 +150,12 @@ export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalo
             </button>
           </li>
         </ul>
-        <div className="dialog-actions"><button type="button" className="ghost" onClick={onClose}>Cancel</button></div>
+        {usageOrgId !== undefined && <DeskUsage key={usageOrgId} desks={desks} />}
+        {importError !== undefined && <p className="error-line" role="alert">{importError}</p>}
+        <div className="dialog-actions">
+          {!onDevice && <button type="button" className="ghost" disabled={importing} onClick={() => void importFile()}>Import Desk file</button>}
+          <button type="button" className="ghost" onClick={onClose}>Cancel</button>
+        </div>
       </div>
     </div>
   )
@@ -141,7 +168,7 @@ export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalo
  */
 const loadDesk = (id: string): Promise<Desk> => window.perkos.desks.get(id)
 
-export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, seed, onCreated, onClose }: {
+export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, seed, onCreated, onStageConfirmation, onClose }: {
   deskId: string
   getDesk?: (id: string) => Promise<Desk>
   org: Org
@@ -149,6 +176,7 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
   runtimes: RuntimeStatus[]
   seed?: { name?: string; goal?: string; folder?: string } | undefined
   onCreated: (project: Project, firstTask?: Task) => void
+  onStageConfirmation?: () => void
   onClose: () => void
 }) {
   const onDevice = useOnDevice()
@@ -211,6 +239,7 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
   const blocked = desk === undefined || state === undefined ? undefined : firstProblem(desk, state, bots, org.id)
   const offerTask = desk !== undefined && !onDevice && firstTaskSeat(desk) !== undefined
   const wantsFirstTask = offerTask && addFirstTask
+  const confirmInChat = wantsFirstTask && onStageConfirmation !== undefined
   const preview = wantsFirstTask && state !== undefined ? firstTaskPreview(desk, state, bots, runtimes) : undefined
   const firstTaskProblem = !wantsFirstTask ? undefined : preview?.problem
     ?? (Object.values(firstTask).some(value => value.trim() === '') ? 'Enter the first task’s name, objective and acceptance criteria.' : undefined)
@@ -244,11 +273,13 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
     creating.current = true
     setBusy(true)
     setError(undefined)
-    window.perkos.desks.create({ deskId: desk.id, version: desk.version, orgId: org.id,
+    const input = { deskId, version: desk.version, orgId: org.id,
       ...(typeof desk.release === 'object' ? { release: desk.release } : {}), answers: answersOf(desk, state, !onDevice),
       ...(id === undefined ? {} : { firstTask: { ...firstTask, requestId: id } }),
-    }).then(made => made.firstTask === undefined ? onCreated(made.project) : onCreated(made.project, made.firstTask),
-      (failure: unknown) => setError(reason(failure)))
+    }
+    const saving = confirmInChat ? window.perkos.home.stageDeskConfirmation(input).then(onStageConfirmation)
+      : window.perkos.desks.create(input).then(made => made.firstTask === undefined ? onCreated(made.project) : onCreated(made.project, made.firstTask))
+    void saving.catch((failure: unknown) => setError(reason(failure)))
       .finally(() => { creating.current = false; setBusy(false) })
   }
   const setValue = (id: string, value: string): void => setState(current => (current === undefined ? current : { ...current, values: { ...current.values, [id]: value } }))
@@ -386,7 +417,7 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
           {step > 0 && <button type="button" className="ghost" onClick={() => setStep(step - 1)} disabled={busy}>Back</button>}
           {step < last
             ? <button key="next" type="button" className="primary" disabled={desk === undefined || problem !== undefined || looking || folderNeedsLookup} onClick={() => setStep(step + 1)}>Next</button>
-            : <button key="create" type="button" className="primary" disabled={busy || blocked !== undefined || !armed || firstTaskProblem !== undefined} onClick={create}>{busy ? 'Creating…' : wantsFirstTask ? 'Create project and task' : 'Create project'}</button>}
+            : <button key="create" type="button" className="primary" disabled={busy || blocked !== undefined || !armed || firstTaskProblem !== undefined} onClick={create}>{confirmInChat ? busy ? 'Preparing…' : 'Review with Sparky' : busy ? 'Creating…' : wantsFirstTask ? 'Create project and task' : 'Create project'}</button>}
         </div>
       </div>
     </div>

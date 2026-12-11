@@ -3,6 +3,9 @@ import { useEffect, useId, useImperativeHandle, useRef, useState, type ReactNode
 import { REVIEW_LIMIT, REVIEW_LIMIT_MAX } from '../../../shared/review-limit'
 import { DEFAULT_CHECK_MINUTES, MIN_CHECK_MINUTES, MAX_CHECK_MINUTES, DEFAULT_MERGE_MAX_DIFF, MAX_MERGE_MAX_DIFF, MAX_MERGE_MAX_LINES, MIN_MERGE_MAX_DIFF, REVIEW_ROUND_CAP, MAX_REVIEW_ROUND_LIMIT } from '../../../shared/review'
 import { ArrowDown, ArrowUp, X } from 'lucide-react'
+import { DeskVersionUpdate } from './DeskVersionUpdate'
+import { DeskExport } from './DeskExport'
+import { isPortableDesk } from '../../../shared/desks'
 import type { Project, RouterSettings, Task } from '../../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../../shared/contract'
 import { BUILD_AGENT_EXCLUDED } from '../../../shared/routing'
@@ -11,6 +14,7 @@ import type { Crew } from './crews'
 import { chooseFolder } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
 import { ThemePreview } from '../ThemePreview'
+import { ReuseDeskProfile } from './ReuseDeskProfile'
 import { builtInThemes } from '../../public/theme-palette.js'
 
 const themeMarks = import.meta.glob<string>('../assets/theme-marks/*.{svg,png}', {
@@ -138,7 +142,6 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
   const content = useRef<HTMLDivElement>(null)
   const reviewLimit = useRef<HTMLInputElement>(null)
   const [auditMessage, setAuditMessage] = useState('')
-  const [deskMessage, setDeskMessage] = useState('')
   const [repositoryMessage, setRepositoryMessage] = useState('')
   const [exporting, setExporting] = useState(false)
   const [typing, setTyping] = useState<string>()
@@ -175,6 +178,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
   const changed = (field: Field): boolean =>
     !equal(field, values[field], baseline[field]) || (field === 'allow' && Boolean(command?.trim()))
   const dirty = fields.some(changed)
+  const workspaceChanged = changed('folder') || changed('access') || changed('allow') || changed('sanitizeKnowledge')
   const feedback = (field: Field) => ({ label: labels[field], changed: changed(field), error: errors[field] })
   const clearFeedback = (field: Field): void => {
     setErrors(previous => ({ ...previous, [field]: undefined }))
@@ -416,11 +420,11 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
           onClick={() => void exportFile(() => window.perkos.projects.exportAudit(project.id), 'Audit trail saved.', setAuditMessage)}>Export audit trail</button>
         {auditMessage && <p role="status">{auditMessage}</p>}
       </div>}</Setting>
-      <Setting label="Export as desk" hint="Save this project's team, questions and look as a desk file, to publish it or share it. It carries no folders, keys, knowledge, chats or tasks.">{id => <div>
-        <button id={id} type="button" className="ghost" disabled={exporting} aria-describedby={id + '-hint'}
-          onClick={() => void exportFile(() => window.perkos.projects.exportDesk(project.id), 'Desk file saved.', setDeskMessage)}>Export as desk</button>
-        {deskMessage && <p role="status">{deskMessage}</p>}
-      </div>}</Setting>
+      <Setting label="Export as desk" hint="Preview the team, setup questions and appearance in the file you’ll share. Project folders, keys, knowledge, chats and tasks are excluded.">{id =>
+        <DeskExport key={project.id} projectId={project.id} fieldId={id} disabled={exporting}
+          canUpdate={project.desk?.descriptor !== undefined && isPortableDesk(project.desk.descriptor)} />}
+      </Setting>
+      {project.desk?.descriptor !== undefined && <DeskVersionUpdate key={project.id} projectId={project.id} disabled={disabled || readOnly} />}
     </section>}
     <section hidden={section !== 'Appearance'} className="project-settings-section"><h2>Appearance</h2>
       <Setting {...feedback('theme')} hint="None uses the app theme.">{id =>
@@ -506,6 +510,10 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
         <select id={id} aria-describedby={id + '-hint'} disabled={disabled || readOnly} value={values.sanitizeKnowledge ? 'on' : 'off'}
           onChange={event => edit('sanitizeKnowledge', event.target.value === 'on')}><option value="on">On</option><option value="off">Off</option></select>
       }</Setting>
+      {!onDevice && !readOnly && project.desk?.descriptor !== undefined && <Setting label="Reuse an existing agent profile"
+        hint={workspaceChanged ? 'Save workspace changes before previewing access.' : undefined}>{() =>
+        <ReuseDeskProfile key={project.id} projectId={project.id} disabled={disabled || workspaceChanged} />
+      }</Setting>}
       {workspace}
     </section>
     <section hidden={section !== 'Review and merge'} className="project-settings-section"><h2>Review and merge</h2>
