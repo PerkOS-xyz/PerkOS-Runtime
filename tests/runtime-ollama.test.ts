@@ -250,6 +250,21 @@ describe('runtime-ollama', () => {
     expect(calls.show).toEqual(['test', 'another'])
   })
 
+  it('caps a bounded reply and refuses a cloud model before sending its prompt', async () => {
+    const calls = { show: [] as string[], chat: [] as Array<{ options: { num_ctx: number; num_predict?: number } }> }
+    ctx = await boot(await fakeOllama(['test', { name: 'online', remote_host: 'https://provider.example' }], 8192, calls))
+    const runtime = ctx.runtimes.get('ollama')!
+    await runtime.status()
+    const bot = { id: 'b', name: 'B', role: '', runtime: 'ollama', model: '', instructions: 'Be brief.', createdAt: 0 }
+    const reply = async (model: string) => {
+      for await (const chunk of runtime.chat({ bot, model, maxOutputTokens: 24,
+        messages: [{ role: 'user', content: 'Please answer.', at: 0 }], signal: new AbortController().signal })) void chunk
+    }
+    await reply('test')
+    await expect(reply('online')).rejects.toThrow('on-device model')
+    expect(calls.chat.map(call => call.options)).toEqual([{ num_ctx: 8192, num_predict: 24 }])
+  })
+
   it.each([8192, 262144])('rejects a small diff when the complete review exceeds model window %i', async contextLength => {
     const calls = { show: [] as string[], chat: [] as Array<{ options: { num_ctx: number } }> }
     ctx = await boot(await fakeOllama(['test'], contextLength, calls))

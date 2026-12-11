@@ -22,6 +22,8 @@ import { sparkyOf } from '../../shared/setup'
 import type { Bot, ChatMessage, Project, Task } from '../../shared/contract'
 import type { PrivacyNote } from '../../shared/knowledge-privacy'
 import type {} from './knowledge'
+import { appendChatKnowledge } from './chats'
+import type { KnowledgeSourceSpan } from './knowledge/receipts'
 import type { KnowledgeSanitizer } from './knowledge-sanitize'
 
 export { projectChatId }
@@ -327,7 +329,7 @@ export class ProjectChat extends Service {
     for (const id of this.ctx.chats.ids(`${projectChatId(projectId)}-`)) this.ctx.chats.clear(id)
   }
 
-  private brief(projectId: string, speaker: string, where: 'team' | 'own', asked: string, projectOnlyKnowledge: boolean, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer): string {
+  private brief(projectId: string, speaker: string, where: 'team' | 'own', asked: string, projectOnlyKnowledge: boolean, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer) {
     const project = this.ctx.projects.project(projectId)
     const sparky = sparkyOf(this.ctx.bots.list())
     const agent = this.ctx.bots.get(speaker)
@@ -339,9 +341,10 @@ export class ProjectChat extends Service {
       tasks: this.ctx.projects.board(projectId),
       sparky,
     }
-    const known = this.ctx.get('knowledge')?.relevant(asked, projectId, 'What this project knows (its knowledge notes):', projectOnlyKnowledge, canRead, sanitizer) ?? ''
+    const spans: KnowledgeSourceSpan[] = []
+    const known = this.ctx.get('knowledge')?.relevant(asked, projectId, 'What this project knows (its knowledge notes):', projectOnlyKnowledge, canRead, sanitizer, spans) ?? ''
     const brief = where === 'team' && agent.id === sparky.id ? projectBrief(input) : memberBrief({ ...input, agent }, where)
-    return known === '' ? brief : `${brief}\n\n${known}`
+    return appendChatKnowledge(brief, known, spans)
   }
 
   /** The project's team: its business's agents, and Sparky. */
