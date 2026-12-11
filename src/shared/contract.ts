@@ -2802,6 +2802,8 @@ export interface PerkosApi {
     createDeskHandoffFollowUp(projectId: string, taskId: string, requestId: string): Promise<Task>
     askDeskHandoffRecipient(projectId: string, taskId: string, requestId: string): Promise<import('./desk-handoff').DeskHandoffRecipientReceipt>
     previewLinkedDeskHandoff(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string): Promise<import('./desk-handoff').LinkedDeskHandoffPreview>
+    sendLinkedDeskOffer(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,
+      key: string, draft: import('./desk-handoff').LinkedDeskOfferDraft): Promise<import('./desk-handoff').LinkedDeskOfferReceipt>
     sendBack(id: string, note: string, requestId?: string): Promise<void | QueuedLinkedCall>
     commentOnReview(id: string, text: string, revision: string, anchor?: import('./review-feedback').ReviewFeedbackAnchor): Promise<import('./review').ReviewNoteReceipt>
     sendBackReview(id: string, note: string, revision: string): Promise<import('./review').ReviewSendBackReceipt | QueuedLinkedCall | void>

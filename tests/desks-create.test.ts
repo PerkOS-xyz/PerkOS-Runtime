@@ -35,13 +35,14 @@ import { Work } from '../src/main/core/work'
 import { startSeatCommandServer } from '../src/main/plugins/tool-plugins/command-server'
 import { Runtimes } from '../src/main/core/runtimes'
 import { AT_THE_COMPUTER, Desks } from '../src/main/plugins/desks'
+import { readLinkedOffers } from '../src/main/plugins/desks/linked-offer'
 import { PLUGIN_CATALOGUE_SOURCE } from '../src/shared/plugin-api'
 import sdk from './fixtures/tool-plugins/sdk-required-tools.json'
 import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import supportTriage from '../docs/desks/support-triage.json'
 import operationsRoutine from '../docs/desks/operations-routine.json'
 import { sharedData, testCheckout } from './shared-data'
-import { LINKED_DESK_HANDOFF_PREFLIGHT, type DeskHandoff, type DeskHandoffRecipientReceipt } from '../src/shared/desk-handoff'
+import { LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT, type DeskHandoff, type DeskHandoffRecipientReceipt, type LinkedDeskHandoffPreview } from '../src/shared/desk-handoff'
 import { projectScope } from '../src/main/core/board'
 import { Usage } from '../src/main/core/usage'
 
@@ -528,7 +529,7 @@ describe('the desks this computer has', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('preflights a linked Desk seat without syncing it or widening its grant', async () => {
+  it.each([false, true])('holds a linked Desk proposal and withdraws its content when the link changes or it expires (%s)', async expiry => {
     const owner = await core()
     const otherDir = catalogueFolder()
     const other = await core(otherDir)
@@ -541,11 +542,22 @@ describe('the desks this computer has', () => {
       await remote.setReach('local')
       await remote.enable()
       const target = await linkComputers(owner.nodes, remote)
-      const { project, task, draft } = await handedWork(owner)
+      const project = owner.projects.create({ orgId: owner.orgs.active(), name: 'Booking desk fixture' })
       const adopted = other.projects.adopt(project, owner.nodes.self().id)
-      const agent = other.bots.create({ name: 'Linked recipient', orgId: adopted.orgId, role: 'builder', runtime: 'fake', model: 'm', instructions: '' })
-      owner.projects.setDesk(project.id, project.desk!, project.team!.map(seat => seat.seat === draft.toSeat
-        ? { ...seat, agentId: agent.id, agentName: agent.name, nodeId: target.id } : seat))
+      const builder = owner.bots.create({ name: 'Reception', role: 'builder', runtime: 'fake', model: 'm', instructions: '' })
+      const agent = other.bots.create({ name: 'Bookings', orgId: adopted.orgId, role: 'builder', runtime: 'fake', model: 'm', instructions: '' })
+      const descriptor = readDesk({ ...supportTriage, id: 'booking-fixture', name: 'Bookings', description: 'Organize reception bookings.',
+        seats: [supportTriage.seats[0], { id: 'bookings', role: 'builder', name: 'Bookings', instructions: 'Review the booking notes.' }],
+        steps: [...supportTriage.steps, { id: 'choose-bookings', title: 'Bookings', questions: [{ id: 'booking-seat', kind: 'seat', seat: 'bookings' }] }] })
+      owner.projects.setDesk(project.id, { id: descriptor.id, version: descriptor.version, name: descriptor.name, descriptor }, [
+        { seat: 'triage', role: 'builder', agentId: builder.id, agentName: builder.name, nodeId: owner.nodes.self().id },
+        { seat: 'bookings', role: 'builder', agentId: agent.id, agentName: agent.name, nodeId: target.id },
+      ])
+      const card = owner.projects.createTask({ projectId: project.id, name: 'Verify booking labels', agentId: builder.id, ownerNode: owner.nodes.self().id })
+      const draft = { runId: 'run-1', toSeat: 'bookings' }
+      const task = owner.projects.recordBuild(card.id, { status: 'Review', attempt: {
+        attemptId: card.id + ':1', runId: draft.runId, runNumber: 1, agentId: builder.id,
+      } })
       const handler = desktop.handlers['tasks.previewLinkedDeskHandoff']!
       const check = (runId = draft.runId) => handler(project.id, task.id, runId, target.id, draft.toSeat, agent.id)
       expect(() => paired.handlers['tasks.previewLinkedDeskHandoff']!(project.id, task.id, draft.runId, target.id, draft.toSeat, agent.id)).toThrow()
@@ -583,10 +595,32 @@ describe('the desks this computer has', () => {
       expect(owner.projects.board(project.id)).toHaveLength(1)
       expect(other.projects.board(project.id)).toHaveLength(1)
 
+      const proof = await check() as LinkedDeskHandoffPreview
+      const offer = { brief: 'Check the booking labels.', acceptance: 'Name the duplicate booking.' }
+      const submit = (value = offer) => desktop.handlers['tasks.sendLinkedDeskOffer']!(project.id, task.id, draft.runId,
+        target.id, draft.toSeat, agent.id, proof.key, value)
+      const receipt = await submit() as import('../src/shared/desk-handoff').LinkedDeskOfferReceipt
+      await expect(submit()).resolves.toEqual(receipt)
+      await expect(submit({ ...offer, brief: 'A different brief.' })).rejects.toThrow('different held proposal')
+      expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toEqual([expect.objectContaining(offer)])
+      const sent = calls.mock.calls.find(([, method]) => method === LINKED_DESK_HANDOFF_OFFER)![2]
+
+      if (expiry) {
+        const clock = vi.spyOn(Date, 'now').mockReturnValue(receipt.expiresAt)
+        try { expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toBeUndefined() }
+        finally { clock.mockRestore() }
+      }
       remote.setLinkPermission(device.id, { ...limited, may: ['see state', 'assign tasks'] })
+      expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toBeUndefined()
+      expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')
+      await vi.waitFor(async () => {
+        await expect(owner.nodes.call(target.id, LINKED_DESK_HANDOFF_OFFER, sent, AT_THE_WINDOW)).rejects.toThrow('not allowed to send this Desk proposal')
+      })
       await vi.waitFor(async () => { await expect(check()).rejects.toThrow('not allowed to verify this Desk recipient') })
       remote.setLinkPermission(device.id, limited)
       await vi.waitFor(async () => { await expect(check()).resolves.toMatchObject({ runId: draft.runId }) })
+      await expect(submit()).resolves.toEqual(receipt)
+      expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toBeUndefined()
       owner.projects.recordBuild(task.id, { status: 'Review', attempt: { ...task.attempt!, runId: 'later-run', attemptId: task.id + ':2', runNumber: 2 } })
       await expect(check('later-run')).rejects.toThrow('cannot confirm the current project and task attempt')
       expect(other.projects.task(task.id)?.attempt?.runId).toBe(draft.runId)

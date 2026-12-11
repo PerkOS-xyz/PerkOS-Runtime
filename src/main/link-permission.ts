@@ -3,7 +3,7 @@ import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../shared/
 import type { Context } from '@deepseek-ai/cordis'
 import type { ComputerVersion } from '../shared/contract'
 import { LINK_ACTIONS, type CoreEvent, type ChatMessage, type InboxProposal, type KnowledgeScope, type HomeSummary, type Bot, type LinkShare, type WorkState, type LinkAction, type LinkPermission, type LinkPermissionDraft, type LiveTurnView, type Project, type ProjectOverview, type Task } from '../shared/contract'
-import { LINKED_DESK_HANDOFF_PREFLIGHT } from '../shared/desk-handoff'
+import { LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT } from '../shared/desk-handoff'
 import { projectChatId, sparkyChatId, sparkyChatProject } from '../shared/chats'
 import { PERSON_APPROVALS, VIEW_CALLS } from './api'
 import { scopeProject } from './core/board'
@@ -253,10 +253,10 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
     ?? (VIEW_CALLS.has(method) || unscoped.has(method) || syncReads.has(method) ? see : settings)
   const may = (each: LinkAction) => permission.may.includes(each)
   const allow = (allowed: boolean, filter?: CallRule['filter']): CallRule => ({ action, allowed, filter })
-  if (method === LINKED_DESK_HANDOFF_PREFLIGHT) {
+  if (method === LINKED_DESK_HANDOFF_PREFLIGHT || method === LINKED_DESK_HANDOFF_OFFER) {
     const [projectId, claim] = args
     const agentId = field(claim, 'agentId')
-    return { action: 'verify this Desk recipient', allowed: ended === undefined && may(see) && may(assign) && may(talk)
+    return { action: method === LINKED_DESK_HANDOFF_OFFER ? 'send this Desk proposal' : 'verify this Desk recipient', allowed: ended === undefined && may(see) && may(assign) && may(talk)
       && typeof projectId === 'string' && typeof agentId === 'string' && !localOnly(ctx, projectId)
       && includesId(permission.projects, projectId) && includesId(permission.agents, agentId)
       && (permission.taskLimit === undefined || permission.completed < permission.taskLimit) }

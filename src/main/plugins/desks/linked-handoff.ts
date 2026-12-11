@@ -74,5 +74,5 @@ export function verifyLinkedHandoff(ctx: Context, projectId: string, peer: strin
   }
   const current = linkedHandoffClaim(project, { ...task, attempt: task.attempt }, seat)
   if (current.policy !== field(input, 'policy')) throw new Error('The linked project permissions are out of date.')
-  return { nodeId: self, key: linkedHandoffKey(projectId, peer, self, current) }
+  return { nodeId: self, key: linkedHandoffKey(projectId, peer, self, current), claim: current }
 }
