@@ -9,6 +9,7 @@ import { createApi, NOT_FROM_A_DEVICE } from '../src/main/api'
 import { AppWindows } from '../src/main/app-windows'
 import { connectBridge, EVENT_CHANNEL } from '../src/main/bridge'
 import { forwardEvents } from '../src/main/events'
+import type { RemoteAccess } from '../src/main/remote'
 import { BOARD_VERSION, type BoardDelta } from '../src/shared/board-events'
 
 import { buildApi } from '../src/shared/client'
@@ -18,7 +19,7 @@ type Sender = { sender: unknown; senderFrame?: unknown }
 const { handlers, save, open } = vi.hoisted(() => ({
   handlers: new Map<string, (event: Sender, ...args: unknown[]) => Promise<unknown>>(),
   save: vi.fn(async (): Promise<{ canceled: boolean; filePath?: string }> => ({ canceled: true })),
-  open: vi.fn(async () => ({ canceled: true })),
+  open: vi.fn(async (): Promise<{ canceled: boolean; filePaths?: string[] }> => ({ canceled: true })),
 }))
 vi.mock('electron', () => ({
   dialog: { showSaveDialog: save, showOpenDialog: open },
@@ -35,14 +36,14 @@ function makeWindow() {
 }
 
 let cleanup: () => Promise<void>
-function setup(registered: boolean) {
+function setup(registered: boolean, remote?: RemoteAccess) {
   const ctx = new Context()
   const first = makeWindow()
   const second = makeWindow()
   const windows = registered ? new AppWindows() : undefined
   windows?.add(first.window)
   windows?.add(second.window)
-  const disconnect = connectBridge(ctx, first.window, undefined, windows)
+  const disconnect = connectBridge(ctx, first.window, remote, windows)
   cleanup = async () => {
     disconnect()
     await ctx.fiber.dispose()
@@ -237,4 +238,89 @@ it('refuses a paired device before reading project data or saving a desk', () =>
   const { handlers } = createApi({} as Context, { local: false, pickFolder: async () => undefined, openExternal: async () => {}, saveDesk })
   expect(() => handlers['projects.exportDesk']!('p')).toThrow(NOT_FROM_A_DEVICE)
   expect(saveDesk).not.toHaveBeenCalled()
+})
+
+it('reads Knowledge evidence only from a registered desktop main frame', async () => {
+  const { ctx, second } = setup(true)
+  const dispatchSources = vi.fn(() => ({ attempt: 1, sources: [] }))
+  ctx.provide('knowledge')
+  ctx.set('knowledge', { dispatchSources })
+  const read = handlers.get('perkos:tasks.knowledgeEvidence')!
+  await expect(read(makeWindow().event, 'project', 'task')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(read({ ...second.event, senderFrame: {} }, 'project', 'task')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  expect(dispatchSources).not.toHaveBeenCalled()
+  await expect(read(second.event, 'project', 'task')).resolves.toEqual({ attempt: 1, sources: [] })
+  expect(dispatchSources).toHaveBeenCalledOnce()
+})
+
+it('limits Desk profile commands to registered desktop main frames', async () => {
+  const { ctx, second } = setup(true)
+  const desks = {
+    reusableProfiles: vi.fn(() => []),
+    profilePreview: vi.fn(() => ({ revision: 'preview' })),
+    assignProfile: vi.fn(() => ({ agentId: 'agent' })),
+  }
+  Object.assign(ctx, { desks })
+  for (const [name, run] of Object.entries(desks)) {
+    const call = handlers.get('perkos:desks.' + name)!
+    const args = ['project', 'seat', 'agent', 'preview']
+    await expect(call(makeWindow().event, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(call({ ...second.event, senderFrame: {} }, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    expect(run).not.toHaveBeenCalled()
+    await call(second.event, ...args)
+    expect(run).toHaveBeenCalledTimes(1)
+  }
+})
+
+it('allows only a registered desktop main frame to read and export lending audit data', async () => {
+  const trail = { receiptHashes: ['test-hash'] }
+  const auditTrail = vi.fn(() => trail)
+  const { second } = setup(true, { lending: { auditTrail } } as unknown as RemoteAccess)
+  const read = handlers.get('perkos:remote.lendingAudit')!
+  const exportAudit = handlers.get('perkos:remote.exportLendingAudit')!
+  await expect(read(makeWindow().event, 'grant')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(exportAudit({ ...second.event, senderFrame: {} }, 'grant')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  expect(auditTrail).not.toHaveBeenCalled()
+  expect(save).not.toHaveBeenCalled()
+  await expect(read(second.event, 'grant')).resolves.toEqual(trail)
+  await expect(exportAudit(second.event, 'grant')).resolves.toBe(false)
+  expect(save).toHaveBeenCalledWith(second.window, expect.objectContaining({ title: 'Export audit trail' }))
+})
+
+it('previews and applies Desk updates only from a registered desktop main frame', async () => {
+  const { ctx, second } = setup(true)
+  const project = { id: 'project' }
+  const updateFromFile = vi.fn(() => ({ from: 1, to: 2 }))
+  Object.assign(ctx, { projects: { project: () => project }, desks: { updateFromFile } })
+  const send = handlers.get('perkos:desks.updateFromFile')!
+  await expect(send(makeWindow().event, project.id, 'preview')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(send({ ...second.event, senderFrame: {} }, project.id, 'preview', 1)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  expect(updateFromFile).not.toHaveBeenCalled()
+  await expect(send(second.event, project.id, 'preview', 1)).resolves.toEqual({ from: 1, to: 2 })
+})
+
+it('reads local Desk activation only from a registered desktop main frame', async () => {
+  const { ctx, second } = setup(true)
+  const activationSummary = vi.fn(() => [])
+  Object.assign(ctx, { desks: { activationSummary } })
+  const read = handlers.get('perkos:desks.activationSummary')!
+  await expect(read(makeWindow().event)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(read({ ...second.event, senderFrame: {} })).rejects.toThrow(NOT_FROM_A_DEVICE)
+  expect(activationSummary).not.toHaveBeenCalled()
+  await expect(read(second.event)).resolves.toEqual([])
+  expect(activationSummary).toHaveBeenCalledOnce()
+})
+
+it('opens the Desk file picker only in its registered desktop window and ignores caller paths', async () => {
+  const { ctx, second } = setup(true)
+  const importFile = vi.fn(async () => 'local-preview')
+  Object.assign(ctx, { desks: { importFile } })
+  const pick = handlers.get('perkos:desks.importFile')!
+  await expect(pick(makeWindow().event)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(pick(second.event)).resolves.toBeUndefined()
+  expect(importFile).not.toHaveBeenCalled()
+  open.mockResolvedValueOnce({ canceled: false, filePaths: ['/chosen.desk.json'] })
+  await expect(pick(second.event, '/caller-supplied.json')).resolves.toBe('local-preview')
+  expect(open).toHaveBeenLastCalledWith(second.window, expect.objectContaining({ title: 'Import a Desk' }))
+  expect(importFile).toHaveBeenCalledExactlyOnceWith('/chosen.desk.json')
 })

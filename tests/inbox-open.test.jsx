@@ -39,7 +39,7 @@ const task = (projectId, name) => ({
   id: 'review', projectId, name, code: 'T-1', status: 'Review', priority: 'Medium',
   prompt: name + ' instructions', result: name + ' result', createdAt: 1, updatedAt: 2,
 })
-const localTask = task(local.id, 'Local review')
+const localTask = { ...task(local.id, 'Local review'), ownerName: 'Workstation', priority: 'High' }
 const remoteTask = task(remote.id, 'Remote review')
 const snapshot = (projectId, tasks) => ({ type: 'tasks', projectId, version: 1, revision: 1, tasks })
 const approval = (chatId, reason) => ({
@@ -141,6 +141,26 @@ it('shows five preview decisions and opens the selected action without mixing al
   expect(button('Approve', row('Local review'))).toBeTruthy()
   await click(button('Show all Inbox items'))
   expect(host.querySelector('.inbox-view h1').textContent).toBe('Inbox')
+})
+
+it('explains a decision on Home and opens its exact task across businesses', async () => {
+  await click(host.querySelector('.rail-tab[title^="Home ("]'))
+  const preview = [...host.querySelectorAll('.home-decisions li')].find(item => item.textContent.includes('Local review'))
+  expect(preview.textContent).toContain('Ready for your review')
+  expect(preview.textContent).toContain('Workstation · High priority')
+  await click(button('Open task', preview))
+  expect(setActive).toHaveBeenCalledExactlyOnceWith('south')
+  expect(host.querySelector('[role="dialog"]')?.dataset.task).toBe(localTask.id)
+})
+
+it('opens the exact linked task directly from Home', async () => {
+  await click(host.querySelector('.rail-tab[title^="Home ("]'))
+  const preview = [...host.querySelectorAll('.home-decisions li')].find(item => item.textContent.includes('Remote review'))
+  await click(button('Open task', preview))
+  expect(host.querySelector('h1')?.textContent).toBe('Task details')
+  expect(host.textContent).toContain(remoteTask.prompt)
+  expect(host.textContent).not.toContain('Unrelated task instructions')
+  expect(setActive).not.toHaveBeenCalled()
 })
 
 it('opens the selected task once across businesses and keeps the board request consumed on return', async () => {

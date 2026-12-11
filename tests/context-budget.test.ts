@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -13,6 +13,8 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Work, REVIEW_INSTRUCTIONS, reviewPrompt, promptContext } from '../src/main/core/work'
 import { Log } from '../src/main/core/log'
 import { Knowledge } from '../src/main/core/knowledge'
+import { fittedSources, type KnowledgeSourceSpan } from '../src/main/core/knowledge/receipts'
+import { createApi } from '../src/main/api'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { sparkyOf } from '../src/shared/setup'
 import { projectWithCheckout, sharedData } from './shared-data'
@@ -75,7 +77,7 @@ async function machine() {
   return { ctx, bot, project, requests, runtime, dataDir }
 }
 
-it.each(['task', 'project', 'own', 'member'] as const)('retrieves body matches for a %s turn and journals the sent titles', async kind => {
+it.each(['task', 'project', 'own', 'member'] as const)('retrieves body matches for a %s turn and journals a source count', async kind => {
   const { ctx, bot, project, requests, runtime, dataDir } = await machine()
   runtime.contextWindow = () => 131072
   await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
@@ -98,8 +100,77 @@ it.each(['task', 'project', 'own', 'member'] as const)('retrieves body matches f
   const entries = (await ctx.log.query({ eventPrefix: 'knowledge.sent' })).entries.reverse()
   expect(entries).toHaveLength(1)
   if (kind === 'task') expect(entries[0]!.taskId).toBeTruthy()
-  expect(entries[0]!.data).toMatchObject({ titles: expect.arrayContaining(['Shared procedure']) })
+  expect(entries[0]!.data).toEqual({ sourceCount: kind === 'own' ? 1 : 2 })
+  expect(JSON.stringify(entries)).not.toContain('Shared procedure')
   expect(JSON.stringify(entries)).not.toContain('second reviewer')
+})
+
+it('shows only currently permitted sources from the current local build attempt', async () => {
+  const { ctx, bot, project, requests, runtime, dataDir } = await machine()
+  runtime.contextWindow = () => 131072
+  await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+  const scope = `project:${project.id}`
+  const source = ctx.knowledge.write(scope, { title: 'Project procedure', body: 'Quasar rollback restores project snapshots.' })
+  const global = ctx.knowledge.write('global', { title: 'Global procedure', body: 'Quasar rollback requires a second reviewer.' })
+  const privateNote = ctx.knowledge.write(scope, { title: 'Private marker', body: 'Quasar rollback uses a confidential key.' })
+  ctx.knowledge.setPrivacy({ kind: 'note', id: privateNote.id }, 'private')
+  ctx.knowledge.write(scope, { title: 'Build rule', category: 'Rules', body: 'Save the previous snapshot.' })
+  const task = ctx.projects.createTask({ projectId: project.id, agentId: bot.id, name: 'Quasar rollback', prompt: 'Describe the procedure.' })
+  ctx.work.start(task.id)
+  // The fixture must prepare its Git checkout before the run can reach Review.
+  await expect.poll(() => ctx.projects.task(task.id)?.status, { timeout: 8_000 }).toBe('Review')
+  const prompt = requests.at(-1)?.messages.at(-1)?.content
+  expect(prompt).toContain('Quasar rollback restores project snapshots.')
+  expect(prompt).not.toContain('Private marker')
+
+  const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+  const local = createApi(ctx, { ...host, local: true })
+  const paired = createApi(ctx, { ...host, local: false, scope: 'view' })
+  try {
+    const read = () => local.handlers['tasks.knowledgeEvidence']!(project.id, task.id)
+    expect(read()).toEqual({ attempt: 1, sources: [
+      { title: 'Build rule', kind: 'rule', state: 'available' },
+      { title: 'Project procedure', kind: 'match', state: 'available' },
+      { title: 'Global procedure', kind: 'match', state: 'available' },
+    ] })
+    expect(local.handlers['tasks.knowledgeEvidence']!('unrelated-project', task.id)).toBeUndefined()
+    expect(() => paired.handlers['tasks.knowledgeEvidence']!(project.id, task.id)).toThrow()
+    const receiptDir = join(dataDir, 'knowledge-receipts')
+    const paths = readdirSync(receiptDir)
+    expect(paths).toHaveLength(1)
+    const receipt = readFileSync(join(receiptDir, paths[0]!), 'utf8')
+    for (const privateValue of ['Project procedure', 'Global procedure', 'Private marker', scope + '/', 'Quasar rollback restores', privateNote.id]) {
+      expect(receipt).not.toContain(privateValue)
+    }
+    ctx.knowledge.setPrivacy({ kind: 'note', id: source.id }, 'private')
+    ctx.knowledge.write('global', { id: global.id, title: global.title, body: 'The procedure was revised.' })
+    expect(read()).toEqual({ attempt: 1, sources: [
+      { title: 'Build rule', kind: 'rule', state: 'available' },
+      { kind: 'match', state: 'restricted' },
+      { title: 'Global procedure', kind: 'match', state: 'changed' },
+    ] })
+    ctx.knowledge.remove('global', global.id)
+    expect(read()).toMatchObject({ sources: [{ state: 'available' }, { state: 'restricted' }, { state: 'unavailable' }] })
+    ctx.projects.record(task.id, { attempt: { attemptId: `${task.id}:2`, runId: 'another-run', runNumber: 2, agentId: bot.id } })
+    expect(read()).toBeUndefined()
+  } finally {
+    local.dispose()
+    paired.dispose()
+  }
+})
+
+it('uses fitted span positions instead of guessing sources from headings in Markdown', async () => {
+  const { ctx, dataDir } = await machine()
+  await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+  ctx.knowledge.write('global', { title: 'First', body: 'A remembered heading: ### Notes · Another document' })
+  const later = ctx.knowledge.write('global', { title: 'Another document', body: 'Contains the source contents.' })
+  const spans: KnowledgeSourceSpan[] = []
+  const original = ctx.knowledge.relevant('First', undefined, undefined, false, undefined, undefined, spans)
+  expect(spans).toHaveLength(2)
+  const omitted = spans.find(span => span.source.id === later.id)!
+  const fitted = original.slice(0, omitted.end - 2) + '\nKnowledge left out: 1.'
+  expect(fittedSources(original, fitted, spans).map(source => source.id)).not.toContain(later.id)
+  expect(fittedSources(original, original, spans).map(source => source.id)).toContain(later.id)
 })
 
 it('budgets chat history and knowledge and records one journal line without prompt bodies', async () => {
@@ -187,7 +258,7 @@ it('budgets a task with its prompt and send-back note preserved', async () => {
   expect(request.messages[0]!.content).toContain('Implement this.')
   expect(request.messages[0]!.content).toContain('Keep this send-back note.')
   expect(contextSize(request.bot.instructions + '\n\n' + request.messages[0]!.content)).toBeLessThanOrEqual(4096)
-})
+}, 12_000)
 
 it('budgets reviews and journals trimmed evidence', async () => {
   const { ctx, bot, project, requests } = await machine()

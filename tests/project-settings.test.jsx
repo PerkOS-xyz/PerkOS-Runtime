@@ -47,6 +47,33 @@ it('discloses file and note access under the Full access selection', async () =>
   expectNoWrites()
 })
 
+it('shows project permissions before assigning a reusable local profile', async () => {
+  const assignment = { seat: 'support', role: 'builder', agentId: 'worker', agentName: 'Assistant', nodeId: 'local' }
+  window.perkos.desks = {
+    reusableProfiles: vi.fn().mockResolvedValue([{ id: 'support', name: 'Support', profiles: [{ id: 'worker', name: 'Assistant', version: 2 }] }]),
+    profilePreview: vi.fn().mockResolvedValue({
+      revision: 'reviewed', seat: assignment, profile: { id: 'worker', name: 'Assistant', version: 2 },
+      runtime: 'local', access: 'full', workspaceConfigured: true, allowedCommands: 2, integrations: ['ticket-read'],
+    }),
+    assignProfile: vi.fn().mockResolvedValue(assignment),
+  }
+  await render({ project: { ...project, desk: { descriptor: {} } } })
+  await change(field('Access'), 'full')
+  expect(buttons('Reuse an agent profile')[0].disabled).toBe(true)
+  await change(field('Access'), 'ask')
+  await click('Reuse an agent profile')
+  await change(field('Vacant desk seat'), 'support')
+  await change(field('Agent profile'), 'worker')
+  expect(buttons('Assign profile')).toHaveLength(0)
+  await click('Preview access')
+  expect(container.querySelector('[aria-label="Project permission preview"]').textContent).toContain('Any command on this computer')
+  expect(container.textContent).toContain('Integrations require their own review: ticket-read')
+  expect(window.perkos.desks.assignProfile).not.toHaveBeenCalled()
+  await click('Assign profile')
+  expect(window.perkos.desks.assignProfile).toHaveBeenCalledExactlyOnceWith('p', 'support', 'worker', 'reviewed')
+  expect(container.querySelector('[role="status"]').textContent).toBe('Assistant assigned to Support.')
+})
+
 it('defaults to cleaning up finished tasks after 24 hours and saves both settings', async () => {
   await render()
   const cleanup = field('Clean up finished tasks')
@@ -602,4 +629,23 @@ it('shows commands another computer allowed, waiting or declined, with Approve a
 
   await render({ project })
   expect(container.querySelector('[aria-label="Commands allowed on another computer"]')).toBeNull()
+})
+
+it('requires a separate confirmation before applying a previewed Desk version', async () => {
+  const next = { from: 1, to: 2, name: 'Support', description: 'Updated Desk', changes: ['Description'] }
+  window.perkos.desks = {
+    importFile: vi.fn().mockResolvedValue('preview-1'),
+    updateFromFile: vi.fn().mockResolvedValue(next),
+  }
+  await render({ project: { ...project, desk: { id: 'support', version: 1, descriptor: {} } } })
+  await click('Audit')
+  await click('Choose Desk update file')
+  expect(container.querySelector('[aria-label="Desk version"]').textContent).toContain('Version 1 → 2')
+  expect(window.perkos.desks.updateFromFile).toHaveBeenCalledExactlyOnceWith('p', 'preview-1')
+  await click('Cancel Desk update')
+  expect(window.perkos.desks.updateFromFile).toHaveBeenCalledOnce()
+  await click('Choose Desk update file')
+  await click('Apply Desk update')
+  expect(window.perkos.desks.updateFromFile).toHaveBeenLastCalledWith('p', 'preview-1', 1)
+  expect(container.querySelector('[aria-label="Desk version"] [role="status"]').textContent).toContain('version 2')
 })

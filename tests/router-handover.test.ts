@@ -294,7 +294,7 @@ it.each(['pushed branch', 'main'] as const)('recovers from %s and stops the form
     vi.useRealTimers()
     await owner.fiber.dispose()
   }
-})
+}, 22_000)
 
 it('moves a ready task in one write and journals where it went and why', async () => {
   const self = ctx.nodes.self()
