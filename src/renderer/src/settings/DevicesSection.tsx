@@ -65,8 +65,8 @@ function GrantAuditTotals({ summary }: { summary: LendingAudit['summary'] }) {
     <dl>
       <dt>Accepted tasks</dt><dd>{summary.acceptedTasks}</dd>
       <dt>Receipts with both signatures</dt><dd>{summary.countersignedReceipts} / {summary.signedReceipts}</dd>
-      <dt>Known claims without a receipt</dt><dd>{summary.claimsWithoutReceipt}</dd>
-      <dt>Signed receipt usage</dt><dd>{formatLendingCount(summary.receiptUsage.tokens)} tokens · {formatLendingCount(summary.receiptUsage.minutes)} min</dd>
+      <dt>{summary.hasRevokedUsage ? 'Claims missing signed evidence' : 'Known claims without a receipt'}</dt><dd>{summary.claimsWithoutReceipt}</dd>
+      <dt>{summary.hasRevokedUsage ? 'Signed usage evidence' : 'Signed receipt usage'}</dt><dd>{formatLendingCount(summary.receiptUsage.tokens)} tokens · {formatLendingCount(summary.receiptUsage.minutes)} min</dd>
       <dt>Metered usage</dt><dd>{metered === undefined ? 'Unavailable' : `${metered.tasks} accepted tasks · ${formatLendingCount(metered.tokens)} tokens · ${formatLendingCount(metered.minutes)} min`}</dd>
       <dt>Reconciliation</dt><dd>{RECONCILIATION_LABEL[summary.reconciliation]}</dd>
       <dt>Grant lifecycle</dt><dd>{LENDING_ACCESS_LABEL[summary.access.state]}
@@ -119,15 +119,20 @@ function LendingCostEstimate({ result }: { result: LendingReconciliation }) {
 
 function LendingCopyComparison({ result }: { result: LendingReconciliation }) {
   return <section aria-label="Lending audit comparison">
-    <p role="status">{COPY_COMPARISON_LABEL[result.state]}</p>
+    <p role="status">{result.state === 'matched' && result.matchedRevocations !== undefined
+      ? 'The signed evidence in both copies agrees.' : COPY_COMPARISON_LABEL[result.state]}</p>
     {result.state !== 'invalid' && <dl>
       <dt>Agreed receipts</dt><dd>{result.matchedReceipts}</dd>
+      {result.matchedRevocations !== undefined && <><dt>Revoked attempts with agreed usage</dt><dd>{result.matchedRevocations}</dd></>}
       <dt>Pending claims</dt><dd>{result.pendingClaims}</dd>
       <dt>Divergent claims</dt><dd>{result.divergentClaims}</dd>
       <dt>Agreed usage</dt><dd>{result.observedUsage.tasks} accepted tasks · {formatLendingCount(result.observedUsage.tokens)} tokens · {formatLendingCount(result.observedUsage.minutes)} min</dd>
     </dl>}
-    {result.state === 'matched' && (result.metering === 'agreed' ? <LendingCostEstimate result={result} />
-      : <p className="hint">{result.metering === 'different' ? 'The signed meters and receipt totals disagree.' : 'The signed metered totals could not be verified.'} Cost estimate unavailable.</p>)}
+    {result.state === 'matched' && result.metering === 'agreed' && result.matchedRevocations === undefined && <LendingCostEstimate result={result} />}
+    {result.state === 'matched' && result.metering === 'agreed' && result.matchedRevocations !== undefined &&
+      <p className="hint">Cost estimates are unavailable for trails with revoked attempts.</p>}
+    {result.state === 'matched' && result.metering !== 'agreed' &&
+      <p className="hint">{result.metering === 'different' ? 'The signed meters and receipt totals disagree.' : 'The signed metered totals could not be verified.'} Cost estimate unavailable.</p>}
   </section>
 }
 

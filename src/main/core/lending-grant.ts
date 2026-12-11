@@ -2,9 +2,9 @@ import { LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
-import { LENDING_ACTIONS, type LendingAction, type LendingAudit, type LendingAuditSummary, type LendingGrant, type LendingGrantDraft, type LendingGrantUpdate, type LendingGrantView, type LendingLimits, type LendingOutcome, type LendingReconciliation, type LendingSandboxLimits, type LendingTaskRef, type LendingUsage } from '../../shared/contract'
+import { LENDING_ACTIONS, type LendingAction, type LendingAudit, type LendingAuditSummary, type LendingGrant, type LendingGrantDraft, type LendingGrantUpdate, type LendingGrantView, type LendingLimits, type LendingOutcome, type LendingReconciliation, type LendingRevokedUsage, type LendingSandboxLimits, type LendingTaskRef, type LendingUsage } from '../../shared/contract'
 import { appendLendingEvent, emptyLendingJournal, lendingReceiptHash, lendingReceipts, sameLendingClaim, verifiesLendingJournal,
-  verifiesLendingReceipt, type LendingJournal, type LendingJournalEvent, type LendingReceipt,
+  signLendingRevokedUsage, supportsLendingRevokedUsage, verifiesLendingReceipt, type LendingJournal, type LendingJournalEvent, type LendingReceipt,
   type LendingTaskJournalEvent, type SettledLendingReceipt } from '../plugins/lending/journal'
 import { signEnd, verifiesEnd } from './link-ended'
 import { proofKey, signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
@@ -18,7 +18,7 @@ export const LENDING_GRANTS_HEADER = 'perkos-lending-grants'
 const EMPTY_USAGE: LendingUsage = { tasks: 0, tokens: 0, minutes: 0 }
 type GrantBody = Omit<LendingGrant, 'signature'>
 type Notice = 'warning' | 'exhausted' | 'ended'
-type KeptGrant = LendingGrantView & { issuerKey: PublicJwk; endProof?: string; linkEndedAt?: number; journal?: LendingJournal }
+type KeptGrant = LendingGrantView & { issuerKey: PublicJwk; endProof?: string; linkEndedAt?: number; journal?: LendingJournal; revokedUsage?: LendingRevokedUsage }
 
 /** A closed device link also ends the local record, independently of its signed grant history. */
 function grantEnd(grant: KeptGrant): number | undefined {
@@ -179,21 +179,29 @@ function auditSummary(record: KeptGrant, journal: LendingJournal, receipts: Retu
       if (receipt.outcome === 'accepted') accepted.add(receipt.taskId)
     }
   }
-  const balanced = meteredUsage !== undefined && meteredAgainst(meteredUsage, { tasks: accepted.size, ...receiptUsage }, receipts.length)
+  const revoked = supportsLendingRevokedUsage(record.revokedUsage, record.grant, journal) ? record.revokedUsage : undefined
+  if (revoked !== undefined) {
+    observed.delete(claimKey(revoked.task))
+    receiptUsage.tokens += revoked.tokens
+    receiptUsage.minutes += revoked.minutes
+  }
+  const count = receipts.length + (revoked === undefined ? 0 : 1)
+  const balanced = meteredUsage !== undefined && meteredAgainst(meteredUsage, { tasks: accepted.size, ...receiptUsage }, count)
   const reconciliation = meteredUsage === undefined ? 'unavailable' : !balanced ? 'difference'
     : observed.size > 0 || countersignedReceipts !== receipts.length ? 'pending'
-    : receipts.length === 0 ? 'no-activity' : 'matched'
+    : count === 0 ? 'no-activity' : 'matched'
   const at = grantEnd(record)
   const access: LendingAuditSummary['access'] = at === undefined
     ? { state: record.grant.limits.until <= Date.now() ? 'expired' : 'active', journalSigned: false }
     : { state: record.endedAt === undefined ? 'link-ended' : 'grant-ended', at,
         journalSigned: journal.entries.some(({ event }) => event.kind === 'ended' && event.endedAt === at) }
   return { direction: record.direction, acceptedTasks: accepted.size, signedReceipts: receipts.length, countersignedReceipts,
-    claimsWithoutReceipt: observed.size, receiptUsage, ...(meteredUsage === undefined ? {} : { meteredUsage }), reconciliation, access }
+    claimsWithoutReceipt: observed.size, receiptUsage, ...(revoked === undefined ? {} : { hasRevokedUsage: true }),
+    ...(meteredUsage === undefined ? {} : { meteredUsage }), reconciliation, access }
 }
 
 type ClaimReceipt = Pick<LendingReceipt, 'taskId' | 'tokens' | 'minutes'> & { hash: string; outcome?: LendingOutcome }
-type ClaimEvidence = { receipt?: ClaimReceipt; divergent?: true }
+type ClaimEvidence = { receipt?: ClaimReceipt; revoked?: LendingRevokedUsage; divergent?: true }
 
 function auditMeter(proof: unknown, grant: LendingGrant, head: LendingJournal['head'], author: string): LendingUsage | undefined {
   const key = proofKey(proof)
@@ -204,7 +212,7 @@ function auditMeter(proof: unknown, grant: LendingGrant, head: LendingJournal['h
 }
 
 function readAuditCopy(value: unknown, direction: LendingGrantView['direction']) {
-  const { grant, issuerKey, journal, meteringProof } = fields(value)
+  const { grant, issuerKey, journal, meteringProof, revokedUsage } = fields(value)
   const chain = journal as LendingJournal | undefined
   try {
     if (!chain || !Array.isArray(chain.entries) || !verifiesLendingGrant(grant, issuerKey as PublicJwk)) return undefined
@@ -234,6 +242,10 @@ function readAuditCopy(value: unknown, direction: LendingGrantView['direction'])
       existing.outcome = outcome
     }
   }
+  if (supportsLendingRevokedUsage(revokedUsage, grant, chain)) {
+    const activity = claims.get(claimKey(revokedUsage.task))
+    if (activity !== undefined) activity.revoked = revokedUsage
+  }
   const author = direction === 'lent' ? grant.issuer : grant.holder
   return { grant, claims, signed: chain.entries.length > 0, meter: auditMeter(meteringProof, grant, chain.head, author) }
 }
@@ -249,6 +261,7 @@ export function reconcileLendingAudits(expectedGrant: LendingGrant, lenderCopy: 
   }
 
   let matchedReceipts = 0
+  let matchedRevocations = 0
   let pendingClaims = 0
   let divergentClaims = 0
   let observedUsage = { ...EMPTY_USAGE }
@@ -258,9 +271,24 @@ export function reconcileLendingAudits(expectedGrant: LendingGrant, lenderCopy: 
     const borrowed = borrower.claims.get(claim)
     const left = lent?.receipt
     const right = borrowed?.receipt
+    const leftRevoked = lent?.revoked
+    const rightRevoked = borrowed?.revoked
     if (lent?.divergent || borrowed?.divergent || (left !== undefined && right !== undefined
       && (left.hash !== right.hash || (left.outcome !== undefined && right.outcome !== undefined && left.outcome !== right.outcome)))) {
       divergentClaims++
+      continue
+    }
+    if (leftRevoked !== undefined || rightRevoked !== undefined) {
+      if (left !== undefined || right !== undefined || (leftRevoked !== undefined && rightRevoked !== undefined
+        && !isDeepStrictEqual(leftRevoked, rightRevoked))) { divergentClaims++; continue }
+      if (leftRevoked === undefined || rightRevoked === undefined || lender.meter === undefined || borrower.meter === undefined) {
+        pendingClaims++
+        continue
+      }
+      try {
+        observedUsage = addUsage(observedUsage, { tasks: 0, tokens: leftRevoked.tokens, minutes: leftRevoked.minutes })
+        matchedRevocations++
+      } catch { return { state: 'invalid', invalid: 'usage' } }
       continue
     }
     if (left?.outcome === undefined || right?.outcome === undefined) {
@@ -276,17 +304,19 @@ export function reconcileLendingAudits(expectedGrant: LendingGrant, lenderCopy: 
       return { state: 'invalid', invalid: 'usage' }
     }
   }
+  const count = matchedReceipts + matchedRevocations
   const state = divergentClaims > 0 ? 'divergent'
     : pendingClaims > 0 || !lender.signed || !borrower.signed ? 'pending'
-      : matchedReceipts === 0 ? 'no-activity' : 'matched'
+      : count === 0 ? 'no-activity' : 'matched'
   const comparison: Exclude<LendingReconciliation, { state: 'invalid' }> = {
     state, matchedReceipts, pendingClaims, divergentClaims, observedUsage,
+    ...(matchedRevocations === 0 ? {} : { matchedRevocations }),
   }
   if (state !== 'matched') return comparison
   if (lender.meter === undefined || borrower.meter === undefined) return { ...comparison, metering: 'unverified' }
-  const agreed = meteredAgainst(lender.meter, observedUsage, matchedReceipts)
-    && meteredAgainst(borrower.meter, observedUsage, matchedReceipts)
-    && meteredAgainst(lender.meter, borrower.meter, matchedReceipts)
+  const agreed = meteredAgainst(lender.meter, observedUsage, count)
+    && meteredAgainst(borrower.meter, observedUsage, count)
+    && meteredAgainst(lender.meter, borrower.meter, count)
   return { ...comparison, metering: agreed ? 'agreed' : 'different' }
 }
 
@@ -395,7 +425,8 @@ export class LendingGrants {
     const meteringProof = author === undefined || summary.meteredUsage === undefined ? undefined
       : author.sign(METER_PROOF, { grantId, head: journal.head, usage: summary.meteredUsage }, true)
     return { grant: record.grant, issuerKey: record.issuerKey, journal, receiptHashes: receipts.map(lendingReceiptHash),
-      summary, ...(meteringProof === undefined ? {} : { meteringProof }) }
+      summary, ...(meteringProof === undefined ? {} : { meteringProof }),
+      ...(supportsLendingRevokedUsage(record.revokedUsage, record.grant, journal) ? { revokedUsage: record.revokedUsage } : {}) }
   }
 
   reconcileAudit(grantId: string, peerCopy: unknown): LendingReconciliation {
@@ -469,10 +500,11 @@ export class LendingGrants {
   }
 
   updates(key: NodeKey, holder: string, only?: string): LendingGrantUpdate[] {
-    return this.stored().flatMap(({ direction, grant, usage, endedAt, linkEndedAt }) => {
+    return this.stored().flatMap(({ direction, grant, usage, endedAt, linkEndedAt, revokedUsage }) => {
       if (direction !== 'lent' || grant.issuer !== key.thumbprint || grant.holder !== holder
         || linkEndedAt !== undefined || (only !== undefined && grant.id !== only)) return []
-      return [{ grant, usage, ...(endedAt === undefined ? {} : { endedAt, endProof: signEnd(key, endClaims(grant, endedAt)) }) }]
+      return [{ grant, usage, ...(endedAt === undefined ? {} : { endedAt, endProof: signEnd(key, endClaims(grant, endedAt)),
+        ...(revokedUsage === undefined ? {} : { revokedUsage }) }) }]
     })
   }
 
@@ -496,7 +528,10 @@ export class LendingGrants {
         usage = { tasks: Math.max(usage.tasks, before.usage.tasks), tokens: Math.max(usage.tokens, before.usage.tokens),
           minutes: Math.max(usage.minutes, before.usage.minutes) }
       }
-      if (endedAt === before.endedAt && isDeepStrictEqual(usage, before.usage)) return
+      if (endedAt === before.endedAt && isDeepStrictEqual(usage, before.usage)) {
+        this.receiveRevokedUsage(grant.id, holder, update.revokedUsage)
+        return
+      }
     }
     let next: KeptGrant = { ...before, grant, usage, peerName, direction: 'borrowed', issuerKey, endedAt, endProof }
     const event = before === undefined ? { kind: 'issued', usage } as const
@@ -505,10 +540,41 @@ export class LendingGrants {
       this.persist(current, next)
       try { this.notify(next, before) }
       finally { this.auditEnd(grant.id, holder, event) }
+      this.receiveRevokedUsage(grant.id, holder, update.revokedUsage)
       return
     }
     if (event !== undefined) next = this.append(next, holder, event)
     this.keep(current, next, before)
+    this.receiveRevokedUsage(grant.id, holder, update.revokedUsage)
+  }
+
+  private receiveRevokedUsage(id: string, holder: NodeKey, value: unknown): void {
+    if (value === undefined) return
+    this.audit(id, () => {
+      const current = this.stored()
+      const before = current.find(record => record.direction === 'borrowed' && record.grant.id === id)
+      if (before?.endedAt === undefined || before.revokedUsage !== undefined || before.linkEndedAt !== undefined) return
+      const journal = this.journalFor(before)
+      if (!supportsLendingRevokedUsage(value, before.grant, journal, false) || value.endedAt !== before.endedAt
+        || value.tokens > before.usage.tokens || value.minutes > before.usage.minutes) return
+      const event = { kind: 'finished', task: value.task, tokens: value.tokens, minutes: value.minutes } as const
+      const next = journal.entries.some(entry => isDeepStrictEqual(entry.event, event)) ? before : this.append(before, holder, event)
+      this.keep(current, { ...next, revokedUsage: value }, before)
+    })
+  }
+
+  /** Replay only immutable audit evidence. The lender's ordinary usage write already metered this work. */
+  recordRevokedUsage(task: LendingTaskRef, bundleHash: string, tokens: number, minutes: number): void {
+    this.audit(task.grantId, () => {
+      const current = this.stored()
+      const before = current.find(record => record.direction === 'lent' && record.grant.id === task.grantId)
+      if (before?.endedAt === undefined || before.revokedUsage !== undefined || before.linkEndedAt !== undefined) return
+      const key = this.localAuthor(before)
+      if (key === undefined) return
+      const revokedUsage = signLendingRevokedUsage(key, before.grant, { task, bundleHash, tokens, minutes, endedAt: before.endedAt })
+      if (!supportsLendingRevokedUsage(revokedUsage, before.grant, this.journalFor(before))) return
+      this.keep(current, { ...before, revokedUsage }, before)
+    })
   }
 
   end(id: string): void {

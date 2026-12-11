@@ -34,6 +34,7 @@ describe('reconciled lending cost', () => {
     expect(estimateLendingCost({ ...agreed, state: 'pending' }, 'USD', '7', '2', '')).toBeUndefined()
     expect(estimateLendingCost({ ...agreed, metering: 'different' }, 'USD', '7', '2', '')).toBeUndefined()
     expect(estimateLendingCost({ ...agreed, metering: undefined }, 'USD', '7', '2', '')).toBeUndefined()
+    expect(estimateLendingCost({ ...agreed, matchedRevocations: 1 }, 'USD', '7', '2', '')).toBeUndefined()
     expect(estimateLendingCost({ ...agreed, observedUsage: { tasks: 4, tokens: 3, minutes: 1 } }, 'USD', '7', '2', '')).toBeUndefined()
     expect(estimateLendingCost({ ...agreed, observedUsage: { ...agreed.observedUsage, minutes: Number.POSITIVE_INFINITY } }, 'USD', '7', '2', '')).toBeUndefined()
     expect(estimateLendingCost(agreed, 'not-currency', '7', '2', '')).toBeUndefined()

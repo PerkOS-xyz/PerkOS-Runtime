@@ -2026,6 +2026,8 @@ export type LendingReceipt = LendingTaskRef & {
 }
 export type SettledLendingReceipt = LendingReceipt & { outcome: LendingOutcome; countersignature: string }
 export type LendingPatchPayload = { patch: string; unfinished: boolean; receipt?: LendingReceipt }
+/** Exact measured use after ending a grant, with no result or delivery claim. */
+export type LendingRevokedUsage = { task: LendingTaskRef; bundleHash: string; endedAt: number; tokens: number; minutes: number; signature: string }
 
 export type LendingTaskJournalEvent =
   | { kind: 'submitted'; task: LendingTaskRef; textHash: string; bundleHash: string }
@@ -2051,10 +2053,11 @@ export interface LendingAuditSummary {
   /** Unique issuer-signed receipts and how many also carry the borrower's signed outcome. */
   signedReceipts: number
   countersignedReceipts: number
-  /** Known task/claim counters with journal activity but no receipt. */
+  /** Known task/claim counters with journal activity but no signed usage evidence. */
   claimsWithoutReceipt: number
-  /** Signed usage of all receipts, including retries, rejected runs and receipts awaiting an outcome. */
+  /** Signed usage of receipts and authenticated revocation closures. */
   receiptUsage: Pick<LendingUsage, 'tokens' | 'minutes'>
+  hasRevokedUsage?: true
   meteredUsage?: LendingUsage
   /** Comparison on this computer, independent of delivery to the other computer. */
   reconciliation: 'no-activity' | 'pending' | 'difference' | 'matched' | 'unavailable'
@@ -2065,6 +2068,8 @@ export type LendingReconciliation =
   | {
       state: 'no-activity' | 'pending' | 'matched' | 'divergent'
       matchedReceipts: number
+      /** Revoked attempts authenticated by both supplied journals. Never counts as an accepted task. */
+      matchedRevocations?: number
       pendingClaims: number
       divergentClaims: number
       observedUsage: LendingUsage
@@ -2075,6 +2080,7 @@ export type LendingReconciliation =
 export type LendingAudit = {
   grant: LendingGrant; issuerKey: PublicJwk; journal: LendingJournal; receiptHashes: string[]; summary: LendingAuditSummary
   meteringProof?: string
+  revokedUsage?: LendingRevokedUsage
 }
 
 export const LENDING_TASK_STATES = ['queued', 'running', 'waiting for an answer', 'done', 'failed', 'cancelled', 'rejected'] as const
@@ -2123,6 +2129,7 @@ export interface LendingGrantUpdate {
   usage: LendingUsage
   endedAt?: number
   endProof?: string
+  revokedUsage?: LendingRevokedUsage
 }
 
 /** A device paired to reach this computer's agents, such as the person's phone. */
