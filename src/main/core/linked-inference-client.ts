@@ -178,7 +178,7 @@ export class LinkedInferenceClient {
   }
 
   private returnCapacity({ nodeId, identity, binding, grant }: Pick<Reservation, 'nodeId' | 'identity' | 'binding' | 'grant'>): Promise<boolean> {
-    // On a dead link the provider also releases the slot when the authenticated socket closes.
+    // Silent: Keep release unconfirmed for retry. The provider frees the slot when the connection closes.
     return this.ctx.get('nodes')?.releaseLinkedInference(nodeId, grant.id, binding, identity).catch(() => false) ?? Promise.resolve(false)
   }
 

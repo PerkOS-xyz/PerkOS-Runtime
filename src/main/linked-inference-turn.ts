@@ -15,6 +15,7 @@ export class LinkedInferenceTurn {
     this.signal.addEventListener('abort', () => {
       ended()
       this.remainder = Buffer.alloc(0)
+      // Silent: The turn has ended even if the reader has already closed with an error.
       void this.reader?.cancel().catch(() => {})
     }, { once: true })
   }
