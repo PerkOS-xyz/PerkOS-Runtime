@@ -724,6 +724,8 @@ export interface MergeSubmission {
   actor: string
   at: number
   automatic?: { approvalAt: number; repository: string; branch: string }
+  /** The protected rate-limit wait that permitted resumption. Base is the tip checked before sending. */
+  resumedManual?: { retryAt: number; repository: string; branch: string; base: string; approvalAt?: number; approvalBy?: string; runId?: string }
   train?: {
     repository: string
     base: string

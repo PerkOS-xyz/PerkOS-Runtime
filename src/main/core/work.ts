@@ -58,7 +58,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUNTIME_ACCESS_ACTION, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { DEFAULT_CLEANUP_GRACE_HOURS, MAX_BUILDER_LIMIT, type RouteClass } from '../../shared/contract'
-import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, OwnerMergeSubmission, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskCompletion, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, MergeSubmission, OwnerMergeSubmission, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskCompletion, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, nextOwnerCounter, queuedWorkRecorded, TASK_LEASE_RENEW_MS } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
@@ -597,6 +597,12 @@ function retryUntouchedMerge(error: unknown): string {
 function pendingOwnerSubmission(task: Task): OwnerMergeSubmission | undefined {
   const receipt = task.ownerMergeSubmission
   if (task.status !== 'Done' && receipt?.pr === task.pr) return receipt
+}
+
+function matchesManualResume(task: Task, resume: NonNullable<MergeSubmission['resumedManual']>): boolean {
+  return task.mergeRequest?.resumeManualMerge === true && Number.isSafeInteger(resume.retryAt)
+    && task.pushRepo?.toLowerCase() === resume.repository && task.branch === resume.branch
+    && task.mergeApproval?.at === resume.approvalAt && task.approvalBy === resume.approvalBy && task.attempt?.runId === resume.runId
 }
 
 async function sendRecordedMerge(send: () => Promise<PullRequestMergeResult>, guarded: boolean,
@@ -4237,7 +4243,7 @@ export class Work extends Service {
       return
     }
     const resumeGithub = request.state === 'retry' && isGithubMergeRetry(request.reason) && request.resumeManualMerge === true
-    if (resumeGithub && (!accept || request.retryAt === undefined || request.retryAt > Date.now())) return
+    if (resumeGithub && (!accept || request.retryAt === undefined || request.retryAt > Date.now() || !task.pushRepo || !task.branch)) return
     if (workflow && (automatic || !personDirected(by)) && !resumeGithub) return
     if (workflow && accept) {
       if (task.approvalBy !== 'person' || !task.mergeApproval || task.approvedHead !== request.head || task.pr !== request.pr) return
@@ -4245,7 +4251,9 @@ export class Work extends Service {
       const fresh = this.ctx.projects.task(taskId)
       if (this.mergeBusy.has(taskId) || fresh?.mergeApproval?.at !== task.mergeApproval.at
         || fresh?.mergeRequest?.id !== requestId || fresh.mergeRequest.state !== request.state
-        || fresh.dispatchState !== 'awaiting_merge' || fresh.approvedHead !== request.head) return
+        || fresh.dispatchState !== 'awaiting_merge' || fresh.approvedHead !== request.head
+        || resumeGithub && (fresh.mergeRequest.resumeManualMerge !== true || fresh.mergeRequest.retryAt !== request.retryAt
+          || fresh.mergeRequest.reason !== request.reason || fresh.mergeRequest.pr !== request.pr || fresh.mergeRequest.head !== request.head)) return
     }
     if (accept && this.diskHold !== undefined) return
     // Older versions saved this only after an authorized merge had reached the host.
@@ -4297,20 +4305,27 @@ export class Work extends Service {
     const configured = automatic && !resumeGithub && by?.kind === 'sparky' && project.mergeAfterApproval === true
       && task.approvalBy === 'person' && task.mergeApproval && task.pushRepo && task.branch
       ? { approvalAt: task.mergeApproval.at, repository: task.pushRepo.toLowerCase(), branch: task.branch } : undefined
-    const submitPullRequestMerge: MergeOptions['submitPullRequestMerge'] = by && ((!automatic && personDirected(by)) || configured) ? async (baseRef, send, train) => {
+    const submitPullRequestMerge: MergeOptions['submitPullRequestMerge'] = resumeGithub || by && ((!automatic && personDirected(by)) || configured) ? async (baseRef, send, train, base) => {
       const fresh = activeApproval()
       const card = fresh?.mergeRequest
       if (!card || card.submission || (train && (fresh?.pushRepo?.toLowerCase() !== train.repository || fresh?.branch !== task.branch))
         || (configured && (fresh?.approvalBy !== 'person' || fresh.pushRepo?.toLowerCase() !== configured.repository || fresh.branch !== configured.branch))) {
         throw new MergeSubmissionUnconfirmed()
       }
-      const actor = initiatorText(by)
+      const resumedManual = resumeGithub && request.retryAt !== undefined && task.pushRepo && task.branch
+        ? { retryAt: request.retryAt, repository: task.pushRepo.toLowerCase(), branch: task.branch, base,
+          approvalAt: task.mergeApproval?.at, approvalBy: task.approvalBy, runId: task.attempt?.runId } : undefined
+      if (resumeGithub && (!resumedManual || !fresh || !matchesManualResume(fresh, resumedManual))) throw new MergeSubmissionUnconfirmed()
+      // The protected retry record shows that a manual decision happened without naming its original actor.
+      const actor = resumedManual || !by ? 'unrecorded' : initiatorText(by)
       const identity: unknown[] = [task.projectId, taskId, requestId, request.pr, request.head, baseRef, actor]
       if (train) identity.push(train)
       if (configured) identity.push(configured)
+      if (resumedManual) identity.push(resumedManual)
       const receiptId = createHash('sha256').update(JSON.stringify(identity)).digest('hex')
       this.ctx.projects.recordMergeSubmission(task, card, { receiptId, requestId, pr: request.pr, head: request.head, baseRef, actor, at: Date.now(),
-        ...(train && { train }), ...(configured && { automatic: configured }) })
+        ...(train && { train }), ...(configured && { automatic: configured }), ...(resumedManual && { resumedManual }) })
+      if (resumedManual && activeApproval()?.mergeRequest?.submission?.receiptId !== receiptId) throw new MergeSubmissionUnconfirmed()
       const clearDeclined = () => {
         const current = activeApproval()?.mergeRequest
         if (current?.submission?.receiptId !== receiptId) throw new MergeSubmissionUnconfirmed()
@@ -4360,7 +4375,7 @@ export class Work extends Service {
             return fresh?.name === task.name && fresh.prompt === task.prompt && fresh.acceptance === task.acceptance
           }, request.head, {
             ...options,
-            submitPullRequestMerge,
+            submitPullRequestMerge, checkSubmissionTarget: resumeGithub,
             sensitivePaths: Array.isArray(request.sensitiveApprovals) ? request.sensitiveApprovals : [],
             reusedChecks: note => { mergeCheckReuse = note },
             mainChecked: result => this.recordPostMergeCheckFailure(task, result),
@@ -4402,9 +4417,17 @@ export class Work extends Service {
           }).catch(retryUntouchedMerge), output => { mergeCheckOutput = output }, fields)
           const current = activeApproval()
           if (!current) return
-          const merged = notice.startsWith('Merged by') || notice === 'Already merged'
-          if (current.mergeRequest?.submission && !merged) {
-            this.ctx.projects.recordMerge(current, { ...current.mergeRequest, state: 'blocked', reason: MERGE_RESULT_UNCONFIRMED }, by)
+          let merged = notice.startsWith('Merged by') || notice === 'Already merged'
+          const card = current.mergeRequest
+          const submission = card?.submission
+          if (merged && submission?.resumedManual) {
+            const github = this.mergeGithub(current)
+            const pr: unknown = JSON.parse(await github(['api', `repos/${submission.resumedManual.repository}/pulls/${submission.pr.split('/').pop()}`]))
+            merged = await this.resumedMergeLanded(current, submission, github, pr)
+            if (activeApproval() !== current) return
+          }
+          if (card && submission && !merged) {
+            this.ctx.projects.recordMerge(current, { ...card, state: 'blocked', reason: MERGE_RESULT_UNCONFIRMED }, by)
             return
           }
           if (githubRetryAt !== undefined) {
@@ -4495,6 +4518,24 @@ export class Work extends Service {
     return field(comparison, 'status') === 'ahead' && field(field(comparison, 'merge_base_commit'), 'sha') === commit
   }
 
+  private async resumedMergeLanded(task: Task, submission: MergeSubmission, github: typeof hostGithub, pr: unknown): Promise<boolean> {
+    const resume = submission.resumedManual
+    if (!resume || !matchesManualResume(task, resume) || resume.retryAt > submission.at
+      || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(resume.base) || submission.requestId !== task.mergeRequest?.id
+      || submission.pr !== task.pr || submission.head !== task.approvedHead) return false
+    const head = field(pr, 'head'), base = field(pr, 'base')
+    const repository = (value: unknown) => {
+      const name = field(field(value, 'repo'), 'full_name')
+      return typeof name === 'string' ? name.toLowerCase() : undefined
+    }
+    if (field(pr, 'state') !== 'closed' || field(pr, 'merged') !== true || field(pr, 'number') !== Number(submission.pr.split('/').pop())
+      || field(head, 'sha') !== submission.head || field(head, 'ref') !== resume.branch || repository(head) !== resume.repository
+      || field(base, 'ref') !== submission.baseRef || repository(base) !== resume.repository) return false
+    const train = submission.train
+    if (train !== undefined && (train?.repository !== resume.repository || train.base !== resume.base)) return false
+    return this.mergeSubmissionCommitLanded(github, resume.repository, submission.baseRef, train === undefined ? field(pr, 'merge_commit_sha') : train.commit)
+  }
+
   private async prepareTaskMerge(project: Project, task: Task, reconcileOnly: boolean): Promise<void> {
     const updater = this.ctx.nodes.updater
     const held = () => reconcileOnly || this.diskHold !== undefined || updater?.draining || updater?.applying
@@ -4504,6 +4545,7 @@ export class Work extends Service {
     if (!project.merger || project.merger.nodeId !== this.ctx.nodes.self().id || this.mergeBusy.has(task.id) || this.ownerHandlesMerge(project, task)) return
     const old = task.mergeRequest
     const sameApproval = old?.pr === task.pr && old?.head === task.approvedHead
+    if (old?.submission?.resumedManual && old.pr === task.pr && !sameApproval) return
     if (sameApproval && old.state === 'retry' && old.retryAt !== undefined && isGithubMergeRetry(old.reason)) {
       if (old.retryAt > Date.now()) {
         this.wakeMergesAt(old.retryAt)
@@ -4526,15 +4568,16 @@ export class Work extends Service {
         const matches = pr.number === Number(old.pr.split('/').pop()) && pr.head?.sha === old.head && pr.head?.ref === current.branch
           && typeof current.pushRepo === 'string' && pr.head?.repo?.full_name?.toLowerCase() === current.pushRepo.toLowerCase()
           && pr.base?.ref === old.submission.baseRef && pr.base?.repo?.full_name?.toLowerCase() === current.pushRepo.toLowerCase()
-        const { automatic, train } = old.submission
+        const { automatic, train, resumedManual } = old.submission
         let confirmed = matches && pr.state === 'closed' && pr.merged === true
           && (automatic === undefined || (current.approvalBy === 'person' && automatic.approvalAt === current.mergeApproval?.at
             && automatic.repository === current.pushRepo?.toLowerCase() && automatic.branch === current.branch))
-        if (confirmed && (train !== undefined || automatic !== undefined)) {
+        if (confirmed && (train !== undefined || automatic !== undefined || resumedManual !== undefined)) {
           const repository = train?.repository ?? automatic?.repository
           const commit = train !== undefined ? train.commit : pr.merge_commit_sha
-          confirmed = repository !== undefined && repository === current.pushRepo?.toLowerCase()
-            && await this.mergeSubmissionCommitLanded(github, repository, old.submission.baseRef, commit)
+          confirmed = resumedManual !== undefined ? await this.resumedMergeLanded(current, old.submission, github, pr)
+            : repository !== undefined && repository === current.pushRepo?.toLowerCase()
+              && await this.mergeSubmissionCommitLanded(github, repository, old.submission.baseRef, commit)
           if (this.gone() || updater?.applying || this.ctx.projects.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id
             || this.ctx.projects.task(task.id) !== current) return
         }
@@ -5270,6 +5313,8 @@ export class Work extends Service {
     if (!taskHasMergeTarget(task)) return undefined
     if (task.completion && task.completion.kind !== 'closed-without-merge') return task.completion
     const url = task.pr ?? task.mergeRequest?.pr
+    const card = task.mergeRequest
+    if (card?.submission?.resumedManual && card.pr === url && card.state !== 'merged') throw new MergeSubmissionUnconfirmed()
     const submission = pendingOwnerSubmission(task)
     if (submission) {
       if (await this.readOwnerMergeResult(task, submission)) return { kind: 'pull-request', pr: submission.pr }
@@ -5553,7 +5598,7 @@ export class Work extends Service {
       const current = this.ctx.projects.currentBoardTask(task.projectId, task.id)
       if (current?.pr === url && current.dispatchState === 'awaiting_merge' && this.ctx.projects.owns(current)) {
         const receipt = current.mergeRequest?.submission
-        if (pendingOwnerSubmission(current) || (receipt?.train !== undefined || receipt?.automatic !== undefined) && receipt.pr === url
+        if (pendingOwnerSubmission(current) || (receipt?.train !== undefined || receipt?.automatic !== undefined || receipt?.resumedManual !== undefined) && receipt.pr === url
           && current.mergeRequest?.state !== 'merged') return undefined
         this.ctx.projects.record(task.id, { dispatchState: null, error: `Pull request #${pr.number} was closed without merging. Approve again to open a new one, or send it back.` })
       }

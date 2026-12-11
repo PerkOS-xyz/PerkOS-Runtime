@@ -612,6 +612,7 @@ export class MergeSubmissionUnconfirmed extends Error {
 
 export interface MergeOptions {
   submitPullRequestMerge?: (baseRef: string, send: () => Promise<PullRequestMergeResult>, train: MergeSubmission['train'], base: string) => Promise<PullRequestMergeResult>
+  checkSubmissionTarget?: boolean
   peerChecks?: (input: MergeCheckInput, turn: MergeTurn | undefined, ready?: () => void) => Promise<PeerMergeAnswer | false>
   /** Check with a linked worker, or use the builder, before taking the project merge turn. */
   reviewerChecks?: 'builder' | ((input: MergeCheckInput) => Promise<PeerMergeAnswer | 'builder' | 'unavailable'>)
@@ -1925,7 +1926,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       let mergeCommit: string | undefined
       const trainHeads = testedHeads
       const train = options.train
-      if (options.submitPullRequestMerge && (!acceptedHead || trainHeads && train)
+      if (options.submitPullRequestMerge && (!acceptedHead || trainHeads && train || options.checkSubmissionTarget)
         && (currentPr.number !== pr.number || currentPr.head.ref !== task.branch
           || currentPr.head.repo?.full_name?.toLowerCase() !== repo.toLowerCase()
           || currentPr.base.repo?.full_name?.toLowerCase() !== repo.toLowerCase())) wait('pull request identity changed')
