@@ -1907,6 +1907,16 @@ export interface LendingAuditSummary {
   reconciliation: 'no-activity' | 'pending' | 'difference' | 'matched' | 'unavailable'
   access: { state: 'active' | 'expired' | 'grant-ended' | 'link-ended'; at?: number; journalSigned: boolean }
 }
+export type LendingReconciliation =
+  | { state: 'invalid'; invalid: 'lender' | 'borrower' | 'contract' | 'usage' }
+  | {
+      state: 'no-activity' | 'pending' | 'matched' | 'divergent'
+      matchedReceipts: number
+      pendingClaims: number
+      divergentClaims: number
+      observedUsage: LendingUsage
+    }
+
 export type LendingAudit = {
   grant: LendingGrant; issuerKey: PublicJwk; journal: LendingJournal; receiptHashes: string[]; summary: LendingAuditSummary
 }
@@ -2792,6 +2802,7 @@ export interface PerkosApi {
     lendingNotes(): Promise<LendingNoteOption[]>
     lendingAudit(grantId: string): Promise<LendingAudit>
     exportLendingAudit(grantId: string): Promise<boolean>
+    reconcileLendingAudit(grantId: string): Promise<LendingReconciliation | null>
     saveLendingSeat(id: string | undefined, draft: LendingSeatDraft): Promise<void>
     inviteForLending(address: string, offer?: LendingOfferDraft): Promise<void>
     issueLendingGrant(deviceId: string, draft: LendingGrantDraft): Promise<void>

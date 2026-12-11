@@ -2,23 +2,29 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { EventEmitter } from 'node:events'
+import { generateKeyPairSync } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import type { BrowserWindow } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE } from '../src/main/api'
 import { AppWindows } from '../src/main/app-windows'
+import { LendingGrants } from '../src/main/core/lending-grant'
+import { NodeKey } from '../src/main/core/node-key'
+import type { RemoteAccess } from '../src/main/remote'
+import { countersignLendingReceipt, lendingContentHash, signLendingReceipt } from '../src/main/plugins/lending/journal'
 import { connectBridge, EVENT_CHANNEL } from '../src/main/bridge'
 import { forwardEvents } from '../src/main/events'
 import { BOARD_VERSION, type BoardDelta } from '../src/shared/board-events'
 
 import { buildApi } from '../src/shared/client'
+import { LENDING_ACTIONS } from '../src/shared/contract'
 import { readDesk } from '../src/shared/desks'
 
 type Sender = { sender: unknown; senderFrame?: unknown }
 const { handlers, save, open } = vi.hoisted(() => ({
   handlers: new Map<string, (event: Sender, ...args: unknown[]) => Promise<unknown>>(),
   save: vi.fn(async (): Promise<{ canceled: boolean; filePath?: string }> => ({ canceled: true })),
-  open: vi.fn(async () => ({ canceled: true })),
+  open: vi.fn(async (): Promise<{ canceled: boolean; filePaths: string[] }> => ({ canceled: true, filePaths: [] })),
 }))
 vi.mock('electron', () => ({
   dialog: { showSaveDialog: save, showOpenDialog: open },
@@ -35,14 +41,14 @@ function makeWindow() {
 }
 
 let cleanup: () => Promise<void>
-function setup(registered: boolean) {
+function setup(registered: boolean, remote?: RemoteAccess) {
   const ctx = new Context()
   const first = makeWindow()
   const second = makeWindow()
   const windows = registered ? new AppWindows() : undefined
   windows?.add(first.window)
   windows?.add(second.window)
-  const disconnect = connectBridge(ctx, first.window, undefined, windows)
+  const disconnect = connectBridge(ctx, first.window, remote, windows)
   cleanup = async () => {
     disconnect()
     await ctx.fiber.dispose()
@@ -237,4 +243,60 @@ it('refuses a paired device before reading project data or saving a desk', () =>
   const { handlers } = createApi({} as Context, { local: false, pickFolder: async () => undefined, openExternal: async () => {}, saveDesk })
   expect(() => handlers['projects.exportDesk']!('p')).toThrow(NOT_FROM_A_DEVICE)
   expect(saveDesk).not.toHaveBeenCalled()
+})
+
+it('compares one bounded audit file from the owning desktop against its locally verified grant', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'perkos-lending-compare-'))
+  const nodeKey = () => new NodeKey(generateKeyPairSync('ec', { namedCurve: 'P-256' }).privateKey)
+  const issuer = nodeKey()
+  const holder = nodeKey()
+  const lent = new LendingGrants(join(dir, 'lent.json'), () => {}, () => issuer)
+  const borrowed = new LendingGrants(join(dir, 'borrowed.json'), () => {}, () => holder)
+  const { second } = setup(true, { lending: borrowed } as unknown as RemoteAccess)
+  try {
+    const grant = lent.issue(issuer, holder.jwk, 'Fixture borrower', {
+      seat: { id: 'fixture', modelRoute: 'builtin/local' }, may: [...LENDING_ACTIONS],
+      limits: { until: Date.now() + 120_000, taskLimit: 1, tokenBudget: 50, minuteBudget: 10, concurrent: 1,
+        maxBundleBytes: 100, maxPatchBytes: 100, maxTaskMinutes: 2 },
+      network: { egress: [] }, terms: { outputOwner: 'borrower', deletionPromise: 'Delete the fixture sandbox.' },
+    })
+    borrowed.receive('Fixture lender', issuer.jwk, holder, lent.updates(issuer, holder.thumbprint, grant.id)[0]!)
+    const receipt = signLendingReceipt(issuer, grant, { grantId: grant.id, taskId: 'private-fixture-task', counter: 1,
+      modelRoute: grant.seat.modelRoute, bundleHash: lendingContentHash('private bundle'), patchHash: lendingContentHash('private patch'),
+      tokens: 7, minutes: 1.5, startedAt: grant.issuedAt, endedAt: grant.issuedAt + 90_000 })
+    const settled = countersignLendingReceipt(holder, grant, receipt, 'accepted')
+    lent.recordReceipt(issuer, receipt)
+    lent.recordReceipt(issuer, settled)
+    borrowed.recordReceipt(holder, receipt)
+    borrowed.recordReceipt(holder, settled)
+    const otherFile = join(dir, 'other-audit.json')
+    await writeFile(otherFile, JSON.stringify(lent.auditTrail(grant.id)))
+
+    const compare = handlers.get('perkos:remote.reconcileLendingAudit')!
+    await expect(compare(makeWindow().event, grant.id)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(compare({ ...second.event, senderFrame: {} }, grant.id)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    expect(open).not.toHaveBeenCalled()
+    await expect(compare(second.event, grant.id)).resolves.toBeNull()
+    open.mockResolvedValueOnce({ canceled: false, filePaths: [otherFile] })
+    await expect(compare(second.event, grant.id)).resolves.toEqual({
+      state: 'matched', matchedReceipts: 1, pendingClaims: 0, divergentClaims: 0,
+      observedUsage: { tasks: 1, tokens: 7, minutes: 1.5 },
+    })
+    expect(open).toHaveBeenLastCalledWith(second.window, expect.objectContaining({ properties: ['openFile'] }))
+    expect(save).not.toHaveBeenCalled()
+
+    await writeFile(otherFile, Buffer.alloc(1024 * 1024 + 1))
+    open.mockResolvedValueOnce({ canceled: false, filePaths: [otherFile] })
+    await expect(compare(second.event, grant.id)).rejects.toThrow('up to 1 MiB')
+    await writeFile(otherFile, 'invalid JSON')
+    open.mockResolvedValueOnce({ canceled: false, filePaths: [otherFile] })
+    await expect(compare(second.event, grant.id)).rejects.toThrow('valid lending audit JSON file')
+
+    const pick = vi.fn()
+    const paired = createApi({} as Context, { local: false, openLendingAudit: pick, pickFolder: async () => undefined, openExternal: async () => {} })
+    expect(() => paired.handlers['remote.reconcileLendingAudit']!(grant.id)).toThrow(NOT_FROM_A_DEVICE)
+    expect(pick).not.toHaveBeenCalled()
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

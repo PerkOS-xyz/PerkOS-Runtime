@@ -2,13 +2,15 @@ import { LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
-import { LENDING_ACTIONS, type LendingAction, type LendingAudit, type LendingAuditSummary, type LendingGrant, type LendingGrantDraft, type LendingGrantUpdate, type LendingGrantView, type LendingLimits, type LendingOutcome, type LendingSandboxLimits, type LendingTaskRef, type LendingUsage } from '../../shared/contract'
+import { LENDING_ACTIONS, type LendingAction, type LendingAudit, type LendingAuditSummary, type LendingGrant, type LendingGrantDraft, type LendingGrantUpdate, type LendingGrantView, type LendingLimits, type LendingOutcome, type LendingReconciliation, type LendingSandboxLimits, type LendingTaskRef, type LendingUsage } from '../../shared/contract'
 import { appendLendingEvent, emptyLendingJournal, lendingReceiptHash, lendingReceipts, sameLendingClaim, verifiesLendingJournal,
   verifiesLendingReceipt, type LendingJournal, type LendingJournalEvent, type LendingReceipt,
   type LendingTaskJournalEvent, type SettledLendingReceipt } from '../plugins/lending/journal'
 import { signEnd, verifiesEnd } from './link-ended'
 import { signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
 import { readJson, writeJson } from './store'
+
+export type { LendingReconciliation } from '../../shared/contract'
 
 const PROOF = 'perkos-lending-grant+jwt'
 export const LENDING_GRANTS_HEADER = 'perkos-lending-grants'
@@ -184,16 +186,6 @@ function auditSummary(record: KeptGrant, journal: LendingJournal, receipts: Retu
   return { direction: record.direction, acceptedTasks: accepted.size, signedReceipts: receipts.length, countersignedReceipts,
     claimsWithoutReceipt: observed.size, receiptUsage, ...(meteredUsage === undefined ? {} : { meteredUsage }), reconciliation, access }
 }
-
-export type LendingReconciliation =
-  | { state: 'invalid'; invalid: 'lender' | 'borrower' | 'contract' | 'usage' }
-  | {
-      state: 'no-activity' | 'pending' | 'matched' | 'divergent'
-      matchedReceipts: number
-      pendingClaims: number
-      divergentClaims: number
-      observedUsage: LendingUsage
-    }
 
 type ClaimReceipt = Pick<LendingReceipt, 'taskId' | 'tokens' | 'minutes'> & { hash: string; outcome?: LendingOutcome }
 type ClaimEvidence = { receipt?: ClaimReceipt; divergent?: true }
@@ -378,6 +370,13 @@ export class LendingGrants {
     const receipts = lendingReceipts(journal)
     return { grant: record.grant, issuerKey: record.issuerKey, journal, receiptHashes: receipts.map(lendingReceiptHash),
       summary: auditSummary(record, journal, receipts) }
+  }
+
+  reconcileAudit(grantId: string, peerCopy: unknown): LendingReconciliation {
+    const local = this.auditTrail(grantId)
+    return local.summary.direction === 'lent'
+      ? reconcileLendingAudits(local.grant, local, peerCopy)
+      : reconcileLendingAudits(local.grant, peerCopy, local)
   }
 
   recordTaskEvent(key: NodeKey, event: LendingTaskJournalEvent, once = false): void {
