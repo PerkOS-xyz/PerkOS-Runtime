@@ -6,7 +6,7 @@ import { Context } from '@deepseek-ai/cordis'
 import type { BrowserWindow } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE } from '../src/main/api'
-import { AppWindows } from '../src/main/app-windows'
+import { AppWindows, trackWindowVisibility } from '../src/main/app-windows'
 import { PortableDesks } from '../src/main/plugins/desks/portable'
 import { connectBridge, EVENT_CHANNEL } from '../src/main/bridge'
 import { forwardEvents } from '../src/main/events'
@@ -31,9 +31,11 @@ vi.mock('electron', () => ({
 }))
 
 function makeWindow() {
-  const sender = { send: vi.fn(), mainFrame: {} }
-  const window = Object.assign(new EventEmitter(), { webContents: sender, isDestroyed: () => false })
-  return { window: window as unknown as BrowserWindow, event: { sender, senderFrame: sender.mainFrame } }
+  const state = { visible: true, minimized: false }
+  const sender = { send: vi.fn(), mainFrame: {}, isDestroyed: () => false }
+  const window = Object.assign(new EventEmitter(), { webContents: sender, isDestroyed: () => false,
+    isVisible: () => state.visible, isMinimized: () => state.minimized })
+  return { window: window as unknown as BrowserWindow, event: { sender, senderFrame: sender.mainFrame }, state }
 }
 
 let cleanup: () => Promise<void>
@@ -67,6 +69,27 @@ it.each([true, false])('delivers core events with a window registry present: %s'
   } else {
     expect(second.event.sender.send).not.toHaveBeenCalled()
   }
+})
+
+it('reads and publishes visibility for the owning desktop window', async () => {
+  const { first, second } = setup(true)
+  trackWindowVisibility(first.window)
+  trackWindowVisibility(second.window)
+  const read = handlers.get('perkos:windows.visible')!
+  await expect(read(first.event)).resolves.toBe(true)
+  first.state.minimized = true
+  first.window.emit('minimize')
+  expect(first.event.sender.send).toHaveBeenLastCalledWith('perkos:window-visible', false)
+  expect(second.event.sender.send).not.toHaveBeenCalled()
+  await expect(read(first.event)).resolves.toBe(false)
+  await expect(read(second.event)).resolves.toBe(true)
+  await expect(read({ ...first.event, senderFrame: {} })).rejects.toThrow(NOT_FROM_A_DEVICE)
+  first.state.minimized = false
+  first.window.emit('restore')
+  expect(first.event.sender.send).toHaveBeenLastCalledWith('perkos:window-visible', true)
+  second.state.visible = false
+  second.window.emit('hide')
+  expect(second.event.sender.send).toHaveBeenLastCalledWith('perkos:window-visible', false)
 })
 
 it('gathers local and linked state notices once a second while forwarding board deltas immediately', () => {

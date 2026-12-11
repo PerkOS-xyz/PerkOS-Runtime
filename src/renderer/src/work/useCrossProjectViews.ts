@@ -307,7 +307,7 @@ export function useCrossProjectViews(input: Inputs) {
         else loadBoard(id, read)
       }
     }
-    let refreshOnShow = document.visibilityState !== 'visible'
+    let refreshOnShow = false
     const stopPolling = watchVisiblePolling(() => {
       if (refreshOnShow) {
         refreshDecisions()
@@ -323,7 +323,7 @@ export function useCrossProjectViews(input: Inputs) {
         clearInterval(workTimer)
         clearInterval(clock)
       }
-    })
+    }, () => { refreshOnShow = true })
     return () => {
       active = false
       actions.current = undefined

@@ -10,7 +10,7 @@ import { app, type BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell
 import { agentClients, agentInvitationPrompt, type AgentClient, type AgentPermission } from '../shared/agent-setup'
 import type { CoreEvent } from '../shared/contract'
 import { createApi, NOT_FROM_A_DEVICE, type Handler } from './api'
-import type { AppWindows } from './app-windows'
+import { nativeWindowVisible, type AppWindows } from './app-windows'
 import { PRIVATE_EXIT_WARNING } from './core/knowledge-keys'
 import { countWindowEvent, timed } from './core/perf'
 import { forwardEvents } from './events'
@@ -205,6 +205,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       return clipboard.writeText(agentInvitationPrompt(launch, client as AgentClient, invitation, permission as AgentPermission))
     },
     'mcp.list': () => remote?.connectedAgents() ?? [],
+    'windows.visible': () => nativeWindowVisible(dialogWindow()),
   }
   const protectedWindowCalls = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
     'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat', 'remote.lendingAudit', 'remote.exportLendingAudit',
@@ -213,7 +214,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile', 'tasks.knowledgeEvidence', 'chats.knowledgeEvidence', 'desks.activationSummary', 'desks.updateFromFile',
     'projects.previewDeskExport', 'projects.saveDeskExport',
     'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow', 'tasks.linkReviewCriterionEvidence', 'tasks.commentOnReview',
-    'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview'])
+    'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'windows.visible'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
       if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || protectedWindowCalls.has(name)) {
