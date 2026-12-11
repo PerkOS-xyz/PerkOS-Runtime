@@ -388,6 +388,7 @@ export interface ReviewRecord {
 
 /** Read on demand only; never saved in audit records. */
 export interface TaskDiffVersion {
+  reviewPatch?: { id: string; revision: string }
   name: string
   comparedWith: string
   tree?: string

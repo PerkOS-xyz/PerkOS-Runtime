@@ -56,6 +56,7 @@ import { updateOutputTail } from './core/auto-update'
 import { LINK_ACTIONS, MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
+import { gitReviewLineMatches, gitReviewPatch } from './core/git-review-feedback'
 import { LinkUnavailable } from './core/node-link'
 import type {} from './core/account'
 import type {} from './core/listeners'
@@ -1191,7 +1192,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         throw new Error(SEND_BACK_REVIEW_CHANGED)
       }
       if (anchor !== undefined && (current === undefined || !reviewFeedbackAnchorMatches(current, anchor)
-        || (anchor.kind === 'file' && protectedPath(anchor.path)))) {
+        || (anchor.kind !== 'criterion' && protectedPath(anchor.path)))) {
         throw new Error('This review reference is no longer available. Open the current review before asking for changes.')
       }
     }
@@ -1205,8 +1206,16 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (applied()) return
       const editing = ctx.work.finishTaskEditing(taskId)
       if (editing) await editing
+      const checked = ctx.projects.task(taskId)
+      requireDelivery(checked)
+      if (anchor?.kind === 'git-line' && (checked === undefined || !await gitReviewLineMatches(checked, anchor))) {
+        throw new Error('This diff line changed or is unavailable. Refresh the current review before asking for changes.')
+      }
       const current = ctx.projects.task(taskId)
       requireDelivery(current)
+      if (anchor?.kind === 'git-line' && (current === undefined || !ctx.projects.owns(current) || current.worktree !== checked?.worktree)) {
+        throw new Error(SEND_BACK_REVIEW_CHANGED)
+      }
       if (revision !== undefined && host.peer !== undefined) {
         const grant = linkGrants.get(ctx.root)?.(host.peer)
         if (grant === undefined || !linkCall(ctx, grant, method, [taskId, ...args]).allowed) {
@@ -2008,7 +2017,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     [SEND_BACK_REVIEW]: (id, note, revision) => sendBack(id, note, startsBy(), undefined, undefined, text(revision, 'review revision')),
     [SEND_BACK_REVIEW_ANCHOR]: (id, note, revision, value) => {
       const anchor = readReviewFeedbackAnchor(value)
-      if (anchor === undefined) throw new Error('Choose a file or acceptance criterion from this review.')
+      if (anchor === undefined) throw new Error('Choose a file or acceptance criterion, or a diff line from this review.')
       return sendBack(id, note, startsBy(), undefined, undefined, text(revision, 'review revision'), anchor)
     },
     // Folder work is approved on the computer that did it.
@@ -2290,6 +2299,13 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         }
         const result = current
         if (!result) throw new Error(versions.versions.at(-1)?.reason ?? 'The task folder could not be read.')
+        // Silent: historical comparisons stay available if the current checkout cannot be read.
+        const review = await gitReviewPatch(task).catch(() => undefined)
+        const latest = ctx.projects.task(taskId)
+        if (review !== undefined && latest !== undefined && ctx.projects.owns(latest)
+          && latest.worktree === task.worktree && review.reviewPatch?.revision === reviewDeliveryRevision(latest)) {
+          context.versions?.unshift(review)
+        }
         return { ...context, ...result, readAt: Date.now(),
           ...(result.omitted.length ? { reason: 'size-limit' as const, message: 'The diff reached its size limit. Files left out: ' + result.omitted.join(', ') }
             : result.files.length === 0 ? { reason: 'empty' as const, message: 'No file changed.' } : {}) } satisfies TaskDiff

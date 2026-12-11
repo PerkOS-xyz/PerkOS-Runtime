@@ -27,8 +27,8 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { reviewSource, Work } from '../src/main/core/work'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { askingOf, initiatorText } from '../src/shared/initiator'
-import type { LinkPermission, Task } from '../src/shared/contract'
-import { projectWithCheckout, sharedData } from './shared-data'
+import type { LinkPermission, Task, TaskDiff } from '../src/shared/contract'
+import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 import { freePort } from './free-port'
 
 vi.setConfig({ testTimeout: 30_000, expect: { poll: { timeout: 10_000 } } })
@@ -767,6 +767,65 @@ it('links feedback to the exact text of the chosen acceptance criterion', async 
   expect(ctx.projects.task(task.id)?.notes).toEqual([expect.objectContaining({ reviewAnchor: anchor, reviewRevision: revision })])
   expect(ctx.projects.task(task.id)?.feedback).toContain('Include tax')
   await inReview(task)
+})
+
+it('verifies a Git diff line against the exact snapshot on its linked owner', async () => {
+  const owner = ctx.nodes.self()
+  const source = { id: 'node-studio', name: 'Laptop' }
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: cook.id })
+  const folder = testCheckout(dataDir, join(dataDir, 'git-review-source'))
+  writeFileSync(join(folder, 'menu.txt'), 'Bread\n')
+  writeFileSync(join(folder, '.env'), 'SYNTHETIC_MARKER=one\n')
+  const seen = ctx.projects.record(task.id, { status: 'Review', result: 'Menu delivered', worktree: folder })
+  const self = vi.spyOn(ctx.nodes, 'self').mockReturnValue(source)
+  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...owner, state: 'online', url: 'http://studio.test', linkedAt: 0, queued: [] }])
+  let permission: LinkPermission = {
+    agents: [cook.id], projects: [project.id], may: ['see state', 'approve and merge'], givenAt: 0, givenBy: owner.id, completed: 0,
+  }
+  linkGrants.set(ctx.root, () => permission)
+  const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args, asking) => {
+    expect(nodeId).toBe(owner.id)
+    self.mockReturnValue(owner)
+    try { return await call({ ...studio, asking }, method, ...args) }
+    finally { self.mockReturnValue(source) }
+  })
+  const open = async () => {
+    const result = await call(windowHost, 'tasks.diff', task.id) as TaskDiff
+    const version = result.versions?.find(version => version.reviewPatch !== undefined)
+    expect(version?.reviewPatch?.revision).toBe(reviewDeliveryRevision(seen))
+    expect(version?.files.map(file => file.path)).toEqual(['menu.txt'])
+    const row = version!.files[0]!.diff.split('\n').indexOf('+Bread') + 1
+    expect(row).toBeGreaterThan(1)
+    return { kind: 'git-line', path: 'menu.txt', row, patch: version!.reviewPatch!.id } as const
+  }
+  const send = (anchor: ReviewFeedbackAnchor) => call(windowHost, SEND_BACK_REVIEW_ANCHOR, task.id, 'Adjust wording.', reviewDeliveryRevision(seen), anchor)
+  try {
+    const anchor = await open()
+    await expect(send({ ...anchor, row: 1 })).rejects.toThrow('diff line changed or is unavailable')
+    await expect(send({ ...anchor, path: '.env' })).rejects.toThrow('review reference is no longer available')
+    writeFileSync(join(folder, '.env'), 'SYNTHETIC_MARKER=two\n')
+    await expect(send(anchor)).rejects.toThrow('diff line changed or is unavailable')
+    expect(ctx.projects.task(task.id)?.notes).toBeUndefined()
+
+    const refreshed = await open()
+    expect(refreshed.patch).not.toBe(anchor.patch)
+    permission = { ...permission, may: ['see state'] }
+    await expect(send(refreshed)).rejects.toThrow('This link may not send this review back')
+    permission = { ...permission, may: ['see state', 'approve and merge'] }
+    await send(refreshed)
+    expect(ctx.projects.task(task.id)?.notes).toEqual([expect.objectContaining({
+      text: 'Adjust wording.', reviewAnchor: refreshed, reviewRevision: reviewDeliveryRevision(seen),
+    })])
+    expect(ctx.projects.task(task.id)?.feedback).toContain('menu.txt · Diff line ' + refreshed.row)
+    await expect(send(refreshed)).rejects.toThrow('This delivery changed')
+  } finally {
+    forward.mockRestore()
+    list.mockRestore()
+    self.mockRestore()
+    linkGrants.delete(ctx.root)
+  }
 })
 
 it('records criterion evidence on the authorized owner and rejects stale delivery references', async () => {
