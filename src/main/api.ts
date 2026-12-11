@@ -185,7 +185,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation',
+  'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'desks.importFile',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
@@ -1407,6 +1407,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return folder === undefined ? undefined : ctx.desks.look(folder)
     },
     'desks.look': path => ctx.desks.look(text(path, 'folder')),
+    'desks.activationSummary': () => {
+      requireWindowSetting()
+      return ctx.desks.activationSummary()
+    },
     // Only at this computer's own window are who merges, merging after approval and stuck work the person's to choose.
     'desks.create': value => {
       const input = deskAnswers(value)

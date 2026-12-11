@@ -85,6 +85,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       pickFolder: () => call('desks.pickFolder'),
       look: path => call('desks.look', path),
       create: input => call('desks.create', input),
+      activationSummary: () => call('desks.activationSummary'),
     },
     listeners: {
       list: projectId => call('listeners.list', projectId),

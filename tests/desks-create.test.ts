@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DESK_COLUMNS_FORMAT, type Desk, deskCard, readDesk } from '../src/shared/desks'
 import { buildApi, type Call } from '../src/shared/client'
 import { type ApiHost, COMPUTER_ONLY, createApi, NOT_FROM_A_DEVICE, VIEW_CALLS } from '../src/main/api'
+import { PERSON_APPROVED } from '../src/shared/review-exits'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { findCli } from '../src/main/core/cli'
@@ -193,6 +194,7 @@ describe('the desks this computer has', () => {
       await expect(ctx.desks.create(input)).rejects.toThrow()
       expect(ctx.projects.list()).toHaveLength(0)
       expect(ctx.db.database.prepare('SELECT id FROM desk_first_task_requests').all()).toEqual([])
+      expect(ctx.desks.activationSummary()).toEqual([])
       rmSync(blockedWrite, { recursive: true })
       const [first, duplicate] = await Promise.all([ctx.desks.create(input), ctx.desks.create(input)])
       expect(duplicate.firstTask?.id).toBe(first.firstTask?.id)
@@ -202,6 +204,10 @@ describe('the desks this computer has', () => {
       expect(ctx.projects.list()).toHaveLength(1)
       expect(ctx.projects.board(first.project.id)).toHaveLength(1)
       expect(ctx.bots.list().filter(agent => first.agents.some(made => made.id === agent.id))).toHaveLength(2)
+      const development = { deskId: 'development', version: 1, created: 1, activated: 0, repeated: 0 }
+      expect(ctx.desks.activationSummary()).toEqual([development])
+      // Simulate a completed receipt written before the cohort metadata columns existed.
+      ctx.db.database.prepare('UPDATE desk_first_task_requests SET org_id = NULL, desk_id = NULL, desk_version = NULL').run()
 
       await ctx.fiber.dispose()
       ctx = await core(dataDir)
@@ -209,9 +215,20 @@ describe('the desks this computer has', () => {
       expect(replay.project.id).toBe(first.project.id)
       expect(replay.agents.map(agent => agent.id)).toEqual(first.agents.map(agent => agent.id))
       expect(replay.firstTask).toMatchObject({ id: first.firstTask?.id, dispatchState: 'held' })
+      expect(ctx.desks.activationSummary()).toEqual([development])
       await expect(ctx.desks.create({ ...input, firstTask: { ...input.firstTask, prompt: 'Changed objective.' } })).rejects.toThrow('These answers changed.')
       await expect(ctx.desks.create({ ...input, atTheWindow: false })).rejects.toThrow('Confirm the first task in PerkOS Runtime on this computer.')
       expect(ctx.projects.list()).toHaveLength(1)
+      const descriptor = ctx.desks.get('development')
+      vi.spyOn(ctx.desks, 'chosenDesk').mockReturnValue({ ...descriptor, version: 2 })
+      await ctx.desks.create({ ...input, version: 2, answers: answers(repository()),
+        firstTask: { ...input.firstTask, requestId: '16dc65f5-ae2b-4d31-882a-ae22e50c7ef2' } })
+      const summaries = [development, { ...development, version: 2 }]
+      expect(ctx.desks.activationSummary()).toEqual(summaries)
+      ctx.orgs.create('Another business')
+      expect(ctx.desks.activationSummary()).toEqual([])
+      ctx.orgs.setActive(input.orgId)
+      expect(ctx.desks.activationSummary()).toEqual(summaries)
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -328,7 +345,7 @@ describe('the desks this computer has', () => {
 
   it('installs Support Triage in a plain folder for a person to review', async () => {
     const dataDir = catalogueFolder()
-    const ctx = await core(dataDir)
+    let ctx = await core(dataDir)
     const desk = ctx.desks.get(supportTriage.id)
     const create = (folder: string) => ctx.desks.create({ deskId: supportTriage.id, orgId: ctx.orgs.active(), atTheWindow: true, answers: {
       values: { folder, name: 'Synthetic support desk' },
@@ -356,6 +373,16 @@ describe('the desks this computer has', () => {
         passed: { read: true, edit: false, run: false, commit: false, github: true } })
       expect(firstTask).toMatchObject({ status: 'Backlog', dispatchState: 'held', agentId: agent.id })
       const item = firstTask!
+      const draft = { projectId: project.id, name: 'Follow up', prompt: 'Private follow-up content', agentId: agent.id }
+      const early = ctx.projects.createTask(draft, { kind: 'person' })
+      const summary = { deskId: supportTriage.id, version: supportTriage.version, created: 1, activated: 0, repeated: 0 }
+      const capture = (task: NonNullable<typeof firstTask>, acknowledge: boolean) => {
+        ctx.projects.record(task.id, { status: 'Done', result: 'Private delivery',
+          attempt: { runNumber: 1, runId: task.id, attemptId: task.id + ':1', agentId: agent.id },
+          ...(acknowledge ? { reviewNotice: PERSON_APPROVED } : {}),
+        })
+      }
+      expect(ctx.desks.activationSummary()).toEqual([summary])
       await ctx.work.start(item.id)
       await vi.waitFor(() => expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Review', supportDeliveries: [{ revision: 1, summary: 'ok' }] }), { timeout: 10_000 })
       await ctx.work.sendBack(item.id, 'Clarify the next action.')
@@ -370,7 +397,26 @@ describe('the desks this computer has', () => {
         expect(ctx.bots.get(agent.id)?.accessCheck?.projectId).toBe(otherProject.id)
         expect([done.worktree, done.branch, done.pr]).toEqual([undefined, undefined, undefined])
         expect(existsSync(join(project.folder!, '.git'))).toBe(false)
+        expect(await api.handlers['desks.activationSummary']!()).toEqual([{ ...summary, activated: 1 }])
+        capture(early, true)
+        capture(ctx.projects.createTask(draft, { kind: 'sparky' }), true)
+        capture(ctx.projects.createTask(draft, { kind: 'person' }), false)
+        expect(ctx.desks.activationSummary()).toEqual([{ ...summary, activated: 1 }])
+        const repeat = ctx.projects.createTask(draft, { kind: 'person' })
+        await ctx.work.start(repeat.id)
+        await vi.waitFor(() => expect(ctx.projects.task(repeat.id)?.status).toBe('Review'), { timeout: 10_000 })
+        await api.handlers['tasks.approve']!(repeat.id, 1)
+        expect(ctx.desks.activationSummary()).toEqual([{ ...summary, activated: 1, repeated: 1 }])
       } finally { api.dispose() }
+      const paired = createApi(ctx, { local: false, scope: 'act', pickFolder: async () => undefined, openExternal: async () => undefined })
+      try { expect(() => paired.handlers['desks.activationSummary']!()).toThrow() }
+      finally { paired.dispose() }
+      ctx.projects.remove(project.id)
+      await ctx.fiber.dispose()
+      ctx = await core(dataDir)
+      const retained = ctx.desks.activationSummary()
+      expect(retained).toEqual([{ ...summary, activated: 1, repeated: 1 }])
+      expect(JSON.stringify(retained)).not.toMatch(/Private|Follow up|projectId|taskId/)
     } finally { await ctx.fiber.dispose() }
   })
 

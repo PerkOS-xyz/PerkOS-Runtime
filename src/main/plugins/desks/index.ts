@@ -16,7 +16,7 @@ import { modelName } from '../../../shared/model-choice'
 import { ACCESS_LABEL, runtimeAccess, runtimeAccessNotice } from '../../../shared/setup'
 import { hasUnseen } from '../../../shared/unseen'
 import { field } from '../../core/json'
-import { DESK_CONTEXT_PREFIX, type Desk, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, type DeskRelease, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
+import { DESK_CONTEXT_PREFIX, type Desk, type DeskActivationSummary, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, type DeskRelease, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
 import { projectChatId } from '../../../shared/chats'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { seatAcceptsProfile } from '../../../shared/desk-wizard'
@@ -35,6 +35,7 @@ import type {} from '../../core/runtimes'
 import type {} from '../../core/log'
 import type {} from '../../core/db'
 import { DeskCatalogue } from './catalogue'
+import { DeskActivationMetrics } from './activation-metrics'
 import { isDeskImport, PortableDesks } from './portable'
 import { PluginActivations, type PluginExecutor } from '../tool-plugins/activation'
 import { resolveDeskPlugins } from '../tool-plugins/resolver'
@@ -83,6 +84,7 @@ export class Desks extends Service {
   private readonly catalogue: DeskCatalogue
   private readonly portable = new PortableDesks()
   private readonly activations: PluginActivations
+  private readonly metrics: DeskActivationMetrics
   private readonly plugins: PluginReadiness | undefined
 
   constructor(ctx: Context, config: { dataDir?: string; fetcher?: typeof fetch } = {}) {
@@ -90,6 +92,7 @@ export class Desks extends Service {
     this.fetcher = config.fetcher ?? fetch
     this.handoffs = config.dataDir === undefined ? undefined : new DeskHandoffs(ctx, config.dataDir)
     this.activations = new PluginActivations(ctx)
+    this.metrics = new DeskActivationMetrics(ctx)
     ctx.effect(() => () => this.activations.dispose())
     const discard = () => this.activations.discardChanged()
     ctx.on('projects/changed', discard)
@@ -111,6 +114,10 @@ export class Desks extends Service {
       ctx.get('log')?.write(event === 'desks.read' ? 'info' : 'warn', event, { data })
     })
     ctx.effect(() => () => this.catalogue.dispose())
+  }
+
+  activationSummary(): DeskActivationSummary[] {
+    return this.metrics.summary(this.ctx.orgs.active())
   }
 
   async pluginReviews(projectId: string, lock: string, action?: PluginReviewAction): Promise<PluginReviews> {
@@ -603,8 +610,10 @@ export class Desks extends Service {
         const firstTask = this.ctx.projects.createTask({
           projectId: project.id, name, prompt, acceptance, agentId: builder.agentId, ownerNode: self.id, holdForStart: true,
         }, { kind: 'person' })
-        this.ctx.db.database.prepare('UPDATE desk_first_task_requests SET project_id = ?, task_id = ?, agent_ids = ? WHERE id = ?')
-          .run(project.id, firstTask.id, JSON.stringify(made.map(agent => agent.id)), requestId)
+        this.ctx.db.database.prepare(`
+          UPDATE desk_first_task_requests SET project_id = ?, task_id = ?, agent_ids = ?, org_id = ?, desk_id = ?, desk_version = ?
+          WHERE id = ?
+        `).run(project.id, firstTask.id, JSON.stringify(made.map(agent => agent.id)), project.orgId, desk.id, desk.version, requestId)
         return { project: ready, agents: made, firstTask }
       })
     } catch (error) {

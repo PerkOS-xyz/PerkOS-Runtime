@@ -271,6 +271,18 @@ it('limits Desk profile commands to registered desktop main frames', async () =>
   }
 })
 
+it('reads local Desk activation only from a registered desktop main frame', async () => {
+  const { ctx, second } = setup(true)
+  const activationSummary = vi.fn(() => [])
+  Object.assign(ctx, { desks: { activationSummary } })
+  const read = handlers.get('perkos:desks.activationSummary')!
+  await expect(read(makeWindow().event)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(read({ ...second.event, senderFrame: {} })).rejects.toThrow(NOT_FROM_A_DEVICE)
+  expect(activationSummary).not.toHaveBeenCalled()
+  await expect(read(second.event)).resolves.toEqual([])
+  expect(activationSummary).toHaveBeenCalledOnce()
+})
+
 it('opens the Desk file picker only in its registered desktop window and ignores caller paths', async () => {
   const { ctx, second } = setup(true)
   const importFile = vi.fn(async () => 'local-preview')

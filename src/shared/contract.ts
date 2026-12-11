@@ -2486,6 +2486,7 @@ export interface PerkosApi {
     look(path: string): Promise<import('./desks').DeskLook>
     /** Make a project from a desk and the person's answers. Everything is checked first; nothing is made when a check fails. */
     create(input: { deskId: string; version?: number; release?: import('./desks').DeskRelease; orgId: string; answers: import('./desks').DeskAnswers; firstTask?: import('./desk-wizard').DeskFirstTask }): Promise<{ project: Project; agents: Bot[]; firstTask?: Task }>
+    activationSummary(): Promise<import('./desks').DeskActivationSummary[]>
   }
   listeners: {
     list(projectId: string): Promise<Listener[]>

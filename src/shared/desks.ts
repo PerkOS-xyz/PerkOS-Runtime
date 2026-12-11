@@ -147,6 +147,17 @@ export interface DeskPickerCatalogue {
   offlineSince?: number
 }
 
+export interface DeskActivationSummary {
+  deskId: string
+  version: number
+  /** Desks with a complete first-task receipt. Denominator for activation. */
+  created: number
+  /** The first task was accepted after a build delivered work. Denominator for repetition. */
+  activated: number
+  /** A later, distinct task created by a person was also accepted. */
+  repeated: number
+}
+
 /** The version and descriptor a project was created with. */
 export interface DeskOrigin {
   id: string

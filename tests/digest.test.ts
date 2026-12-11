@@ -98,7 +98,7 @@ it('preserves the protected call lists', () => {
     'desks.create', 'desks.pickFolder', 'desks.look', 'desks.pluginReviews', 'nodes.setBuilderLimit',
   ])
   expect([...WINDOW_ONLY]).toEqual([
-    'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit',
+    'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit',
     'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
     'desks.importFile',
     'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes',

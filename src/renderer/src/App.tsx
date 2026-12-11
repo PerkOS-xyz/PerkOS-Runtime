@@ -967,6 +967,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
 
         {starting !== undefined && starting.deskId === undefined && (
           <DeskPicker
+            usageOrgId={onDevice ? undefined : activeOrg?.id}
             onPick={deskId => setStarting(current => ({ ...current, deskId }))}
             onBlank={() => { setStarting(undefined); setProjectDialog({}) }}
             onClose={() => setStarting(undefined)}
