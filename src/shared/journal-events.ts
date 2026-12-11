@@ -183,6 +183,7 @@ export const journalEvents = {
   'router.move_refused': ['taskId', 'from', 'to', 'rule', 'text', 'candidates', 'reason'],
   'router.moved': ['taskId', 'from', 'to', 'rule', 'text', 'candidates'],
   'router.placed': ['task', 'computer', 'reason'],
+  'router.placement_waiting': [],
   'router.slow': ['durationMs'],
   'router.started': ['waitedMs', 'wouldMove'],
   'router.unreachable': ['nodeId'],

@@ -374,6 +374,67 @@ it('recovers the exact signed handover after a lost response and a restart', asy
   expect(ctx.projects.task(task.id)).toMatchObject({ ...target, ownerCounter: counter + 1, route: { moves: 1 } })
 })
 
+it.each(['same owner', 'new owner'] as const)('proves a first placement for a %s using the exact signed generation', async kind => {
+  const self = ctx.nodes.self()
+  ctx.projects.setRouter(projectId, { nodeId: peer.peer!, name: 'Router', moves: true })
+  const allow = () => linkGrants.set(ctx.root, id => id === peer.peer ? {
+    projects: [projectId], agents: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: 1, givenBy: 'Owner',
+  } : undefined)
+  allow()
+
+  const placed = ctx.projects.createTask({ projectId, name: 'Awaiting first placement' })
+  const scope = projectScope(projectId)
+  const counter = placed.ownerCounter!
+  const at = placed.placement!.at
+  const destination = kind === 'same owner' ? { ownerNode: self.id, ownerName: self.name }
+    : { ownerNode: target.ownerNode, ownerName: target.ownerName }
+  const generation = () => ctx.oplog.routerPlacementRequest(scope, placed.id, self.id, counter)!.generation
+  const operationFor = (placementGeneration: string) => ({
+    id: handoverOperationId(projectId, placed.id, self.id, counter, peer.peer!, destination, placementGeneration),
+    projectId, counter, placementGeneration,
+  })
+  const send = (operation: ReturnType<typeof operationFor>, read = false) =>
+    createApi(ctx, peer).handlers['router.handover']!(placed.id, destination, read
+      ? { rule: 'handover receipt', text: '', deadline: 0, operation: { ...operation, receiptOnly: true } }
+      : { rule: 'placed', text: 'capacity', expectedPlacementAt: at, expectedAgentId: null, operation })
+
+  const old = operationFor(generation())
+  ctx.oplog.write(scope, 'task', placed.id, { placement: null })
+  ctx.oplog.write(scope, 'task', placed.id, { placement: { at } })
+  const active = operationFor(generation())
+  expect(active.placementGeneration).not.toBe(old.placementGeneration)
+  expect(ctx.projects.task(placed.id)?.placement?.at).toBe(at)
+  const write = vi.spyOn(ctx.oplog, 'write')
+  expect(await send(old)).toEqual({ moved: false, reason: 'placement changed' })
+  expect(await send(active, true)).toEqual({ moved: false, reason: 'handover receipt unavailable' })
+  expect(write).not.toHaveBeenCalled()
+
+  expect(await send(active)).toEqual({ moved: true, placementReceipt: active.id })
+  expect(write).toHaveBeenCalledOnce()
+  const nextCounter = kind === 'same owner' ? counter : counter + 1
+  expect(ctx.projects.task(placed.id)).toMatchObject({ ...destination, ownerCounter: nextCounter })
+  expect(ctx.projects.task(placed.id)?.placement).toBeUndefined()
+  expect(ctx.projects.task(placed.id)?.route).toBeUndefined()
+  const placedAgain = kind === 'same owner' ? ctx.oplog.write(scope, 'task', placed.id, { placement: { at } })[0]?.id : undefined
+  expect(await ctx.oplog.compact(Date.now() + 31 * 24 * 60 * 60_000)).toBeGreaterThan(0)
+  expect(ctx.oplog.since(scope, {}).some(op => op.field === 'placement')).toBe(false)
+  await ctx.fiber.dispose()
+
+  ctx = await computer(dataDir)
+  await ctx.plugin(router, { dataDir })
+  allow()
+  const afterRestart = vi.spyOn(ctx.oplog, 'write')
+  const folder = vi.spyOn(ctx.projects, 'computerFolderReady').mockResolvedValue(false)
+  expect(await send(active, true)).toEqual({ moved: true, placementReceipt: active.id })
+  expect(await send(old, true)).toEqual({ moved: false, reason: 'handover receipt unavailable' })
+  linkGrants.delete(ctx.root)
+  expect(await send(active, true)).toEqual({ moved: false, reason: 'router handover is no longer authorized' })
+  expect(afterRestart).not.toHaveBeenCalled()
+  expect(folder).not.toHaveBeenCalled()
+  expect(ctx.projects.task(placed.id)).toMatchObject({ ...destination, ownerCounter: nextCounter })
+  expect(ctx.oplog.routerPlacementRequest(scope, placed.id, destination.ownerNode, nextCounter)?.generation).toBe(placedAgain)
+})
+
 it('refuses a handover when the link is revoked during the folder check', async () => {
   ctx.projects.setRouter(projectId, { nodeId: peer.peer!, name: 'Router', moves: true })
   linkGrants.set(ctx.root, () => ({
