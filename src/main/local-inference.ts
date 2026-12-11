@@ -55,8 +55,16 @@ async function hasFreeSlot(base: URL, key: string, signal: AbortSignal): Promise
   return true
 }
 
-function sendModel(response: ServerResponse, model: string): void {
-  reply(response, 200, { object: 'list', data: [{ object: 'model', id: model, created: 0, owned_by: 'perkos' }] })
+function sendModel(response: ServerResponse, model: string, reservation?: Reservation): void {
+  // Only a retained engine slot proves the window this reservation can use.
+  const context = reservation?.engine?.route.contextWindow
+  const limits = reservation === undefined ? undefined : {
+    maxOutputTokens: LOCAL_INFERENCE_RESERVATION.maxOutputTokens,
+    maxBodyBytes: LOCAL_INFERENCE_RESERVATION.maxBodyBytes,
+    contextWindow: context !== undefined && Number.isSafeInteger(context) && context > 0 ? context : null,
+  }
+  reply(response, 200, { object: 'list', data: [{ object: 'model', id: model, created: 0, owned_by: 'perkos',
+    ...(limits === undefined ? {} : { perkos_reservation: limits }) }] })
 }
 
 function reply(response: ServerResponse, status: number, data: unknown): void {
@@ -265,7 +273,7 @@ export class LocalInference {
     }
     const models = path === '/v1/models' && request.method === 'GET'
     if (!models && !(request.method === 'POST' && paths.has(path))) return reject(response, path, 404, 'Unknown inference endpoint.')
-    if (models && reserved !== undefined) return sendModel(response, reserved.model)
+    if (models && reserved !== undefined) return sendModel(response, reserved.model, reserved)
     if (!models && reserved === undefined && active !== undefined && active.requestsLeft > 0) {
       return reject(response, path, 429, 'Capacity is reserved for another local client.')
     }
