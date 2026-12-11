@@ -726,7 +726,11 @@ export interface RepairedMergeChecks {
 }
 
 type ManualMergeResume = { repository: string; branch: string; base: string; approvalAt?: number; approvalBy?: string; runId?: string }
-  & ({ retryAt: number; repairedChecks?: never } | { retryAt?: never; repairedChecks: RepairedMergeChecks })
+  & (
+    | { retryAt: number; repairedChecks?: never; turn?: never }
+    | { retryAt?: never; repairedChecks: RepairedMergeChecks; turn?: never }
+    | { retryAt?: never; repairedChecks?: never; turn: { approval: string; consent: string; tree: string } }
+  )
 
 /** The selected merger recorded the exact request before sending it to the provider. */
 export interface MergeSubmission {

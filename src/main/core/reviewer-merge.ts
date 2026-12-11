@@ -612,7 +612,7 @@ export class MergeSubmissionUnconfirmed extends Error {
 }
 
 export interface MergeOptions {
-  submitPullRequestMerge?: (baseRef: string, send: () => Promise<PullRequestMergeResult>, train: MergeSubmission['train'], base: string) => Promise<PullRequestMergeResult>
+  submitPullRequestMerge?: (baseRef: string, send: () => Promise<PullRequestMergeResult>, train: MergeSubmission['train'], base: string, tree: string) => Promise<PullRequestMergeResult>
   checkSubmissionTarget?: boolean
   peerChecks?: (input: MergeCheckInput, turn: MergeTurn | undefined, ready?: () => void) => Promise<PeerMergeAnswer | false>
   /** Check with a linked worker, or use the builder, before taking the project merge turn. */
@@ -1956,7 +1956,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
             const evidence = { repository: repo.toLowerCase(), base, commit: next.commit, tree,
               groupBase: reusedTrainProof?.base ?? base, groupHeads: reusedTrainProof?.heads ?? checkedGroupHeads ?? trainHeads,
               groupTree: groupTree ?? tree }
-            const result = await (options.submitPullRequestMerge?.(baseName, send, evidence, base) ?? send())
+            const result = await (options.submitPullRequestMerge?.(baseName, send, evidence, base, tree) ?? send())
             if (!result.merged) throw new Error('The guarded update was refused.')
           })
         } catch (error) {
@@ -1977,7 +1977,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           try {
             const send = async (): Promise<PullRequestMergeResult> => JSON.parse(await measureMergePhase(options.checkTurn, 'github-merge', candidate, () =>
               github(['api', '--method', 'PUT', 'repos/' + repo + '/pulls/' + pr.number + '/merge', '-f', 'merge_method=merge', '-f', 'sha=' + head])))
-            const result = await (options.submitPullRequestMerge?.(baseName, send, undefined, base) ?? send())
+            const result = await (options.submitPullRequestMerge?.(baseName, send, undefined, base, tree) ?? send())
             if (result.merged === true) mergeCommit = typeof result.sha === 'string' && /^[a-f0-9]{40,64}$/.test(result.sha) ? result.sha : undefined
             else if (typeof result.message === 'string' && isMergeBaseMoved(result.message)) declined = result.message
             else wait('GitHub refused the merge')

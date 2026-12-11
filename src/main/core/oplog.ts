@@ -389,7 +389,7 @@ function personApprovalField(entity: string, field: string, json: string): boole
   return (entity === 'task' && ((field === 'approvalBy' && json === '"person"')
     || (field === 'reviewNotice' && json === JSON.stringify(PERSON_APPROVED))))
     || (entity === 'merge-request' && ((field === 'sensitiveApprovals' && json !== '[]' && json !== 'null')
-      || (field === 'resumeManualMerge' && json === 'true') || field === 'submission'))
+      || (field === 'resumeManualMerge' && json === 'true') || field === 'submission' || field === 'turnApproval'))
 }
 
 /**
@@ -1043,7 +1043,7 @@ export class OpLog {
       return 'refused'
     }
     if (!atWindow && personApprovalField(entity, field, json)) return 'refused'
-    if (entity === 'merge-request' && field === 'submission') {
+    if (entity === 'merge-request' && (field === 'submission' || field === 'turnApproval')) {
       const merger = this.current(scope, 'project', scope.slice('project:'.length), 'merger')
       return merger && (JSON.parse(merger.value) as { nodeId?: string } | null)?.nodeId === node ? 'allowed' : 'refused'
     }
@@ -1377,11 +1377,11 @@ export class OpLog {
   }
 
   /** Return the projected, signed window decision for a manual merge retry. */
-  manualMergeResumeConsent(scope: string, taskId: string): string | undefined {
-    const current = this.current(scope, 'merge-request', taskId, 'resumeManualMerge')
-    if (current?.value !== 'true' || !current.op.endsWith(':window')) return undefined
+  manualMergeResumeConsent(scope: string, taskId: string, turnApproval?: string): string | undefined {
+    const current = this.current(scope, 'merge-request', taskId, turnApproval === undefined ? 'resumeManualMerge' : 'turnApproval')
+    if (current?.value !== JSON.stringify(turnApproval ?? true) || !current.op.endsWith(':window')) return undefined
     const op = this.authenticatedOperation.get(current.op) as OpRow | undefined
-    return op?.signature ? current.op : undefined
+    return op?.signature && (turnApproval === undefined || op.node === this.node) ? current.op : undefined
   }
 
   /** Read fields from the designated writer rather than the merged value. */
@@ -2352,8 +2352,8 @@ export class Oplog extends Service {
     return this.log.taskHistory(scope, fields)
   }
 
-  manualMergeResumeConsent(scope: string, taskId: string): string | undefined {
-    return this.log.manualMergeResumeConsent(scope, taskId)
+  manualMergeResumeConsent(scope: string, taskId: string, turnApproval?: string): string | undefined {
+    return this.log.manualMergeResumeConsent(scope, taskId, turnApproval)
   }
 
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
