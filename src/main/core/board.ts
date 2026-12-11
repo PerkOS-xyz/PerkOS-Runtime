@@ -185,6 +185,7 @@ function readFolderDeliveries(value: unknown): FolderDelivery[] | undefined {
   for (const item of value) {
     const runId = boundedText(field(item, 'runId'), 100)
     const attempt = field(item, 'attempt')
+    const copiedOn = boundedText(field(item, 'copiedOn'), 128)
     const omitted = field(item, 'omitted')
     const entries = field(item, 'files')
     if (runId === undefined || runs.has(runId) || typeof attempt !== 'number' || !Number.isSafeInteger(attempt) || attempt < 1
@@ -199,10 +200,10 @@ function readFolderDeliveries(value: unknown): FolderDelivery[] | undefined {
       if (!isDeliveryPath(path) || paths.has(path) || typeof size !== 'number' || !Number.isSafeInteger(size)
         || size < 0 || size > FOLDER_DELIVERY_BYTES || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) return undefined
       paths.add(path)
-      files.push({ path, size, sha256 })
+      files.push({ path, size, sha256, ...(copiedOn !== undefined && field(entry, 'stored') === true ? { stored: true } : {}) })
     }
     runs.add(runId)
-    deliveries.push({ runId, attempt, files, omitted })
+    deliveries.push({ runId, attempt, files, omitted, ...(copiedOn === undefined ? {} : { copiedOn }) })
   }
   return deliveries
 }

@@ -12,7 +12,8 @@ import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW, type ReplacementReviewDecision } from '../shared/sparky-proposal'
 import type { UpdateRelease } from '../shared/contract'
 import { readUpdateRelease } from '../shared/update-release'
-import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
+import { projectFile, projectFolder, taskFolder, taskFile, readDeliveryCopy, verifiedDeliveryCopy } from './core/task-files'
+import { FOLDER_DELIVERY_FILE } from '../shared/folder-delivery'
 import { mediaSettings, readTaskMedia, saveMediaSettings } from './core/project-media'
 import { scopePath } from './core/task-scope'
 import type { DeskAction } from '../shared/sparky-status'
@@ -84,7 +85,7 @@ import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/i
 import { plainFolderReason, type RouterStatus } from '../shared/routing'
 import { AT_THE_COMPUTER } from './plugins/desks'
 import { isLinkedRequestId } from '../shared/linked-timeout'
-import { reviewDeliveryRevision, SEND_BACK_REVIEW } from '../shared/review'
+import { APPROVE_FOLDER_DELIVERY, folderDeliveryApprovalRevision, reviewDeliveryRevision, SEND_BACK_REVIEW } from '../shared/review'
 import { isPrivacyLabel } from '../shared/knowledge-privacy'
 import { setKnowledgeScopePrivacy } from './core/knowledge-keys'
 
@@ -193,7 +194,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
  * Any future coordination method that approves or merges belongs in this list.
  */
 export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
-  'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
+  'tasks.approve', APPROVE_FOLDER_DELIVERY, 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
   'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy', FINISH_LINKED_REPLACEMENT,
 ])
 export const COORDINATOR_CANNOT_APPROVE = 'A coordinator cannot approve: the person approves.'
@@ -253,7 +254,7 @@ const PROJECT_DECISIONS = 'projects.sparky.decisions'
 const DECISIONS_DESKTOP_ONLY = 'Open project decisions in a PerkOS Runtime desktop window.'
 
 /** Agent runs may not read this evidence or the person's decisions. */
-const READS_CLOSED_TO_AGENTS: ReadonlySet<string> = new Set(['logs.query', 'logs.queryAll', TASK_RUN_EVIDENCE, PROJECT_DECISIONS])
+const READS_CLOSED_TO_AGENTS: ReadonlySet<string> = new Set(['logs.query', 'logs.queryAll', TASK_RUN_EVIDENCE, PROJECT_DECISIONS, FOLDER_DELIVERY_FILE])
 /** The calls of `VIEW_CALLS` that change something small for a person who is looking: not for an agent's run. */
 const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh', 'projects.sparky.read', 'recap.seen', 'recap.markSeen'])
 
@@ -280,7 +281,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'routines.list',
   'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.folderReady', 'projects.folderReadiness', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', PROJECT_DECISIONS, 'plans.get', 'coordination.get', 'brakes.get',
-  'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', 'tasks.media', 'proof.image', 'checks.list', 'checks.slots',
+  'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'proof.image', 'checks.list', 'checks.slots',
   'inbox.proposals', 'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.search', 'knowledge.overview', 'knowledge.export', 'knowledge.privacy', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.cleanupStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
@@ -737,7 +738,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   // A linked person's Knowledge view gets only the effective labels on the rows its grant lets it read.
   const includeKnowledgePrivacy = (asked: unknown): boolean => asked === true && host.peer !== undefined && behind?.for.kind === 'person'
   // The caller's statement restricts a linked call. Only a grant stored here gives it approval authority.
-  const approvalBy = (method: 'tasks.approve' | 'tasks.windowMergeDecision', args: unknown[]): ApprovalInitiator => {
+  const approvalBy = (method: 'tasks.approve' | typeof APPROVE_FOLDER_DELIVERY | 'tasks.windowMergeDecision', args: unknown[]): ApprovalInitiator => {
     if (!desktopPeer || host.peer === undefined) return by
     const grant = linkGrants.get(ctx.root)?.(host.peer)
     return grant !== undefined && linkCall(ctx, grant, method, args).allowed ? { ...by, approvalGranted: true } : by
@@ -1957,9 +1958,30 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (from.approvalGranted !== true) throw new Error('This linked computer is not allowed to approve merges for this task.')
       return ctx.oplog.approveAtWindow(taskId, () => ctx.work.mergeDecision(taskId, request, accept === true, from))
     },
+    [APPROVE_FOLDER_DELIVERY]: (id, value) => {
+      const taskId = text(id, 'task')
+      const revision = text(value, 'review revision')
+      const task = ctx.projects.task(taskId)
+      const approve = (currentId: string) => {
+        if (folderDeliveryApprovalRevision(ctx.projects.task(currentId)) !== revision) {
+          throw new Error('This delivery changed. Open the current review before approving.')
+        }
+        if (paired && host.scope === 'act' && task && ctx.projects.boardColumns(task.projectId) !== undefined) {
+          return ctx.work.approve(currentId, false, { ...by, approvalGranted: true }, revision)
+        }
+        requireWindowApproval()
+        const from = approvalBy(APPROVE_FOLDER_DELIVERY, [currentId, revision])
+        if (desktopPeer && from.approvalGranted !== true) throw new Error('This linked computer is not allowed to approve this task.')
+        return ctx.oplog.approveAtWindow(currentId, () => ctx.work.approve(currentId, false, from, revision))
+      }
+      if (task?.worktree !== undefined) throw new Error('Open the current review before approving.')
+      if (!(paired && host.scope === 'act' && task && ctx.projects.boardColumns(task.projectId) !== undefined)) requireWindowApproval()
+      return onOwner(taskId, APPROVE_FOLDER_DELIVERY, [revision], approve)
+    },
     'tasks.approve': (id, supportRevision) => {
       const taskId = text(id, 'task')
       const task = ctx.projects.task(taskId)
+      if (folderDeliveryApprovalRevision(task) !== undefined) throw new Error('Open the current delivery in an updated PerkOS Runtime to approve it.')
       // Custom workflows stay on this computer and allow publication from a paired device with Act permission.
       if (paired && host.scope === 'act' && task !== undefined && ctx.projects.boardColumns(task.projectId) !== undefined) {
         return ctx.work.approve(taskId, false, { ...by, approvalGranted: true })
@@ -1968,6 +1990,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const from = approvalBy('tasks.approve', [taskId])
       if (desktopPeer && from.approvalGranted !== true) throw new Error('This linked computer is not allowed to approve this task.')
       const approve = (id: string) => {
+        if (folderDeliveryApprovalRevision(ctx.projects.task(id)) !== undefined) throw new Error('Open the current delivery in an updated PerkOS Runtime to approve it.')
         if (supportRevision !== undefined) {
           const current = ctx.projects.task(id)
           const delivery = current?.supportDeliveries?.at(-1)
@@ -2005,6 +2028,36 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       await mkdir(folder, { recursive: true })
       await writeFile(path, png)
       return png.toString('base64')
+    },
+    [FOLDER_DELIVERY_FILE]: async (id, run, value) => {
+      const taskId = text(id, 'task')
+      const runId = text(run, 'attempt')
+      const path = text(value, 'file')
+      const unavailable = 'The saved copy of this delivery file is unavailable.'
+      const lookup = () => {
+        const task = ctx.projects.task(taskId)
+        const delivery = task?.folderDeliveries?.find(each => each.runId === runId)
+        const file = delivery?.files.find(each => each.path === path && each.stored)
+        if (task === undefined || !visibleToCaller(task.projectId) || !delivery?.copiedOn || !file) throw new Error(unavailable)
+        if (host.peer !== undefined) {
+          const grant = linkGrants.get(ctx.root)?.(host.peer)
+          if (grant === undefined || !linkCall(ctx, grant, FOLDER_DELIVERY_FILE, [taskId, runId, path]).allowed) throw new Error(unavailable)
+        }
+        return { task, computer: delivery.copiedOn, file }
+      }
+      const snapshot = lookup()
+      const here = snapshot.computer === ctx.nodes.self().id
+      if (host.peer !== undefined && !here) throw new Error(unavailable)
+      if (!here && !ctx.nodes.list().some(node => node.id === snapshot.computer && node.state === 'online')) {
+        throw new Error('The computer that saved this delivery is offline or unlinked.')
+      }
+      const result = here
+        ? await readDeliveryCopy({ dataDir: ctx.db.dataDir, taskId, runId }, snapshot.file)
+        : await ctx.nodes.call(snapshot.computer, FOLDER_DELIVERY_FILE, [taskId, runId, path], through())
+      const current = lookup()
+      if (current.computer !== snapshot.computer || current.file.sha256 !== snapshot.file.sha256
+        || current.file.size !== snapshot.file.size || current.task.projectId !== snapshot.task.projectId) throw new Error(unavailable)
+      return verifiedDeliveryCopy(result, current.file)
     },
     'tasks.folder': (id, path) => onOwner(id, 'tasks.folder', [path], taskId => {
       const task = ctx.projects.task(taskId)

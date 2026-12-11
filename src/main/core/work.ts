@@ -2,7 +2,8 @@ import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
 import { backtickedScopeFiles, explicitMissingFileReply, MOST_SCOPE_FILES, readMissingFilePaths, requestedTestImports, scopeExpansion, scopePathList, scopeWithAdditions, taskScope } from './task-scope'
 import { searchBuilderScope } from './scope-search'
-import { captureDeliveryFiles, readText } from './task-files'
+import { captureDeliveryFiles, pruneDeliveryCopies, readText } from './task-files'
+import { folderDeliveryApprovalRevision } from '../../shared/review'
 import { FOLDER_DELIVERY_HISTORY } from '../../shared/folder-delivery'
 import { setTimeout as delay } from 'node:timers/promises'
 import { BY_ITSELF } from '../../shared/initiator'
@@ -801,6 +802,16 @@ export class Work extends Service {
       const leaseTasks = new Set(touched.filter(change => change.entity === TASK
         && (change.field === 'status' || change.field === 'ownerNode' || change.field === 'agentId' || change.field === 'deleted')).map(change => change.entityId))
       for (const id of leaseTasks) this.watchTaskLease(projectId, id)
+      const deliveries = new Set(touched.filter(change => change.entity === TASK
+        && (change.field === 'folderDeliveries' || change.field === 'deleted')).map(change => change.entityId))
+      if (deliveries.size) queueMicrotask(() => {
+        for (const id of deliveries) void pruneDeliveryCopies(this.dataDir, id, () => {
+          const task = this.ctx.projects.task(id, projectId)
+          const keep = task?.folderDeliveries?.map(each => each.runId) ?? []
+          if (task?.attempt !== undefined) keep.push(task.attempt.runId)
+          return keep
+        })
+      })
       const ids = new Set(touched.filter(change => change.entity === TASK && change.field === BUILD_MOVE).map(change => change.entityId))
       for (const id of ids) {
         const move = this.buildMove(projectId, id)
@@ -3744,7 +3755,8 @@ export class Work extends Service {
    * @param by - who accepts it, for the journal; the reviewer agent when `reviewer` is true.
    * @returns the task.
    */
-  async approve(taskId: string, reviewer = false, by: ApprovalInitiator | undefined = reviewer ? { kind: 'reviewer' } : undefined): Promise<Task> {
+  async approve(taskId: string, reviewer = false, by: ApprovalInitiator | undefined = reviewer ? { kind: 'reviewer' } : undefined,
+    expectedDelivery?: string): Promise<Task> {
     if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     if (this.gone()) throw new Error('Work stopped.')
     this.available()
@@ -3762,7 +3774,7 @@ export class Work extends Service {
       const editing = this.finishTaskEditing(taskId)
       if (editing) await editing
       previousNotice = this.ctx.projects.task(taskId)?.reviewNotice
-      const shipped = await this.ship(taskId, reviewer, by)
+      const shipped = await this.ship(taskId, reviewer, by, expectedDelivery)
       if (task?.status === 'Review' && (shipped.dispatchState === 'awaiting_merge' || shipped.status === 'Done')) {
         this.recordBorrowedOutcome(task, shipped.completion?.kind === 'closed-without-merge' ? 'rejected' : 'accepted')
       }
@@ -3866,7 +3878,7 @@ export class Work extends Service {
     }
   }
 
-  private async ship(taskId: string, reviewer: boolean, by?: Initiator): Promise<Task> {
+  private async ship(taskId: string, reviewer: boolean, by?: Initiator, expectedDelivery?: string): Promise<Task> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (task.dispatchState === 'after_update') throw new Error('This task starts after the update. Wait for it to finish, or stop it.')
@@ -3879,6 +3891,9 @@ export class Work extends Service {
       }
     } : undefined
     checkWorkflow?.()
+    if (expectedDelivery !== undefined && folderDeliveryApprovalRevision(this.ctx.projects.task(taskId)) !== expectedDelivery) {
+      throw new Error('This delivery changed. Open the current review before approving.')
+    }
     const approval = { at: reviewer ? task.reviewedAt ?? Date.now() : Date.now(), attempt: task.attempt }
     const shippingStartedAt = performance.now()
     const worktree = task.worktree
@@ -8848,7 +8863,7 @@ export class Work extends Service {
         || submitting.agentId !== agent.id || !this.ctx.projects.owns(submitting)) return
       const declaredFiles = submitting.files
       const delivery = worktree === undefined && declaredFiles?.length
-        ? await captureDeliveryFiles(folder, declaredFiles, run.controller.signal) : undefined
+        ? await captureDeliveryFiles(folder, declaredFiles, run.controller.signal, { dataDir: this.dataDir, taskId, runId: attempt.runId }) : undefined
       if (this.gone() || run.restart !== undefined) return
       run.controller.signal.throwIfAborted()
       const ready = this.ctx.projects.task(taskId)
@@ -8856,7 +8871,8 @@ export class Work extends Service {
       const folderDeliveries = delivery !== undefined && JSON.stringify(declaredFiles) === JSON.stringify(ready.files)
         && this.ctx.projects.project(ready.projectId)?.folder === project.folder
         ? [...(ready.folderDeliveries ?? []).filter(item => item.runId !== attempt.runId),
-          { runId: attempt.runId, attempt: attempt.runNumber, ...delivery }].slice(-FOLDER_DELIVERY_HISTORY)
+          { runId: attempt.runId, attempt: attempt.runNumber, ...delivery,
+            ...(delivery.files.some(file => file.stored) ? { copiedOn: this.ctx.nodes.self().id } : {}) }].slice(-FOLDER_DELIVERY_HISTORY)
         : undefined
       const blockedProof: BlockedProof[] = neededProof.map(issue => ({
         ...issue,

@@ -1,6 +1,6 @@
 import { compareInboxApprovals, inboxApprovals, isInboxApproval, type InboxRow } from '../../shared/inbox'
 import { waitingTasksLine } from '../../shared/needs-you'
-import { sensitiveMergeApproval } from '../../shared/review'
+import { savedFolderDelivery, sensitiveMergeApproval } from '../../shared/review'
 import { InboxTaskDetails } from './inbox/InboxTaskDetails'
 import { InboxView, type InboxViewRow } from './inbox/InboxView'
 import { collectUpdateDecisions, type UpdateDecision } from './inbox/UpdateDecisionCard'
@@ -1220,6 +1220,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
                   notice={notice?.chatId === sparkyChatId(project.id) ? notice.text : undefined}
                   onNotice={text => setNotice(text === undefined ? (current => (current?.chatId === sparkyChatId(project.id) ? undefined : current)) : { chatId: sparkyChatId(project.id), text })}
                   onRead={() => markSparkyRead(project.id)}
+                  onOpenReview={task => setOpenRequest({ projectId: project.id, taskIds: [task.id], version: ++openRequestVersion.current })}
                 />
               ),
             }}
@@ -1446,7 +1447,8 @@ function inboxViewRow(row: InboxRow, localId: string | undefined, onDevice: bool
     ...(row.project === undefined ? {} : { project: row.project.name }),
     ...(task === undefined ? {} : { task: { code: task.code ?? 'Task', name: task.name } }),
   }
-  const openTask = task === undefined ? [] : [{ id: 'task', label: 'Open task' }]
+  const savedDelivery = savedFolderDelivery(task) !== undefined
+  const openTask = task === undefined ? [] : [{ id: 'task', label: savedDelivery ? 'Open review' : 'Open task' }]
   const openConversation = [{ id: 'conversation', label: 'Open conversation' }]
   const source = { nodeId: row.sourceNode }
   if (row.kind === 'task') {
@@ -1457,6 +1459,7 @@ function inboxViewRow(row: InboxRow, localId: string | undefined, onDevice: bool
       if (action.kind === 'open-pull-request') {
         destinations.push({ id: action.pr, label: 'Open pull request' })
       } else if (action.kind === 'approve' || action.kind === 'send-back') {
+        if (action.kind === 'approve' && savedDelivery) continue
         actions.push({
           id: action.kind, label: action.kind === 'approve' ? action.label : 'Send back',
           decision: { ...source, ...target, kind: 'task', choice: action.kind, reminders: row.reminders },

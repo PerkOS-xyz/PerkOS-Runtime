@@ -378,6 +378,30 @@ it('shows the declared file metadata under its hand-in attempt', async () => {
   expect(earlier.querySelector('code').textContent).toBe(previous)
 })
 
+it('opens a saved file from the selected attempt while older hash-only records stay visible', async () => {
+  const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:delivery')
+  const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  const folderDeliveryFile = vi.fn(async () => btoa('Exact hand-in'))
+  const { node } = await mount({ ...reviewTask, folderDeliveries: [
+    { runId: 'old', attempt: 1, omitted: 0, files: [{ path: 'report.md', size: 14, sha256: '1'.repeat(64) }] },
+    { runId: 'saved', attempt: 2, omitted: 0, copiedOn: 'studio', files: [{ path: 'report.md', size: 13, sha256: '2'.repeat(64), stored: true }] },
+  ] })
+  window.perkos.tasks.folderDeliveryFile = folderDeliveryFile
+  try {
+    const [latest, earlier] = node.querySelectorAll('details.delivery-files')
+    expect(earlier.querySelector('button')).toBeNull()
+    await act(async () => latest.querySelector('button').click())
+    expect(folderDeliveryFile).toHaveBeenCalledExactlyOnceWith(reviewTask.id, 'saved', 'report.md')
+    expect(latest.querySelector('pre').textContent).toBe('Exact hand-in')
+    expect(latest.querySelector('a').download).toBe('report.md')
+    await act(async () => latest.querySelector('button').click())
+    expect(revokeUrl).toHaveBeenCalledWith('blob:delivery')
+  } finally {
+    createUrl.mockRestore()
+    revokeUrl.mockRestore()
+  }
+})
+
 it('asks for another review when the attached attempt has ended', async () => {
   const { node } = await mount({ ...reviewTask, reviewAttempt: attempt.id, reviews: [attempt] })
   const reviewAgain = vi.fn(async () => {})

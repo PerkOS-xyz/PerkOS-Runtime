@@ -7,6 +7,7 @@ import { useState } from 'react'
 import { Check, CircleAlert, ExternalLink, GitMerge, RotateCcw, Sparkles } from 'lucide-react'
 import type { ChatMessage, Task } from '../../../shared/contract'
 import { reviewExit } from '../../../shared/review-exits'
+import { savedFolderDelivery } from '../../../shared/review'
 import { ACTION_LABELS, actionsFor, canDo, type Decision, type DeskAction, forDesk, type NewsItem, type SparkyStatus, type StatusItem, statusLines } from '../../../shared/sparky-status'
 import { isBuilderWait } from '../../../shared/activity'
 import { pullLabel, taskLabel } from '../../../shared/tasks'
@@ -40,6 +41,7 @@ export async function runDecision(projectId: string, asked: Asked, taskIds: read
   for (const [index, { task, item }] of chosen.entries()) {
     try {
       if (asked.action === 'approve') {
+        if (savedFolderDelivery(task) !== undefined) throw new Error('Open Review to inspect and approve the saved delivery.')
         await window.perkos.tasks.approve(task.id)
         await settle(item)
       } else if (asked.action === 'review-again') {
@@ -145,11 +147,12 @@ function PullLink({ pr }: { pr: string | undefined }) {
  * the buttons that apply to each task as it is now.
  * @param groups - the groups the project's desk shows.
  */
-export function StatusCard({ status, tasks, groups, onAsk }: {
+export function StatusCard({ status, tasks, groups, onAsk, onOpenReview }: {
   status: SparkyStatus
   tasks: readonly Task[]
   groups?: readonly Decision[]
   onAsk: (asked: Asked) => void
+  onOpenReview?: (task: Task) => void
 }) {
   const shown = forDesk(status, groups)
   const desktop = atTheWindow()
@@ -157,7 +160,8 @@ export function StatusCard({ status, tasks, groups, onAsk }: {
   const can = (action: DeskAction, item: StatusItem): Task | undefined => {
     if (action === 'approve' && !desktop) return undefined
     const task = current(item)
-    return task !== undefined && canDo(action, task, item, tasks) ? task : undefined
+    return task !== undefined && canDo(action, task, item, tasks)
+      && (action !== 'approve' || savedFolderDelivery(task) === undefined) ? task : undefined
   }
   const time = new Date(status.at).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
   const lines = statusLines(shown)
@@ -207,6 +211,8 @@ export function StatusCard({ status, tasks, groups, onAsk }: {
             <ul>
               {group.items.map(item => {
                 const assigned = item.taskId === undefined ? undefined : open.get(item.taskId)
+                const task = current(item)
+                const needsReview = actions.includes('approve') && task !== undefined && savedFolderDelivery(task) !== undefined
                 return (
                   <li key={item.taskId ?? item.messages?.[0]?.id ?? item.name} className="sparky-item">
                     <div className="sparky-item-title">
@@ -217,6 +223,7 @@ export function StatusCard({ status, tasks, groups, onAsk }: {
                     </div>
                     <p className="sparky-reason">{item.reason}</p>
                     <div className="sparky-item-actions">
+                      {needsReview && onOpenReview !== undefined && <button type="button" className="ghost sparky-action" onClick={() => onOpenReview(task)}>Open review</button>}
                       {actions.map(action => {
                         const task = can(action, item)
                         return task === undefined ? null : <button key={action} type="button" className="ghost sparky-action" data-action={action} onClick={() => onAsk({ action, decision: group.decision, targets: [{ task, item }] })}>{ACTION_LABELS[action]}</button>

@@ -14,13 +14,14 @@ import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useStat
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
-import { reviewDeliveryLabel, reviewDeliveryRevision, editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
+import { folderDeliveryApprovalRevision, reviewDeliveryLabel, reviewDeliveryRevision, editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
 import { BLOCKED_PROOF_NOTICE, isMergeTurnWaiting, MERGE_RUNNING, MERGE_TURN_WAITING, repairsToday } from '../../../shared/review-exits'
 import { CLOSED_WITHOUT_MERGE, resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
 import { CodeView } from './CodeView'
+import { FolderDeliveryCopy } from './FolderDeliveryCopy'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { useOnDevice } from '../remote/device'
 
@@ -531,6 +532,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
   const supportDelivery = task?.supportDeliveries?.at(-1)
+  const folderApproval = folderDeliveryApprovalRevision(task)
   const mergeReuse = task?.mergeRequest?.mergeCheckReuse || task?.mergeCheckReuse
   const freshChecks = async () => {
     if (!task) return
@@ -614,10 +616,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {canApprove && note === undefined && (
                 <button type="button" className="primary" disabled={shipping} onClick={() => {
                   if (columns || task!.worktree !== undefined) setShipping(true)
-                  const approval = supportDelivery === undefined ? window.perkos.tasks.approve(task!.id)
-                    : window.perkos.tasks.approve(task!.id, supportDelivery.revision)
+                  const approval = folderApproval !== undefined ? window.perkos.tasks.approveFolderDelivery(task!.id, folderApproval)
+                    : window.perkos.tasks.approve(task!.id, supportDelivery?.revision)
                   act(approval.finally(() => setShipping(false)))
-                }}>{supportDelivery ? 'Accept delivery' : task!.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
+                }}>{supportDelivery || folderApproval !== undefined ? 'Accept delivery' : task!.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
               )}
               {merging !== undefined && needsGitHubMerge && note === undefined && (
                 <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>
@@ -758,6 +760,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                       {delivery.files.map(file => <li key={file.path}>
                         <span>{file.path} · {file.size.toLocaleString()} bytes</span><br />
                         <small>SHA-256 <code>{file.sha256}</code></small>
+                        {file.stored && <FolderDeliveryCopy taskId={task.id} runId={delivery.runId} file={file} />}
                       </li>)}
                     </ul>}
                     {delivery.omitted > 0 && <p className="field-hint">{delivery.omitted} {delivery.omitted === 1 ? 'file could' : 'files could'} not be recorded.</p>}
