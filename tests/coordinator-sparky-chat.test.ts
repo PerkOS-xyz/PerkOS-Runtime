@@ -7,6 +7,7 @@ import { Coordinator } from '../src/coordinator/client'
 import { callTool } from '../src/coordinator/tools'
 import { createApi, type ApiHost, WORK_PERMISSION } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
+import { Knowledge } from '../src/main/core/knowledge'
 import { Chats } from '../src/main/core/chats'
 import { Orgs } from '../src/main/core/orgs'
 import { ProjectChat } from '../src/main/core/project-chat'
@@ -29,8 +30,10 @@ describe('coordinator Sparky chat', () => {
   let projectId: string
   let sparkyId: string
   let answer: () => string | Promise<string>
+  let prompts: string[]
 
   beforeEach(async () => {
+    prompts = []
     dataDir = mkdtempSync(join(tmpdir(), 'perkos-coordinator-sparky-'))
     ctx = new Context()
     await ctx.plugin(Runtimes)
@@ -44,7 +47,10 @@ describe('coordinator Sparky chat', () => {
     ctx.effect(() => ctx.runtimes.add({
       id: 'echo',
       status: async () => ({ id: 'echo', label: 'Echo', where: 'In the test', local: true, state: 'ready', detail: '', models: ['m'], defaultModel: 'm', actions: [] }),
-      async *chat() { yield { type: 'text', delta: await answer() } },
+      async *chat(request) {
+        prompts.push(request.bot.instructions)
+        yield { type: 'text', delta: await answer() }
+      },
     }))
     sparkyId = sparkyOf(ctx.bots.list())!.id
     ctx.bots.update(sparkyId, { runtime: 'echo' })
@@ -70,6 +76,55 @@ describe('coordinator Sparky chat', () => {
     }))
     answer = () => 'Here are the changes.\nPROPOSE: ' + JSON.stringify(actions)
   }
+
+  it('keeps local Sparky sources with the proposal through confirmation and hides them from MCP', async () => {
+    await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+    const scope = `project:${projectId}`
+    const rule = ctx.knowledge.write(scope, { title: 'Preparation rule', category: 'Rules', body: 'Check the Quasar tray.\n\nRecord its seal.' })
+    const lesson = ctx.knowledge.write(scope, { title: 'Tray lesson', category: 'Lessons', body: 'Stow the tray.\n\nRecord its shelf.' })
+    const open = ctx.knowledge.write(scope, { title: 'Quasar checklist', body: 'The checklist uses the copper tray.' })
+    const privateNote = ctx.knowledge.write(scope, { title: 'Private Quasar marker', body: 'Keep its location private.' })
+    ctx.knowledge.setPrivacy({ kind: 'note', id: privateNote.id }, 'private')
+    const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Another project' })
+    ctx.knowledge.write(`project:${other.id}`, { title: 'Other project rule', category: 'Rules', body: 'Check the Quasar bag.' })
+    offer()
+    const local = createApi(ctx, { local: true, pickFolder: host.pickFolder, openExternal: host.openExternal })
+    try {
+      const sent = await local.handlers['projects.sparky.send']!(projectId, 'What does the Quasar checklist say? Suggest the next steps.') as { turnId: string }
+      await expect.poll(() => ctx.sparkyDesk.history(projectId).at(-1)?.id).toBe(sent.turnId)
+      expect(prompts[0]).toContain('Check the Quasar tray.\n\nRecord its seal.')
+      expect(prompts[0]).toContain('Stow the tray.\n\nRecord its shelf.')
+      expect(prompts[0]).toContain(open.title)
+      expect(prompts[0]).not.toContain('Other project rule')
+      const read = (id: string, turnId = sent.turnId) => local.handlers['chats.knowledgeEvidence']!(sparkyChatId(id), [turnId])
+      expect(read(projectId)).toEqual({ [sent.turnId]: expect.arrayContaining([
+        { title: rule.title, kind: 'rule', state: 'available' },
+        { title: lesson.title, kind: 'excerpt', state: 'available' },
+        { title: open.title, kind: 'match', state: 'available' },
+      ]) })
+      expect(JSON.stringify(read(projectId))).not.toContain(privateNote.title)
+      expect(read(other.id)).toEqual({})
+      expect(ctx.projects.board(projectId)).toEqual([])
+      expect(ctx.sparkyDesk.history(projectId).at(-1)).toMatchObject({ card: { kind: 'proposal', available: true } })
+      expect(ctx.sparkyDesk.history(projectId).at(-1)).not.toHaveProperty('knowledgeReceipt')
+      await local.handlers['projects.sparky.decideProposal']!(projectId, sent.turnId, true, 'button')
+      expect(ctx.projects.board(projectId).map(task => task.name)).toEqual(expect.arrayContaining(['Write tests', 'Check the result']))
+      expect(read(projectId)).toHaveProperty(sent.turnId)
+      ctx.knowledge.setPrivacy({ kind: 'note', id: open.id }, 'private')
+      expect(read(projectId)).toMatchObject({ [sent.turnId]: expect.arrayContaining([{ kind: 'match', state: 'restricted' }]) })
+      expect(JSON.stringify(read(projectId))).not.toContain(open.title)
+      const remote = connect()
+      answer = () => 'Check the other project rule.'
+      const reply = await remote.call('sparky_chat', { project: other.id, message: 'Which procedure applies to Quasar?' })
+      expect(reply).toMatchObject({ text: 'Check the other project rule.' })
+      expect(reply).not.toHaveProperty('knowledgeReceipt')
+      const remoteId = ctx.sparkyDesk.history(other.id).at(-1)?.id
+      expect(typeof remoteId).toBe('string')
+      expect(read(other.id, remoteId)).toEqual({})
+    } finally {
+      local.dispose()
+    }
+  })
 
   it.each(['admin', 'project'])('returns the %s reply and applies the proposal once', async target => {
     const home = target === 'admin'

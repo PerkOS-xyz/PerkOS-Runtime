@@ -1381,6 +1381,14 @@ async function workBase(folder: string): Promise<string | undefined> {
   return merge.code === 0 && merge.stdout.trim() !== '' ? merge.stdout.trim() : undefined
 }
 
+export async function gitTaskBase(folder: string): Promise<string> {
+  const root = await git(folder, ['rev-parse', '--show-toplevel'])
+  if (root.code !== 0 || realpathSync(root.stdout.trim()) !== realpathSync(folder)) {
+    throw new Error('The task folder is no longer a repository root.')
+  }
+  return (await workBase(folder)) ?? (await git(folder, ['rev-parse', 'HEAD'])).stdout.trim()
+}
+
 /** Match the merge comparison using the latest locally known default branch. */
 export async function gitDefaultComparisonBase(folder: string, signal?: AbortSignal): Promise<string> {
   const run = (args: string[]) => git(folder, args, undefined, signal)
@@ -1464,7 +1472,7 @@ async function readTaskDiff(folder: string, limit: number, metadataOnly: boolean
     if (metadataOnly) { files.push({ ...entry, diff: '' }); continue }
     const result = await git(folder, untracked.includes(entry.path)
       ? ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--', '/dev/null', entry.path]
-      : ['diff', '--no-ext-diff', '--no-textconv', '--find-renames', base, ...(version ? [version.head] : []), '--', ...(entry.oldPath ? [entry.oldPath] : []), entry.path])
+      : ['diff', '--no-ext-diff', '--no-textconv', '--find-renames', base, ...(version ? [version.head] : []), '--', ...(entry.oldPath ? [`:(literal)${entry.oldPath}`] : []), `:(literal)${entry.path}`])
     if (used + result.stdout.length > limit) { omitted.push(entry.path); continue }
     if (result.code !== 0 && !(untracked.includes(entry.path) && result.code === 1)) throw failure(result, 'Git could not read a file diff.')
     used += result.stdout.length

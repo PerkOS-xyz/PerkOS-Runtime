@@ -626,6 +626,24 @@ describe('the log of one node', () => {
     expect(late.get(scope, 'task', 'task')).toEqual(early.get(scope, 'task', 'task'))
   })
 
+  it('takes merge submissions and confirmed refusals from the selected merger’s authenticated window only', () => {
+    const { admin, merger, guest, receiver } = signedLogs(['admin', 'merger', 'guest', 'receiver'])
+    const scope = 'project:shared'
+    const policy = admin.write(scope, 'project', 'shared', { merger: { nodeId: merger.node } }, 'window')
+    receiver.apply(scope, policy)
+    const submission = { receiptId: 'test', requestId: 'review', head: 'approved' }
+    expect(receiver.apply(scope, merger.write(scope, 'merge-request', 'task', { submission })))
+      .toMatchObject({ applied: 0, refusedBy: { unauthorizedField: 1 } })
+    expect(receiver.apply(scope, merger.write(scope, 'merge-request', 'task', { submission }, 'window')))
+      .toMatchObject({ applied: 1 })
+    expect(receiver.apply(scope, guest.write(scope, 'merge-request', 'task', { submission: null }, 'window')))
+      .toMatchObject({ applied: 0, refusedBy: { unauthorizedField: 1 } })
+    expect(receiver.get(scope, 'merge-request', 'task')?.submission).toEqual(submission)
+    expect(receiver.apply(scope, merger.write(scope, 'merge-request', 'task', { submission: null }, 'window')))
+      .toMatchObject({ applied: 1 })
+    expect(receiver.get(scope, 'merge-request', 'task')?.submission).toBeNull()
+  })
+
   it('reconciles a current owner’s handoff when its predecessor arrives', () => {
     const { creator, owner, receiver } = signedLogs(['creator', 'owner', 'receiver'])
     const scope = 'project:shared'

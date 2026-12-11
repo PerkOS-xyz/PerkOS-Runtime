@@ -129,6 +129,56 @@ it('spends run budgets on each claim and counts a task on acceptance, with retry
   const receipts = lendingReceipts(lenderStore().journal(grant.id))
   expect(receipts.map(each => 'outcome' in each && each.outcome)).toEqual(['sent back', 'rejected', 'accepted', 'accepted'])
   expect(lendingReceipts(borrowed.journal(grant.id))).toEqual(receipts)
+  for (const store of [lenderStore(), borrowed]) {
+    expect(store.auditTrail(grant.id).summary).toMatchObject({
+      acceptedTasks: 1, signedReceipts: 4, countersignedReceipts: 4, claimsWithoutReceipt: 0,
+      receiptUsage: { tokens: 12, minutes: 5 }, meteredUsage: { tasks: 1, tokens: 12, minutes: 5 },
+      reconciliation: 'matched', access: { state: 'active', journalSigned: false },
+    })
+  }
+})
+
+it('distinguishes missing receipts, unmetered receipt usage, and verified grant or link ends', () => {
+  const { lent, lender, borrower, borrowed, grant, details, ref, lenderStore, sync } = fixture()
+  const summary = () => lenderStore().auditTrail(grant.id).summary
+  expect(summary().reconciliation).toBe('no-activity')
+  const submit = { kind: 'submitted', task: ref, bundleHash: details.bundleHash, textHash: lendingContentHash('private brief') } as const
+  lent.recordTaskEvent(lender, submit)
+  lent.recordTaskEvent(lender, submit)
+  expect(summary()).toMatchObject({ claimsWithoutReceipt: 1, reconciliation: 'pending' })
+  const receipt = signLendingReceipt(lender, grant, details)
+  lent.recordReceipt(lender, receipt, false)
+  expect(summary()).toMatchObject({
+    signedReceipts: 1, countersignedReceipts: 0, claimsWithoutReceipt: 0, reconciliation: 'difference',
+    receiptUsage: { tokens: 3, minutes: 1.25 }, meteredUsage: { tasks: 0, tokens: 0, minutes: 0 },
+  })
+  lent.recordUsage(grant.id, { tasks: 0, tokens: 3, minutes: 1.25 })
+  expect(summary().reconciliation).toBe('pending')
+  lent.recordReceipt(lender, countersignLendingReceipt(borrower, grant, receipt, 'accepted'))
+  expect(summary()).toMatchObject({ acceptedTasks: 1, countersignedReceipts: 1, reconciliation: 'matched' })
+  expect(JSON.stringify(summary())).not.toMatch(/private brief|bundleHash|receiptHash|taskId|countersignature/)
+
+  lent.end(grant.id)
+  sync()
+  const endedAt = lent.list()[0]!.endedAt
+  expect(summary().access).toEqual({ state: 'grant-ended', at: endedAt, journalSigned: true })
+  expect(borrowed.auditTrail(grant.id).summary.access).toEqual(summary().access)
+  expect(() => lenderStore().authorize(grant.id, borrower.thumbprint, 'submit')).toThrow('does not allow')
+
+  const other = lent.issue(lender, borrower.jwk, 'Borrower', grant)
+  lent.endLink(borrower.jwk, 'lent')
+  expect(lent.auditTrail(other.id).summary.access).toMatchObject({ state: 'link-ended', journalSigned: true })
+  expect(() => lent.authorize(other.id, borrower.thumbprint, 'submit')).toThrow('does not allow')
+})
+
+it('shows a grant ended locally when the journal could not sign the end', () => {
+  const { lent, borrower, grant, lenderStore } = fixture()
+  const errors: unknown[] = []
+  lent.configureJournal(() => undefined, (_id, error) => errors.push(error))
+  lent.end(grant.id)
+  expect(errors).toHaveLength(1)
+  expect(lenderStore().auditTrail(grant.id).summary.access).toMatchObject({ state: 'grant-ended', journalSigned: false })
+  expect(() => lenderStore().authorize(grant.id, borrower.thumbprint, 'submit')).toThrow('does not allow')
 })
 
 it('refuses to settle a second task when another delivery has already used the last acceptance', () => {
@@ -143,6 +193,19 @@ it('refuses to settle a second task when another delivery has already used the l
   expect(() => lent.recordReceipt(lender, countersignLendingReceipt(borrower, grant, second, 'accepted'))).toThrow('used its task limit')
   expect(lendingReceipts(lent.journal(grant.id))).toEqual([accepted, second])
   expect(lent.list()[0]?.usage).toEqual({ tasks: 1, tokens: 6, minutes: 2.5 })
+})
+
+it('preserves verified receipts when the separate usage record cannot be read', () => {
+  const { lent, lender, lenderStore, lenderFile, grant, details } = fixture()
+  const receipt = signLendingReceipt(lender, grant, details)
+  lent.recordReceipt(lender, receipt)
+  const stored = JSON.parse(readFileSync(lenderFile, 'utf8'))
+  stored[0].usage.tokens = 'unreadable'
+  writeFileSync(lenderFile, JSON.stringify(stored))
+  const audit = lenderStore().auditTrail(grant.id)
+  expect(audit.receiptHashes).toEqual([lendingReceiptHash(receipt)])
+  expect(audit.summary).toMatchObject({ reconciliation: 'unavailable', receiptUsage: { tokens: 3, minutes: 1.25 } })
+  expect(audit.summary.meteredUsage).toBeUndefined()
 })
 
 it('refuses to read or extend a changed journal on disk', () => {

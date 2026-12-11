@@ -209,6 +209,35 @@ it('starts a desk with the name and goal that were talked through', async () => 
   expect(opened).not.toHaveBeenCalled()
 })
 
+it('shows the Desk catalogue description for a Sparky recommendation in a new team', async () => {
+  const support = { id: 'support-triage', version: 1, tier: 'public', name: 'Support Triage',
+    description: 'Turn approved support summaries into a diagnosis and a next action in a regular folder.', seats: [] }
+  window.perkos.desks.list = async () => [support]
+  window.perkos.desks.get = async id => {
+    expect(id).toBe(support.id)
+    return { ...support, steps: [] }
+  }
+  await talk(said('Support Triage fits this goal.\nACTION: start Support Triage | Support test | Triage a test report | | seats: {}'))
+  const card = container.querySelector('.sparky-card')
+  expect(card.textContent).toContain(support.description)
+  const button = [...card.querySelectorAll('button')].find(each => each.textContent.trim() === 'Open in wizard')
+  await act(async () => button.click())
+  expect(started).toHaveBeenCalledExactlyOnceWith('support-triage', { name: 'Support test', goal: 'Triage a test report' })
+})
+
+it('routes an undecided Desk recommendation to the picker for the person to choose', async () => {
+  const create = vi.fn(async () => {})
+  window.perkos.desks.create = create
+  await talk(said('Which outcome should come first?\nACTION: start | Booking work | Investigate a report or check code | | seats: {}'))
+  const card = container.querySelector('.sparky-card')
+  expect(card.textContent).toContain('Choose a desk.')
+  const button = label => [...card.querySelectorAll('button')].find(each => each.textContent.trim() === label)
+  expect(button('Create')).toBeUndefined()
+  await act(async () => button('Open in wizard').click())
+  expect(started).toHaveBeenCalledExactlyOnceWith(undefined, { name: 'Booking work', goal: 'Investigate a report or check code' })
+  expect(create).not.toHaveBeenCalled()
+})
+
 it('offers nothing for a project or a desk this computer does not have, or while the answer is still arriving', async () => {
   await talk(said('Sure.\nACTION: open Payroll'))
   expect(container.querySelector('.home-start[data-proposed]')).toBeNull()

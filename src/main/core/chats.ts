@@ -12,7 +12,7 @@ import { randomUUID } from 'node:crypto'
 import { existsSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, Bot, ChatMessage, CoreEvent, RouteClass, RuntimeStatus, Task, ToolView } from '../../shared/contract'
+import type { AccessMode, Bot, ChatMessage, CoreEvent, KnowledgeNote, RouteClass, RuntimeStatus, Task, ToolView } from '../../shared/contract'
 import { builtInStatusReply, waitingForSparky, type SparkyFailure, type SparkyModelChoice, type SparkyCheckpoint } from '../../shared/sparky-recovery'
 import { splitProposal } from '../../shared/sparky-proposal-text'
 import { answers } from '../../shared/setup'
@@ -24,6 +24,9 @@ import { resolveRuntimeIdentity, type BotRuntime } from './runtime'
 import { lastRunModel } from '../../shared/model'
 import { modelRouteClass } from '../../shared/model-choice'
 import type { PrivacyNote } from '../../shared/knowledge-privacy'
+import { fittedSources, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
+import { sparkyChatProject } from '../../shared/chats'
+import type { KnowledgeEvidenceSource } from '../../shared/knowledge-evidence'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -91,7 +94,8 @@ export interface ChatThread {
   allow?: () => string[] | undefined
 }
 
-type ChatBrief = string | { text: string; required: string; extra?: ContextPart[] }
+type ChatContextPart = ContextPart & { spans?: KnowledgeSourceSpan[] }
+type ChatBrief = string | { text: string; required: string; extra?: ChatContextPart[]; spans?: KnowledgeSourceSpan[] }
 
 type ChatKnowledge = {
   canRead?: (note: PrivacyNote) => boolean
@@ -104,12 +108,19 @@ type ProtectedTurn = { sanitizer?: KnowledgeSanitizer; revision: string; project
 const HOME_PLACEHOLDER_START = 1_000_000
 /** The turn's optional privacy notice follows the reply to the window and linked computers. */
 type ChatReply = ChatMessage & { privacyNotice?: string }
-type StoredChatMessage = ChatReply & { knowledgePolicy?: string; restoredKnowledge?: true }
+type ChatSourceReceipt = {
+  route?: RouteClass
+  projectId?: string
+  projectOnly?: boolean
+  folder?: true
+  sources: KnowledgeSource[]
+}
+type StoredChatMessage = ChatReply & { knowledgePolicy?: string; restoredKnowledge?: true; knowledgeReceipt?: ChatSourceReceipt }
 type TurnCheckpoint = SparkyCheckpoint & { knowledgePolicy?: string; privacyNotice?: string }
 
 function visibleMessage(stored: StoredChatMessage): ChatReply {
-  if (!Object.hasOwn(stored, 'knowledgePolicy') && !stored.restoredKnowledge) return stored
-  const { knowledgePolicy: _policy, restoredKnowledge: _restored, ...message } = stored
+  if (!Object.hasOwn(stored, 'knowledgePolicy') && !stored.restoredKnowledge && stored.knowledgeReceipt === undefined) return stored
+  const { knowledgePolicy: _policy, restoredKnowledge: _restored, knowledgeReceipt: _receipt, ...message } = stored
   return message
 }
 
@@ -123,14 +134,49 @@ function reusableMessage(message: StoredChatMessage, policy: string | undefined)
     && (policy === undefined || message.role === 'user' || message.knowledgePolicy === policy)
 }
 
-function briefParts(brief: ChatBrief): ContextPart[] {
+export function appendChatKnowledge(brief: ChatBrief, knowledge: string, spans: KnowledgeSourceSpan[]): ChatBrief {
+  if (!knowledge) return brief
+  const base = typeof brief === 'string' ? { text: brief, required: '' } : brief
+  const prefix = base.text ? base.text + '\n\n' : ''
+  return { ...base, text: prefix + knowledge, spans: [...(base.spans ?? []), ...spans.map(span => ({
+    ...span, start: span.start + prefix.length, end: span.end + prefix.length,
+  }))] }
+}
+
+export function chatContextParts(text: string, spans: KnowledgeSourceSpan[] = []): ChatContextPart[] {
+  let last = 0
+  return contextBriefs(text).map(part => {
+    const start = text.indexOf(part, last)
+    last = start + part.length
+    const knowledge = /knowledge notes/.test(part)
+    return {
+      name: knowledge ? 'Knowledge' : 'Briefs', priority: knowledge ? 4 : 3, text: part,
+      spans: spans.filter(span => span.start < last && span.end > start)
+        .map(span => ({ ...span, start: Math.max(span.start, start) - start, end: Math.min(span.end, last) - start })),
+    }
+  })
+}
+
+function briefParts(brief: ChatBrief): ChatContextPart[] {
+  const value: Exclude<ChatBrief, string> = typeof brief === 'string' ? { text: brief, required: '' } : brief
   return [
-    ...contextBriefs(typeof brief === 'string' ? brief : brief.text).map(text => ({
-      name: /knowledge notes/.test(text) ? 'Knowledge' : 'Briefs', priority: /knowledge notes/.test(text) ? 4 : 3, text,
-    })),
-    ...(typeof brief === 'string' ? [] : brief.extra ?? []),
-    { name: 'Open tasks', priority: 0, required: true, text: typeof brief === 'string' ? '' : brief.required },
+    ...chatContextParts(value.text, value.spans),
+    ...(value.extra ?? []),
+    { name: 'Open tasks', priority: 0, required: true, text: value.required },
   ]
+}
+
+function chatReceipt(thread: ChatThread, briefs: ReturnType<typeof briefParts>, fitted: string[], route: RouteClass | undefined, folder?: string): ChatSourceReceipt | undefined {
+  if (thread.internal || thread.coordinatorKnowledge) return
+  // A rule or lesson can cross paragraph boundaries. Every fragment has to survive fitting.
+  const complete = new Map<KnowledgeSource, boolean>()
+  briefs.forEach(({ text, spans }, index) => {
+    if (!spans?.length) return
+    const kept = new Set(fittedSources(text, fitted[index + 1]!, spans))
+    for (const { source } of spans) complete.set(source, complete.get(source) !== false && kept.has(source))
+  })
+  const sources = [...complete].flatMap(([source, keep]) => keep ? [source] : [])
+  if (sources.length) return { route, projectId: thread.projectId, projectOnly: thread.projectOnlyKnowledge, ...(folder ? { folder: true } : {}), sources }
 }
 
 function timeoutReply(failure: SparkyFailure, checkpoint: SparkyCheckpoint): string {
@@ -365,10 +411,11 @@ export class Chats extends Service {
     const history = this.storedHistory(chatId)
     const index = history.findIndex(previous => previous.id === message.id)
     if (index === -1) throw new Error('That proposal is no longer available. Ask Sparky again.')
-    const { knowledgePolicy, restoredKnowledge, privacyNotice } = history[index]!
+    const { knowledgePolicy, restoredKnowledge, privacyNotice, knowledgeReceipt } = history[index]!
     const visible = privacyNotice === undefined ? message : { ...message, privacyNotice }
     history[index] = {
       ...visible,
+      ...(knowledgeReceipt === undefined ? {} : { knowledgeReceipt }),
       ...(knowledgePolicy === undefined ? {} : { knowledgePolicy }),
       ...(restoredKnowledge === undefined ? {} : { restoredKnowledge }),
     }
@@ -392,6 +439,23 @@ export class Chats extends Service {
     return Array.isArray(stored) ? stored.filter(isMessage) : []
   }
 
+  knowledgeEvidence(chatId: string, ids: string[]): Record<string, KnowledgeEvidenceSource[]> {
+    if (!/^[\w-]{1,240}$/.test(chatId)) return {}
+    const knowledge = this.ctx.get('knowledge')
+    if (!knowledge) return {}
+    const requested = new Set(ids)
+    const sparkyProject = sparkyChatProject(chatId)
+    const scopes = new Map<string, KnowledgeNote[]>()
+    const receipts: Array<[string, KnowledgeEvidenceSource[]]> = []
+    for (const message of this.storedHistory(chatId)) {
+      if (message.role !== 'assistant' || message.id === undefined || !requested.has(message.id) || !message.knowledgeReceipt) continue
+      if (sparkyProject !== undefined && message.knowledgeReceipt.projectId !== sparkyProject) continue
+      const evidence = knowledge.chatSources(message.knowledgeReceipt, scopes)
+      if (evidence.length) receipts.push([message.id, evidence])
+    }
+    return Object.fromEntries(receipts)
+  }
+
   /** Keep a person's message in the transcript even when it does not start a model turn. */
   recordUserMessage(chatId: string, text: string, messageId?: string): ChatMessage {
     const message: ChatMessage = {
@@ -408,7 +472,7 @@ export class Chats extends Service {
     this.ctx.emit('turn/event', { type: 'turn/done', botId, chatId, turnId: randomUUID(), message })
   }
 
-  private append(chatId: string, message: ChatReply, knowledgePolicy?: string, sanitizer?: KnowledgeSanitizer, fileNotice?: string, masked?: number): ChatReply {
+  private append(chatId: string, message: ChatReply, knowledgePolicy?: string, sanitizer?: KnowledgeSanitizer, fileNotice?: string, masked?: number, knowledgeReceipt?: ChatSourceReceipt): ChatReply {
     const content = sanitizer?.restore(message.content) ?? message.content
     sanitizer?.clear()
     const restoredKnowledge = content !== message.content
@@ -418,6 +482,7 @@ export class Chats extends Service {
       : restoredKnowledge ? { ...message, content } : message
     this.saveHistory(chatId, [...this.storedHistory(chatId), {
       ...visible,
+      ...(knowledgeReceipt === undefined ? {} : { knowledgeReceipt }),
       ...(knowledgePolicy === undefined ? {} : { knowledgePolicy }),
       // Protected replies and their notices are display-only.
       ...(sanitizer !== undefined || fileNotice !== undefined || maskNotice !== undefined ? { restoredKnowledge: true } : {}),
@@ -432,8 +497,7 @@ export class Chats extends Service {
 
   /** @param chatId - conversation to delete. */
   clear(chatId: string, { forgetSession = true } = {}): void {
-    if (forgetSession) this.stop(chatId)
-    else this.running.get(chatId)?.abort(TASK_CHAT_CLEARED)
+    this.running.get(chatId)?.abort(TASK_CHAT_CLEARED)
     rmSync(this.fileOf(chatId), { force: true })
     this.ctx.emit('chats/changed')
     this.invalidateGitHub(chatId)
@@ -537,10 +601,13 @@ export class Chats extends Service {
     signal.throwIfAborted()
     const global = briefKnowledge === undefined ? globalChatPrivacy(this.dataDir, destination, folder) : undefined
     const own = [...this.briefs].map(provider => provider(bot, asked, runs, destination))
-    own.push(knowledge?.relevant(asked, undefined, undefined, false, briefKnowledge?.canRead ?? omissions.track(global?.canRead), briefKnowledge?.sanitizer) ?? '')
-    const text = [typeof extra === 'string' ? extra : extra.text, ...own].filter(Boolean).join('\n\n')
+    const base = typeof extra === 'string' ? { text: extra, required: '' } : extra
+    const text = [base.text, ...own].filter(Boolean).join('\n\n')
+    const spans: KnowledgeSourceSpan[] = []
+    const known = knowledge?.relevant(asked, undefined, undefined, false,
+      briefKnowledge?.canRead ?? omissions.track(global?.canRead), briefKnowledge?.sanitizer, spans) ?? ''
     const knowledgePolicy = briefKnowledge?.revision ?? (thread.sparky === undefined ? global?.revision : undefined)
-    return { brief: typeof extra === 'string' ? text : { ...extra, text }, knowledgePolicy, privacyNotice: omissions.notice() }
+    return { brief: appendChatKnowledge({ ...base, text }, known, spans), knowledgePolicy, privacyNotice: omissions.notice() }
   }
 
   /**
@@ -671,6 +738,7 @@ export class Chats extends Service {
     }
     const journalFields = { agentId: botId, runId: turnId, projectId: thread.projectId }
     const journalRun = new RunJournal(this.ctx, 'chat', journalFields, chatId)
+    journalRun.agentProfileVersion = bot.profileVersion
     journalRun.runtime = bot.runtime
     journalRun.watch(controller.signal)
     const picked = await this.pick(bot, thread.sparky?.choice === undefined).catch(error => ({ error: error instanceof Error ? error.message : String(error) }))
@@ -738,6 +806,7 @@ export class Chats extends Service {
     let afterTool = false
     let tools: ToolView[] = []
     let failure: string | undefined
+    let receipt: ChatSourceReceipt | undefined
     let knowledgePolicy: string | undefined
     let sanitizer: KnowledgeSanitizer | undefined
     let fileNotice: string | undefined
@@ -816,7 +885,8 @@ export class Chats extends Service {
       const render = (texts: string[]): string => [texts.slice(0, offset).filter(Boolean).join('\n\n'), ...messagesOf(texts.slice(offset)).map(m => m.content)].join('\n\n')
       const fitted = buildContext(parts, window, render, journalTrim(this.ctx.get('log'), journalFields, chatId))
       const fittedBrief = fitted.slice(1, offset).join('\n\n')
-      this.ctx.get('knowledge')?.journal(fittedBrief, journalFields, knowledgeProject)
+      const delivered = chatReceipt(thread, briefs, fitted, answeringRoute, folder)
+      this.ctx.get('knowledge')?.journal(fittedBrief, journalFields, knowledgeProject, delivered?.sources.length)
       const count = sanitizer?.retain(fittedBrief)
       const instructions = fitted.slice(0, offset).filter(Boolean).join('\n\n')
       const speaker = instructions === bot.instructions ? bot : { ...bot, instructions }
@@ -851,6 +921,7 @@ export class Chats extends Service {
             continue
           }
           if (chunk.type === 'text') {
+            if (chunk.delta.trim() && !controller.signal.aborted) receipt ??= delivered
             // Text after a tool call starts a new paragraph.
             const fresh = afterTool && answer !== ''
             const delta = fresh ? `\n\n${chunk.delta.trimStart()}` : chunk.delta
@@ -928,10 +999,10 @@ export class Chats extends Service {
         fail('The agent returned an empty answer.', status)
         return ''
       }
-      const message = thread.sparky === undefined ? finished : { ...finished, id: finished.id ?? turnId, replyTo: thread.sparky.resume ?? `request-${turnId}` }
+      const message = thread.sparky === undefined ? (receipt === undefined ? finished : { ...finished, id: finished.id ?? turnId }) : { ...finished, id: finished.id ?? turnId, replyTo: thread.sparky.resume ?? `request-${turnId}` }
       // A coordinator receives the model-safe reply directly and may use it in its next request.
       if (thread.coordinatorKnowledge) sanitizer?.clear()
-      const visible = this.append(chatId, { ...message, ...(privacyNotice === undefined ? {} : { privacyNotice }) }, knowledgePolicy, sanitizer, fileNotice, masked)
+      const visible = this.append(chatId, { ...message, ...(privacyNotice === undefined ? {} : { privacyNotice }) }, knowledgePolicy, sanitizer, fileNotice, masked, receipt)
       if (thread.sparky?.resume !== undefined) this.ctx.get('log')?.write('info', 'sparky.turn_resumed', {
         ...journalFields, data: { requestId: thread.sparky.resume },
       })
@@ -987,6 +1058,7 @@ export class Chats extends Service {
     let afterTool = false
     let tools: ToolView[] = []
     let failure: string | undefined
+    let receipt: ChatSourceReceipt | undefined
     let knowledgePolicy: string | undefined
     let sanitizer: KnowledgeSanitizer | undefined
     let fileNotice: string | undefined
@@ -1029,7 +1101,8 @@ export class Chats extends Service {
       ], window, undefined, journalTrim(this.ctx.get('log'), journalFields, chatId))
       const knowledge = this.ctx.get('knowledge')
       const fittedBrief = fitted.slice(1, offset).join('\n\n')
-      knowledge?.journal(fittedBrief, journalFields, turn.knowledgeProject)
+      const delivered = chatReceipt(turn.thread, briefs, fitted, answeringRoute, turn.folder)
+      knowledge?.journal(fittedBrief, journalFields, turn.knowledgeProject, delivered?.sources.length)
       const count = sanitizer?.retain(fittedBrief)
       persona = fitted.slice(0, offset).filter(Boolean).join('\n\n')
       const sessionPersona = [fitted[0], ...briefs.map(({ name }, index) => {
@@ -1063,6 +1136,7 @@ export class Chats extends Service {
           const fresh = afterTool && answer !== ''
           const trimmed = fresh ? delta.trimStart() : delta
           if (trimmed === '') return
+          if (trimmed.trim() && !turn.controller.signal.aborted) receipt ??= delivered
           const text = fresh ? `\n\n${trimmed}` : trimmed
           afterTool = false
           if (fresh) answer = answer.trimEnd()
@@ -1099,11 +1173,15 @@ export class Chats extends Service {
     } finally { journalRun.finish(turn.controller.signal, failure !== undefined) }
 
     if (this.disposed) return ''
+    if (turn.controller.signal.reason === TASK_CHAT_CLEARED) {
+      emit({ type: 'turn/error', botId, chatId, turnId, error: 'Stopped.' })
+      return ''
+    }
     const partial = stopped || failure !== undefined
     if (answer !== '' || tools.length > 0 || fileNotice !== undefined || masked !== undefined || privacyNotice !== undefined) {
-      const message: ChatReply = { role: 'assistant', content: answer, at: Date.now(), source: `${turn.source} · ${turn.folder.split(/[\\/]/).pop() ?? ''}`, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}),
+      const message: ChatReply = { role: 'assistant', content: answer, at: Date.now(), ...(receipt === undefined ? {} : { id: turnId }), source: `${turn.source} · ${turn.folder.split(/[\\/]/).pop() ?? ''}`, ...(tools.length === 0 ? {} : { tools }), ...(partial ? { partial } : {}),
         ...(privacyNotice === undefined ? {} : { privacyNotice }) }
-      const visible = this.append(chatId, message, knowledgePolicy, sanitizer, fileNotice, masked)
+      const visible = this.append(chatId, message, knowledgePolicy, sanitizer, fileNotice, masked, receipt)
       emit({ type: 'turn/done', botId, chatId, turnId, message: visible })
     }
     if (failure !== undefined) emit({ type: 'turn/error', botId, chatId, turnId, error: failure })
