@@ -1891,7 +1891,25 @@ export type LendingJournalEntry = {
   grantId: string; author: string; at: number; previous: string | null; event: LendingJournalEvent; signature: string
 }
 export type LendingJournal = { entries: LendingJournalEntry[]; head: string | null }
-export type LendingAudit = { grant: LendingGrant; issuerKey: PublicJwk; journal: LendingJournal; receiptHashes: string[] }
+export interface LendingAuditSummary {
+  direction: LendingGrantView['direction']
+  /** One accepted task per task ID, even when several attempts were accepted. */
+  acceptedTasks: number
+  /** Unique issuer-signed receipts and how many also carry the borrower's signed outcome. */
+  signedReceipts: number
+  countersignedReceipts: number
+  /** Known task/claim counters with journal activity but no receipt. */
+  claimsWithoutReceipt: number
+  /** Signed usage of all receipts, including retries, rejected runs and receipts awaiting an outcome. */
+  receiptUsage: Pick<LendingUsage, 'tokens' | 'minutes'>
+  meteredUsage?: LendingUsage
+  /** Comparison on this computer, independent of delivery to the other computer. */
+  reconciliation: 'no-activity' | 'pending' | 'difference' | 'matched' | 'unavailable'
+  access: { state: 'active' | 'expired' | 'grant-ended' | 'link-ended'; at?: number; journalSigned: boolean }
+}
+export type LendingAudit = {
+  grant: LendingGrant; issuerKey: PublicJwk; journal: LendingJournal; receiptHashes: string[]; summary: LendingAuditSummary
+}
 
 export const LENDING_TASK_STATES = ['queued', 'running', 'waiting for an answer', 'done', 'failed', 'cancelled', 'rejected'] as const
 export type LendingTaskState = typeof LENDING_TASK_STATES[number]

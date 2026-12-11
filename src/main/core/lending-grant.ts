@@ -2,7 +2,7 @@ import { LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
 import { createHash, randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { Context } from '@deepseek-ai/cordis'
-import { LENDING_ACTIONS, type LendingAction, type LendingAudit, type LendingGrant, type LendingGrantDraft, type LendingGrantUpdate, type LendingGrantView, type LendingLimits, type LendingSandboxLimits, type LendingUsage } from '../../shared/contract'
+import { LENDING_ACTIONS, type LendingAction, type LendingAudit, type LendingAuditSummary, type LendingGrant, type LendingGrantDraft, type LendingGrantUpdate, type LendingGrantView, type LendingLimits, type LendingSandboxLimits, type LendingTaskRef, type LendingUsage } from '../../shared/contract'
 import { appendLendingEvent, emptyLendingJournal, lendingReceiptHash, lendingReceipts, sameLendingClaim, verifiesLendingJournal,
   verifiesLendingReceipt, type LendingJournal, type LendingJournalEvent, type LendingReceipt,
   type LendingTaskJournalEvent, type SettledLendingReceipt } from '../plugins/lending/journal'
@@ -152,6 +152,38 @@ function addUsage(before: LendingUsage, delta: LendingUsage): LendingUsage {
   return usage
 }
 
+function auditSummary(record: KeptGrant, journal: LendingJournal, receipts: ReturnType<typeof lendingReceipts>): LendingAuditSummary {
+  const meteredUsage = usageOf(record.usage)
+  const claimKey = ({ taskId, counter }: LendingTaskRef) => JSON.stringify([taskId, counter])
+  const observed = new Set(journal.entries.flatMap(({ event }) => 'task' in event ? [claimKey(event.task)] : []))
+  const accepted = new Set<string>()
+  const receiptUsage = { tokens: 0, minutes: 0 }
+  let countersignedReceipts = 0
+  for (const receipt of receipts) {
+    observed.delete(claimKey(receipt))
+    receiptUsage.tokens += receipt.tokens
+    receiptUsage.minutes += receipt.minutes
+    if ('outcome' in receipt) {
+      countersignedReceipts++
+      if (receipt.outcome === 'accepted') accepted.add(receipt.taskId)
+    }
+  }
+  // Compare unrounded values, allowing only floating-point addition error for minutes.
+  const tolerance = Number.EPSILON * Math.max(1, receiptUsage.minutes, meteredUsage?.minutes ?? 0) * Math.max(1, receipts.length)
+  const balanced = meteredUsage !== undefined && accepted.size === meteredUsage.tasks && receiptUsage.tokens === meteredUsage.tokens
+    && Math.abs(receiptUsage.minutes - meteredUsage.minutes) <= tolerance
+  const reconciliation = meteredUsage === undefined ? 'unavailable' : !balanced ? 'difference'
+    : observed.size > 0 || countersignedReceipts !== receipts.length ? 'pending'
+    : receipts.length === 0 ? 'no-activity' : 'matched'
+  const at = grantEnd(record)
+  const access: LendingAuditSummary['access'] = at === undefined
+    ? { state: record.grant.limits.until <= Date.now() ? 'expired' : 'active', journalSigned: false }
+    : { state: record.endedAt === undefined ? 'link-ended' : 'grant-ended', at,
+        journalSigned: journal.entries.some(({ event }) => event.kind === 'ended' && event.endedAt === at) }
+  return { direction: record.direction, acceptedTasks: accepted.size, signedReceipts: receipts.length, countersignedReceipts,
+    claimsWithoutReceipt: observed.size, receiptUsage, ...(meteredUsage === undefined ? {} : { meteredUsage }), reconciliation, access }
+}
+
 function endClaims(grant: LendingGrant, at: number) {
   return { from: grant.issuer, to: grant.holder, grant: `lending:${grant.id}`, at }
 }
@@ -251,7 +283,9 @@ export class LendingGrants {
     const record = this.stored().find(each => each.grant.id === grantId)
     if (record === undefined) throw new Error('This computer does not have that lending grant.')
     const journal = this.journalFor(record)
-    return { grant: record.grant, issuerKey: record.issuerKey, journal, receiptHashes: lendingReceipts(journal).map(lendingReceiptHash) }
+    const receipts = lendingReceipts(journal)
+    return { grant: record.grant, issuerKey: record.issuerKey, journal, receiptHashes: receipts.map(lendingReceiptHash),
+      summary: auditSummary(record, journal, receipts) }
   }
 
   recordTaskEvent(key: NodeKey, event: LendingTaskJournalEvent, once = false): void {
