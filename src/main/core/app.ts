@@ -218,7 +218,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
     ctx.log.write('warn', 'kernel.cloud_enrollment_invalid')
   }
   const loadCloudBoard = options.headless ? undefined : () => readCloudBoardEnrollment(options.dataDir, ctx.secrets)
-  const cloudBoard = await loadCloudBoard?.().catch(() => {
+  const cloudBoard = await loadCloudBoard?.().catch(() => { // Silent: Local startup can proceed with a generic enrollment warning.
     ctx.log.write('warn', 'kernel.cloud_enrollment_invalid')
     return undefined
   })
