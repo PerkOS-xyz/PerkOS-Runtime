@@ -2608,6 +2608,8 @@ export class RemoteAccess {
       if (peer !== undefined && NOT_TO_LINKED_COMPUTERS.has(event.type)) return undefined
       if (event.type === 'link/joined') return peer !== undefined && event.recipients?.includes(deviceId)
         ? { type: event.type, id: event.id, name: event.name } : undefined
+      if ((event.type === 'turn/done' || event.type === 'turn/revised')
+        && event.message.card?.kind === 'proposal' && event.message.card.deskSetup === true) return undefined
       if (peer === undefined && event.type === 'turn/done' && (event.message.sparkyFolderJob !== undefined
         || event.message.card?.kind === 'proposal' && event.message.card.folderProjectId !== undefined)) return undefined
       return peer === undefined ? event : grant === undefined ? undefined : linkEvent(this.ctx, grant, event)
