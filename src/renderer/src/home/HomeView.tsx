@@ -418,6 +418,7 @@ export function HomeView({ profile, sparky, summary, approvalCount, approvalStat
             <Conversation
               key={sparky.id}
               draftKey="home"
+              knowledgeChatId={onDevice ? undefined : sparky.id}
               speaker={sparky}
               authorLabel={homeAuthorLabel}
               history={alone ? [] : shown}

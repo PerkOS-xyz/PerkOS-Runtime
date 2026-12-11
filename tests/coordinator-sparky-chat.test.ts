@@ -16,6 +16,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { SparkyDesk } from '../src/main/core/sparky-desk'
 import { sparkyChatId } from '../src/shared/chats'
 import { sparkyOf } from '../src/shared/setup'
+import type { KnowledgeEvidenceSource } from '../src/shared/knowledge-evidence'
 import { FINISH_REVIEW } from '../src/shared/sparky-proposal'
 import { sharedData } from './shared-data'
 
@@ -121,6 +122,67 @@ describe('coordinator Sparky chat', () => {
       const remoteId = ctx.sparkyDesk.history(other.id).at(-1)?.id
       expect(typeof remoteId).toBe('string')
       expect(read(other.id, remoteId)).toEqual({})
+    } finally {
+      local.dispose()
+    }
+  })
+
+  it('shows the Knowledge behind a Home proposal only within the selected project and current privacy', async () => {
+    await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+    const project = ctx.projects.project(projectId)!
+    const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other project' })
+    const lesson = ctx.knowledge.write(`project:${projectId}`, {
+      title: 'Coffee shop lesson', category: 'Lessons', body: 'Rotate the Quasar tray.\n\nCheck the copper seal.',
+    })
+    const otherLesson = ctx.knowledge.write(`project:${other.id}`, {
+      title: 'Unselected lesson', category: 'Lessons', body: 'Check the separate stockroom tray.',
+    })
+    const global = ctx.knowledge.write('global', { title: 'Global Quasar checklist', body: 'Count the Quasar trays first.' })
+    const extra = ctx.knowledge.write(`project:${projectId}`, {
+      title: 'Project-only rule', category: 'Rules', body: 'Call the lead before moving the Quasar cabinet.',
+    })
+    const local = createApi(ctx, { local: true, pickFolder: host.pickFolder, openExternal: host.openExternal })
+    try {
+      offer(true)
+      const { turnId } = await local.handlers['home.send']!(`Review the Quasar checklist for ${project.name} and suggest a task.`) as { turnId: string }
+      await expect.poll(() => ctx.chats.history(sparkyId).at(-1)?.id).toBe(turnId)
+      expect(prompts[0]).toContain('Rotate the Quasar tray.')
+      expect(prompts[0]).toContain('Check the copper seal.')
+      expect(prompts[0]).toContain('Check the separate stockroom tray.')
+      expect(prompts[0]).toContain(global.title)
+      expect(prompts[0]).not.toContain(extra.title)
+      const read = (id = turnId) => local.handlers['chats.knowledgeEvidence']!(sparkyId, [id]) as Record<string, KnowledgeEvidenceSource[]>
+      expect(read()[turnId]).toHaveLength(3)
+      expect(read()).toEqual({ [turnId]: expect.arrayContaining([
+        { title: lesson.title, kind: 'excerpt', state: 'available' },
+        { kind: 'excerpt', state: 'restricted' },
+        { title: global.title, kind: 'match', state: 'available' },
+      ]) })
+      expect(JSON.stringify(read())).not.toMatch(/Unselected lesson|Project-only rule/)
+      expect(ctx.chats.history(sparkyId).at(-1)).toMatchObject({ card: { kind: 'proposal', available: true } })
+      expect(ctx.chats.history(sparkyId).at(-1)).not.toHaveProperty('knowledgeReceipt')
+      expect(ctx.projects.board(projectId)).toEqual([])
+      await local.handlers['home.decideProposal']!(turnId, true, 'button')
+      expect(ctx.projects.board(projectId).map(task => task.name)).toEqual(expect.arrayContaining(['Write tests', 'Check the result']))
+      ctx.knowledge.setPrivacy({ kind: 'note', id: lesson.id }, 'private')
+      expect(JSON.stringify(read())).not.toContain(lesson.title)
+      expect(read()).toEqual({ [turnId]: expect.arrayContaining([
+        { title: global.title, kind: 'match', state: 'available' },
+        { kind: 'excerpt', state: 'restricted' },
+        { kind: 'excerpt', state: 'restricted' },
+      ]) })
+      expect(JSON.stringify(read())).not.toContain(otherLesson.title)
+      expect(local.handlers['chats.knowledgeEvidence']!(sparkyChatId(projectId), [turnId])).toEqual({})
+
+      await local.handlers['chats.clear']!(sparkyId)
+      answer = () => 'Use the global checklist.'
+      const generic = await local.handlers['home.send']!('What general lessons help with Quasar trays?') as { turnId: string }
+      await expect.poll(() => ctx.chats.history(sparkyId).at(-1)?.id).toBe(generic.turnId)
+      expect(prompts.at(-1)).toContain('Check the separate stockroom tray.')
+      const genericSources = read(generic.turnId)[generic.turnId]
+      expect(genericSources?.filter(source => source.title !== undefined)).toEqual([
+        { title: global.title, kind: 'match', state: 'available' },
+      ])
     } finally {
       local.dispose()
     }

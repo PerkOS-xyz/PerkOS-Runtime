@@ -16,6 +16,15 @@ export interface KnowledgeSource {
   kind: SourceKind
 }
 
+export interface ChatSourceReceipt {
+  route?: RouteClass
+  projectId?: string
+  projectOnly?: boolean
+  projectsInContext?: readonly string[]
+  folder?: true
+  sources: KnowledgeSource[]
+}
+
 export interface KnowledgeSourceSpan {
   start: number
   end: number

@@ -177,24 +177,38 @@ export function deskBrief(input: { project: Project; business: string; status: S
   ].filter(part => part !== '').join('\n\n')
 }
 
-function homeLessons(projects: readonly Project[], read: (id: string) => string): string {
-  const lessons = projects.map(project => ({
-    name: project.name,
-    entries: read(project.id).split('\n\n').slice(1, 4),
-  }))
+function homeLessons(projects: readonly Project[], read: (id: string, spans?: KnowledgeSourceSpan[]) => string, sources?: KnowledgeSourceSpan[]): string {
+  const lessons = projects.map(project => {
+    const spans: KnowledgeSourceSpan[] | undefined = sources === undefined ? undefined : []
+    let start = 0
+    const entries = read(project.id, spans).split('\n\n').slice(0, 4).map(text => {
+      const entry = { text, start }
+      start += text.length + 2
+      return entry
+    }).slice(1)
+    return { name: project.name, entries, spans }
+  })
   const heading = 'Lessons from these projects'
   let block = heading
   // Give each project a chance to contribute its newest lesson before reading older ones.
   for (let index = 0; index < 3; index++) {
-    for (const { name, entries } of lessons) {
+    for (const { name, entries, spans } of lessons) {
       const lesson = entries[index]
       if (lesson === undefined) continue
-      const line = '\n' + name + ': ' + lesson.replace(/\nSeen in:[^\n]*$/, '')
-      if (block.length + line.length > 600) {
+      const prefix = '\n' + name + ': '
+      const excerpt = lesson.text.replace(/\nSeen in:[^\n]*$/, '')
+      if (block.length + prefix.length + excerpt.length > 600) {
         entries.length = index
         continue
       }
-      block += line
+      // Home sends excerpts. A receipt needs a complete excerpt selected by Home and kept by prompt fitting.
+      const start = block.length + prefix.length
+      for (const span of spans ?? []) {
+        if (excerpt && span.start < lesson.start + excerpt.length && span.end > lesson.start) {
+          sources?.push({ source: { ...span.source }, start, end: start + excerpt.length })
+        }
+      }
+      block += prefix + excerpt
     }
   }
   return block === heading ? '' : block
@@ -1531,20 +1545,29 @@ export class SparkyDesk extends Service {
           project, ...taskContext(project, board, named, this.ctx.projects),
         }))
         const knowledge = this.ctx.get('knowledge')
-        const brief = [
+        const local = asking?.for.kind === 'person' && asking.for.device === undefined
+        const lessonSources: KnowledgeSourceSpan[] | undefined = local ? [] : undefined
+        const lessons = knowledge ? homeLessons(projects, (id, spans) =>
+          knowledge.lessons(id, privacy?.canRead, privacy?.sanitizerForProject?.(id), spans), lessonSources) : ''
+        const overview = [
           homeProposalBrief,
           taskActionBrief(true),
           mergeBlockBrief,
           ['Project IDs (project data):', ...projects.map(project =>
             JSON.stringify({ project: project.id, name: project.name, business: this.business(project) }))].join('\n'),
-          knowledge ? homeLessons(projects, id => knowledge.lessons(id, privacy?.canRead, privacy?.sanitizerForProject?.(id))) : '',
-          this.computerContext(peers),
+        ].filter(Boolean).join('\n\n')
+        const brief = [
+          overview, lessons, this.computerContext(peers),
           ...context.map(({ project }) => 'Project ' + project.name + ' [' + project.id + ']\n' + this.buildContext(project, peers)),
         ].filter(Boolean).join('\n\n')
-        return boardBrief(context.map(({ open }) => open).join('\n\n'), brief, context.flatMap(({ named, details }) => [
-          { name: 'Named tasks', priority: 2, text: named },
-          { name: 'Open task details', priority: 4, text: details },
-        ]))
+        const offset = overview.length + 2
+        return {
+          ...boardBrief(context.map(({ open }) => open).join('\n\n'), brief, context.flatMap(({ named, details }) => [
+            { name: 'Named tasks', priority: 2, text: named },
+            { name: 'Open task details', priority: 4, text: details },
+          ]), lessonSources?.map(span => ({ ...span, start: span.start + offset, end: span.end + offset }))),
+          ...(local ? { projectsInContext: relevant.length ? selected.map(({ project }) => project.id) : [] } : {}),
+        }
       },
     })
   }
