@@ -92,6 +92,14 @@ export function isFolderWait(notice: string | undefined): boolean {
 
 export { TASK_PRIORITIES, TASK_STATUSES }
 
+interface RoutineOccurrence {
+  routineId: string
+  scheduledAt: number
+  firedAt: number
+}
+
+type TaskCreationIdentity = string | { taskId: string; fingerprint: string } | { taskId: string; occurrence: RoutineOccurrence }
+
 /** One change to a project's allowed commands from another computer, and what that computer added in it. */
 export interface AllowWriter {
   node: string
@@ -2266,19 +2274,21 @@ export class Projects extends Service {
 
   /**
    * @param draft - the task to create, with the original task id when this is a fix.
-   * @param identity - a shared task ID, or the identity and fingerprint of a creation request.
+   * @param identity - a shared task ID, a creation request, or a scheduled routine occurrence.
    * @returns the new task or the task already created for the same request.
    */
-  createTask(draft: TaskDraft & { fixesTaskId?: string; holdForStart?: true }, by?: Initiator, identity?: string | { taskId: string; fingerprint: string }, routerStatus?: RouterStatus): Task {
+  createTask(draft: TaskDraft & { fixesTaskId?: string; holdForStart?: true }, by?: Initiator,
+    identity?: TaskCreationIdentity, routerStatus?: RouterStatus): Task {
     const project = this.items.find(item => item.id === draft.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
-    const receipt = typeof identity === 'object' ? identity : undefined
+    const receipt = typeof identity === 'object' && 'fingerprint' in identity ? identity : undefined
+    const occurrence = typeof identity === 'object' && 'occurrence' in identity ? identity.occurrence : undefined
     if (receipt !== undefined) {
       // Recheck after any asynchronous admission step in the API.
       const replay = this.taskForCreationRequest(project.id, receipt)
       if (replay !== undefined) return replay
     }
-    const sharedId = typeof identity === 'string' ? identity : receipt?.taskId
+    const sharedId = typeof identity === 'string' ? identity : identity?.taskId
     const columns = this.boardColumns(project.id)
     if (columns && ((draft.status !== undefined && draft.status !== 'Backlog') || draft.agentId || draft.ownerNode !== undefined || draft.pin === true)) {
       throw new Error('Tasks on this board start in its entry column and use its assigned seats.')
@@ -2323,13 +2333,20 @@ export class Projects extends Service {
       ...assignee,
       ...(place ? { placement: { at: now } } : pinFields(draft.pin, !unassigned, assignee, by)),
       createdAt: now,
-      // Store the receipt atomically with the new task.
+      // Store receipts atomically with the new task.
       ...(receipt === undefined ? {} : { creationReceipt: receipt.fingerprint }),
+      ...(occurrence === undefined ? {} : { routineOccurrence: occurrence }),
       // Kept with the task on every computer that works on the project.
       ...(by === undefined ? {} : { createdBy: initiatorText(by) }),
     }
     const scope = projectScope(project.id)
-    if (miss) this.ctx.oplog.writeBatch(scope, [{ entity: TASK, id, fields }, miss])
+    if (miss || occurrence) this.ctx.oplog.writeBatch(scope, [
+      { entity: TASK, id, fields },
+      ...(miss ? [miss] : []),
+      ...(occurrence ? [{
+        entity: ROUTINE, id: occurrence.routineId, fields: { lastRunAt: occurrence.firedAt, lastTaskId: id },
+      }] : []),
+    ])
     else this.ctx.oplog.write(scope, TASK, id, fields)
     const created = this.task(id, project.id)!
     this.step(created, 'task.created', by)
