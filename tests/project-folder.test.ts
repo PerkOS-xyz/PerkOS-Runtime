@@ -1,11 +1,15 @@
-import { writeFileSync, existsSync, realpathSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { readFileSync, writeFileSync, existsSync, realpathSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { CoreEvent, Task } from '../src/shared/contract'
+import { reviewDeliveryRevision } from '../src/shared/review'
+import { SEND_BACK_REVIEW_ANCHOR } from '../src/shared/review-feedback'
 import { PLAIN_FOLDER_ELSEWHERE } from '../src/shared/routing'
 import { createApi } from '../src/main/api'
+import { runAgentAccess } from '../src/main/core/agent-access'
 import { Bots } from '../src/main/core/bots'
 import { Brakes } from '../src/main/core/brakes'
 import { Chats } from '../src/main/core/chats'
@@ -233,6 +237,138 @@ describe('a project in a folder', () => {
       expect([done.branch, done.worktree, done.pr, done.mergeRequest]).toEqual([undefined, undefined, undefined, undefined])
     } finally { api.dispose() }
   })
+  it.each(['editing', 'folder', 'commands', 'editing and commands'] as const)('keeps the exact folder delivery when access to %s blocks changes', async blocker => {
+    await ctx.plugin(Brakes)
+    await ctx.plugin(Desks)
+    const file = 'theme.json'
+    const feedback = 'Change the primary color.'
+    const contents = ['{"primary":"#000000"}\n', '{"primary":"#006945"}\n']
+    const hashes = contents.map(content => createHash('sha256').update(content).digest('hex'))
+    const builds: string[] = []
+    let probes = 0
+    let releaseProbe!: () => void
+    const checked = new Promise<void>(resolve => { releaseProbe = resolve })
+    const requestGitHub = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 200 }))
+    ctx.effect(() => ctx.runtimes.add({
+      ...coder, id: 'designer',
+      status: async () => ({ ...await coder.status(), id: 'designer' }),
+      async *chat({ bot, workspace, messages }) {
+        expect(workspace?.access).toBe('ask')
+        expect(workspace?.allow).toBeUndefined()
+        const prompt = messages.at(-1)?.content ?? ''
+        if (bot.name === 'PerkOS access check') {
+          probes += 1
+          await checked
+          expect(prompt).not.toContain('Run this exact command')
+          const match = /Read (perkos-access-[\w-]+\.txt) and[^\n]+\nReplace its contents with "([^"]+)"/.exec(prompt)
+          expect(match).not.toBeNull()
+          const probe = join(workspace!.folder, match![1]!)
+          const original = readFileSync(probe, 'utf8')
+          writeFileSync(probe, match![2]! + '\n')
+          yield { type: 'text', delta: original }
+          return
+        }
+        expect(workspace?.folder).toBe(realpathSync(repo))
+        writeFileSync(join(repo, file), contents[builds.length]!)
+        builds.push(prompt)
+        yield { type: 'text', delta: 'Theme file ready for review.' }
+      },
+    }))
+    const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+    try {
+      const { project, agents } = await ctx.desks.create({
+        deskId: 'theme-studio', orgId: ctx.orgs.defaultOrg().id, atTheWindow: true,
+        answers: {
+          values: { folder: repo, name: 'Theme Studio', goal: 'Make a dark café theme.' },
+          seats: { designer: { create: { name: 'Designer', runtime: 'designer' } }, reviewer: { create: { name: 'Reviewer', runtime: 'designer' } } },
+          power: { 'project.review': 'person' },
+        },
+      })
+      const builder = agents.find(agent => agent.role === 'builder')!
+      const { handlers } = api
+      expect(ctx.projects.setAutoRun(project.id, false).autoRun).not.toBe(true)
+      const task = await handlers['tasks.create']!({ projectId: project.id, agentId: builder.id, name: 'Create a theme', files: [file] }) as Task
+      await handlers['tasks.start']!(task.id)
+      await expect.poll(() => ctx.projects.task(task.id)?.status).toBe('Review')
+      const original = ctx.projects.task(task.id)!
+      const delivery = original.folderDeliveries![0]!
+      expect(delivery.files).toMatchObject([{ path: file, stored: true, sha256: hashes[0] }])
+      const revision = reviewDeliveryRevision(original)
+      const anchor = { kind: 'file', runId: delivery.runId, attempt: delivery.attempt, path: file, sha256: hashes[0] }
+
+      const priorDenial = blocker === 'editing and commands' ? 'existing-command-block' : undefined
+      if (blocker === 'commands' || priorDenial !== undefined) ctx.bots.observeCommand(builder.id, 'denied', project.id)
+      if (priorDenial !== undefined) ctx.projects.record(task.id, { commandBlockId: priorDenial })
+      if (blocker !== 'commands') {
+        const folderReady = blocker !== 'folder'
+        ctx.bots.saveAccessCheck(builder.id, {
+          at: folderReady ? Date.now() : 0, projectId: project.id, folderReady,
+          passed: { read: folderReady, edit: false, run: false, commit: false, github: true },
+          skipped: { run: true, commit: true },
+          ...(folderReady ? { editFailure: 'not-observed' as const } : {}),
+        })
+      }
+      const receipt = await handlers[SEND_BACK_REVIEW_ANCHOR]!(task.id, feedback, revision, anchor)
+      expect(receipt).toMatchObject({ status: 'recorded' })
+      await expect(handlers[SEND_BACK_REVIEW_ANCHOR]!(task.id, feedback, revision, anchor)).resolves.toEqual(receipt)
+      expect(ctx.projects.task(task.id)).toMatchObject({
+        status: 'Backlog', attempt: original.attempt, folderDeliveries: [delivery],
+        notes: [expect.objectContaining({ kind: 'send-back', text: feedback, reviewRevision: revision, reviewAnchor: anchor })],
+      })
+      if (blocker === 'commands') {
+        await expect.poll(() => ctx.projects.task(task.id)).toMatchObject({
+          dispatchState: 'failed', error: 'Designer cannot run commands.',
+        })
+        expect(ctx.bots.get(builder.id)?.commandDeniedUntil?.[project.id]).toBeDefined()
+        expect(builds).toHaveLength(1)
+        return
+      }
+      const waiting = blocker === 'folder' ? 'Access check failed.' : 'Access check failed for editing files.'
+      expect(ctx.projects.task(task.id)).toMatchObject({
+        dispatchState: 'prerequisite_wait', waitNotice: expect.stringContaining(waiting),
+      })
+      expect(ctx.projects.task(task.id)?.error).toBeUndefined()
+      expect(ctx.projects.task(task.id)?.commandBlockId).toBe(priorDenial)
+      expect(() => ctx.work.start(task.id)).toThrow(waiting)
+      const actual = await vi.importActual<typeof import('../src/main/core/agent-access')>('../src/main/core/agent-access')
+      vi.mocked(runAgentAccess).mockImplementationOnce(actual.runAgentAccess)
+      await ctx.plugin(Scheduler)
+      await ctx.scheduler.look()
+      if (blocker !== 'folder') await handlers['bots.checkAccess']!(builder.id, project.id)
+      await expect.poll(() => probes).toBe(1)
+      expect(ctx.projects.task(task.id)?.attempt).toEqual(original.attempt)
+      expect(ctx.work.states().filter(run => run.taskId === task.id)).toEqual([])
+      expect(builds).toHaveLength(1)
+
+      releaseProbe()
+      await expect.poll(() => ctx.bots.get(builder.id)?.accessCheck).toMatchObject({
+        folderReady: true, passed: { read: true, edit: true, run: false }, skipped: { run: true, commit: true },
+      })
+      if (priorDenial !== undefined) {
+        await expect.poll(() => ctx.projects.task(task.id), { timeout: 8_000 }).toMatchObject({
+          dispatchState: 'failed', error: 'Designer cannot run commands.', commandBlockId: priorDenial,
+          attempt: original.attempt, folderDeliveries: [delivery],
+        })
+        expect(ctx.bots.get(builder.id)?.commandDeniedUntil?.[project.id]).toBeDefined()
+        expect(builds).toHaveLength(1)
+        return
+      }
+      await expect.poll(() => ctx.projects.task(task.id)?.status, { timeout: 8_000 }).toBe('Review')
+      const revised = ctx.projects.task(task.id)!
+      expect(probes).toBe(1)
+      expect(builds).toHaveLength(2)
+      expect(builds.at(-1)).toContain(feedback)
+      expect(revised.attempt?.runNumber).toBe((original.attempt?.runNumber ?? 0) + 1)
+      expect(revised.folderDeliveries?.[0]).toEqual(delivery)
+      expect(revised.folderDeliveries?.[1]).toMatchObject({
+        runId: revised.attempt?.runId, files: [{ path: file, stored: true, sha256: hashes[1] }],
+      })
+    } finally {
+      api.dispose()
+      releaseProbe()
+      requestGitHub.mockRestore()
+    }
+  }, 12_000)
 })
 
 describe('Claude Code and Codex as coding agents', () => {
