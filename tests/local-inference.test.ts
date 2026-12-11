@@ -4,7 +4,10 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer, type IncomingMessage, type Server } from 'node:http'
+import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Engine } from '../src/main/core/engine'
+import { openReservedInferenceRuntime } from '../src/main/core/reserved-inference-runtime'
 import { LocalInference } from '../src/main/local-inference'
 import { BuiltinAdmission } from '../src/main/plugins/runtime-builtin/admission'
 import { LOCAL_INFERENCE_RESERVATION } from '../src/shared/contract'
@@ -236,6 +239,120 @@ describe('desktop local inference API', () => {
     expect(revoked.status).toBe(401)
     expect(await revoked.text()).not.toContain('perkos_reservation')
     expect(await (await server.request('/v1/models')).json()).toEqual(ordinaryModels)
+  })
+
+  it('rejects an unconfirmed model, owner credential, or unprovisioned origin', async () => {
+    const server = await fixture()
+    const lease = await server.api.reserve()
+    const config = { origin: lease.origin, credential: lease.key, model }
+    await expect(openReservedInferenceRuntime(config)).rejects.toThrow('confirmed limits')
+    await expect(openReservedInferenceRuntime({ ...config, credential: server.connection.key })).rejects.toThrow('confirmed limits')
+    await expect(openReservedInferenceRuntime({ ...config, model: 'a-different-model' })).rejects.toThrow('confirmed limits')
+    await expect(openReservedInferenceRuntime({ ...config, origin: lease.origin + '/v1' })).rejects.toThrow('exact loopback')
+    await expect(openReservedInferenceRuntime({ ...config, origin: 'http://localhost:65432' })).rejects.toThrow('exact loopback')
+    expect(server.api.reservation()?.requestsLeft).toBe(lease.requestsLeft)
+    expect(server.forwarded()).toBe(0)
+  })
+
+  it('uses the exact reserved model for Ask first and rejects over-budget serialized turns locally', async () => {
+    const calls = [
+      { name: 'read', arguments: { file_path: 'draft.md' } },
+      { name: 'edit', arguments: { file_path: 'draft.md', old_string: 'Before', new_string: 'After' } },
+    ]
+    const envelopes: unknown[] = []
+    let server: Awaited<ReturnType<typeof fixture>>
+    server = await fixture(false, () => {
+      envelopes.push(server.payload())
+      const tool = calls[envelopes.length - 1]
+      const chunk = (delta: unknown, finish_reason: string | null) => 'data: ' + JSON.stringify({
+        id: `inference-fixture-${envelopes.length}`, object: 'chat.completion.chunk', created: 1, model,
+        choices: [{ index: 0, delta, finish_reason }],
+      }) + '\n\n'
+      const first = tool === undefined ? { role: 'assistant', content: 'Edited the synthetic draft.' }
+        : { role: 'assistant', tool_calls: [{ index: 0, id: 'call-' + tool.name, type: 'function',
+          function: { name: tool.name, arguments: JSON.stringify(tool.arguments) } }] }
+      return { mime: 'text/event-stream', text: chunk(first, null) + chunk({}, tool ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n' }
+    }, undefined, true, 1)
+    const lease = await server.api.reserve()
+    const config = { origin: lease.origin, credential: lease.key, model }
+    await expect(openReservedInferenceRuntime({ ...config, model: 'another-model' })).rejects.toThrow('confirmed limits')
+    const connection = await openReservedInferenceRuntime(config)
+    const ctx = new Context()
+    const root = mkdtempSync(join(tmpdir(), 'perkos-reserved-engine-'))
+    profiles.push(root)
+    try {
+      await ctx.plugin(Engine, { dataDir: join(root, 'profile') })
+      const { runtime } = connection
+      const route = await runtime.route!(model)
+      expect(route).toMatchObject({ model, contextWindow: 32768, maxTokens: 512 })
+      expect(route.apiKey).not.toBe(lease.key)
+      expect(route.routeClass).toBeUndefined()
+      expect(runtime.accessLevels).toEqual(['ask'])
+      expect(ctx.engine.serves(runtime)).toBe(true)
+      await expect(runtime.route!('another-model')).rejects.toThrow('Only the model')
+      await expect(runtime.route!(model, [route.id])).rejects.toThrow('Only the model')
+      const draft = join(root, 'draft.md')
+      writeFileSync(draft, 'Before\n')
+      const run = (id: string, text: string) => ctx.engine.turn({ chatId: id, folder: root, runtime, model, text,
+        access: 'ask', persona: 'Use the tools in the supplied folder.', earlier: '', signal: AbortSignal.timeout(15000),
+        onStatus() {}, onText() {}, onTool() {}, onApproval() {}, onUsage() {} })
+      const done = await run('editable', 'Read draft.md, then edit Before to After.')
+      expect(done.outcome).toEqual({ kind: 'completed' })
+      expect(done.tools.map(({ name, state }) => ({ name, state }))).toEqual([
+        { name: 'read', state: 'done' }, { name: 'edit', state: 'done' },
+      ])
+      expect(readFileSync(draft, 'utf8')).toBe('After\n')
+      expect(envelopes).toHaveLength(3)
+      const first = envelopes[0] as { max_tokens?: number; max_completion_tokens?: number }
+      expect(first.max_tokens ?? first.max_completion_tokens).toBe(512)
+      expect(first).toMatchObject({ model, tools: expect.arrayContaining([
+        expect.objectContaining({ function: expect.objectContaining({ name: 'read' }) }),
+        expect.objectContaining({ function: expect.objectContaining({ name: 'edit' }) }),
+      ]) })
+      expect(envelopes[1]).toMatchObject({ messages: expect.arrayContaining([
+        expect.objectContaining({ role: 'tool', tool_call_id: 'call-read', content: expect.stringContaining('Before') }),
+      ]) })
+      const left = server.api.reservation()?.requestsLeft
+      expect(left).toBe(lease.requestsLeft - 3)
+      const tooBig = await run('oversize', 'A'.repeat(LOCAL_INFERENCE_RESERVATION.maxBodyBytes))
+      expect(tooBig.outcome).toMatchObject({ kind: 'error', message: expect.stringContaining('byte limit') })
+      expect(server.api.reservation()?.requestsLeft).toBe(left)
+      expect(envelopes).toHaveLength(3)
+      const headers = { authorization: `Bearer ${route.apiKey}`, 'content-type': 'application/json' }
+      expect((await fetch(route.baseURL + '/chat/completions', { headers })).status).toBe(404)
+      expect((await fetch(route.baseURL + '/chat/completions', { method: 'POST', headers,
+        body: JSON.stringify({ ...body, model: 'other-model' }) })).status).toBe(400)
+      expect((await fetch(route.baseURL + '/chat/completions', { method: 'POST', headers,
+        body: JSON.stringify({ ...body, max_tokens: 513 }) })).status).toBe(400)
+      expect(server.api.reservation()?.requestsLeft).toBe(left)
+      expect(server.api.revokeReservation(lease.id)).toBe(true)
+      await expect(runtime.route!(model)).rejects.toThrow('connection ended')
+      await expect(fetch(route.baseURL + '/chat/completions')).rejects.toThrow()
+    } finally {
+      connection.close()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it.each(['host', 'owner'] as const)('closes inference and its relay after %s cancellation', async who => {
+    const server = await fixture(true, undefined, undefined, true, 1)
+    const lease = await server.api.reserve()
+    const controller = new AbortController()
+    const connection = await openReservedInferenceRuntime({ origin: lease.origin, credential: lease.key, model, signal: controller.signal })
+    try {
+      const route = await connection.runtime.route!(model)
+      const pending = fetch(route.baseURL + '/chat/completions', { method: 'POST', headers: {
+        authorization: `Bearer ${route.apiKey}`, 'content-type': 'application/json',
+      }, body: JSON.stringify(body) }).then(response => response.status, () => 'closed')
+      await expect.poll(server.forwarded).toBe(1)
+      if (who === 'host') controller.abort()
+      else expect(server.api.revokeReservation(lease.id)).toBe(true)
+      expect(await pending).toBe(who === 'host' ? 'closed' : 401)
+      await expect.poll(server.closed).toBe(true)
+      await expect(fetch(route.baseURL + '/chat/completions')).rejects.toThrow()
+    } finally {
+      connection.close()
+    }
   })
 
   it('reserves the slot for a second client and frees it when that client uses its bounded allowance', async () => {
