@@ -32,7 +32,7 @@ let projectRemovalError: string | undefined
 const workOrder = { agent: { id: 'agent', name: 'Builder' }, folder: '/work/task', instructions: 'Build the task.' }
 let pendingOrder: typeof workOrder | null
 let workError: string | undefined
-let stoppingTask: (typeof task & { ownerNode: string; ownerName?: string }) | undefined
+let stoppingTask: (typeof task & { ownerNode: string; ownerName?: string; reviewNotice?: string }) | undefined
 let unavailableStatus: string[]
 let unavailableHome: boolean
 const task = { id: 'task-id', code: 'TASK-1', name: 'Build', status: 'Backlog', projectId: 'project' }
@@ -397,6 +397,17 @@ it('shows pins and move notices on the board when present', async () => {
   expect(board[0]).not.toHaveProperty('pinned')
   expect(board[0]).not.toHaveProperty('moved')
   expect(board[1]).toMatchObject({ code: 'TASK-2', computer: 'Other computer', pinned: true, moved: movedTask.rebalanceNotice })
+})
+
+it.each(['Waiting for you: checks: Tests', 'Approved by the person.'])('keeps an old review alert in the result history for a Done task (%s)', async notice => {
+  await client.pair('123456')
+  stoppingTask = { ...task, status: 'Done', ownerNode: 'local-id', reviewNotice: notice }
+  const board = await callTool(client, 'board', { project: 'project' }) as Array<Record<string, unknown>>
+  expect(board[0]).toMatchObject({ status: 'Done' })
+  expect(board[0]?.notice).toBeUndefined()
+  expect(await callTool(client, 'task_result', { project: 'project', task: task.code })).toMatchObject({ notice })
+  stoppingTask.status = 'Review'
+  expect(await callTool(client, 'board', { project: 'project' })).toMatchObject([{ status: 'Review', notice }, { id: movedTask.id }])
 })
 
 it('lists task card captures by code with shot details and scopes capture calls to the project', async () => {

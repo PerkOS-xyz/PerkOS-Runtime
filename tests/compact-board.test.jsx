@@ -224,6 +224,9 @@ it('uses short labels for waiting, working, queued, reviewing, merging, attentio
   expect(state({}, undefined, [], true).kind).toBe('attention')
   expect(state({ status: 'Done', pr: 'https://github.com/a/b/pull/288' }).label).toBe('merged PR #288')
   expect(state({ status: 'Done', reviewClosed: true, pr: 'https://github.com/a/b/pull/288' }).label).toBe('done')
+  expect(state({ status: 'Done', completion: { kind: 'closed-without-merge' }, pr: 'https://github.com/a/b/pull/288' }).label).toBe('done')
+  expect(state({ status: 'Done', dispatchState: 'failed', reviewNotice: 'Waiting for you: checks: Tests' }, undefined, [], true))
+    .toEqual({ kind: 'done', label: 'done' })
   expect(state({ status: 'Review', reviewNotice: 'Merged by Sparky', pr: 'https://github.com/a/b/pull/288' }).label).toBe('merged PR #288')
 })
 
