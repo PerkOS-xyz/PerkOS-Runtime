@@ -1777,7 +1777,7 @@ export class Knowledge extends Service {
     return saved
   }
 
-  lessons(projectId: string, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer): string {
+  lessons(projectId: string, canRead?: (note: PrivacyNote) => boolean, sanitizer?: KnowledgeSanitizer, spans?: KnowledgeSourceSpan[]): string {
     const heading = 'Project lessons'
     const lines: string[] = []
     let size = heading.length
@@ -1786,6 +1786,7 @@ export class Knowledge extends Service {
       const body = note.body.trim()
       const line = sanitizer?.mask(body) ?? body
       if (size + 2 + line.length > 2000) continue
+      recordSource(spans, note, 'excerpt', size + 2, line.length)
       lines.push(line)
       size += 2 + line.length
     }
