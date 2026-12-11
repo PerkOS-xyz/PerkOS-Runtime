@@ -1,5 +1,21 @@
 import type { BrowserWindow, WebContents } from 'electron'
 
+export function nativeWindowVisible(window: BrowserWindow): boolean {
+  return !window.isDestroyed() && window.isVisible() && !window.isMinimized()
+}
+
+export function trackWindowVisibility(window: BrowserWindow): void {
+  const publish = () => {
+    if (!window.isDestroyed() && !window.webContents.isDestroyed()) {
+      window.webContents.send('perkos:window-visible', nativeWindowVisible(window))
+    }
+  }
+  window.on('show', publish)
+  window.on('hide', publish)
+  window.on('minimize', publish)
+  window.on('restore', publish)
+}
+
 export class AppWindows {
   private readonly windows = new Set<BrowserWindow>()
 

@@ -10,7 +10,7 @@ import { app, type BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell
 import { agentClients, agentInvitationPrompt, type AgentClient, type AgentPermission } from '../shared/agent-setup'
 import type { CoreEvent } from '../shared/contract'
 import { createApi, NOT_FROM_A_DEVICE, type Handler } from './api'
-import type { AppWindows } from './app-windows'
+import { nativeWindowVisible, type AppWindows } from './app-windows'
 import { PRIVATE_EXIT_WARNING } from './core/knowledge-keys'
 import { countWindowEvent, timed } from './core/perf'
 import { forwardEvents } from './events'
@@ -181,13 +181,14 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       return clipboard.writeText(agentInvitationPrompt(launch, client as AgentClient, invitation, permission as AgentPermission))
     },
     'mcp.list': () => remote?.connectedAgents() ?? [],
+    'windows.visible': () => nativeWindowVisible(dialogWindow()),
   }
   const linkDecisions = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
     'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat',
     'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
-      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || linkDecisions.has(name)) {
+      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'windows.visible' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || linkDecisions.has(name)) {
         const ownsSender = windows === undefined
           ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
           : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)
