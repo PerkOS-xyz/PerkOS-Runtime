@@ -1535,8 +1535,7 @@ export class Projects extends Service {
     if (!this.ctx.orgs.has(draft.orgId)) throw new Error('That business no longer exists.')
     const now = Date.now()
     const project: SavedProject = { ...(localWorkflow ? { localWorkflow: true } : {}), id: randomUUID(), orgId: draft.orgId, name: cleanName(draft.name, 'project'), goal: (draft.goal ?? '').trim().slice(0, 1000), createdAt: now, updatedAt: now }
-    this.items.push(project)
-    this.saveProjects()
+    this.saveProjects([...this.items, project])
     this.seedMergePolicy(project.id)
     const { id: nodeId, name } = this.ctx.nodes.self()
     this.ctx.oplog.writeBatch(projectScope(project.id), [
@@ -2270,7 +2269,7 @@ export class Projects extends Service {
    * @param identity - a shared task ID, or the identity and fingerprint of a creation request.
    * @returns the new task or the task already created for the same request.
    */
-  createTask(draft: TaskDraft & { fixesTaskId?: string }, by?: Initiator, identity?: string | { taskId: string; fingerprint: string }, routerStatus?: RouterStatus): Task {
+  createTask(draft: TaskDraft & { fixesTaskId?: string; holdForStart?: true }, by?: Initiator, identity?: string | { taskId: string; fingerprint: string }, routerStatus?: RouterStatus): Task {
     const project = this.items.find(item => item.id === draft.projectId)
     if (project === undefined) throw new Error('That project no longer exists.')
     const receipt = typeof identity === 'object' ? identity : undefined
@@ -2314,6 +2313,7 @@ export class Projects extends Service {
       prompt: (draft.prompt ?? '').trim().slice(0, 8000),
       status: draft.status ?? 'Backlog',
       ...(draft.status === 'In progress' ? { firstStartedAt: now } : {}),
+      ...(draft.holdForStart ? { dispatchState: 'held' } : {}),
       statusAt: now,
       priority: draft.priority ?? 'Medium',
       ...(draft.healthCause === undefined ? {} : { healthCause: draft.healthCause }),
@@ -3381,8 +3381,11 @@ export class Projects extends Service {
     }
   }
 
-  private saveProjects(): void {
-    timed('board.write', () => writeJson(this.projectsFile, this.items), { thresholdMs: 100 })
+  private saveProjects(projects = this.items): void {
+    timed('board.write', () => {
+      writeJson(this.projectsFile, projects)
+      this.items = projects
+    }, { thresholdMs: 100 })
     outsideTaskStep(() => this.ctx.emit('projects/changed', this.list()))
   }
 }

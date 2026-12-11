@@ -1329,7 +1329,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const selected = field(value, 'release')
       const release = selected === undefined ? undefined : { tag: text(field(selected, 'tag'), 'release tag'), commit: text(field(selected, 'commit'), 'release commit') }
       const input = { deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined,
-        ...(release === undefined ? {} : { release }), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local && host.peer === undefined }
+        ...(release === undefined ? {} : { release }), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), firstTask: field(value, 'firstTask'), atTheWindow: host.local && host.peer === undefined }
       if (confirmLinkReach === undefined) return ctx.desks.create(input)
       return Promise.resolve(ctx.desks.chosenDesk(input.deskId, undefined, false)).then(desk => {
         const pinnedRelease = typeof desk.release === 'object' ? desk.release : undefined
