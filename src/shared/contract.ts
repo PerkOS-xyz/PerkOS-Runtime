@@ -735,6 +735,15 @@ export interface MergeSubmission {
   }
 }
 
+export type OwnerMergeSubmission = Pick<MergeSubmission, 'receiptId' | 'pr' | 'head' | 'baseRef' | 'at' | 'train'> & {
+  approval: string
+  repository: string
+  branch: string
+  /** Base tip observed in the checked merge turn before submission. */
+  base: string
+  commit?: string
+}
+
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
@@ -843,6 +852,8 @@ export interface Task {
   mergeGroup?: MergeGroup
   mergeTrain?: { computer: string; position: number; size: number; state: 'checking' | 'passed' | 'failed' | 'unavailable'; expiresAt: number }
   mergeRequest?: { submission?: MergeSubmission; sensitiveApprovals?: string[]; mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; retryAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
+  /** The owner recorded the reviewer-approved submission before contacting the provider. */
+  ownerMergeSubmission?: OwnerMergeSubmission
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }

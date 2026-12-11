@@ -506,17 +506,19 @@ describe('the log of one node', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it('refuses a plain owner move and its claimless proof from an unrelated computer', () => {
+  it('refuses an unrelated computer’s plain owner move, proof and merge receipt', () => {
     const owner = log('owner')
     const receiver = log('receiver')
     const scope = 'project:shared'
-    owner.write(scope, 'task', 'task', { ownerNode: owner.node, proof: ['original'] })
+    const owned = { ownerNode: owner.node, proof: ['original'], ownerMergeSubmission: { receiptId: 'owner' } }
+    owner.write(scope, 'task', 'task', owned)
     receiver.apply(scope, owner.since(scope, {}))
     const plain = oldComputer('other', scope, 100)
-    const changes = [plain('task', 'task', 'ownerNode', 'other'), plain('task', 'task', 'proof', [])]
+    const changes = [plain('task', 'task', 'ownerNode', 'other'), plain('task', 'task', 'proof', []),
+      plain('task', 'task', 'ownerMergeSubmission', null)]
     expect(receiver.apply(scope, changes, undefined, undefined, 'other'))
-      .toMatchObject({ applied: 0, refusedBy: { unauthorizedField: 2 } })
-    expect(receiver.get(scope, 'task', 'task')).toMatchObject({ ownerNode: owner.node, proof: ['original'] })
+      .toMatchObject({ applied: 0, refusedBy: { unauthorizedField: 3 } })
+    expect(receiver.get(scope, 'task', 'task')).toMatchObject(owned)
 
     const assign = owner.since(scope, {}).find(op => op.field === 'ownerNode')!
     const forged = { ...plain('task', 'task', 'ownerNode', 'other', assign.id), id: `${assign.id.slice(0, -36)}${randomUUID()}` }

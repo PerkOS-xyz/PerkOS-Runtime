@@ -293,6 +293,7 @@ export type WorkRecord = Partial<{
   healthCause: string | null
   checksWithout: Task['checksWithout'] | null
   mergeAgain: Task['mergeAgain'] | null
+  ownerMergeSubmission: Task['ownerMergeSubmission'] | null
   mergeTurnOverruns: Task['mergeTurnOverruns'] | null
   mergeTurnWait: Task['mergeTurnWait'] | null
   mergeGroup: Task['mergeGroup'] | null
@@ -3033,7 +3034,7 @@ export class Projects extends Service {
       fields.result = summary
       fields.supportDeliveries = [...history, { revision: (history.at(-1)?.revision ?? 0) + 1, summary }].slice(-SUPPORT_DELIVERY_HISTORY)
     }
-    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'editRetries', 'connectionRetry', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'folderDeliveries', 'checksWithout', 'mergeAgain', 'mergeTurnOverruns', 'mergeGroup', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
+    for (const key of ['commandAttempt', 'blockedProof', 'commandBlockId', 'editRetries', 'connectionRetry', 'attempt', 'mergeApproval', 'editedAt', 'editedFiles', 'conflictFiles', 'conflictCardRepair', 'sendBackNotes', 'notes', 'feedbackBy', 'observedRuntime', 'dispatchState', 'proof', 'failures', 'agentId', 'agentName', 'healthCause', 'folderDeliveries', 'checksWithout', 'mergeAgain', 'ownerMergeSubmission', 'mergeTurnOverruns', 'mergeGroup', 'reviewRounds', 'catchUps', 'reviewRoundLimit', 'reviewRoundLimitNote', 'uncountedReviews', 'reviewRetry', 'catchUp', 'repair', 'changeSize', 'sizeRepair', 'splitFrom', 'splitInto', 'waitNotice', 'reviewNotice', 'reviewAttempt', 'reviewedBy', 'reviewedOn', 'reviewedAt', 'lookAfterMerge', 'reviewTree', 'reviewDiffCut', 'reviewDiffSize'] as const) {
       if (record[key] !== undefined) fields[key] = record[key]
     }
     if (record.reviewRounds === null) {

@@ -310,6 +310,13 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (typeof approval?.at === 'number' && Number.isFinite(approval.at)) {
     optional.mergeApproval = { at: approval.at, attempt: readTaskAttempt(id, approval.attempt) }
   }
+  const submission = fields.ownerMergeSubmission as Task['ownerMergeSubmission'] | undefined
+  if (submission && /^[a-f0-9]{64}$/.test(submission.receiptId) && /^[a-f0-9]{64}$/.test(submission.approval)
+    && [submission.head, submission.base].every(value => typeof value === 'string' && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(value))
+    && Number.isSafeInteger(submission.at)
+    && [submission.pr, submission.repository, submission.branch, submission.baseRef].every(value => typeof value === 'string' && value.length > 0)) {
+    optional.ownerMergeSubmission = submission
+  }
   const pin = fields['pin']
   if (typeof pin === 'object' && pin !== null && 'nodeId' in pin && typeof pin.nodeId === 'string' && pin.nodeId !== '') {
     optional.pin = { nodeId: pin.nodeId, ...('agentId' in pin && typeof pin.agentId === 'string' && pin.agentId !== '' ? { agentId: pin.agentId } : {}) }
