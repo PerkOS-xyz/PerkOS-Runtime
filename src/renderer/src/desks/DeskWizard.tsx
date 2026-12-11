@@ -74,6 +74,26 @@ export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalo
   const [catalogue, setCatalogue] = useState<DeskPickerCatalogue>()
   const [error, setError] = useState<string>()
   const [search, setSearch] = useState('')
+  const [importing, setImporting] = useState(false)
+  const [importError, setImportError] = useState<string>()
+  const onDevice = useOnDevice()
+  const alive = useRef(false)
+  useEffect(() => {
+    alive.current = true
+    return () => { alive.current = false }
+  }, [])
+  const importFile = async () => {
+    setImporting(true)
+    setImportError(undefined)
+    try {
+      const id = await window.perkos.desks.importFile()
+      if (alive.current && id !== undefined) onPick(id)
+    } catch (failure) {
+      if (alive.current) setImportError(reason(failure))
+    } finally {
+      if (alive.current) setImporting(false)
+    }
+  }
   useEffect(() => {
     let live = true
     let timer: ReturnType<typeof setTimeout>
@@ -128,7 +148,11 @@ export function DeskPicker({ onPick, onBlank, onClose, getCatalogue = loadCatalo
             </button>
           </li>
         </ul>
-        <div className="dialog-actions"><button type="button" className="ghost" onClick={onClose}>Cancel</button></div>
+        {importError !== undefined && <p className="error-line" role="alert">{importError}</p>}
+        <div className="dialog-actions">
+          {!onDevice && <button type="button" className="ghost" disabled={importing} onClick={() => void importFile()}>Import Desk file</button>}
+          <button type="button" className="ghost" onClick={onClose}>Cancel</button>
+        </div>
       </div>
     </div>
   )
@@ -232,7 +256,7 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
     if (desk === undefined || state === undefined || blocked !== undefined || busy || !armed) return
     setBusy(true)
     setError(undefined)
-    window.perkos.desks.create({ deskId: desk.id, version: desk.version, orgId: org.id,
+    window.perkos.desks.create({ deskId, version: desk.version, orgId: org.id,
       ...(typeof desk.release === 'object' ? { release: desk.release } : {}), answers: answersOf(desk, state, !onDevice) })
       .then(made => onCreated(made.project), (failure: unknown) => setError(reason(failure)))
       .finally(() => setBusy(false))

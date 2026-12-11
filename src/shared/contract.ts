@@ -2461,6 +2461,8 @@ export interface PerkosApi {
     picker(): Promise<import('./desks').DeskPickerCatalogue>
     pluginReviews(projectId: string, lock: string, action?: import('./plugin-api').PluginReviewAction): Promise<import('./plugin-api').PluginReviews>
     get(id: string, version?: number): Promise<import('./desks').Desk>
+    /** Choose a standalone Desk file on this computer and return its preview ID. */
+    importFile(): Promise<string | undefined>
     /** Choose a folder with this computer's own picker and say what is in it; nothing is changed. */
     pickFolder(): Promise<import('./desks').DeskLook | undefined>
     /** Say what is in a folder typed by its path; nothing is changed. */

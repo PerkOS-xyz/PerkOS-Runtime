@@ -26,6 +26,7 @@ import type {} from '../../core/projects'
 import type {} from '../../core/runtimes'
 import type {} from '../../core/log'
 import { DeskCatalogue } from './catalogue'
+import { isDeskImport, PortableDesks } from './portable'
 import { PluginActivations, type PluginExecutor } from '../tool-plugins/activation'
 import { resolveDeskPlugins } from '../tool-plugins/resolver'
 import { PluginReadiness, supportsUse } from '../tool-plugins/readiness'
@@ -49,6 +50,7 @@ export class Desks extends Service {
 
   private readonly fetcher: typeof fetch
   private readonly catalogue: DeskCatalogue
+  private readonly portable = new PortableDesks()
   private readonly activations: PluginActivations
   private readonly plugins: PluginReadiness | undefined
 
@@ -227,7 +229,12 @@ export class Desks extends Service {
     }
   }
 
+  importFile(path: string): Promise<string> {
+    return this.portable.import(path)
+  }
+
   chosenDesk(id: string, version?: number, refreshRelease = true): Desk | Promise<Desk> {
+    if (isDeskImport(id)) return this.portable.get(id)
     const desk = this.get(id, version)
     return desk.repository && typeof desk.release === 'string' ? this.catalogue.openRelease(desk, desk.repository, refreshRelease) : desk
   }
@@ -281,6 +288,7 @@ export class Desks extends Service {
    * @throws with a sentence when an answer is missing or cannot be taken; nothing is made then.
    */
   async create(input: { deskId: string; version?: number; release?: DeskRelease; orgId: string; answers: unknown; atTheWindow: boolean }): Promise<{ project: Project; agents: Bot[] }> {
+    if (isDeskImport(input.deskId) && !input.atTheWindow) throw new Error('Open the Desk file in PerkOS on this computer.')
     const desk = await this.chosenDesk(input.deskId, undefined, false)
     const release = typeof desk.release === 'object' ? desk.release : undefined
     if ((input.version !== undefined && desk.version !== input.version) ||

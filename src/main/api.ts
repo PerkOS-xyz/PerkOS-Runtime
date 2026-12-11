@@ -83,6 +83,7 @@ import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
 import { plainFolderReason, type RouterStatus } from '../shared/routing'
 import { AT_THE_COMPUTER } from './plugins/desks'
+import { isDeskImport } from './plugins/desks/portable'
 import { isLinkedRequestId } from '../shared/linked-timeout'
 import { reviewDeliveryRevision, SEND_BACK_REVIEW } from '../shared/review'
 import { isPrivacyLabel } from '../shared/knowledge-privacy'
@@ -103,6 +104,7 @@ export interface ApiHost {
   /** True for this computer's own window; other devices cannot manage remote access. */
   saveAudit?(name: string, json: string): Promise<boolean>
   saveDesk?(name: string, json: string): Promise<boolean>
+  pickDesk?(): Promise<string | undefined>
   /** Ask where to save this computer's crash report and save it there; false when the person cancels. */
   saveReport?(name: string, json: string): Promise<boolean>
   /** Ask where to save the filtered journal and stream it there. Returns false when canceled. */
@@ -181,7 +183,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
-  'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
+  'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'desks.importFile', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
 /**
@@ -1302,7 +1304,16 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         : { kind, id: plugin, token: text(token, 'plugin review') })
     },
     // Keep the descriptor as an object on the wire for existing clients.
-    'desks.get': async (id, version) => JSON.parse(serializeDeskForPublish(await ctx.desks.chosenDesk(text(id, 'desk'), typeof version === 'number' ? version : undefined))),
+    'desks.get': async (id, version) => {
+      const deskId = text(id, 'desk')
+      if (isDeskImport(deskId) && (!host.local || host.peer !== undefined)) throw new Error(NOT_FROM_A_DEVICE)
+      return JSON.parse(serializeDeskForPublish(await ctx.desks.chosenDesk(deskId, typeof version === 'number' ? version : undefined)))
+    },
+    'desks.importFile': async () => {
+      if (!host.local || !host.pickDesk) throw new Error(NOT_FROM_A_DEVICE)
+      const path = await host.pickDesk()
+      if (path !== undefined) return ctx.desks.importFile(path)
+    },
     'desks.pickFolder': async () => {
       const folder = await host.pickFolder(undefined)
       return folder === undefined ? undefined : ctx.desks.look(folder)
@@ -1315,6 +1326,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const release = selected === undefined ? undefined : { tag: text(field(selected, 'tag'), 'release tag'), commit: text(field(selected, 'commit'), 'release commit') }
       const input = { deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined,
         ...(release === undefined ? {} : { release }), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local && host.peer === undefined }
+      if (isDeskImport(input.deskId) && !input.atTheWindow) throw new Error(NOT_FROM_A_DEVICE)
       if (confirmLinkReach === undefined) return ctx.desks.create(input)
       return Promise.resolve(ctx.desks.chosenDesk(input.deskId, undefined, false)).then(desk => {
         const pinnedRelease = typeof desk.release === 'object' ? desk.release : undefined
