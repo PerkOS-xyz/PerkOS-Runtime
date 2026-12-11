@@ -1486,6 +1486,7 @@ export type LocalInferenceReservedConnection = LocalInferenceReservation & Local
 export interface LocalInferenceReservationUsage {
   id: string
   model: string
+  state: 'active' | 'ended' | 'restarted'
   admitted: number
   completed: number
   failed: number

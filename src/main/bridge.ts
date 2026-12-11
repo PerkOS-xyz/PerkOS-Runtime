@@ -5,6 +5,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { constants } from 'node:fs'
 import { open, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { app, type BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
 import { agentClients, agentInvitationPrompt, type AgentClient, type AgentPermission } from '../shared/agent-setup'
@@ -36,12 +37,14 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const dialogWindow = (): BrowserWindow => callerWindow.getStore() ?? window
   let preview: ArtifactPreview | undefined
   const browsers = agentPreviewBrowsers()
+  const dataDir = ctx.get('db')?.dataDir
+  const inferenceReceipt = dataDir === undefined ? undefined : join(dataDir, 'inference-receipt.json')
   const inference = new LocalInference(async () => {
     const runtime = ctx.runtimes.get('builtin')
     const model = (await runtime?.status())?.defaultModel
     if (runtime?.route === undefined || !model) throw new Error('Choose an installed local model in Settings.')
     return { model, route: () => runtime.route!(model) }
-  })
+  }, inferenceReceipt, error => ctx.get('log')?.error('io.step', 'Could not save local inference usage', error, { expected: true }))
   const engine = ctx.get('engine')
   if (engine !== undefined) engine.projectBrowser = browsers.create
   const api = createApi(ctx, {
