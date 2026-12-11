@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, type KeyObject, sign } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { createServer, request as httpRequest, type Server } from 'node:http'
-import { createServer as createHttpsServer } from 'node:https'
+import { createServer as createHttpsServer, request as httpsRequest } from 'node:https'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -13,6 +13,12 @@ import { Account, ACCOUNT_CLIENT, CONFIRM_WALLET_MS, readCodeAnswer, shownName, 
 import { fileBox } from '../src/main/core/file-box'
 import { proofKey, signedBy, thumbprintOf } from '../src/main/core/node-key'
 import { Secrets } from '../src/main/core/secrets'
+import { PERKOS_API } from '../src/shared/perkos-addresses'
+
+vi.mock('node:https', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:https')>()
+  return { ...actual, request: vi.fn(actual.request) }
+})
 
 const EVM = '0x52908400098527886e0f7030069857d2e4169ee7'
 /** A Solana address has capitals and small letters that are not the same address when changed. */
@@ -302,7 +308,7 @@ it.each(['http://signin.fixture.invalid/authorize', 'https://user@signin.fixture
   expect(() => ctx.account.cloudBrowserOrigin()).toThrow('could not confirm')
 })
 
-it('sends Cloud browser reservations only over TLS with a fresh proof for the exact action', async () => {
+it('sends Cloud approvals and execution requests over TLS with a fresh proof for the exact action', async () => {
   const keyFile = join(dataDir, 'cloud-oauth-key.pem')
   const certFile = join(dataDir, 'cloud-oauth-cert.pem')
   execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1', '-nodes', '-sha256',
@@ -312,6 +318,9 @@ it('sends Cloud browser reservations only over TLS with a fresh proof for the ex
   const trusted = getCACertificates('default')
   const calls: Array<{ url: string; method: string; protocol: string | null; authorization: string; dpop: string; body: unknown }> = []
   const handle = 'pcra_' + 'h'.repeat(43)
+  const grantPrefix = '/kernel-execution/v1alpha1/grants/'
+  const grantRequestId = 's'.repeat(43)
+  let wrongGrant = false
   let mode: 'ok' | 'redirect' | 'oversize' | 'secret-error' | 'wait' = 'ok'
   const tls = createHttpsServer({ cert, key: readFileSync(keyFile), minVersion: 'TLSv1.3' }, (request, response) => {
     let raw = ''
@@ -324,10 +333,20 @@ it('sends Cloud browser reservations only over TLS with a fresh proof for the ex
       if (mode === 'oversize') return response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify('x'.repeat(9_000)))
       response.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       if (mode === 'secret-error') return response.end(JSON.stringify({ rejected: handle }))
+      if (request.url?.startsWith(grantPrefix)) {
+        const kind = request.url.endsWith('/start') && !wrongGrant ? 'start' : 'follow'
+        return response.end(JSON.stringify({ startRequestId: grantRequestId, token: 'pks_' + kind + '_' + 'T'.repeat(43), expiresAt: Date.now() + 10_000 }))
+      }
       return response.end(JSON.stringify(request.url?.endsWith('/start') ? { expiresAt } : { status: 'approved', handle, expiresAt }))
     })
   })
   const fakeIssuer = issuer
+  const actualHttps = await vi.importActual<typeof import('node:https')>('node:https')
+  const wire = vi.mocked(httpsRequest)
+  wire.mockImplementation((url, options, handleResponse) => {
+    const target = url instanceof URL && url.origin === PERKOS_API ? new URL(url.pathname, issuer) : url
+    return actualHttps.request(target, options, handleResponse)
+  })
   const actualFetch = globalThis.fetch
   const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation((input, init) => {
     // The existing sign-in and token fixture uses loopback HTTP. Reservation requests below use real TLS.
@@ -394,10 +413,33 @@ it('sends Cloud browser reservations only over TLS with a fresh proof for the ex
     claimsOverride = { sid: undefined }
     await expect(service.renew()).resolves.toBe('renewed')
     await expect(service.cloudBrowserReservation('collect', EVM, collect, signal)).rejects.toThrow('matching PerkOS wallet')
+    const approval = { bindingId: 'binding', approvalId: 'approval' }
+    await expect(service.cloudExecutionGrant('start', EVM, approval, signal)).rejects.toThrow('matching PerkOS wallet')
+    expect(calls).toHaveLength(6)
+    claimsOverride = {}
+    mode = 'ok'
+    await expect(service.renew()).resolves.toBe('renewed')
+    await expect(service.cloudExecutionGrant('start', EVM, { ...approval, approvalId: 'broken/id' }, signal)).rejects.toThrow('could not issue')
+    for (const action of ['start', 'follow'] as const) {
+      await expect(service.cloudExecutionGrant(action, EVM, approval, signal)).resolves.toMatchObject({
+        startRequestId: grantRequestId, token: 'pks_' + action + '_' + 'T'.repeat(43), expiresAt: expect.any(Number),
+      })
+      const call = calls.at(-1)!
+      expect({ url: call.url, method: call.method, protocol: call.protocol, body: call.body }).toEqual({
+        url: grantPrefix + action, method: 'POST', protocol: 'TLSv1.3', body: approval,
+      })
+      const ath = createHash('sha256').update(call.authorization.slice(5)).digest('base64url')
+      expect(signedBy(call.dpop, proofKey(call.dpop)!, 'dpop+jwt')).toMatchObject({ htm: 'POST', htu: PERKOS_API + call.url, ath })
+    }
+    expect(calls.at(-2)?.dpop).not.toBe(calls.at(-1)?.dpop)
+    wrongGrant = true
+    await expect(service.cloudExecutionGrant('start', EVM, approval, signal)).rejects.toThrow('could not issue')
     await service.signOut()
     await expect(service.cloudBrowserReservation('collect', EVM, collect, signal)).rejects.toThrow('matching PerkOS wallet')
-    expect(calls).toHaveLength(6)
+    await expect(service.cloudExecutionGrant('follow', EVM, approval, signal)).rejects.toThrow('matching PerkOS wallet')
+    expect(calls).toHaveLength(9)
   } finally {
+    wire.mockImplementation(actualHttps.request)
     fetch.mockRestore()
     tls.closeAllConnections()
     await new Promise<void>(resolve => tls.close(() => resolve()))

@@ -46,6 +46,7 @@ import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { AccountCode, AccountComputer, AccountStatus, AccountView, WalletChain } from '../../shared/contract'
+import { PERKOS_API } from '../../shared/perkos-addresses'
 import { computerName } from './computer'
 import { field } from './json'
 import { nodeKey, publicJwk, thumbprintOf, type NodeKey, type ProofFor, type PublicJwk } from './node-key'
@@ -298,6 +299,11 @@ function described(body: unknown): string | undefined {
 }
 
 type CloudBrowserAction = 'start' | 'collect'
+export type CloudExecutionGrantAction = 'start' | 'follow'
+export type CloudExecutionGrant = { startRequestId: string; token: string; expiresAt: number }
+const cloudApprovalId = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
+const cloudStartRequestId = /^[A-Za-z0-9][A-Za-z0-9_-]{42}$/
+const cloudExecutionUnavailable = () => new Error('PerkOS could not issue this Cloud execution credential.')
 const maxCloudBrowserBytes = 8 * 1024
 const cloudBrowserUnavailable = () => new Error('PerkOS could not confirm this Cloud reservation request.')
 
@@ -1023,6 +1029,61 @@ export class Account extends Service {
         field(subject, 'accountId') !== accountId || field(subject, 'deviceId') !== deviceId || typeof epoch !== 'number' ||
         !Number.isSafeInteger(epoch) || epoch < 1))) throw invalid
 
+    const sameAccount = () => this.current === mine && this.device()?.deviceId === deviceId
+    const headers = await this.cloudRequestProof(url, accountId, sameAccount, denied, signal)
+    signal.throwIfAborted()
+    if (!sameAccount()) throw denied
+    // Silent: TLS and decoding errors can contain private request details. Keep only a safe error or the cancellation.
+    const reply = await sendCloudBrowserRequest(url, headers, encoded, AbortSignal.any([signal, AbortSignal.timeout(8_000)])).catch(() => {
+      signal.throwIfAborted()
+      throw cloudBrowserUnavailable()
+    })
+    signal.throwIfAborted()
+    if (!sameAccount()) throw denied
+    return checkedCloudBrowserReply(action, reply)
+  }
+
+  /** Obtain an exact Cloud execution grant using a fresh proof from this desktop's account. */
+  async cloudExecutionGrant(action: CloudExecutionGrantAction, expectedWallet: string,
+    selection: { bindingId: string; approvalId: string }, signal: AbortSignal): Promise<CloudExecutionGrant> {
+    signal = AbortSignal.any([signal, this.closing.signal])
+    signal.throwIfAborted()
+    const denied = new Error('Sign in to the matching PerkOS wallet on this Runtime computer to use the Cloud task.')
+    const mine = this.current
+    const accountId = expectedWallet.toLowerCase()
+    const deviceId = this.device()?.deviceId
+    if (mine?.chain !== 'evm' || mine.wallet.toLowerCase() !== accountId || !/^0x[a-f0-9]{40}$/.test(accountId) || !deviceId) throw denied
+    const { bindingId, approvalId } = selection
+    if ((action !== 'start' && action !== 'follow') || typeof bindingId !== 'string' || !cloudApprovalId.test(bindingId) ||
+      typeof approvalId !== 'string' || !cloudApprovalId.test(approvalId)) throw cloudExecutionUnavailable()
+
+    const url = new URL('/kernel-execution/v1alpha1/grants/' + action, PERKOS_API)
+    const sameAccount = () => this.current === mine && this.device()?.deviceId === deviceId
+    const headers = await this.cloudRequestProof(url, accountId, sameAccount, denied, signal)
+    signal.throwIfAborted()
+    if (!sameAccount()) throw denied
+    // Silent: Keep remote errors and malformed responses outside the account UI and log.
+    const reply = await sendCloudBrowserRequest(url, headers, JSON.stringify({ bindingId, approvalId }),
+      AbortSignal.any([signal, AbortSignal.timeout(8_000)])).catch(() => {
+      signal.throwIfAborted()
+      throw cloudExecutionUnavailable()
+    })
+    signal.throwIfAborted()
+    if (!sameAccount()) throw denied
+
+    const startRequestId = field(reply, 'startRequestId')
+    const token = field(reply, 'token')
+    const expiresAt = field(reply, 'expiresAt')
+    const expected = action === 'start' ? /^pks_start_[A-Za-z0-9_-]{43}$/ : /^pks_follow_[A-Za-z0-9_-]{43}$/
+    if (!cloudBrowserFields(reply, ['startRequestId', 'token', 'expiresAt']) ||
+      typeof startRequestId !== 'string' || !cloudStartRequestId.test(startRequestId) ||
+      typeof token !== 'string' || !expected.test(token) || typeof expiresAt !== 'number' ||
+      !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) throw cloudExecutionUnavailable()
+    return { startRequestId, token, expiresAt }
+  }
+
+  private async cloudRequestProof(url: URL, accountId: string, sameAccount: () => boolean, denied: Error,
+    signal: AbortSignal): Promise<Record<string, string>> {
     if (this.access === undefined || this.access.expiresAt - Date.now() < 30_000) await this.renew()
     signal.throwIfAborted()
     const access = this.access
@@ -1034,7 +1095,6 @@ export class Account extends Service {
     const expiry = field(claims, 'exp')
     const session = field(claims, 'sid')
     const subjectWallet = field(claims, 'sub')
-    const sameAccount = () => this.current === mine && this.device()?.deviceId === deviceId
     // The token names the account session and key. OAuth checks the current device epoch from its registry.
     if (!sameAccount() || access.expiresAt <= Date.now() || typeof expiry !== 'number' || !Number.isSafeInteger(expiry) ||
       expiry * 1000 <= Date.now() || field(claims, 'iss') !== this.issuer || field(claims, 'aud') !== this.issuer ||
@@ -1042,15 +1102,7 @@ export class Account extends Service {
       typeof subjectWallet !== 'string' || subjectWallet.toLowerCase() !== accountId || typeof session !== 'string' || !session ||
       field(field(claims, 'cnf'), 'jkt') !== key.thumbprint) throw denied
     signal.throwIfAborted()
-    const headers = { authorization: `DPoP ${access.token}`, dpop: key.proof({ method: 'POST', url: url.href, accessToken: access.token }) }
-    // Silent: TLS and decoding errors can contain private request details. Keep only a safe error or the cancellation.
-    const reply = await sendCloudBrowserRequest(url, headers, encoded, AbortSignal.any([signal, AbortSignal.timeout(8_000)])).catch(() => {
-      signal.throwIfAborted()
-      throw cloudBrowserUnavailable()
-    })
-    signal.throwIfAborted()
-    if (!sameAccount()) throw denied
-    return checkedCloudBrowserReply(action, reply)
+    return { authorization: `DPoP ${access.token}`, dpop: key.proof({ method: 'POST', url: url.href, accessToken: access.token }) }
   }
 
   /**
