@@ -27,6 +27,7 @@ export interface KnownProject { projectId: string; orgId: string; name: string }
 
 /** The word that opens a proposal line, as Sparky is told to write it. */
 const OPENS = 'ACTION:'
+const ABSOLUTE_FOLDER = /^(?:\/|[a-z]:[\\/]|\\\\)/i
 /** A last line that is Sparky's own, whole or half written: it starts with the word in capitals, or is the start of it. */
 const isProposalLine = (line: string): boolean => line.startsWith(OPENS) || (line.length >= 3 && OPENS.startsWith(line))
 /** A proposal as a model may write it: small models miss the capitals, so the case is free here and what it names decides. */
@@ -95,12 +96,14 @@ export function actionBrief(desks: readonly DeskCard[]): string {
     desks.length === 0 ? 'No desks are on this computer.' : `Desks a new project can start from:\n${desks.map(desk => `- ${desk.name}: ${desk.description}`).join('\n')}`,
     'You cannot open, create, move or start anything yourself. You propose it, and the person presses a button.',
     'When the person wants to open one of the projects above, end your answer with one line of exactly this form: ACTION: open <the project\'s name>',
-    desks.length === 0 ? '' : 'When they ask to start a new project, end your answer with one line of exactly this form: ACTION: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence> | <absolute folder path> | seats: {"seat name":"agent name"}',
+    desks.length === 0 ? '' : 'When they want a Desk recommendation or ask to review its setup, use: ACTION: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence>',
+    desks.length === 0 ? '' : 'For that setup form, leave out the folder and seats. The person can pick them in the wizard.',
+    desks.length === 0 ? '' : 'Use the longer form only if they ask to create the project and give you a folder: ACTION: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence> | <absolute folder path> | seats: {"seat name":"agent name"}',
     desks.length === 0 ? '' : 'A Desk is a template. If they ask to open its setup, use ACTION: start. ACTION: open is for an existing project.',
     desks.length === 0 ? '' : 'Explain why the recommended desk fits using its description above. When the first outcome could fit several desks, ask which outcome to start with. Leave the desk field blank so the person can choose in the picker.',
     both ? 'Operations Routine fits an internal process or data anomaly that needs a research memo and an escalation draft based on accepted findings. Support Triage fits an incoming customer report or support ticket.' : '',
     desks.length === 0 ? '' : 'Leave the Desk’s seats, review and permissions to the setup card.',
-    desks.length === 0 ? '' : 'Copy the folder path exactly and use the desk’s seat names and the agents the person chose. Keep all the field separators, leave any unknown field blank, and use {} when no seats were specified. Never guess a value or assignment. The card will show what still needs an answer.',
+    desks.length === 0 ? '' : 'For the longer form, copy the folder path exactly into its own field. Use only seats and agents the person named, or {} when none were specified. Keep the field separators and leave unknown fields blank.',
     'Use only projects and desks named above, at most one such line, as the very last line, and only when the person asked for it. Never show that line as a suggestion to type.',
   ].filter(line => line !== '').join('\n')
 }
@@ -152,12 +155,20 @@ function proposed(line: string, projects: readonly KnownProject[], desks: readon
     const provided = (value: string | undefined): string | undefined =>
       unfilled(tidy(value, 1000)) ? undefined : unwrapped(tidyFolder(withoutUnseen(value ?? '')), 0, tidyFolder)
     const projectName = provided(writtenName)
+    if (desk !== undefined && fields.length === 1) {
+      // The model omitted the folder field. Keep the brief and let setup select the folder and seats.
+      const writtenGoal = provided(fields[0])
+      const trailingFolder = /^(.+[.!?])\s+(\S+)$/.exec(writtenGoal ?? '')
+      const goal = trailingFolder !== null && ABSOLUTE_FOLDER.test(trailingFolder[2]!) ? trailingFolder[1] : writtenGoal
+      return { kind: 'start', deskId: desk.id, deskName: desk.name, ...(projectName === undefined ? {} : { name: projectName }),
+        ...(goal === undefined || ABSOLUTE_FOLDER.test(goal) ? {} : { goal }) }
+    }
     const projectGoal = provided(fields.slice(0, -1).join('|'))
     const folder = unwrapped(tidyFolder(fields.at(-1)), 0, tidyFolder)
     const seed: ProjectSeed = {
       ...(projectName === undefined ? {} : { name: projectName }),
       ...(projectGoal === undefined ? {} : { goal: projectGoal }),
-      ...(folder === undefined || !/^(?:\/|[a-z]:[\\/]|\\\\)/i.test(folder) ? {} : { folder }),
+      ...(folder === undefined || !ABSOLUTE_FOLDER.test(folder) ? {} : { folder }),
     }
     let seatProblem: string | undefined
     try {
@@ -180,7 +191,7 @@ function proposed(line: string, projects: readonly KnownProject[], desks: readon
   const givenName = tidy(name, 120)
   // Goals may contain pipes, so only an absolute path at the end counts as a folder.
   const lastField = goal.length > 1 ? unwrapped(tidyFolder(goal.at(-1)), 0, tidyFolder) : undefined
-  const folder = lastField !== undefined && /^(?:\/|[a-z]:[\\/]|\\\\)/i.test(lastField) ? lastField : undefined
+  const folder = lastField !== undefined && ABSOLUTE_FOLDER.test(lastField) ? lastField : undefined
   const givenGoal = tidy((folder === undefined ? goal : goal.slice(0, -1)).join('|'), 1000)
   // A small model may repeat the form it was shown instead of filling it in: that proposes no project.
   if (unfilled(givenName) || unfilled(givenGoal)) return undefined
