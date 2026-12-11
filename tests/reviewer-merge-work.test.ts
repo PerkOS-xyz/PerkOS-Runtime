@@ -520,6 +520,9 @@ it.each(['lost', 'refused'])('fences the reviewer-owned merge submission after a
   expect(now().reviewNotice).toContain(MERGE_RESULT_UNCONFIRMED)
   const restarted = await restart()
   expect(now().ownerMergeSubmission).toEqual(recorded)
+  const before = now()
+  expect(() => restarted.work.sendBack(task.id, 'Revise the requested change.', 'person')).toThrow(MERGE_RESULT_UNCONFIRMED)
+  expect(now()).toEqual(before)
   await restarted.work.checkMerges()
   expect(now().status).toBe('Review')
   destination = 'main'

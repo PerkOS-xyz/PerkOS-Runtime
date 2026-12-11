@@ -26,7 +26,7 @@ import type { DeskAction } from '../shared/sparky-status'
 import { deskFromProject } from '../shared/desk-export'
 import { DESK_SETUP_PROPOSAL_PREFIX } from '../shared/desk-wizard'
 import { answerFor, checkAnswers, MAX_PORTABLE_DESK_BYTES, serializeDeskForPublish, type DeskExportOptions, type DeskExportPreview } from '../shared/desks'
-import { canRetryOwnerMerge } from '../shared/merges'
+import { canRetryOwnerMerge, hasPendingMergeSubmission, MERGE_RESULT_UNCONFIRMED } from '../shared/merges'
 import { modelRouteClass } from '../shared/model-choice'
 import { businessScope, noteLabel, strictestLabel, type PrivacyNote } from '../shared/knowledge-privacy'
 import { setTrustedRoute, trustedRoutes } from './core/runtimes'
@@ -1239,7 +1239,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (task !== undefined && ctx.projects.owns(task)) throw new Error('This request ID does not belong to a linked send-back.')
     }
     const cancelReview = (task: Task | undefined) => {
-      if (task?.reviewAttempt !== undefined && task.status === 'Review' && task.dispatchState !== 'awaiting_merge') {
+      if (task?.reviewAttempt !== undefined && task.status === 'Review' && task.dispatchState !== 'awaiting_merge' && !hasPendingMergeSubmission(task)) {
         ctx.projects.decide(task.id, {}, from)
       }
     }
@@ -1292,6 +1292,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (saved !== undefined || legacyApplied()) return saved
       if (querying) throw new Error(SEND_BACK_REVIEW_CHANGED)
       requireDelivery(initial)
+      if (hasPendingMergeSubmission(initial)) throw new Error(MERGE_RESULT_UNCONFIRMED)
       const editing = ctx.work.finishTaskEditing(taskId)
       if (editing) await editing
       const checked = authorizedTask()
@@ -1303,6 +1304,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const verifiedReceipt = receipt(current)
       if (verifiedReceipt !== undefined) return verifiedReceipt
       requireDelivery(current)
+      if (hasPendingMergeSubmission(current)) throw new Error(MERGE_RESULT_UNCONFIRMED)
       if (anchor?.kind === 'git-line' && current?.worktree !== checked?.worktree) throw new Error(SEND_BACK_REVIEW_CHANGED)
       if (!gitMatches) throw new Error('This diff line changed or is unavailable. Refresh the current review before asking for changes.')
       cancelReview(current)
@@ -2085,6 +2087,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       }
       if (freeWaiters !== undefined && typeof freeWaiters !== 'boolean') throw new Error('Choose whether waiting tasks keep their waits.')
       const taskId = text(id, 'task')
+      if (hasPendingMergeSubmission(ctx.projects.task(taskId))) throw new Error(MERGE_RESULT_UNCONFIRMED)
       pendingStarts.get(taskId)?.cancel()
       // Stopping its run where it runs is worth a try; the task goes either way.
       await onOwner(id, 'tasks.stop', [], taskId => ctx.work.stop(taskId)).catch((error: unknown) => { ctx.get('log')?.error('work.step', 'api.ts tasks.remove', error, { expected: true }) })

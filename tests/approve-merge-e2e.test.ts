@@ -20,7 +20,7 @@ import { checkLine } from '../src/main/core/check-line'
 import { Log } from '../src/main/core/log'
 import { projectScope, TASK } from '../src/main/core/board'
 import { sharedData } from './shared-data'
-import { taskSummary } from '../src/shared/review'
+import { reviewDeliveryRevision, SEND_BACK_REVIEW, taskSummary } from '../src/shared/review'
 import { MERGE_TURN_WAIT_MS, type MergeTurnStore } from '../src/main/core/merge-turn'
 import { MERGE_TURN_RETRY_MS, MERGE_TURN_TIMED_OUT } from '../src/shared/review-exits'
 import { mergeTurnLine } from '../src/shared/merges'
@@ -351,6 +351,24 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
       ctx = await startContext()
       installTransport()
       expect(current().mergeRequest?.submission).toEqual(receipt)
+      const before = current()
+      const card = before.mergeRequest!
+      const editing = vi.spyOn(ctx.work, 'finishTaskEditing')
+      const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+      try {
+        await expect(api.handlers[SEND_BACK_REVIEW]!(task.id, 'Revise the requested change.', reviewDeliveryRevision(before)))
+          .rejects.toThrow('merge outcome is unconfirmed')
+        await expect(api.handlers['tasks.sendBack']!(task.id, 'Revise the requested change.')).rejects.toThrow('merge outcome is unconfirmed')
+        expect(editing).not.toHaveBeenCalled()
+        await expect(api.handlers['tasks.remove']!(task.id)).rejects.toThrow('merge outcome is unconfirmed')
+        await expect(api.handlers['tasks.mergeDecision']!(task.id, card.id, false)).rejects.toThrow('merge outcome is unconfirmed')
+        expect(() => ctx!.projects.removeTask(task.id)).toThrow('merge outcome is unconfirmed')
+        await expect(ctx.work.finishReplacedReview(task.id, 'Close this review', { kind: 'person' })).rejects.toThrow('merge outcome is unconfirmed')
+        for (const replacement of [{ ...card, id: 'another-request' }, { ...card, state: 'dismissed' }]) {
+          expect(() => ctx!.projects.recordMerge(before, replacement)).toThrow('merge outcome is unconfirmed')
+        }
+        expect(current()).toEqual(before)
+      } finally { api.dispose(); editing.mockRestore() }
       closedWithoutMerge = true
       await ctx.work.checkMerges()
       expect(current()).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', mergeRequest: { state: 'blocked' } })

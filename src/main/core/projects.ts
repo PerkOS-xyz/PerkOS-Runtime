@@ -33,6 +33,7 @@ import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync
 import { cpus } from 'node:os'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
+import { hasPendingMergeRequest, hasPendingMergeSubmission, MERGE_RESULT_UNCONFIRMED } from '../../shared/merges'
 import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, MergeSubmission, Project, ProjectCleanupOffer, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskCompletion, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
 import { CLOSED_WITHOUT_MERGE, taskHasMergeTarget, taskSatisfiesWait } from '../../shared/tasks'
@@ -1367,10 +1368,14 @@ export class Projects extends Service {
   recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>, by?: Initiator, summary?: MergeSummary | null, wait?: Task['mergeTurnWait']): void {
     if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the selected computer prepares a merge.')
     const previous = this.mergeRequest(task.projectId, task.id)
+    const pending = hasPendingMergeRequest(previous)
+    if (pending && (value.id !== previous.id || value.pr !== previous.pr || value.head !== previous.head
+      || !['blocked', 'merging', 'merged'].includes(value.state))) throw new Error(MERGE_RESULT_UNCONFIRMED)
     const fieldsToSave = {
       ...value, submission: undefined, mergeTurnOverruns: value.mergeTurnOverruns ?? null, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
       retryAt: value.state === 'retry' ? value.retryAt ?? null : null,
-      resumeManualMerge: value.resumeManualMerge ?? null, mergeCheckReuse: value.mergeCheckReuse ?? '',
+      resumeManualMerge: pending && value.state !== 'merged' && previous.resumeManualMerge === true ? true : value.resumeManualMerge ?? null,
+      mergeCheckReuse: value.mergeCheckReuse ?? '',
       checksPassed: value.state === 'merged' ? value.checksPassed ?? null : null,
       mergeAttemptRecorded: value.state === 'merged' && (summary != null || value.mergeAttemptRecorded === true),
     }
@@ -3245,6 +3250,7 @@ export class Projects extends Service {
   removeTask(id: string, freeWaiters = false, mayFree: (waiter: Task) => boolean = () => true): void {
     const task = this.task(id)
     if (task === undefined) return
+    if (hasPendingMergeSubmission(task)) throw new Error(MERGE_RESULT_UNCONFIRMED)
     const writes: PassWrite[] = []
     let retained = false
     for (const [projectId, { tasks }] of this.boardSnapshot()) {
