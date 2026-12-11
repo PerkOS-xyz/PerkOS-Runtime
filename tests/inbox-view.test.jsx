@@ -257,9 +257,16 @@ it('groups the exact release once and approves only explicitly selected online c
   expect(updates[0].since).toBe(300)
   const approveUpdateRelease = vi.fn().mockResolvedValue([{ id: 'studio', name: 'Mac Studio', answer: 'after-runs' }])
   vi.stubGlobal('perkos', { nodes: { approveUpdateRelease } })
-  await act(async () => root.render(<InboxView snapshot={{ rows: [] }} updates={updates} {...callbacks} approvalsOnly
-    focusRowId={updates[0].id} />))
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(7 * 60_000 + 300)
+  try {
+    await act(async () => root.render(<InboxView snapshot={{ rows: [] }} updates={updates} {...callbacks} approvalsOnly
+      focusRowId={updates[0].id} />))
+  } finally { clock.mockRestore() }
   expect(host.querySelectorAll('.inbox-update')).toHaveLength(1)
+  const date = host.querySelector('.inbox-update time')
+  expect(date.dateTime).toBe(new Date(300).toISOString())
+  expect(date.title).toBe(new Date(300).toLocaleString())
+  expect(date.textContent).toBe('7 min ago')
   expect(document.activeElement.dataset.inboxRow).toBe(updates[0].id)
   expect(host.textContent).toContain(release.commit)
   expect(host.textContent).not.toContain('Already installed')
@@ -271,4 +278,7 @@ it('groups the exact release once and approves only explicitly selected online c
   await click(button('Review and approve update'))
   expect(approveUpdateRelease).toHaveBeenCalledExactlyOnceWith(release, ['studio'])
   expect(host.textContent).toContain('Approved · waiting for current work')
+
+  await act(async () => root.render(<InboxView snapshot={{ rows: [] }} updates={[{ ...updates[0], since: undefined }]} {...callbacks} />))
+  expect(host.querySelector('.inbox-update time')).toBeNull()
 })
