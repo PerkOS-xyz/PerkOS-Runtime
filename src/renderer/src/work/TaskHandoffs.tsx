@@ -24,6 +24,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const [recipient, setRecipient] = useState('')
   const [linked, setLinked] = useState('')
   const [verified, setVerified] = useState<LinkedDeskHandoffPreview>()
+  const [sentKey, setSentKey] = useState<string>()
   const [brief, setBrief] = useState('')
   const [acceptance, setAcceptance] = useState('')
   const [budget, setBudget] = useState('')
@@ -32,24 +33,35 @@ export function TaskHandoffs({ task }: { task: Task }) {
   useEffect(() => {
     let alive = true
     let expiry: ReturnType<typeof setTimeout> | undefined
+    let checkingOffers = true
+    const refreshSafely = () => {
+      alive = false
+      setView(current => current?.linkedOffers?.length ? { ...current, linkedOffers: [] } : current)
+      setRefresh(count => count + 1)
+    }
     if (window.perkos.tasks.deskHandoffs === undefined) return
+    const stop = window.perkos.onEvent?.(event => {
+      if (checkingOffers && (event.type === 'remote' || event.type === 'projects' || event.type === 'bots' || event.type === 'runtimes')) refreshSafely()
+    })
     void window.perkos.tasks.deskHandoffs(projectId, id).then(found => {
       if (!alive) return
+      checkingOffers = Boolean(found?.linkedOffers?.length)
       setView(found)
       setError(previous => previous?.followUpRequest !== undefined && found?.handoffs.some(item =>
         item.requestId === previous.followUpRequest && item.followUp?.state === 'created') ? undefined : previous)
-      const next = Math.min(...(found?.handoffs ?? [])
+      const next = Math.min(...(found?.linkedOffers ?? []).map(item => item.expiresAt), ...(found?.handoffs ?? [])
         .filter(item => item.state === 'pending' || item.followUp?.state === 'ready'
           || item.followUp?.state === 'created' && item.followUp.recipientStatus === 'waiting').map(item => item.expiresAt))
-      if (Number.isFinite(next)) expiry = setTimeout(() => setRefresh(count => count + 1), Math.max(1, next - Date.now()))
+      if (Number.isFinite(next)) expiry = setTimeout(refreshSafely, Math.max(1, next - Date.now()))
     }, (failure: unknown) => {
       if (alive) setError({ message: failure instanceof Error ? failure.message : String(failure) })
     })
-    return () => { alive = false; clearTimeout(expiry) }
+    return () => { alive = false; clearTimeout(expiry); stop?.() }
   }, [projectId, id, status, ownerNode, ownerCounter, runId, refresh])
 
   const linkedRecipients = view?.linkedRecipients ?? []
-  if (view === undefined || view.handoffs.length === 0 && linkedRecipients.length === 0
+  const held = view?.linkedOffers?.filter(record => record.expiresAt > Date.now()) ?? []
+  if (view === undefined || view.handoffs.length === 0 && linkedRecipients.length === 0 && held.length === 0
     && (view.senders.length === 0 || view.recipients.length === 0)) return null
   const fromSeat = view.senders.find(seat => seat.id === sender)?.id ?? view.senders[0]?.id ?? ''
   const toSeat = view.recipients.find(seat => seat.id === recipient)?.id ?? ''
@@ -76,9 +88,22 @@ export function TaskHandoffs({ task }: { task: Task }) {
       setRecipient(''); setBrief(''); setAcceptance(''); setBudget('')
     })
   }
+  const offerFields = <>
+      <label className="field">Brief<textarea value={brief} disabled={busy} maxLength={DESK_HANDOFF_LIMITS.brief} onChange={event => setBrief(event.currentTarget.value)} /></label>
+      <label className="field">Acceptance criteria<textarea value={acceptance} disabled={busy} maxLength={DESK_HANDOFF_LIMITS.acceptance} onChange={event => setAcceptance(event.currentTarget.value)} /></label>
+      <label className="field">Proposed token budget <span className="field-hint">(optional)</span>
+        <input type="number" min="1" max={DESK_HANDOFF_LIMITS.tokenBudget} value={budget} disabled={busy} onChange={event => setBudget(event.currentTarget.value)}
+          onKeyDown={event => { if (event.key === 'Enter') event.preventDefault() }} /></label>
+  </>
   return <section className="field" aria-label="Desk handoffs">
     <h3>Desk handoffs</h3>
     {error !== undefined && <p className="error-line" role="alert">{error.message}</p>}
+    {held.map(record => <details key={record.id}>
+      <summary>Held Desk proposal · {record.seatId}</summary>
+      <p>{record.brief}</p>
+      <p>Accept when {record.acceptance}</p>
+      <p>Expires {new Date(record.expiresAt).toLocaleString()}</p>
+    </details>)}
     {view.handoffs.map(record => <details key={record.requestId}>
       <summary>{record.from.name} to {record.to.name} · Attempt {record.runNumber} · {LABELS[record.state]}</summary>
       <p>{record.brief}</p>
@@ -125,7 +150,19 @@ export function TaskHandoffs({ task }: { task: Task }) {
         }}>Check linked seat</button>
       {verified && verified.runId === runId && destinationKey(verified.destination) === linked
         && linkedRecipients.some(seat => destinationKey(seat) === linked)
-        && <p role="status">Seat and permissions verified on {verified.destination.nodeName} for this attempt.</p>}
+        && <>
+          <p role="status">Seat and permissions verified on {verified.destination.nodeName} for this attempt.</p>
+          {sentKey === verified.key && sentKey !== undefined ? <p role="status">Held proposal received.</p> : <>
+            {offerFields}
+            <button type="button" className="primary" disabled={busy || !brief.trim() || !acceptance.trim() || !budgetValid}
+              onClick={() => save(async () => {
+                const target = verified.destination
+                await window.perkos.tasks.sendLinkedDeskOffer(projectId, id, verified.runId, target.nodeId, target.id, target.agentId,
+                  verified.key, { brief, acceptance, ...(tokenBudget === undefined ? {} : { tokenBudget }) })
+                setSentKey(verified.key)
+              })}>Send held proposal</button>
+          </>}
+        </>}
     </details>}
     {view.attempt !== undefined && view.senders.length > 0 && view.recipients.length > 0 && <details>
       <summary>Offer a handoff for attempt {view.attempt.runNumber}</summary>
@@ -136,11 +173,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
         <option value="">Choose the recipient</option>
         {view.recipients.map(seat => <option key={seat.id} value={seat.id}>{seat.name} · {seat.agentName}</option>)}
       </select></label>
-      <label className="field">Brief<textarea value={brief} disabled={busy} maxLength={DESK_HANDOFF_LIMITS.brief} onChange={event => setBrief(event.currentTarget.value)} /></label>
-      <label className="field">Acceptance criteria<textarea value={acceptance} disabled={busy} maxLength={DESK_HANDOFF_LIMITS.acceptance} onChange={event => setAcceptance(event.currentTarget.value)} /></label>
-      <label className="field">Proposed token budget <span className="field-hint">(optional)</span>
-        <input type="number" min="1" max={DESK_HANDOFF_LIMITS.tokenBudget} value={budget} disabled={busy} onChange={event => setBudget(event.currentTarget.value)}
-          onKeyDown={event => { if (event.key === 'Enter') event.preventDefault() }} /></label>
+      {offerFields}
       <p className="field-hint">The offer expires after 30 minutes. Accepting records your decision for this attempt.</p>
       <button type="button" className="primary" disabled={busy || !fromSeat || !toSeat || !brief.trim() || !acceptance.trim() || !budgetValid} onClick={offer}>Offer handoff</button>
     </details>}

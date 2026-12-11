@@ -1,6 +1,7 @@
 import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
-import { LINKED_DESK_HANDOFF_PREFLIGHT } from '../shared/desk-handoff'
+import { LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT } from '../shared/desk-handoff'
 import { verifyLinkedHandoff } from './plugins/desks/linked-handoff'
+import { holdLinkedOffer, linkedOfferProof } from './plugins/desks/linked-offer'
 import { sparkyChatId } from '../shared/chats'
 import { REVIEW_LIMIT } from '../shared/review-limit'
 import { MAX_PROOF_PATCH_BYTES } from './core/merge-check-computer'
@@ -181,7 +182,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff',
+  'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
@@ -2002,13 +2003,29 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return handoffs.previewLinkedRecipient(text(projectId, 'project'), text(taskId, 'task'), text(runId, 'attempt'),
         text(nodeId, 'computer'), text(seatId, 'seat'), text(agentId, 'agent'))
     },
+    'tasks.sendLinkedDeskOffer': (projectId, taskId, runId, nodeId, seatId, agentId, key, draft) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      const handoffs = ctx.get('desks')?.handoffs
+      if (handoffs === undefined) throw new Error('This Runtime cannot send a linked Desk proposal.')
+      return handoffs.sendLinkedOffer(text(projectId, 'project'), text(taskId, 'task'), text(runId, 'attempt'),
+        text(nodeId, 'computer'), text(seatId, 'seat'), text(agentId, 'agent'), text(key, 'preview key'), draft)
+    },
     [LINKED_DESK_HANDOFF_PREFLIGHT]: (project, claim) => {
       const peer = host.peer
       const grant = peer && linkGrants.get(ctx.root)?.(peer)
       if (!desktopPeer || !peer || !grant || !linkCall(ctx, grant, LINKED_DESK_HANDOFF_PREFLIGHT, [project, claim]).allowed) {
         throw new Error(NOT_FROM_A_DEVICE)
       }
-      return verifyLinkedHandoff(ctx, text(project, 'project'), peer, claim)
+      const { key, nodeId } = verifyLinkedHandoff(ctx, text(project, 'project'), peer, claim)
+      return { key, nodeId, proof: linkedOfferProof(key, grant) }
+    },
+    [LINKED_DESK_HANDOFF_OFFER]: (project, claim, proof, draft) => {
+      const peer = host.peer
+      const grant = peer && linkGrants.get(ctx.root)?.(peer)
+      if (!desktopPeer || !peer || !grant || !linkCall(ctx, grant, LINKED_DESK_HANDOFF_OFFER, [project, claim]).allowed) {
+        throw new Error(NOT_FROM_A_DEVICE)
+      }
+      return holdLinkedOffer(ctx, text(project, 'project'), peer, claim, proof, draft, grant)
     },
     'tasks.sendBack': (id, note, request) => sendBack(id, note, startsBy(),
       host.peer === undefined ? sendBackRequestId(request) : undefined,

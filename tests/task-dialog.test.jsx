@@ -189,9 +189,10 @@ it('verifies only the explicitly selected linked Desk seat in the current attemp
   const destination = { id: 'builder', name: 'Builder', role: 'builder', nodeId: 'there', nodeName: 'Linked computer',
     agentId: 'agent', agentName: 'Writer' }
   const deskHandoffs = vi.fn(async () => ({ attempt: task.attempt, handoffs: [], senders: [], recipients: [], linkedRecipients: [destination] }))
-  const previewLinkedDeskHandoff = vi.fn(async () => ({ runId: task.attempt.runId, destination }))
+  const previewLinkedDeskHandoff = vi.fn(async () => ({ runId: task.attempt.runId, destination, key: 'preview' }))
+  const sendLinkedDeskOffer = vi.fn(async () => ({ id: 'held', receivedAt: 0, expiresAt: 1000 }))
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  window.perkos = { tasks: { deskHandoffs, previewLinkedDeskHandoff } }
+  window.perkos = { tasks: { deskHandoffs, previewLinkedDeskHandoff, sendLinkedDeskOffer } }
   const node = document.createElement('div')
   root = createRoot(node)
   await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
@@ -207,6 +208,22 @@ it('verifies only the explicitly selected linked Desk seat in the current attemp
   expect(previewLinkedDeskHandoff).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, task.attempt.runId,
     destination.nodeId, destination.id, destination.agentId)
   expect(handoff.textContent).toContain('Seat and permissions verified on Linked computer for this attempt.')
+  expect(sendLinkedDeskOffer).not.toHaveBeenCalled()
+  const send = [...handoff.querySelectorAll('button')].find(each => each.textContent === 'Send held proposal')
+  expect(send.disabled).toBe(true)
+  const [brief, criteria] = handoff.querySelectorAll('textarea')
+  await act(async () => {
+    const write = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+    for (const [element, value] of [[brief, 'Check the reservation.'], [criteria, 'Name the duplicate.']]) {
+      write.call(element, value)
+      element.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+  })
+  expect(send.disabled).toBe(false)
+  await act(async () => send.click())
+  expect(sendLinkedDeskOffer).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, task.attempt.runId,
+    destination.nodeId, destination.id, destination.agentId, 'preview', { brief: 'Check the reservation.', acceptance: 'Name the duplicate.' })
+  expect(handoff.textContent).toContain('Held proposal received.')
   const reattempted = { ...task, attempt: { runId: 'later', runNumber: 3 } }
   deskHandoffs.mockResolvedValue({ attempt: reattempted.attempt, handoffs: [], senders: [], recipients: [], linkedRecipients: [destination] })
   await act(async () => root.render(<TaskDialog task={reattempted} tasks={[reattempted]} projectId={task.projectId} crews={[]} onClose={() => {}} />))

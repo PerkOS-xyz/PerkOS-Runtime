@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { AccessMode, Bot, Task } from '../../../shared/contract'
-import { DESK_HANDOFF_LIMITS, LINKED_DESK_HANDOFF_PREFLIGHT, type LinkedDeskHandoffPreview, type DeskHandoff, type DeskHandoffAssignment, type DeskHandoffDecision, type DeskHandoffDraft, type DeskHandoffRecipientReceipt, type DeskHandoffResponse, type DeskHandoffSeat, type DeskHandoffView } from '../../../shared/desk-handoff'
+import { DESK_HANDOFF_LIMITS, LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT, type LinkedDeskHandoffPreview, type LinkedDeskOfferReceipt, type DeskHandoff, type DeskHandoffAssignment, type DeskHandoffDecision, type DeskHandoffDraft, type DeskHandoffRecipientReceipt, type DeskHandoffResponse, type DeskHandoffSeat, type DeskHandoffView } from '../../../shared/desk-handoff'
 import { AT_THE_WINDOW } from '../../../shared/initiator'
 import { projectChatId } from '../../../shared/chats'
 import { buildAgentExclusion } from '../../../shared/routing'
@@ -14,6 +14,7 @@ import { field } from '../../core/json'
 import type {} from '../../core/usage'
 import { readJson, writeJson } from '../../core/store'
 import { linkedHandoffClaim, linkedHandoffDestinations, linkedHandoffKey } from './linked-handoff'
+import { linkedOfferId, readLinkedOfferDraft, visibleLinkedOffers } from './linked-offer'
 
 const LIFETIME = 30 * 60_000
 const MAX_HANDOFFS = 24
@@ -64,11 +65,34 @@ export class DeskHandoffs {
     const handoffs = this.records(scope).map(record => this.withFollowUp(scope, record))
     const project = this.ctx.projects.project(projectId)
     const linked = project && senders.length > 0 ? linkedHandoffDestinations(this.ctx, project) : []
+    const held = visibleLinkedOffers(this.ctx, projectId, taskId)
     return { ...(task.attempt === undefined ? {} : { attempt: { runId: task.attempt.runId, runNumber: task.attempt.runNumber } }),
-      ...(linked.length === 0 ? {} : { linkedRecipients: linked }), senders, recipients, handoffs }
+      ...(held.length === 0 ? {} : { linkedOffers: held }), ...(linked.length === 0 ? {} : { linkedRecipients: linked }), senders, recipients, handoffs }
   }
 
   async previewLinkedRecipient(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string): Promise<LinkedDeskHandoffPreview> {
+    const { destination, key } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
+    return { destination, runId, key }
+  }
+
+  async sendLinkedOffer(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,
+    previewKey: string, input: unknown): Promise<LinkedDeskOfferReceipt> {
+    const draft = readLinkedOfferDraft(input)
+    const { key, claim, proof } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
+    if (key !== previewKey) throw new Error('Verify this Desk seat again before sending a held proposal.')
+    if (proof === undefined) throw new Error('The linked computer needs a Runtime version that can hold Desk proposals.')
+    const id = linkedOfferId(projectId, this.ctx.nodes.self().id, nodeId, claim)
+    const received = await this.ctx.nodes.call(nodeId, LINKED_DESK_HANDOFF_OFFER, [projectId, claim, proof, draft], AT_THE_WINDOW)
+    const receivedAt = field(received, 'receivedAt')
+    const expiresAt = field(received, 'expiresAt')
+    if (field(received, 'id') !== id || typeof receivedAt !== 'number' || typeof expiresAt !== 'number'
+      || !Number.isSafeInteger(receivedAt) || !Number.isSafeInteger(expiresAt) || expiresAt <= receivedAt) {
+      throw new Error('The linked computer did not return the exact held proposal receipt.')
+    }
+    return { id, receivedAt, expiresAt }
+  }
+
+  private async checkLinkedRecipient(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string) {
     const owner = this.ctx.nodes.self().id
     const lookup = () => {
       const { task, senders } = this.scope(projectId, taskId)
@@ -88,7 +112,7 @@ export class DeskHandoffs {
     if (field(verified, 'nodeId') !== nodeId || field(verified, 'key') !== key) {
       throw new Error('The linked recipient or current handoff changed during verification.')
     }
-    return { destination, runId }
+    return { destination, key, claim: current, proof: field(verified, 'proof') }
   }
 
   offer(projectId: string, taskId: string, value: unknown): DeskHandoff {
