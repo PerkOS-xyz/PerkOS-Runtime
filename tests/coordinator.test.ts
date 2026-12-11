@@ -9,6 +9,7 @@ import { sparkyChatId } from '../src/shared/chats'
 import { sparkyOf } from '../src/shared/setup'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
+import { reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import { COORDINATOR_NO_LINK, createApi, NOT_FROM_A_DEVICE, ROUTER_FROM_OWN_COMPUTER } from '../src/main/api'
 import { linkGrants } from '../src/main/link-permission'
 import { LINK_ACTIONS } from '../src/shared/contract'
@@ -150,6 +151,33 @@ it('queues a send-back for an away owner, reuses its request ID and reports a re
     await expect(send(queued.request_id)).resolves.toBe('Sent back with your note.')
   } finally { dispose() }
 }, 15_000)
+
+it('reconciles an exact send-back over the computer link after the sender board advances', async () => {
+  const laptop = await machine()
+  const studio = await machine(true)
+  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Review receipts' })
+  laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+  const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Review the menu', ownerNode: owner.id })
+  studio.ctx.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewTree: 'first' })
+  const start = vi.spyOn(studio.ctx.work, 'start').mockImplementation(() => undefined)
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'))
+  await laptop.ctx.oplogSync.sync(owner.id)
+  const api = createApi(laptop.ctx, { ...apiHost, local: true })
+  try {
+    const revision = reviewDeliveryRevision(laptop.ctx.projects.task(task.id)!)
+    const send = (note: string) => api.handlers[SEND_BACK_REVIEW]!(task.id, note, revision)
+    const receipt = await send('Fix the labels.')
+    expect(receipt).toMatchObject({ status: 'recorded', noteId: expect.any(String), at: expect.any(Number) })
+    studio.ctx.projects.record(task.id, { status: 'Review', result: 'Second delivery', reviewTree: 'second' })
+    await laptop.ctx.oplogSync.sync(owner.id)
+    expect(laptop.ctx.projects.task(task.id)?.reviewTree).toBe('second')
+    await expect(send('Fix the labels.')).resolves.toEqual(receipt)
+    await expect(send('Different feedback.')).rejects.toThrow('This delivery changed')
+    expect(studio.ctx.projects.task(task.id)?.notes).toHaveLength(1)
+    expect(start).toHaveBeenCalledOnce()
+  } finally { api.dispose() }
+})
 
 it('reports a busy send-back as queued and survives a disconnect before its reply', async () => {
   const laptop = await machine()

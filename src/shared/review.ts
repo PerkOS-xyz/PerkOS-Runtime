@@ -5,6 +5,13 @@ import type { Bot, Org, Project, ReviewRecord, Task, TaskNote, TaskReview } from
 import { missingCaptureSummary } from './proof'
 
 export const SEND_BACK_REVIEW = 'tasks.sendBackReview'
+export const REVIEW_SEND_BACK_RECEIPT = 'tasks.reviewSendBackReceipt'
+
+export interface ReviewSendBackReceipt {
+  status: 'recorded'
+  noteId: string
+  at: number
+}
 export const APPROVE_FOLDER_DELIVERY = 'tasks.approveFolderDelivery'
 
 export function savedFolderDelivery(task: Task | undefined): import('./folder-delivery').FolderDelivery | undefined {

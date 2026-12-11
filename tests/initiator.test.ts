@@ -21,7 +21,7 @@ import { captureDeliveryFiles } from '../src/main/core/task-files'
 import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../src/shared/folder-delivery'
 import { linkGrants } from '../src/main/link-permission'
 import { criterionEvidenceRevision, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../src/shared/review-feedback'
-import { reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
+import { REVIEW_SEND_BACK_RECEIPT, reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { reviewSource, Work } from '../src/main/core/work'
@@ -74,9 +74,7 @@ const inReview = async (task: Task): Promise<void> => {
   await expect.poll(() => ctx.work.states().length).toBe(0)
 }
 
-beforeEach(async () => {
-  dataDir = mkdtempSync(join(tmpdir(), 'perkos-initiator-'))
-  hold = undefined
+async function startRuntime(): Promise<void> {
   ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
@@ -87,6 +85,12 @@ beforeEach(async () => {
   await ctx.plugin(Projects, { dataDir })
   await ctx.plugin(Work, { builderSpacingMs: 0, dataDir, github: async () => { throw new Error('Fake GitHub: unexpected call') } })
   ctx.effect(() => ctx.runtimes.add(fake))
+}
+
+beforeEach(async () => {
+  dataDir = mkdtempSync(join(tmpdir(), 'perkos-initiator-'))
+  hold = undefined
+  await startRuntime()
 })
 
 afterEach(async () => {
@@ -781,11 +785,15 @@ it('verifies a Git diff line against the exact snapshot on its linked owner', as
     agents: [cook.id], projects: [project.id], may: ['see state', 'approve and merge'], givenAt: 0, givenBy: owner.id, completed: 0,
   }
   linkGrants.set(ctx.root, () => permission)
+  let loseReply = false
   const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args, asking) => {
     expect(nodeId).toBe(owner.id)
     self.mockReturnValue(owner)
-    try { return await call({ ...studio, asking }, method, ...args) }
-    finally { self.mockReturnValue(source) }
+    try {
+      const result = await call({ ...studio, asking }, method, ...args)
+      if (loseReply && method === SEND_BACK_REVIEW_ANCHOR) throw new Error('Link lost its reply.')
+      return result
+    } finally { self.mockReturnValue(source) }
   })
   const open = async () => {
     const result = await call(windowHost, 'tasks.diff', task.id) as TaskDiff
@@ -810,18 +818,63 @@ it('verifies a Git diff line against the exact snapshot on its linked owner', as
     permission = { ...permission, may: ['see state'] }
     await expect(send(refreshed)).rejects.toThrow('This link may not send this review back')
     permission = { ...permission, may: ['see state', 'approve and merge'] }
-    await send(refreshed)
+    loseReply = true
+    await expect(send(refreshed)).rejects.toThrow('Link lost its reply.')
+    loseReply = false
     expect(ctx.projects.task(task.id)?.notes).toEqual([expect.objectContaining({
       text: 'Adjust wording.', reviewAnchor: refreshed, reviewRevision: reviewDeliveryRevision(seen),
     })])
+    const saved = ctx.projects.task(task.id)?.notes?.[0]
     expect(ctx.projects.task(task.id)?.feedback).toContain('menu.txt · Diff line ' + refreshed.row)
-    await expect(send(refreshed)).rejects.toThrow('This delivery changed')
+    await expect(send(refreshed)).resolves.toEqual({ status: 'recorded', noteId: saved?.id, at: saved?.at })
+    expect(forward).toHaveBeenLastCalledWith(owner.id, REVIEW_SEND_BACK_RECEIPT,
+      [task.id, 'Adjust wording.', reviewDeliveryRevision(seen), refreshed], expect.anything())
+    await expect(send({ ...refreshed, row: refreshed.row + 1 })).rejects.toThrow('This delivery changed')
+    permission = { ...permission, projects: [] }
+    await expect(send(refreshed)).rejects.toThrow('This link may not send this review back.')
+    expect(ctx.projects.task(task.id)?.notes).toHaveLength(1)
   } finally {
     forward.mockRestore()
     list.mockRestore()
     self.mockRestore()
     linkGrants.delete(ctx.root)
   }
+})
+
+it('recovers an exact send-back after restart only for the same paired device and delivery', async () => {
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: cook.id })
+  const initial = ctx.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewTree: 'first' })
+  const revision = reviewDeliveryRevision(initial)
+  const device = { ...tablet, deviceId: 'first-tablet' }
+  const args = [task.id, 'Add prices.', revision]
+  const editing = Promise.resolve()
+  vi.spyOn(ctx.work, 'finishTaskEditing').mockReturnValue(editing)
+  const start = vi.spyOn(ctx.work, 'start').mockImplementation(() => undefined)
+
+  await expect(call(device, REVIEW_SEND_BACK_RECEIPT, ...args)).rejects.toThrow('This delivery changed')
+  expect(ctx.projects.task(task.id)?.notes).toBeUndefined()
+  const [receipt, duplicate] = await Promise.all([
+    call(device, SEND_BACK_REVIEW, ...args), call(device, SEND_BACK_REVIEW, ...args),
+  ])
+  expect(duplicate).toEqual(receipt)
+  expect(start).toHaveBeenCalledOnce()
+  expect(ctx.projects.task(task.id)?.notes).toHaveLength(1)
+  const original = ctx.projects.task(task.id)?.notes?.[0]
+  expect(receipt).toEqual({ status: 'recorded', noteId: original?.id, at: original?.at })
+
+  await ctx.fiber.dispose()
+  await startRuntime()
+  ctx.projects.record(task.id, { status: 'Review', result: 'Second delivery', reviewTree: 'second' })
+  const future = ctx.projects.task(task.id)!
+  const afterRestart = vi.spyOn(ctx.work, 'start').mockImplementation(() => undefined)
+  await expect(call({ ...device, device: 'Renamed tablet' }, SEND_BACK_REVIEW, ...args)).resolves.toEqual(receipt)
+  await expect(call({ ...device, deviceId: 'second-tablet' }, SEND_BACK_REVIEW, ...args)).rejects.toThrow('This delivery changed')
+  await expect(call(device, SEND_BACK_REVIEW, task.id, 'Different feedback.', revision)).rejects.toThrow('This delivery changed')
+  await expect(call(device, REVIEW_SEND_BACK_RECEIPT, task.id, 'Add prices.', reviewDeliveryRevision(future))).rejects.toThrow('This delivery changed')
+  expect(ctx.projects.task(task.id)).toEqual(future)
+  expect(afterRestart).not.toHaveBeenCalled()
 })
 
 it('records criterion evidence on the authorized owner and rejects stale delivery references', async () => {

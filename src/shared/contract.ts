@@ -2673,8 +2673,8 @@ export interface PerkosApi {
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string, requestId?: string): Promise<void | QueuedLinkedCall>
-    sendBackReview(id: string, note: string, revision: string): Promise<void>
-    sendBackReviewAnchor(id: string, note: string, revision: string, anchor: import('./review-feedback').ReviewFeedbackAnchor): Promise<void>
+    sendBackReview(id: string, note: string, revision: string): Promise<import('./review').ReviewSendBackReceipt | void>
+    sendBackReviewAnchor(id: string, note: string, revision: string, anchor: import('./review-feedback').ReviewFeedbackAnchor): Promise<import('./review').ReviewSendBackReceipt | void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */
     reviewAgain(id: string): Promise<void>
     /** Settle a field changed on two computers at once: `kept` for the value shown, `other` for the one it was chosen over. */
