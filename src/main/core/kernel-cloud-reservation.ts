@@ -128,6 +128,7 @@ export async function reserveKernelCloudTransfer(options: Reservation, signal?: 
     signal?.throwIfAborted()
     if (Date.now() >= expires) throw new Error('The transfer grant expired before ' + command + '.')
     const requestId = randomUUID()
+    // Silent: transport errors can include upstream details. The caller needs the phase that must be reconciled.
     const response = await post(target, command, token, { apiVersion, requestId, command, intent, ...extra }, signal)
       .catch(() => { throw new Error('The Kernel did not confirm ' + command + '.') })
     requireReceipt(field(response, 'apiVersion') === apiVersion && field(response, 'requestId') === requestId &&
