@@ -492,6 +492,33 @@ describe('the wizard in the window', () => {
     expect(created).toHaveBeenCalledExactlyOnceWith({ id: 'p9' }, task)
   })
 
+  it('previews the Theme designer and portable file before sending the setup to Sparky', async () => {
+    const template = bundledDesks.find(desk => desk.id === 'theme-studio')
+    const stage = vi.fn(async () => {})
+    window.perkos.home = { stageDeskConfirmation: stage }
+    window.perkos.desks.get = async () => template
+    window.perkos.desks.pickFolder = async () => ({ folder: '/tmp/theme-fixture', repo: false, changed: 0, checks: [] })
+    const goal = 'Make a neutral dark theme without a logo.'
+    await act(async () => {
+      root.render(<DeskWizard deskId={template.id} org={{ id: 'o1', name: 'Cafe' }} bots={[sparky]}
+        runtimes={[runtime('codex', { tools: true }), runtime('ollama')]} seed={{ name: 'Synthetic theme', goal }}
+        onCreated={() => {}} onStageConfirmation={() => {}} onClose={() => {}} />)
+    })
+    await click('Choose folder'); await click('Next'); await click('Next'); await click('Next'); await read()
+    const first = container.querySelector('[aria-label="First task"]')
+    await act(async () => { first.querySelector('input[type="checkbox"]').click() })
+    expect(first.textContent).toContain('Theme designer')
+    expect(first.textContent).toContain('Ask first')
+    await type('#desk-first-task-name', 'Prepare the theme')
+    const acceptance = 'Deliver a .perkos-theme.json with contrast results and board and chat previews.'
+    await type('#desk-first-task-acceptance', acceptance)
+    await click('Review with Sparky')
+    expect(stage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      deskId: template.id, orgId: 'o1', firstTask: { requestId: expect.any(String), name: 'Prepare the theme', prompt: goal, acceptance },
+    }))
+    expect(create).not.toHaveBeenCalled()
+  })
+
   it('sends a first task reviewed with Sparky to chat without creating the project', async () => {
     const staged = vi.fn()
     const created = vi.fn()
