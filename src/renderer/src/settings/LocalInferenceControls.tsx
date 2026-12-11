@@ -1,10 +1,11 @@
 import { useEffect, useState } from 'react'
-import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation } from '../../../shared/contract'
+import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation, type LocalInferenceReservationUsage } from '../../../shared/contract'
 
 export function LocalInferenceControls({ model }: { model?: string }) {
   const api = window.runtimeInference
   const [connection, setConnection] = useState<LocalInferenceConnection | null>(null)
   const [reservation, setReservation] = useState<LocalInferenceReservation | null>(null)
+  const [usage, setUsage] = useState<LocalInferenceReservationUsage | null>(null)
   const [reservedKey, setReservedKey] = useState<{ id: string; key: string }>()
   const [protocol, setProtocol] = useState<LocalInferenceProtocol>('chat')
   const [busy, setBusy] = useState(false)
@@ -79,6 +80,7 @@ export function LocalInferenceControls({ model }: { model?: string }) {
             {reservation === null ? <button type="button" className="ghost" disabled={busy || model === undefined} onClick={() => void run(async () => {
               const { key, origin: _origin, ...current } = await api.reserve()
               setReservation(current)
+              setUsage(null)
               setReservedKey({ id: current.id, key })
               return 'Reservation created.'
             })}>Reserve local capacity</button> : <>
@@ -101,6 +103,22 @@ export function LocalInferenceControls({ model }: { model?: string }) {
             </>}
           </details>
         </>}
+        <details>
+          <summary>Last reservation usage</summary>
+          <p className="hint">Counts requests that used the reservation and measures elapsed time for engine requests during this app session.</p>
+          <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () => {
+            setUsage(await api.reservationUsage())
+            return 'Usage refreshed.'
+          })}>Refresh reservation usage</button>
+          {usage && <dl>
+            <dt>Model</dt><dd>{usage.model}</dd>
+            <dt>Requests admitted</dt><dd>{usage.admitted}</dd>
+            <dt>Completed</dt><dd>{usage.completed}</dd>
+            <dt>Failed or cancelled</dt><dd>{usage.failed} failed · {usage.cancelled} cancelled</dd>
+            <dt>Engine requests</dt><dd>{usage.upstreamRequests}</dd>
+            <dt>Elapsed for engine requests</dt><dd>{usage.upstreamElapsedMs.toLocaleString()} ms</dd>
+          </dl>}
+        </details>
         {feedback && <p className={failed ? 'error-line' : 'hint'} role={failed ? 'alert' : 'status'}>{feedback}</p>}
       </div>
       {connection === null && <button type="button" className="ghost" disabled={busy || model === undefined} onClick={() => void run(async () => {

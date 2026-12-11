@@ -1483,12 +1483,24 @@ export interface LocalInferenceReservation {
 
 export type LocalInferenceReservedConnection = LocalInferenceReservation & LocalInferenceConnection
 
+export interface LocalInferenceReservationUsage {
+  id: string
+  model: string
+  admitted: number
+  completed: number
+  failed: number
+  cancelled: number
+  upstreamRequests: number
+  upstreamElapsedMs: number
+}
+
 export interface LocalInferenceApi {
   status(): Promise<LocalInferenceConnection | null>
   start(): Promise<LocalInferenceConnection>
   stop(): Promise<null>
   test(protocol: LocalInferenceProtocol): Promise<string>
   reservation(): Promise<LocalInferenceReservation | null>
+  reservationUsage(): Promise<LocalInferenceReservationUsage | null>
   reserve(): Promise<LocalInferenceReservedConnection>
   revokeReservation(id: string): Promise<boolean>
 }

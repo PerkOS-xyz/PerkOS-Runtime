@@ -4,7 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { EngineRoute } from './core/runtime'
-import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation, type LocalInferenceReservedConnection } from '../shared/contract'
+import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation, type LocalInferenceReservationUsage, type LocalInferenceReservedConnection } from '../shared/contract'
 import { inferenceInput, type InferencePath } from './inference-input'
 
 const maxBody = 1024 ** 2
@@ -23,6 +23,7 @@ interface Session {
 
 interface Reservation extends LocalInferenceReservation {
   digest: Buffer
+  usage: LocalInferenceReservationUsage
   controller: AbortController
   timer: ReturnType<typeof setTimeout>
 }
@@ -64,6 +65,7 @@ async function readBody(request: IncomingMessage, limit: number, tooLarge: strin
 /** A temporary, loopback-only connection to the selected model on this desktop. */
 export class LocalInference {
   private session?: Session
+  private latestUsage?: LocalInferenceReservationUsage
 
   constructor(private readonly selected: () => Promise<Selected>) {}
 
@@ -108,6 +110,10 @@ export class LocalInference {
     return reservation === undefined ? null : reservationView(reservation)
   }
 
+  reservationUsage(): LocalInferenceReservationUsage | null {
+    return this.latestUsage === undefined ? null : { ...this.latestUsage, upstreamElapsedMs: Math.round(this.latestUsage.upstreamElapsedMs) }
+  }
+
   async reserve(): Promise<LocalInferenceReservedConnection> {
     const session = this.session
     if (session === undefined) throw new Error('Start the local API first.')
@@ -118,12 +124,14 @@ export class LocalInference {
     const id = randomUUID()
     const key = randomBytes(32).toString('base64url')
     const { durationMs, requests } = LOCAL_INFERENCE_RESERVATION
+    const usage = { id, model, admitted: 0, completed: 0, failed: 0, cancelled: 0, upstreamRequests: 0, upstreamElapsedMs: 0 }
     const reservation = {
-      id, model, digest: credentialDigest(key), requestsLeft: requests, expiresAt: Date.now() + durationMs,
+      id, model, usage, digest: credentialDigest(key), requestsLeft: requests, expiresAt: Date.now() + durationMs,
       controller: new AbortController(),
       timer: setTimeout(() => this.endReservation(session, id), durationMs).unref(),
     }
     session.reservation = reservation
+    this.latestUsage = usage
     return { origin, key, ...reservationView(reservation) }
   }
 
@@ -213,7 +221,13 @@ export class LocalInference {
     if (!models && Number(request.headers['content-length']) > bodyLimit) return reject(response, path, 413, tooLarge)
 
     if (!models) session.busy = true
-    if (reserved !== undefined) reserved.requestsLeft--
+    const usage = reserved?.usage
+    if (reserved !== undefined) {
+      reserved.requestsLeft--
+      reserved.usage.admitted++
+    }
+    let upstreamStartedAt: number | undefined
+    let completed = false
     const disconnected = new AbortController()
     const stop = (): void => disconnected.abort()
     response.once('close', stop)
@@ -246,6 +260,10 @@ export class LocalInference {
           base.hostname !== host || base.pathname !== '/v1' || base.username || base.password || base.search || base.hash) {
         throw new Error('The selected model is unavailable on this computer.')
       }
+      if (usage !== undefined) {
+        usage.upstreamRequests++
+        upstreamStartedAt = performance.now()
+      }
       const upstream = await fetch(new URL(path, base), {
         method: 'POST', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${route.apiKey}` },
@@ -260,6 +278,7 @@ export class LocalInference {
         'Cache-Control': 'no-store', 'Content-Type': upstream.headers.get('content-type') ?? 'application/json',
       })
       await pipeline(Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]), response, { signal })
+      completed = true
     } catch {
       if (response.destroyed || disconnected.signal.aborted || session.controller.signal.aborted) return
       if (response.headersSent) response.destroy()
@@ -268,6 +287,12 @@ export class LocalInference {
       else reject(response, path, 503, 'The selected local model is unavailable or still starting.')
     } finally {
       response.removeListener('close', stop)
+      if (usage !== undefined) {
+        if (upstreamStartedAt !== undefined) usage.upstreamElapsedMs += performance.now() - upstreamStartedAt
+        if (completed) usage.completed++
+        else if (!deadline.aborted && (disconnected.signal.aborted || session.controller.signal.aborted || reserved?.controller.signal.aborted)) usage.cancelled++
+        else usage.failed++
+      }
       if (!models) session.busy = false
     }
   }
