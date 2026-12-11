@@ -403,7 +403,11 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
     optional.route = {
       moves: route.moves, at: route.at, last: route.last.filter(move => move && Number.isFinite(move.at)
         && [move.from, move.fromName, move.to, move.toName, move.rule, move.text].every(value => typeof value === 'string')
-        && (move.agentName === undefined || typeof move.agentName === 'string')).slice(-3),
+        && (move.agentName === undefined || typeof move.agentName === 'string')).slice(-3).map(move => {
+        // The receipt digest can be shown on the card. Its lease and seat evidence stay in the log.
+        const { reclaim: _reclaim, ...visible } = move as typeof move & { reclaim?: unknown }
+        return visible
+      }),
       ...(typeof route.runtime === 'string' ? { runtime: route.runtime } : {}),
     }
   }

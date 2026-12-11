@@ -23,7 +23,7 @@ import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { ManualBaseMoveApproval, TaskConflict } from '../../shared/contract'
-import { nextOwnerCounter, staleTaskWrite, TASK_LEASE, taskLeaseExpired } from '../../shared/routing'
+import { EXPIRED_TASK_LEASE_RULE, nextOwnerCounter, staleTaskWrite, TASK_LEASE, taskLeaseExpired } from '../../shared/routing'
 import { PERSON_APPROVED } from '../../shared/review-exits'
 import { dbSubject, type Transaction } from './db'
 import { savedNodeLinks, verifiesOplogProof, type NodeKey } from './node-key'
@@ -232,6 +232,7 @@ interface OpRow {
 }
 
 type OpMetadata = Omit<Op, 'value'>
+type EvidenceBoundary = Pick<OpMetadata, 'scope' | 'node' | 'seq' | 'lamport'>
 /** RemoteAccess owns the local switch and checks that the author's link is still eligible. */
 export const sharedReachDelegation = new WeakMap<Context, (nodeId: string) => boolean>()
 
@@ -330,10 +331,10 @@ function fromRow(row: OpRow): Op {
 }
 
 // Use the entity index on each table. SQLite does not push this correlated filter into the op_history view.
-const repairLeaseReference = (table: 'ops' | 'op_compacted') => `
+const retainedLeaseReference = (table: 'ops' | 'op_compacted') => `
     SELECT 1 FROM ${table} claim WHERE claim.scope = o.scope AND claim.entity = o.entity
       AND claim.entity_id = o.entity_id AND claim.field = 'ownership'
-      AND json_extract(claim.value, '$.repairLease') = o.id`
+      AND (json_extract(claim.value, '$.repairLease') = o.id OR json_extract(claim.value, '$.reclaimLease') = o.id)`
 
 /** Values needed independently of the current state, including ownership replay. */
 const retainedValue = (accepted: (alias: string) => string) => `(
@@ -343,7 +344,7 @@ const retainedValue = (accepted: (alias: string) => string) => `(
   OR (o.entity = 'lead' AND o.field IN ('holder', 'until'))
   OR (o.entity = 'takeover-computer' AND o.field = 'joinedAt')
   OR (o.entity = 'task' AND o.field = '${TASK_LEASE}' AND EXISTS (
-    ${repairLeaseReference('ops')} UNION ALL ${repairLeaseReference('op_compacted')}
+    ${retainedLeaseReference('ops')} UNION ALL ${retainedLeaseReference('op_compacted')}
   ))
   OR NOT (${accepted('o')})
   OR ((o.entity = 'review' OR (o.entity = 'node' AND o.node = o.entity_id))
@@ -436,6 +437,9 @@ interface TaskOwnership {
   seen: Vector
   /** Keep the lease used to authorize a review repair when the log is compacted. */
   repairLease?: string
+  /** The exact expired lease cleared by a router reclaim. Keep its proof in history. */
+  reclaimLease?: string
+  reclaimReceipt?: string
   /** Exact records needed to decide the claim, independently of unrelated entries in seen. */
   proof?: string[]
 }
@@ -445,6 +449,8 @@ export function readTaskOwnership(value: unknown): TaskOwnership | undefined {
   if (!isCount(claim?.counter) || !(claim.ownerNode === null || isName(claim.ownerNode))) return undefined
   return { counter: claim.counter, ownerNode: claim.ownerNode, seen: cleanVector(claim.seen),
     ...(isName(claim.repairLease) ? { repairLease: claim.repairLease } : {}),
+    ...(isName(claim.reclaimLease) ? { reclaimLease: claim.reclaimLease } : {}),
+    ...(isName(claim.reclaimReceipt) ? { reclaimReceipt: claim.reclaimReceipt } : {}),
     ...(Array.isArray(claim.proof) && claim.proof.length <= 8 && claim.proof.every(isName) ? { proof: claim.proof } : {}),
   }
 }
@@ -458,6 +464,24 @@ function taskWrite(id: string): { counter: number; claimId: string } | undefined
 
 function beforeChange(a: Pick<OpRow, 'lamport' | 'node' | 'seq'>, b: Pick<OpRow, 'lamport' | 'node' | 'seq'>): boolean {
   return a.node === b.node ? a.seq < b.seq : a.lamport < b.lamport || (a.lamport === b.lamport && a.node < b.node)
+}
+
+function readReclaimMove(route: unknown) {
+  const last = (route as { last?: unknown } | null | undefined)?.last
+  const move = (Array.isArray(last) ? last.at(-1) : undefined) as {
+    rule?: unknown; from?: unknown; to?: unknown; receipt?: unknown; reclaim?: { lease?: unknown; agentId?: unknown }
+  } | null | undefined
+  if (move?.rule !== EXPIRED_TASK_LEASE_RULE || !isName(move.from) || !isName(move.to)
+    || typeof move.receipt !== 'string' || !/^[a-f0-9]{64}$/.test(move.receipt) || !isName(move.reclaim?.lease)
+    || (move.reclaim.agentId !== undefined && !isName(move.reclaim.agentId))) return undefined
+  return { from: move.from, to: move.to, receipt: move.receipt, lease: move.reclaim.lease, agentId: move.reclaim.agentId }
+}
+
+function reclaimReceiptId(scope: string, taskId: string, router: string, owner: string, claimId: string,
+  leaseId: string, destination: string, agentId?: string): string {
+  return createHash('sha256').update(JSON.stringify([
+    'router-reclaim-v1', scope, taskId, router, owner, claimId, leaseId, destination, agentId ?? null,
+  ])).digest('hex')
 }
 
 const reviewAssignment = (id: string): string | undefined => /^review:([\da-f-]{36}):/.exec(id)?.[1]
@@ -868,7 +892,7 @@ export class OpLog {
     return (this.firstCreated.get(scope, id) as { node: string } | undefined)?.node
   }
 
-  private priorEvidence(op: OpMetadata, entity: string, id: string, fields: string[], seen?: Vector): OpRow[] {
+  private priorEvidence(op: EvidenceBoundary, entity: string, id: string, fields: string[], seen?: Vector): OpRow[] {
     const rows = this.claimEvidence.all(op.scope, entity, id, JSON.stringify(fields)) as unknown as OpRow[]
     return rows.filter(row => row.lamport < op.lamport && (row.node === op.node
       ? row.seq < op.seq : seen === undefined || row.seq <= sequence(seen, row.node)))
@@ -878,7 +902,7 @@ export class OpLog {
     return this.identity?.projectAuthority?.(node, projectId) === true
   }
 
-  private projectClaimRole(op: OpMetadata, seen: Vector, at: number): boolean {
+  private projectClaimRole(op: EvidenceBoundary, seen: Vector, at: number, routerOnly = false): boolean {
     const project = op.scope.slice('project:'.length)
     const authority = (row: OpRow) => row.signature != null && this.controlsProject(row.node, project)
     const settings = this.priorEvidence(op, 'project', project, ['routingOrder', 'router'], seen)
@@ -895,9 +919,10 @@ export class OpLog {
             || (this.controlsProject(row.node, project) && this.signedJoinBefore(op, row.node, seen, row.lamport)))) router = row
       }
     }
-    if (Array.isArray(order) && order.includes(op.node)) return true
+    if (!routerOnly && Array.isArray(order) && order.includes(op.node)) return true
     const configured = router && JSON.parse(router.value)
     if (configured?.nodeId === op.node && configured.moves === true) return true
+    if (routerOnly) return false
     const lead = this.priorEvidence(op, 'lead', project, ['holder', 'until'], seen).filter(authority)
     const holder = lead.findLast(row => row.field === 'holder')
     const until = lead.findLast(row => row.field === 'until')
@@ -906,7 +931,7 @@ export class OpLog {
   }
 
   /** A join can support a trusted router takeover. By itself it grants no routing authority. */
-  private signedJoinBefore(op: OpMetadata, node: string, seen: Vector, before: number): boolean {
+  private signedJoinBefore(op: EvidenceBoundary, node: string, seen: Vector, before: number): boolean {
     const join = this.priorEvidence(op, 'takeover-computer', node, ['joinedAt'], seen)
       .findLast(row => row.node === node && row.lamport < before && row.signature != null)
     return join !== undefined && Number.isSafeInteger(JSON.parse(join.value))
@@ -964,7 +989,8 @@ export class OpLog {
 
   private verifiesExpiredLease(lease: OpRow, claimId: string, ownerNode: string, ownerCounter: number, at: number): boolean {
     const value = JSON.parse(lease.value)
-    return lease.node === ownerNode && lease.signature != null && taskWrite(lease.id)?.claimId === claimId
+    const write = taskWrite(lease.id)
+    return lease.node === ownerNode && lease.signature != null && write?.claimId === claimId && write.counter === ownerCounter
       && typeof value?.expiresAt === 'number' && value.expiresAt <= at
       && taskLeaseExpired({ status: 'In progress', ownerNode, ownerCounter }, value, at)
   }
@@ -975,6 +1001,66 @@ export class OpLog {
     const leaseId = this.current(scope, 'task', taskId, TASK_LEASE)?.op
     const lease = leaseId === undefined ? undefined : this.authenticatedOperation.get(leaseId) as OpRow | undefined
     return lease !== undefined && this.verifiesExpiredLease(lease, ownership.id, ownership.claim.ownerNode, ownership.claim.counter, at)
+  }
+
+  /** Build a receipt only for an expired lease authenticated under this task's current claim. */
+  routerReclaimProof(scope: string, taskId: string, owner: string, counter: number, destination: string,
+    agentId: string | undefined, at: number): { receipt: string; reclaim: { lease: string; agentId?: string } } | undefined {
+    const current = this.ownership(scope, taskId)
+    if (current?.claim.ownerNode !== owner || current.claim.counter !== counter || owner === this.node
+      || this.current(scope, 'task', taskId, 'status')?.value !== '"In progress"'
+      || this.legacyTaskAssignment(scope, taskId) !== undefined || !this.signedReclaimClaim(scope, taskId, current.id)) return undefined
+    const leaseId = this.current(scope, 'task', taskId, TASK_LEASE)?.op
+    const lease = leaseId === undefined ? undefined : this.authenticatedOperation.get(leaseId) as OpRow | undefined
+    if (lease === undefined || !this.verifiesExpiredLease(lease, current.id, owner, counter, at)) return undefined
+    const boundary = { scope, node: this.node, seq: this.lastOwnSequence(scope) + 1, lamport: this.clock() + 1 }
+    if (!this.projectClaimRole(boundary, this.vector(scope), at, true)) return undefined
+    const receipt = reclaimReceiptId(scope, taskId, this.node, owner, current.id, lease.id, destination, agentId)
+    return { receipt, reclaim: { lease: lease.id, ...(agentId === undefined ? {} : { agentId }) } }
+  }
+
+  /** Check the signed move and the accepted ownership transition that recorded it. */
+  routerReclaimReceipt(scope: string, taskId: string, receipt: string): boolean {
+    const routes = this.database.prepare(`SELECT id FROM ${this.historyTable} o
+      WHERE scope = ? AND entity = 'task' AND entity_id = ? AND field = 'route'
+      AND json_extract(value, '$.last[#-1].receipt') = ? AND ${this.accepted('o')}`)
+      .all(scope, taskId, receipt) as Array<{ id: string }>
+    return routes.some(({ id }) => {
+      const row = this.authenticatedOperation.get(id) as OpRow | undefined
+      const write = taskWrite(id)
+      if (row?.signature == null || write === undefined) return false
+      const move = readReclaimMove(JSON.parse(row.value))
+      const after = this.signedReclaimClaim(scope, taskId, write.claimId)
+      if (!move || !after || after.row.node !== row.node || after.row.seq >= row.seq || after.claim.counter !== write.counter
+        || after.claim.ownerNode !== move.to || after.claim.reclaimLease !== move.lease || after.claim.reclaimReceipt !== receipt
+        || after.row.base === null || move.from === row.node || move.from === move.to) return false
+      const before = this.signedReclaimClaim(scope, taskId, after.row.base)
+      if (!before || before.claim.ownerNode !== move.from || write.counter !== nextOwnerCounter(before.claim.counter)
+        || reclaimReceiptId(scope, taskId, row.node, move.from, before.row.id, move.lease, move.to, move.agentId) !== receipt) return false
+      const at = Date.parse(after.row.at)
+      const seen = after.claim.seen
+      const status = this.priorEvidence(after.row, 'task', taskId, ['status'], seen).at(-1)
+      const lease = this.priorEvidence(after.row, 'task', taskId, [TASK_LEASE], seen).at(-1)
+      return status?.value === '"In progress"' && lease?.id === move.lease && lease.value != null
+        && this.verifiesExpiredLease(lease, before.row.id, move.from, before.claim.counter, at)
+        && this.projectClaimRole(after.row, seen, at, true)
+    })
+  }
+
+  private signedReclaimClaim(scope: string, taskId: string, id: string): { row: OpRow; claim: TaskOwnership } | undefined {
+    const row = this.authenticatedOperation.get(id) as OpRow | undefined
+    if (row?.signature == null || row.scope !== scope || row.entity !== 'task' || row.entity_id !== taskId
+      || row.field !== TASK_OWNERSHIP) return undefined
+    const claim = readTaskOwnership(JSON.parse(row.value))
+    if (claim !== undefined) return { row, claim }
+  }
+
+  private retainTaskLease(scope: string, taskId: string, leaseId: string | undefined): void {
+    if (leaseId === undefined || this.keepCompacted === undefined) return
+    const lease = this.operation.get(leaseId) as OpRow | undefined
+    if (lease?.scope === scope && lease.entity_id === taskId && lease.field === TASK_LEASE) {
+      this.keepCompacted.run(lease.value, lease.id)
+    }
   }
 
   /** The creator and plain assignments that the handoff had seen and that preceded the request. */
@@ -1214,10 +1300,17 @@ export class OpLog {
             }
           }
           if (repairLease) this.keepCompacted?.run(repairLease.value, repairLease.op)
+          const move = readReclaimMove(fields.route)
+          const reclaim = move !== undefined && claim?.ownerNode === move.from && move.from !== this.node && owner === move.to
+            && (fields.agentId ?? undefined) === move.agentId && this.current(scope, entity, entityId, TASK_LEASE)?.op === move.lease
+            && ownership !== undefined && move.receipt === reclaimReceiptId(scope, entityId, this.node, move.from, ownership.id,
+              move.lease, move.to, move.agentId) ? move : undefined
+          this.retainTaskLease(scope, entityId, reclaim?.lease)
           fields = { [TASK_OWNERSHIP]: {
             ownerNode: owner, counter: nextOwnerCounter(claim?.counter), seen: this.vector(scope),
             proof: proof.filter(isName),
             ...(repairLease ? { repairLease: repairLease.op } : {}),
+            ...(reclaim === undefined ? {} : { reclaimLease: reclaim.lease, reclaimReceipt: reclaim.receipt }),
           }, ...fields }
         }
       }
@@ -1857,12 +1950,8 @@ export class OpLog {
     const previous = this.current(scope, entity, entityId, 'ownerNode')
     const previousOwner: unknown = previous && JSON.parse(previous.value)
     const previousEpochs = before && this.taskEpochs(scope, entityId)
-    if (claim.repairLease !== undefined) {
-      const lease = this.operation.get(claim.repairLease) as OpRow | undefined
-      if (lease?.scope === scope && lease.entity_id === entityId && lease.field === TASK_LEASE) {
-        this.keepCompacted?.run(lease.value, lease.id)
-      }
-    }
+    this.retainTaskLease(scope, entityId, claim.repairLease)
+    this.retainTaskLease(scope, entityId, claim.reclaimLease)
     this.show(op, json)
     if (previousEpochs) this.reprojectTaskWrites(op, previousEpochs, touched)
     const owner = this.current(scope, entity, entityId, 'ownerNode')
@@ -2377,6 +2466,15 @@ export class Oplog extends Service {
 
   vector(scope: string): Vector {
     return this.log.vector(scope)
+  }
+
+  routerReclaimProof(scope: string, taskId: string, owner: string, counter: number, destination: string,
+    agentId: string | undefined, at: number) {
+    return this.log.routerReclaimProof(scope, taskId, owner, counter, destination, agentId, at)
+  }
+
+  routerReclaimReceipt(scope: string, taskId: string, receipt: string): boolean {
+    return this.log.routerReclaimReceipt(scope, taskId, receipt)
   }
 
   reviewRepairLeaseExpired(scope: string, taskId: string, at: number): boolean {

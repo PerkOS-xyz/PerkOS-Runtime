@@ -21,7 +21,7 @@ import * as router from '../src/main/plugins/router'
 import { handoverOperationId } from '../src/main/plugins/router/handover-receipt'
 import { LINK_ACTIONS, type Task } from '../src/shared/contract'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
-import { EXPIRED_TASK_LEASE_RULE, TASK_LEASE_TAKEOVER_MS } from '../src/shared/routing'
+import { EXPIRED_TASK_LEASE_RULE, TASK_LEASE, TASK_LEASE_TAKEOVER_MS } from '../src/shared/routing'
 import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 
 const device: ApiHost = { local: false, pickFolder: async () => undefined, openExternal: async () => {} }
@@ -296,6 +296,76 @@ it.each(['pushed branch', 'main'] as const)('recovers from %s and stops the form
     await owner.fiber.dispose()
   }
 }, 22_000)
+
+it.each([false, true])('verifies a signed reclaim after restart with the lease compacted early: %s', async compactBeforeReclaim => {
+  const owner = await computer(join(dataDir, 'owner'))
+  try {
+    const self = ctx.nodes.self()
+    const from = owner.nodes.self().id
+    const scope = projectScope(projectId)
+    ctx.projects.setRouter(projectId, { nodeId: self.id, name: self.name, moves: true })
+    owner.projects.adopt(ctx.projects.project(projectId)!, self.id)
+    linkGrants.set(owner.root, id => id === self.id ? {
+      projects: 'all', agents: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: 1, givenBy: 'Test project owner',
+    } : undefined)
+    const sync = (source: Context, destination: Context) =>
+      destination.oplog.apply(scope, source.oplog.since(scope, destination.oplog.vector(scope)))
+    sync(ctx, owner)
+    const task = owner.projects.createTask({ projectId, ownerNode: from, name: 'Task with a signed lease' })
+    const active = owner.projects.recordBuild(task.id, { status: 'In progress', dispatchState: 'working' })
+    owner.projects.renewTaskLease(active)
+    const lease = owner.oplog.since(scope, {}).findLast(op => op.field === TASK_LEASE)!
+    sync(owner, ctx)
+    await ctx.roster.announce()
+    const to = { ownerNode: self.id, ownerName: self.name, agentId: builderId, agentName: 'Local builder' }
+    const why = { rule: EXPIRED_TASK_LEASE_RULE, text: 'The task lease was last renewed at least 30 minutes ago.' }
+    const reclaim = () => ctx.router.reclaimStarted(task.id, to, why, { nodeId: from, counter: active.ownerCounter! })
+    expect(reclaim()).toEqual({ moved: false, reason: 'task lease is no longer expired' })
+    expect(ctx.projects.task(task.id)).toMatchObject({ status: 'In progress', ownerNode: from })
+
+    if (compactBeforeReclaim) {
+      for (const node of [ctx, owner]) {
+        expect(await node.oplog.compact(Date.now() + 31 * 24 * 60 * 60_000)).toBeGreaterThan(0)
+        expect(node.oplog.since(scope, {}).some(op => op.id === lease.id)).toBe(false)
+      }
+    }
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(Date.now() + TASK_LEASE_TAKEOVER_MS)
+    expect(reclaim()).toEqual({ moved: true })
+    const moved = ctx.projects.task(task.id)!
+    const receipt = moved.route!.last.at(-1)!.receipt!
+    expect(moved.route?.last).toMatchObject([{ from, to: self.id, receipt: expect.stringMatching(/^[a-f0-9]{64}$/) }])
+    expect(moved.route?.last.at(-1)).not.toHaveProperty('reclaim')
+    expect(ctx.oplog.get(scope, 'task', task.id, 'route')).toMatchObject({ route: { last: [{
+      reclaim: { lease: lease.id, agentId: builderId },
+    }] } })
+    expect(ctx.oplog.routerReclaimReceipt(scope, task.id, receipt)).toBe(true)
+    if (compactBeforeReclaim) {
+      sync(ctx, owner)
+      expect(owner.oplog.routerReclaimReceipt(scope, task.id, receipt)).toBe(true)
+    }
+    expect(ctx.projects.taskLease(moved)).toBeNull()
+    expect(ctx.projects.task(task.id)).toMatchObject({ ...to, status: 'Backlog', ownerCounter: active.ownerCounter! + 1 })
+    expect(reclaim()).toEqual({ moved: false, reason: 'owner changed' })
+
+    ctx.projects.setRouter(projectId, { nodeId: 'replacement', name: 'Replacement router', moves: true })
+    expect(await ctx.oplog.compact(Date.now() + 31 * 24 * 60 * 60_000)).toBeGreaterThan(0)
+    expect(ctx.oplog.since(scope, {}).some(op => op.id === lease.id)).toBe(false)
+    await ctx.fiber.dispose()
+    ctx = await computer(dataDir)
+    await ctx.plugin(router, { dataDir })
+    const write = vi.spyOn(ctx.oplog, 'write')
+    expect(ctx.oplog.routerReclaimReceipt(scope, task.id, receipt)).toBe(true)
+    expect(ctx.oplog.routerReclaimReceipt(scope, task.id, '0'.repeat(64))).toBe(false)
+    expect(ctx.oplog.routerReclaimReceipt(scope, 'different-task', receipt)).toBe(false)
+    expect(ctx.oplog.routerReclaimReceipt(projectScope('different-project'), task.id, receipt)).toBe(false)
+    expect(write).not.toHaveBeenCalled()
+    expect(ctx.projects.task(task.id, projectId)).toMatchObject({ ...to, status: 'Backlog', ownerCounter: active.ownerCounter! + 1 })
+  } finally {
+    vi.useRealTimers()
+    await owner.fiber.dispose()
+  }
+})
 
 it('moves a ready task in one write and journals where it went and why', async () => {
   const self = ctx.nodes.self()
