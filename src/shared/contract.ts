@@ -735,6 +735,7 @@ export interface MergeSubmission {
   baseRef: string
   actor: string
   at: number
+  automatic?: { approvalAt: number; repository: string; branch: string }
   train?: {
     repository: string
     base: string

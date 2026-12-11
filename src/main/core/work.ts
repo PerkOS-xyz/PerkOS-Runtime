@@ -60,7 +60,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUNTIME_ACCESS_ACTION, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { DEFAULT_CLEANUP_GRACE_HOURS, MAX_BUILDER_LIMIT, type RouteClass } from '../../shared/contract'
-import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, MergeSubmission, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskCompletion, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskCompletion, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, nextOwnerCounter, queuedWorkRecorded, TASK_LEASE_RENEW_MS } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
@@ -4288,16 +4288,24 @@ export class Work extends Service {
         && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging'
         && (!workflow || (fresh.approvalBy === 'person' && this.workflowReviewMatches(task)))) return fresh
     }
-    const submitPullRequestMerge: MergeOptions['submitPullRequestMerge'] = !automatic && by && personDirected(by) ? async (baseRef, send, train) => {
+    // The host can resume legacy cards, but a configured submission has a stored person approval.
+    const configured = automatic && !resumeGithub && by?.kind === 'sparky' && project.mergeAfterApproval === true
+      && task.approvalBy === 'person' && task.mergeApproval && task.pushRepo && task.branch
+      ? { approvalAt: task.mergeApproval.at, repository: task.pushRepo.toLowerCase(), branch: task.branch } : undefined
+    const submitPullRequestMerge: MergeOptions['submitPullRequestMerge'] = by && ((!automatic && personDirected(by)) || configured) ? async (baseRef, send, train) => {
       const fresh = activeApproval()
       const card = fresh?.mergeRequest
-      if (!card || card.submission || (train && (fresh?.pushRepo?.toLowerCase() !== train.repository || fresh?.branch !== task.branch))) {
+      if (!card || card.submission || (train && (fresh?.pushRepo?.toLowerCase() !== train.repository || fresh?.branch !== task.branch))
+        || (configured && (fresh?.approvalBy !== 'person' || fresh.pushRepo?.toLowerCase() !== configured.repository || fresh.branch !== configured.branch))) {
         throw new MergeSubmissionUnconfirmed()
       }
       const actor = initiatorText(by)
-      const identity = [task.projectId, taskId, requestId, request.pr, request.head, baseRef, actor]
-      const receiptId = createHash('sha256').update(JSON.stringify(train ? [...identity, train] : identity)).digest('hex')
-      this.ctx.projects.recordMergeSubmission(task, card, { receiptId, requestId, pr: request.pr, head: request.head, baseRef, actor, at: Date.now(), ...(train && { train }) })
+      const identity: unknown[] = [task.projectId, taskId, requestId, request.pr, request.head, baseRef, actor]
+      if (train) identity.push(train)
+      if (configured) identity.push(configured)
+      const receiptId = createHash('sha256').update(JSON.stringify(identity)).digest('hex')
+      this.ctx.projects.recordMergeSubmission(task, card, { receiptId, requestId, pr: request.pr, head: request.head, baseRef, actor, at: Date.now(),
+        ...(train && { train }), ...(configured && { automatic: configured }) })
       const clearDeclined = () => {
         const current = activeApproval()?.mergeRequest
         if (current?.submission?.receiptId !== receiptId) throw new MergeSubmissionUnconfirmed()
@@ -4487,17 +4495,16 @@ export class Work extends Service {
     return typeof main.object?.sha === 'string' && main.object.sha !== overruns.base
   }
 
-  private async mergeTrainCommitLanded(github: typeof hostGithub, task: Task, receipt: MergeSubmission): Promise<boolean> {
-    const train = receipt.train
-    if (!train || task.pushRepo?.toLowerCase() !== train.repository || !/^[\w.-]+\/[\w.-]+$/.test(train.repository)
-      || !/^[a-f0-9]{40}$/.test(train.commit)) return false
-    const route = 'repos/' + train.repository
-    const ref: unknown = JSON.parse(await github(['api', route + '/git/ref/heads/' + receipt.baseRef]))
+  private async mergeSubmissionCommitLanded(github: typeof hostGithub, repository: string, baseRef: string, commit: unknown): Promise<boolean> {
+    const isObjectId = (value: unknown): value is string => typeof value === 'string' && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(value)
+    if (!/^[\w.-]+\/[\w.-]+$/.test(repository) || !isObjectId(commit)) return false
+    const route = 'repos/' + repository
+    const ref: unknown = JSON.parse(await github(['api', route + '/git/ref/heads/' + baseRef]))
     const tip = field(field(ref, 'object'), 'sha')
-    if (typeof tip !== 'string' || !/^[a-f0-9]{40}$/.test(tip)) return false
-    if (tip === train.commit) return true
-    const comparison: unknown = JSON.parse(await github(['api', route + '/compare/' + train.commit + '...' + tip]))
-    return field(comparison, 'status') === 'ahead' && field(field(comparison, 'merge_base_commit'), 'sha') === train.commit
+    if (!isObjectId(tip)) return false
+    if (tip === commit) return true
+    const comparison: unknown = JSON.parse(await github(['api', route + '/compare/' + commit + '...' + tip]))
+    return field(comparison, 'status') === 'ahead' && field(field(comparison, 'merge_base_commit'), 'sha') === commit
   }
 
   private async prepareTaskMerge(project: Project, task: Task, reconcileOnly: boolean): Promise<void> {
@@ -4531,9 +4538,15 @@ export class Work extends Service {
         const matches = pr.number === Number(old.pr.split('/').pop()) && pr.head?.sha === old.head && pr.head?.ref === current.branch
           && typeof current.pushRepo === 'string' && pr.head?.repo?.full_name?.toLowerCase() === current.pushRepo.toLowerCase()
           && pr.base?.ref === old.submission.baseRef && pr.base?.repo?.full_name?.toLowerCase() === current.pushRepo.toLowerCase()
+        const { automatic, train } = old.submission
         let confirmed = matches && pr.state === 'closed' && pr.merged === true
-        if (confirmed && old.submission.train !== undefined) {
-          confirmed = await this.mergeTrainCommitLanded(github, current, old.submission)
+          && (automatic === undefined || (current.approvalBy === 'person' && automatic.approvalAt === current.mergeApproval?.at
+            && automatic.repository === current.pushRepo?.toLowerCase() && automatic.branch === current.branch))
+        if (confirmed && (train !== undefined || automatic !== undefined)) {
+          const repository = train?.repository ?? automatic?.repository
+          const commit = train !== undefined ? train.commit : pr.merge_commit_sha
+          confirmed = repository !== undefined && repository === current.pushRepo?.toLowerCase()
+            && await this.mergeSubmissionCommitLanded(github, repository, old.submission.baseRef, commit)
           if (this.gone() || updater?.applying || this.ctx.projects.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id
             || this.ctx.projects.task(task.id) !== current) return
         }
@@ -5485,8 +5498,9 @@ export class Work extends Service {
     } else if (pr?.state === 'CLOSED' && task.dispatchState === 'awaiting_merge') {
       const current = this.ctx.projects.currentBoardTask(task.projectId, task.id)
       if (current?.pr === url && current.dispatchState === 'awaiting_merge' && this.ctx.projects.owns(current)) {
-        if (current.mergeRequest?.submission?.train !== undefined && current.mergeRequest.submission.pr === url
-          && current.mergeRequest.state !== 'merged') return undefined
+        const receipt = current.mergeRequest?.submission
+        if ((receipt?.train !== undefined || receipt?.automatic !== undefined) && receipt.pr === url
+          && current.mergeRequest?.state !== 'merged') return undefined
         this.ctx.projects.record(task.id, { dispatchState: null, error: `Pull request #${pr.number} was closed without merging. Approve again to open a new one, or send it back.` })
       }
     }
