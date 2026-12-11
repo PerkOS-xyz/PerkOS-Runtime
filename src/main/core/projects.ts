@@ -64,6 +64,8 @@ import { RUNTIME_ACCESS_ACTION, runtimeAccess, runtimeAccessNotice } from '../..
 import { localRuntimeAccess, projectBuilders } from './runtime'
 import { builderCapacity } from './capacity'
 import { previewNewProjectFolder } from './project-folder-preview'
+import type { KnowledgeSourceSpan } from './knowledge/receipts'
+import type {} from './knowledge'
 import { outsideTaskStep } from './run-temp'
 
 import { FOLDER_WAIT_SUFFIX } from '../../shared/projects-across-nodes'
@@ -2486,12 +2488,13 @@ export class Projects extends Service {
     return { taskId, owner, summary }
   }
 
-  createReview(record: ReviewRecord): void {
+  createReview(record: ReviewRecord, rules?: { text: string; spans: KnowledgeSourceSpan[] }): void {
     if (this.ctx.oplog.has(projectScope(record.projectId), 'review', record.id)) return
     const task = this.task(record.taskId, record.projectId)
     if (task === undefined || !this.owns(task)) throw new Error('Only the task owner requests review.')
     const { state: _state, note: _note, reasons: _reasons, read: _read, scopeReason: _scopeReason, startedAt: _start, starts: _starts, finishedAt: _finish, ...request } = record
     this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { ...request, taskCode: task.code, attempt: task.attempt })
+    if (rules !== undefined) this.ctx.get('knowledge')?.recordRemoteReviewOffer(task, { ...record, attempt: task.attempt }, rules)
     this.event(task, 'review.queued', { reviewerNode: record.nodeId, tree: record.tree ?? null }, record.id, record.agentId)
   }
 
