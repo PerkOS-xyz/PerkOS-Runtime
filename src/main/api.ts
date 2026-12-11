@@ -442,7 +442,9 @@ function projectSettings(project: Project) {
   }
 }
 
-export const WORK_CALLS: ReadonlySet<string> = new Set(['work.next', 'work.handIn', 'work.release', 'sparky.chat', 'sparky.confirm'])
+export const WORK_CALLS: ReadonlySet<string> = new Set([
+  'work.next', 'work.handIn', 'work.release', 'work.handoffNext', 'work.handoffRespond', 'sparky.chat', 'sparky.confirm',
+])
 export const WORK_PERMISSION = 'Turn on May work on tasks for this device under Devices in Settings.'
 const workClaims = new WeakMap<WorkOrders, Map<string, string>>()
 
@@ -498,7 +500,23 @@ function sessionWork(ctx: Context, host: ApiHost): Record<string, Handler> {
     if (!finish(orders, taken.id, message)) throw new Error('Take a work order first.')
     claims.delete(taken.id)
   }
+  const handoffSession = () => {
+    const session = workDevice(host)
+    const projectId = host.workProjectId
+    if (host.mcp !== true || projectId === undefined) throw new Error('Use the Task worker invitation for this Desk project.')
+    return { session, projectId, handoffs: ctx.get('desks')?.handoffs }
+  }
   return {
+    'work.handoffNext': () => {
+      const { handoffs, projectId, session } = handoffSession()
+      return handoffs?.nextForSession(projectId, session) ?? null
+    },
+    'work.handoffRespond': (taskId, runId, requestId, followUpTaskId, decision) => {
+      const { handoffs, projectId, session } = handoffSession()
+      if (!handoffs || (decision !== 'acknowledged' && decision !== 'declined')) throw new Error('Choose a handoff response.')
+      return handoffs.respond(projectId, text(taskId, 'task'), session, text(runId, 'attempt'), text(requestId, 'handoff'),
+        text(followUpTaskId, 'follow-up task'), decision)
+    },
     'work.next': () => {
       const { deviceId, orders, bots, claims, taken } = available()
       const bot = taken ?? bots.find(each => {
