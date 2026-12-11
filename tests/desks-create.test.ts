@@ -42,7 +42,7 @@ import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import supportTriage from '../docs/desks/support-triage.json'
 import operationsRoutine from '../docs/desks/operations-routine.json'
 import { sharedData, testCheckout } from './shared-data'
-import { LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT, type DeskHandoff, type DeskHandoffRecipientReceipt, type LinkedDeskHandoffPreview } from '../src/shared/desk-handoff'
+import { LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT, type DeskHandoff, type DeskHandoffRecipientReceipt, type LinkedDeskHandoffPreview, type LinkedDeskOfferDecision, type LinkedDeskOfferDecisionReceipt } from '../src/shared/desk-handoff'
 import { projectScope } from '../src/main/core/board'
 import { Usage } from '../src/main/core/usage'
 
@@ -529,7 +529,7 @@ describe('the desks this computer has', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it.each([false, true])('holds a linked Desk proposal and withdraws its content when the link changes or it expires (%s)', async expiry => {
+  it.each(['revoked', 'expired', 'stale', 'accepted', 'declined'] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
     const owner = await core()
     const otherDir = catalogueFolder()
     const other = await core(otherDir)
@@ -538,6 +538,8 @@ describe('the desks this computer has', () => {
     const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
     const desktop = createApi(owner, { ...host, local: true })
     const paired = createApi(owner, { ...host, local: false, mcp: true, scope: 'coordinate' })
+    const receiverWindow = createApi(other, { ...host, local: true })
+    const receiverDevice = createApi(other, { ...host, local: false, mcp: true, scope: 'coordinate' })
     try {
       await remote.setReach('local')
       await remote.enable()
@@ -604,14 +606,43 @@ describe('the desks this computer has', () => {
       await expect(submit({ ...offer, brief: 'A different brief.' })).rejects.toThrow('different held proposal')
       expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toEqual([expect.objectContaining(offer)])
       const sent = calls.mock.calls.find(([, method]) => method === LINKED_DESK_HANDOFF_OFFER)![2]
+      const args = [project.id, task.id, receipt.id] as const
+      const decide = (decision: LinkedDeskOfferDecision = 'accepted') =>
+        receiverWindow.handlers['tasks.decideLinkedDeskOffer']!(...args, decision) as LinkedDeskOfferDecisionReceipt
+      const view = () => other.desks.handoffs!.view(project.id, task.id)
+      expect(() => receiverDevice.handlers['tasks.decideLinkedDeskOffer']!(...args, 'accepted')).toThrow()
+      expect(() => receiverWindow.handlers['tasks.decideLinkedDeskOffer']!(project.id, 'unrelated-task', receipt.id, 'accepted')).toThrow('on this task')
 
-      if (expiry) {
+      let decisionReceipt: LinkedDeskOfferDecisionReceipt | undefined
+      if (outcome === 'accepted' || outcome === 'declined') {
+        decisionReceipt = decide(outcome)
+        expect(decisionReceipt).toMatchObject({ id: receipt.id, runId: draft.runId, seatId: draft.toSeat, decision: outcome, decidedAt: expect.any(Number) })
+        expect(decide(outcome)).toEqual(decisionReceipt)
+        expect(() => decide(outcome === 'accepted' ? 'declined' : 'accepted')).toThrow('already has a decision')
+        expect(view().linkedDecisions).toEqual([decisionReceipt])
+        expect(view().linkedOffers).toBeUndefined()
+        expect(owner.desks.handoffs?.view(project.id, task.id).linkedDecisions).toBeUndefined()
+      }
+      if (outcome === 'expired') {
         const clock = vi.spyOn(Date, 'now').mockReturnValue(receipt.expiresAt)
-        try { expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toBeUndefined() }
+        try { expect(() => decide()).toThrow('expired or its authority changed') }
         finally { clock.mockRestore() }
       }
+      if (outcome === 'stale') {
+        owner.projects.recordBuild(task.id, { status: 'Review', attempt: { ...task.attempt!, runId: 'new-run', attemptId: task.id + ':2', runNumber: 2 } })
+        other.oplog.apply(scope, owner.oplog.since(scope, other.oplog.vector(scope)), owner.nodes.self().id)
+        expect(other.projects.task(task.id)?.attempt?.runId).toBe('new-run')
+        expect(() => decide()).toThrow('expired or its authority changed')
+        expect(view().linkedOffers).toBeUndefined()
+        expect(view().linkedDecisions).toBeUndefined()
+        expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')
+        expect(other.projects.board(project.id)).toHaveLength(1)
+        return
+      }
       remote.setLinkPermission(device.id, { ...limited, may: ['see state', 'assign tasks'] })
-      expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toBeUndefined()
+      if (outcome === 'revoked') expect(() => decide()).toThrow('expired or its authority changed')
+      if (decisionReceipt) expect(decide(decisionReceipt.decision)).toEqual(decisionReceipt)
+      expect(view().linkedOffers).toBeUndefined()
       expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')
       await vi.waitFor(async () => {
         await expect(owner.nodes.call(target.id, LINKED_DESK_HANDOFF_OFFER, sent, AT_THE_WINDOW)).rejects.toThrow('not allowed to send this Desk proposal')
@@ -629,6 +660,8 @@ describe('the desks this computer has', () => {
     } finally {
       desktop.dispose()
       paired.dispose()
+      receiverWindow.dispose()
+      receiverDevice.dispose()
       await owner.fiber.dispose()
       await remote.dispose()
       await other.fiber.dispose()

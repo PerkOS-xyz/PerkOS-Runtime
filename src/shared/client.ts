@@ -252,6 +252,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
         call('tasks.previewLinkedDeskHandoff', projectId, taskId, runId, nodeId, seatId, agentId),
       sendLinkedDeskOffer: (projectId, taskId, runId, nodeId, seatId, agentId, key, draft) =>
         call('tasks.sendLinkedDeskOffer', projectId, taskId, runId, nodeId, seatId, agentId, key, draft),
+      decideLinkedDeskOffer: (projectId, taskId, offerId, decision) => call('tasks.decideLinkedDeskOffer', projectId, taskId, offerId, decision),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
       commentOnReview: (id, text, revision, anchor) => call(COMMENT_ON_REVIEW, id, text, revision, ...(anchor === undefined ? [] : [anchor])),
       sendBackReview: (id, note, revision) => call('tasks.sendBackReview', id, note, revision),

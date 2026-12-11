@@ -262,6 +262,28 @@ it('verifies only the explicitly selected linked Desk seat in the current attemp
   expect(node.textContent).not.toContain('Seat and permissions verified')
 })
 
+it.each(['accepted', 'declined'])('records %s on a linked proposal without leaving its text visible', async decision => {
+  const task = { ...board[0], status: 'Review', ownerNode: 'linked', attempt: { runId: 'reservation-run', runNumber: 1 } }
+  const held = { id: 'held-id', seatId: 'bookings', expiresAt: Date.now() + 60_000, brief: 'Synthetic booking', acceptance: 'Find the duplicate.' }
+  const receipt = { id: held.id, runId: task.attempt.runId, seatId: held.seatId, decision, decidedAt: Date.now() }
+  const deskHandoffs = vi.fn(async () => ({ handoffs: [], senders: [], recipients: [], linkedOffers: [held] }))
+  const decideLinkedDeskOffer = vi.fn(async () => {
+    deskHandoffs.mockResolvedValue({ handoffs: [], senders: [], recipients: [], linkedDecisions: [receipt] })
+    return receipt
+  })
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { tasks: { deskHandoffs, decideLinkedDeskOffer } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  const label = decision === 'accepted' ? 'Accept proposal' : 'Decline proposal'
+  expect(node.textContent).toContain(held.brief)
+  await act(async () => [...node.querySelectorAll('button')].find(button => button.textContent === label).click())
+  expect(decideLinkedDeskOffer).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, held.id, decision)
+  expect(node.textContent).not.toContain(held.brief)
+  expect(node.textContent).toContain((decision === 'accepted' ? 'Accepted' : 'Declined') + ' linked proposal')
+})
+
 const mergePr = 'https://github.com/a/b/pull/1005'
 const approved = { ...board[0], status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', pr: mergePr }
 
