@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -13,7 +13,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Work, REVIEW_INSTRUCTIONS, reviewPrompt, promptContext } from '../src/main/core/work'
 import { Log } from '../src/main/core/log'
 import { Knowledge } from '../src/main/core/knowledge'
-import { fittedSources, type KnowledgeSourceSpan } from '../src/main/core/knowledge/receipts'
+import { fittedSources, readKnowledgeReceipts, writeKnowledgeReceipt, type KnowledgeSourceSpan } from '../src/main/core/knowledge/receipts'
 import { createApi } from '../src/main/api'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { sparkyOf } from '../src/shared/setup'
@@ -52,18 +52,22 @@ it('refuses an impossible request instead of silently cutting instructions or ov
   expect(() => buildContext([{ name: 'Request', priority: 1, required: true, text: 'x'.repeat(20000) }], 8192)).toThrow('larger window')
 })
 
-async function machine() {
-  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-context-'))
-  const ctx = new Context()
-  cleanup.push(async () => { await ctx.fiber.dispose(); rmSync(dataDir, { recursive: true, force: true }) })
+async function plugBoard(ctx: Context, dataDir: string) {
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir })
   await ctx.plugin(Bots, { dataDir })
   await ctx.plugin(Chats, { dataDir })
   await sharedData(ctx, dataDir)
   await ctx.plugin(Projects, { dataDir })
+}
+
+async function machine() {
+  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-context-'))
+  const ctx = new Context()
+  cleanup.push(async () => { await ctx.fiber.dispose(); rmSync(dataDir, { recursive: true, force: true }) })
+  await plugBoard(ctx, dataDir)
   await ctx.plugin(ProjectChat)
-  await ctx.plugin(Work, { dataDir })
+  await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
   await ctx.plugin(Log, { dataDir })
   const requests: RuntimeChatRequest[] = []
   const runtime: BotRuntime = {
@@ -105,7 +109,7 @@ it.each(['task', 'project', 'own', 'member'] as const)('retrieves body matches f
   expect(JSON.stringify(entries)).not.toContain('second reviewer')
 })
 
-it('shows only currently permitted sources from the current local build attempt', async () => {
+it('shows current and earlier builder sources after restart, rechecking privacy, removal and assignment', async () => {
   const { ctx, bot, project, requests, runtime, dataDir } = await machine()
   runtime.contextWindow = () => 131072
   await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
@@ -137,25 +141,81 @@ it('shows only currently permitted sources from the current local build attempt'
     const receiptDir = join(dataDir, 'knowledge-receipts')
     const paths = readdirSync(receiptDir)
     expect(paths).toHaveLength(1)
-    const receipt = readFileSync(join(receiptDir, paths[0]!), 'utf8')
+    const path = join(receiptDir, paths[0]!)
+    const receipt = readFileSync(path, 'utf8')
     for (const privateValue of ['Project procedure', 'Global procedure', 'Private marker', scope + '/', 'Quasar rollback restores', privateNote.id]) {
       expect(receipt).not.toContain(privateValue)
     }
+    const first = ctx.projects.task(task.id)!.attempt!
+    const nextNote = ctx.knowledge.write(scope, { title: 'New checklist', body: 'Quasar rollback also needs a seal.' })
     ctx.knowledge.setPrivacy({ kind: 'note', id: source.id }, 'private')
-    ctx.knowledge.write('global', { id: global.id, title: global.title, body: 'The procedure was revised.' })
-    expect(read()).toEqual({ attempt: 1, sources: [
+    ctx.knowledge.write('global', { id: global.id, title: global.title, body: 'Quasar rollback changes with the revised procedure.' })
+    ctx.work.sendBack(task.id, 'Recheck the Quasar rollback procedure.', 'person')
+    await expect.poll(() => {
+      const current = ctx.projects.task(task.id)
+      return [requests.length, current?.status, current?.attempt?.runNumber]
+    }).toEqual([2, 'Review', 2])
+    const current = ctx.projects.task(task.id)!.attempt!
+    const nextPrompt = requests[1]!.messages.at(-1)?.content
+    expect(nextPrompt).toContain('New checklist')
+    expect(nextPrompt).not.toContain('Project procedure')
+    expect(read()).toEqual({ attempt: 2, sources: [
+      { title: 'Build rule', kind: 'rule', state: 'available' },
+      { title: 'New checklist', kind: 'match', state: 'available' },
+      { title: 'Global procedure', kind: 'match', state: 'available' },
+    ], previous: [{ attempt: 1, runId: first.runId, sources: [
       { title: 'Build rule', kind: 'rule', state: 'available' },
       { kind: 'match', state: 'restricted' },
       { title: 'Global procedure', kind: 'match', state: 'changed' },
-    ] })
+    ] }] })
     ctx.knowledge.remove('global', global.id)
-    expect(read()).toMatchObject({ sources: [{ state: 'available' }, { state: 'restricted' }, { state: 'unavailable' }] })
-    ctx.projects.record(task.id, { attempt: { attemptId: `${task.id}:2`, runId: 'another-run', runNumber: 2, agentId: bot.id } })
-    expect(read()).toBeUndefined()
+    expect(read()).toMatchObject({ previous: [{ sources: [{ state: 'available' }, { state: 'restricted' }, { state: 'unavailable' }] }] })
+    await ctx.fiber.dispose()
+    const restarted = new Context()
+    try {
+      await plugBoard(restarted, dataDir)
+      await restarted.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+      const readRestarted = () => restarted.knowledge.dispatchSources(project.id, task.id)
+      expect(restarted.projects.task(task.id)?.attempt).toEqual(current)
+      expect(readRestarted()).toEqual({ attempt: 2, sources: [
+        { title: 'Build rule', kind: 'rule', state: 'available' },
+        { title: 'New checklist', kind: 'match', state: 'available' },
+        { kind: 'match', state: 'unavailable' },
+      ], previous: [{ attempt: 1, runId: first.runId, sources: [
+        { title: 'Build rule', kind: 'rule', state: 'available' },
+        { kind: 'match', state: 'restricted' },
+        { kind: 'match', state: 'unavailable' },
+      ] }] })
+      restarted.knowledge.setPrivacy({ kind: 'note', id: nextNote.id }, 'private')
+      expect(JSON.stringify(readRestarted())).not.toContain('New checklist')
+      restarted.projects.reassign(task.id, { ownerNode: 'other-node', ownerName: 'Other node' })
+      expect(readRestarted()).toBeUndefined()
+    } finally {
+      await restarted.fiber.dispose()
+    }
   } finally {
     local.dispose()
     paired.dispose()
   }
+})
+
+it('reads a legacy Knowledge receipt, keeps it through the next run and bounds the history', async () => {
+  const { ctx, bot, project, dataDir } = await machine()
+  const task = ctx.projects.createTask({ projectId: project.id, agentId: bot.id, name: 'Build' })
+  const forRun = (runNumber: number) => ({ ...task, attempt: { runNumber, runId: `run-${runNumber}`, attemptId: `attempt-${runNumber}`, agentId: bot.id } })
+  const sources = [{ scopeId: 'global', id: 'first-note', kind: 'excerpt', revision: 'a'.repeat(64) }] as const
+  writeKnowledgeReceipt(dataDir, forRun(1), 'local', [...sources])
+  const dir = join(dataDir, 'knowledge-receipts')
+  const path = join(dir, readdirSync(dir)[0]!)
+  const legacy = { runId: 'run-1', routeClass: 'local', sources: [...sources] }
+  writeFileSync(path, JSON.stringify(legacy))
+  expect(readKnowledgeReceipts(dataDir, forRun(1))).toEqual([legacy])
+  writeKnowledgeReceipt(dataDir, forRun(2), 'local', [...sources])
+  expect(readKnowledgeReceipts(dataDir, forRun(2))).toEqual([legacy, { ...legacy, runId: 'run-2', attempt: 2 }])
+  writeKnowledgeReceipt(dataDir, forRun(2), 'local', [{ ...sources[0], id: 'duplicate-note' }])
+  expect(readKnowledgeReceipts(dataDir, forRun(2)).at(-1)?.sources).toEqual(sources)
+  for (let attempt = 3; attempt <= 10; attempt++) writeKnowledgeReceipt(dataDir, forRun(attempt), 'local', [...sources])
+  expect(readKnowledgeReceipts(dataDir, forRun(10)).map(receipt => receipt.attempt)).toEqual([3, 4, 5, 6, 7, 8, 9, 10])
 })
 
 it('uses fitted span positions instead of guessing sources from headings in Markdown', async () => {

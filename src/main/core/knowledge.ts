@@ -35,7 +35,7 @@ import { explicitLabel, holdsBackSync, isPrivateProject, mergeKnowledgePrivacy, 
 import { discardOpenKnowledgeHistory } from './knowledge-sync'
 import type { KnowledgeSanitizer } from './knowledge-sanitize'
 import { excerptOf, fileTitle, formatNote, parseNote, withNoteId } from './knowledge/note'
-import { readKnowledgeReceipt, recordSource, sourceRevision, writeKnowledgeReceipt, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
+import { readKnowledgeReceipts, recordSource, sourceRevision, writeKnowledgeReceipt, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
 import type { KnowledgeEvidence } from '../../shared/knowledge-evidence'
 import type { SyncChange, SyncContent, SyncEntry } from './knowledge/sync'
 import { readJson, writeJson } from './store'
@@ -1884,7 +1884,8 @@ export class Knowledge extends Service {
   recordDispatchSources(task: Task, routeClass: RouteClass | undefined, sources: KnowledgeSource[]): void {
     try {
       const current = this.ctx.projects.task(task.id, task.projectId)
-      if (!current || !current.attempt || current.attempt.runId !== task.attempt?.runId || !this.ctx.projects.owns(current)) return
+      if (!current?.attempt || current.attempt.runId !== task.attempt?.runId) return
+      if (current.ownerNode === undefined || !this.ctx.projects.owns(current)) return
       writeKnowledgeReceipt(this.dataDir, current, routeClass, sources)
     } catch {
       this.ctx.get('log')?.write('warn', 'knowledge.receipt-unavailable', { projectId: task.projectId, taskId: task.id })
@@ -1893,26 +1894,34 @@ export class Knowledge extends Service {
 
   dispatchSources(projectId: string, taskId: string): KnowledgeEvidence | undefined {
     const task = this.ctx.projects.task(taskId, projectId)
-    if (!task || task.projectId !== projectId || !task.attempt || !this.ctx.projects.owns(task)) return
-    const receipt = readKnowledgeReceipt(this.dataDir, task)
-    if (!receipt?.sources.length) return
-    // A task build always reads Knowledge under the policy for a project folder.
-    const policy = this.privacyFilter(receipt.routeClass, this.ctx.projects.project(projectId)?.folder ?? '.')
+    const project = this.ctx.projects.project(projectId)
+    if (!project || !task || task.projectId !== projectId || !task.attempt || task.ownerNode === undefined || !this.ctx.projects.owns(task)) return
+    const { runId: currentRunId, runNumber } = task.attempt
+    const receipts = readKnowledgeReceipts(this.dataDir, task).reverse()
+    if (receipts.length === 0) return
     const scopes = new Map<string, KnowledgeNote[]>()
-    const sources = receipt.sources.map(({ scopeId, id, kind, revision }): KnowledgeEvidence['sources'][number] => {
-      const ref = { scopeId, id }
-      if ((scopeId !== GLOBAL_SCOPE && scopeId !== `project:${projectId}`) || !policy(ref)) return { kind, state: 'restricted' }
-      let notes = scopes.get(scopeId)
-      if (notes === undefined) {
-        notes = this.all(scopeId)
-        scopes.set(scopeId, notes)
-      }
-      const note = notes.find(each => each.id === id)
-      if (!note || !this.safe(note)) return { kind, state: 'unavailable' }
-      const state = sourceRevision(note) === revision ? 'available' : 'changed'
-      return policy.labelFor(ref) === 'open' ? { kind, state, title: note.title } : { kind, state: 'restricted' }
+    const history = receipts.map(({ runId, attempt, routeClass, sources }) => {
+      // Re-evaluate the policy for the route that actually received each source.
+      const policy = this.privacyFilter(routeClass, project.folder ?? '.')
+      const evidence = sources.map(({ scopeId, id, kind, revision }): KnowledgeEvidence['sources'][number] => {
+        const ref = { scopeId, id }
+        if ((scopeId !== GLOBAL_SCOPE && scopeId !== `project:${projectId}`) || !policy(ref) || policy.labelFor(ref) !== 'open') {
+          return { kind, state: 'restricted' }
+        }
+        let notes = scopes.get(scopeId)
+        if (notes === undefined) {
+          notes = this.all(scopeId)
+          scopes.set(scopeId, notes)
+        }
+        const note = notes.find(each => each.id === id)
+        if (!note || !this.safe(note)) return { kind, state: 'unavailable' }
+        return { kind, state: sourceRevision(note) === revision ? 'available' : 'changed', title: note.title }
+      })
+      return { runId, attempt, sources: evidence }
     })
-    return { attempt: task.attempt.runNumber, sources }
+    const current = history.find(receipt => receipt.runId === currentRunId)
+    const previous = history.filter(receipt => receipt !== current)
+    return { attempt: runNumber, sources: current?.sources ?? [], ...(previous.length ? { previous } : {}) }
   }
 
   /** The existing short list, excluding matched notes already supplied with text. */

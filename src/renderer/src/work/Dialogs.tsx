@@ -686,7 +686,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 </li>)}</ol>}
               </section>}
               {!onDevice && task?.attempt !== undefined && window.perkos.tasks.knowledgeEvidence !== undefined &&
-                <TaskKnowledgeEvidence key={task.attempt.runId} projectId={task.projectId} taskId={task.id} />}
+                <TaskKnowledgeEvidence key={JSON.stringify([task.attempt.runId, task.ownerNode])} projectId={task.projectId} taskId={task.id} />}
               <EditFields folded={task?.status === 'Done'}>
                 <div className="field">
                   <label htmlFor="task-name">Task</label>
