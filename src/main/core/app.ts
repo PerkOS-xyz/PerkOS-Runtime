@@ -35,6 +35,7 @@ import { SparkyDesk } from './sparky-desk'
 import { watchRequests } from './sparky-requests'
 import { Projects } from './projects'
 import { KernelExecution } from './kernel-execution'
+import { CloudBoardAccountCredentials } from './kernel-cloud-account-credentials'
 import { createCloudReservationGrantClient } from './kernel-cloud-grant'
 import { readCloudBoardEnrollment, readCloudReservationEnrollment, type CloudBoardEnrollmentLoader } from './kernel-cloud-profile'
 import { Work } from './work'
@@ -223,7 +224,9 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
     ctx.log.write('warn', 'kernel.cloud_enrollment_invalid')
     return undefined
   })
-  await ctx.plugin(KernelExecution, { dataDir: options.dataDir, cloudReservation, cloudBoard, loadCloudBoard })
+  const cloudCredentials = cloudBoard?.approval && loadCloudBoard
+    ? new CloudBoardAccountCredentials(ctx.account, ctx.secrets, loadCloudBoard) : undefined
+  await ctx.plugin(KernelExecution, { dataDir: options.dataDir, cloudReservation, cloudBoard, loadCloudBoard, cloudCredentials })
   // Work can begin reconciling queued reviews while the other services load.
   if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, {
     dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics, windowState: options.windowState,

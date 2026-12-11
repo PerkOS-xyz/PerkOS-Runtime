@@ -320,6 +320,7 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
   const handle = 'pcra_' + 'h'.repeat(43)
   const grantPrefix = '/kernel-execution/v1alpha1/grants/'
   const grantRequestId = 's'.repeat(43)
+  const grantTarget = 'sha256:' + 'e'.repeat(64)
   let wrongGrant = false
   let mode: 'ok' | 'redirect' | 'oversize' | 'secret-error' | 'wait' = 'ok'
   const tls = createHttpsServer({ cert, key: readFileSync(keyFile), minVersion: 'TLSv1.3' }, (request, response) => {
@@ -335,7 +336,8 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
       if (mode === 'secret-error') return response.end(JSON.stringify({ rejected: handle }))
       if (request.url?.startsWith(grantPrefix)) {
         const kind = request.url.endsWith('/start') && !wrongGrant ? 'start' : 'follow'
-        return response.end(JSON.stringify({ startRequestId: grantRequestId, token: 'pks_' + kind + '_' + 'T'.repeat(43), expiresAt: Date.now() + 10_000 }))
+        return response.end(JSON.stringify({ startRequestId: grantRequestId, targetDigest: grantTarget,
+          token: 'pks_' + kind + '_' + 'T'.repeat(43), expiresAt: Date.now() + 10_000 }))
       }
       return response.end(JSON.stringify(request.url?.endsWith('/start') ? { expiresAt } : { status: 'approved', handle, expiresAt }))
     })
@@ -422,7 +424,7 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
     await expect(service.cloudExecutionGrant('start', EVM, { ...approval, approvalId: 'broken/id' }, signal)).rejects.toThrow('could not issue')
     for (const action of ['start', 'follow'] as const) {
       await expect(service.cloudExecutionGrant(action, EVM, approval, signal)).resolves.toMatchObject({
-        startRequestId: grantRequestId, token: 'pks_' + action + '_' + 'T'.repeat(43), expiresAt: expect.any(Number),
+        startRequestId: grantRequestId, targetDigest: grantTarget, token: 'pks_' + action + '_' + 'T'.repeat(43), expiresAt: expect.any(Number),
       })
       const call = calls.at(-1)!
       expect({ url: call.url, method: call.method, protocol: call.protocol, body: call.body }).toEqual({
