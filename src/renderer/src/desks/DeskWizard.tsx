@@ -376,7 +376,8 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
                 <input type="checkbox" checked={addFirstTask} disabled={busy || requestId.current !== undefined} onChange={event => {
                   setAddFirstTask(event.currentTarget.checked)
                   if (!firstTask.prompt) setFirstTask(current => ({
-                    ...current, prompt: answerFor(desk, answersOf(desk, state, true), 'project.goal') ?? '',
+                    ...current, prompt: answerFor(desk, answersOf(desk, state, true), 'project.goal')
+                      ?? seed?.goal?.trim().slice(0, DESK_FIRST_TASK_LIMITS.prompt) ?? '',
                   }))
                 }} /> Add a first task
               </label>

@@ -21,6 +21,8 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Desks } from '../src/main/plugins/desks'
 import { sharedData } from './shared-data'
 
+const supportDesk = readDesk(JSON.parse(readFileSync(join(__dirname, '../docs/desks/support-triage.json'), 'utf8')))
+
 const bundledDesks = JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/public-snapshot.json'), 'utf8')).desks.map(readDesk)
 const desk = bundledDesks.find(desk => desk.id === 'development')
 const runtime = (id, more = {}) => ({ id, label: id === 'claude-code' ? 'Claude Code' : id === 'codex' ? 'Codex' : 'Ollama', where: 'On this computer', local: true, state: 'ready', detail: 'Ready.', models: ['m1', 'm2'], defaultModel: 'm1', actions: [], ...more })
@@ -486,6 +488,32 @@ describe('the wizard in the window', () => {
       },
     }))
     expect(staged).toHaveBeenCalledOnce()
+  })
+
+  it('brings a Support objective from Sparky into the first-task review', async () => {
+    const prepare = vi.fn(async () => {})
+    const goal = 'Triage a synthetic report about a blank panel.'
+    window.perkos.home = { stageDeskConfirmation: prepare }
+    window.perkos.desks.get = async () => supportDesk
+    window.perkos.desks.pickFolder = async () => ({ folder: '/tmp/support', repo: false, changed: 0, checks: [] })
+    await act(async () => {
+      root.render(<DeskWizard deskId="support-triage" org={{ id: 'o1', name: 'Cafe' }} bots={[sparky]}
+        runtimes={runtimes} seed={{ name: 'Synthetic support Desk', goal }}
+        onCreated={() => {}} onStageConfirmation={() => {}} onClose={() => {}} />)
+    })
+    await click('Choose folder')
+    await click('Next')
+    await click('Next')
+    await read()
+    await act(async () => { container.querySelector('[aria-label="First task"] input[type="checkbox"]').click() })
+    expect(container.querySelector('#desk-first-task-objective').value).toBe(goal)
+    await type('#desk-first-task-name', 'Review the test report')
+    await type('#desk-first-task-acceptance', 'Record diagnosis and next action.')
+    await click('Review with Sparky')
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      deskId: 'support-triage', firstTask: expect.objectContaining({ prompt: goal }),
+    }))
+    expect(create).not.toHaveBeenCalled()
   })
 
   it('shows a reviewer the desk proposes instructions for, and sends only what is shown', async () => {

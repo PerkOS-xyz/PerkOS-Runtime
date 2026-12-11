@@ -564,7 +564,7 @@ function CreateProjectProposal({ action, at, intro, bots, runtimes, org, confirm
     }
   }
   const rows = [
-    { label: `Desk: ${deskName || 'Missing'}`, details: [] },
+    { label: `Desk: ${deskName || 'Missing'}`, details: desk === undefined ? [] : [desk.description] },
     { label: `Business: ${org?.name ?? 'Missing'}`, details: [] },
     { label: `Project: ${seed.name ?? 'Missing'}`, details: [] },
     { label: `Goal: ${seed.goal ?? 'Missing'}`, details: [] },
