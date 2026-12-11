@@ -389,7 +389,7 @@ function personApprovalField(entity: string, field: string, json: string): boole
   return (entity === 'task' && ((field === 'approvalBy' && json === '"person"')
     || (field === 'reviewNotice' && json === JSON.stringify(PERSON_APPROVED))))
     || (entity === 'merge-request' && ((field === 'sensitiveApprovals' && json !== '[]' && json !== 'null')
-      || (field === 'resumeManualMerge' && json === 'true')))
+      || (field === 'resumeManualMerge' && json === 'true') || field === 'submission'))
 }
 
 /**
@@ -1043,6 +1043,10 @@ export class OpLog {
       return 'refused'
     }
     if (!atWindow && personApprovalField(entity, field, json)) return 'refused'
+    if (entity === 'merge-request' && field === 'submission') {
+      const merger = this.current(scope, 'project', scope.slice('project:'.length), 'merger')
+      return merger && (JSON.parse(merger.value) as { nodeId?: string } | null)?.nodeId === node ? 'allowed' : 'refused'
+    }
     const approvesMerge = entity === 'task' && field === 'mergeApproval' && json !== 'null'
     if (approvesMerge && !atWindow) {
       const approval = this.current(scope, entity, entityId, 'approvalBy')

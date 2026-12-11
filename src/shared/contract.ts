@@ -714,6 +714,17 @@ export type TaskCompletion =
   | { kind: 'branch-in-main'; branch: string; head: string }
   | { kind: 'closed-without-merge' }
 
+/** The selected merger recorded the exact individual request before sending it to the provider. */
+export interface MergeSubmission {
+  receiptId: string
+  requestId: string
+  pr: string
+  head: string
+  baseRef: string
+  actor: string
+  at: number
+}
+
 export interface Task {
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
@@ -821,7 +832,7 @@ export interface Task {
   mergeTurnOverruns?: MergeTurnOverruns
   mergeGroup?: MergeGroup
   mergeTrain?: { computer: string; position: number; size: number; state: 'checking' | 'passed' | 'failed' | 'unavailable'; expiresAt: number }
-  mergeRequest?: { sensitiveApprovals?: string[]; mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; retryAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
+  mergeRequest?: { submission?: MergeSubmission; sensitiveApprovals?: string[]; mergeTurnOverruns?: MergeTurnOverruns; id: string; head: string; pr: string; summary: string; state: string; reason: string; mergeCheckOutput?: string; mergeCheckReuse?: string; checksPassed?: number; mergedBy?: string; mergedAt?: number; mergeAttemptRecorded?: boolean; tries?: number; blockedAt?: number; retryAt?: number; checksWithout?: Task['checksWithout']; resumeManualMerge?: boolean }
   reviews?: TaskReview[]
   /** Merge checks that also failed on the default branch. */
   checksWithout?: { key: string; base: string; checks: string[]; firstError: string; at: number; since?: number }
