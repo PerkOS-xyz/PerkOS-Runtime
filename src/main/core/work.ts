@@ -9231,6 +9231,7 @@ export class Work extends Service {
         const captures = await runShots(worktree, this.dataDir, captureRun, run.controller.signal, checkJournal(log, fields, { phase: 'proof' }),
           retry => log?.write('info', 'capture.retried', { ...fields, data: { ...retry, attemptId: captureRun.attemptId } }))
         const captureTree = tree !== undefined && captures.some(line => line.image !== undefined)
+          // Silent: an unavailable worktree cannot attest to the check tree.
           && await reviewedTree(worktree).catch(() => undefined) === tree ? tree : undefined
         return [...(stable ? proof.map(check => ({ ...check, tree })) : proof),
           ...captures.map(line => captureTree !== undefined && line.image !== undefined ? { ...line, tree: captureTree } : line)]

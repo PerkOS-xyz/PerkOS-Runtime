@@ -2158,7 +2158,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
           return { task, attempt: task.attempt, from }
         }
         const before = lookup()
-        const label = await verifiedReviewArtifact(ctx, before.task, artifact).catch(() => undefined)
+        // Silent: unreadable or changed artifacts cannot be linked as evidence.
+      const label = await verifiedReviewArtifact(ctx, before.task, artifact).catch(() => undefined)
         const { task, attempt, from } = lookup()
         if (!label || task.worktree !== before.task.worktree
           || !isDeepStrictEqual(artifactProof(task, artifact), artifactProof(before.task, artifact))) {
