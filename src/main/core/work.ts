@@ -7375,7 +7375,7 @@ export class Work extends Service {
    * @param conflictFiles - files left for the builder by repair of a person-approved merge card.
    */
   sendBack(taskId: string, note: string, by: FeedbackBy = 'sparky', from: StartInitiator = { kind: by }, conflictFiles?: string[],
-    delivery?: { requestId: string; noteId: string }): void {
+    delivery?: { requestId?: string; noteId?: string; reviewRevision?: string }): void {
     if (this.freshChecks.has(taskId)) throw new Error('Wait for the fresh checks to finish.')
     if (this.editingTask(taskId)) throw new Error('Finish editing before sending this task back.')
     const trimmed = note.trim()
@@ -7401,6 +7401,7 @@ export class Work extends Service {
     const sendBackNote = by === 'person' ? {
       id: delivery?.noteId ?? randomUUID(), text: trimmed.slice(0, 4000), author: initiatorText(from),
       at: Date.now(), state: 'recorded' as const, kind: 'send-back' as const,
+      ...(delivery?.reviewRevision === undefined ? {} : { reviewRevision: delivery.reviewRevision }),
     } : undefined
     const patch: WorkRecord = { journalDecision: 'sent-back', mergeAgain: null, dispatchState: null, approvedHead: null, approvalBy: null, mergeApproval: null,
       ...(from.projectOnlyKnowledge ? { projectOnlyKnowledge: true } : {}),
@@ -7419,7 +7420,9 @@ export class Work extends Service {
     }
     if (!workflow || previous.status !== 'Review') this.ctx.get('log')?.write('info', 'task.sent_back', {
       taskId, taskCode: task.code, projectId: task.projectId, by: from,
-      data: { note: trimmed.slice(0, 300), ...(delivery === undefined ? {} : { requestId: delivery.requestId }) },
+      data: { note: trimmed.slice(0, 300),
+        ...(delivery?.requestId === undefined ? {} : { requestId: delivery.requestId }),
+        ...(delivery?.reviewRevision === undefined ? {} : { reviewRevision: delivery.reviewRevision }) },
     })
     if (borrowedReview) return
     const agent = this.ctx.bots.get(task.agentId ?? '')

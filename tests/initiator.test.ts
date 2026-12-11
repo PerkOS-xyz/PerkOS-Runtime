@@ -17,6 +17,8 @@ import { Log } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { RemoteAccess } from '../src/main/remote'
+import { linkGrants } from '../src/main/link-permission'
+import { reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { reviewSource, Work } from '../src/main/core/work'
@@ -593,6 +595,44 @@ it('forwards a coordinator send-back for a linked task waiting to merge without 
       by: actor, data: { decision: 'sent-back', waitedMs: expect.any(Number), by: actor },
     })])
     expect(await steps(task)).toContain(`task.sent_back ${actor}`)
+    await inReview(task)
+  } finally {
+    forward.mockRestore()
+    list.mockRestore()
+    self.mockRestore()
+  }
+})
+
+it('changes only the reviewed delivery on its owner even if the laptop still shows an older one', async () => {
+  const owner = ctx.nodes.self()
+  const source = { id: 'node-studio', name: 'Laptop' }
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: cook.id })
+  const seen = ctx.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewTree: 'first' })
+  const revision = reviewDeliveryRevision(seen)
+  const self = vi.spyOn(ctx.nodes, 'self').mockReturnValue(source)
+  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...owner, state: 'online', url: 'http://studio.test', linkedAt: 0, queued: [] }])
+  const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args, asking) => {
+    expect(nodeId).toBe(owner.id)
+    self.mockReturnValue(owner)
+    ctx.projects.record(task.id, { result: 'Second delivery', reviewTree: 'second' })
+    return call({ ...studio, asking }, method, ...args)
+  })
+  linkGrants.set(ctx.root, () => ({
+    agents: 'all', projects: 'all', may: ['see state', 'approve and merge'], givenAt: 0, givenBy: owner.id, completed: 0,
+  }))
+  try {
+    await expect(call(windowHost, SEND_BACK_REVIEW, task.id, 'Add prices.', revision)).rejects.toThrow('This delivery changed')
+    expect(forward).toHaveBeenCalledWith(owner.id, SEND_BACK_REVIEW, [task.id, 'Add prices.', revision], expect.anything())
+    const current = ctx.projects.task(task.id)!
+    expect(current).toMatchObject({ status: 'Review', reviewTree: 'second' })
+    expect(current.notes).toBeUndefined()
+    const exact = reviewDeliveryRevision(current)
+    await call({ ...studio, asking: { for: { kind: 'person' } } }, SEND_BACK_REVIEW, task.id, 'Add prices.', exact)
+    expect(ctx.projects.task(task.id)?.notes).toEqual([expect.objectContaining({ text: 'Add prices.', reviewRevision: exact })])
+    await expect(call(windowHost, SEND_BACK_REVIEW, task.id, 'Add prices.', exact)).rejects.toThrow('This delivery changed')
+    expect(ctx.projects.task(task.id)?.notes).toHaveLength(1)
     await inReview(task)
   } finally {
     forward.mockRestore()

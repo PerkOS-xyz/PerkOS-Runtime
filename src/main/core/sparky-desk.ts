@@ -136,6 +136,7 @@ function taskActionBrief(home: boolean): string {
   const project = home ? '"project":"project-id",' : ''
   return [
     'When asked to send a Review task back to its builder, propose {' + project + '"kind":"send-back","task":"TASK-2","note":"the person’s feedback"}. Keep the person’s note. Ask what the builder should change if the note is missing.',
+    'The confirmation shows which delivery will be sent back. A past delivery cannot be returned from the current review.',
     'Include the send-back even when you also propose an update. Say it will be sent back only if you propose that action. Automatic send-backs apply to stopped-task fixes.',
     'To release a task waiting for its first build, propose {' + project + '"kind":"update","task":"TASK-2","router":true} with no other changes in that action. This requires task routing to be on.',
   ].join('\n')

@@ -1,6 +1,7 @@
 import { taskScope } from './task-scope'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Bot, BuildWait, Project, RosterNode, Routine, RoutineDraft, Task, TaskDraft, WorkState } from '../../shared/contract'
+import { reviewDeliveryLabel, reviewDeliveryRevision } from '../../shared/review'
 import type { Initiator } from '../../shared/initiator'
 import { canFinishReplacedReview, copyNames, FINISH_REVIEW, parseHomeProposal, parseProposal, routineSchedule, type ProposalOutcome, type ReplacementReviewDecision, type ProposedAction as SharedAction } from '../../shared/sparky-proposal'
 import { REVIEW_LIMIT } from '../../shared/review-limit'
@@ -126,7 +127,8 @@ type WindowCall =
   | ['routines.remove', string, string]
   | ['tasks.update', string, Patch, string]
   | ['tasks.start' | 'tasks.stop' | 'tasks.reviewAgain', string]
-  | ['tasks.note' | 'tasks.sendBack', string, string]
+  | ['tasks.note', string, string]
+  | ['tasks.sendBack', string, string, string?]
   | ['projects.closeCycle', string, string]
   | ['projects.update', string, { goal: string } | { theme: Project['theme'] | null }]
   | SettingCall
@@ -768,11 +770,21 @@ export function checkActions(
         }
         case 'note':
           return { label: 'Send a note to ' + label, details: [action.note], taskId: task!.id, call: ['tasks.note', task!.id, action.note] }
-        case 'send-back':
+        case 'send-back': {
           if (task!.status !== 'Review' && (task!.status === 'Done' || task!.dispatchState !== 'failed')) {
             throw new Error(label + ' is not in Review or stopped after a build failure.')
           }
-          return { label: 'Send back ' + label, details: [action.note], taskId: task!.id, call: ['tasks.sendBack', task!.id, action.note] }
+          const details = [action.note]
+          const call: Extract<WindowCall, ['tasks.sendBack', ...unknown[]]> = ['tasks.sendBack', task!.id, action.note]
+          if (task!.status === 'Review') {
+            const current = tasks.find(each => each.id === (created.get(task!.id) ?? task!.id))
+            if (current === undefined) throw new Error(label + ' no longer has a review delivery.')
+            const delivery = reviewDeliveryLabel(current)
+            if (delivery !== undefined) details.push(delivery + (current.ownerName ? ' on ' + current.ownerName : ''))
+            call.push(reviewDeliveryRevision(current))
+          }
+          return { label: 'Send back ' + label, details, taskId: task!.id, call }
+        }
       }
     } catch (error) {
       throw new Error('Action ' + (index + 1) + ': ' + errorText(error))
@@ -818,8 +830,8 @@ function resolveCall(call: WindowCall, created: ReadonlyMap<string, string>): Wi
     case 'tasks.start':
     case 'tasks.stop':
     case 'tasks.reviewAgain': return [call[0], id(call[1])]
-    case 'tasks.note':
-    case 'tasks.sendBack': return [call[0], id(call[1]), call[2]]
+    case 'tasks.note': return [call[0], id(call[1]), call[2]]
+    case 'tasks.sendBack': return call[3] === undefined ? [call[0], id(call[1]), call[2]] : [call[0], id(call[1]), call[2], call[3]]
     default: return call
   }
 }

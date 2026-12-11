@@ -9,6 +9,7 @@ import { MAIN_TEST_CALL } from './core/main-test-call'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW } from '../shared/sparky-proposal'
 import { TASK_RUN_EVIDENCE } from './core/task-run-evidence'
+import { SEND_BACK_REVIEW } from '../shared/review'
 
 const [see, assign, talk, approve, agents, settings] = LINK_ACTIONS
 const groups: ReadonlyArray<readonly [LinkAction, string]> = [
@@ -16,7 +17,7 @@ const groups: ReadonlyArray<readonly [LinkAction, string]> = [
     coordination.done coordination.act router.handover plans.draft plans.update plans.discard`],
   [talk, `tasks.note chats.send chats.stop chats.clear projects.chat.send projects.chat.stop projects.chat.clear
     projects.sparky.send projects.sparky.stop projects.sparky.clear home.send nodes.send nodes.cancel`],
-  [approve, 'tasks.reviewAgain tasks.sendBack projects.setMergeAfterApproval projects.setMerger'],
+  [approve, `tasks.reviewAgain tasks.sendBack ${SEND_BACK_REVIEW} projects.setMergeAfterApproval projects.setMerger`],
   [agents, 'bots.create bots.update bots.remove bots.copy bots.checkAccess'],
   [settings, `tasks.writeFile tasks.finishEditing chats.setAccess chats.pickFolder chats.setFolderPath chats.clearFolder
     desks.create desks.pickFolder desks.look orgs.create orgs.rename reports.setDailyHour notices.setPrefs notices.test
@@ -460,7 +461,7 @@ function filterLocalResult(ctx: Context, method: string, result: unknown): unkno
 
 const TASK_CALLS = new Set([
   'tasks.remove', 'tasks.start', 'tasks.stop', 'tasks.note', 'tasks.moveWaitingBuild', 'tasks.resolve',
-  'tasks.reviewAgain', 'tasks.sendBack', 'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision',
+  'tasks.reviewAgain', 'tasks.sendBack', SEND_BACK_REVIEW, 'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision',
   'tasks.writeFile', 'tasks.finishEditing', 'tasks.folder', 'tasks.file', 'tasks.media', 'tasks.diff', 'tasks.reviewEvidence',
   'proof.image', TASK_RUN_EVIDENCE, 'router.handover', FINISH_LINKED_REPLACEMENT,
 ])

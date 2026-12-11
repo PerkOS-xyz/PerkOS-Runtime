@@ -216,6 +216,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       runFreshChecks: id => call('tasks.runFreshChecks', id),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
       sendBack: (id, note) => call('tasks.sendBack', id, note),
+      sendBackReview: (id, note, revision) => call('tasks.sendBackReview', id, note, revision),
       reviewAgain: id => call('tasks.reviewAgain', id),
       resolve: (id, conflictId, choice) => call('tasks.resolve', id, conflictId, choice),
     },
