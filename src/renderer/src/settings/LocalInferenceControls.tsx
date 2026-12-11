@@ -1,11 +1,11 @@
 import { useEffect, useState } from 'react'
-import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation, type LocalInferenceReceiptExport } from '../../../shared/contract'
+import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation, type LocalInferenceReceiptExport, type LocalInferenceReservationUsage } from '../../../shared/contract'
 
 export function LocalInferenceControls({ model }: { model?: string }) {
   const api = window.runtimeInference
   const [connection, setConnection] = useState<LocalInferenceConnection | null>(null)
   const [reservation, setReservation] = useState<LocalInferenceReservation | null>(null)
-  const [receipt, setReceipt] = useState<LocalInferenceReceiptExport | null>(null)
+  const [observed, setObserved] = useState<LocalInferenceReceiptExport | LocalInferenceReservationUsage | null>(null)
   const [reservedKey, setReservedKey] = useState<{ id: string; key: string }>()
   const [protocol, setProtocol] = useState<LocalInferenceProtocol>('chat')
   const [busy, setBusy] = useState(false)
@@ -16,7 +16,9 @@ export function LocalInferenceControls({ model }: { model?: string }) {
     let present = true
     void api?.status().then(value => { if (present) setConnection(value) }, () => {})
     void api?.reservation().then(value => { if (present) setReservation(value) }, () => {})
-    void api?.reservationUsage().then(value => { if (present) setReceipt(value) }, () => {})
+    if (typeof api?.reservationUsage === 'function') {
+      void api.reservationUsage().then(value => { if (present) setObserved(value) }, () => {})
+    }
     return () => { present = false }
   }, [api])
 
@@ -30,8 +32,13 @@ export function LocalInferenceControls({ model }: { model?: string }) {
   }, [reservation])
 
   if (api === undefined) return null
-  const usage = receipt?.receipt.usage
-  const unresolved = receipt?.receipt.pendingRequests ?? 0
+  const canReadUsage = typeof api.reservationUsage === 'function'
+  const refreshUsage = async () => {
+    if (canReadUsage) setObserved(await api.reservationUsage())
+  }
+  const receipt = observed !== null && 'receipt' in observed ? observed : undefined
+  const usage = observed && ('receipt' in observed ? observed.receipt.usage : observed)
+  const unresolved = receipt?.receipt.pendingRequests ?? (usage === null ? 0 : usage.admitted - usage.completed - usage.failed - usage.cancelled)
   const base = connection === null ? '' : connection.origin + (protocol === 'messages' ? '' : '/v1')
   const run = async (operation: () => Promise<string>) => {
     setBusy(true)
@@ -75,7 +82,7 @@ export function LocalInferenceControls({ model }: { model?: string }) {
             setConnection(null)
             setReservation(null)
             setReservedKey(undefined)
-            setReceipt(await api.reservationUsage())
+            await refreshUsage().catch(() => {})
             return 'Local API stopped.'
           })}>Stop API</button>
           <details>
@@ -85,7 +92,7 @@ export function LocalInferenceControls({ model }: { model?: string }) {
               const { key, origin: _origin, ...current } = await api.reserve()
               setReservation(current)
               setReservedKey({ id: current.id, key })
-              setReceipt(await api.reservationUsage())
+              await refreshUsage().catch(() => {})
               return 'Reservation created.'
             })}>Reserve local capacity</button> : <>
               <p>Model <code>{reservation.model}</code> · Ends at {new Date(reservation.expiresAt).toLocaleTimeString()} · {reservation.requestsLeft} requests left at last check</p>
@@ -102,20 +109,20 @@ export function LocalInferenceControls({ model }: { model?: string }) {
                 const current = await api.reservation()
                 setReservation(current)
                 if (current?.id !== reservedKey?.id) setReservedKey(undefined)
-                setReceipt(await api.reservationUsage())
+                await refreshUsage().catch(() => {})
                 return revoked ? 'Reservation revoked.' : 'That reservation has ended.'
               })}>Revoke reservation</button>
             </>}
           </details>
         </>}
-        <details>
+        {canReadUsage && <details>
           <summary>Last reservation usage</summary>
           <p className="hint">Runtime keeps the last reservation's observed usage on this computer.</p>
           <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () => {
-            setReceipt(await api.reservationUsage())
+            await refreshUsage()
             return 'Usage refreshed.'
           })}>Refresh reservation usage</button>
-          {receipt && <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () =>
+          {receipt && typeof api.exportReservationUsage === 'function' && <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () =>
             await api.exportReservationUsage(receipt.sha256) ? 'Reservation receipt exported.' : 'Export canceled.',
           )}>Export receipt</button>}
           {usage && <dl>
@@ -135,7 +142,7 @@ export function LocalInferenceControls({ model }: { model?: string }) {
             </>}
             {receipt && <><dt>SHA-256</dt><dd><code>{receipt.sha256}</code></dd></>}
           </dl>}
-        </details>
+        </details>}
         {feedback && <p className={failed ? 'error-line' : 'hint'} role={failed ? 'alert' : 'status'}>{feedback}</p>}
       </div>
       {connection === null && <button type="button" className="ghost" disabled={busy || model === undefined} onClick={() => void run(async () => {
