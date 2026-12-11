@@ -135,7 +135,12 @@ it('uses typed live calls to request, inspect and release the reservation over t
     method: 'POST', headers: auth,
     body: JSON.stringify({ model, messages: [{ role: 'user', content: 'Ready?' }], max_tokens: 10 }),
   })
-  const granted = await holderNodes.requestLinkedInference(providerId, binding)
+  const identity = holderNodes.linkedInferenceIdentity(providerId)!
+  expect(identity).toMatch(/^[a-zA-Z0-9_-]{43}$/)
+  await expect(holderNodes.requestLinkedInference(providerId, binding, 'replaced-key')).rejects.toThrow()
+  expect(consent).not.toHaveBeenCalled()
+  const granted = await holderNodes.requestLinkedInference(providerId, binding, identity)
+  await expect(holderNodes.linkedInferenceActive(providerId, granted.id, binding, identity)).resolves.toBe(true)
   expect(granted).toEqual({ id: expect.any(String), model, expiresAt: expect.any(Number), requestsLeft: limits.requests })
   expect(consent).toHaveBeenCalledOnce()
   await expect(holderNodes.linkedInferenceModels(providerId, granted.id, binding)).resolves.toEqual({
@@ -150,6 +155,7 @@ it('uses typed live calls to request, inspect and release the reservation over t
   await expect(holderNodes.releaseLinkedInference(providerId, granted.id, binding)).resolves.toBe(true)
   expect(slot.signal.aborted).toBe(true)
   await expect(holderNodes.releaseLinkedInference(providerId, granted.id, binding)).resolves.toBe(true)
+  await expect(holderNodes.linkedInferenceActive(providerId, granted.id, binding, identity)).resolves.toBe(false)
   const result = await localChat()
   expect(result.status).toBe(200)
   expect((await result.json()).choices[0].message.content).toBe('Ready')

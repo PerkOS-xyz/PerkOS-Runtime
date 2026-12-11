@@ -27,7 +27,7 @@ import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNK
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/board-events'
 import { serveSupport, supportApiPath, supportMcpPath } from './support-http'
 import { accountSupportCalls } from '../shared/support'
-import { LINKED_INFERENCE_CANCEL, LINKED_INFERENCE_MODELS, LINKED_INFERENCE_PULL, LINKED_INFERENCE_RELEASE, LINKED_INFERENCE_REQUEST,
+import { LINKED_INFERENCE_ACTIVE, LINKED_INFERENCE_CANCEL, LINKED_INFERENCE_MODELS, LINKED_INFERENCE_PULL, LINKED_INFERENCE_RELEASE, LINKED_INFERENCE_REQUEST,
   LINKED_INFERENCE_START, linkedInferenceMethod, readLinkedInferenceBinding, type LinkedInferenceBinding, type LinkedInferenceMethod,
   type LinkedInferenceOffer, type LinkedInferencePeer } from '../shared/linked-inference'
 import { LinkedInferenceTurn } from './linked-inference-turn'
@@ -888,13 +888,14 @@ export class RemoteAccess {
     if (method !== LINKED_INFERENCE_REQUEST) {
       if (!isLinkedRequestId(args[0])) throw new LinkedInferenceRefused('The inference reservation is unavailable.')
       const hold = this.linkedInferenceHold
-      if (method === LINKED_INFERENCE_RELEASE && hold?.id !== args[0]) return true
+      if (hold?.id !== args[0] && (method === LINKED_INFERENCE_RELEASE || method === LINKED_INFERENCE_ACTIVE)) return method === LINKED_INFERENCE_RELEASE
       if (hold?.id !== args[0] || hold.connection !== connection || !isDeepStrictEqual(hold.binding, binding)) {
         if (method === LINKED_INFERENCE_RELEASE) return false
         throw new LinkedInferenceRefused('The inference reservation is unavailable.')
       }
       this.requireLinkedInferenceHold(hold)
       if (method === LINKED_INFERENCE_RELEASE) return this.releaseLinkedInference(hold)
+      if (method === LINKED_INFERENCE_ACTIVE) return true
       if (chatCall) return this.linkedInferenceChat(method, hold, args[2], args[3])
       const models = provider.source.linkedModels(hold.id)
       if (models !== undefined) return models

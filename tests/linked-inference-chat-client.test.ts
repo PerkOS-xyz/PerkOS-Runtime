@@ -11,7 +11,7 @@ const node = 'provider'
 const headers = { status: 200, contentType: 'text/event-stream' }
 
 function client(respond: (method: string) => unknown) {
-  const rpc = vi.fn(async (_node: string, method: string, _args: unknown[]) => respond(method))
+  const rpc = vi.fn(async (_node: string, method: string, _args: unknown[], _identity?: string) => respond(method))
   const nodes = Object.create(Nodes.prototype) as Nodes
   Object.defineProperty(nodes, 'liveInference', { value: rpc })
   const open = (signal = new AbortController().signal, body = request) => nodes.linkedInferenceChat(node, grant, binding, body, signal)
@@ -25,7 +25,7 @@ it('starts once and pulls one bounded chunk only as the consumer reads', async (
   expect(response.status).toBe(200)
   expect(response.headers.get('Content-Type')).toBe('text/event-stream')
   const [opening] = rpc.mock.calls
-  expect(opening).toEqual([node, LINKED_INFERENCE_START, [grant, binding, expect.stringMatching(/^[a-f0-9-]{36}$/), request]])
+  expect(opening).toEqual([node, LINKED_INFERENCE_START, [grant, binding, expect.stringMatching(/^[a-f0-9-]{36}$/), request], undefined])
   const turn = opening![2][2]
   const reader = response.body!.getReader()
   await Promise.resolve()
@@ -35,7 +35,7 @@ it('starts once and pulls one bounded chunk only as the consumer reads', async (
   expect(rpc.mock.calls).toHaveLength(2)
   await expect(reader.read()).resolves.toEqual({ done: false, value: Buffer.from('d') })
   await expect(reader.read()).resolves.toMatchObject({ done: true })
-  expect(rpc.mock.calls.slice(1)).toEqual(Array(3).fill([node, LINKED_INFERENCE_PULL, [grant, binding, turn]]))
+  expect(rpc.mock.calls.slice(1)).toEqual(Array(3).fill([node, LINKED_INFERENCE_PULL, [grant, binding, turn], undefined]))
 })
 
 it('refuses a cancelled or oversized request before sending Start', async () => {
