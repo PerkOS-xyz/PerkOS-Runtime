@@ -61,7 +61,8 @@ export function TaskHandoffs({ task }: { task: Task }) {
 
   const linkedRecipients = view?.linkedRecipients ?? []
   const held = view?.linkedOffers?.filter(record => record.expiresAt > Date.now()) ?? []
-  if (view === undefined || view.handoffs.length === 0 && linkedRecipients.length === 0 && held.length === 0
+  const linkedDecisions = view?.linkedDecisions ?? []
+  if (view === undefined || view.handoffs.length === 0 && linkedRecipients.length === 0 && held.length === 0 && linkedDecisions.length === 0
     && (view.senders.length === 0 || view.recipients.length === 0)) return null
   const fromSeat = view.senders.find(seat => seat.id === sender)?.id ?? view.senders[0]?.id ?? ''
   const toSeat = view.recipients.find(seat => seat.id === recipient)?.id ?? ''
@@ -103,7 +104,18 @@ export function TaskHandoffs({ task }: { task: Task }) {
       <p>{record.brief}</p>
       <p>Accept when {record.acceptance}</p>
       <p>Expires {new Date(record.expiresAt).toLocaleString()}</p>
+      <div className="dialog-actions">
+        {(['accepted', 'declined'] as const).map(decision => <button key={decision} type="button" disabled={busy}
+          className={decision === 'accepted' ? 'primary' : 'ghost'}
+          onClick={() => save(async () => {
+            const receipt = await window.perkos.tasks.decideLinkedDeskOffer(projectId, id, record.id, decision)
+            setView(current => current && { ...current, linkedOffers: current.linkedOffers?.filter(offer => offer.id !== record.id),
+              linkedDecisions: [...(current.linkedDecisions ?? []).filter(item => item.id !== receipt.id), receipt] })
+          })}>{decision === 'accepted' ? 'Accept proposal' : 'Decline proposal'}</button>)}
+      </div>
     </details>)}
+    {linkedDecisions.map(record => <p key={record.id}>{record.decision === 'accepted' ? 'Accepted' : 'Declined'} linked proposal · {record.seatId}
+      {' · '}{new Date(record.decidedAt).toLocaleString()}</p>)}
     {view.handoffs.map(record => <details key={record.requestId}>
       <summary>{record.from.name} to {record.to.name} · Attempt {record.runNumber} · {LABELS[record.state]}</summary>
       <p>{record.brief}</p>

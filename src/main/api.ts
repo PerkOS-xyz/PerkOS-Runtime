@@ -1,7 +1,7 @@
 import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
 import { LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT } from '../shared/desk-handoff'
 import { verifyLinkedHandoff } from './plugins/desks/linked-handoff'
-import { holdLinkedOffer, linkedOfferProof } from './plugins/desks/linked-offer'
+import { decideLinkedOffer, holdLinkedOffer, linkedOfferProof } from './plugins/desks/linked-offer'
 import { sparkyChatId } from '../shared/chats'
 import { REVIEW_LIMIT } from '../shared/review-limit'
 import { MAX_PROOF_PATCH_BYTES } from './core/merge-check-computer'
@@ -182,7 +182,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer',
+  'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
@@ -2009,6 +2009,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (handoffs === undefined) throw new Error('This Runtime cannot send a linked Desk proposal.')
       return handoffs.sendLinkedOffer(text(projectId, 'project'), text(taskId, 'task'), text(runId, 'attempt'),
         text(nodeId, 'computer'), text(seatId, 'seat'), text(agentId, 'agent'), text(key, 'preview key'), draft)
+    },
+    'tasks.decideLinkedDeskOffer': (projectId, taskId, offerId, decision) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      if (decision !== 'accepted' && decision !== 'declined') throw new Error('Choose a decision for the linked Desk proposal.')
+      return decideLinkedOffer(ctx, text(projectId, 'project'), text(taskId, 'task'), text(offerId, 'proposal'), decision)
     },
     [LINKED_DESK_HANDOFF_PREFLIGHT]: (project, claim) => {
       const peer = host.peer

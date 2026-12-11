@@ -86,12 +86,22 @@ export interface LinkedDeskOffer extends LinkedDeskOfferDraft, LinkedDeskOfferRe
   seatId: string
 }
 
+export type LinkedDeskOfferDecision = 'accepted' | 'declined'
+export interface LinkedDeskOfferDecisionReceipt {
+  id: string
+  runId: string
+  seatId: string
+  decision: LinkedDeskOfferDecision
+  decidedAt: number
+}
+
 export interface DeskHandoffView {
   attempt?: { runId: string; runNumber: number }
   senders: DeskHandoffSeat[]
   recipients: DeskHandoffSeat[]
   linkedRecipients?: LinkedDeskHandoffDestination[]
   linkedOffers?: LinkedDeskOffer[]
+  linkedDecisions?: LinkedDeskOfferDecisionReceipt[]
   handoffs: Array<DeskHandoff & { followUp?: DeskHandoffFollowUp }>
 }
 

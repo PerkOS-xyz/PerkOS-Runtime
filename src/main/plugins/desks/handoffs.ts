@@ -14,7 +14,7 @@ import { field } from '../../core/json'
 import type {} from '../../core/usage'
 import { readJson, writeJson } from '../../core/store'
 import { linkedHandoffClaim, linkedHandoffDestinations, linkedHandoffKey } from './linked-handoff'
-import { linkedOfferId, readLinkedOfferDraft, visibleLinkedOffers } from './linked-offer'
+import { linkedOfferId, linkedOffersView, readLinkedOfferDraft } from './linked-offer'
 
 const LIFETIME = 30 * 60_000
 const MAX_HANDOFFS = 24
@@ -65,9 +65,8 @@ export class DeskHandoffs {
     const handoffs = this.records(scope).map(record => this.withFollowUp(scope, record))
     const project = this.ctx.projects.project(projectId)
     const linked = project && senders.length > 0 ? linkedHandoffDestinations(this.ctx, project) : []
-    const held = visibleLinkedOffers(this.ctx, projectId, taskId)
     return { ...(task.attempt === undefined ? {} : { attempt: { runId: task.attempt.runId, runNumber: task.attempt.runNumber } }),
-      ...(held.length === 0 ? {} : { linkedOffers: held }), ...(linked.length === 0 ? {} : { linkedRecipients: linked }), senders, recipients, handoffs }
+      ...linkedOffersView(this.ctx, projectId, taskId), ...(linked.length === 0 ? {} : { linkedRecipients: linked }), senders, recipients, handoffs }
   }
 
   async previewLinkedRecipient(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string): Promise<LinkedDeskHandoffPreview> {
