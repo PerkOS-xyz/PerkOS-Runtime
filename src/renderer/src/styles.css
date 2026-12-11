@@ -2734,6 +2734,9 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .home-decisions h2 { font-size: 15px; }
 .home-decisions :is(header > span, p, small, .home-decision-impact) { color: var(--text-muted); font-size: 12px; }
 .home-decisions ol { list-style: none; padding: 0; }
+.home-decisions li:has(.home-decision-task) { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; }
+.home-decision-task { white-space: nowrap; }
+.home-decision-row .home-decision-reason { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
 .home-decisions li + li { border-top: 1px solid var(--line); }
 .home-decision-row {
   display: grid;

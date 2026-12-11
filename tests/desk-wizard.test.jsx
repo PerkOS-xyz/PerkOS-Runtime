@@ -233,6 +233,18 @@ describe('the wizard in the window', () => {
     expect(blank).toHaveBeenCalledOnce()
   })
 
+  it('loads the local template cohorts on demand and shows both denominators', async () => {
+    const activationSummary = vi.fn(async () => [{ deskId: 'development', version: 2, created: 5, activated: 3, repeated: 1 }])
+    window.perkos.desks.activationSummary = activationSummary
+    await act(async () => root.render(<DeskPicker usageOrgId="o1" onPick={() => {}} onBlank={() => {}} onClose={() => {}} />))
+    expect(activationSummary).not.toHaveBeenCalled()
+    await click('Desk usage on this computer')
+    expect(activationSummary).toHaveBeenCalledOnce()
+    const row = container.querySelector('[aria-label="Desk usage by version"] tbody tr')
+    expect(row.querySelector('th').textContent).toBe('Development')
+    expect([...row.querySelectorAll('td')].map(cell => cell.textContent)).toEqual(['2', '5', '3 / 5', '1 / 3'])
+  })
+
   it('opens a Desk preview only when the native file picker returns an import', async () => {
     const picked = vi.fn()
     const importFile = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Choose a Desk JSON file.')).mockResolvedValueOnce('local-preview')
