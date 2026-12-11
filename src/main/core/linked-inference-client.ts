@@ -151,6 +151,7 @@ export class LinkedInferenceClient {
             validate()
             return response
           } catch (error) {
+            // Silent: A cleanup failure must preserve the original request error.
             await response.body?.cancel().catch(() => {})
             throw error
           }
