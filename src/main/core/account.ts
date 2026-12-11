@@ -300,7 +300,7 @@ function described(body: unknown): string | undefined {
 
 type CloudBrowserAction = 'start' | 'collect'
 export type CloudExecutionGrantAction = 'start' | 'follow'
-export type CloudExecutionGrant = { startRequestId: string; token: string; expiresAt: number }
+export type CloudExecutionGrant = { startRequestId: string; targetDigest: string; token: string; expiresAt: number }
 const cloudApprovalId = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/
 const cloudStartRequestId = /^[A-Za-z0-9][A-Za-z0-9_-]{42}$/
 const cloudExecutionUnavailable = () => new Error('PerkOS could not issue this Cloud execution credential.')
@@ -1072,14 +1072,16 @@ export class Account extends Service {
     if (!sameAccount()) throw denied
 
     const startRequestId = field(reply, 'startRequestId')
+    const targetDigest = field(reply, 'targetDigest')
     const token = field(reply, 'token')
     const expiresAt = field(reply, 'expiresAt')
     const expected = action === 'start' ? /^pks_start_[A-Za-z0-9_-]{43}$/ : /^pks_follow_[A-Za-z0-9_-]{43}$/
-    if (!cloudBrowserFields(reply, ['startRequestId', 'token', 'expiresAt']) ||
+    if (!cloudBrowserFields(reply, ['startRequestId', 'targetDigest', 'token', 'expiresAt']) ||
+      typeof targetDigest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(targetDigest) ||
       typeof startRequestId !== 'string' || !cloudStartRequestId.test(startRequestId) ||
       typeof token !== 'string' || !expected.test(token) || typeof expiresAt !== 'number' ||
       !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) throw cloudExecutionUnavailable()
-    return { startRequestId, token, expiresAt }
+    return { startRequestId, targetDigest, token, expiresAt }
   }
 
   private async cloudRequestProof(url: URL, accountId: string, sameAccount: () => boolean, denied: Error,

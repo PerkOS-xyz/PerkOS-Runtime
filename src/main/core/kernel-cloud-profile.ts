@@ -119,17 +119,21 @@ export interface CloudBoardEnrollment extends KernelProjectTarget {
   fingerprint: string
   intent: string
   startRequestId?: string
+  approval?: CloudBoardApproval
   token?: string
 }
 
+export type CloudBoardApproval = { bindingId: string; approvalId: string }
 export type CloudBoardRunRef = { runId: string; attemptId: string }
 export type CloudBoardEnrollmentLoader = (run?: CloudBoardRunRef) => Promise<CloudBoardEnrollment | undefined>
 
 const cloudBoardFields = ['runtimeProjectId', 'runtimeOrgId', 'localTaskId', 'planningRevision', 'kernelTaskId',
   'kernelTaskRevision', 'accountId', 'principalId', 'configurationRef', 'origin', 'certificate', 'target'] as const
-const startRequestIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{42}$/
-const scopedStartToken = /^pks_start_[A-Za-z0-9_-]{43}$/
-const scopedFollowToken = /^pks_follow_[A-Za-z0-9_-]{43}$/
+export const startRequestIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{42}$/
+export const scopedCloudToken = {
+  start: /^pks_start_[A-Za-z0-9_-]{43}$/,
+  follow: /^pks_follow_[A-Za-z0-9_-]{43}$/,
+} as const
 
 export async function readCloudBoardEnrollment(dataDir: string, secrets: Secrets,
   run?: CloudBoardRunRef): Promise<CloudBoardEnrollment | undefined> {
@@ -137,7 +141,14 @@ export async function readCloudBoardEnrollment(dataDir: string, secrets: Secrets
   if (!bytes) return
   const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
   const scoped = fields(value, ...cloudBoardFields, 'startRequestId')
-  if (!scoped && !fields(value, ...cloudBoardFields)) throw invalid()
+  const managed = fields(value, ...cloudBoardFields, 'approval')
+  if (!scoped && !managed && !fields(value, ...cloudBoardFields)) throw invalid()
+  const selection = field(value, 'approval')
+  let approval: CloudBoardApproval | undefined
+  if (managed) {
+    if (!fields(selection, 'bindingId', 'approvalId') || !id(selection.bindingId) || !id(selection.approvalId)) throw invalid()
+    approval = { bindingId: selection.bindingId, approvalId: selection.approvalId }
+  }
   const startRequestId = field(value, 'startRequestId')
   if (scoped && (typeof startRequestId !== 'string' || !startRequestIdPattern.test(startRequestId))) throw invalid()
   if (run && (!id(run.runId) || !id(run.attemptId))) throw invalid()
@@ -152,14 +163,15 @@ export async function readCloudBoardEnrollment(dataDir: string, secrets: Secrets
   const fingerprint = leaf.fingerprint256
   const descriptor = { runtimeProjectId, runtimeOrgId, localTaskId, planningRevision, kernelTaskId, kernelTaskRevision,
     accountId, principalId, configurationRef, origin: value.origin, fingerprint,
-    ...(typeof startRequestId === 'string' && { startRequestId }), ...bound }
+    ...(typeof startRequestId === 'string' && { startRequestId }), ...(approval && { approval }), ...bound }
   const intent = createHash('sha256').update(JSON.stringify(descriptor)).digest('hex')
   const record = { ...descriptor, intent, certificate: leaf.toString() }
+  if (approval) return record
   const reference = `kernel-cloud-board/${intent}`
   if (scoped) {
     const suffix = run ? `runs/${run.runId}/attempts/${run.attemptId}/follow` : 'token'
     const token = await secrets.get(`${reference}/${suffix}`)
-    const expected = run ? scopedFollowToken : scopedStartToken
+    const expected = scopedCloudToken[run ? 'follow' : 'start']
     return { ...record, ...(typeof token === 'string' && expected.test(token) && { token }) }
   }
   const token = await secrets.get(`${reference}/token`)
