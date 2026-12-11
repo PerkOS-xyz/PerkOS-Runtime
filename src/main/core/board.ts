@@ -94,14 +94,21 @@ export function fit(value: string, longest = LONGEST): string {
 function readCapture(taskId: string, value: unknown): TaskProof['capture'] {
   if (typeof value !== 'object' || value === null) return undefined
   const raw = value as Record<string, unknown>
-  const { attemptId, runNumber } = raw
+  const { attemptId, runNumber, browserPhase } = raw
   const computer = text(raw.computer)
   const taskCode = text(raw.taskCode)
   const runId = boundedText(raw.runId, 100)
-  const shot = readProofShot(raw.shot)
   if (raw.taskId !== taskId || typeof runNumber !== 'number' || !Number.isSafeInteger(runNumber) || runNumber < 1
-    || attemptId !== `${taskId}:${runNumber}` || computer === undefined || shot === undefined) return undefined
-  return { taskId, ...(taskCode === undefined ? {} : { taskCode }), ...(runId === undefined ? {} : { runId }), attemptId, runNumber, computer, shot }
+    || attemptId !== `${taskId}:${runNumber}` || computer === undefined) return undefined
+  const capture = { taskId, ...(taskCode === undefined ? {} : { taskCode }), attemptId, runNumber, computer }
+  if (browserPhase !== undefined) {
+    if (runId !== undefined && raw.shot === undefined && (browserPhase === 'before' || browserPhase === 'after')) {
+      return { ...capture, runId, browserPhase }
+    }
+    return undefined
+  }
+  const shot = readProofShot(raw.shot)
+  if (shot !== undefined) return { ...capture, ...(runId === undefined ? {} : { runId }), shot }
 }
 
 function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
@@ -124,7 +131,7 @@ function readProof(taskId: string, value: unknown): TaskProof[] | undefined {
     const tree = typeof raw['tree'] === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(raw['tree']) ? raw['tree'] : undefined
     const media = raw.status === 'passed' ? readProofMedia(raw.media) : undefined
     const capture = readCapture(taskId, raw.capture)
-    const captureToolFailure = capture && raw.status === 'skipped' ? text(raw.captureToolFailure)?.slice(0, 300) : undefined
+    const captureToolFailure = capture?.shot && raw.status === 'skipped' ? text(raw.captureToolFailure)?.slice(0, 300) : undefined
     return [{ ...failedFiles, ...(execution?.kind === 'check' ? { executionReceipt: execution.receipt } : {}), ...(computer === undefined ? {} : { computer }), ...(reusedFrom === undefined ? {} : { reusedFrom }), ...(captureToolFailure ? { captureToolFailure } : {}), ...(raw['status'] === 'skipped' && raw['timedOut'] === true ? { timedOut: true } : {}), ...(tree === undefined ? {} : { tree }), status: raw['status'] as TaskProof['status'], label, at, ...(validProofImage(raw['image']) ? { image: { id: raw['image'].id, name: raw['image'].name, width: raw['image'].width, height: raw['image'].height } } : {}), ...(media === undefined ? {} : { media }), ...(capture === undefined ? {} : { capture }), ...(command === undefined ? {} : { command }), ...(note === undefined ? {} : { note }) }]
   })
   return proof.length === 0 ? undefined : proof

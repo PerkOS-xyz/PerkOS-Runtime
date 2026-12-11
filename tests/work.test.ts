@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { currentCapture } from '../src/shared/review-criterion-evidence'
 import { folderDeliveryApprovalRevision } from '../src/shared/review'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
@@ -185,14 +186,23 @@ it.each([false, true])('attaches browser screenshots to Review and detects a sta
     })
     ctx.work.start(task.id)
     await until(() => ctx.projects.task(task.id)?.status === 'Review')
-    const captures = ctx.projects.task(task.id)?.proof?.filter(line => line.label.startsWith('Browser')) ?? []
+    const reviewed = ctx.projects.task(task.id)!
+    const captures = reviewed.proof?.filter(line => line.label.startsWith('Browser')) ?? []
     expect(captures).toHaveLength(2)
-    expect(captures[0]).toMatchObject({ label: 'Browser before fix', status: 'passed' })
-    expect(captures[1]).toMatchObject({ label: 'Browser after fix', status: changedAfterCheck ? 'failed' : 'passed' })
-    expect(captures[1]?.tree === undefined).toBe(changedAfterCheck)
-    expect(captures[0]?.image?.id).not.toBe(captures[1]?.image?.id)
-    expect(readFileSync(join(dataDir, 'proof-images', captures[0]!.image!.name))).toEqual(png(0))
-    expect(readFileSync(join(dataDir, 'proof-images', captures[1]!.image!.name))).toEqual(png(1))
+    const { runId, attemptId, runNumber } = reviewed.attempt!
+    const capture = { taskId: task.id, runId, attemptId, runNumber, computer: ctx.nodes.self().id }
+    const initial = captures[0]!
+    const fixed = captures[1]!
+    expect(initial).toMatchObject({ label: 'Browser before fix', status: 'passed', capture: { ...capture, browserPhase: 'before' } })
+    expect(fixed).toMatchObject({ label: 'Browser after fix', status: changedAfterCheck ? 'failed' : 'passed', capture: { ...capture, browserPhase: 'after' } })
+    expect(fixed.tree === undefined).toBe(changedAfterCheck)
+    expect(initial.image?.id).not.toBe(fixed.image?.id)
+    expect(readFileSync(join(dataDir, 'proof-images', initial.image!.name))).toEqual(png(0))
+    expect(readFileSync(join(dataDir, 'proof-images', fixed.image!.name))).toEqual(png(1))
+    expect(currentCapture(reviewed, initial.image!.id)).toBeUndefined()
+    expect(currentCapture(reviewed, fixed.image!.id)).toBe(changedAfterCheck ? undefined : fixed)
+    expect(currentCapture({ ...reviewed, ownerNode: 'new-owner' }, fixed.image!.id)).toBeUndefined()
+    expect(currentCapture({ ...reviewed, reviewTree: 'new-tree' }, fixed.image!.id)).toBeUndefined()
   } finally {
     await ctx.fiber.dispose()
   }

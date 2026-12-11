@@ -971,9 +971,12 @@ it('links only the owner-verified check, capture and diff of the current deliver
   const image = await storeProofImage(dataDir, png)
   const screenshot = { status: 'passed' as const, at: Date.now(), label: 'Screenshot 1', image, tree,
     capture: { taskId: task.id, attemptId: attempt.attemptId, runId, runNumber: 1, computer: owner.id, shot: { size: '1x1', view: 'home' } } }
+  const browserImage = await storeProofImage(dataDir, Buffer.concat([png, Buffer.from([1])]))
+  const browser = { ...screenshot, image: browserImage, label: 'Browser after fix',
+    capture: { taskId: task.id, attemptId: attempt.attemptId, runId, runNumber: 1, computer: owner.id, browserPhase: 'after' as const } }
   const counterfeit = { ...proof, executionReceipt: '12345678-1234-1234-1234-123456789012', tree }
   const seen = ctx.projects.record(task.id, {
-    status: 'Review', reviewTree: tree, result: 'Checks complete', proof: [{ ...proof, tree }, counterfeit, screenshot],
+    status: 'Review', reviewTree: tree, result: 'Checks complete', proof: [{ ...proof, tree }, counterfeit, screenshot, browser],
   })
   const revision = reviewDeliveryRevision(seen)
   const criterion = { kind: 'criterion', line: 1, text: 'Include tax' }
@@ -1007,6 +1010,12 @@ it('links only the owner-verified check, capture and diff of the current deliver
     writeFileSync(file, png)
     await expect(link(capture)).resolves.toMatchObject({ status: 'Review' })
 
+    const browserCapture = { kind: 'capture', sha256: browserImage.id } as const
+    await expect(link(browserCapture)).resolves.toMatchObject({ status: 'Review' })
+    permission = { ...permission, may: ['see state'] }
+    await expect(link(browserCapture)).rejects.toThrow('may not link review evidence')
+    permission = { ...permission, may: ['see state', 'approve and merge'] }
+
     const changes = await call(windowHost, 'tasks.diff', task.id) as TaskDiff
     const snapshot = changes.versions?.find(version => version.reviewPatch !== undefined)
     const diff = { kind: 'diff', path: 'menu.md', sha256: snapshot!.reviewPatch!.id } as const
@@ -1015,7 +1024,7 @@ it('links only the owner-verified check, capture and diff of the current deliver
     writeFileSync(join(folder, 'menu.md'), 'Total includes tax')
     await expect(link(diff)).resolves.toMatchObject({ status: 'Review' })
     const historical = ctx.projects.task(task.id)?.reviewCriterionEvidence
-    expect(historical?.[0]?.links.map(link => link.artifact)).toEqual([check, capture, diff])
+    expect(historical?.[0]?.links.map(link => link.artifact)).toEqual([check, capture, browserCapture, diff])
 
     self.mockReturnValue(owner)
     const edited = ctx.projects.record(task.id, { editedAt: proof.at + 1 })
@@ -1026,6 +1035,7 @@ it('links only the owner-verified check, capture and diff of the current deliver
     self.mockReturnValue(source)
     await expect(link(check)).rejects.toThrow('This review changed')
     await expect(link(check, reviewDeliveryRevision(next))).rejects.toThrow('could not verify this evidence')
+    await expect(link(browserCapture, reviewDeliveryRevision(next))).rejects.toThrow('could not verify this evidence')
     expect(ctx.projects.task(task.id)?.reviewCriterionEvidence).toEqual(historical)
   } finally {
     forward.mockRestore()

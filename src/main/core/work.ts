@@ -8517,7 +8517,7 @@ export class Work extends Service {
       const limits = buildLimits(project, reviewBudget)
       // Silent: a tree that cannot be read only means the run is not compared with one; nothing is lost.
       const before = worktree === undefined ? undefined : await reviewedTree(worktree).catch(() => undefined)
-      const browser = worktree === undefined || before === undefined ? undefined : browserEvidence(worktree, this.dataDir, this.ctx.nodes.self().id, before)
+      const browser = worktree === undefined || before === undefined ? undefined : browserEvidence(worktree, this.dataDir, before)
       workspace.browserEvidence = browser
       const media = worktree === undefined ? undefined : projectMedia(worktree, this.dataDir, this.ctx.nodes.self().id)
       workspace.media = media
@@ -8819,13 +8819,14 @@ export class Work extends Service {
       }
       // The project's own checks run on the work before the person sees it.
       // Match evidence from configured checks and captures, with capture metadata for this attempt.
-      const checked = await this.check(run, folder, project, checkFields, {
+      const captureRun = {
         taskId, ...(finished.code === undefined ? {} : { taskCode: finished.code }),
         attemptId: attempt.attemptId, runId: attempt.runId, runNumber: attempt.runNumber, computer: this.ctx.nodes.self().id,
-      }, worktree !== undefined, mainCommit)
+      } satisfies ProofCaptureRun
+      const checked = await this.check(run, folder, project, checkFields, captureRun, worktree !== undefined, mainCommit)
       if (this.gone()) return
       run.controller.signal.throwIfAborted()
-      const visual = await browser?.proof()
+      const visual = await browser?.proof(captureRun)
       if (this.gone()) return
       run.controller.signal.throwIfAborted()
       const mediaProof = await media?.proof()
@@ -9923,7 +9924,7 @@ export function reviewPrompt(task: ReviewEvidence & { reviewNotes?: ReviewNote[]
   const proofHandoff = task.blockedProof?.some(issue => issue.path === 'person') === true
   const stoppedSuite = Array.isArray(task.proof) && task.proof.some(check => check.label.toLowerCase() === 'tests' && check.status === 'skipped' && check.timedOut)
   const missingCaptures = Array.isArray(task.proof) ? task.proof.flatMap(line => line.captureToolFailure
-    ? [{ label: line.label, view: line.capture?.shot.view, size: line.capture?.shot.size, reason: line.captureToolFailure }]
+    ? [{ label: line.label, view: line.capture?.shot?.view, size: line.capture?.shot?.size, reason: line.captureToolFailure }]
     : []) : []
   const scopeChanges = task.scopeChanges?.filter(change => !part || part.files.includes(change.path)) ?? []
   // The board's list is the scope. A reviewer without it judges by any file list in the task text, which a widened

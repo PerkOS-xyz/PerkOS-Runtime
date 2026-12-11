@@ -1,4 +1,4 @@
-import type { TaskProof } from '../../shared/contract'
+import type { ProofCaptureRun, TaskProof } from '../../shared/contract'
 import type { BrowserCheck, BrowserEvidence, BrowserObservation } from './project-browser'
 import { storeProofImage } from './proof'
 import { reviewedTree } from './reviewer-merge'
@@ -6,7 +6,7 @@ import { reviewedTree } from './reviewer-merge'
 type Captured = BrowserObservation & { check: BrowserCheck; at: number }
 
 /** Keep at most one before/after pair for a build attempt. */
-export function browserEvidence(folder: string, dataDir: string, computer: string, baseline: string): BrowserEvidence & { proof(): Promise<TaskProof[]> } {
+export function browserEvidence(folder: string, dataDir: string, baseline: string): BrowserEvidence & { proof(run: ProofCaptureRun & { runId: string }): Promise<TaskProof[]> } {
   let before: Captured | undefined
   let after: Captured | undefined
   const tree = (): Promise<string> => reviewedTree(folder)
@@ -32,8 +32,9 @@ export function browserEvidence(folder: string, dataDir: string, computer: strin
       if (before.tree === observation.tree) throw new Error('Update the project and reopen the page before recording the fix.')
       after = { ...observation, check, at: Date.now() }
     },
-    async proof() {
+    async proof(run) {
       if (before === undefined) return []
+      const { computer } = run
       // Silent: If the current tree cannot be read, mark the after capture as stale.
       const current = after === undefined ? undefined : await tree().catch(() => undefined)
       const lines: TaskProof[] = []
@@ -47,7 +48,7 @@ export function browserEvidence(folder: string, dataDir: string, computer: strin
             : stale ? 'The files changed after this check. Repeat the browser check on the current work.'
             : capture.matches ? 'The expected text appeared in the browser.' : 'The expected text did not appear in the browser.'
           lines.push({ label, at: capture.at, computer, image, note, status: stale || (!initial && !capture.matches) ? 'failed' : 'passed',
-            ...(stale ? {} : { tree: capture.tree }) })
+            capture: { ...run, browserPhase: capture.check.phase }, ...(stale ? {} : { tree: capture.tree }) })
         } catch {
           lines.push({ label, at: capture.at, computer, note: 'Could not save the browser screenshot.', status: 'failed' })
         }

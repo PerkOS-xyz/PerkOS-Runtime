@@ -455,7 +455,10 @@ export interface TaskProof {
   ownFailedFiles?: string[]
   untouchedFailedFiles?: string[]
   image?: ProofImage
-  capture?: ProofCaptureRun & { shot: ProofShot }
+  capture?: ProofCaptureRun & (
+    | { shot: ProofShot; browserPhase?: never }
+    | { browserPhase: 'before' | 'after'; runId: string; shot?: never }
+  )
   status: 'passed' | 'failed' | 'skipped'
   label: string
   /** Git tree verified by this passing project check. */
