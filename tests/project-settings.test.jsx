@@ -100,6 +100,32 @@ it('refreshes the active Kernel project and ignores older reads and events after
   expect(view).toHaveBeenCalledTimes(4)
 })
 
+it('marks interrupted Kernel states as historical and restores the same run after replay', async () => {
+  const runs = [
+    { runId: 'expired', attemptId: 'attempt-expired', state: 'running', problem: 'cursor' },
+    { runId: 'denied', state: 'queued', problem: 'access' },
+    { runId: 'offline', state: 'running', problem: 'connection' },
+    { runId: 'unseen', problem: 'connection' },
+  ]
+  const view = vi.fn(async () => ({ available: true, admissions: [], runs }))
+  const follow = vi.fn(async () => { runs[0] = { runId: 'expired', attemptId: 'attempt-expired', state: 'succeeded' } })
+  window.perkos.kernelExecution = { view, follow }
+  await render()
+
+  const rows = () => [...container.querySelectorAll('[aria-label="Tracked Kernel runs"] li')].map(row => row.textContent)
+  const [expired, denied, offline, unseen] = rows()
+  expect(expired).toContain('expired · Last confirmed state running · Attempt attempt-expired · Event cursor requires reconciliation')
+  expect(denied).toContain('denied · Last confirmed state queued · Access refused')
+  expect(offline).toContain('offline · Last confirmed state running · Reconnecting')
+  expect(unseen).toContain('unseen · Waiting for Kernel history · Reconnecting')
+  expect(unseen).not.toContain('Last confirmed state')
+
+  await click('Replay Kernel history')
+  expect(follow).toHaveBeenCalledExactlyOnceWith('p', 'expired', true)
+  expect(rows()[0]).toEqual('expired · succeeded · Attempt attempt-expired')
+  expect(buttons('Replay Kernel history')).toHaveLength(0)
+})
+
 it('records a Cloud transfer intent from Workspace and displays the recovered local receipt', async () => {
   const metadata = { intent: 'transfer-project', source: { organizationId: 'local', projectId: 'p' },
     scope: { organizationId: 'cloud', projectId: 'destination' }, authority: { authorityId: 'cloud-authority', authorityEpoch: 1 } }

@@ -74,7 +74,7 @@ export function KernelProject({ projectId }: { projectId: string }) {
         <li key={admission.taskId + ':' + admission.taskRevision}>{admission.taskId} · Revision {admission.taskRevision} · Receipt pending</li>)}
     </ul>}
     {view.runs.length > 0 && <ul aria-label="Tracked Kernel runs">
-      {view.runs.map(item => <li key={item.runId}>{item.runId} · {item.state ?? 'Waiting for Kernel history'}
+      {view.runs.map(item => <li key={item.runId}>{item.runId} · {item.problem && item.state && 'Last confirmed state '}{item.state ?? 'Waiting for Kernel history'}
         {item.attemptId && <> · Attempt <code>{item.attemptId}</code></>}
         {item.problem === 'access' && ' · Access refused'}
         {item.problem === 'cursor' && <> · Event cursor requires reconciliation <button type="button" className="ghost" disabled={busy}
