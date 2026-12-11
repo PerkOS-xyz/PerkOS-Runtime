@@ -714,7 +714,7 @@ export type TaskCompletion =
   | { kind: 'branch-in-main'; branch: string; head: string }
   | { kind: 'closed-without-merge' }
 
-/** The selected merger recorded the exact individual request before sending it to the provider. */
+/** The selected merger recorded the exact request before sending it to the provider. */
 export interface MergeSubmission {
   receiptId: string
   requestId: string
@@ -723,6 +723,15 @@ export interface MergeSubmission {
   baseRef: string
   actor: string
   at: number
+  train?: {
+    repository: string
+    base: string
+    commit: string
+    tree: string
+    groupBase: string
+    groupHeads: string[]
+    groupTree: string
+  }
 }
 
 export interface Task {

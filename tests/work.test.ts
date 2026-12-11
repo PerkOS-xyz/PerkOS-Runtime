@@ -43,6 +43,7 @@ import { Scheduler } from '../src/main/core/scheduler'
 import { Repair } from '../src/main/core/repair'
 import { reviewedTree } from '../src/main/core/reviewer-merge'
 import * as mergeOperations from '../src/main/core/reviewer-merge'
+import type { MergeTrainCandidate, MergeTrainCheck } from '../src/main/core/merge-group'
 import { BASE_PROBE_MS, MERGE_BASE_MOVED, MERGE_BASE_MOVED_STOP, NETWORK_RETRY_MS, reviewExit } from '../src/shared/review-exits'
 import { mergeBaseMessage, type MergeBaseResult } from '../src/main/core/git'
 import * as gitOperations from '../src/main/core/git'
@@ -116,7 +117,7 @@ const fake: BotRuntime = {
   },
 }
 
-async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs' | 'connectionRetryMs' | 'githubAccessRetryMs'>, log = false, folder = dataDir): Promise<Context> {
+async function core(pullRequests?: PullRequests, github: (args: string[]) => Promise<string> = async () => { throw new Error('Fake GitHub: unexpected call') }, options?: Pick<WorkConfig, 'builderSpacingMs' | 'connectionRetryMs' | 'githubAccessRetryMs' | 'mergeTurnStore' | 'trainAdvance'>, log = false, folder = dataDir): Promise<Context> {
   const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Orgs, { dataDir: folder })
@@ -3501,7 +3502,9 @@ it.each(['answer', 'error'])('handles a pending agent %s after the runtime is di
   }
 })
 
-it.each(['with SHA', 'without SHA', 'refused', 'lost'] as const)('records and recovers the exact manual merge (response %s)', async response => {
+it.each(['with SHA', 'without SHA', 'refused', 'lost', 'train lost'] as const)('records and recovers the exact manual merge (response %s)', async response => {
+  const train = response === 'train lost'
+  const lost = train || response === 'lost'
   const repo = testCheckout(dataDir)
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   const origin = join(temp, 'origin.git')
@@ -3520,60 +3523,123 @@ it.each(['with SHA', 'without SHA', 'refused', 'lost'] as const)('records and re
   const head = git('rev-parse', 'HEAD')
   git('push', 'origin', 'feature')
   git('switch', '-q', 'main')
+  let followerHead: string | undefined
+  if (train) {
+    git('switch', '-qc', 'follower')
+    writeFileSync(join(repo, 'follower.txt'), 'Following update\n')
+    git('add', 'follower.txt')
+    git('commit', '-qm', 'Follower')
+    followerHead = git('rev-parse', 'HEAD')
+    git('push', 'origin', 'follower')
+    git('switch', '-q', 'main')
+  }
 
   let landed: string | undefined
   let latest = base
   let observedHead = head
   let observedBase = 'main'
   let writes = 0
-  let reported = response !== 'lost'
+  let guardedWrites = 0
+  let reported = !lost
+  let closedWithoutMerge = false
+  let observedTip: string | undefined
   let tree: string | undefined
   const repository = { full_name: 'test/runtime' }
   const pr = 'https://github.com/test/runtime/pull/1'
+  const advanceMain = (commit: string) => {
+    landed = commit
+    git('push', 'origin', `${commit}:refs/heads/main`)
+    tree = git('rev-parse', commit + '^{tree}')
+    latest = git('commit-tree', tree, '-p', commit, '-m', 'Later commit with the same tree')
+    git('push', 'origin', `${latest}:refs/heads/main`)
+  }
   const github = async (args: string[]) => {
     const route = args.find(arg => arg.startsWith('repos/'))!
     if (args.includes('PUT')) {
       writes += 1
       expect(args).toContain('sha=' + head)
+      if (train) throw new Error('Unexpected individual submission')
       if (response === 'refused') return JSON.stringify({ merged: false, message: 'Not permitted' })
-      tree = git('merge-tree', '--write-tree', base, head)
-      landed = git('commit-tree', tree, '-p', base, '-p', head, '-m', 'Merge pull request')
-      git('push', 'origin', `${landed}:refs/heads/main`)
-      latest = git('commit-tree', tree, '-p', landed, '-m', 'Later commit with the same tree')
-      git('push', 'origin', `${latest}:refs/heads/main`)
-      if (response === 'lost') throw new Error('The connection ended before the response')
+      const mergedTree = git('merge-tree', '--write-tree', base, head)
+      advanceMain(git('commit-tree', mergedTree, '-p', base, '-p', head, '-m', 'Merge pull request'))
+      if (lost) throw new Error('The connection ended before the response')
       return JSON.stringify({ merged: true, ...(response === 'with SHA' && { sha: landed }) })
     }
-    if (route.endsWith('/git/ref/heads/main')) return JSON.stringify({ object: { sha: latest } })
-    if (route.endsWith('/pulls/1')) return JSON.stringify({ number: 1, state: landed && reported ? 'closed' : 'open', merged: landed !== undefined && reported, mergeable: true,
-      base: { ref: observedBase, sha: base, repo: repository }, head: { ref: 'feature', sha: observedHead, repo: repository } })
+    if (route.endsWith('/git/ref/heads/main')) return JSON.stringify({ object: { sha: observedTip ?? latest } })
+    if (route.endsWith('/pulls/1')) return JSON.stringify({ number: 1, state: (landed && reported) || closedWithoutMerge ? 'closed' : 'open', merged: landed !== undefined && reported,
+      mergeable: true, mergeable_state: 'clean', base: { ref: observedBase, sha: base, repo: repository }, head: { ref: 'feature', sha: observedHead, repo: repository } })
+    if (train && route.endsWith('/pulls/2')) return JSON.stringify({ number: 2, state: 'open', merged: false,
+      mergeable: true, mergeable_state: 'clean', base: { ref: 'main', sha: base, repo: repository }, head: { ref: 'follower', sha: followerHead, repo: repository } })
+    if (train && route.includes('/compare/')) {
+      const [commit, tip] = route.split('/compare/')[1]!.split('...') as [string, string]
+      const ancestor = git('merge-base', commit, tip)
+      return JSON.stringify({ status: ancestor === commit ? 'ahead' : 'behind', merge_base_commit: { sha: ancestor } })
+    }
     if (route.includes('/commits/')) return '{}'
     return JSON.stringify({ default_branch: 'main' })
   }
   const dependencies: PullRequests = {
     open: async () => { throw new Error('Unexpected pull request creation') },
     find: async () => undefined,
-    view: async () => ({ state: landed && reported ? 'MERGED' : 'OPEN', headRefOid: observedHead, baseRefName: observedBase, number: 1, url: pr, title: 'Checked update' }),
+    view: async (_folder, url) => url === pr ? {
+      state: landed && reported ? 'MERGED' : closedWithoutMerge ? 'CLOSED' : 'OPEN', headRefOid: observedHead, baseRefName: observedBase,
+      number: 1, url: pr, title: 'Checked update',
+    } : { state: 'OPEN', headRefOid: followerHead, baseRefName: 'main', number: 2, url, title: 'Following update' },
   }
-  let ctx = await core(dependencies, github, undefined, true)
+  let taskId: string
+  let held = false
+  const options: Parameters<typeof core>[2] = train ? {
+    mergeTurnStore: () => ({
+      take: async expiresAt => { held = true; return { lease: { version: 'fixture', expiresAt } } },
+      release: async () => { held = false },
+    }),
+    trainAdvance: async (_folder, destination, branch, parent, commit) => {
+      guardedWrites += 1
+      expect([held, destination, branch, parent]).toEqual([true, 'test/runtime', 'main', base])
+      expect(ctx.projects.task(taskId)?.mergeRequest?.submission).toMatchObject({
+        requestId: 'merge', head, pr, baseRef: 'main', actor: 'person:window',
+        train: { repository: 'test/runtime', base, commit, tree: git('rev-parse', commit + '^{tree}'), groupBase: base, groupHeads: [head] },
+      })
+      expect(git('rev-parse', commit + '^2')).toBe(head)
+      advanceMain(commit)
+      throw new gitOperations.CheckedMainPushRefused({
+        code: 1, stdout: '', stderr: 'The connection ended before the guarded push response',
+      }, 'refs/heads/main')
+    },
+  } : undefined
+  let ctx = await core(dependencies, github, options, true)
   const decide = (id: string, request: string) => {
     const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
     return api.handlers['tasks.mergeDecision']!(id, request, true)
   }
   try {
-    const task = setup(ctx, false).task('Checked update')
+    const fixture = setup(ctx, false)
+    const task = fixture.task('Checked update')
+    taskId = task.id
     const scope = 'project:' + task.projectId
     ctx.projects.setFolder(task.projectId, repo)
     ctx.projects.setAccess(task.projectId, 'full')
     const merger = ctx.nodes.self().id
     ctx.projects.setMerger(task.projectId, { nodeId: merger, agentId: 'merger', name: 'Merger' })
     const approved = ctx.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', approvedHead: head,
-      pr, branch: 'feature', pushRepo: 'test/runtime' })
+      pr, branch: 'feature', pushRepo: 'test/runtime', ...(train && { reviewedAt: 1 }) })
+    if (train) {
+      const follower = fixture.task('Following update')
+      ctx.projects.setReview(task.projectId, 'reviewer')
+      ctx.projects.record(follower.id, { status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'reviewer', reviewedAt: 2,
+        approvedHead: followerHead, pr: pr.replace(/1$/, '2'), branch: 'follower', pushRepo: 'test/runtime' })
+      const worker = ctx.work as unknown as { startMergeTrain(task: Task, base: string, candidates: MergeTrainCandidate[]): Promise<MergeTrainCheck> }
+      vi.spyOn(worker, 'startMergeTrain').mockImplementation(async (_task, _base, candidates) => {
+        expect(candidates.map(candidate => candidate.heads)).toEqual([[head], [head, followerHead]])
+        return { candidate: candidates[0]!, computer: 'Synthetic check computer', result: 'passed' }
+      })
+    }
     ctx.projects.recordMerge(approved, { id: 'merge', state: 'ready', head, pr, reason: '', summary: '' })
     await decide(task.id, 'superseded')
-    expect(writes).toBe(0)
+    expect([writes, guardedWrites]).toEqual([0, 0])
     await decide(task.id, 'merge')
-    expect(writes).toBe(1)
+    const submissions = train ? [0, 1] : [1, 0]
+    expect([writes, guardedWrites]).toEqual(submissions)
     const submission = ctx.projects.task(task.id)?.mergeRequest?.submission
     if (response === 'refused') {
       expect(submission).toBeUndefined()
@@ -3582,15 +3648,22 @@ it.each(['with SHA', 'without SHA', 'refused', 'lost'] as const)('records and re
       return
     }
     expect(submission).toMatchObject({ requestId: 'merge', head, pr, baseRef: 'main', actor: 'person:window' })
-    if (response === 'lost') {
+    if (lost) {
       expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ state: 'blocked', reason: expect.stringContaining('unconfirmed') })
+      if (train) expect(submission?.train).toMatchObject({ commit: landed, tree, groupTree: tree })
       await ctx.fiber.dispose()
-      ctx = await core(dependencies, github, undefined, true)
+      ctx = await core(dependencies, github, options, true)
       expect(ctx.projects.task(task.id)?.mergeRequest?.submission).toEqual(submission)
       ctx.projects.setMergeAfterApproval(task.projectId, true)
       await decide(task.id, 'merge')
-      expect(writes).toBe(1)
+      expect([writes, guardedWrites]).toEqual(submissions)
       expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked' } })
+      if (train) {
+        closedWithoutMerge = true
+        await ctx.work.checkMerges()
+        expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', mergeRequest: { state: 'blocked' } })
+        closedWithoutMerge = false
+      }
       reported = true
       observedHead = base
       await ctx.work.checkMerges()
@@ -3600,9 +3673,15 @@ it.each(['with SHA', 'without SHA', 'refused', 'lost'] as const)('records and re
       await ctx.work.checkMerges()
       expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked' } })
       observedBase = 'main'
+      if (train) {
+        observedTip = base
+        await ctx.work.checkMerges()
+        expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked', submission } })
+        observedTip = undefined
+      }
       await ctx.work.checkMerges()
       expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged', submission } })
-      expect(writes).toBe(1)
+      expect([writes, guardedWrites]).toEqual(submissions)
       return
     }
 
