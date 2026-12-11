@@ -16,6 +16,7 @@ import { LendingGrants } from '../src/main/core/lending-grant'
 import { NodeKey } from '../src/main/core/node-key'
 import { countersignLendingReceipt, lendingContentHash, signLendingReceipt } from '../src/main/plugins/lending/journal'
 import { connectBridge, EVENT_CHANNEL } from '../src/main/bridge'
+import type { KernelExecution } from '../src/main/core/kernel-execution'
 import { forwardEvents } from '../src/main/events'
 import type { RemoteAccess } from '../src/main/remote'
 import { BOARD_VERSION, type BoardDelta } from '../src/shared/board-events'
@@ -203,6 +204,24 @@ it.each([true, false])('checks log export senders and parents save dialogs with 
   await expect(exportLogs({ ...first.event, senderFrame: {} })).rejects.toThrow(NOT_FROM_A_DEVICE)
   await expect(exportLogs({ ...first.event, senderFrame: null })).rejects.toThrow(NOT_FROM_A_DEVICE)
   expect(save).toHaveBeenCalledTimes(registered ? 2 : 1)
+})
+
+it.each([true, false])('checks Cloud cancellation senders with a window registry present: %s', async registered => {
+  const { ctx, first, second } = setup(registered)
+  const cancel = vi.fn(() => true)
+  ctx.provide('kernelExecution')
+  ctx.set('kernelExecution', { cancelCloudTransferApproval: cancel } as unknown as KernelExecution)
+  const cancelApproval = handlers.get('perkos:kernelExecution.cancelCloudTransferApproval')!
+  await expect(cancelApproval(first.event, 'project', 'revision')).resolves.toBe(true)
+  if (registered) {
+    await expect(cancelApproval(second.event, 'project', 'revision')).resolves.toBe(true)
+  } else {
+    await expect(cancelApproval(second.event, 'project', 'revision')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  }
+  await expect(cancelApproval(makeWindow().event, 'project', 'revision')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(cancelApproval({ ...first.event, senderFrame: {} }, 'project', 'revision')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  expect(cancel).toHaveBeenLastCalledWith('project', 'revision')
+  expect(cancel).toHaveBeenCalledTimes(registered ? 2 : 1)
 })
 
 it('parents open dialogs to the calling window and falls back to the first window', async () => {

@@ -101,6 +101,28 @@ it('reserves Cloud only from an enrolled Workspace and displays the pending impo
   expect(buttons('Reserve Cloud destination')).toHaveLength(0)
 })
 
+it('cancels the current approval from Workspace and allows a new attempt', async () => {
+  const view = async () => ({ available: true, cloudTransferPreview: true, cloudTransferReservation: true, admissions: [], runs: [] })
+  const receipt = { intentKey: 'cloud-intent', state: 'recorded-locally', recordedAt: '2026-12-10T12:00:00.000Z' }
+  const previewCloudTransfer = vi.fn().mockResolvedValue({ metadata: {}, projectName: 'Support',
+    account: { chain: 'evm', wallet: 'fixture' }, key: receipt.intentKey, revision: 'current', receipt })
+  const pending = Promise.withResolvers()
+  const reserveCloudTransfer = vi.fn(() => pending.promise)
+  const cancelCloudTransferApproval = vi.fn().mockResolvedValue(true)
+  window.perkos.kernelExecution = { view, previewCloudTransfer, reserveCloudTransfer, cancelCloudTransferApproval }
+  await render()
+  await click('Preview Cloud transfer')
+  await click('Reserve Cloud destination')
+  expect(buttons('Reserve Cloud destination')).toHaveLength(0)
+  await click('Cancel approval')
+  expect(cancelCloudTransferApproval).toHaveBeenCalledExactlyOnceWith('p', 'current')
+  expect(container.textContent).toContain('Cloud reservation approval cancelled.')
+  expect(buttons('Cancel approval')).toHaveLength(0)
+  await act(async () => pending.resolve(null))
+  expect(reserveCloudTransfer).toHaveBeenCalledTimes(1)
+  expect(buttons('Reserve Cloud destination')[0].disabled).toBe(false)
+})
+
 it('recovers an uncertain Cloud reservation and restores the last receipt when refreshing', async () => {
   const view = async () => ({ available: true, cloudTransferPreview: true, cloudTransferReservation: true, admissions: [], runs: [] })
   const recordedAt = '2026-12-10T12:00:00.000Z'

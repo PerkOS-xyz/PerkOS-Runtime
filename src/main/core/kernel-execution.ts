@@ -37,6 +37,13 @@ interface CloudReservationConnector {
 }
 type ReservationConfirmation = (details: KernelCloudReservationConfirmation) => Promise<boolean>
 
+type ActiveReservation = {
+  projectId: string
+  revision: string
+  approval: { controller: AbortController; awaiting: boolean }
+  run: Promise<KernelCloudReservationReceipt | null>
+}
+
 interface Profile extends KernelProjectTarget {
   runtimeProjectId: string; runtimeOrgId: string; principalId: string; configurationRef: string
   origin: string; certificate: string; token: string; fingerprint: string
@@ -179,7 +186,7 @@ export class KernelExecution extends Service {
   private readonly cloudReservation?: CloudReservationConnector
   private readonly reservationDirectory: string
   private readonly reservationAbort = new AbortController()
-  private readonly reservations = new Map<string, Promise<KernelCloudReservationReceipt | null>>()
+  private readonly reservations = new Map<string, ActiveReservation>()
   private readonly cloudConfirmations = new Map<string, Promise<KernelCloudTransferReceipt | null>>()
   private readonly active = new Map<string, { socket?: WebSocket; retry?: ReturnType<typeof setTimeout> }>()
   private readonly starts = new Map<string, Promise<KernelAdmissionView>>()
@@ -253,7 +260,10 @@ export class KernelExecution extends Service {
     const binding = profileAt(this.bindingFile)
     const preview = this.cloudTransferPreview(profile, binding)
     const reservation = this.reservationStatus(preview, binding)
-    return reservation ? { ...preview, reservation } : preview
+    const active = this.reservations.get(preview.key)
+    const approvalPending = active?.revision === preview.revision &&
+      active.approval.awaiting && !active.approval.controller.signal.aborted
+    return { ...preview, ...(reservation && { reservation }), ...(approvalPending && { approvalPending: true }) }
   }
 
   private reservationStatus(preview: KernelCloudTransferPreview, profile: Profile | undefined): KernelCloudReservationStatus | undefined {
@@ -350,27 +360,47 @@ export class KernelExecution extends Service {
       if (existing.state === 'pending-import') return existing
     }
     const active = this.reservations.get(preview.key)
-    if (active) return active
+    if (active) return active.run
+    const approval = { controller: new AbortController(), awaiting: true }
     const run = (async () => {
-      const signal = this.reservationAbort.signal
+      const shutdown = this.reservationAbort.signal
+      const signal = AbortSignal.any([shutdown, approval.controller.signal])
       const { intent, accountId, principalId, source, destination } = plan
-      if (signal.aborted || !await confirm({ account: { ...preview.account }, projectName: preview.projectName,
-        intent: structuredClone(intent), sourceOrigin: source.origin, destinationOrigin: destination.origin }) || signal.aborted) return null
+      let grant: ReservationRequest['grant']
       const check = () => {
         signal.throwIfAborted()
         if (this.reservationPlan(projectId, expectedRevision, connector).binding !== binding) throw new Error(cloudPreviewChanged)
       }
-      check()
-      const grant = await connector.requestGrant({ intent: structuredClone(intent), accountId, principalId,
-        sourceOrigin: source.origin, destinationOrigin: destination.origin }, signal)
-      check()
+      try {
+        if (signal.aborted || !await confirm({ account: { ...preview.account }, projectName: preview.projectName,
+          intent: structuredClone(intent), sourceOrigin: source.origin, destinationOrigin: destination.origin }) || signal.aborted) return null
+        check()
+        grant = await connector.requestGrant({ intent: structuredClone(intent), accountId, principalId,
+          sourceOrigin: source.origin, destinationOrigin: destination.origin }, signal)
+        check()
+      } catch (error) {
+        if (approval.controller.signal.aborted) return null
+        throw error
+      }
+      // Finish the cancellable approval before Kernel can fence the source.
+      approval.awaiting = false
       writeJson(file, { state: 'request-started', intentKey: preview.key, binding })
-      const result = await reserveKernelCloudTransfer({ ...plan, grant }, signal)
+      const result = await reserveKernelCloudTransfer({ ...plan, grant }, shutdown)
       writeJson(file, { ...result, binding })
       return result
     })().finally(() => this.reservations.delete(preview.key))
-    this.reservations.set(preview.key, run)
+    this.reservations.set(preview.key, { projectId, revision: expectedRevision, approval, run })
     return run
+  }
+
+  cancelCloudTransferApproval(projectId: string, revision: string): boolean {
+    for (const active of this.reservations.values()) {
+      const { controller, awaiting } = active.approval
+      if (active.projectId !== projectId || active.revision !== revision || !awaiting || controller.signal.aborted) continue
+      controller.abort()
+      return true
+    }
+    return false
   }
 
   private reservationPlan(projectId: string, expectedRevision: string, connector: CloudReservationConnector) {
