@@ -98,6 +98,7 @@ describe('the desks this computer has', () => {
     expect(ctx.desks.list()).toEqual([
       expect.objectContaining({ id: 'development', name: 'Development', tier: 'public', version: 1, seats: 3 }),
       expect.objectContaining({ id: 'theme-studio', name: 'Theme Studio', tier: 'public', version: 1, seats: 3 }),
+      expect.objectContaining({ id: 'social-video', name: 'Social Video', tier: 'public', version: 1, seats: 5 }),
       supportCard,
     ])
     expect(ctx.desks.get('development').steps.map(step => step.id)).toEqual(['code', 'project', 'team', 'reach'])
@@ -702,7 +703,11 @@ esac
     const ctx = await core(undefined, failedFetch)
     const journal = vi.spyOn(ctx.log, 'write')
     try {
-      expect(await ctx.desks.picker()).toEqual({ desks: [...snapshot.desks.map(desk => deskCard(readDesk(desk))), supportCard], offlineSince: snapshot.readAt })
+      const snapshotCards = snapshot.desks.map(snapshotDesk => {
+        const desk = readDesk(snapshotDesk)
+        return { ...deskCard(desk), ...(desk.repository === undefined ? {} : { unavailable: 'Offline' }) }
+      })
+      expect(await ctx.desks.picker()).toEqual({ desks: [...snapshotCards, supportCard], offlineSince: snapshot.readAt })
       expect(journal).toHaveBeenCalledWith('warn', 'desks.read_failed', { data: { reason: 'Offline' } })
       expect(journal).toHaveBeenCalledWith('info', 'desks.read', { data: { count: snapshot.desks.length, from: 'kept' } })
       expect((await make(ctx, answers(repository()))).project.desk?.descriptor).toEqual(development)
@@ -751,6 +756,7 @@ esac
 
   it('waits for Retry-After and keeps the picker usable during the retry', async () => {
     const fetcher = deskApi([development])
+    const catalogueReads = () => fetcher.mock.calls.filter(([url]) => String(url) === 'https://api.perkos.xyz/desk-templates')
     fetcher.mockResolvedValueOnce(new Response(null, { status: 429, headers: { 'Retry-After': '600' } }))
     const now = Date.now()
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now)
@@ -760,17 +766,17 @@ esac
       expect((await ctx.desks.picker()).offlineSince).toBe(snapshot.readAt)
       clock.mockReturnValue(now + 599_999)
       expect((await ctx.desks.picker()).offlineSince).toBe(snapshot.readAt)
-      expect(fetcher).toHaveBeenCalledTimes(1)
+      expect(catalogueReads()).toHaveLength(1)
       const restarted = await core(dataDir, fetcher)
       try {
         expect((await restarted.desks.picker()).offlineSince).toBe(snapshot.readAt)
-        expect(fetcher).toHaveBeenCalledTimes(1)
+        expect(catalogueReads()).toHaveLength(1)
       } finally {
         await restarted.fiber.dispose()
       }
       clock.mockReturnValue(now + 600_000)
       await ctx.desks.picker()
-      expect(fetcher).toHaveBeenCalledTimes(2)
+      expect(catalogueReads()).toHaveLength(2)
       await vi.waitFor(async () => expect(await ctx.desks.picker()).toEqual({ desks: [deskCard(development), supportCard] }))
     } finally {
       await ctx.fiber.dispose()
