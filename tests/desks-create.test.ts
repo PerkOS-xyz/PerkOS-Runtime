@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -7,6 +7,8 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DESK_COLUMNS_FORMAT, type Desk, deskCard, readDesk } from '../src/shared/desks'
 import { buildApi, type Call } from '../src/shared/client'
+import { answersOf, firstTaskSeat, startState, withLook, type DeskSetupOutcome } from '../src/shared/desk-wizard'
+import { readAction } from '../src/shared/sparky-actions'
 import type { Task } from '../src/shared/contract'
 import { type ApiHost, COMPUTER_ONLY, createApi, NOT_FROM_A_DEVICE, VIEW_CALLS } from '../src/main/api'
 import { PERSON_APPROVED } from '../src/shared/review-exits'
@@ -29,7 +31,7 @@ import sdk from './fixtures/tool-plugins/sdk-required-tools.json'
 import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import supportTriage from '../docs/desks/support-triage.json'
 import operationsRoutine from '../docs/desks/operations-routine.json'
-import { sharedData } from './shared-data'
+import { sharedData, testCheckout } from './shared-data'
 import type { DeskHandoff } from '../src/shared/desk-handoff'
 import { projectScope } from '../src/main/core/board'
 import { Usage } from '../src/main/core/usage'
@@ -1249,6 +1251,153 @@ describe('what Sparky is told on Home', () => {
     expect(brief).toContain('ACTION: open <the project\'s name>')
     expect(brief).toContain('ACTION: start <the desk\'s name> | <the project\'s name> | <the goal in one sentence>')
     await ctx.fiber.dispose()
+  })
+})
+
+describe('first-use recommendation from Sparky', () => {
+  it.each([
+    { deskId: 'support-triage', deskName: 'Support Triage', reason: 'It turns an approved support summary into a diagnosis and a next action.',
+      objective: 'Triage the synthetic report about a blank bookings panel.', criterion: 'Record the likely cause, priority and next action.' },
+    { deskId: 'development', deskName: 'Development', reason: 'It builds software in a local repository.',
+      objective: 'Inspect and explain the booking behavior in the synthetic checkout.', criterion: 'Identify the rule and its source in the review result.' },
+  ])('recommends $deskName and accepts its first task with a new team', async ({ deskId, deskName, reason, objective, criterion }) => {
+    const profile = catalogueFolder()
+    const folder = deskId === 'development' ? testCheckout(profile) : plainFolder()
+    const content = '# Booking behavior\nA valid booking has an available time and a guest name.\n'
+    if (deskId === 'development') {
+      writeFileSync(join(folder, 'booking.md'), content)
+      execFileSync('git', ['add', 'booking.md'], { cwd: folder })
+      execFileSync('git', ['-c', 'user.name=Desk pilot fixture', '-c', 'user.email=fixture@example.test',
+        'commit', '-qm', 'Create booking fixture'], { cwd: folder })
+    }
+    const ctx = await core(profile)
+    await ctx.plugin(Chats, { dataDir: profile })
+    await ctx.plugin(Home)
+    await ctx.plugin(Work, { dataDir: profile, builderSpacingMs: 0 })
+    await ctx.plugin(SparkyDesk, { dataDir: profile, headless: true })
+    const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+    const local = createApi(ctx, { ...host, local: true })
+    const paired = createApi(ctx, { ...host, local: false, scope: 'view' })
+    const api = buildApi(<T>(method: string, ...args: unknown[]) => Promise.resolve(local.handlers[method]!(...args)) as Promise<T>, () => () => {})
+    const sparky = sparkyOf(ctx.bots.list())!
+    const permitted = 'desk-pilot-ask'
+    const otherRuntime = 'desk-pilot-full'
+    const sentBuilds: Array<{ access: string; botId: string }> = []
+    const ambiguous = 'I could triage a support report or change our booking code. Help me choose a Desk.'
+    const declared = `Start a new Desk for the first outcome we chose. ${objective}`
+    const seedName = 'Synthetic desk pilot'
+    const response = `${reason}\nACTION: start ${deskName} | ${seedName} | ${objective} | | seats: {}`
+    const runtime: BotRuntime = {
+      ...fake, id: permitted, worksInFolders: true, accessLevels: ['ask'],
+      status: async () => ({ ...await fake.status(), id: permitted, label: 'Deterministic pilot', accessLevels: ['ask'] }),
+      async *chat(request) {
+        if (request.bot.id === sparky.id) {
+          expect(request.bot.instructions).toContain('Explain why the recommended desk fits using its description above.')
+          expect(request.bot.instructions).toContain('Leave the desk field blank')
+          expect(request.bot.instructions).toContain('Support Triage')
+          expect(request.bot.instructions).toContain('Development')
+          const said = request.messages.at(-1)?.content
+          if (said === ambiguous) {
+            yield { type: 'text', delta: 'Should we triage first or change the code first?\nACTION: start | | | | seats: {}' }
+            return
+          }
+          expect(said).toBe(declared)
+          yield { type: 'text', delta: response }
+          return
+        }
+        expect(request.workspace?.access).toBe('ask')
+        expect(request.messages.at(-1)?.content).toContain(objective)
+        expect(request.messages.at(-1)?.content).toContain(criterion)
+        sentBuilds.push({ access: request.workspace!.access, botId: request.bot.id })
+        if (deskId === 'development') expect(readFileSync(join(request.workspace!.folder, 'booking.md'), 'utf8')).toBe(content)
+        yield { type: 'text', delta: deskId === 'development' ? 'booking.md specifies an available time and a guest name.' : 'The sample suggests a transient setup error. Low priority. Reproduce once before escalating.' }
+      },
+    }
+    ctx.effect(() => ctx.runtimes.add(runtime))
+    ctx.effect(() => ctx.runtimes.add({ ...fake, id: otherRuntime, accessLevels: ['full'],
+      status: async () => ({ ...await fake.status(), id: otherRuntime, label: 'Full access only', accessLevels: ['full'] }) }))
+    ctx.bots.update(sparky.id, { runtime: permitted })
+    try {
+      await ctx.runtimes.refresh()
+      expect(ctx.bots.list().map(bot => bot.id)).toEqual([sparky.id])
+      const send = async (words: string) => {
+        const before = ctx.chats.history(sparky.id).filter(message => message.role === 'assistant').length
+        await api.home.send(words)
+        await vi.waitFor(() => expect(ctx.chats.history(sparky.id).filter(message => message.role === 'assistant')).toHaveLength(before + 1))
+        return readAction(ctx.chats.history(sparky.id).at(-1)!.content, [], ctx.desks.list())
+      }
+      const undecided = await send(ambiguous)
+      expect(undecided).toMatchObject({ text: 'Should we triage first or change the code first?', action: { kind: 'create', deskName: '' } })
+      expect(undecided.action).not.toHaveProperty('deskId')
+      expect(ctx.projects.list()).toEqual([])
+      const picked = await send(declared)
+      expect(picked).toMatchObject({ text: reason, action: { kind: 'create', deskId, deskName, seed: { name: seedName, goal: objective } } })
+      if (picked.action?.kind !== 'create' || picked.action.deskId === undefined) throw new Error('The recommendation did not identify a Desk.')
+      expect(picked.action.seed.seats).toEqual({})
+      expect(ctx.projects.list()).toEqual([])
+
+      const desk = await api.desks.get(picked.action.deskId)
+      const orgId = ctx.orgs.active()
+      const available = ctx.runtimes.known().filter(item => item.id === permitted)
+      const setup = withLook(desk, startState(desk, ctx.bots.list(), available, orgId, picked.action.seed), await api.desks.look(folder), true)
+      const seat = firstTaskSeat(desk)!
+      expect(setup.seats[seat.id]).toMatchObject({ kind: 'new', runtime: permitted })
+      expect(ctx.bots.list()).toHaveLength(1)
+      const answer = answersOf(desk, setup, true)
+      const firstTask = { requestId: randomUUID(), name: 'First synthetic task', prompt: objective, acceptance: criterion }
+      const input = { deskId: desk.id, version: desk.version, orgId, answers: answer, firstTask }
+      const selected = answer.seats[seat.id]
+      if (!selected || !('create' in selected)) throw new Error('The first task requires a new builder.')
+      await expect(api.home.stageDeskConfirmation({ ...input, answers: { ...answer, seats: {
+        ...answer.seats, [seat.id]: { create: { ...selected.create, runtime: otherRuntime } },
+      } } })).rejects.toThrow(/Full access/i)
+      expect(ctx.projects.list()).toEqual([])
+      expect(sentBuilds).toEqual([])
+      expect(() => paired.handlers['home.stageDeskConfirmation']!(input)).toThrow()
+
+      await api.home.stageDeskConfirmation(input)
+      const card = ctx.sparkyDesk.chatHistory(sparky.id, true).at(-1)!
+      expect(card.card).toMatchObject({ kind: 'proposal', deskSetup: true, buttonOnly: true,
+        rows: expect.arrayContaining([
+          { label: 'First task · First synthetic task', details: expect.arrayContaining([objective, 'Acceptance criteria: ' + criterion]) },
+          { label: 'What the team may do', details: expect.arrayContaining(['Access: Ask first']) },
+        ]),
+      })
+      expect(ctx.projects.list()).toEqual([])
+      expect(sentBuilds).toEqual([])
+      if (card.id === undefined) throw new Error('The confirmation did not identify its proposal.')
+      const outcome = await api.home.decideProposal(card.id, true, 'button') as DeskSetupOutcome
+      const task = ctx.projects.task(outcome.taskId, outcome.projectId)!
+      expect(task).toMatchObject({ status: 'Backlog', dispatchState: 'held', prompt: objective, acceptance: criterion })
+      expect(ctx.projects.project(outcome.projectId)?.desk).toMatchObject({ id: deskId, version: desk.version })
+      expect(ctx.bots.list().find(bot => bot.id === task.agentId)?.id).not.toBe(sparky.id)
+      expect(sentBuilds).toEqual([])
+      expect(() => paired.handlers['tasks.start']!(task.id)).toThrow()
+
+      await api.tasks.start(task.id)
+      await vi.waitFor(() => expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review' }), { timeout: 10_000 })
+      expect(sentBuilds).toEqual([{ access: 'ask', botId: task.agentId }])
+      const delivery = ctx.projects.task(task.id)!
+      if (deskId === 'development') {
+        expect(delivery.result).toContain('booking.md specifies an available time and a guest name.')
+      } else {
+        expect(delivery.supportDeliveries?.at(-1)?.summary).toContain('Low priority')
+      }
+      const review = await import('../src/shared/review')
+      const exactDelivery = 'folderDeliveryApprovalRevision' in review && typeof review.folderDeliveryApprovalRevision === 'function'
+        ? review.folderDeliveryApprovalRevision(delivery) : undefined
+      const approved = exactDelivery === undefined
+        ? await api.tasks.approve(task.id, delivery.supportDeliveries?.at(-1)?.revision)
+        : await local.handlers['tasks.approveFolderDelivery']!(task.id, exactDelivery) as Task
+      expect(approved, JSON.stringify({ status: approved.status, notice: approved.reviewNotice, error: approved.error, dispatch: approved.dispatchState }))
+        .toMatchObject({ status: 'Done' })
+      if (deskId === 'development') expect(approved.completion).toMatchObject({ kind: 'branch-in-main' })
+      expect((await ctx.log.query({ eventPrefix: 'task.approved', taskId: task.id })).entries).toHaveLength(1)
+    } finally {
+      paired.dispose()
+      local.dispose()
+      await ctx.fiber.dispose()
+    }
   })
 })
 
