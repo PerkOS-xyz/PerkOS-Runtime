@@ -1,4 +1,4 @@
-import { readReviewArtifact, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT, type ReviewCriterionEvidence } from '../../shared/review-criterion-evidence'
+import { readReviewArtifact, readSavedReviewDiffMetadata, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT, type ReviewCriterionEvidence } from '../../shared/review-criterion-evidence'
 import { readReviewComments } from '../../shared/review-comments'
 import { readReviewFeedbackAnchor } from '../../shared/review-feedback'
 import { readTaskAttempt } from './attempt-journal'
@@ -226,10 +226,11 @@ function readReviewCriterionEvidence(value: unknown): ReviewCriterionEvidence[] 
       const artifact = readReviewArtifact(field(entry, 'artifact'))
       const captureComputer = artifact?.kind === 'capture' ? boundedText(field(entry, 'captureComputer'), 128) : undefined
       const checkComputer = artifact?.kind === 'check' ? boundedText(field(entry, 'checkComputer'), 128) : undefined
+      const savedDiff = artifact?.kind === 'diff' ? readSavedReviewDiffMetadata(field(entry, 'savedDiff')) : undefined
       return typeof line === 'number' && Number.isSafeInteger(line) && line > 0 && criterion && label && artifact
         && typeof criterionHash === 'string' && /^[a-f0-9]{64}$/.test(criterionHash)
         ? [{ line, criterion, criterionHash, label, artifact, ...(captureComputer === undefined ? {} : { captureComputer }),
-          ...(checkComputer === undefined ? {} : { checkComputer }) }] : []
+          ...(checkComputer === undefined ? {} : { checkComputer }) , ...(savedDiff === undefined ? {} : { savedDiff }) }] : []
     })
     return links.length === 0 ? [] : [{ runId, revision, attempt, links }]
   })

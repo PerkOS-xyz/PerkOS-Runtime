@@ -63,6 +63,8 @@ import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, Task
 import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import { artifactProof, CAPTURE_UNAVAILABLE, CHECK_RECEIPT_UNAVAILABLE, readVerifiedCapture, reviewCheckStates, savedReviewCheck, verifiedCaptureData, verifiedReviewArtifact } from './core/review-criterion-evidence'
 import { LINK_REVIEW_CRITERION_EVIDENCE, readReviewArtifact, readReviewCaptureRef, readReviewCheckReceipt, readReviewCheckRef, REVIEW_CHECKS, reviewChecksRevision, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT, type ReviewCaptureRef, type ReviewCheckRef } from '../shared/review-criterion-evidence'
+import { isSavedReviewDiffText, readSavedReviewDiff, saveReviewDiff } from './core/review-diff-store'
+import { readReviewDiffRef, REVIEW_CRITERION_DIFF, type ReviewDiffRef } from '../shared/review-criterion-evidence'
 import { gitReviewLineMatches, gitReviewPatch } from './core/git-review-feedback'
 import { LinkUnavailable } from './core/node-link'
 import type {} from './core/account'
@@ -281,7 +283,7 @@ const PROJECT_DECISIONS = 'projects.sparky.decisions'
 const DECISIONS_DESKTOP_ONLY = 'Open project decisions in a PerkOS Runtime desktop window.'
 
 /** Agent runs may not read this evidence or the person's decisions. */
-const READS_CLOSED_TO_AGENTS: ReadonlySet<string> = new Set(['logs.query', 'logs.queryAll', TASK_RUN_EVIDENCE, PROJECT_DECISIONS, FOLDER_DELIVERY_FILE, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK])
+const READS_CLOSED_TO_AGENTS: ReadonlySet<string> = new Set(['logs.query', 'logs.queryAll', TASK_RUN_EVIDENCE, PROJECT_DECISIONS, FOLDER_DELIVERY_FILE, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF])
 /** The calls of `VIEW_CALLS` that change something small for a person who is looking: not for an agent's run. */
 const FOR_A_PERSON_LOOKING: ReadonlySet<string> = new Set(['orgs.setActive', 'runtimes.refresh', 'projects.sparky.read', 'recap.seen', 'recap.markSeen'])
 
@@ -308,7 +310,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'routines.list',
   'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.folderReady', 'projects.folderReadiness', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', PROJECT_DECISIONS, 'plans.get', 'coordination.get', 'brakes.get',
-  'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', REVIEW_CHECKS, TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'proof.image', REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, 'checks.list', 'checks.slots',
+  'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', REVIEW_CHECKS, TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'proof.image', REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF, 'checks.list', 'checks.slots',
   'inbox.proposals', 'chats.history', 'chats.live', 'chats.folder', 'chats.access',
   'knowledge.folder', 'knowledge.scopes', 'knowledge.notes', 'knowledge.read', 'knowledge.search', 'knowledge.overview', 'knowledge.export', 'knowledge.privacy', 'folders.info',
   'nodes.self', 'nodes.list', 'nodes.load', 'nodes.builderStatus', 'nodes.cleanupStatus', 'nodes.call', 'remote.me', 'openExternal', 'router.overview',
@@ -712,6 +714,14 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (receipt === undefined) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
       return receipt
     } catch { throw new Error(CHECK_RECEIPT_UNAVAILABLE) }
+  }
+  const diffUnavailable = 'This saved diff is unavailable.'
+  const linkedReviewDiff = async (computer: string, taskId: string, projectId: string, ref: ReviewDiffRef): Promise<string> => {
+    try {
+      const data = await ctx.nodes.call(computer, REVIEW_CRITERION_DIFF, [taskId, projectId, ref], through())
+      if (isSavedReviewDiffText(data, { sha256: ref.contentSha256, size: ref.size })) return data
+    } catch { /* A disconnected or unauthorized computer has no available copy. */ }
+    throw new Error(diffUnavailable)
   }
   const desktopPeer = host.peer !== undefined && behind?.for.kind === 'person' && behind.for.device === undefined && !device
   const windowCaller = host.local && host.peer === undefined
@@ -2535,6 +2545,38 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         return receipt
       } catch { throw new Error(CHECK_RECEIPT_UNAVAILABLE) }
     },
+    [REVIEW_CRITERION_DIFF]: async (taskId, projectId, value) => {
+      const ref = readReviewDiffRef(value)
+      if ((!windowCaller && !desktopPeer) || ref === undefined || typeof taskId !== 'string' || !taskId
+        || typeof projectId !== 'string' || !projectId || protectedPath(ref.path)) throw new Error(diffUnavailable)
+      const lookup = () => {
+        const task = ctx.projects.task(taskId, projectId)
+        if (task?.id !== taskId || task.projectId !== projectId || !visibleToCaller(projectId)) throw new Error(diffUnavailable)
+        if (host.peer !== undefined) {
+          const grant = linkGrants.get(ctx.root)?.(host.peer)
+          if (grant === undefined || !linkCall(ctx, grant, REVIEW_CRITERION_DIFF, [taskId, projectId, ref]).allowed) {
+            throw new Error(diffUnavailable)
+          }
+        }
+        const entry = task.reviewCriterionEvidence?.find(group => group.runId === ref.runId && group.revision === ref.revision)
+        const link = entry?.links.find(item => item.line === ref.line && item.criterionHash === ref.criterionHash
+          && item.artifact.kind === 'diff' && item.artifact.path === ref.path && item.artifact.sha256 === ref.sha256
+          && item.savedDiff?.sha256 === ref.contentSha256 && item.savedDiff.size === ref.size)
+        const saved = link?.savedDiff
+        if (saved === undefined || (saved.oldPath !== undefined && protectedPath(saved.oldPath))) throw new Error(diffUnavailable)
+        return saved
+      }
+      const saved = lookup()
+      const here = saved.computer === ctx.nodes.self().id
+      if (!here && host.peer !== undefined) throw new Error(diffUnavailable)
+      try {
+        const diff = here
+          ? readSavedReviewDiff(ctx.db.dataDir, { taskId, projectId, runId: ref.runId, revision: ref.revision, path: ref.path, sha256: ref.sha256 }, saved)
+          : await linkedReviewDiff(saved.computer, taskId, projectId, ref)
+        if (!isDeepStrictEqual(lookup(), saved)) throw new Error(diffUnavailable)
+        return diff
+      } catch { throw new Error(diffUnavailable) }
+    },
     [LINK_FOLDER_CRITERION_EVIDENCE]: (id, value, criterionValue, fileValue) => {
       requireWindowApproval()
       const taskId = text(id, 'task')
@@ -2604,9 +2646,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         }
         const before = lookup()
         // Silent: unreadable or changed artifacts cannot be linked as evidence.
-        const label = await verifiedReviewArtifact(ctx, before.task, artifact).catch(() => undefined)
+        const verified = await verifiedReviewArtifact(ctx, before.task, artifact).catch(() => undefined)
         const { task, attempt, from } = lookup()
-        if (!label || task.worktree !== before.task.worktree
+        if (!verified || !verified.label || task.worktree !== before.task.worktree
           || !isDeepStrictEqual(artifactProof(task, artifact), artifactProof(before.task, artifact))) {
           throw new Error('The owner could not verify this evidence for the current delivery.')
         }
@@ -2615,15 +2657,26 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         const links = same?.links ?? []
         const next = {
           line: criterion.line, criterion: criterion.text.slice(0, FOLDER_CRITERION_LABEL_LIMIT),
-          criterionHash: createHash('sha256').update(criterion.text).digest('hex'), label: label.slice(0, 260), artifact,
+          criterionHash: createHash('sha256').update(criterion.text).digest('hex'), label: verified.label.slice(0, 260), artifact,
         }
-        if (links.some(({ captureComputer: _, checkComputer: __, ...link }) => isDeepStrictEqual(link, next))) return task
-        if (links.length >= REVIEW_EVIDENCE_LIMIT) throw new Error('This review already has ten evidence links.')
+        const previous = links.find(({ captureComputer: _, checkComputer: __, savedDiff: ___, ...link }) => isDeepStrictEqual(link, next))
+        if (previous !== undefined && artifact.kind !== 'diff') return task
+        if (previous === undefined && links.length >= REVIEW_EVIDENCE_LIMIT) throw new Error('This review already has ten evidence links.')
         const captureComputer = artifact.kind === 'capture' ? artifactProof(before.task, artifact)?.capture?.computer : undefined
-        const linked = artifact.kind === 'check' ? { ...next, checkComputer: ctx.nodes.self().id }
-          : captureComputer === undefined ? next : { ...next, captureComputer }
+        let savedDiff
+        if (artifact.kind === 'diff') {
+          if (verified.file === undefined) throw new Error('The owner could not verify this evidence for the current delivery.')
+          const { path, sha256 } = artifact
+          try {
+            savedDiff = saveReviewDiff(ctx.db.dataDir, { taskId, projectId: task.projectId, runId: attempt.runId, revision, path, sha256 },
+              verified.file, ctx.nodes.self().id)
+          } catch { throw new Error('The owner could not save this diff as evidence for the current delivery.') }
+        }
+        const linked = { ...next, ...(artifact.kind === 'check' ? { checkComputer: ctx.nodes.self().id } : {}), ...(captureComputer === undefined ? {} : { captureComputer }), ...(savedDiff === undefined ? {} : { savedDiff }) }
+        if (isDeepStrictEqual(previous, linked)) return task
+        const retained = previous === undefined ? [...links, linked] : links.map(item => item === previous ? linked : item)
         const recorded = ctx.projects.record(taskId, { reviewCriterionEvidence: [...history.filter(item => item !== same),
-          { runId: attempt.runId, revision, attempt: attempt.runNumber, links: [...links, linked] },
+          { runId: attempt.runId, revision, attempt: attempt.runNumber, links: retained },
         ].slice(-REVIEW_EVIDENCE_HISTORY) }, from)
         ctx.get('log')?.write('info', 'task.criterion_evidence', {
           projectId: task.projectId, taskId, taskCode: task.code, by: from, data: { runId: attempt.runId, criterionLine: criterion.line },
@@ -3582,6 +3635,14 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
           throw new Error(CHECK_RECEIPT_UNAVAILABLE)
         }
         return linkedReviewCheck(text(nodeId, 'computer'), taskId, projectId, ref)
+      }
+      if (method === REVIEW_CRITERION_DIFF) {
+        requireWindowSetting()
+        const [taskId, projectId, value] = Array.isArray(args) ? args : []
+        const ref = readReviewDiffRef(value)
+        if (typeof taskId !== 'string' || !taskId || typeof projectId !== 'string' || !projectId || ref === undefined
+          || protectedPath(ref.path)) throw new Error(diffUnavailable)
+        return linkedReviewDiff(text(nodeId, 'computer'), taskId, projectId, ref)
       }
       if (method === MAIN_TEST_CALL) throw new Error(NOT_FOR_AN_AGENT)
       if (typeof method === 'string' && method.startsWith('listeners.')) throw new Error(NOT_FROM_A_DEVICE)

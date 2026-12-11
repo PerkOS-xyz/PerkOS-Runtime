@@ -1486,12 +1486,14 @@ async function readTaskDiff(folder: string, limit: number, metadataOnly: boolean
   const files: TaskDiffFile[] = []
   const omitted: string[] = []
   let used = 0
+  // An exact Review patch has stable file headers even if the checkout configures custom prefixes.
+  const prefixes = version === undefined ? [] : ['--no-color', '--src-prefix=a/', '--dst-prefix=b/']
   for (const entry of entries) {
     if (onlyPath !== undefined && entry.path !== onlyPath) continue
     if (metadataOnly) { files.push({ ...entry, diff: '' }); continue }
     const result = await git(folder, untracked.includes(entry.path)
       ? ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--', '/dev/null', entry.path]
-      : ['diff', '--no-ext-diff', '--no-textconv', '--find-renames', base, ...(version ? [version.head] : []), '--', ...(entry.oldPath ? [`:(literal)${entry.oldPath}`] : []), `:(literal)${entry.path}`])
+      : ['diff', '--no-ext-diff', '--no-textconv', '--find-renames', ...prefixes, base, ...(version ? [version.head] : []), '--', ...(entry.oldPath ? [`:(literal)${entry.oldPath}`] : []), `:(literal)${entry.path}`])
     if (used + result.stdout.length > limit) { omitted.push(entry.path); continue }
     if (result.code !== 0 && !(untracked.includes(entry.path) && result.code === 1)) throw failure(result, 'Git could not read a file diff.')
     used += result.stdout.length

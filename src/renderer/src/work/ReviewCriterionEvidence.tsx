@@ -1,9 +1,47 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useId, useState } from 'react'
 import type { Task } from '../../../shared/contract'
 import { currentCapture, currentCheck, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, type ReviewArtifact, type ReviewCaptureRef, type ReviewCheckReceipt, type ReviewCheckRef, type ReviewCheckState } from '../../../shared/review-criterion-evidence'
 import { reviewDeliveryRevision } from '../../../shared/review'
 import { reviewCriteria } from '../../../shared/review-feedback'
 import { useOnDevice } from '../remote/device'
+import { REVIEW_CRITERION_DIFF, type ReviewDiffRef } from '../../../shared/review-criterion-evidence'
+
+function SavedDiff({ taskId, projectId, diff, computer, linked }: {
+  taskId: string; projectId: string; diff: ReviewDiffRef; computer: string; linked: boolean
+}) {
+  const [open, setOpen] = useState(false)
+  const [text, setText] = useState<string | null>()
+  const panel = useId()
+  const { runId, revision, line, criterionHash, path, sha256, contentSha256, size } = diff
+
+  useEffect(() => {
+    if (!open) return
+    let active = true
+    const ref = { runId, revision, line, criterionHash, path, sha256, contentSha256, size }
+    const stop = window.perkos.onEvent(event => {
+      if (event.type !== 'node/reset' || event.nodeId !== computer) return
+      active = false
+      setText(null)
+    })
+    const request = linked ? window.perkos.nodes.call<string>(computer, REVIEW_CRITERION_DIFF, [taskId, projectId, ref])
+      : window.perkos.tasks.reviewCriterionDiff(taskId, projectId, ref)
+    void request.then(result => { if (active) setText(typeof result === 'string' && result !== '' ? result : null) })
+      .catch(() => { if (active) setText(null) })
+    return () => { active = false; stop() }
+  }, [open, taskId, projectId, runId, revision, line, criterionHash, path, sha256, contentSha256, size, computer, linked])
+
+  return <div>
+    <button type="button" className="ghost" aria-expanded={open} aria-controls={panel}
+      onClick={() => { if (open) setText(undefined); setOpen(!open) }}>
+      {open ? 'Close saved diff' : 'Open saved diff'}
+    </button>
+    <div id={panel} hidden={!open}>
+      {open && (text === undefined ? <p role="status">Opening saved diff…</p>
+        : text === null ? <p role="alert">This saved diff is unavailable.</p>
+          : <pre className="git-diff task-diff" tabIndex={0} aria-label={'Saved diff for ' + path}>{text}</pre>)}
+    </div>
+  </div>
+}
 
 function SavedScreenshot({ taskId, projectId, capture, origin, label }: {
   taskId: string; projectId: string; capture: ReviewCaptureRef; origin: string | undefined; label: string
@@ -76,7 +114,7 @@ export function ReviewCriterionEvidence({ task, editable, diff, checks, linkedNo
   const [message, setMessage] = useState('')
   const [error, setError] = useState(false)
   const history = (task.reviewCriterionEvidence ?? []).flatMap(group => group.links
-    .filter(item => linkedNode === undefined || item.artifact.kind === 'capture' || (!onDevice && item.artifact.kind === 'check'))
+    .filter(item => linkedNode === undefined || item.artifact.kind === 'capture' || !onDevice)
     .map(item => ({ group, item })))
   const criteria = reviewCriteria(task.acceptance)
   const artifacts: Array<{ artifact: ReviewArtifact; label: string }> = []
@@ -113,7 +151,7 @@ export function ReviewCriterionEvidence({ task, editable, diff, checks, linkedNo
   return <section aria-label="Checks and artifact evidence">
     <h4>Checks and artifact evidence</h4>
     {history.length > 0 && <ul>{history.map(({ group, item }) => <li
-      key={JSON.stringify([task.projectId, task.id, group.runId, group.revision, item.line, item.criterionHash, item.label, item.artifact, item.captureComputer, item.checkComputer, linkedNode])}>
+      key={JSON.stringify([task.projectId, task.id, group.runId, group.revision, item.line, item.criterionHash, item.label, item.artifact, item.captureComputer, item.checkComputer, item.savedDiff, linkedNode])}>
       Attempt {group.attempt} · {item.criterion} · {item.label}
       {!onDevice && item.artifact.kind === 'capture' && <SavedScreenshot taskId={task.id} projectId={task.projectId}
         label={item.label} origin={linkedNode === undefined ? undefined : item.captureComputer}
@@ -121,6 +159,11 @@ export function ReviewCriterionEvidence({ task, editable, diff, checks, linkedNo
       {!onDevice && item.artifact.kind === 'check' && <SavedCheck taskId={task.id} projectId={task.projectId}
         origin={item.checkComputer ?? linkedNode} linked={linkedNode !== undefined}
         check={{ runId: group.runId, revision: group.revision, line: item.line, criterionHash: item.criterionHash, receipt: item.artifact.receipt }} />}
+      {!onDevice && item.artifact.kind === 'diff' && (item.savedDiff === undefined
+        ? <p>This saved diff is unavailable.</p>
+        : <SavedDiff taskId={task.id} projectId={task.projectId} computer={item.savedDiff.computer} linked={linkedNode !== undefined}
+          diff={{ runId: group.runId, revision: group.revision, line: item.line, criterionHash: item.criterionHash,
+            path: item.artifact.path, sha256: item.artifact.sha256, contentSha256: item.savedDiff.sha256, size: item.savedDiff.size }} />)}
     </li>)}</ul>}
     {canLink && <div className="review-actions">
       <label>Acceptance criterion

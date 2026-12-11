@@ -1,4 +1,4 @@
-import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK } from './review-criterion-evidence'
+import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF } from './review-criterion-evidence'
 import { COMMENT_ON_REVIEW } from './review-comments'
 import { SEND_BACK_REVIEW_ANCHOR } from './review-feedback'
 import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from './folder-delivery'
@@ -242,6 +242,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       linkReviewCriterionEvidence: (id, revision, criterion, artifact) => call(LINK_REVIEW_CRITERION_EVIDENCE, id, revision, criterion, artifact),
       reviewCriterionCapture: (id, projectId, ref) => call(REVIEW_CRITERION_CAPTURE, id, projectId, ref),
       reviewCriterionCheck: (id, projectId, ref) => call(REVIEW_CRITERION_CHECK, id, projectId, ref),
+      reviewCriterionDiff: (id, projectId, ref) => call(REVIEW_CRITERION_DIFF, id, projectId, ref),
       reviewEvidence: (id, reviewId) => call('tasks.reviewEvidence', id, reviewId),
       reviewChecks: (id, revision) => call(REVIEW_CHECKS, id, revision),
       folder: (id, path) => call('tasks.folder', id, path),
