@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from 'react'
-import type { KernelCloudReservationReceipt, KernelCloudTransferPreview, KernelExecutionView } from '../../../shared/kernel-execution'
+import type { KernelCloudTransferPreview, KernelExecutionView } from '../../../shared/kernel-execution'
 
 export function KernelProject({ projectId }: { projectId: string }) {
   const id = useId()
@@ -66,7 +66,6 @@ export function KernelProject({ projectId }: { projectId: string }) {
 
 function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: string; reservationAvailable: boolean }) {
   const [preview, setPreview] = useState<KernelCloudTransferPreview>()
-  const [reservation, setReservation] = useState<KernelCloudReservationReceipt>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const kernel = window.perkos.kernelExecution
@@ -75,7 +74,6 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
     setBusy(true)
     setError('')
     setPreview(undefined)
-    setReservation(undefined)
     try { setPreview(await kernel.previewCloudTransfer(projectId)) }
     catch (error) { setError(error instanceof Error ? error.message : String(error)) }
     finally { setBusy(false) }
@@ -86,9 +84,13 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
     setError('')
     try {
       const receipt = await kernel.reserveCloudTransfer(projectId, revision)
-      if (receipt) setReservation(receipt)
-    } catch (error) { setError(error instanceof Error ? error.message : String(error)) }
-    finally { setBusy(false) }
+      if (receipt) setPreview(current => current?.revision === revision ? { ...current, reservation: receipt } : current)
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error))
+      // After a lost response, refresh the durable state without starting another reservation.
+      const current = await kernel.previewCloudTransfer(projectId).catch(() => undefined)
+      setPreview(current?.revision === revision ? current : undefined)
+    } finally { setBusy(false) }
   }
 
   async function confirm(revision: string): Promise<void> {
@@ -104,6 +106,8 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
     } finally { setBusy(false) }
   }
 
+  const reservation = preview?.reservation
+  const recovering = reservation?.state === 'request-started'
   return <section aria-label="Cloud transfer preview">
     <button type="button" className="ghost" disabled={busy}
       onClick={() => void show()}>{preview ? 'Refresh Cloud preview' : 'Preview Cloud transfer'}</button>
@@ -117,10 +121,16 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
           Cloud transfer requires a separate flow.</p>
         : <button type="button" className="ghost" disabled={busy}
           onClick={() => void confirm(preview.revision)}>Record transfer intent</button>}
-      {preview.receipt && reservationAvailable && (reservation
-        ? <p role="status">Cloud destination reserved. Import pending. Receipt <code>{reservation.receiptId}</code></p>
-        : <button type="button" className="ghost" disabled={busy}
-          onClick={() => void reserve(preview.revision)}>Reserve Cloud destination</button>)}
+      {reservation?.state === 'pending-import' && <p role="status">
+        Cloud destination reserved. Import pending in the last receipt. Receipt <code>{reservation.receiptId}</code>
+      </p>}
+      {reservation?.state === 'needs-recovery' && <p role="status">
+        Restore the enrolled connection and matching reservation record to recover this transfer.
+      </p>}
+      {recovering && <p role="status">The source may already be closed to new work. Recover the existing reservation.</p>}
+      {preview.receipt && reservationAvailable && (reservation === undefined || recovering) &&
+        <button type="button" className="ghost" disabled={busy}
+          onClick={() => void reserve(preview.revision)}>{recovering ? 'Recover Cloud reservation' : 'Reserve Cloud destination'}</button>}
     </>}
     {error && <p role="alert">{error}</p>}
   </section>

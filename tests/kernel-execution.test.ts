@@ -254,6 +254,7 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     const preview = ctx.kernelExecution.previewCloudTransfer(project.id)
     const path = join(dir, 'kernel-cloud-reservations', preview.key + '.json')
     const method = 'kernelExecution.reserveCloudTransfer'
+    const display = () => desktop!.handlers['kernelExecution.previewCloudTransfer']!(project.id) as typeof preview
     const start = () => desktop!.handlers[method]!(project.id, preview.revision) as Promise<unknown>
     expect(ctx.kernelExecution.view(project.id).cloudTransferReservation).toBe(true)
     const agent = createApi(ctx, { ...host, local: false, scope: 'coordinate', mcp: true })
@@ -282,20 +283,38 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     })
     expect(readFileSync(path, 'utf8')).not.toContain(permit)
     expect(readJson(path, null)).toMatchObject({ intentKey: preview.key, state: 'request-started' })
-    expect(ctx.kernelExecution.previewCloudTransfer(project.id).receipt?.state).toBe('recorded-locally')
+    expect(display()).toMatchObject({ receipt: { state: 'recorded-locally' }, reservation: { state: 'request-started' } })
     desktop?.dispose()
     await ctx.fiber.dispose()
     ctx = await boot(dir)
     await load()
+    expect(display().reservation).toEqual({ state: 'request-started' })
+    expect(connector.requestGrant).toHaveBeenCalledTimes(1)
     endpoint.origin = 'https://127.0.0.1:3'
+    expect(display().reservation).toEqual({ state: 'needs-recovery' })
     await expect(start()).rejects.toThrow('different binding')
     endpoint.origin = 'https://127.0.0.1:2'
     const recovered = await start()
     expect(recovered).toMatchObject({ intentKey: preview.key, state: 'pending-import', receiptId: 'destination_receipt' })
+    const showed = display()
+    expect(showed.reservation).toEqual(recovered)
+    expect(showed.reservation).not.toHaveProperty('binding')
+    expect(JSON.stringify(showed)).not.toContain(permit)
     await expect(start()).resolves.toEqual(recovered)
+    await ctx.fiber.dispose()
+    desktop?.dispose()
+    ctx = await boot(dir)
+    await load()
+    expect(display().reservation).toEqual(recovered)
+    endpoint.origin = 'https://127.0.0.1:3'
+    expect(display().reservation).toEqual({ state: 'needs-recovery' })
+    endpoint.origin = 'https://127.0.0.1:2'
+    writeFileSync(path, '{invalid')
+    expect(display().reservation).toEqual({ state: 'needs-recovery' })
+    await expect(start()).rejects.toThrow('record is unreadable')
     expect(reserve).toHaveBeenCalledTimes(2)
     expect(connector.requestGrant).toHaveBeenCalledTimes(2)
-    expect(readFileSync(path, 'utf8')).not.toContain(permit)
+    expect(display().receipt?.state).toBe('recorded-locally')
   } finally {
     desktop?.dispose()
     reserve.mockRestore()
