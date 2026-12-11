@@ -2039,10 +2039,13 @@ export type LendingReconciliation =
       pendingClaims: number
       divergentClaims: number
       observedUsage: LendingUsage
+      /** Agreement between signed meter snapshots and the receipts for these exact journal heads. */
+      metering?: 'agreed' | 'different' | 'unverified'
     }
 
 export type LendingAudit = {
   grant: LendingGrant; issuerKey: PublicJwk; journal: LendingJournal; receiptHashes: string[]; summary: LendingAuditSummary
+  meteringProof?: string
 }
 
 export const LENDING_TASK_STATES = ['queued', 'running', 'waiting for an answer', 'done', 'failed', 'cancelled', 'rejected'] as const
