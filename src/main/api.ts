@@ -1963,6 +1963,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (handoffs === undefined) throw new Error('This Runtime cannot record Desk handoffs.')
       return handoffs.decide(text(project, 'project'), text(id, 'task'), text(requestId, 'request'), decision)
     },
+    'tasks.createDeskHandoffFollowUp': (project, id, requestId) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      const handoffs = ctx.get('desks')?.handoffs
+      if (handoffs === undefined) throw new Error('This Runtime cannot record Desk handoffs.')
+      return handoffs.createFollowUp(text(project, 'project'), text(id, 'task'), text(requestId, 'request'))
+    },
     'tasks.sendBack': (id, note, request) => sendBack(id, note, startsBy(),
       host.peer === undefined ? sendBackRequestId(request) : undefined,
       host.peer !== undefined && typeof request === 'object' && request !== null

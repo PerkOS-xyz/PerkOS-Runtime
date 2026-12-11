@@ -34,13 +34,16 @@ export interface DeskHandoff extends Omit<DeskHandoffDraft, 'fromSeat' | 'toSeat
   expiresAt: number
   decidedAt?: number
   decidedBy?: 'person'
+  followUpRevokedAt?: number
 }
+
+type DeskHandoffFollowUp = { state: 'ready' | 'unavailable' } | { state: 'created'; taskId: string; taskCode?: string }
 
 export interface DeskHandoffView {
   attempt?: { runId: string; runNumber: number }
   senders: DeskHandoffSeat[]
   recipients: DeskHandoffSeat[]
-  handoffs: DeskHandoff[]
+  handoffs: Array<DeskHandoff & { followUp?: DeskHandoffFollowUp }>
 }
 
 export const DESK_HANDOFF_LIMITS = { brief: 2000, acceptance: 1000, tokenBudget: 2_000_000 } as const

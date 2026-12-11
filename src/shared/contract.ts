@@ -2667,6 +2667,7 @@ export interface PerkosApi {
     deskHandoffs(projectId: string, taskId: string): Promise<import('./desk-handoff').DeskHandoffView | undefined>
     offerDeskHandoff(projectId: string, taskId: string, draft: import('./desk-handoff').DeskHandoffDraft): Promise<import('./desk-handoff').DeskHandoff>
     decideDeskHandoff(projectId: string, taskId: string, requestId: string, decision: import('./desk-handoff').DeskHandoffDecision): Promise<import('./desk-handoff').DeskHandoff>
+    createDeskHandoffFollowUp(projectId: string, taskId: string, requestId: string): Promise<Task>
     sendBack(id: string, note: string, requestId?: string): Promise<void | QueuedLinkedCall>
     sendBackReview(id: string, note: string, revision: string): Promise<void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */

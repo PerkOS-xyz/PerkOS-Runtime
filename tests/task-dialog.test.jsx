@@ -102,9 +102,16 @@ it('offers and records a decision for a Desk handoff on this task attempt', asyn
   const offerDeskHandoff = vi.fn(async (projectId, taskId, draft) => handoffs.push({
     ...draft, projectId, taskId, runNumber: 2, from, to, state: 'pending', expiresAt: Date.now() + 3600_000,
   }))
-  const decideDeskHandoff = vi.fn(async (_projectId, _taskId, _requestId, decision) => { handoffs[0].state = decision })
+  const decideDeskHandoff = vi.fn(async (_projectId, _taskId, _requestId, decision) => {
+    handoffs[0].state = decision
+    handoffs[0].followUp = { state: 'ready' }
+  })
+  const createDeskHandoffFollowUp = vi.fn(async () => {
+    handoffs[0].followUp = { state: 'created', taskId: 'follow-up', taskCode: 'TASK-77' }
+    throw new Error('Lost response')
+  })
   const update = vi.fn()
-  window.perkos = { tasks: { deskHandoffs, offerDeskHandoff, decideDeskHandoff, update } }
+  window.perkos = { tasks: { deskHandoffs, offerDeskHandoff, decideDeskHandoff, createDeskHandoffFollowUp, update } }
   const node = document.createElement('div')
   root = createRoot(node)
   await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
@@ -132,6 +139,11 @@ it('offers and records a decision for a Desk handoff on this task attempt', asyn
   await act(async () => button('Accept').click())
   expect(decideDeskHandoff).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, requestId, 'accepted')
   expect(handoff.textContent).toContain('Attempt 2 · Accepted')
+  await act(async () => button('Create follow-up in Backlog').click())
+  expect(createDeskHandoffFollowUp).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, requestId)
+  expect(handoff.textContent).toContain('Follow-up task TASK-77')
+  expect(handoff.textContent).not.toContain('Lost response')
+  expect(button('Create follow-up in Backlog')).toBeUndefined()
   expect(update).not.toHaveBeenCalled()
 
   await act(async () => {
