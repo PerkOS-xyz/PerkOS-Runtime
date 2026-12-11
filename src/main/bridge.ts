@@ -184,7 +184,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   }
   const linkDecisions = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
     'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat',
-    'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant'])
+    'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant', 'tasks.knowledgeEvidence'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
       if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || linkDecisions.has(name)) {

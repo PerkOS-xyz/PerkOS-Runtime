@@ -127,6 +127,15 @@ it('sums up a run every 10 minutes and always writes knowledge events', async ()
   expect((await ask(ctx, { eventPrefix: 'knowledge.sent' })).filter(entry => entry.event === 'knowledge.sent')).toHaveLength(3)
 })
 
+it('shows counts for existing Knowledge journal entries without returning earlier titles', async () => {
+  const { ctx, file } = await journal()
+  writeFileSync(file, JSON.stringify({ ts: new Date(T0).toISOString(), level: 'info', event: 'knowledge.sent',
+    data: { titles: ['Old private title'] } }) + '\n')
+  const entries = await ask(ctx, { eventPrefix: 'knowledge.sent' })
+  expect(entries).toEqual([expect.objectContaining({ data: { sourceCount: 1 } })])
+  expect(JSON.stringify(entries)).not.toContain('Old private title')
+})
+
 it('folds 208 identical lines of TASK-71 into 1 line, even when their data changes', async () => {
   const { ctx, clock, file } = await journal()
   for (let n = 0; n < 208; n++) {

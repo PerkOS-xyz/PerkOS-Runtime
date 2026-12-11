@@ -180,6 +180,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease',
+  'tasks.knowledgeEvidence',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
@@ -1924,6 +1925,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'tasks.note': (id, note, restart) => {
       const from = startsBy()
       return onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), from, restart === true))
+    },
+    'tasks.knowledgeEvidence': (projectId, taskId) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      return ctx.get('knowledge')?.dispatchSources(text(projectId, 'project'), text(taskId, 'task'))
     },
     'tasks.sendBack': (id, note, request) => sendBack(id, note, startsBy(),
       host.peer === undefined ? sendBackRequestId(request) : undefined,

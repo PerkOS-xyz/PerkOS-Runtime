@@ -1378,7 +1378,7 @@ describe('project rules', () => {
     ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'builtin' }))
     const reviewer = ctx.bots.create({ ...agent, name: 'Reviewer', role: 'reviewer', runtime: 'builtin' })
     await ctx.work.reviewAnswer(reviewer.id, prompt)
-    const rulesSent = { titles: [ctx.knowledge.ruleNotes(project.id)[0]!.title] }
+    const rulesSent = { sourceCount: 1 }
     const journal = async (agentId: string) => (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId })).entries.map(entry => entry.data)
     expect(await journal(builder.id)).toEqual([rulesSent])
     expect(await journal(reviewer.id)).toEqual([rulesSent])

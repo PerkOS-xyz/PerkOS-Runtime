@@ -1,3 +1,4 @@
+import { TaskKnowledgeEvidence } from './TaskKnowledgeEvidence'
 import { ReviewMedia } from './ReviewMedia'
 import { resolveBoardColumn, type BoardColumn } from '../../../shared/board-columns'
 import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
@@ -684,6 +685,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   <ul>{slice.files.map(file => <li key={file}>{file}</li>)}</ul>
                 </li>)}</ol>}
               </section>}
+              {!onDevice && task?.attempt !== undefined && window.perkos.tasks.knowledgeEvidence !== undefined &&
+                <TaskKnowledgeEvidence key={task.attempt.runId} projectId={task.projectId} taskId={task.id} />}
               <EditFields folded={task?.status === 'Done'}>
                 <div className="field">
                   <label htmlFor="task-name">Task</label>

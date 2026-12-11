@@ -2810,9 +2810,7 @@ it.each([
     }
     if (!labelled) expect(prompt).toBe(original)
     const entries = (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId: builder.id })).entries
-    const titles = ['Open checklist', ...(seesPrivate ? [rule.title, matched.title, fallback.title] : [])]
-    expect(entries.map(entry => entry.data)).toEqual([{ titles: expect.arrayContaining(titles) }])
-    expect((entries[0]?.data as { titles?: string[] })?.titles).toHaveLength(titles.length)
+    expect(entries.map(entry => entry.data)).toEqual([{ sourceCount: seesPrivate ? 4 : 1 }])
   } finally { await ctx.fiber.dispose() }
 })
 
@@ -2904,7 +2902,7 @@ it.each([
       ])
     }
     const entries = (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId: reviewer.id })).entries
-    expect(entries.map(entry => entry.data)).toEqual([{ titles: [open.title] }])
+    expect(entries.map(entry => entry.data)).toEqual([{ sourceCount: 1 }])
     if (protectedRoute) {
       const cut = reviewPrompt({ ...item, result: oldResult }, diff.repeat(1000))
       const readRules = vi.spyOn(ctx.knowledge, 'rules')
@@ -3046,7 +3044,7 @@ it.each([
       expect(prompt).not.toContain(rule.body)
     }
     const entries = (await reviewer.log.query({ eventPrefix: 'knowledge.sent', agentId: agent.id })).entries
-    expect(entries.map(entry => entry.data)).toEqual([{ titles: evidence === 'owner-approved' ? [rule.title] : [] }])
+    expect(entries.map(entry => entry.data)).toEqual([{ sourceCount: evidence === 'owner-approved' ? 1 : 0 }])
   } finally {
     await reviewer.fiber.dispose()
     await owner.fiber.dispose()

@@ -2633,6 +2633,7 @@ export interface PerkosApi {
   proof: { image(taskId: string, id: string): Promise<string> }
   media: { settings(): Promise<MediaSettings>; save(settings: MediaSettings): Promise<MediaSettings> }
   tasks: {
+    knowledgeEvidence(projectId: string, taskId: string): Promise<import('./knowledge-evidence').KnowledgeEvidence | undefined>
     buildWaits(projectId: string): Promise<Record<string, BuildWait>>
     moveWaitingBuild(taskId: string, ownerNode: string, agentId: string): Promise<void>
     list(projectId: string): Promise<Task[]>
