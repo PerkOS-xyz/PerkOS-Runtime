@@ -14,9 +14,10 @@ import { readyToRoute } from '../src/shared/routing'
 import { businessScope } from '../src/shared/knowledge-privacy'
 import { createApi } from '../src/main/api'
 import { linkCall, linkEvent } from '../src/main/link-permission'
-import type { Account } from '../src/main/core/account'
+import type { Account, CloudExecutionGrantAction } from '../src/main/core/account'
 import { Bots } from '../src/main/core/bots'
 import * as CloudReservation from '../src/main/core/kernel-cloud-reservation'
+import { cloudExecutionTargetDigest, CloudBoardAccountCredentials } from '../src/main/core/kernel-cloud-account-credentials'
 import { readCloudBoardEnrollment, type CloudBoardEnrollmentLoader } from '../src/main/core/kernel-cloud-profile'
 import type { Secrets } from '../src/main/core/secrets'
 import { Work } from '../src/main/core/work'
@@ -853,7 +854,7 @@ it('recovers the exact Cloud admission and history after replay, idle revocation
 }, 15_000)
 
 
-it('separates scoped Cloud admission and following across a Runtime restart', async () => {
+it.each(['manual', 'account'])('separates scoped Cloud admission and following across a Runtime restart (%s)', async mode => {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-kernel-scoped-follow-'))
   const { certificate, keyFile } = disposableCertificate(dir)
   let ctx = await boot(dir)
@@ -865,7 +866,19 @@ it('separates scoped Cloud admission and following across a Runtime restart', as
   const startToken = 'pks_start_' + randomBytes(32).toString('base64url')
   const followToken = 'pks_follow_' + randomBytes(32).toString('base64url')
   const stored = new Map<string, string>()
-  const keychain = { storesKeyOnSameDisk: () => false, available: async () => true, get: async (key: string) => stored.get(key) } as unknown as Secrets
+  const keychain = { storesKeyOnSameDisk: () => false, available: async () => true, get: async (key: string) => stored.get(key),
+    set: async (key: string, value: string) => { stored.set(key, value) }, delete: (key: string) => { stored.delete(key) } } as unknown as Secrets
+  const approval = { bindingId: 'selected-binding', approvalId: 'selected-approval' }
+  let activeAccount: AccountView | undefined = account
+  let issuedStartId = startRequestId
+  let issuedTarget: string
+  let issuedFollow = followToken
+  let denyFollow: string | undefined
+  const mint = vi.fn(async (action: CloudExecutionGrantAction) => ({
+    startRequestId: issuedStartId, targetDigest: issuedTarget, token: action === 'start' ? startToken : issuedFollow, expiresAt: Date.now() + 90_000,
+  }))
+  const accountPort = { get: () => activeAccount, device: () => ({ deviceId: 'desktop-device' }), cloudExecutionGrant: mint }
+  let loseReceipt = mode === 'account'
   const posts: Array<{ bearer?: string; clientRequestId: string }> = []
   const subscriptions: Array<{ token: string; afterCursor: string | null }> = []
   let lastSocket: import('ws').WebSocket | undefined
@@ -878,6 +891,11 @@ it('separates scoped Cloud admission and following across a Runtime restart', as
     for await (const chunk of incoming) bytes.push(Buffer.from(chunk))
     const command = JSON.parse(Buffer.concat(bytes).toString('utf-8'))
     posts.push({ bearer: incoming.headers.authorization, clientRequestId: command.clientRequestId })
+    if (loseReceipt) {
+      loseReceipt = false
+      response.destroy()
+      return
+    }
     response.end(JSON.stringify({ apiVersion: version, requestId: command.requestId, receipt: {
       ...cloud, kind: 'ExecutionCommandReceipt', actorPrincipalId: actor.principalId, command: 'runs.start',
       clientRequestId: command.clientRequestId, receiptId: 'scoped-receipt', status: 'committed', eventCursor: 'project-cursor',
@@ -890,6 +908,10 @@ it('separates scoped Cloud admission and following across a Runtime restart', as
     const subscribe = JSON.parse(input.toString())
     lastSocket = socket
     subscriptions.push({ token: subscribe.token, afterCursor: subscribe.afterCursor })
+    if (subscribe.token === denyFollow) {
+      socket.send(JSON.stringify({ kind: 'ExecutionProtocolError', requestId: subscribe.requestId, error: { code: 'FORBIDDEN' } }))
+      return
+    }
     socket.send(JSON.stringify({ apiVersion: version, type: 'subscribed', requestId: subscribe.requestId,
       cursor: subscribe.afterCursor, streamId: 'scoped-stream' }))
     if (subscribe.afterCursor === null) publish(5)
@@ -900,8 +922,9 @@ it('separates scoped Cloud admission and following across a Runtime restart', as
   const loadCloudBoard: CloudBoardEnrollmentLoader = run => readCloudBoardEnrollment(dir, keychain, run)
   const plugin = async () => {
     ctx.provide('account')
-    ctx.set('account', { get: () => account } as unknown as Account)
-    await ctx.plugin(KernelExecution, { dataDir: dir, cloudBoard: await loadCloudBoard(), loadCloudBoard })
+    ctx.set('account', accountPort as unknown as Account)
+    const cloudCredentials = mode === 'account' ? new CloudBoardAccountCredentials(accountPort, keychain, loadCloudBoard) : undefined
+    await ctx.plugin(KernelExecution, { dataDir: dir, cloudBoard: await loadCloudBoard(), loadCloudBoard, cloudCredentials })
   }
   try {
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Scoped Cloud board' }, true)
@@ -909,49 +932,100 @@ it('separates scoped Cloud admission and following across a Runtime restart', as
       ownerNode: ctx.nodes.self().id })
     const file = join(dir, 'kernel-cloud-board.json')
     writeJson(file, { runtimeProjectId: project.id, runtimeOrgId: project.orgId, localTaskId: card.id,
-      planningRevision: ctx.projects.planningRevision(card), kernelTaskId: ids.taskId, kernelTaskRevision: 1, startRequestId,
+      planningRevision: ctx.projects.planningRevision(card), kernelTaskId: ids.taskId, kernelTaskRevision: 1,
+      ...(mode === 'account' ? { approval } : { startRequestId }),
       accountId: account.wallet, principalId: actor.principalId, configurationRef: 'fixture',
       origin: 'https://127.0.0.1:' + address.port, certificate, target: cloud })
     const enrollment = (await loadCloudBoard())!
-    const prefix = 'kernel-cloud-board/' + enrollment.intent
+    const prefix = 'kernel-cloud-board/' + enrollment.intent + (mode === 'account' ? '/account' : '')
     const followRef = prefix + '/runs/' + ids.runId + '/attempts/' + ids.attemptId + '/follow'
     const journalPath = join(dir, 'kernel-executions', 'cloud-' + enrollment.intent + '.json')
     await plugin()
     const view = () => ctx.kernelExecution.cloudBoardView(project.id, card.id)
     const start = () => ctx.kernelExecution.startCloudBoard(project.id, card.id, enrollment.intent)
 
-    stored.set(prefix + '/token', followToken)
-    await expect(start()).rejects.toThrow('binding changed')
-    expect(posts).toEqual([])
-    stored.set(prefix + '/token', startToken)
-    stored.set(followRef, startToken)
-    await start()
-    expect(posts).toEqual([{ bearer: 'Bearer ' + startToken, clientRequestId: startRequestId }])
-    expect(await view()).toEqual({ state: 'unavailable' })
-    stored.delete(followRef)
-    stored.set(prefix + '/runs/another-run/attempts/' + ids.attemptId + '/follow', followToken)
-    expect(await view()).toEqual({ state: 'unavailable' })
-    expect(subscriptions).toEqual([])
+    if (mode === 'manual') {
+      stored.set(prefix + '/token', followToken)
+      await expect(start()).rejects.toThrow('binding changed')
+      expect(posts).toEqual([])
+      stored.set(prefix + '/token', startToken)
+      stored.set(followRef, startToken)
+      await start()
+      expect(posts).toEqual([{ bearer: 'Bearer ' + startToken, clientRequestId: startRequestId }])
+      expect(await view()).toEqual({ state: 'unavailable' })
+      stored.delete(followRef)
+      stored.set(prefix + '/runs/another-run/attempts/' + ids.attemptId + '/follow', followToken)
+      expect(await view()).toEqual({ state: 'unavailable' })
+      expect(subscriptions).toEqual([])
+      stored.delete(prefix + '/token')
+      stored.set(followRef, followToken)
+    } else {
+      expect(await view()).toEqual({ state: 'ready', revision: enrollment.intent })
+      activeAccount = undefined
+      await expect(start()).rejects.toThrow('binding changed')
+      expect(mint).not.toHaveBeenCalled()
+      activeAccount = account
+      issuedTarget = cloudExecutionTargetDigest({ ...enrollment, origin: 'https://different.example' })
+      await expect(start()).rejects.toThrow('credential is unavailable')
+      expect(posts).toEqual([])
+      expect(stored.size).toBe(0)
+      issuedTarget = cloudExecutionTargetDigest(enrollment)
+      await expect(start()).resolves.toEqual({ state: 'pending', revision: enrollment.intent, receiptId: undefined })
+      expect(posts).toEqual([{ bearer: 'Bearer ' + startToken, clientRequestId: startRequestId }])
+      expect(readJson(journalPath, undefined)).toMatchObject({ cloudStartRequestId: startRequestId })
+      expect(mint.mock.calls.map(([action]) => action)).toEqual(['start', 'start'])
 
-    stored.delete(prefix + '/token')
-    stored.set(followRef, followToken)
+      stored.delete(prefix + '/start')
+      issuedStartId = 'u' + startRequestId.slice(1)
+      await expect(start()).rejects.toThrow('credential is unavailable')
+      expect(posts).toHaveLength(1)
+      issuedStartId = startRequestId
+      await Promise.all([start(), start()])
+      expect(posts).toEqual(Array.from({ length: 2 }, () => ({ bearer: 'Bearer ' + startToken, clientRequestId: startRequestId })))
+      expect(mint.mock.calls.map(([action]) => action)).toEqual(['start', 'start', 'start', 'start', 'follow'])
+      expect(mint).toHaveBeenLastCalledWith('follow', account.wallet, approval, expect.any(AbortSignal))
+      expect(stored.has(followRef)).toBe(true)
+    }
     await vi.waitFor(async () => expect(await view()).toMatchObject({
       receiptId: 'scoped-receipt', run: { runId: ids.runId, attemptId: ids.attemptId, state: 'running', problem: undefined },
     }))
     expect(subscriptions).toEqual([{ token: followToken, afterCursor: null }])
     await ctx.fiber.dispose()
+    if (mode === 'account') {
+      stored.delete(prefix + '/start')
+      stored.delete(followRef)
+      issuedFollow = 'pks_follow_' + randomBytes(32).toString('base64url')
+      denyFollow = issuedFollow
+    }
     ctx = await boot(dir)
     await plugin()
     await vi.waitFor(() => expect(subscriptions).toEqual([
-      { token: followToken, afterCursor: null }, { token: followToken, afterCursor: 'follow-5' },
+      { token: followToken, afterCursor: null }, { token: issuedFollow, afterCursor: 'follow-5' },
     ]))
-    publish(6, 'another-run')
+    if (mode === 'account') {
+      await vi.waitFor(async () => expect(await view()).toMatchObject({ run: { runId: ids.runId, problem: 'access' } }))
+      issuedFollow = 'pks_follow_' + randomBytes(32).toString('base64url')
+      await start()
+      await vi.waitFor(() => expect(subscriptions).toEqual([
+        { token: followToken, afterCursor: null }, { token: denyFollow, afterCursor: 'follow-5' },
+        { token: issuedFollow, afterCursor: 'follow-5' },
+      ]))
+      publish(6)
+      await vi.waitFor(async () => expect(await view()).toMatchObject({ run: { runId: ids.runId, problem: undefined } }))
+    }
+    publish(7, 'another-run')
     await vi.waitFor(async () => expect(await view()).toMatchObject({ receiptId: 'scoped-receipt',
       run: { runId: ids.runId, attemptId: ids.attemptId, state: 'running', problem: 'cursor' } }))
-    expect(posts).toHaveLength(1)
+    expect(posts).toHaveLength(mode === 'account' ? 2 : 1)
+    if (mode === 'account') {
+      const before = mint.mock.calls.length
+      activeAccount = { ...account, signedInAt: account.signedInAt + 1 }
+      expect(await view()).toEqual({ state: 'unavailable' })
+      expect(mint).toHaveBeenCalledTimes(before)
+    }
     const journal = readFileSync(journalPath, 'utf8')
-    expect(JSON.parse(journal).runs[ids.runId].cursor).toBe('follow-5')
-    for (const secret of [startToken, followToken]) {
+    expect(JSON.parse(journal).runs[ids.runId].cursor).toBe(mode === 'account' ? 'follow-6' : 'follow-5')
+    for (const secret of [startToken, followToken, issuedFollow]) {
       expect(journal).not.toContain(secret)
       expect(readFileSync(file, 'utf8')).not.toContain(secret)
     }
