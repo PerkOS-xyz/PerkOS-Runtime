@@ -181,7 +181,8 @@ it('budgets a task with its prompt and send-back note preserved', async () => {
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Change it', prompt: 'Implement this.', agentId: bot.id })
   ctx.projects.record(task.id, { feedback: 'Keep this send-back note.', result: 'r'.repeat(20000) })
   ctx.work.start(task.id)
-  await expect.poll(() => requests.length).toBe(1)
+  // Wait for Git-backed fixture setup before asserting the request content.
+  await expect.poll(() => requests.length, { timeout: 8_000 }).toBe(1)
   const request = requests[0]!
   expect(request.messages[0]!.content).toContain('Implement this.')
   expect(request.messages[0]!.content).toContain('Keep this send-back note.')

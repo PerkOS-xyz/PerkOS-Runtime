@@ -240,7 +240,8 @@ it.each(['pushed branch', 'main'] as const)('recovers from %s and stops the form
     const recoveredRun = holdBuild(ctx)
     const item = owner.projects.createTask({ projectId: project.id, name: 'Recover me', agentId: builder.id, pin: true })
     owner.work.start(item.id)
-    await expect.poll(() => originalRun.mock.calls.length).toBe(1)
+    // The fixture prepares a real Git worktree before the original builder starts.
+    await expect.poll(() => originalRun.mock.calls.length, { timeout: 8_000 }).toBe(1)
     const active = owner.projects.task(item.id)!
     const { worktree, branch } = active
     if (worktree === undefined || branch === undefined) throw new Error('Expected the original task checkout.')
