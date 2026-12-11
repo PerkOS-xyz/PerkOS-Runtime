@@ -18,7 +18,7 @@ type Sender = { sender: unknown; senderFrame?: unknown }
 const { handlers, save, open } = vi.hoisted(() => ({
   handlers: new Map<string, (event: Sender, ...args: unknown[]) => Promise<unknown>>(),
   save: vi.fn(async (): Promise<{ canceled: boolean; filePath?: string }> => ({ canceled: true })),
-  open: vi.fn(async () => ({ canceled: true })),
+  open: vi.fn(async (): Promise<{ canceled: boolean; filePaths?: string[] }> => ({ canceled: true })),
 }))
 vi.mock('electron', () => ({
   dialog: { showSaveDialog: save, showOpenDialog: open },
@@ -237,4 +237,18 @@ it('refuses a paired device before reading project data or saving a desk', () =>
   const { handlers } = createApi({} as Context, { local: false, pickFolder: async () => undefined, openExternal: async () => {}, saveDesk })
   expect(() => handlers['projects.exportDesk']!('p')).toThrow(NOT_FROM_A_DEVICE)
   expect(saveDesk).not.toHaveBeenCalled()
+})
+
+it('opens the Desk file picker only in its registered desktop window and ignores caller paths', async () => {
+  const { ctx, second } = setup(true)
+  const importFile = vi.fn(async () => 'local-preview')
+  Object.assign(ctx, { desks: { importFile } })
+  const pick = handlers.get('perkos:desks.importFile')!
+  await expect(pick(makeWindow().event)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(pick(second.event)).resolves.toBeUndefined()
+  expect(importFile).not.toHaveBeenCalled()
+  open.mockResolvedValueOnce({ canceled: false, filePaths: ['/chosen.desk.json'] })
+  await expect(pick(second.event, '/caller-supplied.json')).resolves.toBe('local-preview')
+  expect(open).toHaveBeenLastCalledWith(second.window, expect.objectContaining({ title: 'Import a Desk' }))
+  expect(importFile).toHaveBeenCalledExactlyOnceWith('/chosen.desk.json')
 })

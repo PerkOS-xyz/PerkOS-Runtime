@@ -1,4 +1,3 @@
-import { DESK_SETUP_PROPOSAL_PREFIX } from '../shared/desk-wizard'
 import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
 import { sparkyChatId } from '../shared/chats'
 import { REVIEW_LIMIT } from '../shared/review-limit'
@@ -18,6 +17,7 @@ import { mediaSettings, readTaskMedia, saveMediaSettings } from './core/project-
 import { scopePath } from './core/task-scope'
 import type { DeskAction } from '../shared/sparky-status'
 import { deskFromProject } from '../shared/desk-export'
+import { DESK_SETUP_PROPOSAL_PREFIX } from '../shared/desk-wizard'
 import { answerFor, checkAnswers, serializeDeskForPublish } from '../shared/desks'
 import { canRetryOwnerMerge } from '../shared/merges'
 import { modelRouteClass } from '../shared/model-choice'
@@ -84,6 +84,7 @@ import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, sayable } from '../shared/initiator'
 import { plainFolderReason, type RouterStatus } from '../shared/routing'
 import { AT_THE_COMPUTER } from './plugins/desks'
+import { isDeskImport } from './plugins/desks/portable'
 import { isLinkedRequestId } from '../shared/linked-timeout'
 import { reviewDeliveryRevision, SEND_BACK_REVIEW } from '../shared/review'
 import { isPrivacyLabel } from '../shared/knowledge-privacy'
@@ -104,6 +105,7 @@ export interface ApiHost {
   /** True for this computer's own window; other devices cannot manage remote access. */
   saveAudit?(name: string, json: string): Promise<boolean>
   saveDesk?(name: string, json: string): Promise<boolean>
+  pickDesk?(): Promise<string | undefined>
   /** Ask where to save this computer's crash report and save it there; false when the person cancels. */
   saveReport?(name: string, json: string): Promise<boolean>
   /** Ask where to save the filtered journal and stream it there. Returns false when canceled. */
@@ -182,6 +184,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
+  'desks.importFile',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
@@ -1296,10 +1299,6 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'orgs.setActive': id => ctx.orgs.setActive(text(id, 'business')),
     'desks.list': async () => (await ctx.desks.picker()).desks,
     'desks.picker': () => ctx.desks.picker(),
-    'desks.activationSummary': () => {
-      requireWindowSetting()
-      return ctx.desks.activationSummary()
-    },
     'desks.pluginReviews': (id, lock, action) => {
       if (!host.local && (behind?.for.kind !== 'person' || device)) throw new Error(NOT_AT_THE_WINDOW)
       const projectId = text(id, 'project')
@@ -1315,15 +1314,29 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         : { kind, id: plugin, token: text(token, 'plugin review') })
     },
     // Keep the descriptor as an object on the wire for existing clients.
-    'desks.get': async (id, version) => JSON.parse(serializeDeskForPublish(await ctx.desks.chosenDesk(text(id, 'desk'), typeof version === 'number' ? version : undefined))),
+    'desks.get': async (id, version) => {
+      const deskId = text(id, 'desk')
+      if (isDeskImport(deskId) && (!host.local || host.peer !== undefined)) throw new Error(NOT_FROM_A_DEVICE)
+      return JSON.parse(serializeDeskForPublish(await ctx.desks.chosenDesk(deskId, typeof version === 'number' ? version : undefined)))
+    },
+    'desks.importFile': async () => {
+      if (!host.local || !host.pickDesk) throw new Error(NOT_FROM_A_DEVICE)
+      const path = await host.pickDesk()
+      if (path !== undefined) return ctx.desks.importFile(path)
+    },
     'desks.pickFolder': async () => {
       const folder = await host.pickFolder(undefined)
       return folder === undefined ? undefined : ctx.desks.look(folder)
     },
     'desks.look': path => ctx.desks.look(text(path, 'folder')),
+    'desks.activationSummary': () => {
+      requireWindowSetting()
+      return ctx.desks.activationSummary()
+    },
     // Only at this computer's own window are who merges, merging after approval and stuck work the person's to choose.
     'desks.create': value => {
       const input = deskAnswers(value)
+      if (isDeskImport(input.deskId) && !input.atTheWindow) throw new Error(NOT_FROM_A_DEVICE)
       if (confirmLinkReach === undefined) return ctx.desks.create(input)
       return Promise.resolve(ctx.desks.chosenDesk(input.deskId, undefined, false)).then(desk => {
         const pinnedRelease = typeof desk.release === 'object' ? desk.release : undefined
