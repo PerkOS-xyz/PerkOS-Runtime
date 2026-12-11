@@ -538,6 +538,7 @@ export interface TaskNote {
   state: 'queued' | 'delivered' | 'recorded'
   kind?: 'send-back'
   reviewRevision?: string
+  reviewAnchor?: import('./review-feedback').ReviewFeedbackAnchor
 }
 
 export interface MergeTurnOverruns {
@@ -2674,6 +2675,7 @@ export interface PerkosApi {
     note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string, requestId?: string): Promise<void | QueuedLinkedCall>
     sendBackReview(id: string, note: string, revision: string): Promise<void>
+    sendBackReviewAnchor(id: string, note: string, revision: string, anchor: import('./review-feedback').ReviewFeedbackAnchor): Promise<void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */
     reviewAgain(id: string): Promise<void>
     /** Settle a field changed on two computers at once: `kept` for the value shown, `other` for the one it was chosen over. */

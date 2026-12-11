@@ -20,6 +20,7 @@ import { RemoteAccess } from '../src/main/remote'
 import { captureDeliveryFiles } from '../src/main/core/task-files'
 import { FOLDER_DELIVERY_FILE } from '../src/shared/folder-delivery'
 import { linkGrants } from '../src/main/link-permission'
+import { SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../src/shared/review-feedback'
 import { reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -682,6 +683,86 @@ it('opens an original copy from a linked owner only within the granted project a
     self.mockRestore()
     linkGrants.delete(ctx.root)
   }
+})
+
+it('checks a saved file anchor on its owner before applying a linked review note', async () => {
+  const owner = ctx.nodes.self()
+  const source = { id: 'node-studio', name: 'Laptop' }
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: cook.id })
+  const folder = mkdirSync(join(dataDir, 'feedback-source'), { recursive: true })!
+  writeFileSync(join(folder, 'menu.txt'), 'First revision')
+  const runId = 'file-review-run'
+  const captured = await captureDeliveryFiles(folder, ['menu.txt'], new AbortController().signal, { dataDir, taskId: task.id, runId })
+  const original = { ...captured, runId, attempt: 1, copiedOn: owner.id }
+  const seen = ctx.projects.record(task.id, {
+    status: 'Review', attempt: { runId, attemptId: task.id + ':1', runNumber: 1, agentId: cook.id }, folderDeliveries: [original],
+  })
+  const revision = reviewDeliveryRevision(seen)
+  const anchor = { kind: 'file', runId, attempt: 1, path: 'menu.txt', sha256: captured.files[0]!.sha256 } satisfies ReviewFeedbackAnchor
+  const self = vi.spyOn(ctx.nodes, 'self').mockReturnValue(source)
+  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...owner, state: 'online', url: 'http://studio.test', linkedAt: 0, queued: [] }])
+  let changeOnOwner = true
+  let permission: LinkPermission = {
+    agents: [cook.id], projects: [project.id], may: ['see state', 'approve and merge'], givenAt: 0, givenBy: owner.id, completed: 0,
+  }
+  linkGrants.set(ctx.root, () => permission)
+  const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args, asking) => {
+    expect(nodeId).toBe(owner.id)
+    self.mockReturnValue(owner)
+    try {
+      if (changeOnOwner) {
+        ctx.projects.record(task.id, { folderDeliveries: [{ ...original, files: [{ ...captured.files[0]!, sha256: '0'.repeat(64) }] }] })
+      }
+      return await call({ ...studio, asking }, method, ...args)
+    } finally { self.mockReturnValue(source) }
+  })
+  try {
+    await expect(call(windowHost, SEND_BACK_REVIEW_ANCHOR, task.id, 'Change the price.', revision, { ...anchor, path: '../outside.txt' }))
+      .rejects.toThrow('Choose a file or acceptance criterion')
+    expect(forward).not.toHaveBeenCalled()
+    await expect(call(windowHost, SEND_BACK_REVIEW_ANCHOR, task.id, 'Change the price.', revision, anchor))
+      .rejects.toThrow('review reference is no longer available')
+    expect(ctx.projects.task(task.id)?.notes).toBeUndefined()
+    changeOnOwner = false
+    self.mockReturnValue(owner)
+    ctx.projects.record(task.id, { folderDeliveries: [original] })
+    self.mockReturnValue(source)
+    permission = { ...permission, may: ['see state'] }
+    await expect(call(windowHost, SEND_BACK_REVIEW_ANCHOR, task.id, 'Change the price.', revision, anchor))
+      .rejects.toThrow('This link may not send this review back')
+    permission = { ...permission, may: ['see state', 'approve and merge'] }
+    await call(windowHost, SEND_BACK_REVIEW_ANCHOR, task.id, 'Change the price.', revision, anchor)
+    expect(ctx.projects.task(task.id)?.notes).toEqual([expect.objectContaining({
+      text: 'Change the price.', reviewAnchor: anchor, reviewRevision: revision,
+    })])
+    expect(ctx.projects.task(task.id)?.feedback).toContain('menu.txt from saved attempt 1')
+  } finally {
+    forward.mockRestore()
+    list.mockRestore()
+    self.mockRestore()
+    linkGrants.delete(ctx.root)
+  }
+  await inReview(task)
+})
+
+it('links feedback to the exact text of the chosen acceptance criterion', async () => {
+  const cook = ctx.bots.create({ name: 'Cook', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Menu', agentId: cook.id,
+    acceptance: 'Show all dishes\n\nInclude tax' })
+  const seen = ctx.projects.record(task.id, { status: 'Review', result: 'First delivery' })
+  const revision = reviewDeliveryRevision(seen)
+  const anchor = { kind: 'criterion', line: 3, text: 'Include tax' } satisfies ReviewFeedbackAnchor
+  await expect(call(windowHost, SEND_BACK_REVIEW_ANCHOR, task.id, 'It is missing.', revision, { ...anchor, line: 2 }))
+    .rejects.toThrow('review reference is no longer available')
+  await expect(call(windowHost, SEND_BACK_REVIEW_ANCHOR, task.id, 'It is missing.', revision, { ...anchor, text: 'Include tips' }))
+    .rejects.toThrow('review reference is no longer available')
+  await call(windowHost, SEND_BACK_REVIEW_ANCHOR, task.id, 'It is missing.', revision, anchor)
+  expect(ctx.projects.task(task.id)?.notes).toEqual([expect.objectContaining({ reviewAnchor: anchor, reviewRevision: revision })])
+  expect(ctx.projects.task(task.id)?.feedback).toContain('Include tax')
+  await inReview(task)
 })
 
 it('journals the applied high effort beside the runtime-reported model', async () => {

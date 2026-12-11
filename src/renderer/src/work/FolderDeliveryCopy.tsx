@@ -9,7 +9,9 @@ function previewText(bytes: Uint8Array): string | undefined {
   } catch { return undefined }
 }
 
-export function FolderDeliveryCopy({ taskId, runId, file, origin }: { taskId: string; runId: string; file: FolderDeliveryFile; origin?: string }) {
+export function FolderDeliveryCopy({ taskId, runId, file, origin, onRequestChanges }: {
+  taskId: string; runId: string; file: FolderDeliveryFile; origin?: string; onRequestChanges?: () => void
+}) {
   const [open, setOpen] = useState(false)
   const [copy, setCopy] = useState<{ text?: string; url: string }>()
   const [error, setError] = useState<string>()
@@ -42,6 +44,7 @@ export function FolderDeliveryCopy({ taskId, runId, file, origin }: { taskId: st
     {error !== undefined ? <p role="alert">{error}</p> : copy === undefined ? <p role="status">Opening saved copy…</p> : <>
       {copy.text !== undefined && <pre className="work-text">{copy.text}</pre>}
       <a href={copy.url} download={name}>Download saved copy of {name}</a>
+      {onRequestChanges && <button type="button" className="ghost" onClick={onRequestChanges}>Request changes to {name}</button>}
     </>}
   </div>
 }

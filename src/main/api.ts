@@ -1,3 +1,4 @@
+import { readReviewFeedbackAnchor, reviewFeedbackAnchorMatches, reviewFeedbackText, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../shared/review-feedback'
 import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
 import { sparkyChatId } from '../shared/chats'
 import { REVIEW_LIMIT } from '../shared/review-limit'
@@ -12,7 +13,7 @@ import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW, type ReplacementReviewDecision } from '../shared/sparky-proposal'
 import type { UpdateRelease } from '../shared/contract'
 import { readUpdateRelease } from '../shared/update-release'
-import { projectFile, projectFolder, taskFolder, taskFile, readDeliveryCopy, verifiedDeliveryCopy } from './core/task-files'
+import { projectFile, projectFolder, taskFolder, taskFile, readDeliveryCopy, verifiedDeliveryCopy, protectedPath } from './core/task-files'
 import { FOLDER_DELIVERY_FILE } from '../shared/folder-delivery'
 import { mediaSettings, readTaskMedia, saveMediaSettings } from './core/project-media'
 import { scopePath } from './core/task-scope'
@@ -786,7 +787,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     if (node === undefined || host.peer !== undefined) return refuse(node === undefined ? 'unreachable' : 'owner-required',
       `${name} does this task. Do it from ${name}, or from the computer linked to it.`)
     if (method === 'tasks.sendBack') return ctx.nodes.call(node.id, method, [taskId, ...args], through(), { requestId, projectId: task.projectId })
-    if (node.state !== 'online') return refuse('offline', method === SEND_BACK_REVIEW
+    if (node.state !== 'online') return refuse('offline', (method === SEND_BACK_REVIEW || method === SEND_BACK_REVIEW_ANCHOR)
       ? `${name} is offline. Reconnect before sending this review note.`
       : `${name} is offline. Its agent can take the task once it is back.`)
     const sync = ctx.get('oplogSync')
@@ -1164,7 +1165,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     return onOwner(taskId, PR_RETRY, [token], id => ctx.oplog.approveAtWindow(id, () =>
       ctx.work.retryPullRequest(id, token, approvalBy('tasks.approve', [id]))))
   }
-  const sendBack = (id: unknown, note: unknown, from: Initiator, requestId?: string, delivery?: SendBackDelivery, revision?: string) => {
+  const sendBack = (id: unknown, note: unknown, from: Initiator, requestId?: string, delivery?: SendBackDelivery, revision?: string,
+    anchor?: ReviewFeedbackAnchor) => {
     const taskId = text(id, 'task')
     const feedback = text(note, 'note').trim()
     if (feedback === '') throw new Error('Say what to change, so the agent knows what to do differently.')
@@ -1183,12 +1185,16 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (revision !== undefined && (current?.status !== 'Review' || reviewDeliveryRevision(current) !== revision)) {
         throw new Error(SEND_BACK_REVIEW_CHANGED)
       }
+      if (anchor !== undefined && (current === undefined || !reviewFeedbackAnchorMatches(current, anchor)
+        || (anchor.kind === 'file' && protectedPath(anchor.path)))) {
+        throw new Error('This review reference is no longer available. Open the current review before asking for changes.')
+      }
     }
     if (task === undefined) throw new Error('That task no longer exists.')
     requireDelivery(task)
     if (revision === undefined && !ctx.projects.owns(task)) cancelReview(task)
-    const method = revision === undefined ? 'tasks.sendBack' : SEND_BACK_REVIEW
-    const args = revision === undefined ? [feedback] : [feedback, revision]
+    const method = revision === undefined ? 'tasks.sendBack' : anchor === undefined ? SEND_BACK_REVIEW : SEND_BACK_REVIEW_ANCHOR
+    const args = revision === undefined ? [feedback] : anchor === undefined ? [feedback, revision] : [feedback, revision, anchor]
     return onOwner(taskId, method, args, async taskId => {
       const applied = () => delivery !== undefined && ctx.projects.task(taskId)?.notes?.some(note => note.id === delivery.noteId)
       if (applied()) return
@@ -1198,19 +1204,19 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       requireDelivery(current)
       if (revision !== undefined && host.peer !== undefined) {
         const grant = linkGrants.get(ctx.root)?.(host.peer)
-        if (grant === undefined || !linkCall(ctx, grant, SEND_BACK_REVIEW, [taskId]).allowed) {
+        if (grant === undefined || !linkCall(ctx, grant, method, [taskId, ...args]).allowed) {
           throw new Error('This link may not send this review back.')
         }
       }
       cancelReview(current)
       try {
         // Use fresh review rounds, as when the person sends a task back.
-        ctx.work.sendBack(taskId, feedback, 'person', from, undefined, revision === undefined ? delivery : { reviewRevision: revision })
+        ctx.work.sendBack(taskId, feedback, 'person', from, undefined, revision === undefined ? delivery : { reviewRevision: revision, reviewAnchor: anchor })
       } catch (error) {
         if (applied()) return
         const current = ctx.projects.task(taskId)
         if (!(error instanceof Error && error.message.startsWith('Waits for ') && current?.status === 'Backlog'
-          && current.feedback === feedback.trim().slice(0, 4000)
+          && current.feedback === reviewFeedbackText(feedback, anchor).slice(0, 4000)
           && waitingFor(ctx.projects.board(current.projectId)).get(taskId)?.length)) throw error
       }
     }, requestId)
@@ -1952,6 +1958,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       host.peer !== undefined && typeof request === 'object' && request !== null
         ? (request as { [LINKED_SEND_BACK]?: SendBackDelivery })[LINKED_SEND_BACK] : undefined),
     [SEND_BACK_REVIEW]: (id, note, revision) => sendBack(id, note, startsBy(), undefined, undefined, text(revision, 'review revision')),
+    [SEND_BACK_REVIEW_ANCHOR]: (id, note, revision, value) => {
+      const anchor = readReviewFeedbackAnchor(value)
+      if (anchor === undefined) throw new Error('Choose a file or acceptance criterion from this review.')
+      return sendBack(id, note, startsBy(), undefined, undefined, text(revision, 'review revision'), anchor)
+    },
     // Folder work is approved on the computer that did it.
     'tasks.mergeDecision': (id, requestId, accept) => {
       // A merge is accepted by the person at a computer, never from a browser, a phone or another agent.

@@ -22,6 +22,7 @@ import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
 import { CodeView } from './CodeView'
 import { FolderDeliveryCopy } from './FolderDeliveryCopy'
+import { reviewCriteria, reviewFeedbackLabel, type ReviewFeedbackAnchor } from '../../../shared/review-feedback'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { useOnDevice } from '../remote/device'
 
@@ -398,9 +399,16 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [terminal, setTerminal] = useState(initiallyShowTerminal)
   const reviewedParts = task?.reviews?.findLast(review => review.parts !== undefined)?.parts
   const here = crews.find(crew => crew.local)
-  const [note, setNote] = useState<{ text: string; revision: string; label?: string }>()
-  const openReviewNote = (delivery: Task) =>
-    setNote({ text: '', revision: reviewDeliveryRevision(delivery), label: reviewDeliveryLabel(delivery) })
+  const [note, setNote] = useState<{
+    text: string; revision: string; label?: string; anchor?: ReviewFeedbackAnchor; criteria: ReturnType<typeof reviewCriteria>
+  }>()
+  const openReviewNote = (delivery: Task, anchor?: ReviewFeedbackAnchor) => {
+    const revision = reviewDeliveryRevision(delivery)
+    setNote(previous => ({
+      text: previous?.revision === revision ? previous.text : '', revision, label: reviewDeliveryLabel(delivery),
+      criteria: reviewCriteria(delivery.acceptance), anchor,
+    }))
+  }
   const [agentNote, setAgentNote] = useState('')
   const [name, setName] = useState(task?.name ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
@@ -766,7 +774,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                       {delivery.files.map(file => <li key={file.path}>
                         <span>{file.path} · {file.size.toLocaleString()} bytes</span><br />
                         <small>SHA-256 <code>{file.sha256}</code></small>
-                        {file.stored && <FolderDeliveryCopy taskId={task.id} runId={delivery.runId} file={file} />}
+                        {file.stored && <FolderDeliveryCopy taskId={task.id} runId={delivery.runId} file={file}
+                          onRequestChanges={inReview && !shipping && task.attempt?.runId === delivery.runId ? () => openReviewNote(task, {
+                            kind: 'file', runId: delivery.runId, attempt: delivery.attempt, path: file.path, sha256: file.sha256,
+                          }) : undefined} />}
                       </li>)}
                     </ul>}
                     {delivery.omitted > 0 && <p className="field-hint">{delivery.omitted} {delivery.omitted === 1 ? 'file could' : 'files could'} not be recorded.</p>}
@@ -780,6 +791,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   {latestPersonNote !== undefined && (
                     <div className="work-box">
                       <div className="work-head">Latest person note</div>
+                      {latestPersonNote.reviewAnchor && <p className="field-hint">{reviewFeedbackLabel(latestPersonNote.reviewAnchor)}</p>}
                       <pre className="work-text">{latestPersonNote.text}</pre>
                     </div>
                   )}
@@ -828,10 +840,23 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 <div className="field review-note">
                   <label htmlFor="review-note">What should change?</label>
                   {note.label !== undefined && <p className="hint">{note.label}</p>}
+                  {note.anchor?.kind === 'file' ? <p className="hint">{reviewFeedbackLabel(note.anchor)}</p> : note.criteria.length > 0 && (
+                    <label>
+                      Apply feedback to
+                      <select value={note.anchor?.line ?? ''} onChange={event => setNote({
+                        ...note, anchor: note.criteria.find(criterion => criterion.line === Number(event.target.value)),
+                      })}>
+                        <option value="">Entire delivery</option>
+                        {note.criteria.map(criterion => <option key={criterion.line} value={criterion.line}>{criterion.text}</option>)}
+                      </select>
+                    </label>
+                  )}
                   <textarea id="review-note" autoFocus value={note.text} placeholder="Add prices, and make the descriptions shorter." onChange={event => setNote({ ...note, text: event.target.value })} />
                   <div className="review-actions">
                     <button type="button" className="ghost" onClick={() => setNote(undefined)}>Cancel</button>
-                    <button type="button" className="primary" disabled={note.text.trim() === '' || workflowBusy} onClick={() => void workflowAction(() => window.perkos.tasks.sendBackReview(task.id, note.text, note.revision))}>Send back to {agentName ?? 'the agent'}</button>
+                    <button type="button" className="primary" disabled={note.text.trim() === '' || workflowBusy} onClick={() => void workflowAction(() => note.anchor === undefined
+                      ? window.perkos.tasks.sendBackReview(task.id, note.text, note.revision)
+                      : window.perkos.tasks.sendBackReviewAnchor(task.id, note.text, note.revision, note.anchor))}>Send back to {agentName ?? 'the agent'}</button>
                   </div>
                 </div>
               )}

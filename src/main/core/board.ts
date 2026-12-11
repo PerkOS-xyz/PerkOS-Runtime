@@ -1,3 +1,4 @@
+import { readReviewFeedbackAnchor } from '../../shared/review-feedback'
 import { readTaskAttempt } from './attempt-journal'
 import { readProofMedia, readProofShot, validProofImage } from '../../shared/proof'
 import { MERGE_TURN_OVERRUN_LIMIT } from '../../shared/review-exits'
@@ -339,7 +340,12 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
       typeof note === 'object' && note !== null &&
       typeof note.id === 'string' && typeof note.text === 'string' &&
       typeof note.author === 'string' && typeof note.at === 'number' &&
-      ['queued', 'delivered', 'recorded'].includes(note.state))
+      ['queued', 'delivered', 'recorded'].includes(note.state)).map(note => {
+      if (note.reviewAnchor === undefined) return note
+      const { reviewAnchor: rawAnchor, ...rest } = note
+      const reviewAnchor = note.kind === 'send-back' ? readReviewFeedbackAnchor(rawAnchor) : undefined
+      return reviewAnchor === undefined ? rest : { ...rest, reviewAnchor }
+    })
   }
   if (typeof fields['healthCause'] === 'string') optional.healthCause = fields['healthCause']
   // Each blocked task is written independently so linked merge computers can add evidence concurrently.
