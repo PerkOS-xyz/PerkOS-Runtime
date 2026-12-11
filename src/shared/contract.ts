@@ -2540,6 +2540,8 @@ export type CoreEvent =
   | { type: 'nodes/load'; local: NodeLoad; linked: Record<string, NodeLoad> }
   // Notes in a knowledge scope changed, here or in the folder.
   | { type: 'knowledge'; scopeId: string }
+  /** Desktop-only notice. Run details require a separate authorized read. */
+  | { type: 'kernel-execution/view-changed'; projectId: string }
   | { type: 'knowledge/personal'; scopeId: string; noteId: string; found: PersonalData[]; at: number }
   // The person changed a privacy label in this computer's window: all of this computer's labels.
   | { type: 'knowledge/privacy'; privacy: KnowledgePrivacy }
