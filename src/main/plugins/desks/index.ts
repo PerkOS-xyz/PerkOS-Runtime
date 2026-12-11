@@ -11,11 +11,11 @@ import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Project } from '../../../shared/contract'
-import { DESK_CONTEXT_PREFIX, type Desk, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, type DeskProfileOption, type DeskProfilePreview, type DeskProfileSeat, type DeskRelease, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
+import { DESK_CONTEXT_PREFIX, type Desk, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, type DeskRelease, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
 import { projectChatId } from '../../../shared/chats'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { seatAcceptsProfile } from '../../../shared/desk-wizard'
-import { runtimeAccess, sparkyOf } from '../../../shared/setup'
+import { sparkyOf } from '../../../shared/setup'
 import { checkFolderPath } from '../../core/folder-path'
 import { gitStatus } from '../../core/git'
 import { isSafeCheck, readChecks } from '../../core/proof'
@@ -35,6 +35,8 @@ import { SeatToolScope, commandAllowed, executeSeatCommand, pluginArgv } from '.
 import type { BotRuntime } from '../../core/runtime'
 import type { Command } from '../../../shared/plugin-api'
 import type { PluginReviewAction, PluginReviews, VerifiedPluginPin } from '../../../shared/plugin-api'
+import type { DeskProfileOption, DeskProfilePreview, DeskProfileSeat } from '../../../shared/desks'
+import { runtimeAccess as profileRuntimeAccess } from '../../../shared/setup'
 import { SUPPORT_TRIAGE_DESK_ID } from '../../../shared/support'
 
 declare module '@deepseek-ai/cordis' {
@@ -244,7 +246,7 @@ export class Desks extends Service {
       if (bot.orgId !== project.orgId || bot.id === sparky?.id || bot.runtime === 'session'
         || team.some(seat => seat.agentId === bot.id && seat.nodeId === nodeId)) return false
       const runtime = this.ctx.runtimes.get(bot.runtime)
-      return runtime !== undefined && runtimeAccess(runtime.id, runtime.accessLevels).includes(access)
+      return runtime !== undefined && profileRuntimeAccess(runtime.id, runtime.accessLevels).includes(access)
     })
     const seats = desk.seats.filter(seat => !team.some(assignment => assignment.seat === seat.id))
       .map(seat => ({ seat, profiles: available.filter(bot => seatAcceptsProfile(seat, bot)) }))
