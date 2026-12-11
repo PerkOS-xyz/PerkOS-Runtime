@@ -35,7 +35,7 @@ import { explicitLabel, holdsBackSync, isPrivateProject, mergeKnowledgePrivacy, 
 import { discardOpenKnowledgeHistory } from './knowledge-sync'
 import type { KnowledgeSanitizer } from './knowledge-sanitize'
 import { excerptOf, fileTitle, formatNote, parseNote, withNoteId } from './knowledge/note'
-import { isKnowledgeSource, readKnowledgeReceipts, readReviewerReceipts, recordSource, sourceRevision, writeKnowledgeReceipt, writeReviewerReceipt, type ChatSourceReceipt, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
+import { fittedSources, isKnowledgeSource, OWNER_OPEN_REVIEW_RULES, readKnowledgeReceipts, readReviewerReceipts, recordSource, reviewRuleData, reviewRuleDigest, sourceRevision, writeKnowledgeReceipt, writeReviewerReceipt, type ChatSourceReceipt, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
 import type { KnowledgeEvidence, KnowledgeEvidenceSource } from '../../shared/knowledge-evidence'
 import type { SyncChange, SyncContent, SyncEntry } from './knowledge/sync'
 import { readJson, writeJson } from './store'
@@ -1907,13 +1907,43 @@ export class Knowledge extends Service {
     }
   }
 
+  recordRemoteReviewOffer(task: Task, record: ReviewRecord, rules: { text: string; spans: KnowledgeSourceSpan[] }): void {
+    if (task.ownerNode === undefined || task.ownerNode === record.nodeId || !this.ctx.projects.owns(task) || !record.attempt) return
+    try {
+      const queued = reviewRuleData(record.prompt)
+      if (!queued?.rules || queued.rulesPrivacy !== OWNER_OPEN_REVIEW_RULES) return
+      const policy = this.privacyFilter(undefined)
+      const sources = fittedSources(rules.text, queued.rules, rules.spans).filter(source =>
+        source.kind === 'rule' && source.scopeId === `project:${task.projectId}` && policy.labelFor(source) === 'open')
+      writeReviewerReceipt(this.dataDir, task, record, undefined, sources, reviewRuleDigest(record, queued.rules))
+    } catch {
+      this.ctx.get('log')?.write('warn', 'knowledge.receipt-unavailable', { projectId: task.projectId, taskId: task.id, reviewId: record.id })
+    }
+  }
+
   dispatchSources(projectId: string, taskId: string): KnowledgeEvidence | undefined {
     const task = this.ctx.projects.task(taskId, projectId)
     const project = this.ctx.projects.project(projectId)
     if (!project || !task || task.projectId !== projectId || !task.attempt || task.ownerNode === undefined || !this.ctx.projects.owns(task)) return
     const { runId: currentRunId, runNumber } = task.attempt
     const receipts = readKnowledgeReceipts(this.dataDir, task).reverse()
-    const reviews = readReviewerReceipts(this.dataDir, task).reverse().filter(receipt => receipt.nodeId === task.ownerNode)
+    const reviews = readReviewerReceipts(this.dataDir, task).filter(receipt => receipt.nodeId === task.ownerNode)
+    const oplog = this.ctx.get('oplog')
+    if (oplog !== undefined) {
+      const scope = `project:${projectId}`
+      for (const offer of readReviewerReceipts(this.dataDir, task, true)) {
+        if (offer.offeredDigest === undefined || offer.nodeId === task.ownerNode || offer.ownerCounter !== task.ownerCounter) continue
+        const request = oplog.authored(scope, 'review', offer.reviewId, task.ownerNode, 'summary')
+        const record = this.ctx.projects.reviewRecord(projectId, offer.reviewId)
+        if (request.taskId !== task.id || request.nodeId !== offer.nodeId || record?.agentId !== offer.agentId ||
+          record.attempt?.runId !== offer.runId || record.round !== offer.round) continue
+        const accepted = oplog.authored(scope, 'review', offer.reviewId, offer.nodeId, 'evidence').openRulesReceipt
+        if (accepted !== offer.offeredDigest) continue
+        const queued = reviewRuleData(record.prompt)
+        if (queued?.rules && queued.rulesPrivacy === OWNER_OPEN_REVIEW_RULES && reviewRuleDigest(record, queued.rules) === accepted) reviews.push(offer)
+      }
+    }
+    reviews.reverse().sort((a, b) => (b.queuedAt ?? 0) - (a.queuedAt ?? 0))
     if (receipts.length === 0 && reviews.length === 0) return
     const scopes = new Map<string, KnowledgeNote[]>()
     const visible = new Set([GLOBAL_SCOPE, `project:${projectId}`])

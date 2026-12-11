@@ -103,7 +103,7 @@ import type {} from './knowledge'
 import { knowledgeRouteClass, privacyOmissions } from './knowledge-privacy'
 import { knowledgeSanitizer, maskedKnowledgeNotice, type KnowledgeSanitizer } from './knowledge-sanitize'
 import { looksSecret } from './knowledge/note'
-import { fittedSources, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
+import { fittedSources, OWNER_OPEN_REVIEW_RULES, reviewRuleData, reviewRuleDigest, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
 import { redact } from './log'
 import { readJson, writeJson } from './store'
 import { taskSavedFileMatches, taskWriteFile } from './task-files'
@@ -5919,7 +5919,8 @@ export class Work extends Service {
   }
 
   /** A read-only turn, executed locally from the shared queue. */
-  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, mode: boolean | { emptyChange: boolean; scopeReview?: boolean } = false, fullDiff?: string, onIdentity?: (identity: RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: LogFields, onRead?: (digest: NonNullable<ReviewRecord['read']>) => void, promptTrims: ContextTrim[] = [], onStart?: (runtime: string, identity: RuntimeIdentity, restrictedRules: boolean) => void, folder?: string, onSources?: (route: RouteClass | undefined, sources: KnowledgeSource[]) => void): Promise<string> {
+  async reviewAnswer(agentId: string, prompt: string, stop: AbortSignal = new AbortController().signal, onText?: (text: string) => void, mode: boolean | { emptyChange: boolean; scopeReview?: boolean } = false, fullDiff?: string, onIdentity?: (identity: RuntimeIdentity) => void, changedLines = changedLineCount(fullDiff ?? ''), deadlineMs?: number, subject?: LogFields, onRead?: (digest: NonNullable<ReviewRecord['read']>) => void, promptTrims: ContextTrim[] = [], onStart?: (runtime: string, identity: RuntimeIdentity, restrictedRules: boolean) => void, folder?: string, onSources?: (route: RouteClass | undefined, sources: KnowledgeSource[]) => void,
+    onRemoteRules?: (rules: string) => void): Promise<string> {
     this.requireDiskSpace()
     const summaryOnly = mode !== false
     const agent = this.ctx.bots.get(agentId)
@@ -5967,6 +5968,7 @@ export class Work extends Service {
       const window = await modelWindow(picked.runtime, picked.model)
       if (this.gone()) throw new Error('Review stopped.')
       let sentRules = ''
+      let approvedRemoteRules: string | undefined
       let spans: KnowledgeSourceSpan[] = []
       let restrictedRules = false
       let privacyNotice: string | undefined
@@ -6014,6 +6016,7 @@ export class Work extends Service {
           const verified = hasOpenRules && !owner && current !== undefined && typeof subject?.reviewId === 'string'
             && this.ownerApprovedReviewRules(current, subject.reviewId, agentId, prompt)
           if (!verified) delete evidence.rules
+          else if (typeof evidence.rules === 'string') approvedRemoteRules = evidence.rules
         }
         const vault = this.ctx.get('knowledge')
         if (rebuild && vault && project && owner) {
@@ -6081,12 +6084,9 @@ export class Work extends Service {
         this.reportMaskedKnowledge(project.id, count)
       }
       if (privacyNotice !== undefined && task !== undefined) this.say(task, privacyNotice)
-      let sources: KnowledgeSource[] = []
-      if (spans.length) {
-        const data = prompt.split('\n\n').findLast(part => part.startsWith('{'))
-        const delivered = data === undefined ? undefined : JSON.parse(data) as { rules?: string }
-        sources = fittedSources(sentRules, delivered?.rules ?? '', spans)
-      }
+      const delivered = spans.length || approvedRemoteRules !== undefined ? reviewRuleData(prompt)?.rules : undefined
+      const sources = fittedSources(sentRules, delivered ?? '', spans)
+      const completeRemoteRules = approvedRemoteRules !== undefined && sentRules !== '' && delivered === sentRules
       let received = false
       for await (const chunk of picked.runtime.chat({ bot: { ...agent, instructions }, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal: reviewSignal, seatTools, reviewOnly: true, ...(responseSchema === undefined ? {} : { responseSchema }), ...(readsFolder ? { workspace: { folder: folder!, access: 'ask' as const } } : {}) })) {
         if (this.gone() || reviewSignal.aborted) throw new Error('Review stopped or timed out.')
@@ -6098,6 +6098,7 @@ export class Work extends Service {
           received = true
           this.ctx.get('knowledge')?.journal(sentRules, { ...subject, agentId: agent.id }, undefined, spans.length ? sources.length : undefined)
           if (sources.length) onSources?.(routeClass, sources)
+          if (completeRemoteRules && approvedRemoteRules !== undefined) onRemoteRules?.(approvedRemoteRules)
         }
         if (chunk.type === 'text') { answer += chunk.delta; onText?.(chunk.delta) }
         if (answer.length > 20_000) throw new Error('Reviewer answer too long.')
@@ -6990,7 +6991,9 @@ export class Work extends Service {
       if (!largeDiff) this.reviewerWait.delete(task.id)
       // Older reviewers read these rules directly from the queue, so include only Open rules.
       const vault = this.ctx.get('knowledge')
-      const rules = vault?.rules(project.id, vault.privacyFilter(undefined))
+      const ruleSpans: KnowledgeSourceSpan[] = []
+      const rules = vault?.rules(project.id, vault.privacyFilter(undefined), undefined, ruleSpans)
+      const openRuleSources = rules ? { text: rules, spans: ruleSpans } : undefined
       const evidence: ReviewEvidence = {
         ...task, scopeChanges, rules,
         ...(rules ? { rulesPrivacy: OWNER_OPEN_REVIEW_RULES } : {}),
@@ -7053,14 +7056,14 @@ export class Work extends Service {
                 } : undefined,
                 changedLines, deadlineMs: reviewDeadline(historyOf(candidate), candidate.agent.runtime ?? '', changedLines),
                 state: 'queued', note: '', createdAt: Date.now(),
-              })
+              }, openRuleSources)
             }
             return
           }
           this.ctx.projects.createReview({ id, projectId: project.id, taskId: task.id, round, agentId: candidate.agent.id, agentName: candidate.agent.name, nodeId: candidate.node.nodeId, nodeName: candidate.node.name, source: requestSource, prompt, ...(promptTrims.length ? { promptTrims } : {}), tree, runtime: candidate.agent.runtime, scopeBasis, scopeFiles, deadlineMs: reviewDeadline(reviewerHistory(this.ctx.projects.reviewSummaries(project.id), candidate.node.nodeId, candidate.agent.id), candidate.agent.runtime ?? '', changedLineCount(diff)), changedLines: changedLineCount(diff), ...(resolution === undefined
           ? { diffLimit: Math.min(diffBudget(window), MAX_MERGE_MAX_DIFF), covers: diffDigest(diff) }
           // The merge's diff gate measures the whole change, which the earlier reviewer read: it keeps that reader's limit.
-          : { resolves: { from: resolution.from, files: resolution.files }, diffLimit: resolution.diffLimit ?? Math.min(diffBudget(window), MAX_MERGE_MAX_DIFF) }), state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined })
+          : { resolves: { from: resolution.from, files: resolution.files }, diffLimit: resolution.diffLimit ?? Math.min(diffBudget(window), MAX_MERGE_MAX_DIFF) }), state: 'queued', note: '', createdAt: Date.now(), diff: picked === undefined ? diff : undefined }, openRuleSources)
         }
         const sendFirst = largeDiff && candidate.node.nodeId !== self.id
         // A rejected large write leaves the task and its retry count untouched.
@@ -7160,6 +7163,17 @@ export class Work extends Service {
     }
   }
 
+  private acknowledgeReviewRules(record: ReviewRecord, rules: string): void {
+    const task = this.ctx.projects.task(record.taskId, record.projectId)
+    if (!task || !record.attempt || this.ctx.projects.owns(task) ||
+      !this.ownerApprovedReviewRules(task, record.id, record.agentId, record.prompt)) return
+    try {
+      this.ctx.oplog.write(projectScope(record.projectId), 'review', record.id, { openRulesReceipt: reviewRuleDigest(record, rules) })
+    } catch {
+      this.ctx.get('log')?.write('warn', 'knowledge.receipt-unavailable', { projectId: record.projectId, taskId: record.taskId, reviewId: record.id })
+    }
+  }
+
   private async runReview(run: Run, record: ReviewRecord): Promise<void> {
     const runtime = this.ctx.bots.get(record.agentId)?.runtime ?? record.runtime
     const changedLines = record.changedLines ?? changedLineCount(record.diff ?? '')
@@ -7193,7 +7207,8 @@ export class Work extends Service {
         observedRuntime = identity
         this.ctx.projects.recordReview(record, { observedRuntime: identity })
       }, record.changedLines, record.deadlineMs, reviewJournal(record), digest => { read = digest }, record.promptTrims, start, folder,
-      (route, sources) => this.ctx.get('knowledge')?.recordReviewerSources(record, route, sources))
+      (route, sources) => this.ctx.get('knowledge')?.recordReviewerSources(record, route, sources),
+      rules => this.acknowledgeReviewRules(record, rules))
       if (run.controller.signal.aborted) throw new Error('Review stopped.')
       const emptyChange = record.prompt.split('\n\n').includes(EMPTY_CHANGE_REVIEW)
       let verdict = readVerdict(answer, emptyChange)
@@ -9774,7 +9789,6 @@ interface ReviewPartContext {
   total: number
   manifest: string
 }
-const OWNER_OPEN_REVIEW_RULES = 'owner-open-v1'
 
 type ReviewEvidence = Omit<Task, 'proof'> & {
   proof?: TaskProof[] | string; rules?: string; resolution?: ReviewResolution

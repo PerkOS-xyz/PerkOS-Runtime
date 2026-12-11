@@ -6,6 +6,7 @@ import { readJson, writeJson } from '../store'
 const SOURCE_KINDS = ['match', 'excerpt', 'rule'] as const
 const ROUTES: readonly RouteClass[] = ['local', 'own-vendor', 'paid-api', 'free']
 const HISTORY_LIMIT = 8
+export const OWNER_OPEN_REVIEW_RULES = 'owner-open-v1'
 
 type SourceKind = typeof SOURCE_KINDS[number]
 
@@ -38,6 +39,22 @@ export interface KnowledgeSourceSpan {
   source: KnowledgeSource
 }
 
+export function reviewRuleData(prompt: string): { rules?: string; rulesPrivacy?: string } | undefined {
+  const data = prompt.split('\n\n').findLast(part => part.startsWith('{'))
+  if (data === undefined) return
+  try {
+    const { rules, rulesPrivacy } = JSON.parse(data) as { rules?: unknown; rulesPrivacy?: unknown }
+    return { rules: typeof rules === 'string' ? rules : undefined, rulesPrivacy: typeof rulesPrivacy === 'string' ? rulesPrivacy : undefined }
+  } catch { return undefined }
+}
+
+export function reviewRuleDigest(record: ReviewRecord, rules: string): string {
+  return createHash('sha256').update(JSON.stringify([
+    OWNER_OPEN_REVIEW_RULES, record.projectId, record.taskId, record.id, record.round, record.source,
+    record.attempt?.runId, record.nodeId, record.agentId, rules,
+  ])).digest('hex')
+}
+
 export const sourceRevision = ({ title, category, body }: KnowledgeNote): string =>
   createHash('sha256').update(JSON.stringify([title, category, body])).digest('hex')
 
@@ -68,10 +85,13 @@ interface ReviewerReceipt extends Receipt {
   nodeId: string
   agentId: string
   part?: { index: number; total: number }
+  offeredDigest?: string
+  ownerCounter?: number
+  queuedAt?: number
 }
 
-function receiptPath(dataDir: string, task: Task, reviewer = false): string {
-  const key = createHash('sha256').update(JSON.stringify(reviewer ? [task.projectId, task.id, 'reviewer'] : [task.projectId, task.id])).digest('hex')
+function receiptPath(dataDir: string, task: Task, kind?: 'reviewer' | 'remote-reviewer'): string {
+  const key = createHash('sha256').update(JSON.stringify(kind ? [task.projectId, task.id, kind] : [task.projectId, task.id])).digest('hex')
   return join(dataDir, 'knowledge-receipts', key + '.json')
 }
 
@@ -93,9 +113,12 @@ export function isKnowledgeSource(value: unknown): value is KnowledgeSource {
 
 function isReviewerReceipt(value: unknown): value is ReviewerReceipt {
   if (!isReceipt(value)) return false
-  const { attempt, reviewId, round, nodeId, agentId, part } = value as Partial<ReviewerReceipt>
+  const { attempt, reviewId, round, nodeId, agentId, part, offeredDigest, ownerCounter, queuedAt } = value as Partial<ReviewerReceipt>
   return attempt !== undefined && typeof reviewId === 'string' && typeof nodeId === 'string' && typeof agentId === 'string' &&
     typeof round === 'number' && Number.isSafeInteger(round) && round > 0 &&
+    (offeredDigest === undefined || (typeof offeredDigest === 'string' && /^[a-f0-9]{64}$/.test(offeredDigest))) &&
+    (ownerCounter === undefined || Number.isSafeInteger(ownerCounter)) &&
+    (queuedAt === undefined || Number.isFinite(queuedAt)) &&
     (part === undefined || (part !== null && Number.isSafeInteger(part.index) && Number.isSafeInteger(part.total) && part.index > 0 && part.index <= part.total))
 }
 
@@ -129,23 +152,25 @@ export function writeKnowledgeReceipt(dataDir: string, task: Task, routeClass: R
   writeJson(path, { version: 2, receipts: [...previous, receipt].slice(-HISTORY_LIMIT) })
 }
 
-export function readReviewerReceipts(dataDir: string, task: Task): ReviewerReceipt[] {
+export function readReviewerReceipts(dataDir: string, task: Task, remote = false): ReviewerReceipt[] {
   try {
-    return readHistory(receiptPath(dataDir, task, true), isReviewerReceipt)
+    return readHistory(receiptPath(dataDir, task, remote ? 'remote-reviewer' : 'reviewer'), isReviewerReceipt)
   } catch {
     return []
   }
 }
 
-export function writeReviewerReceipt(dataDir: string, task: Task, record: ReviewRecord, routeClass: RouteClass | undefined, sources: KnowledgeSource[]): void {
+export function writeReviewerReceipt(dataDir: string, task: Task, record: ReviewRecord, routeClass: RouteClass | undefined,
+  sources: KnowledgeSource[], offeredDigest?: string): void {
   if (!record.attempt || sources.length === 0) return
-  const path = receiptPath(dataDir, task, true)
+  const path = receiptPath(dataDir, task, offeredDigest === undefined ? 'reviewer' : 'remote-reviewer')
   const previous = readHistory(path, isReviewerReceipt)
   const { id: reviewId, round, nodeId, agentId, part } = record
   if (previous.some(receipt => receipt.reviewId === reviewId && receipt.nodeId === nodeId && receipt.agentId === agentId)) return
   const { runId, runNumber: attempt } = record.attempt
   const receipt: ReviewerReceipt = {
-    runId, attempt, routeClass, sources, reviewId, round, nodeId, agentId,
+    runId, attempt, routeClass, sources, reviewId, round, nodeId, agentId, offeredDigest,
+    ownerCounter: task.ownerCounter, queuedAt: record.createdAt,
     ...(part === undefined ? {} : { part: { index: part.index, total: part.total } }),
   }
   writeJson(path, { version: 2, receipts: [...previous, receipt].slice(-HISTORY_LIMIT) })
