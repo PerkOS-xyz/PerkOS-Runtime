@@ -15,7 +15,7 @@ import type { RunAssignment } from '../../../shared/work-assignments'
 import { doneToday, took } from '../../../shared/board-stats'
 import { needsYou } from '../../../shared/needs-you'
 import { wasMerged } from '../../../shared/leftover'
-import { buildComputerOffline, CompactTask, compactTaskState, TaskStatePill, WorkingDot } from './CompactTask'
+import { BUILDER_WAIT_STATE, buildComputerOffline, CompactTask, compactTaskState, TaskStatePill, WorkingDot } from './CompactTask'
 import { SPARKY_PM } from '../../../shared/sparky-roles'
 import { taskModelLabel } from '../../../shared/model'
 import { ManualMerge } from './ManualMerge'
@@ -1337,6 +1337,7 @@ const TaskCard = memo(function TaskCard({
       {approvalBusy ? <LoaderCircle size={14} aria-hidden="true" /> : needsSavedReview ? <BookOpen size={14} aria-hidden="true" /> : <Check size={14} aria-hidden="true" />}
     </button>
   if (compact) {
+    const waitingForBuilder = stateKind === BUILDER_WAIT_STATE.kind && stateLabel === BUILDER_WAIT_STATE.label
     const quiet = run === undefined && away === undefined
     // The merge line MergeApproval shows on the full card, for a merge waiting for the person.
     const request = task.mergeRequest
@@ -1363,7 +1364,7 @@ const TaskCard = memo(function TaskCard({
       : quiet && checks.length > 0 && (task.status === 'Review' || task.status === 'Done') ? <span className="board-card-checks" data-failed={failed > 0}>{checkSummary}</span>
       : quiet && task.status === 'Review' ? <span className="board-card-review" data-sentence={reviewSentence} title={mergeOutput ?? reviewNotice ?? reviewText}>{reviewText}</span>
       : undefined
-    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} running={running} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{stageNotice}{linkedNotice}{status}{holderStatus}{trainStatus}{excludedAgentLine}{reuseStatus}{captureStatus}{proofActions}{custom && approveAction}{(custom || proofHandoff) && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
+    return <li key={task.id}><CompactTask task={task} needsYou={attention || marked} lit={lit} running={running} waitingForBuilder={waitingForBuilder} steps={steps !== undefined && <TaskSteps steps={steps} />} status={<>{stageNotice}{linkedNotice}{status}{holderStatus}{trainStatus}{excludedAgentLine}{reuseStatus}{captureStatus}{proofActions}{custom && approveAction}{(custom || proofHandoff) && approvalError && <span className="board-card-error" role="alert">{approvalError}</span>}{buildWaitLine}{connectionWait}{task.status === 'Backlog' && task.waitNotice && <span className="board-card-waits">{task.waitNotice}</span>}{task.rebalanceNotice && <span className="board-card-review" data-sentence="true">{task.rebalanceNotice}</span>}{noteStatus}{slowStatus}</>} foot={foot} onOpen={() => openTask(task)} /></li>
   }
   return (
     <BoardCardMotion key={task.id} id={task.id} status={task.status} index={index}>
