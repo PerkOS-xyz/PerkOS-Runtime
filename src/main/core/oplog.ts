@@ -1376,6 +1376,14 @@ export class OpLog {
     return { value: JSON.parse(op.value), base: base === undefined ? null : JSON.parse(base.value) }
   }
 
+  /** Return the projected, signed window decision for a manual merge retry. */
+  manualMergeResumeConsent(scope: string, taskId: string): string | undefined {
+    const current = this.current(scope, 'merge-request', taskId, 'resumeManualMerge')
+    if (current?.value !== 'true' || !current.op.endsWith(':window')) return undefined
+    const op = this.authenticatedOperation.get(current.op) as OpRow | undefined
+    return op?.signature ? current.op : undefined
+  }
+
   /** Read fields from the designated writer rather than the merged value. */
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
     const filter = fields === 'all' ? '' : fields === 'summary' ? "AND field NOT IN ('prompt', 'diff', 'promptTrims', 'alternate')" : "AND field IN ('prompt', 'diff', 'promptTrims', 'alternate')"
@@ -2342,6 +2350,10 @@ export class Oplog extends Service {
   /** See `OpLog.taskHistory`. */
   taskHistory(scope: string, fields?: readonly string[]): Op[] {
     return this.log.taskHistory(scope, fields)
+  }
+
+  manualMergeResumeConsent(scope: string, taskId: string): string | undefined {
+    return this.log.manualMergeResumeConsent(scope, taskId)
   }
 
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {

@@ -58,7 +58,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUNTIME_ACCESS_ACTION, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { DEFAULT_CLEANUP_GRACE_HOURS, MAX_BUILDER_LIMIT, type RouteClass } from '../../shared/contract'
-import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, MergeSubmission, OwnerMergeSubmission, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskCompletion, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, MergeSubmission, OwnerMergeSubmission, PlannedTask, Project, ProofCaptureRun, RepairedMergeChecks, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskCompletion, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, nextOwnerCounter, queuedWorkRecorded, TASK_LEASE_RENEW_MS } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
@@ -599,8 +599,14 @@ function pendingOwnerSubmission(task: Task): OwnerMergeSubmission | undefined {
   if (task.status !== 'Done' && receipt?.pr === task.pr) return receipt
 }
 
+function mergeApprovalIdentity(task: Task): string {
+  return createHash('sha256').update(JSON.stringify([task.projectId, task.id, task.mergeRequest?.id, task.mergeRequest?.pr, task.mergeRequest?.head,
+    task.pr, task.approvedHead, task.mergeApproval, task.approvalBy, task.attempt, task.ownerNode, task.ownerCounter,
+    task.pushRepo?.toLowerCase(), task.branch])).digest('hex')
+}
+
 function matchesManualResume(task: Task, resume: NonNullable<MergeSubmission['resumedManual']>): boolean {
-  return task.mergeRequest?.resumeManualMerge === true && Number.isSafeInteger(resume.retryAt)
+  return task.mergeRequest?.resumeManualMerge === true && Number.isSafeInteger(resume.repairedChecks?.checkedAt ?? resume.retryAt)
     && task.pushRepo?.toLowerCase() === resume.repository && task.branch === resume.branch
     && task.mergeApproval?.at === resume.approvalAt && task.approvalBy === resume.approvalBy && task.attempt?.runId === resume.runId
 }
@@ -4221,7 +4227,8 @@ export class Work extends Service {
     return this.acceptMerge(taskId, requestId, accept, false, by)
   }
 
-  private async acceptMerge(taskId: string, requestId: string, accept: boolean, automatic: boolean, by: ApprovalInitiator | undefined = automatic ? { kind: 'sparky' } : undefined, sensitivePath?: string): Promise<void> {
+  private async acceptMerge(taskId: string, requestId: string, accept: boolean, automatic: boolean,
+    by: ApprovalInitiator | undefined = automatic ? { kind: 'sparky' } : undefined, sensitivePath?: string, repaired?: RepairedMergeChecks): Promise<void> {
     if (accept && (this.braked() || this.diskHold !== undefined)) return
     if (this.gone()) return
     if (accept && !this.workFolderReady()) {
@@ -4243,6 +4250,9 @@ export class Work extends Service {
       if (accept && request.state !== 'merged') await this.prepareMerge(project, task, true)
       return
     }
+    const repairedConsent = () => this.ctx.oplog.manualMergeResumeConsent(projectScope(task.projectId), taskId)
+    if (repaired && (workflow || repaired.approval !== mergeApprovalIdentity(task) || request.resumeManualMerge !== true
+      || repairedConsent() !== repaired.consent)) return
     const resumeGithub = request.state === 'retry' && isGithubMergeRetry(request.reason) && request.resumeManualMerge === true
     if (resumeGithub && (!accept || request.retryAt === undefined || request.retryAt > Date.now() || !task.pushRepo || !task.branch)) return
     if (workflow && (automatic || !personDirected(by)) && !resumeGithub) return
@@ -4279,7 +4289,7 @@ export class Work extends Service {
       const retry = { ...request, state: 'retry' }
       this.ctx.projects.recordMerge(task, retry, by)
       await this.prepareMerge(project, { ...task, mergeRequest: retry })
-      if (this.ctx.projects.task(taskId)?.mergeRequest?.state === 'ready') await this.acceptMerge(taskId, requestId, true, false, by)
+      if (this.ctx.projects.task(taskId)?.mergeRequest?.state === 'ready') await this.acceptMerge(taskId, requestId, true, false, by, undefined, repaired)
       return
     }
     if (sensitivePath !== undefined) {
@@ -4306,17 +4316,21 @@ export class Work extends Service {
     const configured = automatic && !resumeGithub && by?.kind === 'sparky' && project.mergeAfterApproval === true
       && task.approvalBy === 'person' && task.mergeApproval && task.pushRepo && task.branch
       ? { approvalAt: task.mergeApproval.at, repository: task.pushRepo.toLowerCase(), branch: task.branch } : undefined
-    const submitPullRequestMerge: MergeOptions['submitPullRequestMerge'] = resumeGithub || by && ((!automatic && personDirected(by)) || configured) ? async (baseRef, send, train, base) => {
+    const resumeEvidence = resumeGithub && request.retryAt !== undefined ? { retryAt: request.retryAt }
+      : repaired ? { repairedChecks: repaired } : undefined
+    const submitPullRequestMerge: MergeOptions['submitPullRequestMerge'] = resumeEvidence || by && ((!automatic && personDirected(by)) || configured) ? async (baseRef, send, train, base) => {
       const fresh = activeApproval()
       const card = fresh?.mergeRequest
       if (!card || card.submission || (train && (fresh?.pushRepo?.toLowerCase() !== train.repository || fresh?.branch !== task.branch))
         || (configured && (fresh?.approvalBy !== 'person' || fresh.pushRepo?.toLowerCase() !== configured.repository || fresh.branch !== configured.branch))) {
         throw new MergeSubmissionUnconfirmed()
       }
-      const resumedManual = resumeGithub && request.retryAt !== undefined && task.pushRepo && task.branch
-        ? { retryAt: request.retryAt, repository: task.pushRepo.toLowerCase(), branch: task.branch, base,
+      const resumedManual = resumeEvidence && task.pushRepo && task.branch
+        ? { ...resumeEvidence, repository: task.pushRepo.toLowerCase(), branch: task.branch, base,
           approvalAt: task.mergeApproval?.at, approvalBy: task.approvalBy, runId: task.attempt?.runId } : undefined
-      if (resumeGithub && (!resumedManual || !fresh || !matchesManualResume(fresh, resumedManual))) throw new MergeSubmissionUnconfirmed()
+      if (resumeEvidence && (!resumedManual || !fresh || !matchesManualResume(fresh, resumedManual))) throw new MergeSubmissionUnconfirmed()
+      if (repaired && (!fresh || repaired.approval !== mergeApprovalIdentity(fresh) || repairedConsent() !== repaired.consent
+        || base !== repaired.checkedBase)) throw new Error('The approval or base changed after the repaired checks passed. Check the merge again.')
       // The protected retry record shows that a manual decision happened without naming its original actor.
       const actor = resumedManual || !by ? 'unrecorded' : initiatorText(by)
       const identity: unknown[] = [task.projectId, taskId, requestId, request.pr, request.head, baseRef, actor]
@@ -4376,7 +4390,7 @@ export class Work extends Service {
             return fresh?.name === task.name && fresh.prompt === task.prompt && fresh.acceptance === task.acceptance
           }, request.head, {
             ...options,
-            submitPullRequestMerge, checkSubmissionTarget: resumeGithub,
+            submitPullRequestMerge, checkSubmissionTarget: resumeEvidence !== undefined,
             sensitivePaths: Array.isArray(request.sensitiveApprovals) ? request.sensitiveApprovals : [],
             reusedChecks: note => { mergeCheckReuse = note },
             mainChecked: result => this.recordPostMergeCheckFailure(task, result),
@@ -4521,9 +4535,15 @@ export class Work extends Service {
 
   private async resumedMergeLanded(task: Task, submission: MergeSubmission, github: typeof hostGithub, pr: unknown): Promise<boolean> {
     const resume = submission.resumedManual
-    if (!resume || !matchesManualResume(task, resume) || resume.retryAt > submission.at
+    if (!resume || !matchesManualResume(task, resume)
       || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(resume.base) || submission.requestId !== task.mergeRequest?.id
       || submission.pr !== task.pr || submission.head !== task.approvedHead) return false
+    const repaired = resume.repairedChecks
+    const authorizedAt = repaired === undefined ? resume.retryAt : repaired.checkedAt
+    if (authorizedAt === undefined || !Number.isSafeInteger(authorizedAt) || authorizedAt > submission.at) return false
+    if (repaired && (repaired.checkedBase !== resume.base || repaired.failedAt > repaired.checkedAt
+      || repaired.approval !== mergeApprovalIdentity(task)
+      || this.ctx.oplog.manualMergeResumeConsent(projectScope(task.projectId), task.id) !== repaired.consent)) return false
     const head = field(pr, 'head'), base = field(pr, 'base')
     const repository = (value: unknown) => {
       const name = field(field(value, 'repo'), 'full_name')
@@ -4663,7 +4683,8 @@ export class Work extends Service {
       const resumeBaseMove = !workflow && sameHead && ((old.state === 'blocked' && isMergeBaseMoved(old.reason))
         || (old.state === 'retry' && old.reason === MERGE_BASE_MOVED))
       const request: NonNullable<Task['mergeRequest']> = { tries, sensitiveApprovals: sameHead ? old.sensitiveApprovals ?? [] : [], id: sameHead ? old.id : randomUUID(), head: String(pr.head.sha), pr: task.pr!, summary: '', state: resumeBaseMove ? 'retry' : 'ready', reason: resumeBaseMove ? MERGE_BASE_MOVED : '',
-        ...(sameHead && old.mergeCheckReuse && { mergeCheckReuse: old.mergeCheckReuse }), ...(old?.mergeCheckOutput ? { mergeCheckOutput: sameHead ? old.mergeCheckOutput : '' } : {}) }
+        ...(sameHead && old.mergeCheckReuse && { mergeCheckReuse: old.mergeCheckReuse }), ...(old?.mergeCheckOutput ? { mergeCheckOutput: sameHead ? old.mergeCheckOutput : '' } : {}),
+        ...(sameHead && old.state === 'retry' && old.reason.startsWith(CHECKS_WITHOUT_CHANGE) && old.resumeManualMerge === true ? { resumeManualMerge: true } : {}) }
       try {
         if (!task.approvedHead || pr.head.sha !== task.approvedHead) throw new Error('The pull request changed after you approved it. Review it again.')
         if (pr.state !== 'open' || pr.head.ref !== task.branch || pr.head.repo.full_name.toLowerCase() !== task.pushRepo?.toLowerCase() || pr.base.repo.full_name.toLowerCase() !== task.pushRepo?.toLowerCase()) throw new Error('The pull request identity changed')
@@ -5026,7 +5047,15 @@ export class Work extends Service {
               continue
             }
             if (card.resumeManualMerge && !this.ctx.projects.boardColumns?.(task.projectId)) {
-              await this.mergeDecision(task.id, card.id, true, LOOKING)
+              const consent = this.ctx.oplog.manualMergeResumeConsent(projectScope(task.projectId), task.id)
+              const failure = card.checksWithout ?? task.checksWithout
+              if (!consent || !failure || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(failure.base) || !Number.isSafeInteger(failure.at)
+                || failure.checks.length !== checks.length || checks.some((label, index) => label !== failure.checks[index])) continue
+              this.requireDiskSpace()
+              await this.acceptMerge(task.id, card.id, true, false, LOOKING, undefined, {
+                consent, approval: mergeApprovalIdentity(task), failedKey: failure.key, failedBase: failure.base, failedAt: failure.at,
+                labels: [...checks], checkedBase: base, checkedAt,
+              })
             } else {
               this.ctx.projects.recordMerge(task, { ...card, state: 'retry', checksWithout: undefined })
               if (this.ctx.projects.owns(task)) this.ctx.projects.record(task.id, { checksWithout: null })
