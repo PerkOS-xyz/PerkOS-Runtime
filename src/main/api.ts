@@ -196,7 +196,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow',
   'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview',
-  'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.getLinkedDeskOfferResult',
+  'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult',
   'chats.knowledgeEvidence', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'desks.importFile', 'desks.updateFromFile', 'projects.previewDeskExport', 'projects.saveDeskExport',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
@@ -2171,6 +2171,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
       if (decision !== 'accepted' && decision !== 'declined') throw new Error('Choose a decision for the linked Desk proposal.')
       return decideLinkedOffer(ctx, text(projectId, 'project'), text(taskId, 'task'), text(offerId, 'proposal'), decision)
+    },
+    'tasks.prepareLinkedDeskFollowUp': (projectId, taskId, offerId) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      return decideLinkedOffer(ctx, text(projectId, 'project'), text(taskId, 'task'), text(offerId, 'proposal'), 'prepare')
     },
     [LINKED_DESK_HANDOFF_PREFLIGHT]: (project, claim) => {
       const peer = host.peer

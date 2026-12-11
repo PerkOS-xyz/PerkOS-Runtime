@@ -272,25 +272,29 @@ it('verifies only the explicitly selected linked Desk seat in the current attemp
   expect(node.textContent).not.toContain('Seat and permissions verified')
 })
 
-it.each(['accepted', 'declined'])('records %s on a linked proposal without leaving its text visible', async decision => {
+it.each(['accepted', 'declined', 'prepared'])('records %s on a linked proposal without leaving its text visible', async action => {
+  const prepare = action === 'prepared'
+  const decision = prepare ? 'accepted' : action
   const task = { ...board[0], status: 'Review', ownerNode: 'linked', attempt: { runId: 'reservation-run', runNumber: 1 } }
   const held = { id: 'held-id', seatId: 'bookings', expiresAt: Date.now() + 60_000, brief: 'Synthetic booking', acceptance: 'Find the duplicate.' }
-  const receipt = { id: held.id, runId: task.attempt.runId, seatId: held.seatId, decision, decidedAt: Date.now() }
+  const receipt = { id: held.id, runId: task.attempt.runId, seatId: held.seatId, decision, decidedAt: Date.now(),
+    ...(prepare && { followUp: { taskId: 'local-follow-up', taskCode: 'TASK-2' } }) }
   const deskHandoffs = vi.fn(async () => ({ handoffs: [], senders: [], recipients: [], linkedOffers: [held] }))
-  const decideLinkedDeskOffer = vi.fn(async () => {
+  const settle = vi.fn(async () => {
     deskHandoffs.mockResolvedValue({ handoffs: [], senders: [], recipients: [], linkedDecisions: [receipt] })
     return receipt
   })
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  window.perkos = { tasks: { deskHandoffs, decideLinkedDeskOffer } }
+  window.perkos = { tasks: { deskHandoffs, [prepare ? 'prepareLinkedDeskFollowUp' : 'decideLinkedDeskOffer']: settle } }
   const node = document.createElement('div')
   root = createRoot(node)
   await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
-  const label = decision === 'accepted' ? 'Accept proposal' : 'Decline proposal'
+  const label = prepare ? 'Accept and prepare' : decision === 'accepted' ? 'Accept proposal' : 'Decline proposal'
   expect(node.textContent).toContain(held.brief)
   await act(async () => [...node.querySelectorAll('button')].find(button => button.textContent === label).click())
-  expect(decideLinkedDeskOffer).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, held.id, decision)
+  expect(settle).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, held.id, ...(prepare ? [] : [decision]))
   expect(node.textContent).not.toContain(held.brief)
+  if (prepare) expect(node.textContent).toContain('Follow-up TASK-2 prepared in Backlog')
   expect(node.textContent).toContain((decision === 'accepted' ? 'Accepted' : 'Declined') + ' linked proposal')
 })
 

@@ -8,6 +8,7 @@ import { hasUnseen } from '../../../shared/unseen'
 import { field } from '../../core/json'
 import { readJson, writeJson } from '../../core/store'
 import { linkCall, linkGrants } from '../../link-permission'
+import { requireDeskHandoffQuota } from './handoff-quota'
 import { verifyLinkedHandoff } from './linked-handoff'
 
 const PROOF_MS = 60_000
@@ -45,13 +46,31 @@ type HeldOffer = LinkedDeskOfferReceipt & {
   digest: string
   body?: LinkedDeskOfferDraft & { nodeId: string; claim: LinkedDeskHandoffClaim }
   decisionReceipt?: LinkedDeskOfferDecisionReceipt
+  preparation?: Pick<LinkedDeskOfferDecisionReceipt, 'runId' | 'seatId' | 'decidedAt'>
 }
 const offerFile = (ctx: Context, projectId: string, taskId: string) => join(ctx.db.dataDir, 'desk-linked-offers', sha([projectId, taskId]) + '.json')
 
+function followUpIdentity(projectId: string, taskId: string, offer: HeldOffer) {
+  const key = ['linked-desk-follow-up-v1', projectId, taskId, offer.id]
+  return { taskId: sha(key).slice(0, 32), fingerprint: sha([...key, offer.digest]) }
+}
+
 export function readLinkedOffers(ctx: Context, projectId: string, taskId: string): HeldOffer[] {
-  const held = readJson(offerFile(ctx, projectId, taskId), []) as HeldOffer[]
+  const file = offerFile(ctx, projectId, taskId)
+  const held = readJson(file, []) as HeldOffer[]
   if (!Array.isArray(held) || held.length > MAX_OFFERS) throw new Error('The held Desk proposals could not be read.')
-  return held
+  const settled = held.map(record => {
+    if (!record.preparation) return record
+    // A local task creation can have committed before the offer file was settled.
+    const identity = followUpIdentity(projectId, taskId, record)
+    if (ctx.projects.taskCreationFingerprint(projectId, identity.taskId) !== identity.fingerprint) return record
+    const taskCode = ctx.projects.task(identity.taskId, projectId)?.code
+    const decisionReceipt: LinkedDeskOfferDecisionReceipt = { id: record.id, ...record.preparation, decision: 'accepted',
+      followUp: { taskId: identity.taskId, ...(taskCode === undefined ? {} : { taskCode }) } }
+    return { ...record, body: undefined, preparation: undefined, decisionReceipt }
+  })
+  if (settled.some((record, index) => record !== held[index])) writeJson(file, settled)
+  return settled
 }
 
 function currentBody(ctx: Context, projectId: string, taskId: string, record: HeldOffer): HeldOffer['body'] {
@@ -74,7 +93,7 @@ export function linkedOffersView(ctx: Context, projectId: string, taskId: string
     if (decisionReceipt) decisions.push(decisionReceipt)
     if (!body) return record
     const allowed = currentBody(ctx, projectId, taskId, record)
-    if (!allowed) return { ...record, body: undefined }
+    if (!allowed) return { ...record, body: undefined, preparation: undefined }
     const { nodeId: _node, claim, ...draft } = allowed
     pending.push({ id, receivedAt, expiresAt, ...draft, seatId: claim.seatId })
     return record
@@ -84,24 +103,43 @@ export function linkedOffersView(ctx: Context, projectId: string, taskId: string
 }
 
 export function decideLinkedOffer(ctx: Context, projectId: string, taskId: string, id: string,
-  decision: LinkedDeskOfferDecision): LinkedDeskOfferDecisionReceipt {
-  if (!/^[a-f0-9]{64}$/.test(id) || ctx.projects.task(taskId, projectId)?.projectId !== projectId) {
+  action: LinkedDeskOfferDecision | 'prepare'): LinkedDeskOfferDecisionReceipt {
+  const task = ctx.projects.task(taskId, projectId)
+  if (!/^[a-f0-9]{64}$/.test(id) || task?.projectId !== projectId) {
     throw new Error('Choose a linked Desk proposal on this task.')
   }
   const held = readLinkedOffers(ctx, projectId, taskId)
   const offer = held.find(record => record.id === id)
+  const decision = action === 'prepare' ? 'accepted' : action
   if (offer?.decisionReceipt) {
-    if (offer.decisionReceipt.decision !== decision) throw new Error('This linked Desk proposal already has a decision.')
+    if (offer.decisionReceipt.decision !== decision || action === 'prepare' && !offer.decisionReceipt.followUp) {
+      throw new Error('This linked Desk proposal already has a decision.')
+    }
     return offer.decisionReceipt
   }
   const body = offer && currentBody(ctx, projectId, taskId, offer)
   const save = (record: HeldOffer) => writeJson(offerFile(ctx, projectId, taskId), held.map(each => each === offer ? record : each))
   if (!offer || !body) {
-    if (offer?.body) save({ ...offer, body: undefined })
+    if (offer?.body) save({ ...offer, body: undefined, preparation: undefined })
     throw new Error('This linked Desk proposal expired or its authority changed.')
   }
-  const receipt = { id, runId: body.claim.runId, seatId: body.claim.seatId, decision, decidedAt: Date.now() }
-  save({ ...offer, body: undefined, decisionReceipt: receipt })
+  const reference = { runId: body.claim.runId, seatId: body.claim.seatId, decidedAt: Date.now() }
+  if (action === 'prepare') {
+    const recipient = ctx.bots.get(body.claim.agentId)
+    if (!recipient || ctx.projects.boardColumns(projectId)) throw new Error('This Desk cannot create a follow-up for the selected seat.')
+    if (!ctx.projects.readyFolder(projectId)) throw new Error(ctx.projects.folderWait(projectId))
+    requireDeskHandoffQuota(ctx, recipient, body.tokenBudget)
+    save({ ...offer, preparation: offer.preparation ?? reference })
+    ctx.projects.createTask({
+      projectId, name: `Follow up ${task.code ?? task.name} with ${recipient.name}`, prompt: body.brief, acceptance: body.acceptance,
+      agentId: recipient.id, ownerNode: ctx.nodes.self().id, status: 'Backlog', holdForStart: true, pin: true,
+    }, { kind: 'person' }, followUpIdentity(projectId, taskId, offer))
+    const settled = readLinkedOffers(ctx, projectId, taskId).find(record => record.id === id)?.decisionReceipt
+    if (!settled?.followUp) throw new Error('Could not confirm the prepared follow-up. Open the proposal again.')
+    return settled
+  }
+  const receipt = { id, ...reference, decision }
+  save({ ...offer, body: undefined, preparation: undefined, decisionReceipt: receipt })
   return receipt
 }
 
@@ -138,7 +176,7 @@ export function linkedOfferResult(ctx: Context, projectId: string, peer: string,
   const saved = held.find(record => record.id === id)
   if (saved?.decisionReceipt) return readLinkedOfferResult({ id, status: 'decided', receipt: saved.decisionReceipt }, id, claim)
   if (saved && currentBody(ctx, projectId, claim.taskId, saved)) return { id, status: 'pending' }
-  if (saved?.body) writeJson(offerFile(ctx, projectId, claim.taskId), held.map(record => record === saved ? { ...record, body: undefined } : record))
+  if (saved?.body) writeJson(offerFile(ctx, projectId, claim.taskId), held.map(record => record === saved ? { ...record, body: undefined, preparation: undefined } : record))
   return { id, status: 'unavailable' }
 }
 
