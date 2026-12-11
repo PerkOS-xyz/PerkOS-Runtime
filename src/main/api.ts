@@ -17,6 +17,7 @@ import { mediaSettings, readTaskMedia, saveMediaSettings } from './core/project-
 import { scopePath } from './core/task-scope'
 import type { DeskAction } from '../shared/sparky-status'
 import { deskFromProject } from '../shared/desk-export'
+import { DESK_SETUP_PROPOSAL_PREFIX } from '../shared/desk-wizard'
 import { answerFor, checkAnswers, serializeDeskForPublish } from '../shared/desks'
 import { canRetryOwnerMerge } from '../shared/merges'
 import { modelRouteClass } from '../shared/model-choice'
@@ -181,9 +182,10 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease',
+  'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
-  'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'desks.importFile', 'desks.updateFromFile', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
+  'desks.importFile', 'desks.updateFromFile',
+  'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
 
 /**
@@ -1210,6 +1212,14 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       throw new Error('Only a stopped-task fix can run automatically.')
     },
   } : undefined
+  const deskAnswers = (value: unknown) => {
+    const version = field(value, 'version')
+    const selected = field(value, 'release')
+    const release = selected === undefined ? undefined : { tag: text(field(selected, 'tag'), 'release tag'), commit: text(field(selected, 'commit'), 'release commit') }
+    return { deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined,
+      ...(release === undefined ? {} : { release }), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'),
+      firstTask: field(value, 'firstTask'), atTheWindow: windowCaller }
+  }
   const handlers: Record<string, Handler> = {
     ...sessionWork(ctx, host),
     'notices.test': () => {
@@ -1328,11 +1338,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'desks.look': path => ctx.desks.look(text(path, 'folder')),
     // Only at this computer's own window are who merges, merging after approval and stuck work the person's to choose.
     'desks.create': value => {
-      const version = field(value, 'version')
-      const selected = field(value, 'release')
-      const release = selected === undefined ? undefined : { tag: text(field(selected, 'tag'), 'release tag'), commit: text(field(selected, 'commit'), 'release commit') }
-      const input = { deskId: text(field(value, 'deskId'), 'desk'), version: typeof version === 'number' ? version : undefined,
-        ...(release === undefined ? {} : { release }), orgId: text(field(value, 'orgId'), 'business'), answers: field(value, 'answers'), atTheWindow: host.local && host.peer === undefined }
+      const input = deskAnswers(value)
       if (isDeskImport(input.deskId) && !input.atTheWindow) throw new Error(NOT_FROM_A_DEVICE)
       if (confirmLinkReach === undefined) return ctx.desks.create(input)
       return Promise.resolve(ctx.desks.chosenDesk(input.deskId, undefined, false)).then(desk => {
@@ -2155,11 +2161,16 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (proposalWindow === undefined) throw new Error('Retry the project in the PerkOS Runtime window.')
       return ctx.sparkyDesk.retryHomeProject(text(proposalId, 'proposal'), text(projectId, 'project'))
     },
+    'home.stageDeskConfirmation': value => {
+      if (proposalWindow === undefined) throw new Error('Review the desk in the PerkOS Runtime window.')
+      return ctx.sparkyDesk.stageDeskConfirmation(deskAnswers(value))
+    },
     'home.decideProposal': (proposalId, accept, via) => {
       if (!host.local) throw new Error('Confirm Sparky’s proposal in the PerkOS Runtime window.')
       if (typeof accept !== 'boolean' || (via !== 'button' && via !== 'voice')) throw new Error('Choose Do it or Cancel.')
-      return ctx.sparkyDesk.decideHomeProposal(text(proposalId, 'proposal'), accept, via, by,
-        invokeProposal)
+      const id = text(proposalId, 'proposal')
+      if (id.startsWith(DESK_SETUP_PROPOSAL_PREFIX) && proposalWindow === undefined) throw new Error('Confirm the desk in the PerkOS Runtime window.')
+      return ctx.sparkyDesk.decideHomeProposal(id, accept, via, by, invokeProposal)
     },
     'home.summary': () => ctx.home.summary(),
     'home.workload': async projectId => {

@@ -233,6 +233,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       retrySparky: (chatId, requestId) => call('home.retrySparky', chatId, requestId),
       retryProject: (proposalId, projectId) => call('home.retryProject', proposalId, projectId),
       send: (text, proposalId) => call('home.send', text, ...(proposalId === undefined ? [] : [proposalId])),
+      stageDeskConfirmation: input => call('home.stageDeskConfirmation', input),
       decideProposal: (proposalId, accept, via) => call('home.decideProposal', proposalId, accept, via),
       summary: () => call('home.summary'),
       workload: projectId => projectId === undefined ? call('home.workload') : call('home.workload', projectId),
