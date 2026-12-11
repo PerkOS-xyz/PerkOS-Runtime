@@ -3502,8 +3502,11 @@ it.each(['answer', 'error'])('handles a pending agent %s after the runtime is di
   }
 })
 
-it.each(['with SHA', 'without SHA', 'refused', 'lost', 'train lost'] as const)('records and recovers the exact manual merge (response %s)', async response => {
-  const train = response === 'train lost'
+it.each(['with SHA', 'without SHA', 'refused', 'lost', 'train lost', 'automatic train lost'] as const)('records and recovers the exact merge submission (response %s)', async response => {
+  const automatic = response === 'automatic train lost'
+  const train = automatic || response === 'train lost'
+  const actor = automatic ? 'sparky' : 'person:window'
+  const approvalAt = 1
   const lost = train || response === 'lost'
   const repo = testCheckout(dataDir)
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
@@ -3597,7 +3600,8 @@ it.each(['with SHA', 'without SHA', 'refused', 'lost', 'train lost'] as const)('
       guardedWrites += 1
       expect([held, destination, branch, parent]).toEqual([true, 'test/runtime', 'main', base])
       expect(ctx.projects.task(taskId)?.mergeRequest?.submission).toMatchObject({
-        requestId: 'merge', head, pr, baseRef: 'main', actor: 'person:window',
+        requestId: 'merge', head, pr, baseRef: 'main', actor,
+        ...(automatic && { automatic: { approvalAt, repository: 'test/runtime', branch: 'feature' } }),
         train: { repository: 'test/runtime', base, commit, tree: git('rev-parse', commit + '^{tree}'), groupBase: base, groupHeads: [head] },
       })
       expect(git('rev-parse', commit + '^2')).toBe(head)
@@ -3637,7 +3641,13 @@ it.each(['with SHA', 'without SHA', 'refused', 'lost', 'train lost'] as const)('
     ctx.projects.recordMerge(approved, { id: 'merge', state: 'ready', head, pr, reason: '', summary: '' })
     await decide(task.id, 'superseded')
     expect([writes, guardedWrites]).toEqual([0, 0])
-    await decide(task.id, 'merge')
+    if (automatic) {
+      ctx.oplog.approveAtWindow(task.id, () => ctx.projects.record(task.id, { approvalBy: 'person', mergeApproval: { at: approvalAt } }))
+      await ctx.work.checkMerges()
+      expect([writes, guardedWrites]).toEqual([0, 0])
+      ctx.projects.setMergeAfterApproval(task.projectId, true)
+      await ctx.work.checkMerges()
+    } else await decide(task.id, 'merge')
     const submissions = train ? [0, 1] : [1, 0]
     expect([writes, guardedWrites]).toEqual(submissions)
     const submission = ctx.projects.task(task.id)?.mergeRequest?.submission
@@ -3647,7 +3657,7 @@ it.each(['with SHA', 'without SHA', 'refused', 'lost', 'train lost'] as const)('
       expect(landed).toBeUndefined()
       return
     }
-    expect(submission).toMatchObject({ requestId: 'merge', head, pr, baseRef: 'main', actor: 'person:window' })
+    expect(submission).toMatchObject({ requestId: 'merge', head, pr, baseRef: 'main', actor })
     if (lost) {
       expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ state: 'blocked', reason: expect.stringContaining('unconfirmed') })
       if (train) expect(submission?.train).toMatchObject({ commit: landed, tree, groupTree: tree })
@@ -3655,7 +3665,8 @@ it.each(['with SHA', 'without SHA', 'refused', 'lost', 'train lost'] as const)('
       ctx = await core(dependencies, github, options, true)
       expect(ctx.projects.task(task.id)?.mergeRequest?.submission).toEqual(submission)
       ctx.projects.setMergeAfterApproval(task.projectId, true)
-      await decide(task.id, 'merge')
+      if (automatic) await ctx.work.checkMerges()
+      else await decide(task.id, 'merge')
       expect([writes, guardedWrites]).toEqual(submissions)
       expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked' } })
       if (train) {

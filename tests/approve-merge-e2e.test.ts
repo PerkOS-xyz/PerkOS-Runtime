@@ -60,11 +60,12 @@ afterEach(async () => {
   if (dir) rmSync(dir, { recursive: true, force: true })
 })
 
-it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic send-back during checks', 'automatic waiting for turn', 'automatic turn overruns', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move', 'manual GitHub rate limit', 'automatic GitHub rate limit', 'automatic GitHub rate limit during preparation', 'reviewer GitHub rate limit', 'automatic unstable checks'])('Approved changes respect merge gates: %s', async scenario => {
+it.each(['normal', 'late push', 'large diff', 'merged elsewhere', 'automatic', 'automatic lost response', 'automatic send-back during checks', 'automatic waiting for turn', 'automatic turn overruns', 'manual waiting for turn', 'automatic retries twice', 'automatic late push', 'automatic sensitive', 'automatic disabled during merge', 'automatic failed checks', 'automatic remote owner', 'automatic linked check computer', 'automatic legacy check computer', 'automatic busy local computer', 'automatic remote owner failed checks', 'automatic isolated retry', 'automatic base failure', 'automatic legacy base failure', 'manual base failure', 'scheduled manual base failure', 'automatic unhandled error', 'saved manual base move', 'manual GitHub rate limit', 'automatic GitHub rate limit', 'automatic GitHub rate limit during preparation', 'reviewer GitHub rate limit', 'automatic unstable checks'])('Approved changes respect merge gates: %s', async scenario => {
   const linkedChecks = scenario === 'automatic linked check computer'
   const legacyChecks = scenario === 'automatic legacy check computer'
   const remoteOwner = scenario.startsWith('automatic remote owner')
   const automatic = scenario.startsWith('automatic')
+  const lostResponse = scenario === 'automatic lost response'
   const rateLimited = scenario.includes('GitHub rate limit')
   const limitedDuringPrep = scenario.endsWith('during preparation')
   const byReviewer = scenario.startsWith('reviewer')
@@ -157,6 +158,7 @@ if (!process.argv.includes('./${ownFile}') && !fs.existsSync(marker)) {
   if (failedChecks || isolatedRetry) writeFileSync(join(worktree, ownFile), '// Added by the task\n')
   scratchPush(dir, origin)
   const calls = join(dir, 'gh.jsonl'), merged = join(dir, 'merged')
+  const mergeVisible = join(dir, 'merge-visible'), mergeCommit = join(dir, 'merge-commit')
   const limited = join(dir, 'limited')
   const reset = Math.ceil(Date.now() / 1000) + 600
   // Read the remote head, so a late real push changes the API response too.
@@ -176,11 +178,12 @@ if (${rateLimited} && (${limitedDuringPrep} ? route.endsWith('/files?per_page=10
   process.exit(1);
 }
 let value;
+const reported = fs.existsSync(${JSON.stringify(merged)}) && (!${lostResponse} || fs.existsSync(${JSON.stringify(mergeVisible)}));
 if (args.length === 8 && JSON.stringify(args) === JSON.stringify(['api','--method','PUT','repos/a/b/pulls/1/merge','-f','merge_method=merge','-f','sha=' + head])) {
   fs.writeFileSync(${JSON.stringify(merged)}, head); value = {merged:true};
 } else if (args.length === 2 && args[0] === 'api') {
   if (route === 'repos/a/b') value = {default_branch:'main'};
-  else if (route === 'repos/a/b/pulls/1') value = {number:1, title:'Add feature', body:'Adds a feature.', state:fs.existsSync(${JSON.stringify(merged)}) ? 'closed' : 'open', merged:fs.existsSync(${JSON.stringify(merged)}), mergeable:true, additions:1, deletions:0, head:{sha:head,ref:'task',repo:{full_name:'a/b'}},base:{ref:'main',repo:{full_name:'a/b'}}};
+  else if (route === 'repos/a/b/pulls/1') value = {number:1, title:'Add feature', body:'Adds a feature.', state:reported ? 'closed' : 'open', merged:reported, merge_commit_sha:fs.existsSync(${JSON.stringify(mergeCommit)}) ? fs.readFileSync(${JSON.stringify(mergeCommit)}, 'utf8') : undefined, mergeable:true, additions:1, deletions:0, head:{sha:head,ref:'task',repo:{full_name:'a/b'}},base:{ref:'main',repo:{full_name:'a/b'}}};
   else if (route === 'repos/a/b/pulls/1/files?per_page=100') value = [{filename:${JSON.stringify(scenario === 'automatic sensitive' ? 'package.json' : 'feature.txt')},patch:'@@ -0,0 +1 @@\\n+A feature'}];
   else if (route === 'repos/a/b/commits/' + head + '/check-runs?per_page=100') value = {total_count:1,check_runs:[{name:'Tests',conclusion:'success'}]};
   else if (route === 'repos/a/b/commits/' + head + '/status') value = {total_count:1,state:'success',statuses:[{context:'Tests',state:'success'}]};
@@ -193,20 +196,12 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
   vi.stubEnv('PATH', `${dir}:${process.env.PATH}`)
   // Seed the existing PR's branch; Approve must commit and push the unfinished file.
   git(worktree, 'push', '-qu', 'origin', 'task')
+  let closedWithoutMerge = false
   const readPr = async () => {
     const pr = JSON.parse(await hostGithub(['api', 'repos/a/b/pulls/1']))
     return { number: pr.number, url: 'https://github.com/a/b/pull/1', title: pr.title,
-      state: pr.merged ? 'MERGED' : 'OPEN', headRefOid: pr.head.sha, baseRefName: pr.base.ref }
+      state: pr.merged ? 'MERGED' : closedWithoutMerge ? 'CLOSED' : 'OPEN', headRefOid: pr.head.sha, baseRefName: pr.base.ref }
   }
-  ctx = new Context()
-  await ctx.plugin(Log, { dataDir: dir })
-  await ctx.plugin(Runtimes)
-  await ctx.plugin(Orgs, { dataDir: dir })
-  await ctx.plugin(Bots, { dataDir: dir })
-  await ctx.plugin(Chats, { dataDir: dir })
-  await sharedData(ctx, dir)
-  await ctx.plugin(Projects, { dataDir: dir })
-  await ctx.plugin(ProjectChat)
   // Only PR discovery/observation uses an adapter: every read still crosses hostGithub and gh.
   const budgets: number[] = []
   let nextBase = base
@@ -225,12 +220,25 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
     },
     release: async () => {},
   }
-  await ctx.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
-    ...(overrunsTurn ? { mergeTurnStore: () => shortLease } : {}),
-    pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } },
-  })
-  // The optional summary must not depend on a runtime installed on the host.
-  vi.spyOn(ctx.work, 'reviewAnswer').mockResolvedValue('')
+  const startContext = async () => {
+    const runtime = new Context()
+    await runtime.plugin(Log, { dataDir: dir })
+    await runtime.plugin(Runtimes)
+    await runtime.plugin(Orgs, { dataDir: dir })
+    await runtime.plugin(Bots, { dataDir: dir })
+    await runtime.plugin(Chats, { dataDir: dir })
+    await sharedData(runtime, dir)
+    await runtime.plugin(Projects, { dataDir: dir })
+    await runtime.plugin(ProjectChat)
+    await runtime.plugin(Work, { dataDir: dir, mergeCheckMs: 3_600_000,
+      ...(overrunsTurn ? { mergeTurnStore: () => shortLease } : {}),
+      pullRequests: { find: readPr, view: readPr, open: async () => { throw new Error('PR already exists') } },
+    })
+    // The optional summary must not depend on a runtime installed on the host.
+    vi.spyOn(runtime.work, 'reviewAnswer').mockResolvedValue('')
+    return runtime
+  }
+  ctx = await startContext()
   watchMilestones(ctx, dir)
   const merger = ctx.bots.create({ name: 'Test merger', role: '', runtime: 'codex', model: '', instructions: '' })
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Merge test' })
@@ -264,6 +272,68 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
   expect(approvedHead).not.toBe(base)
   expect(git(origin, 'rev-parse', 'refs/heads/task')).toBe(approvedHead)
   expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', approvedHead })
+  if (lostResponse) {
+    const current = () => ctx!.projects.task(task.id)!
+    const approval = current().mergeApproval!
+    let observedBase = 'main'
+    let observedTip: string | undefined
+    const installTransport = () => Object.assign(ctx!.work, { github: async (args: string[]) => {
+      const route = args[1]!
+      if (args.includes('PUT')) {
+        expect(current()).toMatchObject({ approvalBy: 'person', mergeApproval: approval, mergeRequest: { submission: {
+          actor: 'sparky', pr: 'https://github.com/a/b/pull/1', head: approvedHead, baseRef: 'main',
+          automatic: { approvalAt: approval.at, repository: 'a/b', branch: 'task' },
+        } } })
+        const tree = git(repo, 'merge-tree', '--write-tree', base, approvedHead)
+        const commit = git(repo, 'commit-tree', tree, '-p', base, '-p', approvedHead, '-m', 'Approved merge')
+        git(repo, 'push', '-q', 'origin', `${commit}:refs/heads/main`)
+        writeFileSync(mergeCommit, commit)
+        await hostGithub(args)
+        throw new Error('Response lost after the merge')
+      }
+      if (route === 'repos/a/b/pulls/1' && observedBase !== 'main') {
+        const pr = JSON.parse(await hostGithub(args))
+        return JSON.stringify({ ...pr, base: { ...pr.base, ref: observedBase } })
+      }
+      if (route === 'repos/a/b/git/ref/heads/main' && observedTip !== undefined) {
+        return JSON.stringify({ object: { sha: observedTip } })
+      }
+      if (route.startsWith('repos/a/b/compare/')) {
+        const [commit, tip] = route.slice('repos/a/b/compare/'.length).split('...') as [string, string]
+        const ancestor = git(origin, 'merge-base', commit, tip)
+        return JSON.stringify({ status: ancestor === commit ? 'ahead' : 'behind', merge_base_commit: { sha: ancestor } })
+      }
+      return hostGithub(args)
+    } })
+    installTransport()
+    await ctx.work.checkMerges()
+    const receipt = current().mergeRequest?.submission
+    expect(current()).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked', reason: expect.stringContaining('unconfirmed') } })
+    expect(receipt?.automatic).toMatchObject({ approvalAt: approval.at })
+
+    await ctx.fiber.dispose()
+    ctx = await startContext()
+    installTransport()
+    expect(current().mergeRequest?.submission).toEqual(receipt)
+    closedWithoutMerge = true
+    await ctx.work.checkMerges()
+    expect(current()).toMatchObject({ status: 'Review', dispatchState: 'awaiting_merge', mergeRequest: { state: 'blocked' } })
+    closedWithoutMerge = false
+
+    writeFileSync(mergeVisible, '')
+    observedBase = 'other'
+    await ctx.work.checkMerges()
+    expect(current().status).toBe('Review')
+    observedBase = 'main'
+    observedTip = base
+    await ctx.work.checkMerges()
+    expect(current().status).toBe('Review')
+    observedTip = undefined
+    await ctx.work.checkMerges()
+    expect(current()).toMatchObject({ status: 'Done', mergeApproval: approval, mergeRequest: { state: 'merged', submission: receipt } })
+    expect(readFileSync(calls, 'utf8').trim().split('\n').map(line => JSON.parse(line)).filter(args => args.includes('PUT'))).toHaveLength(1)
+    return
+  }
   if (overrunsTurn) {
     const self = ctx.nodes.self()
     const current = () => ctx!.projects.task(task.id)!
@@ -483,6 +553,10 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
     }
     if (!byReviewer) expect(current().mergeRequest).toMatchObject({ state: 'merged', mergedBy: `Merged by Test merger ${automatic ? 'after your approval' : 'after you clicked Merge'}` })
     expect(current().mergeRequest?.retryAt).toBeUndefined()
+    if (automatic) expect(current().mergeRequest?.submission).toMatchObject({
+      actor: 'sparky', head: approvedHead, baseRef: 'main',
+      automatic: { approvalAt: current().mergeApproval?.at, repository: 'a/b', branch: 'task' },
+    })
     expect(current().mergeAgain).toBeUndefined()
     return
   }
