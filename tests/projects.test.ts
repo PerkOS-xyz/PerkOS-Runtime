@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -564,6 +565,61 @@ it('recognizes a plain folder configured before folder owners were recorded', as
   const ctx = await core()
   try {
     expect(ctx.projects.readyFolder('legacy-folder')).toEqual({ path: realpathSync(dataDir) })
+  } finally { await ctx.fiber.dispose() }
+})
+
+it('keeps originless Git ready on its host, including saved folders, and refuses a linked copy', async () => {
+  const folder = testCheckout(dataDir)
+  execFileSync('git', ['remote', 'remove', 'origin'], { cwd: folder })
+  writeFileSync(join(dataDir, 'projects.json'), JSON.stringify([
+    { id: 'legacy-git', orgId: 'old', name: 'Local Git', folder, createdAt: 1, updatedAt: 1 },
+  ]))
+  const host = await core()
+  const peerData = mkdirSync(join(dataDir, 'peer'), { recursive: true })!
+  const peer = await core(peerData)
+  try {
+    const project = host.projects.project('legacy-git')!
+    const scope = 'project:' + project.id
+    expect(host.projects.readyFolder(project.id)).toEqual({ path: realpathSync(folder), common: realpathSync(join(folder, '.git')) })
+    expect(host.projects.folderOrigin(project.id)).toBeUndefined()
+    expect(project.plainFolderHost).toBe(host.nodes.self().id)
+    expect(JSON.stringify(host.oplog.since(scope, {}))).not.toContain(folder)
+    expect(await host.projects.checkRoutingFolder(project.id, new AbortController().signal)).toBe(true)
+    const copy = testCheckout(peerData)
+    execFileSync('git', ['remote', 'remove', 'origin'], { cwd: copy })
+    peer.projects.adopt(project)
+    peer.oplog.apply(scope, host.oplog.since(scope, {}))
+    peer.projects.setFolder(project.id, copy)
+    expect(peer.projects.readyFolder(project.id)).toBeUndefined()
+    expect(await peer.projects.checkRoutingFolder(project.id, new AbortController().signal)).toBe(false)
+    const call = vi.spyOn(host.nodes, 'call').mockResolvedValue(true)
+    expect(await host.projects.computerFolderReady(project.id, peer.nodes.self().id)).toBe(false)
+    expect(call).not.toHaveBeenCalled()
+    execFileSync('git', ['config', 'remote.origin.pushurl', 'https://example.invalid/unused'], { cwd: folder })
+    expect(host.projects.readyFolder(project.id)).toBeUndefined()
+    execFileSync('git', ['config', 'remote.origin.url', '-unsupported'], { cwd: folder })
+    expect(host.projects.readyFolder(project.id)).toBeUndefined()
+  } finally {
+    await peer.fiber.dispose()
+    await host.fiber.dispose()
+  }
+})
+
+it('does not admit bare, uncommitted or invalid Git layouts as local project folders', async () => {
+  const ctx = await core()
+  try {
+    const bare = mkdirSync(join(dataDir, 'bare'), { recursive: true })!
+    const uncommitted = mkdirSync(join(dataDir, 'uncommitted'), { recursive: true })!
+    const invalid = mkdirSync(join(dataDir, 'invalid'), { recursive: true })!
+    execFileSync('git', ['init', '-q', '--bare'], { cwd: bare })
+    execFileSync('git', ['init', '-q'], { cwd: uncommitted })
+    writeFileSync(join(invalid, '.git'), 'Not a Git directory reference')
+    for (const folder of [bare, uncommitted, invalid]) {
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Git layout' })
+      ctx.projects.setFolder(project.id, folder)
+      expect(ctx.projects.readyFolder(project.id)).toBeUndefined()
+      expect(ctx.projects.project(project.id)?.plainFolderHost).toBeUndefined()
+    }
   } finally { await ctx.fiber.dispose() }
 })
 
