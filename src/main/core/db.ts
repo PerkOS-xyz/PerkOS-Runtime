@@ -213,6 +213,17 @@ export const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 9,
+    sql: `
+      ALTER TABLE desk_first_task_requests ADD COLUMN org_id TEXT;
+      ALTER TABLE desk_first_task_requests ADD COLUMN desk_id TEXT;
+      ALTER TABLE desk_first_task_requests ADD COLUMN desk_version INTEGER;
+      ALTER TABLE desk_first_task_requests ADD COLUMN activated_at INTEGER;
+      ALTER TABLE desk_first_task_requests ADD COLUMN repeated_at INTEGER;
+      CREATE INDEX desk_first_task_project ON desk_first_task_requests(project_id);
+    `,
+  },
 ]
 
 const subjects = new Set([

@@ -21,6 +21,8 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { Desks } from '../src/main/plugins/desks'
 import { sharedData } from './shared-data'
 
+const supportDesk = readDesk(JSON.parse(readFileSync(join(__dirname, '../docs/desks/support-triage.json'), 'utf8')))
+
 const bundledDesks = JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/public-snapshot.json'), 'utf8')).desks.map(readDesk)
 const desk = bundledDesks.find(desk => desk.id === 'development')
 const runtime = (id, more = {}) => ({ id, label: id === 'claude-code' ? 'Claude Code' : id === 'codex' ? 'Codex' : 'Ollama', where: 'On this computer', local: true, state: 'ready', detail: 'Ready.', models: ['m1', 'm2'], defaultModel: 'm1', actions: [], ...more })
@@ -231,6 +233,32 @@ describe('the wizard in the window', () => {
     expect(picked).toHaveBeenCalledExactlyOnceWith('theme-studio')
     await act(async () => { container.querySelectorAll('.desk-card')[2].click() })
     expect(blank).toHaveBeenCalledOnce()
+  })
+
+  it('loads the local template cohorts on demand and shows both denominators', async () => {
+    const activationSummary = vi.fn(async () => [{ deskId: 'development', version: 2, created: 5, activated: 3, repeated: 1 }])
+    window.perkos.desks.activationSummary = activationSummary
+    await act(async () => root.render(<DeskPicker usageOrgId="o1" onPick={() => {}} onBlank={() => {}} onClose={() => {}} />))
+    expect(activationSummary).not.toHaveBeenCalled()
+    await click('Desk usage on this computer')
+    expect(activationSummary).toHaveBeenCalledOnce()
+    const row = container.querySelector('[aria-label="Desk usage by version"] tbody tr')
+    expect(row.querySelector('th').textContent).toBe('Development')
+    expect([...row.querySelectorAll('td')].map(cell => cell.textContent)).toEqual(['2', '5', '3 / 5', '1 / 3'])
+  })
+
+  it('opens a Desk preview only when the native file picker returns an import', async () => {
+    const picked = vi.fn()
+    const importFile = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('Choose a Desk JSON file.')).mockResolvedValueOnce('local-preview')
+    window.perkos.desks.importFile = importFile
+    await act(async () => root.render(<DeskPicker onPick={picked} onBlank={() => {}} onClose={() => {}} />))
+    await click('Import Desk file')
+    expect(picked).not.toHaveBeenCalled()
+    await click('Import Desk file')
+    expect(container.querySelector('[role="alert"]').textContent).toBe('Choose a Desk JSON file.')
+    await click('Import Desk file')
+    expect(picked).toHaveBeenCalledExactlyOnceWith('local-preview')
+    expect(container.querySelector('[role="alert"]')).toBeNull()
   })
 
   it('checks the desk catalogue every ten seconds while the picker is open', async () => {
@@ -451,6 +479,53 @@ describe('the wizard in the window', () => {
     expect(create.mock.calls[0][0].firstTask).toMatchObject({ requestId: expect.any(String),
       name: 'Add a booking form', prompt: 'Guests can book a table.', acceptance: 'A visitor can book a table.' })
     expect(created).toHaveBeenCalledExactlyOnceWith({ id: 'p9' }, task)
+  })
+
+  it('sends a first task reviewed with Sparky to chat without creating the project', async () => {
+    const staged = vi.fn()
+    const created = vi.fn()
+    const prepare = vi.fn(async () => {})
+    window.perkos.home = { stageDeskConfirmation: prepare }
+    await toTeam({ onCreated: created, onStageConfirmation: staged })
+    await click('Next'); await click('Next'); await read()
+    await act(async () => { container.querySelector('[aria-label="First task"] input[type="checkbox"]').click() })
+    await type('#desk-first-task-name', 'First task')
+    await type('#desk-first-task-acceptance', 'A valid booking is accepted.')
+    await click('Review with Sparky')
+    expect(create).not.toHaveBeenCalled()
+    expect(created).not.toHaveBeenCalled()
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      deskId: 'development', orgId: 'o1', firstTask: {
+        requestId: expect.any(String), name: 'First task', prompt: 'Guests can book a table.', acceptance: 'A valid booking is accepted.',
+      },
+    }))
+    expect(staged).toHaveBeenCalledOnce()
+  })
+
+  it('brings a Support objective from Sparky into the first-task review', async () => {
+    const prepare = vi.fn(async () => {})
+    const goal = 'Triage a synthetic report about a blank panel.'
+    window.perkos.home = { stageDeskConfirmation: prepare }
+    window.perkos.desks.get = async () => supportDesk
+    window.perkos.desks.pickFolder = async () => ({ folder: '/tmp/support', repo: false, changed: 0, checks: [] })
+    await act(async () => {
+      root.render(<DeskWizard deskId="support-triage" org={{ id: 'o1', name: 'Cafe' }} bots={[sparky]}
+        runtimes={runtimes} seed={{ name: 'Synthetic support Desk', goal }}
+        onCreated={() => {}} onStageConfirmation={() => {}} onClose={() => {}} />)
+    })
+    await click('Choose folder')
+    await click('Next')
+    await click('Next')
+    await read()
+    await act(async () => { container.querySelector('[aria-label="First task"] input[type="checkbox"]').click() })
+    expect(container.querySelector('#desk-first-task-objective').value).toBe(goal)
+    await type('#desk-first-task-name', 'Review the test report')
+    await type('#desk-first-task-acceptance', 'Record diagnosis and next action.')
+    await click('Review with Sparky')
+    expect(prepare).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      deskId: 'support-triage', firstTask: expect.objectContaining({ prompt: goal }),
+    }))
+    expect(create).not.toHaveBeenCalled()
   })
 
   it('shows a reviewer the desk proposes instructions for, and sends only what is shown', async () => {

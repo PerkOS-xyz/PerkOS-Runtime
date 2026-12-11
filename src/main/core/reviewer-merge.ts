@@ -598,7 +598,14 @@ export interface MergeAttempt {
   mergeAttemptId?: string
 }
 
+export interface PullRequestMergeResult {
+  merged?: boolean
+  sha?: string
+  message?: string
+}
+
 export interface MergeOptions {
+  submitPullRequestMerge?: (baseRef: string, send: () => Promise<PullRequestMergeResult>) => Promise<PullRequestMergeResult>
   peerChecks?: (input: MergeCheckInput, turn: MergeTurn | undefined, ready?: () => void) => Promise<PeerMergeAnswer | false>
   /** Check with a linked worker, or use the builder, before taking the project merge turn. */
   reviewerChecks?: 'builder' | ((input: MergeCheckInput) => Promise<PeerMergeAnswer | 'builder' | 'unavailable'>)
@@ -1947,8 +1954,9 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           turn?.assertHeld()
           let declined: string | undefined
           try {
-            const result = JSON.parse(await measureMergePhase(options.checkTurn, 'github-merge', candidate, () =>
+            const send = async (): Promise<PullRequestMergeResult> => JSON.parse(await measureMergePhase(options.checkTurn, 'github-merge', candidate, () =>
               github(['api', '--method', 'PUT', 'repos/' + repo + '/pulls/' + pr.number + '/merge', '-f', 'merge_method=merge', '-f', 'sha=' + head])))
+            const result = await (options.submitPullRequestMerge?.(baseName, send) ?? send())
             if (result.merged === true) mergeCommit = typeof result.sha === 'string' && /^[a-f0-9]{40,64}$/.test(result.sha) ? result.sha : undefined
             else if (typeof result.message === 'string' && isMergeBaseMoved(result.message)) declined = result.message
             else wait('GitHub refused the merge')

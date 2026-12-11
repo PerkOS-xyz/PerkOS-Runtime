@@ -1,5 +1,6 @@
 import { app, type BrowserWindow, ipcMain, Menu, type MenuItemConstructorOptions, nativeImage, Tray } from 'electron'
 import { timed } from './core/perf'
+import { publishWindowVisibility } from './app-windows'
 
 /** Window visibility never owns the core's lifetime. Only an accepted quit does. */
 export function keepRunning(window: BrowserWindow, options: {
@@ -21,6 +22,7 @@ export function keepRunning(window: BrowserWindow, options: {
     if (window.isMinimized()) window.restore()
     window.show()
     window.focus()
+    publishWindowVisibility(window)
   }
   const update = (): void => {
     const count = options.count()
@@ -43,6 +45,8 @@ export function keepRunning(window: BrowserWindow, options: {
     if (quitting) return
     event.preventDefault()
     window.hide()
+    // The intercepted close can hide the window without a separate native event.
+    publishWindowVisibility(window)
     if (asking) { asking = false; window.webContents.send('perkos:quit-request', null) }
   })
   app.on('activate', open)
