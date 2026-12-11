@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,7 +7,11 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DESK_COLUMNS_FORMAT, type Desk, deskCard, readDesk } from '../src/shared/desks'
 import { buildApi, type Call } from '../src/shared/client'
-import { type ApiHost, COMPUTER_ONLY, createApi, VIEW_CALLS, WORK_PERMISSION } from '../src/main/api'
+import { answersOf, firstTaskSeat, startState, withLook, type DeskSetupOutcome } from '../src/shared/desk-wizard'
+import { readAction } from '../src/shared/sparky-actions'
+import type { Task } from '../src/shared/contract'
+import { type ApiHost, COMPUTER_ONLY, createApi, NOT_FROM_A_DEVICE, VIEW_CALLS, WORK_PERMISSION } from '../src/main/api'
+import { PERSON_APPROVED } from '../src/shared/review-exits'
 import { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { callTool } from '../src/coordinator/tools'
 import { RemoteAccess } from '../src/main/remote'
@@ -19,6 +24,8 @@ import { Chats } from '../src/main/core/chats'
 import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
 import { findCli } from '../src/main/core/cli'
 import { Log } from '../src/main/core/log'
+import { SparkyDesk } from '../src/main/core/sparky-desk'
+import { sparkyOf } from '../src/shared/setup'
 import { Home } from '../src/main/core/home'
 import { Orgs } from '../src/main/core/orgs'
 import { OplogSync } from '../src/main/core/oplog-sync'
@@ -32,7 +39,8 @@ import { PLUGIN_CATALOGUE_SOURCE } from '../src/shared/plugin-api'
 import sdk from './fixtures/tool-plugins/sdk-required-tools.json'
 import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import supportTriage from '../docs/desks/support-triage.json'
-import { sharedData } from './shared-data'
+import operationsRoutine from '../docs/desks/operations-routine.json'
+import { sharedData, testCheckout } from './shared-data'
 import { LINKED_DESK_HANDOFF_PREFLIGHT, type DeskHandoff, type DeskHandoffRecipientReceipt } from '../src/shared/desk-handoff'
 import { projectScope } from '../src/main/core/board'
 import { Usage } from '../src/main/core/usage'
@@ -104,6 +112,77 @@ const untouched = (ctx: Context, agents: number): void => {
   expect(ctx.bots.list()).toHaveLength(agents)
 }
 
+it('previews destination permissions and reuses a profile without copying project settings or private fields', async () => {
+  const ctx = await core()
+  try {
+    const orgId = ctx.orgs.active()
+    const bot = ctx.bots.create({ name: 'Researcher', role: 'researcher', runtime: 'fake', model: 'm', instructions: 'Private source instructions' })
+    const desk = ctx.desks.get('development')
+    const origin = { id: desk.id, name: desk.name, version: desk.version, descriptor: desk }
+    const source = ctx.projects.create({ orgId, name: 'Source desk' })
+    ctx.projects.setDesk(source.id, origin, [{ seat: 'builder', role: 'builder', agentId: bot.id, agentName: bot.name, nodeId: ctx.nodes.self().id }])
+    ctx.projects.setAccess(source.id, 'full')
+    const destination = ctx.projects.create({ orgId, name: 'Destination desk' })
+    const occupied = ctx.bots.create({ name: 'Existing builder', role: 'builder', runtime: 'fake', model: '', instructions: '' })
+    ctx.projects.setDesk(destination.id, origin, [{ seat: 'builder', role: 'builder', agentId: occupied.id, agentName: occupied.name, nodeId: ctx.nodes.self().id }])
+    const seat = desk.seats.find(seat => seat.optional && seat.role !== 'reviewer')!
+    expect(seat).toBeDefined()
+    ctx.projects.setFolder(destination.id, plainFolder())
+    ctx.projects.setAllowed(destination.id, ['npm test'])
+    const externalOrgId = ctx.orgs.create('Other business').id
+    const external = ctx.bots.create({ name: 'External', role: 'builder', orgId: externalOrgId, runtime: 'fake', model: '', instructions: '' })
+    const count = ctx.bots.list().length
+
+    expect(ctx.desks.reusableProfiles(destination.id)).toContainEqual({
+      id: seat.id, name: seat.name, profiles: [{ id: bot.id, name: bot.name, version: 1 }],
+    })
+    expect(() => ctx.desks.profilePreview(destination.id, seat.id, external.id)).toThrow('unavailable')
+    expect(() => ctx.desks.profilePreview(destination.id, 'builder', bot.id)).toThrow('unavailable')
+    const preview = ctx.desks.profilePreview(destination.id, seat.id, bot.id)
+    expect(preview).toMatchObject({ profile: { id: bot.id, version: 1 }, access: 'ask', allowedCommands: 1, workspaceConfigured: true })
+    expect(JSON.stringify(preview)).not.toMatch(/Private source instructions|npm test|perkos-desk-plain/)
+    expect(ctx.projects.project(destination.id)?.team).toHaveLength(1)
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, 'made-up')).toThrow('Preview access again')
+    ctx.projects.setAllowed(destination.id, ['npm run check'])
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, preview.revision)).toThrow('Preview access again')
+    const revised = ctx.desks.profilePreview(destination.id, seat.id, bot.id)
+    ctx.bots.update(bot.id, { instructions: 'Private revised instructions' })
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, revised.revision)).toThrow('Preview access again')
+
+    const final = ctx.desks.profilePreview(destination.id, seat.id, bot.id)
+    const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+    const assignment = await api.handlers['desks.assignProfile']!(destination.id, seat.id, bot.id, final.revision)
+    expect(assignment).toMatchObject({ seat: seat.id, agentId: bot.id, nodeId: ctx.nodes.self().id })
+    expect(ctx.projects.project(destination.id)).toMatchObject({ allow: ['npm run check'], team: [expect.anything(), assignment] })
+    expect(ctx.projects.project(destination.id)?.access ?? 'ask').toBe('ask')
+    expect(ctx.projects.project(source.id)).toMatchObject({ access: 'full', team: [expect.objectContaining({ agentId: bot.id })] })
+    expect(ctx.bots.list()).toHaveLength(count)
+    expect(() => ctx.desks.assignProfile(destination.id, seat.id, bot.id, final.revision)).toThrow('unavailable')
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('keeps profile reuse in the local window', async () => {
+  const ctx = await core()
+  try {
+    const host: ApiHost = { local: false, scope: 'act', pickFolder: async () => undefined, openExternal: async () => undefined }
+    const linked: ApiHost = { ...host, peer: 'linked-window', asking: { for: { kind: 'person' }, scope: 'act' } }
+    const desk = ctx.desks.get('development')
+    const imported = ctx.projects.adopt({ id: 'other-desk', name: 'Copied project' })
+    ctx.projects.setDesk(imported.id, { id: desk.id, name: desk.name, version: desk.version, descriptor: desk }, [])
+    expect(() => ctx.desks.reusableProfiles(imported.id)).toThrow('created on this computer')
+    for (const caller of [host, linked]) {
+      const api = createApi(ctx, caller)
+      for (const method of ['desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile']) {
+        await expect(async () => api.handlers[method]!('project', 'seat', 'agent', 'revision')).rejects.toThrow()
+      }
+    }
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
 describe('the desks this computer has', () => {
   it('lists the Development desk shipped with the app and hands it over whole', async () => {
     const ctx = await core()
@@ -132,6 +211,7 @@ describe('the desks this computer has', () => {
       await expect(ctx.desks.create(input)).rejects.toThrow()
       expect(ctx.projects.list()).toHaveLength(0)
       expect(ctx.db.database.prepare('SELECT id FROM desk_first_task_requests').all()).toEqual([])
+      expect(ctx.desks.activationSummary()).toEqual([])
       rmSync(blockedWrite, { recursive: true })
       const [first, duplicate] = await Promise.all([ctx.desks.create(input), ctx.desks.create(input)])
       expect(duplicate.firstTask?.id).toBe(first.firstTask?.id)
@@ -141,6 +221,10 @@ describe('the desks this computer has', () => {
       expect(ctx.projects.list()).toHaveLength(1)
       expect(ctx.projects.board(first.project.id)).toHaveLength(1)
       expect(ctx.bots.list().filter(agent => first.agents.some(made => made.id === agent.id))).toHaveLength(2)
+      const development = { deskId: 'development', version: 1, created: 1, activated: 0, repeated: 0 }
+      expect(ctx.desks.activationSummary()).toEqual([development])
+      // Simulate a completed receipt written before the cohort metadata columns existed.
+      ctx.db.database.prepare('UPDATE desk_first_task_requests SET org_id = NULL, desk_id = NULL, desk_version = NULL').run()
 
       await ctx.fiber.dispose()
       ctx = await core(dataDir)
@@ -148,9 +232,20 @@ describe('the desks this computer has', () => {
       expect(replay.project.id).toBe(first.project.id)
       expect(replay.agents.map(agent => agent.id)).toEqual(first.agents.map(agent => agent.id))
       expect(replay.firstTask).toMatchObject({ id: first.firstTask?.id, dispatchState: 'held' })
+      expect(ctx.desks.activationSummary()).toEqual([development])
       await expect(ctx.desks.create({ ...input, firstTask: { ...input.firstTask, prompt: 'Changed objective.' } })).rejects.toThrow('These answers changed.')
       await expect(ctx.desks.create({ ...input, atTheWindow: false })).rejects.toThrow('Confirm the first task in PerkOS Runtime on this computer.')
       expect(ctx.projects.list()).toHaveLength(1)
+      const descriptor = ctx.desks.get('development')
+      vi.spyOn(ctx.desks, 'chosenDesk').mockReturnValue({ ...descriptor, version: 2 })
+      await ctx.desks.create({ ...input, version: 2, answers: answers(repository()),
+        firstTask: { ...input.firstTask, requestId: '16dc65f5-ae2b-4d31-882a-ae22e50c7ef2' } })
+      const summaries = [development, { ...development, version: 2 }]
+      expect(ctx.desks.activationSummary()).toEqual(summaries)
+      ctx.orgs.create('Another business')
+      expect(ctx.desks.activationSummary()).toEqual([])
+      ctx.orgs.setActive(input.orgId)
+      expect(ctx.desks.activationSummary()).toEqual(summaries)
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -173,9 +268,101 @@ describe('the desks this computer has', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('creates a reviewed desk and held task only from its local Sparky confirmation', async () => {
+    const ctx = await core()
+    await ctx.plugin(Chats, { dataDir: ctx.db.dataDir })
+    await ctx.plugin(SparkyDesk, { dataDir: ctx.db.dataDir, headless: true })
+    const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+    const local = createApi(ctx, { ...host, local: true })
+    const paired = createApi(ctx, { ...host, local: false, scope: 'view' })
+    try {
+      const input = {
+        deskId: 'development', orgId: ctx.orgs.active(),
+        answers: answers(repository()),
+        firstTask: { requestId: '654c4766-1a73-47d2-9bb2-348c3b607891',
+          name: 'Improve booking', prompt: 'Guests can book.', acceptance: 'One valid booking is accepted.' },
+      }
+      expect(() => paired.handlers['home.stageDeskConfirmation']!(input)).toThrow()
+      await local.handlers['home.stageDeskConfirmation']!(input)
+      await local.handlers['home.stageDeskConfirmation']!(input)
+      const chat = sparkyOf(ctx.bots.list())!.id
+      const cards = ctx.sparkyDesk.chatHistory(chat, true).filter(message => message.card?.kind === 'proposal')
+      expect(cards).toHaveLength(1)
+      const confirmation = cards[0]!
+      expect(confirmation.card).toMatchObject({ kind: 'proposal', deskSetup: true, buttonOnly: true, available: true })
+      expect(confirmation.card?.kind === 'proposal' && confirmation.card.rows).toContainEqual(expect.objectContaining({
+        label: 'First task · Improve booking', details: expect.arrayContaining(['Acceptance criteria: One valid booking is accepted.']),
+      }))
+      expect(ctx.sparkyDesk.chatHistory(chat, false, true)).toEqual([])
+      expect(ctx.sparkyDesk.pendingProposals(false)).toEqual([])
+      expect(ctx.projects.list()).toEqual([])
+      expect(() => paired.handlers['home.decideProposal']!(confirmation.id, true, 'button')).toThrow()
+      await expect(local.handlers['home.decideProposal']!(confirmation.id, true, 'voice')).rejects.toThrow('proposal card')
+
+      // The actual prepared draft does not share references with the caller.
+      input.firstTask.prompt = 'Replace the objective after review.'
+      const post = ctx.chats.postOnce.bind(ctx.chats)
+      let missingReply = true
+      vi.spyOn(ctx.chats, 'postOnce').mockImplementation((...args) => {
+        if (missingReply && args[1].id === 'result-' + confirmation.id) {
+          missingReply = false
+          throw new Error('The chat reply could not be written.')
+        }
+        post(...args)
+      })
+      await expect(local.handlers['home.decideProposal']!(confirmation.id, true, 'button')).rejects.toThrow('The chat reply could not be written.')
+      expect(ctx.projects.list()).toHaveLength(1)
+      const complete = await local.handlers['home.decideProposal']!(confirmation.id, true, 'button') as { projectId: string; taskId: string }
+      expect(ctx.projects.list()).toHaveLength(1)
+      expect(ctx.projects.board(complete.projectId)).toMatchObject([{ id: complete.taskId, prompt: 'Guests can book.',
+        acceptance: 'One valid booking is accepted.', status: 'Backlog', dispatchState: 'held' }])
+      expect(ctx.sparkyDesk.chatHistory(chat, true).at(-1)?.content).toBe('Desk created. The first task is in Backlog.')
+      await expect(local.handlers['home.decideProposal']!(confirmation.id, true, 'button')).rejects.toThrow('new review')
+      expect(ctx.projects.list()).toHaveLength(1)
+    } finally {
+      paired.dispose()
+      local.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('refuses a desk confirmation whose assignment changed or whose review expired', async () => {
+    const ctx = await core()
+    await ctx.plugin(Chats, { dataDir: ctx.db.dataDir })
+    await ctx.plugin(SparkyDesk, { dataDir: ctx.db.dataDir, headless: true })
+    const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+    try {
+      const orgId = ctx.orgs.active()
+      const builder = ctx.bots.create({ name: 'Original builder', role: 'builder', orgId, runtime: 'fake', model: 'm', instructions: '' })
+      const input = {
+        deskId: 'development', orgId,
+        answers: answers(repository(), { seats: { builder: { agentId: builder.id } } }),
+        firstTask: { requestId: 'ff728a67-d8ff-4ada-9a48-4c2819937d0a',
+          name: 'Improve booking', prompt: 'Guests can book.', acceptance: 'One valid booking is accepted.' },
+      }
+      const chat = sparkyOf(ctx.bots.list())!.id
+      await api.handlers['home.stageDeskConfirmation']!(input)
+      const reviewed = ctx.sparkyDesk.chatHistory(chat, true).at(-1)!
+      ctx.bots.update(builder.id, { name: 'Renamed builder' })
+      await expect(api.handlers['home.decideProposal']!(reviewed.id, true, 'button')).rejects.toThrow('changed')
+      expect(ctx.projects.list()).toEqual([])
+      await api.handlers['home.stageDeskConfirmation']!(input)
+      const pending = ctx.sparkyDesk.chatHistory(chat, true).at(-1)!
+      const time = vi.spyOn(Date, 'now').mockReturnValue(pending.at + 11 * 60_000)
+      try {
+        expect(ctx.sparkyDesk.chatHistory(chat, true).at(-1)?.card).toMatchObject({ available: false })
+        await expect(api.handlers['home.decideProposal']!(pending.id, true, 'button')).rejects.toThrow('new review')
+      } finally { time.mockRestore() }
+      expect(ctx.projects.list()).toEqual([])
+    } finally {
+      api.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('installs Support Triage in a plain folder for a person to review', async () => {
     const dataDir = catalogueFolder()
-    const ctx = await core(dataDir)
+    let ctx = await core(dataDir)
     const desk = ctx.desks.get(supportTriage.id)
     const create = (folder: string) => ctx.desks.create({ deskId: supportTriage.id, orgId: ctx.orgs.active(), atTheWindow: true, answers: {
       values: { folder, name: 'Synthetic support desk' },
@@ -203,6 +390,16 @@ describe('the desks this computer has', () => {
         passed: { read: true, edit: false, run: false, commit: false, github: true } })
       expect(firstTask).toMatchObject({ status: 'Backlog', dispatchState: 'held', agentId: agent.id })
       const item = firstTask!
+      const draft = { projectId: project.id, name: 'Follow up', prompt: 'Private follow-up content', agentId: agent.id }
+      const early = ctx.projects.createTask(draft, { kind: 'person' })
+      const summary = { deskId: supportTriage.id, version: supportTriage.version, created: 1, activated: 0, repeated: 0 }
+      const capture = (task: NonNullable<typeof firstTask>, acknowledge: boolean) => {
+        ctx.projects.record(task.id, { status: 'Done', result: 'Private delivery',
+          attempt: { runNumber: 1, runId: task.id, attemptId: task.id + ':1', agentId: agent.id },
+          ...(acknowledge ? { reviewNotice: PERSON_APPROVED } : {}),
+        })
+      }
+      expect(ctx.desks.activationSummary()).toEqual([summary])
       await ctx.work.start(item.id)
       await vi.waitFor(() => expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Review', supportDeliveries: [{ revision: 1, summary: 'ok' }] }), { timeout: 10_000 })
       await ctx.work.sendBack(item.id, 'Clarify the next action.')
@@ -217,7 +414,26 @@ describe('the desks this computer has', () => {
         expect(ctx.bots.get(agent.id)?.accessCheck?.projectId).toBe(otherProject.id)
         expect([done.worktree, done.branch, done.pr]).toEqual([undefined, undefined, undefined])
         expect(existsSync(join(project.folder!, '.git'))).toBe(false)
+        expect(await api.handlers['desks.activationSummary']!()).toEqual([{ ...summary, activated: 1 }])
+        capture(early, true)
+        capture(ctx.projects.createTask(draft, { kind: 'sparky' }), true)
+        capture(ctx.projects.createTask(draft, { kind: 'person' }), false)
+        expect(ctx.desks.activationSummary()).toEqual([{ ...summary, activated: 1 }])
+        const repeat = ctx.projects.createTask(draft, { kind: 'person' })
+        await ctx.work.start(repeat.id)
+        await vi.waitFor(() => expect(ctx.projects.task(repeat.id)?.status).toBe('Review'), { timeout: 10_000 })
+        await api.handlers['tasks.approve']!(repeat.id, 1)
+        expect(ctx.desks.activationSummary()).toEqual([{ ...summary, activated: 1, repeated: 1 }])
       } finally { api.dispose() }
+      const paired = createApi(ctx, { local: false, scope: 'act', pickFolder: async () => undefined, openExternal: async () => undefined })
+      try { expect(() => paired.handlers['desks.activationSummary']!()).toThrow() }
+      finally { paired.dispose() }
+      ctx.projects.remove(project.id)
+      await ctx.fiber.dispose()
+      ctx = await core(dataDir)
+      const retained = ctx.desks.activationSummary()
+      expect(retained).toEqual([{ ...summary, activated: 1, repeated: 1 }])
+      expect(JSON.stringify(retained)).not.toMatch(/Private|Follow up|projectId|taskId/)
     } finally { await ctx.fiber.dispose() }
   })
 
@@ -1341,6 +1557,153 @@ describe('what Sparky is told on Home', () => {
   })
 })
 
+describe('first-use recommendation from Sparky', () => {
+  it.each([
+    { deskId: 'support-triage', deskName: 'Support Triage', reason: 'It turns an approved support summary into a diagnosis and a next action.',
+      objective: 'Triage the synthetic report about a blank bookings panel.', criterion: 'Record the likely cause, priority and next action.' },
+    { deskId: 'development', deskName: 'Development', reason: 'It builds software in a local repository.',
+      objective: 'Inspect and explain the booking behavior in the synthetic checkout.', criterion: 'Identify the rule and its source in the review result.' },
+  ])('recommends $deskName and accepts its first task with a new team', async ({ deskId, deskName, reason, objective, criterion }) => {
+    const profile = catalogueFolder()
+    const folder = deskId === 'development' ? testCheckout(profile) : plainFolder()
+    const content = '# Booking behavior\nA valid booking has an available time and a guest name.\n'
+    if (deskId === 'development') {
+      writeFileSync(join(folder, 'booking.md'), content)
+      execFileSync('git', ['add', 'booking.md'], { cwd: folder })
+      execFileSync('git', ['-c', 'user.name=Desk pilot fixture', '-c', 'user.email=fixture@example.test',
+        'commit', '-qm', 'Create booking fixture'], { cwd: folder })
+    }
+    const ctx = await core(profile)
+    await ctx.plugin(Chats, { dataDir: profile })
+    await ctx.plugin(Home)
+    await ctx.plugin(Work, { dataDir: profile, builderSpacingMs: 0 })
+    await ctx.plugin(SparkyDesk, { dataDir: profile, headless: true })
+    const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+    const local = createApi(ctx, { ...host, local: true })
+    const paired = createApi(ctx, { ...host, local: false, scope: 'view' })
+    const api = buildApi(<T>(method: string, ...args: unknown[]) => Promise.resolve(local.handlers[method]!(...args)) as Promise<T>, () => () => {})
+    const sparky = sparkyOf(ctx.bots.list())!
+    const permitted = 'desk-pilot-ask'
+    const otherRuntime = 'desk-pilot-full'
+    const sentBuilds: Array<{ access: string; botId: string }> = []
+    const ambiguous = 'I could triage a support report or change our booking code. Help me choose a Desk.'
+    const declared = `Start a new Desk for the first outcome we chose. ${objective}`
+    const seedName = 'Synthetic desk pilot'
+    const response = `${reason}\nACTION: start ${deskName} | ${seedName} | ${objective} | | seats: {}`
+    const runtime: BotRuntime = {
+      ...fake, id: permitted, worksInFolders: true, accessLevels: ['ask'],
+      status: async () => ({ ...await fake.status(), id: permitted, label: 'Deterministic pilot', accessLevels: ['ask'] }),
+      async *chat(request) {
+        if (request.bot.id === sparky.id) {
+          expect(request.bot.instructions).toContain('Explain why the recommended desk fits using its description above.')
+          expect(request.bot.instructions).toContain('Leave the desk field blank')
+          expect(request.bot.instructions).toContain('Support Triage')
+          expect(request.bot.instructions).toContain('Development')
+          const said = request.messages.at(-1)?.content
+          if (said === ambiguous) {
+            yield { type: 'text', delta: 'Should we triage first or change the code first?\nACTION: start | | | | seats: {}' }
+            return
+          }
+          expect(said).toBe(declared)
+          yield { type: 'text', delta: response }
+          return
+        }
+        expect(request.workspace?.access).toBe('ask')
+        expect(request.messages.at(-1)?.content).toContain(objective)
+        expect(request.messages.at(-1)?.content).toContain(criterion)
+        sentBuilds.push({ access: request.workspace!.access, botId: request.bot.id })
+        if (deskId === 'development') expect(readFileSync(join(request.workspace!.folder, 'booking.md'), 'utf8')).toBe(content)
+        yield { type: 'text', delta: deskId === 'development' ? 'booking.md specifies an available time and a guest name.' : 'The sample suggests a transient setup error. Low priority. Reproduce once before escalating.' }
+      },
+    }
+    ctx.effect(() => ctx.runtimes.add(runtime))
+    ctx.effect(() => ctx.runtimes.add({ ...fake, id: otherRuntime, accessLevels: ['full'],
+      status: async () => ({ ...await fake.status(), id: otherRuntime, label: 'Full access only', accessLevels: ['full'] }) }))
+    ctx.bots.update(sparky.id, { runtime: permitted })
+    try {
+      await ctx.runtimes.refresh()
+      expect(ctx.bots.list().map(bot => bot.id)).toEqual([sparky.id])
+      const send = async (words: string) => {
+        const before = ctx.chats.history(sparky.id).filter(message => message.role === 'assistant').length
+        await api.home.send(words)
+        await vi.waitFor(() => expect(ctx.chats.history(sparky.id).filter(message => message.role === 'assistant')).toHaveLength(before + 1))
+        return readAction(ctx.chats.history(sparky.id).at(-1)!.content, [], ctx.desks.list())
+      }
+      const undecided = await send(ambiguous)
+      expect(undecided).toMatchObject({ text: 'Should we triage first or change the code first?', action: { kind: 'create', deskName: '' } })
+      expect(undecided.action).not.toHaveProperty('deskId')
+      expect(ctx.projects.list()).toEqual([])
+      const picked = await send(declared)
+      expect(picked).toMatchObject({ text: reason, action: { kind: 'create', deskId, deskName, seed: { name: seedName, goal: objective } } })
+      if (picked.action?.kind !== 'create' || picked.action.deskId === undefined) throw new Error('The recommendation did not identify a Desk.')
+      expect(picked.action.seed.seats).toEqual({})
+      expect(ctx.projects.list()).toEqual([])
+
+      const desk = await api.desks.get(picked.action.deskId)
+      const orgId = ctx.orgs.active()
+      const available = ctx.runtimes.known().filter(item => item.id === permitted)
+      const setup = withLook(desk, startState(desk, ctx.bots.list(), available, orgId, picked.action.seed), await api.desks.look(folder), true)
+      const seat = firstTaskSeat(desk)!
+      expect(setup.seats[seat.id]).toMatchObject({ kind: 'new', runtime: permitted })
+      expect(ctx.bots.list()).toHaveLength(1)
+      const answer = answersOf(desk, setup, true)
+      const firstTask = { requestId: randomUUID(), name: 'First synthetic task', prompt: objective, acceptance: criterion }
+      const input = { deskId: desk.id, version: desk.version, orgId, answers: answer, firstTask }
+      const selected = answer.seats[seat.id]
+      if (!selected || !('create' in selected)) throw new Error('The first task requires a new builder.')
+      await expect(api.home.stageDeskConfirmation({ ...input, answers: { ...answer, seats: {
+        ...answer.seats, [seat.id]: { create: { ...selected.create, runtime: otherRuntime } },
+      } } })).rejects.toThrow(/Full access/i)
+      expect(ctx.projects.list()).toEqual([])
+      expect(sentBuilds).toEqual([])
+      expect(() => paired.handlers['home.stageDeskConfirmation']!(input)).toThrow()
+
+      await api.home.stageDeskConfirmation(input)
+      const card = ctx.sparkyDesk.chatHistory(sparky.id, true).at(-1)!
+      expect(card.card).toMatchObject({ kind: 'proposal', deskSetup: true, buttonOnly: true,
+        rows: expect.arrayContaining([
+          { label: 'First task · First synthetic task', details: expect.arrayContaining([objective, 'Acceptance criteria: ' + criterion]) },
+          { label: 'What the team may do', details: expect.arrayContaining(['Access: Ask first']) },
+        ]),
+      })
+      expect(ctx.projects.list()).toEqual([])
+      expect(sentBuilds).toEqual([])
+      if (card.id === undefined) throw new Error('The confirmation did not identify its proposal.')
+      const outcome = await api.home.decideProposal(card.id, true, 'button') as DeskSetupOutcome
+      const task = ctx.projects.task(outcome.taskId, outcome.projectId)!
+      expect(task).toMatchObject({ status: 'Backlog', dispatchState: 'held', prompt: objective, acceptance: criterion })
+      expect(ctx.projects.project(outcome.projectId)?.desk).toMatchObject({ id: deskId, version: desk.version })
+      expect(ctx.bots.list().find(bot => bot.id === task.agentId)?.id).not.toBe(sparky.id)
+      expect(sentBuilds).toEqual([])
+      expect(() => paired.handlers['tasks.start']!(task.id)).toThrow()
+
+      await api.tasks.start(task.id)
+      await vi.waitFor(() => expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review' }), { timeout: 10_000 })
+      expect(sentBuilds).toEqual([{ access: 'ask', botId: task.agentId }])
+      const delivery = ctx.projects.task(task.id)!
+      if (deskId === 'development') {
+        expect(delivery.result).toContain('booking.md specifies an available time and a guest name.')
+      } else {
+        expect(delivery.supportDeliveries?.at(-1)?.summary).toContain('Low priority')
+      }
+      const review = await import('../src/shared/review')
+      const exactDelivery = 'folderDeliveryApprovalRevision' in review && typeof review.folderDeliveryApprovalRevision === 'function'
+        ? review.folderDeliveryApprovalRevision(delivery) : undefined
+      const approved = exactDelivery === undefined
+        ? await api.tasks.approve(task.id, delivery.supportDeliveries?.at(-1)?.revision)
+        : await local.handlers['tasks.approveFolderDelivery']!(task.id, exactDelivery) as Task
+      expect(approved, JSON.stringify({ status: approved.status, notice: approved.reviewNotice, error: approved.error, dispatch: approved.dispatchState }))
+        .toMatchObject({ status: 'Done' })
+      if (deskId === 'development') expect(approved.completion).toMatchObject({ kind: 'branch-in-main' })
+      expect((await ctx.log.query({ eventPrefix: 'task.approved', taskId: task.id })).entries).toHaveLength(1)
+    } finally {
+      paired.dispose()
+      local.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+})
+
 describe('looking at a folder before anything is made', () => {
   it('says what the repository is and what it asks to run, and changes nothing', async () => {
     const ctx = await core()
@@ -1624,4 +1987,214 @@ describe('custom board creation', () => {
       await ctx.fiber.dispose()
     }
   })
+})
+
+it('previews a portable Support Desk privately and preserves its no-Git guard on creation', async () => {
+  const dir = catalogueFolder()
+  const file = join(dir, 'support.desk.json')
+  writeFileSync(file, JSON.stringify({ ...supportTriage, version: 7, description: 'Imported support queue' }))
+  const ctx = await core(dir)
+  try {
+    const pickDesk = vi.fn(async () => file)
+    const host = { pickFolder: async () => undefined, openExternal: async () => {}, pickDesk }
+    const local = createApi(ctx, { ...host, local: true }).handlers
+    const linked = createApi(ctx, { ...host, local: false }).handlers
+    expect(() => linked['desks.importFile']!()).toThrow(NOT_FROM_A_DEVICE)
+    expect(pickDesk).not.toHaveBeenCalled()
+    const id = await local['desks.importFile']!()
+    expect(await local['desks.get']!(id)).toMatchObject({ id: supportTriage.id, version: 7, description: 'Imported support queue' })
+    expect(ctx.desks.list().find(desk => desk.id === supportTriage.id)?.version).toBe(1)
+    await expect(linked['desks.get']!(id)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    expect(ctx.projects.list()).toEqual([])
+    const input = (folder: string) => ({ deskId: id, orgId: ctx.orgs.active(), version: 7,
+      answers: { values: { folder, name: 'Imported Support' }, seats: { triage: { create: { name: 'Triage', runtime: 'fake', instructions: 'Triage the request.' } } }, power: {} } })
+    const plain = input(plainFolder())
+    expect(() => linked['desks.create']!(plain)).toThrow(NOT_FROM_A_DEVICE)
+    await expect(local['desks.create']!(input(repository()))).rejects.toThrow('Choose a support folder outside a Git repository.')
+    expect(ctx.projects.list()).toEqual([])
+    await expect(local['desks.create']!(plain)).resolves.toMatchObject({
+      project: { name: 'Imported Support', desk: { id: supportTriage.id, version: 7, descriptor: { description: 'Imported support queue' } } },
+      agents: [{ name: 'Triage', instructions: 'Triage the request.' }],
+    })
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('runs both seats of the portable Operations Desk through human Review in a folder without Git', async () => {
+  const profile = catalogueFolder()
+  const folder = plainFolder()
+  const imported = join(profile, 'operations-routine.json')
+  writeFileSync(imported, JSON.stringify(operationsRoutine))
+  const ctx = await core(profile)
+  const local = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {}, pickDesk: async () => imported })
+  try {
+    const builds: string[] = []
+    const researchPath = 'research.md'
+    const escalationPath = 'escalation.md'
+    const evidence = 'Daily export produced 12 of 20 expected rows.\n'
+    const research = '# Export findings\nEvidence: case-input.txt. Eight rows are missing. Cause unknown. Next check: compare the export source rows.\n'
+    const escalation = '# Escalation draft\nImpact: eight rows. Evidence: research.md. Urgency: review today. Owner: reconciliation team. Decision: authorize a rerun after checking the source.\n'
+    writeFileSync(join(folder, 'case-input.txt'), evidence)
+    ctx.effect(() => ctx.runtimes.add({
+      ...fake, id: 'operations-fixture', worksInFolders: true,
+      status: async () => ({ ...await fake.status(), id: 'operations-fixture' }),
+      async *chat(request) {
+        const { bot, workspace } = request
+        expect(workspace?.folder).toBe(folder)
+        expect(workspace?.access).toBe('ask')
+        builds.push(bot.name)
+        if (bot.name === 'Operations investigator') {
+          expect(bot.instructions).toContain('research memo')
+          expect(readFileSync(join(folder, 'case-input.txt'), 'utf8')).toBe(evidence)
+          writeFileSync(join(folder, researchPath), research)
+          yield { type: 'text', delta: 'Research memo ready for review.' }
+        } else {
+          expect(bot.name).toBe('Escalation writer')
+          expect(bot.instructions).toContain('accepted research memo')
+          expect(readFileSync(join(folder, researchPath), 'utf8')).toBe(research)
+          writeFileSync(join(folder, escalationPath), escalation)
+          yield { type: 'text', delta: 'Escalation draft ready for review.' }
+        }
+      },
+    }))
+    await ctx.plugin(Chats, { dataDir: profile })
+    await ctx.plugin(Work, { dataDir: profile, builderSpacingMs: 0 })
+    await ctx.runtimes.refresh('operations-fixture')
+
+    const preview = await local.handlers['desks.importFile']!() as string
+    const desk = await local.handlers['desks.get']!(preview) as Desk
+    expect(desk).toMatchObject({ id: operationsRoutine.id, name: 'Operations Routine' })
+    expect(ctx.projects.list()).toEqual([])
+    const seats = Object.fromEntries(desk.seats.map(seat => [seat.id, {
+      create: { name: seat.name, runtime: 'operations-fixture', instructions: seat.instructions },
+    }]))
+    const { project, agents } = await local.handlers['desks.create']!({
+      deskId: preview, version: desk.version, orgId: ctx.orgs.active(),
+      answers: { values: { folder, name: desk.name }, seats, power: { 'project.review': 'person', 'project.autoRun': false } },
+    }) as Awaited<ReturnType<Context['desks']['create']>>
+    expect(project).toMatchObject({ folder, review: 'person', team: [{ seat: 'investigate' }, { seat: 'escalate' }] })
+    expect(project.autoRun).not.toBe(true)
+    expect(ctx.projects.readyFolder(project.id)).toEqual({ path: folder })
+    const [investigator, writer] = agents
+    const makeTask = (value: Partial<Task>) => local.handlers['tasks.create']!({
+      projectId: project.id, ownerNode: ctx.nodes.self().id, ...value,
+    }) as Promise<Task>
+    const analysis = await makeTask({ name: 'Investigate a short export', agentId: investigator!.id,
+      prompt: 'Read case-input.txt and write research.md.', acceptance: 'Evidence reference, impact, unknown cause and a next check.', files: [researchPath] })
+    const draft = await makeTask({ name: 'Draft the export escalation', agentId: writer!.id, parents: [analysis.id],
+      prompt: 'Read the accepted research.md and write escalation.md.', acceptance: 'Impact, evidence, urgency, suggested owner and decision.', files: [escalationPath] })
+
+    expect([analysis.status, draft.status]).toEqual(['Backlog', 'Backlog'])
+    expect(draft.parents).toEqual([analysis.id])
+    expect(builds).toEqual([])
+    await local.handlers['tasks.start']!(analysis.id)
+    await vi.waitFor(() => expect(ctx.projects.task(analysis.id)).toMatchObject({ status: 'Review' }))
+    expect(ctx.projects.task(draft.id)).toMatchObject({ status: 'Backlog' })
+    expect(existsSync(join(folder, escalationPath))).toBe(false)
+
+    const verify = (taskId: string, path: string, content: string, agentId: string) => {
+      const task = ctx.projects.task(taskId)!
+      expect(task).toMatchObject({ status: 'Review', attempt: { agentId }, folderDeliveries: [{
+        runId: task.attempt?.runId, attempt: 1, files: [{
+          path, size: Buffer.byteLength(content), sha256: createHash('sha256').update(content).digest('hex'),
+        }],
+      }] })
+      return task.folderDeliveries
+    }
+    const review = await import('../src/shared/review')
+    const approve = (taskId: string) => {
+      const approveDelivery = local.handlers['tasks.approveFolderDelivery']
+      if (approveDelivery === undefined) return local.handlers['tasks.approve']!(taskId)
+      const deliveryRevision = 'folderDeliveryApprovalRevision' in review && typeof review.folderDeliveryApprovalRevision === 'function'
+        ? review.folderDeliveryApprovalRevision(ctx.projects.task(taskId)) : undefined
+      expect(deliveryRevision).toEqual(expect.any(String))
+      return approveDelivery(taskId, deliveryRevision)
+    }
+    const researchReceipt = verify(analysis.id, researchPath, research, investigator!.id)
+    await expect(approve(analysis.id)).resolves.toMatchObject({ status: 'Done', folderDeliveries: researchReceipt })
+    expect(ctx.projects.task(draft.id)).toMatchObject({ status: 'Backlog' })
+    await local.handlers['tasks.start']!(draft.id)
+    await vi.waitFor(() => expect(ctx.projects.task(draft.id)).toMatchObject({ status: 'Review' }))
+    const escalationReceipt = verify(draft.id, escalationPath, escalation, writer!.id)
+    await expect(approve(draft.id)).resolves.toMatchObject({ status: 'Done', folderDeliveries: escalationReceipt })
+    expect(builds).toEqual(['Operations investigator', 'Escalation writer'])
+    expect(readFileSync(join(folder, escalationPath), 'utf8')).toBe(escalation)
+    expect(existsSync(join(folder, '.git'))).toBe(false)
+    for (const task of [ctx.projects.task(analysis.id), ctx.projects.task(draft.id)]) {
+      expect([task?.branch, task?.worktree, task?.pr, task?.mergeRequest]).toEqual([undefined, undefined, undefined, undefined])
+    }
+  } finally {
+    local.dispose()
+    await ctx.fiber.dispose()
+  }
+})
+
+it('refuses oversized or repository-backed files before adding an import preview', async () => {
+  const dir = catalogueFolder()
+  const file = join(dir, 'invalid.desk.json')
+  const ctx = await core(dir)
+  try {
+    writeFileSync(file, Buffer.alloc(256 * 1024 + 1))
+    await expect(ctx.desks.importFile(file)).rejects.toThrow('256 KiB')
+    writeFileSync(file, JSON.stringify({ ...supportTriage, repository: 'https://github.com/PerkOS-xyz/PerkOS-Desk-Template', release: 'v1.0.0' }))
+    await expect(ctx.desks.importFile(file)).rejects.toThrow('standalone Desk')
+    expect(ctx.projects.list()).toEqual([])
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('previews an exact Desk update and changes only its descriptor after confirmation', async () => {
+  const dir = catalogueFolder()
+  const ctx = await core(dir)
+  try {
+    const { project } = await ctx.desks.create({ deskId: supportTriage.id, orgId: ctx.orgs.active(), atTheWindow: true,
+      answers: { values: { folder: plainFolder(), name: 'Support team' },
+        seats: { triage: { create: { name: 'Triage', runtime: 'fake', instructions: 'Existing agent instructions' } } }, power: {} } })
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Existing task' })
+    const original = ctx.projects.project(project.id)!
+    const file = join(dir, 'new.desk.json')
+    const current = original.desk!.descriptor!
+    const previewOf = async (updates: Partial<Desk>) => {
+      writeFileSync(file, JSON.stringify({ ...current, ...updates }))
+      return ctx.desks.importFile(file)
+    }
+    const id = await previewOf({ version: 2, description: 'New support description', home: ['flow'] })
+    const host = { pickFolder: async () => undefined, openExternal: async () => {} }
+    const localHandlers = createApi(ctx, { ...host, local: true, saveDesk: async (_name, json) => {
+      writeFileSync(file, json)
+      return true
+    } }).handlers
+    const local = localHandlers['desks.updateFromFile']!
+    const remote = createApi(ctx, { ...host, local: false }).handlers['desks.updateFromFile']!
+    expect(() => remote(project.id, id)).toThrow(NOT_FROM_A_DEVICE)
+    const workflow = await previewOf({ version: 2, seats: [{ ...current.seats[0]!, instructions: 'Changed instructions' }, ...current.seats.slice(1)] })
+    expect(() => local(project.id, workflow, 1)).toThrow('changes the workflow, seats')
+    expect(local(project.id, id)).toMatchObject({ from: 1, to: 2, changes: ['Description', 'Home cards'] })
+    expect(ctx.projects.project(project.id)?.desk?.version).toBe(1)
+    expect(() => local(project.id, id, 99)).toThrow('installed Desk changed')
+    expect(local(project.id, id, 1)).toMatchObject({ to: 2 })
+    expect(ctx.projects.project(project.id)).toMatchObject({
+      name: original.name, team: original.team, folder: original.folder,
+      desk: { version: 2, descriptor: { description: 'New support description', home: ['flow'] } },
+    })
+    expect(ctx.projects.task(task.id)?.name).toBe('Existing task')
+    expect(ctx.bots.get(original.team![0]!.agentId)?.instructions).toBe('Existing agent instructions')
+    expect(() => local(project.id, id, 1)).toThrow('installed Desk changed')
+
+    expect(() => localHandlers['projects.previewDeskExport']!(project.id, { asUpdate: true })).toThrow('preserve this Desk’s template instructions')
+    const options = { asUpdate: true, includeInstructions: true }
+    const next = localHandlers['projects.previewDeskExport']!(project.id, options) as { name: string; json: string; sha256: string }
+    expect(next.name).toBe('support-triage-v3.desk.json')
+    expect(next.json).not.toContain('Existing agent instructions')
+    expect(await localHandlers['projects.saveDeskExport']!(project.id, options, next.sha256)).toBe(true)
+    const generated = await ctx.desks.importFile(file)
+    expect(local(project.id, generated)).toMatchObject({ from: 2, to: 3 })
+    expect(local(project.id, generated, 2)).toMatchObject({ to: 3 })
+    expect(ctx.projects.project(project.id)?.desk?.descriptor).toEqual(JSON.parse(next.json))
+    expect(ctx.bots.get(original.team![0]!.agentId)?.instructions).toBe('Existing agent instructions')
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })

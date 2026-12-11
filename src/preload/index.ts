@@ -31,6 +31,11 @@ contextBridge.exposeInMainWorld('runtimeInference', {
   start: () => call('inference.start'),
   stop: () => call('inference.stop'),
   test: protocol => call('inference.test', protocol),
+  reservation: () => call('inference.reservation'),
+  reservationUsage: () => call('inference.reservationUsage'),
+  exportReservationUsage: sha256 => call('inference.exportReservationUsage', sha256),
+  reserve: () => call('inference.reserve'),
+  revokeReservation: id => call('inference.revokeReservation', id),
 } satisfies LocalInferenceApi)
 
 contextBridge.exposeInMainWorld('runtimeThemeCatalogue', {
@@ -44,6 +49,14 @@ contextBridge.exposeInMainWorld('runtimeAgentConnection', {
 
 // Desktop lifecycle stays separate from the API exposed to linked computers.
 contextBridge.exposeInMainWorld('runtimeLifecycle', {
+  windowVisible: () => call<boolean>('windows.visible'),
+  onWindowVisible: (listener: (visible: boolean) => void) => {
+    const handler = (_event: IpcRendererEvent, visible: unknown): void => {
+      if (typeof visible === 'boolean') listener(visible)
+    }
+    ipcRenderer.on('perkos:window-visible', handler)
+    return () => ipcRenderer.removeListener('perkos:window-visible', handler)
+  },
   onQuit: (listener: (count: number | null) => void) => {
     const handler = (_event: IpcRendererEvent, count: number | null): void => listener(count)
     ipcRenderer.on('perkos:quit-request', handler)

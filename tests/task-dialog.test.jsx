@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
+import { reviewCommentRevision } from '../src/shared/review-comments'
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { TaskDialog } from '../src/renderer/src/work/Dialogs'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { reviewDeliveryRevision } from '../src/shared/review'
+import { criterionEvidenceRevision } from '../src/shared/review-feedback'
 
 let root
 afterEach(() => { act(() => root?.unmount()); vi.unstubAllGlobals() })
@@ -43,6 +45,36 @@ it.each(['In progress', 'Done'])('saves a new task with a %s wait and starts onl
   expect(start).toHaveBeenCalledTimes(status === 'Done' ? 1 : 0)
 })
 
+
+it('declares the output files on a new plain-folder task', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const create = vi.fn(async fields => ({ ...fields, id: 'recorded' }))
+  window.perkos = { tasks: { create } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog plainFolder tasks={[]} projectId="project" crews={[]} onClose={() => {}} />))
+  await act(async () => {
+    const task = node.querySelector('#task-name')
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(task, 'Document the incident')
+    task.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const files = node.querySelector('#task-delivery-files')
+  const setFiles = value => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(files, value)
+    files.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const button = [...node.querySelectorAll('button')].find(each => each.textContent === 'Add task')
+  await setFiles('../outside.md')
+  expect(button.disabled).toBe(true)
+  expect(node.textContent).toContain('Enter paths relative to the project folder.')
+  await setFiles('cases/incident.md\ncases/escalation.md\ncases/incident.md')
+  expect(button.disabled).toBe(false)
+  await act(async () => button.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+  expect(create).toHaveBeenCalledOnce()
+  expect(create.mock.calls[0]?.[0]).toMatchObject({
+    projectId: 'project', name: 'Document the incident', files: ['cases/incident.md', 'cases/escalation.md'],
+  })
+})
 
 const board = [4, 40, 41, 42, 45].map(n => ({ id: String(n), code: 'TASK-' + n, name: 'Title ' + n, projectId: 'project', status: 'Backlog' }))
 async function mount(task, tasks = board, crews = []) {
@@ -513,6 +545,132 @@ it('shows the declared file metadata under its hand-in attempt', async () => {
   expect(earlier.querySelector('code').textContent).toBe(previous)
 })
 
+it('opens a saved file from the selected attempt while older hash-only records stay visible', async () => {
+  const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:delivery')
+  const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  const folderDeliveryFile = vi.fn(async () => btoa('Exact hand-in'))
+  const { node } = await mount({ ...reviewTask, folderDeliveries: [
+    { runId: 'old', attempt: 1, omitted: 0, files: [{ path: 'report.md', size: 14, sha256: '1'.repeat(64) }] },
+    { runId: 'saved', attempt: 2, omitted: 0, copiedOn: 'studio', files: [{ path: 'report.md', size: 13, sha256: '2'.repeat(64), stored: true }] },
+  ] })
+  window.perkos.tasks.folderDeliveryFile = folderDeliveryFile
+  try {
+    const [latest, earlier] = node.querySelectorAll('details.delivery-files')
+    expect(earlier.querySelector('button')).toBeNull()
+    await act(async () => latest.querySelector('button').click())
+    expect(folderDeliveryFile).toHaveBeenCalledExactlyOnceWith(reviewTask.id, 'saved', 'report.md')
+    expect(latest.querySelector('pre').textContent).toBe('Exact hand-in')
+    expect(latest.querySelector('a').download).toBe('report.md')
+    await act(async () => latest.querySelector('button').click())
+    expect(revokeUrl).toHaveBeenCalledWith('blob:delivery')
+  } finally {
+    createUrl.mockRestore()
+    revokeUrl.mockRestore()
+  }
+})
+
+it('binds a send-back to the selected criterion from the displayed delivery', async () => {
+  const current = { ...reviewTask, acceptance: 'Show the menu\n\nInclude tax', attempt: { runId: 'saved', runNumber: 2 } }
+  const { node } = await mount(current)
+  window.perkos.tasks.sendBackReviewAnchor = vi.fn(async () => {})
+  const button = text => [...node.querySelectorAll('button')].find(each => each.textContent === text)
+  await act(async () => button('Send back').click())
+  const choice = node.querySelector('.review-note select')
+  const note = node.querySelector('#review-note')
+  await act(async () => {
+    choice.value = '3'
+    choice.dispatchEvent(new Event('change', { bubbles: true }))
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'Please fix this.')
+    note.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => button('Send back to the agent').click())
+  expect(window.perkos.tasks.sendBackReviewAnchor).toHaveBeenCalledExactlyOnceWith(current.id, 'Please fix this.', reviewDeliveryRevision(current),
+    { kind: 'criterion', line: 3, text: 'Include tax' })
+})
+
+it('saves an anchored review comment without sending the work back or closing the view', async () => {
+  const task = { ...reviewTask, acceptance: 'Include tax', attempt: { runId: 'current', runNumber: 2 } }
+  const { node, onClose } = await mount(task)
+  window.perkos.tasks.commentOnReview = vi.fn(async () => ({ status: 'recorded', noteId: 'receipt', at: 100 }))
+  window.perkos.tasks.sendBackReview = vi.fn()
+  const button = text => [...node.querySelectorAll('button')].find(each => each.textContent === text)
+  await act(async () => button('Add review comment').click())
+  const note = node.querySelector('#review-note')
+  const choice = node.querySelector('.review-note select')
+  await act(async () => {
+    choice.value = '1'
+    choice.dispatchEvent(new Event('change', { bubbles: true }))
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'The total is legible.')
+    note.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => button('Save comment').click())
+  expect(window.perkos.tasks.commentOnReview).toHaveBeenCalledExactlyOnceWith(task.id, 'The total is legible.',
+    reviewCommentRevision(task), { kind: 'criterion', line: 1, text: 'Include tax' })
+  expect(node.querySelector('[aria-label="Review comments"]').textContent).toContain('Review comment saved.')
+  expect(window.perkos.tasks.sendBackReview).not.toHaveBeenCalled()
+  expect(onClose).not.toHaveBeenCalled()
+})
+
+it('targets a saved file only from its current attempt', async () => {
+  const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:delivery')
+  const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  const current = { ...reviewTask, attempt: { runId: 'current', runNumber: 2 }, folderDeliveries: [
+    { runId: 'earlier', attempt: 1, copiedOn: 'studio', omitted: 0, files: [{ path: 'report.md', size: 3, sha256: '1'.repeat(64), stored: true }] },
+    { runId: 'current', attempt: 2, copiedOn: 'studio', omitted: 0, files: [{ path: 'report.md', size: 3, sha256: '2'.repeat(64), stored: true }] },
+  ] }
+  const { node } = await mount(current)
+  window.perkos.tasks.folderDeliveryFile = vi.fn(async () => btoa('123'))
+  window.perkos.tasks.sendBackReviewAnchor = vi.fn(async () => {})
+  const button = (scope, text) => [...scope.querySelectorAll('button')].find(each => each.textContent === text)
+  try {
+    const [latest, earlier] = node.querySelectorAll('details.delivery-files')
+    await act(async () => button(earlier, 'Open saved copy of report.md').click())
+    expect(button(earlier, 'Request changes to report.md')).toBeUndefined()
+    await act(async () => button(latest, 'Open saved copy of report.md').click())
+    await act(async () => button(latest, 'Request changes to report.md').click())
+    expect(node.querySelector('.review-note').textContent).toContain('Attempt 2 · report.md')
+    const note = node.querySelector('#review-note')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'Fix this file.')
+      note.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => button(node, 'Send back to the agent').click())
+    expect(window.perkos.tasks.sendBackReviewAnchor).toHaveBeenCalledExactlyOnceWith(current.id, 'Fix this file.', reviewDeliveryRevision(current),
+      { kind: 'file', runId: 'current', attempt: 2, path: 'report.md', sha256: '2'.repeat(64) })
+  } finally {
+    createUrl.mockRestore()
+    revokeUrl.mockRestore()
+  }
+})
+
+it('links a criterion to the selected saved file and preserves links from earlier deliveries', async () => {
+  const file = { path: 'report.md', size: 12, sha256: '1'.repeat(64), stored: true }
+  const delivery = { runId: 'current', attempt: 2, copiedOn: 'studio', files: [file], omitted: 0 }
+  const earlier = { ...delivery, runId: 'earlier', attempt: 1 }
+  const task = { ...reviewTask, acceptance: 'Include tax', ownerNode: 'studio', attempt: { runId: 'current', runNumber: 2 },
+    folderDeliveries: [earlier, delivery], folderCriterionEvidence: [{ runId: 'earlier', links: [
+      { line: 1, criterion: 'Earlier criterion', criterionHash: '2'.repeat(64), path: file.path, sha256: file.sha256 },
+    ] }] }
+  const { node } = await mount(task)
+  window.perkos.tasks.linkFolderCriterionEvidence = vi.fn(async () => task)
+  const [newest, previous] = node.querySelectorAll('details.delivery-files')
+  expect(previous.querySelector('[aria-label="Acceptance evidence"]').textContent).toContain('Earlier criterion · report.md')
+  expect(previous.querySelector('select')).toBeNull()
+  const [criterion, savedFile] = newest.querySelectorAll('select')
+  await act(async () => {
+    criterion.value = '1'
+    criterion.dispatchEvent(new Event('change', { bubbles: true }))
+    savedFile.value = file.path
+    savedFile.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  const link = [...newest.querySelectorAll('button')].find(button => button.textContent === 'Link evidence')
+  await act(async () => link.click())
+  expect(window.perkos.tasks.linkFolderCriterionEvidence).toHaveBeenCalledExactlyOnceWith(task.id, criterionEvidenceRevision(task),
+    { kind: 'criterion', line: 1, text: 'Include tax' },
+    { kind: 'file', runId: 'current', attempt: 2, path: file.path, sha256: file.sha256 })
+  expect(newest.textContent).toContain('Evidence linked.')
+})
+
 it('asks for another review when the attached attempt has ended', async () => {
   const { node } = await mount({ ...reviewTask, reviewAttempt: attempt.id, reviews: [attempt] })
   const reviewAgain = vi.fn(async () => {})
@@ -589,6 +747,71 @@ it('lists resolved conflict files first in the task changes', async () => {
   expect(files.firstElementChild.getAttribute('aria-pressed')).toBe('true')
 })
 
+
+it('requests changes from the selected row of the displayed Git review', async () => {
+  const { node } = await mount(reviewTask)
+  const revision = reviewDeliveryRevision(reviewTask)
+  const patch = '1'.repeat(64)
+  const file = { path: 'menu.txt', state: 'changed', diff: 'diff --git a/menu.txt b/menu.txt\n@@ -1 +1 @@\n-Tea\n+Coffee\n' }
+  window.perkos.tasks.diff = vi.fn(async () => ({
+    computer: { name: 'Owner' }, readAt: 0, files: [file],
+    versions: [
+      { name: 'Current review', reviewPatch: { id: patch, revision }, files: [file] },
+      { name: 'Now in the folder', files: [file] },
+    ],
+  }))
+  const send = vi.fn(async () => {})
+  window.perkos.tasks.sendBackReviewAnchor = send
+  const button = text => [...node.querySelectorAll('button')].find(each => each.textContent === text)
+  await act(async () => button('Show the changes').click())
+  const changeRow = (input, value) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  const row = node.querySelector('.task-changes input[type="number"]')
+  await act(async () => changeRow(row, '2'))
+  expect(button('Request changes on this line').disabled).toBe(true)
+  await act(async () => changeRow(row, '4'))
+  await act(async () => button('Request changes on this line').click())
+  expect(node.querySelector('.review-note').textContent).toContain('menu.txt · Diff line 4')
+  const note = node.querySelector('#review-note')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'Use tea.')
+    note.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => button('Send back to the agent').click())
+  expect(send).toHaveBeenCalledExactlyOnceWith(reviewTask.id, 'Use tea.', revision, { kind: 'git-line', path: 'menu.txt', row: 4, patch })
+  const version = node.querySelector('.task-changes select')
+  await act(async () => {
+    version.value = '1'
+    version.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(button('Request changes on this line')).toBeUndefined()
+})
+
+it('links a run check to a criterion and keeps earlier evidence visible in Review', async () => {
+  const receipt = '12345678-1234-1234-1234-123456789012'
+  const task = { ...reviewTask, acceptance: 'Show totals', attempt: { runId: 'new', runNumber: 2 },
+    proof: [{ label: 'Build', status: 'passed', command: 'npm run build', at: 100, executionReceipt: receipt }],
+    reviewCriterionEvidence: [{ runId: 'old', attempt: 1, revision: 'old-revision',
+      links: [{ line: 1, criterion: 'Show prices', criterionHash: '1'.repeat(64), label: 'Earlier check (passed)', artifact: { kind: 'check', receipt } }] }],
+  }
+  const { node } = await mount(task)
+  window.perkos.tasks.linkReviewCriterionEvidence = vi.fn(async () => task)
+  const section = node.querySelector('[aria-label="Checks and artifact evidence"]')
+  expect(section.textContent).toContain('Attempt 1 · Show prices · Earlier check (passed)')
+  const [criterion, evidence] = section.querySelectorAll('select')
+  await act(async () => {
+    criterion.value = '1'
+    criterion.dispatchEvent(new Event('change', { bubbles: true }))
+    evidence.value = JSON.stringify({ kind: 'check', receipt })
+    evidence.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await act(async () => section.querySelector('button').click())
+  expect(window.perkos.tasks.linkReviewCriterionEvidence).toHaveBeenCalledExactlyOnceWith(task.id, reviewDeliveryRevision(task),
+    { kind: 'criterion', line: 1, text: 'Show totals' }, { kind: 'check', receipt })
+  expect(section.querySelector('[role="status"]').textContent).toBe('Evidence linked.')
+})
 
 it('shows the original check time on the card and requests a fresh run', async () => {
   const note = 'Reused the passing run from 15:02 (same code)'

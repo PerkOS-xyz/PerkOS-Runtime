@@ -3,7 +3,7 @@ import { AT_THE_WINDOW, type Asking } from '../../shared/initiator'
 import type { Context } from '@deepseek-ai/cordis'
 import { logLevels, logTimeBounds, normalizeNodeLoadCpu, type LogPage, type LogQuery, type LogResults, type LogEntry } from '../../shared/logs'
 import { PAGE_BYTES, pageLimit } from './journal-read'
-import { redact } from './log'
+import { redactEntry } from './log'
 
 export function journalFilter(value: unknown = {}): LogQuery {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid journal filter.')
@@ -26,7 +26,7 @@ export async function localJournal(ctx: Context, value: unknown = {}): Promise<L
   const log = ctx.get('log')
   if (!log) throw new Error('Journal unavailable')
   const page = await log.query(filter, filter.positions)
-  return { ...page, entries: page.entries.map(entry => normalizeNodeLoadCpu(redact(entry) as LogEntry)), ...(filter.manifest ? { files: await log.auditFiles() } : {}) }
+  return { ...page, entries: page.entries.map(entry => normalizeNodeLoadCpu(redactEntry(entry))), ...(filter.manifest ? { files: await log.auditFiles() } : {}) }
 }
 
 export function journalComputers(value: unknown = 'all'): 'all' | string[] {
@@ -74,7 +74,7 @@ export async function queryAll(ctx: Context, value: unknown = {}, targets?: unkn
       return { status: { ...status, error: error instanceof Error ? error.message : String(error) }, page: undefined }
     } finally { clearTimeout(timer); abort?.[Symbol.dispose]() }
   }))
-  const merged = pages.flatMap((source, index) => (source.page?.entries ?? []).map(entry => ({ entry: normalizeNodeLoadCpu(redact(entry) as LogEntry), index })))
+  const merged = pages.flatMap((source, index) => (source.page?.entries ?? []).map(entry => ({ entry: normalizeNodeLoadCpu(redactEntry(entry)), index })))
     .sort((a, b) => b.entry.ts.localeCompare(a.entry.ts) || a.index - b.index)
   const counts = pages.map(() => 0)
   const entries: LogEntry[] = []

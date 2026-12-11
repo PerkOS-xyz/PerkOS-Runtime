@@ -166,6 +166,20 @@ it.each([false, true])('confirms the displayed split and approves current eviden
   expect(host.querySelector('[role="dialog"]')).toBeNull()
 })
 
+it('opens the saved delivery in Review from a board approval control', async () => {
+  const saved = { ...approved, attempt: { runId: 'saved', runNumber: 2 },
+    reviews: approved.reviews.map(review => ({ ...review, nodeName: 'Studio', agentName: 'Reviewer' })),
+    folderDeliveries: [
+    { runId: 'saved', attempt: 2, copiedOn: 'studio', omitted: 0, files: [{ path: 'report.md', size: 1, sha256: '1'.repeat(64), stored: true }] },
+  ] }
+  await render(workflow, [saved])
+  const approvalColumn = host.querySelector('[data-status="approve"]')
+  expect(button(approvalColumn, 'Approve')).toBeUndefined()
+  await click(button(approvalColumn, 'Open review'))
+  expect(api.approve).not.toHaveBeenCalled()
+  expect(host.querySelector('[role="dialog"]').textContent).toContain('Declared files at hand-in · Attempt 2')
+})
+
 it('retries planning with the person’s answer', async () => {
   const planning = { state: 'clarification', notice: 'Which format?', attemptId: 'attempt', revision: 'revision' }
   await render(workflow, [{ ...task, planning }])

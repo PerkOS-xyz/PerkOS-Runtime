@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
+import { currentCapture } from '../src/shared/review-criterion-evidence'
+import { folderDeliveryApprovalRevision } from '../src/shared/review'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -184,14 +186,23 @@ it.each([false, true])('attaches browser screenshots to Review and detects a sta
     })
     ctx.work.start(task.id)
     await until(() => ctx.projects.task(task.id)?.status === 'Review')
-    const captures = ctx.projects.task(task.id)?.proof?.filter(line => line.label.startsWith('Browser')) ?? []
+    const reviewed = ctx.projects.task(task.id)!
+    const captures = reviewed.proof?.filter(line => line.label.startsWith('Browser')) ?? []
     expect(captures).toHaveLength(2)
-    expect(captures[0]).toMatchObject({ label: 'Browser before fix', status: 'passed' })
-    expect(captures[1]).toMatchObject({ label: 'Browser after fix', status: changedAfterCheck ? 'failed' : 'passed' })
-    expect(captures[1]?.tree === undefined).toBe(changedAfterCheck)
-    expect(captures[0]?.image?.id).not.toBe(captures[1]?.image?.id)
-    expect(readFileSync(join(dataDir, 'proof-images', captures[0]!.image!.name))).toEqual(png(0))
-    expect(readFileSync(join(dataDir, 'proof-images', captures[1]!.image!.name))).toEqual(png(1))
+    const { runId, attemptId, runNumber } = reviewed.attempt!
+    const capture = { taskId: task.id, runId, attemptId, runNumber, computer: ctx.nodes.self().id }
+    const initial = captures[0]!
+    const fixed = captures[1]!
+    expect(initial).toMatchObject({ label: 'Browser before fix', status: 'passed', capture: { ...capture, browserPhase: 'before' } })
+    expect(fixed).toMatchObject({ label: 'Browser after fix', status: changedAfterCheck ? 'failed' : 'passed', capture: { ...capture, browserPhase: 'after' } })
+    expect(fixed.tree === undefined).toBe(changedAfterCheck)
+    expect(initial.image?.id).not.toBe(fixed.image?.id)
+    expect(readFileSync(join(dataDir, 'proof-images', initial.image!.name))).toEqual(png(0))
+    expect(readFileSync(join(dataDir, 'proof-images', fixed.image!.name))).toEqual(png(1))
+    expect(currentCapture(reviewed, initial.image!.id)).toBeUndefined()
+    expect(currentCapture(reviewed, fixed.image!.id)).toBe(changedAfterCheck ? undefined : fixed)
+    expect(currentCapture({ ...reviewed, ownerNode: 'new-owner' }, fixed.image!.id)).toBeUndefined()
+    expect(currentCapture({ ...reviewed, reviewTree: 'new-tree' }, fixed.image!.id)).toBeUndefined()
   } finally {
     await ctx.fiber.dispose()
   }
@@ -2810,9 +2821,7 @@ it.each([
     }
     if (!labelled) expect(prompt).toBe(original)
     const entries = (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId: builder.id })).entries
-    const titles = ['Open checklist', ...(seesPrivate ? [rule.title, matched.title, fallback.title] : [])]
-    expect(entries.map(entry => entry.data)).toEqual([{ titles: expect.arrayContaining(titles) }])
-    expect((entries[0]?.data as { titles?: string[] })?.titles).toHaveLength(titles.length)
+    expect(entries.map(entry => entry.data)).toEqual([{ sourceCount: seesPrivate ? 4 : 1 }])
   } finally { await ctx.fiber.dispose() }
 })
 
@@ -2904,7 +2913,7 @@ it.each([
       ])
     }
     const entries = (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId: reviewer.id })).entries
-    expect(entries.map(entry => entry.data)).toEqual([{ titles: [open.title] }])
+    expect(entries.map(entry => entry.data)).toEqual([{ sourceCount: 1 }])
     if (protectedRoute) {
       const cut = reviewPrompt({ ...item, result: oldResult }, diff.repeat(1000))
       const readRules = vi.spyOn(ctx.knowledge, 'rules')
@@ -3046,7 +3055,7 @@ it.each([
       expect(prompt).not.toContain(rule.body)
     }
     const entries = (await reviewer.log.query({ eventPrefix: 'knowledge.sent', agentId: agent.id })).entries
-    expect(entries.map(entry => entry.data)).toEqual([{ titles: evidence === 'owner-approved' ? [rule.title] : [] }])
+    expect(entries.map(entry => entry.data)).toEqual([{ sourceCount: evidence === 'owner-approved' ? 1 : 0 }])
   } finally {
     await reviewer.fiber.dispose()
     await owner.fiber.dispose()
@@ -3501,7 +3510,7 @@ it.each(['answer', 'error'])('handles a pending agent %s after the runtime is di
   }
 })
 
-it.each([true, false])('records only the commit returned by the completed merge (GitHub returned its SHA: %s)', async returnsSha => {
+it.each(['with SHA', 'without SHA', 'refused', 'lost'] as const)('records and recovers the exact manual merge (response %s)', async response => {
   const repo = testCheckout(dataDir)
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   const origin = join(temp, 'origin.git')
@@ -3523,30 +3532,43 @@ it.each([true, false])('records only the commit returned by the completed merge 
 
   let landed: string | undefined
   let latest = base
+  let observedHead = head
+  let observedBase = 'main'
+  let writes = 0
+  let reported = response !== 'lost'
   let tree: string | undefined
   const repository = { full_name: 'test/runtime' }
   const pr = 'https://github.com/test/runtime/pull/1'
   const github = async (args: string[]) => {
     const route = args.find(arg => arg.startsWith('repos/'))!
     if (args.includes('PUT')) {
+      writes += 1
+      expect(args).toContain('sha=' + head)
+      if (response === 'refused') return JSON.stringify({ merged: false, message: 'Not permitted' })
       tree = git('merge-tree', '--write-tree', base, head)
       landed = git('commit-tree', tree, '-p', base, '-p', head, '-m', 'Merge pull request')
       git('push', 'origin', `${landed}:refs/heads/main`)
       latest = git('commit-tree', tree, '-p', landed, '-m', 'Later commit with the same tree')
       git('push', 'origin', `${latest}:refs/heads/main`)
-      return JSON.stringify({ merged: true, ...(returnsSha && { sha: landed }) })
+      if (response === 'lost') throw new Error('The connection ended before the response')
+      return JSON.stringify({ merged: true, ...(response === 'with SHA' && { sha: landed }) })
     }
     if (route.endsWith('/git/ref/heads/main')) return JSON.stringify({ object: { sha: latest } })
-    if (route.endsWith('/pulls/1')) return JSON.stringify({ number: 1, state: landed ? 'closed' : 'open', merged: landed !== undefined, mergeable: true,
-      base: { ref: 'main', sha: base, repo: repository }, head: { ref: 'feature', sha: head, repo: repository } })
+    if (route.endsWith('/pulls/1')) return JSON.stringify({ number: 1, state: landed && reported ? 'closed' : 'open', merged: landed !== undefined && reported, mergeable: true,
+      base: { ref: observedBase, sha: base, repo: repository }, head: { ref: 'feature', sha: observedHead, repo: repository } })
     if (route.includes('/commits/')) return '{}'
     return JSON.stringify({ default_branch: 'main' })
   }
-  const ctx = await core({
+  const dependencies: PullRequests = {
     open: async () => { throw new Error('Unexpected pull request creation') },
     find: async () => undefined,
-    view: async () => ({ state: landed ? 'MERGED' : 'OPEN', headRefOid: head, number: 1, url: pr, title: 'Checked update' }),
-  }, github, undefined, true)
+    view: async () => ({ state: landed && reported ? 'MERGED' : 'OPEN', headRefOid: observedHead, baseRefName: observedBase, number: 1, url: pr, title: 'Checked update' }),
+  }
+  let ctx = await core(dependencies, github, undefined, true)
+  const decide = (id: string, request: string) => {
+    const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
+    return api.handlers['tasks.mergeDecision']!(id, request, true)
+  }
   try {
     const task = setup(ctx, false).task('Checked update')
     const scope = 'project:' + task.projectId
@@ -3557,16 +3579,50 @@ it.each([true, false])('records only the commit returned by the completed merge 
     const approved = ctx.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', approvedHead: head,
       pr, branch: 'feature', pushRepo: 'test/runtime' })
     ctx.projects.recordMerge(approved, { id: 'merge', state: 'ready', head, pr, reason: '', summary: '' })
-    await ctx.work.mergeDecision(task.id, 'merge', true, { kind: 'person' })
+    await decide(task.id, 'superseded')
+    expect(writes).toBe(0)
+    await decide(task.id, 'merge')
+    expect(writes).toBe(1)
+    const submission = ctx.projects.task(task.id)?.mergeRequest?.submission
+    if (response === 'refused') {
+      expect(submission).toBeUndefined()
+      expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ state: 'blocked', reason: 'GitHub refused the merge' })
+      expect(landed).toBeUndefined()
+      return
+    }
+    expect(submission).toMatchObject({ requestId: 'merge', head, pr, baseRef: 'main', actor: 'person:window' })
+    if (response === 'lost') {
+      expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ state: 'blocked', reason: expect.stringContaining('unconfirmed') })
+      await ctx.fiber.dispose()
+      ctx = await core(dependencies, github, undefined, true)
+      expect(ctx.projects.task(task.id)?.mergeRequest?.submission).toEqual(submission)
+      ctx.projects.setMergeAfterApproval(task.projectId, true)
+      await decide(task.id, 'merge')
+      expect(writes).toBe(1)
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked' } })
+      reported = true
+      observedHead = base
+      await ctx.work.checkMerges()
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked' } })
+      observedHead = head
+      observedBase = 'other'
+      await ctx.work.checkMerges()
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked' } })
+      observedBase = 'main'
+      await ctx.work.checkMerges()
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged', submission } })
+      expect(writes).toBe(1)
+      return
+    }
 
     expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ state: 'merged', head, checksPassed: 1, reason: '' })
     expect(landed).toBeDefined()
     expect(latest).not.toBe(landed)
     const rows = ctx.oplog.list(scope, VERIFIED_MAIN_MERGE)
-    expect(rows).toEqual(returnsSha ? [{ id: landed, fields: { evidence: { repository: 'test/runtime', commit: landed, tree, taskId: task.id, pr } } }] : [])
+    expect(rows).toEqual(response === 'with SHA' ? [{ id: landed, fields: { evidence: { repository: 'test/runtime', commit: landed, tree, taskId: task.id, pr } } }] : [])
     ctx.oplog.write(scope, 'project', task.projectId, { repository: { owner: 'test', name: 'runtime', revision: 1 } })
     const verified = (commit: string) => verifiedMergeTree(ctx, 'https://github.com/test/runtime.git', commit, () => false)
-    expect(verified(landed!)).toBe(returnsSha ? tree : undefined)
+    expect(verified(landed!)).toBe(response === 'with SHA' ? tree : undefined)
     expect(verified(latest)).toBeUndefined()
   } finally { await ctx.fiber.dispose() }
 })
@@ -5231,10 +5287,10 @@ describe('agents working their tasks', () => {
       const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex')
       const firstManifest = first.folderDeliveries?.[0]
       expect(firstManifest).toEqual({
-        runId: first.attempt?.runId, attempt: 1, omitted: 5,
+        runId: first.attempt?.runId, attempt: 1, omitted: 5, copiedOn: ctx.nodes.self().id,
         files: [
-          { path: 'menu.txt', size: 14, sha256: digest(menu) },
-          { path: 'report.bin', size: binary.length, sha256: digest(binary) },
+          { path: 'menu.txt', size: 14, sha256: digest(menu), stored: true },
+          { path: 'report.bin', size: binary.length, sha256: digest(binary), stored: true },
         ],
       })
       menu = 'Coffee and cake'
@@ -5245,13 +5301,33 @@ describe('agents working their tasks', () => {
       })
       const second = ctx.projects.task(item.id)!
       expect(second.folderDeliveries).toEqual([firstManifest, {
-        runId: second.attempt?.runId, attempt: 2, omitted: 5,
+        runId: second.attempt?.runId, attempt: 2, omitted: 5, copiedOn: ctx.nodes.self().id,
         files: [
-          { path: 'menu.txt', size: 15, sha256: digest(menu) },
-          { path: 'report.bin', size: binary.length, sha256: digest(binary) },
+          { path: 'menu.txt', size: 15, sha256: digest(menu), stored: true },
+          { path: 'report.bin', size: binary.length, sha256: digest(binary), stored: true },
         ],
       }])
-      const done = await ctx.work.approve(item.id)
+      const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
+      try {
+        const saved = api.handlers['tasks.folderDeliveryFile']!
+        const firstRun = first.attempt!.runId
+        const secondRun = second.attempt!.runId
+        writeFileSync(join(folder, 'menu.txt'), 'Changed in the working folder after review')
+        expect(Buffer.from(await saved(item.id, firstRun, 'menu.txt') as string, 'base64').toString()).toBe('Coffee and tea')
+        expect(Buffer.from(await saved(item.id, secondRun, 'menu.txt') as string, 'base64').toString()).toBe('Coffee and cake')
+        expect(Buffer.from(await saved(item.id, firstRun, 'report.bin') as string, 'base64')).toEqual(binary)
+        await expect(saved(item.id, firstRun, '.env')).rejects.toThrow('saved copy')
+        await expect(saved(item.id, firstRun, '../outside.txt')).rejects.toThrow('saved copy')
+        await expect(saved(item.id, 'unknown-attempt', 'menu.txt')).rejects.toThrow('saved copy')
+        const copy = join(dataDir, 'folder-deliveries', digest(item.id), digest(firstRun), digest('Coffee and tea'))
+        writeFileSync(copy, 'Tea and coffee')
+        await expect(saved(item.id, firstRun, 'menu.txt')).rejects.toThrow('saved copy')
+        const accept = api.handlers['tasks.approveFolderDelivery']!
+        await expect(accept(item.id, folderDeliveryApprovalRevision(first))).rejects.toThrow('delivery changed')
+        await expect(Promise.resolve().then(() => api.handlers['tasks.approve']!(item.id))).rejects.toThrow('updated PerkOS')
+        await expect(accept(item.id, folderDeliveryApprovalRevision(second))).resolves.toMatchObject({ status: 'Done' })
+      } finally { api.dispose() }
+      const done = ctx.projects.task(item.id)!
       expect(done.status).toBe('Done')
       expect(done.folderDeliveries).toEqual(second.folderDeliveries)
       expect([done.branch, done.worktree, done.pr, done.mergeRequest]).toEqual([undefined, undefined, undefined, undefined])

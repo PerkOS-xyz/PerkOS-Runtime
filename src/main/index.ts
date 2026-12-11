@@ -19,7 +19,7 @@ import icon from '../../resources/icon.png?asset'
 import { connectBridge } from './bridge'
 import { registerPreviewScheme } from './artifact-preview'
 import { Themes } from './plugins/themes'
-import { AppWindows } from './app-windows'
+import { AppWindows, trackWindowVisibility } from './app-windows'
 import { timed } from './core/perf'
 import { connectSpeech } from './speech'
 import { allowsMicrophone } from '../shared/speech'
@@ -104,6 +104,11 @@ async function main(): Promise<void> {
     statsWorker,
     dataDir, box: keychain, defaultName: accountName, openUrl: url => void shell.openExternal(url),
     ...electronLoad(() => app.getAppMetrics()),
+    windowState: () => {
+      if (!primaryWindow || primaryWindow.isDestroyed()) return 'no-window'
+      if (primaryWindow.isMinimized()) return 'minimized'
+      return primaryWindow.isVisible() ? 'visible' : 'hidden'
+    },
     linksReady,
     remote: { webRoot: join(import.meta.dirname, '../renderer') },
     build: { version: __PERKOS_VERSION__, commit: __PERKOS_COMMIT__, date: __PERKOS_DATE__ },
@@ -167,6 +172,7 @@ async function main(): Promise<void> {
   primaryWindow = window
   const windows = new AppWindows()
   windows.add(window)
+  trackWindowVisibility(window)
   window.on('show', watchdog.refresh)
   window.on('hide', watchdog.refresh)
   writeJson(restartFile, {})
@@ -246,6 +252,7 @@ async function main(): Promise<void> {
     target.once('ready-to-show', () => target.show())
     setNavigationRules(target)
     windows.add(target)
+    trackWindowVisibility(target)
     projectUrls.set(target, url.href.split('#')[0] ?? '')
     guardWindow(crashes, target, { showHangNotice: showHangNotice(target) })
     const loading = process.env['ELECTRON_RENDERER_URL'] !== undefined

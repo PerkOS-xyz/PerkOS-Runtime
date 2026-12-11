@@ -39,3 +39,8 @@ it('counts changed lines from the same mapping', () => {
   expect(changedLinesOf(diff)).toEqual([2, 11])
   expect(changedLinesOf('')).toEqual([])
 })
+
+it('maps a removed file line without accepting content outside a hunk', () => {
+  const rows = diffRowLines('--- a/menu.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-Tea\n+Outside the hunk')
+  expect(rows).toEqual([undefined, undefined, undefined, { kind: 'remove', line: 1 }, undefined])
+})

@@ -1,6 +1,6 @@
 import { Home } from '../src/main/core/home'
 import { approvePending, linkComputers } from './link-fixture'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -9,6 +9,9 @@ import { sparkyChatId } from '../src/shared/chats'
 import { sparkyOf } from '../src/shared/setup'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
+import { COMMENT_ON_REVIEW, reviewCommentRevision } from '../src/shared/review-comments'
+import { reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
+import { reviewCriteria, SEND_BACK_REVIEW_ANCHOR } from '../src/shared/review-feedback'
 import { COORDINATOR_NO_LINK, createApi, NOT_FROM_A_DEVICE, ROUTER_FROM_OWN_COMPUTER } from '../src/main/api'
 import { linkGrants } from '../src/main/link-permission'
 import { LINK_ACTIONS } from '../src/shared/contract'
@@ -18,6 +21,7 @@ import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator, readDecision } from '../src/main/core/coordinator'
 import { fileBox } from '../src/main/core/file-box'
+import { NodeLink } from '../src/main/core/node-link'
 import { LINK_GUEST, LINK_NOT_HERE, Nodes } from '../src/main/core/nodes'
 import { INTRODUCTION_WAITS } from '../src/main/core/link-requests'
 import { OplogSync } from '../src/main/core/oplog-sync'
@@ -149,6 +153,195 @@ it('queues a send-back for an away owner, reuses its request ID and reports a re
     await studio.remote!.stop()
     await expect(send(queued.request_id)).resolves.toBe('Sent back with your note.')
   } finally { dispose() }
+}, 15_000)
+
+it('reconciles an exact send-back over the computer link after the sender board advances', async () => {
+  const laptop = await machine()
+  const studio = await machine(true)
+  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Review receipts' })
+  laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+  const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Review the menu', ownerNode: owner.id })
+  studio.ctx.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewTree: 'first' })
+  const start = vi.spyOn(studio.ctx.work, 'start').mockImplementation(() => undefined)
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'))
+  await laptop.ctx.oplogSync.sync(owner.id)
+  const api = createApi(laptop.ctx, { ...apiHost, local: true })
+  try {
+    const revision = reviewDeliveryRevision(laptop.ctx.projects.task(task.id)!)
+    const send = (note: string) => api.handlers[SEND_BACK_REVIEW]!(task.id, note, revision)
+    const receipt = await send('Fix the labels.')
+    expect(receipt).toMatchObject({ status: 'recorded', noteId: expect.any(String), at: expect.any(Number) })
+    studio.ctx.projects.record(task.id, { status: 'Review', result: 'Second delivery', reviewTree: 'second' })
+    await laptop.ctx.oplogSync.sync(owner.id)
+    expect(laptop.ctx.projects.task(task.id)?.reviewTree).toBe('second')
+    await expect(send('Fix the labels.')).resolves.toEqual(receipt)
+    await expect(send('Different feedback.')).rejects.toThrow('This delivery changed')
+    expect(studio.ctx.projects.task(task.id)?.notes).toHaveLength(1)
+    expect(start).toHaveBeenCalledOnce()
+  } finally { api.dispose() }
+})
+
+it('recovers a review comment receipt on the linked owner without changing work or bypassing revoked permission', async () => {
+  const laptop = await machine()
+  const studio = await machine(true)
+  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Review comments' })
+  laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+  const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Review the menu', acceptance: 'Include tax', ownerNode: owner.id })
+  const original = studio.ctx.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewTree: 'first' })
+  const start = vi.spyOn(studio.ctx.work, 'start')
+  const sendBack = vi.spyOn(studio.ctx.work, 'sendBack')
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'))
+  await laptop.ctx.oplogSync.sync(owner.id)
+  const api = createApi(laptop.ctx, { ...apiHost, local: true })
+  const through = laptop.ctx.nodes.call.bind(laptop.ctx.nodes)
+  let loseReply = true
+  const transport = vi.spyOn(laptop.ctx.nodes, 'call').mockImplementation(async (...args) => {
+    const result = await through(...args)
+    if (loseReply && args[1] === COMMENT_ON_REVIEW) throw new Error('Link lost its reply.')
+    return result
+  })
+  try {
+    const revision = reviewCommentRevision(laptop.ctx.projects.task(task.id)!)
+    const anchor = { kind: 'criterion', line: 1, text: 'Include tax' }
+    const comment = (message: string) => api.handlers[COMMENT_ON_REVIEW]!(task.id, message, revision, anchor)
+    await expect(comment('The tax display is clear.')).rejects.toThrow('Link lost its reply.')
+    loseReply = false
+    const landed = studio.ctx.projects.task(task.id)!
+    expect(landed.reviewComments).toEqual([expect.objectContaining({ text: 'The tax display is clear.', revision, anchor })])
+    expect(landed).toMatchObject({ status: original.status, statusAt: original.statusAt, result: original.result, reviewTree: original.reviewTree })
+    expect(landed.feedback).toBe(original.feedback)
+    expect(landed.reviewAttempt).toBe(original.reviewAttempt)
+    expect(landed.notes).toBeUndefined()
+    expect(start).not.toHaveBeenCalled()
+    expect(sendBack).not.toHaveBeenCalled()
+    const saved = landed.reviewComments![0]!
+
+    studio.ctx.projects.record(task.id, { status: 'Review', result: 'Second delivery', reviewTree: 'second' })
+    await laptop.ctx.oplogSync.sync(owner.id)
+    expect(laptop.ctx.projects.task(task.id)?.reviewComments).toEqual(landed.reviewComments)
+    expect(laptop.ctx.projects.task(task.id)?.reviewTree).toBe('second')
+    await expect(comment('The tax display is clear.')).resolves.toEqual({ status: 'recorded', noteId: saved.id, at: saved.at })
+    expect(transport).toHaveBeenLastCalledWith(owner.id, COMMENT_ON_REVIEW,
+      [task.id, 'The tax display is clear.', revision, anchor, true], expect.anything())
+    await expect(comment('Different comment.')).rejects.toThrow('This delivery changed')
+
+    const link = studio.remote!.status().devices.find(device => device.computer)!
+    studio.remote!.setLinkPermission(link.id, { agents: 'all', projects: 'all', may: ['see state'] })
+    await expect(comment('The tax display is clear.')).rejects.toThrow(/not allowed|may not|permission/i)
+    expect(studio.ctx.projects.task(task.id)?.reviewComments).toHaveLength(1)
+  } finally {
+    transport.mockRestore()
+    api.dispose()
+  }
+})
+
+it('retains an anchored review send-back across sender restart and records it once on the owner', async () => {
+  const laptop = await machine()
+  const laptopDir = folders.at(-1)!
+  const studio = await machine(true)
+  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Offline review' })
+  laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+  const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Review the menu', ownerNode: owner.id, acceptance: 'Show the labels' })
+  studio.ctx.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewTree: 'first' })
+  const start = vi.spyOn(studio.ctx.work, 'start').mockImplementation(() => undefined)
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'))
+  await laptop.ctx.oplogSync.sync(owner.id)
+  const api = createApi(laptop.ctx, { ...apiHost, local: true })
+  const anchor = reviewCriteria(task.acceptance)[0]!
+  const revision = reviewDeliveryRevision(laptop.ctx.projects.task(task.id)!)
+  const args = [task.id, 'Fix the labels.', revision, anchor]
+  try {
+    await studio.remote!.stop()
+    await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('offline'))
+    const result = await api.handlers[SEND_BACK_REVIEW_ANCHOR]!(...args)
+    expect(result).toMatchObject({ status: 'queued', id: expect.any(String) })
+    await expect(api.handlers[SEND_BACK_REVIEW_ANCHOR]!(...args)).resolves.toEqual(result)
+    expect(existsSync(join(laptopDir, 'nodes', owner.id, 'task-calls.json'))).toBe(false)
+    expect(start).not.toHaveBeenCalled()
+  } finally { api.dispose() }
+  await laptop.ctx.fiber.dispose()
+
+  const restarted = await machine(false, laptopDir)
+  expect(restarted.ctx.nodes.list()[0]?.taskChanges).toEqual([{ taskId: task.id }])
+  await studio.remote!.start()
+  await vi.waitFor(() => expect(restarted.ctx.nodes.list()[0]?.taskChanges).toBeUndefined(), { timeout: 4_000 })
+  expect(studio.ctx.projects.task(task.id)?.notes).toEqual([expect.objectContaining({
+    kind: 'send-back', reviewRevision: revision, reviewAnchor: anchor,
+  })])
+  expect(start).toHaveBeenCalledOnce()
+  const reopened = createApi(restarted.ctx, { ...apiHost, local: true })
+  try {
+    await expect(reopened.handlers[SEND_BACK_REVIEW_ANCHOR]!(...args)).resolves.toMatchObject({ status: 'recorded' })
+    expect(start).toHaveBeenCalledOnce()
+  } finally { reopened.dispose() }
+}, 15_000)
+
+it('replays an exact send-back on the same delivery after losing the owner response', async () => {
+  const laptop = await machine()
+  const studio = await machine(true)
+  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Lost review receipt' })
+  laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+  const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Review the menu', ownerNode: owner.id })
+  studio.ctx.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewTree: 'first' })
+  const start = vi.spyOn(studio.ctx.work, 'start').mockImplementation(() => undefined)
+  let finishEdit!: () => void
+  const edit = new Promise<void>(resolve => { finishEdit = resolve })
+  const finish = vi.spyOn(studio.ctx.work, 'finishTaskEditing').mockReturnValueOnce(edit)
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'))
+  await laptop.ctx.oplogSync.sync(owner.id)
+  const api = createApi(laptop.ctx, { ...apiHost, local: true })
+  try {
+    const revision = reviewDeliveryRevision(laptop.ctx.projects.task(task.id)!)
+    const sending = api.handlers[SEND_BACK_REVIEW]!(task.id, 'Fix the labels.', revision)
+    await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce())
+    await studio.remote!.stop()
+    finishEdit()
+    await vi.waitFor(() => expect(studio.ctx.projects.task(task.id)?.notes).toHaveLength(1))
+    await expect(sending).resolves.toMatchObject({ status: 'queued' })
+    await studio.remote!.start()
+    await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.taskChanges).toBeUndefined(), { timeout: 4_000 })
+    expect(studio.ctx.projects.task(task.id)?.notes).toHaveLength(1)
+    expect(start).toHaveBeenCalledOnce()
+    expect(finish).toHaveBeenCalledOnce()
+  } finally {
+    finishEdit()
+    api.dispose()
+  }
+}, 15_000)
+
+it.each(['changed delivery', 'older receiver'] as const)('refuses a queued exact send-back for a %s without applying it', async reason => {
+  const laptop = await machine()
+  const studio = await machine(true)
+  const owner = await linkComputers(laptop.ctx.nodes, studio.remote!)
+  const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Offline review' })
+  laptop.ctx.projects.adopt({ id: project.id, name: project.name })
+  const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Review the menu', ownerNode: owner.id })
+  studio.ctx.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewTree: 'first' })
+  const start = vi.spyOn(studio.ctx.work, 'start').mockImplementation(() => undefined)
+  await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'))
+  await laptop.ctx.oplogSync.sync(owner.id)
+  const api = createApi(laptop.ctx, { ...apiHost, local: true })
+  const revision = reviewDeliveryRevision(laptop.ctx.projects.task(task.id)!)
+  const support = vi.spyOn(NodeLink.prototype, 'supportsExactReviewSendBack', 'get')
+  try {
+    await studio.remote!.stop()
+    await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('offline'))
+    await expect(api.handlers[SEND_BACK_REVIEW]!(task.id, 'Fix the labels.', revision)).resolves.toMatchObject({ status: 'queued' })
+    if (reason === 'older receiver') support.mockReturnValue(false)
+    else studio.ctx.projects.record(task.id, { status: 'Review', result: 'Second delivery', reviewTree: 'second' })
+    await studio.remote!.start()
+    const error = reason === 'older receiver' ? 'before sending this exact review note' : 'This delivery changed'
+    await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.taskChanges).toEqual([{ taskId: task.id, error: expect.stringContaining(error) }]), { timeout: 4_000 })
+    expect(studio.ctx.projects.task(task.id)?.notes ?? []).toEqual([])
+    expect(start).not.toHaveBeenCalled()
+  } finally {
+    support.mockRestore()
+    api.dispose()
+  }
 }, 15_000)
 
 it('reports a busy send-back as queued and survives a disconnect before its reply', async () => {
@@ -706,9 +899,9 @@ const fake: BotRuntime = {
 }
 
 
-async function machine(serve = false): Promise<{ ctx: Context; remote?: RemoteAccess; port: number }> {
-  const dataDir = mkdtempSync(join(tmpdir(), 'perkos-lead-'))
-  folders.push(dataDir)
+async function machine(serve = false, existingDataDir?: string): Promise<{ ctx: Context; remote?: RemoteAccess; port: number }> {
+  const dataDir = existingDataDir ?? mkdtempSync(join(tmpdir(), 'perkos-lead-'))
+  if (existingDataDir === undefined) folders.push(dataDir)
   const ctx = new Context()
   await ctx.plugin(Runtimes)
   await ctx.plugin(Secrets, { dataDir, box: fileBox(dataDir) })
@@ -1378,7 +1571,7 @@ describe('project rules', () => {
     ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'builtin' }))
     const reviewer = ctx.bots.create({ ...agent, name: 'Reviewer', role: 'reviewer', runtime: 'builtin' })
     await ctx.work.reviewAnswer(reviewer.id, prompt)
-    const rulesSent = { titles: [ctx.knowledge.ruleNotes(project.id)[0]!.title] }
+    const rulesSent = { sourceCount: 1 }
     const journal = async (agentId: string) => (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId })).entries.map(entry => entry.data)
     expect(await journal(builder.id)).toEqual([rulesSent])
     expect(await journal(reviewer.id)).toEqual([rulesSent])
