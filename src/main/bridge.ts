@@ -63,6 +63,17 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       ].join('\n\n'),
       buttons: ['Cancel', 'Record intent'], defaultId: 0, cancelId: 0,
     })).response === 1,
+    confirmCloudTransferReservation: async details => (await dialog.showMessageBox(dialogWindow(), {
+      type: 'warning',
+      message: 'Close the source to new work and reserve the Cloud destination?',
+      detail: [
+        JSON.stringify(details.projectName) + ' · ' + details.account.chain + ' · ' + details.account.wallet,
+        'Source ' + details.sourceOrigin + '\nDestination ' + details.destinationOrigin,
+        JSON.stringify(details.intent, null, 2),
+        'The destination will stay pending import. The source may stop accepting work even if the connection drops.',
+      ].join('\n\n'),
+      buttons: ['Cancel', 'Reserve destination'], defaultId: 0, cancelId: 0,
+    })).response === 1,
     confirmPrivateKnowledge: async warning => (await dialog.showMessageBox(dialogWindow(), {
       type: 'warning', detail: warning,
       message: warning === PRIVATE_EXIT_WARNING ? 'Turn off Private for this knowledge scope?' : 'Make this knowledge scope Private?',
@@ -199,7 +210,8 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
       if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.')
-        || name === 'kernelExecution.previewCloudTransfer' || name === 'kernelExecution.confirmCloudTransferPreview' || linkDecisions.has(name)) {
+        || name === 'kernelExecution.previewCloudTransfer' || name === 'kernelExecution.confirmCloudTransferPreview'
+        || name === 'kernelExecution.reserveCloudTransfer' || linkDecisions.has(name)) {
         const ownsSender = windows === undefined
           ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
           : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)

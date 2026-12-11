@@ -99,7 +99,7 @@ it('preserves the protected call lists', () => {
   ])
   expect([...WINDOW_ONLY]).toEqual([
     'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow',
-    'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview',
+    'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
     'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit',
     'nodes.approveUpdateRelease', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
     'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes',

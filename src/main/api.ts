@@ -11,7 +11,7 @@ import { checkTestOnMain } from './core/main-test'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW, type ReplacementReviewDecision } from '../shared/sparky-proposal'
 import type { UpdateRelease } from '../shared/contract'
-import type { KernelCloudTransferPreview } from '../shared/kernel-execution'
+import type { KernelCloudReservationConfirmation, KernelCloudTransferPreview } from '../shared/kernel-execution'
 import { readUpdateRelease } from '../shared/update-release'
 import { projectFile, projectFolder, taskFolder, taskFile } from './core/task-files'
 import { mediaSettings, readTaskMedia, saveMediaSettings } from './core/project-media'
@@ -114,6 +114,7 @@ export interface ApiHost {
   confirmPrivateRecoveryIdentity?(): Promise<boolean>
   confirmUpdateRelease?(release: UpdateRelease, computers: string[]): Promise<boolean>
   confirmCloudTransferPreview?(preview: KernelCloudTransferPreview): Promise<boolean>
+  confirmCloudTransferReservation?(details: KernelCloudReservationConfirmation): Promise<boolean>
   /** Send a system notice on the desktop host. */
   testNotice?(): void
   openWindow?(projectId: string): void
@@ -182,7 +183,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow',
-  'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview',
+  'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
   'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
@@ -1574,6 +1575,13 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       requireWindowSetting()
       if (!host.confirmCloudTransferPreview || !ctx.get('kernelExecution')) throw new Error('Confirm the Cloud preview from the desktop window.')
       return ctx.kernelExecution.confirmCloudTransferPreview(text(id, 'project'), text(revision, 'preview revision'), host.confirmCloudTransferPreview)
+    },
+    'kernelExecution.reserveCloudTransfer': (id, revision) => {
+      requireWindowSetting()
+      if (!host.confirmCloudTransferReservation || !ctx.get('kernelExecution')) {
+        throw new Error('Confirm the Cloud reservation from the desktop window.')
+      }
+      return ctx.kernelExecution.reserveCloudTransfer(text(id, 'project'), text(revision, 'preview revision'), host.confirmCloudTransferReservation)
     },
     'kernelExecution.start': (id, taskId, revision) => {
       requireWindowSetting()

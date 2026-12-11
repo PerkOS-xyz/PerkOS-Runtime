@@ -233,12 +233,15 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     .mockRejectedValueOnce(new Error('The Kernel did not confirm transfers.destination.receive.'))
     .mockImplementation(async ({ intent }) => ({ state: 'pending-import', intentKey: intent.intentKey,
       sourceReceiptId: 'source_receipt', receiptId: 'destination_receipt', recordedAt: new Date().toISOString() }))
-  const confirm = vi.fn(async () => true)
+  const confirm = vi.fn(async (_details: import('../src/shared/kernel-execution').KernelCloudReservationConfirmation) => true)
+  const host = { pickFolder: async () => undefined, openExternal: async () => undefined, confirmCloudTransferReservation: confirm }
+  let desktop: ReturnType<typeof createApi> | undefined
   async function load() {
     ctx.provide('account')
     ctx.set('account', { get: () => account } as unknown as Account)
     await ctx.plugin(Knowledge, { dir: join(dir, 'knowledge') })
     await ctx.plugin(KernelExecution, { dataDir: dir, cloudReservation: connector })
+    desktop = createApi(ctx, { ...host, local: true })
   }
   try {
     const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cloud journal fixture' })
@@ -250,7 +253,13 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     await load()
     const preview = ctx.kernelExecution.previewCloudTransfer(project.id)
     const path = join(dir, 'kernel-cloud-reservations', preview.key + '.json')
-    const start = () => ctx.kernelExecution.reserveCloudTransfer(project.id, preview.revision, confirm)
+    const method = 'kernelExecution.reserveCloudTransfer'
+    const start = () => desktop!.handlers[method]!(project.id, preview.revision) as Promise<unknown>
+    expect(ctx.kernelExecution.view(project.id).cloudTransferReservation).toBe(true)
+    const agent = createApi(ctx, { ...host, local: false, scope: 'coordinate', mcp: true })
+    try { expect(() => agent.handlers[method]!(project.id, preview.revision)).toThrow() }
+    finally { agent.dispose() }
+    expect(confirm).not.toHaveBeenCalled()
     await expect(start()).rejects.toThrow('Record the Cloud transfer intent')
     await ctx.kernelExecution.confirmCloudTransferPreview(project.id, preview.revision, async () => true)
     expect(connector.requestGrant).not.toHaveBeenCalled()
@@ -266,9 +275,15 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     }
     expect(connector.requestGrant).toHaveBeenCalledTimes(1)
     expect(reserve).toHaveBeenCalledTimes(1)
+    expect(confirm.mock.lastCall?.[0]).toEqual({
+      projectName: project.name, account: preview.account, sourceOrigin: 'https://127.0.0.1:1',
+      destinationOrigin: endpoint.origin, intent: { intentKey: preview.key, source: target,
+        destination: { ...target, authority: { authorityId: 'cloud_kernel', authorityEpoch: 2 } } },
+    })
     expect(readFileSync(path, 'utf8')).not.toContain(permit)
     expect(readJson(path, null)).toMatchObject({ intentKey: preview.key, state: 'request-started' })
     expect(ctx.kernelExecution.previewCloudTransfer(project.id).receipt?.state).toBe('recorded-locally')
+    desktop?.dispose()
     await ctx.fiber.dispose()
     ctx = await boot(dir)
     await load()
@@ -282,6 +297,7 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     expect(connector.requestGrant).toHaveBeenCalledTimes(2)
     expect(readFileSync(path, 'utf8')).not.toContain(permit)
   } finally {
+    desktop?.dispose()
     reserve.mockRestore()
     await ctx.fiber.dispose()
     rmSync(dir, { recursive: true, force: true })

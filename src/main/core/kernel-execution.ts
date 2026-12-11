@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { checkServerIdentity } from 'node:tls'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { WebSocket } from 'ws'
-import type { KernelAdmissionView, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelExecutionView, KernelProjectTarget, KernelRunView } from '../../shared/kernel-execution'
+import type { KernelAdmissionView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelExecutionView, KernelProjectTarget, KernelRunView } from '../../shared/kernel-execution'
 import { projectScope } from './board'
 import { field } from './json'
 import { reserveKernelCloudTransfer } from './kernel-cloud-reservation'
@@ -28,14 +28,13 @@ interface CloudTransferTarget extends KernelProjectTarget {
   account: KernelCloudTransferPreview['account']
 }
 type ReservationRequest = Parameters<typeof reserveKernelCloudTransfer>[0]
-type PendingReservation = Awaited<ReturnType<typeof reserveKernelCloudTransfer>>
 type ReservationPlan = Omit<ReservationRequest, 'grant'>
 interface CloudReservationConnector {
   destination: ReservationPlan['destination']
   requestGrant(plan: Pick<ReservationPlan, 'intent' | 'accountId' | 'principalId'> &
     { sourceOrigin: string; destinationOrigin: string }, signal: AbortSignal): Promise<ReservationRequest['grant']>
 }
-type ReservationConfirmation = (preview: KernelCloudTransferPreview, destinationOrigin: string) => Promise<boolean>
+type ReservationConfirmation = (details: KernelCloudReservationConfirmation) => Promise<boolean>
 
 interface Profile extends KernelProjectTarget {
   runtimeProjectId: string; runtimeOrgId: string; principalId: string; configurationRef: string
@@ -145,7 +144,7 @@ export class KernelExecution extends Service {
   private readonly cloudReservation?: CloudReservationConnector
   private readonly reservationDirectory: string
   private readonly reservationAbort = new AbortController()
-  private readonly reservations = new Map<string, Promise<PendingReservation | null>>()
+  private readonly reservations = new Map<string, Promise<KernelCloudReservationReceipt | null>>()
   private readonly cloudConfirmations = new Map<string, Promise<KernelCloudTransferReceipt | null>>()
   private readonly active = new Map<string, { socket?: WebSocket; retry?: ReturnType<typeof setTimeout> }>()
   private readonly starts = new Map<string, Promise<KernelAdmissionView>>()
@@ -209,7 +208,8 @@ export class KernelExecution extends Service {
     if (!profile) return { available: false, admissions: [], runs: [] }
     const runs = Object.values(this.journal.runs).map(({ runId, attemptId, state, problem }) => ({ runId, attemptId, state, problem }))
     return { available: true, runs, admissions: Object.values(this.journal.admissions),
-      ...(profile.cloudTransferTarget ? { cloudTransferPreview: true } : {}) }
+      ...(profile.cloudTransferTarget ? { cloudTransferPreview: true,
+        ...(this.cloudReservation ? { cloudTransferReservation: true } : {}) } : {}) }
   }
 
   previewCloudTransfer(projectId: string): KernelCloudTransferPreview {
@@ -288,7 +288,8 @@ export class KernelExecution extends Service {
   }
 
   /** Separately authorizes a reservation that can close the source to new work. */
-  async reserveCloudTransfer(projectId: string, expectedRevision: string, confirm: ReservationConfirmation) {
+  async reserveCloudTransfer(projectId: string, expectedRevision: string,
+    confirm: ReservationConfirmation): Promise<KernelCloudReservationReceipt | null> {
     const connector = this.cloudReservation
     if (!connector) throw new Error('Cloud transfer requires an enrolled reservation connector.')
     const { preview, plan, binding } = this.reservationPlan(projectId, expectedRevision, connector)
@@ -311,13 +312,14 @@ export class KernelExecution extends Service {
     if (active) return active
     const run = (async () => {
       const signal = this.reservationAbort.signal
-      if (!await confirm(preview, plan.destination.origin) || signal.aborted) return null
+      const { intent, accountId, principalId, source, destination } = plan
+      if (signal.aborted || !await confirm({ account: { ...preview.account }, projectName: preview.projectName,
+        intent: structuredClone(intent), sourceOrigin: source.origin, destinationOrigin: destination.origin }) || signal.aborted) return null
       const check = () => {
         signal.throwIfAborted()
         if (this.reservationPlan(projectId, expectedRevision, connector).binding !== binding) throw new Error(cloudPreviewChanged)
       }
       check()
-      const { intent, accountId, principalId, source, destination } = plan
       const grant = await connector.requestGrant({ intent: structuredClone(intent), accountId, principalId,
         sourceOrigin: source.origin, destinationOrigin: destination.origin }, signal)
       check()
