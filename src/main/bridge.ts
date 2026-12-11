@@ -211,7 +211,8 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
       if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.')
         || name === 'kernelExecution.previewCloudTransfer' || name === 'kernelExecution.confirmCloudTransferPreview'
-        || name === 'kernelExecution.reserveCloudTransfer' || linkDecisions.has(name)) {
+        || name === 'kernelExecution.reserveCloudTransfer' || name === 'kernelExecution.cancelCloudTransferApproval'
+        || linkDecisions.has(name)) {
         const ownsSender = windows === undefined
           ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
           : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)
