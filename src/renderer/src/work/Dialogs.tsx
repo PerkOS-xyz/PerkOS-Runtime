@@ -4,6 +4,7 @@ import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
 import { beyondAnAgent } from '../../../shared/auto-run-check'
 import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
+import { TaskHandoffs } from './TaskHandoffs'
 import { buildAccessNotice } from '../../../shared/command-status'
 import { canRetryMergeCard, canRetryOwnerMerge, formatMergeTurnWait, mergeFailureOutput, mergeTurnLine, ownerMergeLine } from '../../../shared/merges'
 import { useMergeTurnClock } from './MergeApproval'
@@ -690,6 +691,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                       onClose={() => setTerminal(false)} />
               )}
               {stage?.kind !== 'legacy' && stage?.notice && <p className="field-hint" role="status">{stage.notice}</p>}
+              {!onDevice && task?.attempt !== undefined && <TaskHandoffs key={`${task.id}:${task.attempt.runId}:${task.ownerCounter}`} task={task} />}
               {columns && planning && <section className="field" aria-label="Planning">
                 {planning.state === 'running' && <p role="status">Planning is in progress.</p>}
                 {planning.state === 'accepted' && <>

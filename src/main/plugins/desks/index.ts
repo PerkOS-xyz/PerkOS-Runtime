@@ -28,6 +28,7 @@ import type {} from '../../core/bots'
 import type {} from '../../core/chats'
 import type {} from '../../core/nodes'
 import type {} from '../../core/orgs'
+import { DeskHandoffs } from './handoffs'
 import type {} from '../../core/projects'
 import type {} from '../../core/runtimes'
 import type {} from '../../core/log'
@@ -74,6 +75,7 @@ export class Desks extends Service {
   private readonly creating = new Map<string, { fingerprint: string; result: Promise<DeskCreation> }>()
   static readonly inject = ['projects', 'bots', 'orgs', 'runtimes', 'nodes', 'db']
 
+  readonly handoffs: DeskHandoffs | undefined
   private readonly fetcher: typeof fetch
   private readonly catalogue: DeskCatalogue
   private readonly portable = new PortableDesks()
@@ -83,6 +85,7 @@ export class Desks extends Service {
   constructor(ctx: Context, config: { dataDir?: string; fetcher?: typeof fetch } = {}) {
     super(ctx, 'desks')
     this.fetcher = config.fetcher ?? fetch
+    this.handoffs = config.dataDir === undefined ? undefined : new DeskHandoffs(ctx, config.dataDir)
     this.activations = new PluginActivations(ctx)
     ctx.effect(() => () => this.activations.dispose())
     const discard = () => this.activations.discardChanged()
