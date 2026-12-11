@@ -111,6 +111,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       view: id => call('kernelExecution.view', id),
       start: (id, taskId, revision) => call('kernelExecution.start', id, taskId, revision),
       follow: (id, runId, replay) => call('kernelExecution.follow', id, runId, replay),
+      previewCloudTransfer: id => call('kernelExecution.previewCloudTransfer', id),
+      confirmCloudTransferPreview: (id, revision) => call('kernelExecution.confirmCloudTransferPreview', id, revision),
     },
     projects: {
       exportAudit: id => call('projects.exportAudit', id),

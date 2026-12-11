@@ -17,3 +17,17 @@ Run Kernel on HTTPS loopback with TLS 1.3, using a certificate for its loopback 
 Restart Runtime to load the binding. Admission sends references to the existing Kernel task and configuration. Runtime stores the admission key before sending the request and reuses it when a receipt is pending. A rejected admission requires checking the current task revision in Kernel. Automatic reconnection uses the last durable cursor. When Kernel rejects that cursor, **Replay Kernel history** requests a fresh replay using the current configured authority and session.
 
 To verify against a synthetic Kernel, build the committed Kernel checkout in a separate directory and run `PERKOS_TEST_KERNEL_MODULE=/path/to/kernel/dist/index.js npm test -- tests/kernel-execution.test.ts`.
+
+## Preview a Cloud transfer locally
+
+To enable the preview, add a `cloudTransferPreview` object to the binding and restart Runtime:
+
+| Field | Value |
+|---|---|
+| `account` | The operator's PerkOS `chain` and `wallet`. |
+| `scope` | The intended Cloud `organizationId` and `projectId`. |
+| `authority` | The intended Cloud `authorityId` and positive `authorityEpoch`. |
+
+In **Workspace → Kernel execution**, open **Preview Cloud transfer** while signed in to the configured account. The project must originate here and its effective knowledge scope must be Open. The preview shows the account, project, source and destination identifiers, intended authority, and a stable intent key. The proposed metadata is limited to the intent and those source, destination and authority identifiers.
+
+**Confirm preview** verifies the displayed revision against the current account, privacy and binding before and after local confirmation. This pilot runs entirely on this computer. A confirmed preview is temporary and grants no Cloud permissions.

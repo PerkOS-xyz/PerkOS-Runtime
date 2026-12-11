@@ -1,3 +1,21 @@
+import type { WalletChain } from './contract'
+
+export interface KernelProjectTarget {
+  scope: { organizationId: string; projectId: string }
+  authority: { authorityId: string; authorityEpoch: number }
+}
+
+export interface KernelCloudTransferPreview {
+  account: { chain: WalletChain; wallet: string }
+  projectName: string
+  metadata: KernelProjectTarget & {
+    intent: 'transfer-project'
+    source: { organizationId: string; projectId: string }
+  }
+  key: string
+  revision: string
+}
+
 /** The desktop receives only the identifiers needed to follow a Kernel execution. */
 export interface KernelRunView {
   runId: string
@@ -15,6 +33,7 @@ export interface KernelAdmissionView {
 
 export interface KernelExecutionView {
   available: boolean
+  cloudTransferPreview?: true
   runs: KernelRunView[]
   admissions: KernelAdmissionView[]
 }

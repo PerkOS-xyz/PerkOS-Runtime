@@ -2577,6 +2577,8 @@ export interface PerkosApi {
     view(projectId: string): Promise<import('./kernel-execution').KernelExecutionView>
     start(projectId: string, taskId: string, taskRevision: number): Promise<import('./kernel-execution').KernelAdmissionView>
     follow(projectId: string, runId: string, replay?: boolean): Promise<void>
+    previewCloudTransfer(projectId: string): Promise<import('./kernel-execution').KernelCloudTransferPreview>
+    confirmCloudTransferPreview(projectId: string, revision: string): Promise<boolean>
   }
   projects: {
     exportAudit(id: string): Promise<boolean>

@@ -319,7 +319,10 @@ it('limits linking Review evidence through IPC to registered desktop main frames
 
 it('limits Kernel execution commands to registered desktop main frames', async () => {
   const { second } = setup(true)
-  const calls = { view: ['project'], start: ['project', 'task', 1], follow: ['project', 'run'] }
+  const calls = {
+    view: ['project'], start: ['project', 'task', 1], follow: ['project', 'run'],
+    previewCloudTransfer: ['project'], confirmCloudTransferPreview: ['project', 'revision'],
+  }
   for (const [method, args] of Object.entries(calls)) {
     const call = handlers.get('perkos:kernelExecution.' + method)!
     await expect(call(makeWindow().event, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
