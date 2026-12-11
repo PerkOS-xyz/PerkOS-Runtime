@@ -166,6 +166,7 @@ if (!process.argv.includes('./${ownFile}') && !fs.existsSync(marker)) {
 import { createRequire } from 'node:module';
 const require = createRequire(import.meta.url);
 const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
 const args = process.argv.slice(2);
 if (args.pop() !== '--include') process.exit(8);
 fs.appendFileSync(${JSON.stringify(calls)}, JSON.stringify(args) + '\\n');
@@ -180,7 +181,16 @@ if (${rateLimited} && (${limitedDuringPrep} ? route.endsWith('/files?per_page=10
 let value;
 const reported = fs.existsSync(${JSON.stringify(merged)}) && (!${lostResponse} || fs.existsSync(${JSON.stringify(mergeVisible)}));
 if (args.length === 8 && JSON.stringify(args) === JSON.stringify(['api','--method','PUT','repos/a/b/pulls/1/merge','-f','merge_method=merge','-f','sha=' + head])) {
-  fs.writeFileSync(${JSON.stringify(merged)}, head); value = {merged:true};
+  const git = (...command) => execFileSync('git', ['--git-dir', ${JSON.stringify(origin)}, ...command], {encoding:'utf8'}).trim();
+  if (${byReviewer}) {
+    const previous = git('rev-parse', 'refs/heads/main');
+    const tree = git('merge-tree', '--write-tree', previous, head);
+    const commit = git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit-tree', tree, '-p', previous, '-p', head, '-m', 'Reviewed merge');
+    git('update-ref', 'refs/heads/main', commit, previous);
+    fs.writeFileSync(${JSON.stringify(mergeCommit)}, commit);
+    value = {merged:true,sha:commit};
+  } else value = {merged:true};
+  fs.writeFileSync(${JSON.stringify(merged)}, head);
 } else if (args.length === 2 && args[0] === 'api') {
   if (route === 'repos/a/b') value = {default_branch:'main'};
   else if (route === 'repos/a/b/pulls/1') value = {number:1, title:'Add feature', body:'Adds a feature.', state:reported ? 'closed' : 'open', merged:reported, merge_commit_sha:fs.existsSync(${JSON.stringify(mergeCommit)}) ? fs.readFileSync(${JSON.stringify(mergeCommit)}, 'utf8') : undefined, mergeable:true, additions:1, deletions:0, head:{sha:head,ref:'task',repo:{full_name:'a/b'}},base:{ref:'main',repo:{full_name:'a/b'}}};

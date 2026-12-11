@@ -401,7 +401,7 @@ function personApprovalField(entity: string, field: string, json: string): boole
 const FIELD_WRITERS = {
   taskOwner: new Set([
     'attempt', 'blockedProof', 'branch', 'changeSummary', 'commandAttempt', 'diffBase', 'diffStart', 'editedAt',
-    'editedFiles', 'error', 'mergeChecks', 'observedRuntime', 'pr', 'proof', 'pushRepo', 'repairReviewOwners',
+    'editedFiles', 'error', 'mergeChecks', 'observedRuntime', 'ownerMergeSubmission', 'pr', 'proof', 'pushRepo', 'repairReviewOwners',
     'result', 'supportDeliveries', 'folderDeliveries', 'folderCriterionEvidence', 'reviewCriterionEvidence', 'reviewComments', 'worktree', TASK_LEASE,
   ]),
   reviewOwner: new Set(['taskId', 'nodeId', 'parts', 'expiredAt']),

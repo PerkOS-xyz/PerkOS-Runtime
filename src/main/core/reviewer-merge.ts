@@ -611,7 +611,7 @@ export class MergeSubmissionUnconfirmed extends Error {
 }
 
 export interface MergeOptions {
-  submitPullRequestMerge?: (baseRef: string, send: () => Promise<PullRequestMergeResult>, train?: NonNullable<MergeSubmission['train']>) => Promise<PullRequestMergeResult>
+  submitPullRequestMerge?: (baseRef: string, send: () => Promise<PullRequestMergeResult>, train: MergeSubmission['train'], base: string) => Promise<PullRequestMergeResult>
   peerChecks?: (input: MergeCheckInput, turn: MergeTurn | undefined, ready?: () => void) => Promise<PeerMergeAnswer | false>
   /** Check with a linked worker, or use the builder, before taking the project merge turn. */
   reviewerChecks?: 'builder' | ((input: MergeCheckInput) => Promise<PeerMergeAnswer | 'builder' | 'unavailable'>)
@@ -1925,10 +1925,11 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
       let mergeCommit: string | undefined
       const trainHeads = testedHeads
       const train = options.train
-      if (trainHeads && train) {
-        if (options.submitPullRequestMerge && (currentPr.number !== pr.number || currentPr.head.ref !== task.branch
+      if (options.submitPullRequestMerge && (!acceptedHead || trainHeads && train)
+        && (currentPr.number !== pr.number || currentPr.head.ref !== task.branch
           || currentPr.head.repo?.full_name?.toLowerCase() !== repo.toLowerCase()
           || currentPr.base.repo?.full_name?.toLowerCase() !== repo.toLowerCase())) wait('pull request identity changed')
+      if (trainHeads && train) {
         // A guarded branch update still needs a pull request that GitHub considers ready to merge.
         if (currentPr.mergeable === null || currentPr.mergeable_state === 'unknown') wait('GitHub is still checking whether the pull request can merge')
         if (repository.allow_merge_commit === false || currentPr.mergeable_state !== 'clean') {
@@ -1953,7 +1954,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
             const evidence = { repository: repo.toLowerCase(), base, commit: next.commit, tree,
               groupBase: reusedTrainProof?.base ?? base, groupHeads: reusedTrainProof?.heads ?? checkedGroupHeads ?? trainHeads,
               groupTree: groupTree ?? tree }
-            const result = await (options.submitPullRequestMerge?.(baseName, send, evidence) ?? send())
+            const result = await (options.submitPullRequestMerge?.(baseName, send, evidence, base) ?? send())
             if (!result.merged) throw new Error('The guarded update was refused.')
           })
         } catch (error) {
@@ -1974,7 +1975,7 @@ async function mergeOnce(folder: string, project: Project, task: Task, review: T
           try {
             const send = async (): Promise<PullRequestMergeResult> => JSON.parse(await measureMergePhase(options.checkTurn, 'github-merge', candidate, () =>
               github(['api', '--method', 'PUT', 'repos/' + repo + '/pulls/' + pr.number + '/merge', '-f', 'merge_method=merge', '-f', 'sha=' + head])))
-            const result = await (options.submitPullRequestMerge?.(baseName, send) ?? send())
+            const result = await (options.submitPullRequestMerge?.(baseName, send, undefined, base) ?? send())
             if (result.merged === true) mergeCommit = typeof result.sha === 'string' && /^[a-f0-9]{40,64}$/.test(result.sha) ? result.sha : undefined
             else if (typeof result.message === 'string' && isMergeBaseMoved(result.message)) declined = result.message
             else wait('GitHub refused the merge')
