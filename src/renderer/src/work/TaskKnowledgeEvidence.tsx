@@ -1,8 +1,14 @@
 import { useEffect, useState } from 'react'
-import type { KnowledgeEvidence } from '../../../shared/knowledge-evidence'
+import type { KnowledgeEvidence, KnowledgeEvidenceSource } from '../../../shared/knowledge-evidence'
 
 const SOURCE_TYPE = { match: 'Search match', excerpt: 'Excerpt', rule: 'Project rule' } as const
 const SOURCE_STATE = { available: 'Current', changed: 'Changed since this attempt', restricted: 'Restricted source', unavailable: 'Source unavailable' } as const
+
+function Sources({ sources }: { sources: KnowledgeEvidenceSource[] }) {
+  return <ul>{sources.map(({ title, state, kind }, index) => <li key={index}>
+    {title === undefined ? SOURCE_STATE[state] : <>{title} · {SOURCE_TYPE[kind]} · {SOURCE_STATE[state]}</>}
+  </li>)}</ul>
+}
 
 export function TaskKnowledgeEvidence({ projectId, taskId }: { projectId: string; taskId: string }) {
   const [open, setOpen] = useState(false)
@@ -37,10 +43,14 @@ export function TaskKnowledgeEvidence({ projectId, taskId }: { projectId: string
         : result === undefined ? <p role="status">Checking sources…</p>
           : result === null ? <p>No source receipt for this attempt on this computer.</p>
             : <>
-              <p>Sources included in attempt {result.attempt}</p>
-              <ul>{result.sources.map(({ title, state, kind }, index) => <li key={index}>
-                {title === undefined ? SOURCE_STATE[state] : <>{title} · {SOURCE_TYPE[kind]} · {SOURCE_STATE[state]}</>}
-              </li>)}</ul>
+              {result.sources.length > 0 ? <>
+                <h4>Attempt {result.attempt}</h4>
+                <Sources sources={result.sources} />
+              </> : <p>No source receipt for this attempt on this computer.</p>}
+              {result.previous?.map(({ runId, attempt, sources }) => <div key={runId}>
+                <h4>{attempt === undefined ? 'Earlier recorded run' : `Attempt ${attempt} · earlier run`}</h4>
+                <Sources sources={sources} />
+              </div>)}
             </>}
     </>}
   </details>
