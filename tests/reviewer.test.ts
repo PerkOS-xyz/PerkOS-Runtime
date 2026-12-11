@@ -3869,6 +3869,7 @@ it('journals one run per build, review, chat and coordinator turn and links usag
   ctx.work.start(t.id)
   await expect.poll(() => ctx.projects.task(t.id)?.status).toBe('Review')
   const reader = reviewer(ctx, 'Reviewer', 'claude-code')
+  ctx.bots.update(reader.id, { instructions: 'Review cautiously.' })
   const review = pending(ctx, t, { nodeId: ctx.nodes.self().id, agentId: reader.id })
   await ctx.work.reviewTasks()
   const { turnId } = ctx.chats.send(author.id, 'Say hello')
@@ -3882,6 +3883,7 @@ it('journals one run per build, review, chat and coordinator turn and links usag
       agentId, attemptId: expect.any(String), runId: expect.any(String),
       data: expect.objectContaining({
         runtime: expect.any(String), model: 'actual-model-20261118', modelSource: 'reported', cliVersion: '1.2.3', effort: 'high',
+        agentProfileVersion: kind === 'review' ? 2 : 1,
         firstOutputMs: expect.any(Number), durationMs: expect.any(Number), outcome: 'done', turns: 1,
         tokens: { input: 1200, output: 30, cached: 100 },
       }),

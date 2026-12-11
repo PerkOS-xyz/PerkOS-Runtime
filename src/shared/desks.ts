@@ -26,6 +26,14 @@ export const DESK_COLUMNS_FORMAT = 2
 export const DESK_TIERS = ['public', 'account', 'member'] as const
 export type DeskTier = typeof DESK_TIERS[number]
 
+export interface DeskUpdatePreview {
+  name: string
+  from: number
+  to: number
+  description: string
+  changes: Array<'Desk name' | 'Description' | 'Home cards' | 'Sparky greeting and groups'>
+}
+
 /** What a written answer may fill. */
 export const TEXT_TARGETS = ['project.name', 'project.goal'] as const
 export type TextTarget = typeof TEXT_TARGETS[number]
@@ -145,6 +153,17 @@ export type DeskCard = Pick<Desk, 'id' | 'version' | 'tier' | 'name' | 'descript
 export interface DeskPickerCatalogue {
   desks: DeskCard[]
   offlineSince?: number
+}
+
+export interface DeskActivationSummary {
+  deskId: string
+  version: number
+  /** Desks with a complete first-task receipt. Denominator for activation. */
+  created: number
+  /** The first task was accepted after a build delivered work. Denominator for repetition. */
+  activated: number
+  /** A later, distinct task created by a person was also accepted. */
+  repeated: number
 }
 
 /** The version and descriptor a project was created with. */
@@ -514,6 +533,33 @@ export interface ProjectSeat {
   agentName: string
   /** The computer the agent lives on. */
   nodeId: string
+}
+
+export interface DeskProfileOption {
+  id: string
+  name: string
+  version?: number
+}
+
+export interface DeskProfileSeat {
+  id: string
+  name: string
+  profiles: DeskProfileOption[]
+}
+
+export interface DeskProfilePreview {
+  revision: string
+  seat: ProjectSeat
+  profile: DeskProfileOption
+  runtime: string
+  model?: string
+  dailyTokens?: number
+  access: import('./contract').AccessMode
+  reviewSeat: boolean
+  workspaceConfigured: boolean
+  sanitizeKnowledge: boolean
+  allowedCommands: number
+  integrations: string[]
 }
 
 const POWER_CHECKS: { [K in PowerTarget]: (value: unknown, desk: Desk) => PowerAnswers[K] | undefined } = {
