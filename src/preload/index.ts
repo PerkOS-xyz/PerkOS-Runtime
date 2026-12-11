@@ -40,6 +40,7 @@ contextBridge.exposeInMainWorld('runtimeInference', {
   requestLinkedDesk: (id, seat, node) => call('inference.requestLinkedDesk', id, seat, node),
   checkLinkedDesk: id => call('inference.checkLinkedDesk', id),
   releaseLinkedDesk: id => call('inference.releaseLinkedDesk', id),
+  startLinkedDeskTask: (projectId, taskId, selection) => call('inference.startLinkedDeskTask', projectId, taskId, selection),
 } satisfies LocalInferenceApi)
 
 contextBridge.exposeInMainWorld('runtimeThemeCatalogue', {

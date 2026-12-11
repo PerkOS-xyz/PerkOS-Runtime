@@ -9,9 +9,12 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { LOCAL_INFERENCE_RESERVATION, type NodeView } from '../src/shared/contract'
 import { readDesk } from '../src/shared/desks'
+import { canMoveBeforeBuild, readyToRoute } from '../src/shared/routing'
 import type { LinkedInferenceGrant } from '../src/shared/linked-inference'
 import support from '../docs/desks/support-triage.json'
 import { sharedData } from './shared-data'
+
+const approvedIdentity = 'fixture-approved-thumbprint'
 
 async function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-linked-inference-client-'))
@@ -31,6 +34,7 @@ async function fixture() {
     linkedAt: 1, fingerprint: 'test-fingerprint', queued: [],
   }
   vi.spyOn(ctx.nodes, 'list').mockReturnValue([provider, { ...provider, id: 'plain', encrypted: false }])
+  const identity = vi.spyOn(ctx.nodes, 'linkedInferenceIdentity').mockImplementation(id => id === provider.id ? approvedIdentity : undefined)
   const grant = { id: 'reservation-id', model: 'provider-model', expiresAt: Date.now() + 60_000, requestsLeft: 8 }
   const open = vi.spyOn(ctx.nodes, 'requestLinkedInference').mockResolvedValue(grant)
   const models = vi.spyOn(ctx.nodes, 'linkedInferenceModels').mockResolvedValue({
@@ -39,7 +43,7 @@ async function fixture() {
   })
   const release = vi.spyOn(ctx.nodes, 'releaseLinkedInference').mockResolvedValue(true)
   const client = new LinkedInferenceClient(ctx)
-  return { ctx, project, bot, provider, grant, open, models, release, client, dispose: async () => {
+  return { ctx, project, bot, provider, identity, grant, open, models, release, client, dispose: async () => {
     client.dispose()
     await ctx.fiber.dispose()
     rmSync(dir, { recursive: true, force: true })
@@ -58,14 +62,14 @@ it('requests the exact local Desk builder seat and exposes only the confirmed mo
     expect(open).not.toHaveBeenCalled()
     const view = await client.request(project.id, 'triage', provider.id)
     const binding = { projectId: project.id, seatId: 'triage', agentId: bot.id, revision: expect.stringMatching(/^[a-f0-9]{64}$/) }
-    expect(open).toHaveBeenCalledExactlyOnceWith(provider.id, binding)
-    expect(models).toHaveBeenCalledExactlyOnceWith(provider.id, grant.id, binding)
+    expect(open).toHaveBeenCalledExactlyOnceWith(provider.id, binding, approvedIdentity)
+    expect(models).toHaveBeenCalledExactlyOnceWith(provider.id, grant.id, binding, approvedIdentity)
     expect(view.reservation).toEqual({ seatId: 'triage', nodeId: provider.id, model: grant.model,
       expiresAt: grant.expiresAt, requestsLeft: 8, contextWindow: 32_768 })
     expect(JSON.stringify(view)).not.toContain(grant.id)
     await expect(client.check(project.id)).resolves.toEqual(view)
     await expect(client.release(project.id)).resolves.not.toHaveProperty('reservation')
-    expect(release).toHaveBeenCalledExactlyOnceWith(provider.id, grant.id, binding)
+    expect(release).toHaveBeenCalledExactlyOnceWith(provider.id, grant.id, binding, approvedIdentity)
   } finally { await dispose() }
 })
 
@@ -80,7 +84,7 @@ it('returns the approved capacity when the project changes before consent finish
     ctx.projects.setAccess(project.id, 'full')
     approve(grant)
     await expect(request).rejects.toThrow('seat changed')
-    expect(release).toHaveBeenCalledExactlyOnceWith(provider.id, grant.id, open.mock.calls[0]![1])
+    expect(release).toHaveBeenCalledExactlyOnceWith(provider.id, grant.id, open.mock.calls[0]![1], approvedIdentity)
     expect(models).not.toHaveBeenCalled()
     expect(client.view(project.id).enabled).toBe(false)
   } finally { await dispose() }
@@ -100,4 +104,78 @@ it('keeps an unconfirmed release visible and blocks another request until retry 
     await expect(client.release(project.id)).resolves.not.toHaveProperty('reservation')
     expect(release).toHaveBeenCalledTimes(3)
   } finally { await dispose() }
+})
+
+it('binds the reservation to one selected task and keeps Workspace checks from interrupting its build', async () => {
+  const { ctx, client, project, bot, provider, models, release, dispose } = await fixture()
+  try {
+    const first = ctx.projects.createTask({ projectId: project.id, name: 'Chosen work', prompt: 'Review the first draft.', agentId: bot.id })
+    const second = ctx.projects.createTask({ projectId: project.id, name: 'Different work', agentId: bot.id })
+    const unassigned = ctx.projects.createTask({ projectId: project.id, name: 'Needs a builder' })
+    const offered = await client.request(project.id, 'triage', provider.id)
+    expect(offered.tasks?.map(task => task.id).sort()).toEqual([first.id, second.id].sort())
+    const firstSelection = offered.tasks!.find(task => task.id === first.id)!.selection
+    const secondSelection = offered.tasks!.find(task => task.id === second.id)!.selection
+    expect(() => client.selectTask(unassigned, firstSelection)).toThrow('approving a linked inference reservation')
+    client.selectTask(first, firstSelection)
+    expect(() => client.selectTask(second, secondSelection)).toThrow('approving a linked inference reservation')
+    expect(client.canRun(first)).toBe(true)
+    expect(client.canRun(second)).toBe(false)
+    const armed = ctx.projects.record(first.id, { linkedInference: true })
+    expect(canMoveBeforeBuild(armed)).toBe(false)
+    expect(readyToRoute([armed, second]).map(task => task.id)).toEqual([second.id])
+    ctx.projects.recordBuild(first.id, { status: 'In progress', dispatchState: 'working' })
+    expect((await client.check(project.id)).reservation?.inUse).toBe(true)
+    expect(models).toHaveBeenCalledOnce()
+    expect(release).not.toHaveBeenCalled()
+    const revised = ctx.projects.updateTask(first.id, { prompt: 'A different request.' })
+    expect(client.canRun(revised)).toBe(false)
+    client.revalidate()
+    await expect.poll(() => client.view(project.id).reservation).toBeUndefined()
+    expect(release).toHaveBeenCalledOnce()
+  } finally { await dispose() }
+})
+
+it('refuses a preview of a replaced reservation or an earlier brief before the task is selected', async () => {
+  const { ctx, client, project, bot, provider, dispose } = await fixture()
+  try {
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'A task', prompt: 'Initial brief', agentId: bot.id })
+    const prior = (await client.request(project.id, 'triage', provider.id)).tasks![0]!.selection
+    await client.release(project.id)
+    const current = (await client.request(project.id, 'triage', provider.id)).tasks![0]!.selection
+    expect(() => client.selectTask(task, prior)).toThrow('approving a linked inference reservation')
+    const revised = ctx.projects.updateTask(task.id, { prompt: 'Revised brief' })
+    expect(() => client.selectTask(revised, current)).toThrow('approving a linked inference reservation')
+    expect(client.canRun(revised)).toBe(false)
+    client.selectTask(revised, client.view(project.id).tasks![0]!.selection)
+    expect(client.canRun(revised)).toBe(true)
+  } finally { await dispose() }
+})
+
+it('does not use the replacement key for a previously approved node id', async () => {
+  const { ctx, client, project, bot, provider, identity, grant, models, release, dispose } = await fixture()
+  try {
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Protected task', agentId: bot.id })
+    const selection = (await client.request(project.id, 'triage', provider.id)).tasks![0]!.selection
+    client.selectTask(task, selection)
+    identity.mockReturnValue('different-key')
+    const send = vi.spyOn(ctx.nodes, 'linkedInferenceChat')
+    await expect(client.openForTask(task, bot.id, new AbortController().signal)).rejects.toThrow('approving a linked inference reservation')
+    expect(send).not.toHaveBeenCalled()
+    expect(models).toHaveBeenCalledOnce()
+    client.revalidate()
+    await expect.poll(() => client.view(project.id).reservation).toBeUndefined()
+    expect(release).toHaveBeenCalledExactlyOnceWith(provider.id, grant.id, expect.anything(), approvedIdentity)
+  } finally { await dispose() }
+})
+
+it('finishes an in-flight release after the desktop disposes its services', async () => {
+  const { client, project, provider, release, dispose } = await fixture()
+  await client.request(project.id, 'triage', provider.id)
+  let finish!: (released: boolean) => void
+  release.mockReturnValueOnce(new Promise<boolean>(resolve => { finish = resolve }))
+  const pending = client.release(project.id)
+  await dispose()
+  finish(true)
+  await expect(pending).resolves.toEqual({ enabled: false, seats: [], providers: [] })
 })

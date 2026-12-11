@@ -6,6 +6,7 @@ export function LinkedInferenceProject({ projectId, disabled }: { projectId: str
   const [view, setView] = useState<LinkedInferenceDeskView>()
   const [seat, setSeat] = useState('')
   const [computer, setComputer] = useState('')
+  const [task, setTask] = useState<{ id: string; reservation: string; selection: string }>()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const mounted = useRef(false)
@@ -23,7 +24,8 @@ export function LinkedInferenceProject({ projectId, disabled }: { projectId: str
     }
     refresh()
     const dispose = window.perkos.onEvent(event => {
-      if (event.type === 'projects' || event.type === 'bots' || event.type === 'nodes') refresh()
+      if (event.type === 'projects' || event.type === 'bots' || event.type === 'nodes'
+        || ((event.type === 'tasks' || event.type === 'tasks/delta') && event.projectId === projectId)) refresh()
     })
     const timer = expiresAt === undefined ? undefined : setTimeout(refresh, Math.max(0, expiresAt - Date.now()))
     return () => {
@@ -36,6 +38,10 @@ export function LinkedInferenceProject({ projectId, disabled }: { projectId: str
 
   if (!api || !view || (!view.enabled && !view.reservation)) return null
   const ready = view.reservation
+  const tasks = view.tasks ?? []
+  const taskReservation = ready === undefined ? '' : JSON.stringify([ready.nodeId, ready.seatId, ready.model, ready.expiresAt])
+  const selectedTask = task?.reservation === taskReservation && tasks.some(option => option.id === task.id && option.selection === task.selection)
+    ? task : undefined
   const seatId = view.seats.some(option => option.id === seat) ? seat : view.seats[0]?.id ?? ''
   const nodeId = view.providers.some(option => option.id === computer) ? computer : view.providers[0]?.id ?? ''
   const run = async (action: () => Promise<LinkedInferenceDeskView>) => {
@@ -62,8 +68,29 @@ export function LinkedInferenceProject({ projectId, disabled }: { projectId: str
     {ready ? <>
       <p>{ready.model} · {ready.requestsLeft} requests left at last check · Ends at {new Date(ready.expiresAt).toLocaleTimeString()}</p>
       <p>{view.seats.find(option => option.id === ready.seatId)?.name} · {view.providers.find(option => option.id === ready.nodeId)?.name} · {ready.contextWindow.toLocaleString()} context tokens</p>
-      {ready.releasePending ? <p role="status">The provider has yet to confirm release.</p> :
-        <button type="button" className="ghost" disabled={busy} onClick={() => void run(() => api.checkLinkedDesk(projectId))}>Check reservation</button>}
+      {ready.releasePending ? <p role="status">The provider has yet to confirm release.</p> : <>
+        {typeof api.startLinkedDeskTask === 'function' && tasks.length > 0 && <>
+          <label className="field">Task to run with this reservation
+            <select value={selectedTask?.id ?? ''} disabled={disabled || busy} onChange={event => {
+              const option = tasks.find(candidate => candidate.id === event.target.value)
+              setTask(option === undefined ? undefined : { id: option.id, reservation: taskReservation, selection: option.selection })
+            }}>
+              <option value="">Choose a task</option>
+              {tasks.map(option => <option key={option.id} value={option.id}>
+                {option.code ? option.code + ' · ' : ''}{option.name}
+              </option>)}
+            </select>
+          </label>
+          <button type="button" className="ghost" disabled={disabled || busy || !selectedTask} onClick={() => void run(async () => {
+            if (selectedTask === undefined) return view
+            const updated = await api.startLinkedDeskTask(projectId, selectedTask.id, selectedTask.selection)
+            if (mounted.current) setTask(undefined)
+            return updated
+          })}>Start selected task</button>
+        </>}
+        {ready.inUse ? <p role="status">The selected build is using this reservation.</p> :
+          <button type="button" className="ghost" disabled={busy} onClick={() => void run(() => api.checkLinkedDesk(projectId))}>Check reservation</button>}
+      </>}
       <button type="button" className="ghost" disabled={busy} onClick={() => void run(() => api.releaseLinkedDesk(projectId))}>
         {ready.releasePending ? 'Retry release' : 'Release reservation'}
       </button>

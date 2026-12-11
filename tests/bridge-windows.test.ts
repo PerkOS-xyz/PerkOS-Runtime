@@ -63,7 +63,7 @@ function setup(registered: boolean, remote?: RemoteAccess, ctx = new Context()) 
     disconnect()
     await ctx.fiber.dispose()
   }
-  return { ctx, first, second }
+  return { ctx, first, second, disconnect }
 }
 
 afterEach(async () => {
@@ -558,6 +558,45 @@ it('asks for an exact linked inference reservation in a registered desktop', asy
   controller.abort()
   await expect(confirm(peer, binding, offer, controller.signal)).rejects.toThrow('aborted')
   expect(message).toHaveBeenCalledOnce()
+})
+
+it('starts a selected linked inference task only from a registered desktop main frame', async () => {
+  const ctx = new Context()
+  ctx.provide('work')
+  const detach = vi.fn()
+  const bindLinkedInference = vi.fn(() => detach)
+  const startWithLinkedInference = vi.fn(async () => undefined)
+  ctx.set('work', { bindLinkedInference, startWithLinkedInference } as unknown as Context['work'])
+  Object.assign(ctx, { projects: { project: () => undefined }, nodes: { list: () => [] } })
+  const { second, disconnect } = setup(true, undefined, ctx)
+  const start = handlers.get('perkos:inference.startLinkedDeskTask')!
+  expect(bindLinkedInference).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ view: expect.any(Function) }))
+  const selection = 'a'.repeat(64)
+  await expect(start(makeWindow().event, 'desk', 'task', selection)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(start({ ...second.event, senderFrame: {} }, 'desk', 'task', selection)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(start(second.event, '', 'task', selection)).rejects.toThrow('Choose a Desk.')
+  await expect(start(second.event, 'desk', { id: 'task' }, selection)).rejects.toThrow('Choose a task.')
+  for (const invalid of [undefined, 'a'.repeat(63), 'g'.repeat(64)]) {
+    await expect(start(second.event, 'desk', 'task', invalid)).rejects.toThrow('Select the task again for this reservation.')
+  }
+  expect(startWithLinkedInference).not.toHaveBeenCalled()
+  await expect(start(second.event, 'desk', 'task', selection)).resolves.toMatchObject({ enabled: false, seats: [], providers: [] })
+  expect(startWithLinkedInference).toHaveBeenCalledExactlyOnceWith('task', 'desk', selection)
+
+  for (const scope of ['view', 'coordinate'] as const) {
+    const api = createApi(ctx, { local: false, scope, pickFolder: async () => undefined, openExternal: async () => undefined })
+    expect(api.handlers['inference.startLinkedDeskTask']).toBeUndefined()
+    api.dispose()
+  }
+  disconnect()
+  cleanup = async () => { await ctx.fiber.dispose() }
+  expect(detach).toHaveBeenCalledOnce()
+})
+
+it('reports that linked task execution is unavailable when Work is absent', async () => {
+  const { second } = setup(true)
+  const start = handlers.get('perkos:inference.startLinkedDeskTask')!
+  await expect(start(second.event, 'desk', 'task', 'a'.repeat(64))).rejects.toThrow('Task execution is unavailable.')
 })
 
 it('previews and applies Desk updates only from a registered desktop main frame', async () => {

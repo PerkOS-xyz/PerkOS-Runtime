@@ -61,6 +61,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       reservationRoute: runtime.reservationRoute === undefined ? undefined : () => runtime.reservationRoute!(model) }
   }, inferenceReceipt, error => ctx.get('log')?.error('io.step', 'Could not save local inference usage', error, { expected: true }))
   const linkedInference = new LinkedInferenceClient(ctx)
+  const stopLinkedWork = ctx.get('work')?.bindLinkedInference?.(linkedInference)
   const stopLinkedProvider = remote?.configureLinkedInference(inference, async (peer, binding, offer, signal) => {
     signal.throwIfAborted()
     const owner = windows?.all().find(candidate => candidate.isFocused()) ?? windows?.all()[0] ?? window
@@ -82,7 +83,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const refreshLinkedInference = () => linkedInference.revalidate()
   const stopLinkedWatch = [
     ctx.on('projects/changed', refreshLinkedInference), ctx.on('bots/changed', refreshLinkedInference),
-    ctx.on('nodes/changed', refreshLinkedInference),
+    ctx.on('nodes/changed', refreshLinkedInference), ctx.on('board/changed', refreshLinkedInference),
   ]
   const linkedDeskId = (value: unknown): string => {
     if (typeof value !== 'string' || !value || value.length > 128) throw new Error('Choose a Desk.')
@@ -269,6 +270,15 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     },
     'inference.checkLinkedDesk': id => linkedInference.check(linkedDeskId(id)),
     'inference.releaseLinkedDesk': id => linkedInference.release(linkedDeskId(id)),
+    'inference.startLinkedDeskTask': async (id, taskId, selection) => {
+      const projectId = linkedDeskId(id)
+      if (typeof taskId !== 'string' || !taskId || taskId.length > 128) throw new Error('Choose a task.')
+      if (typeof selection !== 'string' || !/^[a-f0-9]{64}$/.test(selection)) throw new Error('Select the task again for this reservation.')
+      const work = ctx.get('work')
+      if (typeof work?.startWithLinkedInference !== 'function') throw new Error('Task execution is unavailable.')
+      await work.startWithLinkedInference(taskId, projectId, selection)
+      return linkedInference.view(projectId)
+    },
     'inference.test': protocol => {
       if (protocol !== 'chat' && protocol !== 'responses' && protocol !== 'messages') throw new Error('Choose a client API.')
       return inference.test(protocol)
@@ -344,6 +354,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     preview?.close()
     browsers.dispose()
     for (const stopWatch of stopLinkedWatch) stopWatch()
+    stopLinkedWork?.()
     linkedInference.dispose()
     stopLinkedProvider?.()
     inference.stop()

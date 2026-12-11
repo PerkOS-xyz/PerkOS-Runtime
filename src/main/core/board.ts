@@ -332,6 +332,7 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   })
   if (deletedParents.length > 0) optional.deletedParents = deletedParents
   if (fields.projectOnlyKnowledge === true) optional.projectOnlyKnowledge = true
+  if (fields.linkedInference === true) optional.linkedInference = true
   const planning = readTaskPlanning(fields.planning)
   if (planning !== undefined) optional.planning = planning
   const reviewApproval = readTaskReviewApproval(fields.reviewApproval)
