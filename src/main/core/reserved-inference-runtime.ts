@@ -5,6 +5,7 @@ import { Readable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import { LOCAL_INFERENCE_RESERVATION } from '../../shared/contract'
 import { inferenceInput } from '../inference-input'
+import { observeChatCompletion } from '../inference-tokens'
 import { field } from './json'
 import type { BotRuntime, EngineRoute } from './runtime'
 
@@ -14,6 +15,14 @@ interface Config {
   model: string
   credential: string
   signal?: AbortSignal
+  observeCompletion?: boolean
+}
+
+interface CompletionCounts {
+  stop: number
+  length: number
+  toolCalls: number
+  unknown: number
 }
 
 const host = '127.0.0.1'
@@ -73,7 +82,11 @@ function reject(response: ServerResponse, status: number, message: string): void
 }
 
 /** Use an operator-provisioned reservation without registering it as a general provider. */
-export async function openReservedInferenceRuntime(config: Config): Promise<{ runtime: BotRuntime; close(): void }> {
+export async function openReservedInferenceRuntime(config: Config): Promise<{
+  runtime: BotRuntime
+  completionCounts(): CompletionCounts | undefined
+  close(): void
+}> {
   const origin = loopback(config.origin)
   const { model, credential } = config
   if (!model.trim() || !keyPattern.test(credential)) throw new Error('Use the reservation’s model and current credential.')
@@ -83,6 +96,7 @@ export async function openReservedInferenceRuntime(config: Config): Promise<{ ru
   const contextWindow = await readWindow(origin, model, credential, lifetime)
   const relayKey = randomBytes(32).toString('base64url')
   const routeId = `reserved-inference-${randomUUID()}`
+  const totals: CompletionCounts | undefined = config.observeCompletion ? { stop: 0, length: 0, toolCalls: 0, unknown: 0 } : undefined
 
   const server = createServer({ requestTimeout: 15_000, headersTimeout: 10_000, maxHeaderSize: 8192 }, (request, response) => {
     const address = server.address()
@@ -122,8 +136,13 @@ export async function openReservedInferenceRuntime(config: Config): Promise<{ ru
         await upstream.body?.cancel()
         return reject(response, upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502, 'The reserved model did not accept the turn.')
       }
-      response.writeHead(upstream.status, { 'content-type': upstream.headers.get('content-type') ?? 'application/json', 'cache-control': 'no-store' })
-      await pipeline(Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]), response, { signal })
+      const contentType = upstream.headers.get('content-type') ?? 'application/json'
+      response.writeHead(upstream.status, { 'content-type': contentType, 'cache-control': 'no-store' })
+      const source = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0])
+      const observer = totals && observeChatCompletion(contentType)
+      if (observer?.stream) await pipeline(source, observer.stream, response, { signal })
+      else await pipeline(source, response, { signal })
+      if (totals !== undefined && observer !== undefined) totals[observer.result() ?? 'unknown']++
     } catch {
       const transportFailed = !lifetime.aborted && !disconnected.signal.aborted
       if (!response.destroyed && !response.headersSent) {
@@ -174,5 +193,6 @@ export async function openReservedInferenceRuntime(config: Config): Promise<{ ru
       return { ...route }
     },
   }
-  return { runtime, close }
+  // Give the host counts only, without retaining or exporting any response content.
+  return { runtime, close, completionCounts: () => totals && { ...totals } }
 }

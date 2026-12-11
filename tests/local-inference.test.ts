@@ -276,7 +276,7 @@ describe('desktop local inference API', () => {
     const lease = await server.api.reserve()
     const config = { origin: lease.origin, credential: lease.key, model }
     await expect(openReservedInferenceRuntime({ ...config, model: 'another-model' })).rejects.toThrow('confirmed limits')
-    const connection = await openReservedInferenceRuntime(config)
+    const connection = await openReservedInferenceRuntime({ ...config, observeCompletion: true })
     const ctx = new Context()
     const root = mkdtempSync(join(tmpdir(), 'perkos-reserved-engine-'))
     profiles.push(root)
@@ -303,6 +303,7 @@ describe('desktop local inference API', () => {
       ])
       expect(readFileSync(draft, 'utf8')).toBe('After\n')
       expect(envelopes).toHaveLength(3)
+      expect(connection.completionCounts()).toEqual({ stop: 1, length: 0, toolCalls: 2, unknown: 0 })
       const first = envelopes[0] as { max_tokens?: number; max_completion_tokens?: number }
       expect(first.max_tokens ?? first.max_completion_tokens).toBe(512)
       expect(first).toMatchObject({ model, tools: expect.arrayContaining([
@@ -332,6 +333,31 @@ describe('desktop local inference API', () => {
       connection.close()
       await ctx.fiber.dispose()
     }
+  })
+
+  it('records only allowed reasons for completed reserved replies while leaving their bytes intact', async () => {
+    const chunk = (reason: string) => JSON.stringify({ choices: [{ index: 0, finish_reason: reason, message: { content: 'private fixture' } }] })
+    const length = chunk('length')
+    const unknown = chunk('private reason')
+    const unfinished = 'data: ' + chunk('tool_calls') + '\n\n'
+    const replies = [
+      { mime: 'application/json; charset=utf-8', text: length },
+      { mime: 'application/json', text: unknown },
+      { mime: 'text/event-stream', text: unfinished },
+    ]
+    let sent = 0
+    const server = await fixture(false, () => replies[sent++], undefined, true, 1)
+    const lease = await server.api.reserve()
+    const connection = await openReservedInferenceRuntime({ origin: lease.origin, credential: lease.key, model, observeCompletion: true })
+    try {
+      const route = await connection.runtime.route!(model)
+      const headers = { authorization: 'Bearer ' + route.apiKey, 'content-type': 'application/json' }
+      for (const reply of replies) {
+        const response = await fetch(route.baseURL + '/chat/completions', { method: 'POST', headers, body: JSON.stringify(body) })
+        expect(await response.text()).toBe(reply.text)
+      }
+      expect(connection.completionCounts()).toEqual({ stop: 0, length: 1, toolCalls: 0, unknown: 2 })
+    } finally { connection.close() }
   })
 
   it.each(['host', 'owner'] as const)('closes inference and its relay after %s cancellation', async who => {
