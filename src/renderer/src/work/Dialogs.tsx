@@ -10,17 +10,20 @@ import { useMergeTurnClock } from './MergeApproval'
 import { ManualMerge } from './ManualMerge'
 import { diffRowLines } from '../../../shared/diff-lines'
 import { TaskFiles, type FileJump } from './TaskFiles'
-import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useState } from 'react'
+import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
-import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
+import type { Project, Task, TaskDiff, TaskConflict, TaskDraft, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
-import { reviewDeliveryLabel, reviewDeliveryRevision, editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
+import { folderDeliveryApprovalRevision, reviewDeliveryLabel, reviewDeliveryRevision, editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
 import { BLOCKED_PROOF_NOTICE, isMergeTurnWaiting, MERGE_RUNNING, MERGE_TURN_WAITING, repairsToday } from '../../../shared/review-exits'
 import { CLOSED_WITHOUT_MERGE, resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
 import { CodeView } from './CodeView'
+import { FolderDeliveryCopy } from './FolderDeliveryCopy'
+import { FolderCriterionEvidence } from './FolderCriterionEvidence'
+import { reviewCriteria, reviewFeedbackLabel, type ReviewFeedbackAnchor } from '../../../shared/review-feedback'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { useOnDevice } from '../remote/device'
 
@@ -397,9 +400,16 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [terminal, setTerminal] = useState(initiallyShowTerminal)
   const reviewedParts = task?.reviews?.findLast(review => review.parts !== undefined)?.parts
   const here = crews.find(crew => crew.local)
-  const [note, setNote] = useState<{ text: string; revision: string; label?: string }>()
-  const openReviewNote = (delivery: Task) =>
-    setNote({ text: '', revision: reviewDeliveryRevision(delivery), label: reviewDeliveryLabel(delivery) })
+  const [note, setNote] = useState<{
+    text: string; revision: string; label?: string; anchor?: ReviewFeedbackAnchor; criteria: ReturnType<typeof reviewCriteria>
+  }>()
+  const openReviewNote = (delivery: Task, anchor?: ReviewFeedbackAnchor) => {
+    const revision = reviewDeliveryRevision(delivery)
+    setNote(previous => ({
+      text: previous?.revision === revision ? previous.text : '', revision, label: reviewDeliveryLabel(delivery),
+      criteria: reviewCriteria(delivery.acceptance), anchor,
+    }))
+  }
   const [agentNote, setAgentNote] = useState('')
   const [name, setName] = useState(task?.name ?? '')
   const [prompt, setPrompt] = useState(task?.prompt ?? '')
@@ -478,12 +488,18 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     const text = typeof value === 'string' ? value : JSON.stringify(value)
     return text.length > 140 ? `${text.slice(0, 140)}…` : text
   }
+  const creationRequest = useRef<string | undefined>(undefined)
+  const create = (draft: TaskDraft): Promise<Task> => {
+    // getRandomValues is available even when the paired web client uses plain HTTP.
+    creationRequest.current ??= Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('')
+    return window.perkos.tasks.create(draft, creationRequest.current)
+  }
   const save = (): void => {
     setError(undefined)
     const resolved = locked ? [] : commitParents()
     if (resolved === undefined) return
     const patch = locked ? { priority } : { ...fields, parents: resolved, ...outsideWaitPatch }
-    const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...fields, parents: resolved }) : window.perkos.tasks.update(task.id, patch)
+    const saving = task === undefined ? create({ projectId, ...fields, parents: resolved }) : window.perkos.tasks.update(task.id, patch)
     saving.then(onClose, (failure: unknown) => setError(reason(failure)))
   }
   /** Save what the dialog shows, then hand the task to its agent. */
@@ -493,7 +509,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     if (resolved === undefined) return
     const blocked = (waitingFor([{ id: '', name, status: column, parents: resolved, deletedParents: task?.deletedParents, outsideWaits }, ...tasks]).get('') ?? []).length > 0
     const startFields = { ...fields, parents: resolved, ...outsideWaitPatch, status: blocked ? 'Backlog' as const : column }
-    const saving = task === undefined ? window.perkos.tasks.create({ projectId, ...startFields }) : window.perkos.tasks.update(task.id, startFields)
+    const saving = task === undefined ? create({ projectId, ...startFields }) : window.perkos.tasks.update(task.id, startFields)
     saving.then(saved => blocked ? undefined : window.perkos.tasks.start(saved.id)).then(onClose, (failure: unknown) => setError(reason(failure)))
   }
   const act = (action: Promise<unknown>): void => {
@@ -531,6 +547,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
   const supportDelivery = task?.supportDeliveries?.at(-1)
+  const folderApproval = folderDeliveryApprovalRevision(task)
   const mergeReuse = task?.mergeRequest?.mergeCheckReuse || task?.mergeCheckReuse
   const freshChecks = async () => {
     if (!task) return
@@ -605,6 +622,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               <h3 id="task-actions-label">Actions</h3>
               {summary?.checks !== undefined && <p className="task-summary-checks">{summary.checks}</p>}
               {task?.observedRuntime?.effort && <p className="task-summary-line">Build reasoning effort: {task.observedRuntime.effort}</p>}
+              {task?.attempt?.agentProfileVersion !== undefined && <p className="task-summary-line">Build agent profile v{task.attempt.agentProfileVersion}</p>}
               {summary?.missingCaptures !== undefined && <p className="task-summary-checks">{summary.missingCaptures}</p>}
               {canApprove && note === undefined && shipping && <p className="task-dialog-shipping">Committing, pushing and opening the pull request…</p>}
               {merging !== undefined && note === undefined && (manualHandoff && task !== undefined
@@ -614,10 +632,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {canApprove && note === undefined && (
                 <button type="button" className="primary" disabled={shipping} onClick={() => {
                   if (columns || task!.worktree !== undefined) setShipping(true)
-                  const approval = supportDelivery === undefined ? window.perkos.tasks.approve(task!.id)
-                    : window.perkos.tasks.approve(task!.id, supportDelivery.revision)
+                  const approval = folderApproval !== undefined ? window.perkos.tasks.approveFolderDelivery(task!.id, folderApproval)
+                    : window.perkos.tasks.approve(task!.id, supportDelivery?.revision)
                   act(approval.finally(() => setShipping(false)))
-                }}>{supportDelivery ? 'Accept delivery' : task!.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
+                }}>{supportDelivery || folderApproval !== undefined ? 'Accept delivery' : task!.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
               )}
               {merging !== undefined && needsGitHubMerge && note === undefined && (
                 <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>
@@ -758,8 +776,13 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                       {delivery.files.map(file => <li key={file.path}>
                         <span>{file.path} · {file.size.toLocaleString()} bytes</span><br />
                         <small>SHA-256 <code>{file.sha256}</code></small>
+                        {file.stored && <FolderDeliveryCopy taskId={task.id} runId={delivery.runId} file={file}
+                          onRequestChanges={inReview && !shipping && task.attempt?.runId === delivery.runId ? () => openReviewNote(task, {
+                            kind: 'file', runId: delivery.runId, attempt: delivery.attempt, path: file.path, sha256: file.sha256,
+                          }) : undefined} />}
                       </li>)}
                     </ul>}
+                    <FolderCriterionEvidence task={task} delivery={delivery} editable={inReview && !onDevice && !shipping} />
                     {delivery.omitted > 0 && <p className="field-hint">{delivery.omitted} {delivery.omitted === 1 ? 'file could' : 'files could'} not be recorded.</p>}
                   </details>)}
                 </div>
@@ -771,6 +794,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   {latestPersonNote !== undefined && (
                     <div className="work-box">
                       <div className="work-head">Latest person note</div>
+                      {latestPersonNote.reviewAnchor && <p className="field-hint">{reviewFeedbackLabel(latestPersonNote.reviewAnchor)}</p>}
                       <pre className="work-text">{latestPersonNote.text}</pre>
                     </div>
                   )}
@@ -819,10 +843,23 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 <div className="field review-note">
                   <label htmlFor="review-note">What should change?</label>
                   {note.label !== undefined && <p className="hint">{note.label}</p>}
+                  {note.anchor?.kind === 'file' ? <p className="hint">{reviewFeedbackLabel(note.anchor)}</p> : note.criteria.length > 0 && (
+                    <label>
+                      Apply feedback to
+                      <select value={note.anchor?.line ?? ''} onChange={event => setNote({
+                        ...note, anchor: note.criteria.find(criterion => criterion.line === Number(event.target.value)),
+                      })}>
+                        <option value="">Entire delivery</option>
+                        {note.criteria.map(criterion => <option key={criterion.line} value={criterion.line}>{criterion.text}</option>)}
+                      </select>
+                    </label>
+                  )}
                   <textarea id="review-note" autoFocus value={note.text} placeholder="Add prices, and make the descriptions shorter." onChange={event => setNote({ ...note, text: event.target.value })} />
                   <div className="review-actions">
                     <button type="button" className="ghost" onClick={() => setNote(undefined)}>Cancel</button>
-                    <button type="button" className="primary" disabled={note.text.trim() === '' || workflowBusy} onClick={() => void workflowAction(() => window.perkos.tasks.sendBackReview(task.id, note.text, note.revision))}>Send back to {agentName ?? 'the agent'}</button>
+                    <button type="button" className="primary" disabled={note.text.trim() === '' || workflowBusy} onClick={() => void workflowAction(() => note.anchor === undefined
+                      ? window.perkos.tasks.sendBackReview(task.id, note.text, note.revision)
+                      : window.perkos.tasks.sendBackReviewAnchor(task.id, note.text, note.revision, note.anchor))}>Send back to {agentName ?? 'the agent'}</button>
                   </div>
                 </div>
               )}

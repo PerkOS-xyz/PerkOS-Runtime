@@ -5,6 +5,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { TaskDialog } from '../src/renderer/src/work/Dialogs'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { reviewDeliveryRevision } from '../src/shared/review'
+import { criterionEvidenceRevision } from '../src/shared/review-feedback'
 
 let root
 afterEach(() => { act(() => root?.unmount()); vi.unstubAllGlobals() })
@@ -39,7 +40,7 @@ it.each(['In progress', 'Done'])('saves a new task with a %s wait and starts onl
   const button = [...node.querySelectorAll('button')].find(each => each.textContent === label)
   expect(button).toBeDefined()
   await act(async () => button.click())
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({ name: 'After', status: 'Backlog', parents: ['parent'] }))
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ name: 'After', status: 'Backlog', parents: ['parent'] }), expect.any(String))
   expect(start).toHaveBeenCalledTimes(status === 'Done' ? 1 : 0)
 })
 
@@ -56,6 +57,20 @@ async function mount(task, tasks = board, crews = []) {
   await act(async () => root.render(<TaskDialog task={task} tasks={tasks} projectId="project" crews={crews} onClose={onClose} />))
   return { node, create, update, onClose }
 }
+
+it('reuses the request ID when a task creation response is lost', async () => {
+  const { node, create, onClose } = await mount()
+  create.mockRejectedValueOnce(new Error('Connection lost'))
+  await type(node, '#task-name', 'Retryable task')
+  await submit(node)
+  expect(node.textContent).toContain('Connection lost')
+  expect(onClose).not.toHaveBeenCalled()
+  await submit(node)
+  expect(create).toHaveBeenCalledTimes(2)
+  expect(create.mock.calls[0]).toEqual(create.mock.calls[1])
+  expect(create.mock.calls[1][1]).toMatch(/^[a-f0-9]{32}$/)
+  expect(onClose).toHaveBeenCalledOnce()
+})
 
 it('keeps the delivery selected when the send-back note opened', async () => {
   const first = { ...board[0], status: 'Review', result: 'First delivery', ownerNode: 'studio',
@@ -284,7 +299,7 @@ it.each([
   await type(node, '#task-parents', text)
   expect(node.querySelectorAll('.parent-chip')).toHaveLength(0)
   await submit(node)
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({ parents: ids }))
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ parents: ids }), expect.any(String))
 })
 it('typing TASK-41 creates no partial chips; Enter resolves only the complete number', async () => {
   const { node, create } = await mount()
@@ -376,6 +391,109 @@ it('shows the declared file metadata under its hand-in attempt', async () => {
   expect(latest.textContent).toContain('1 file could not be recorded.')
   expect(earlier.querySelector('summary').textContent).toContain('Attempt 1')
   expect(earlier.querySelector('code').textContent).toBe(previous)
+})
+
+it('opens a saved file from the selected attempt while older hash-only records stay visible', async () => {
+  const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:delivery')
+  const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  const folderDeliveryFile = vi.fn(async () => btoa('Exact hand-in'))
+  const { node } = await mount({ ...reviewTask, folderDeliveries: [
+    { runId: 'old', attempt: 1, omitted: 0, files: [{ path: 'report.md', size: 14, sha256: '1'.repeat(64) }] },
+    { runId: 'saved', attempt: 2, omitted: 0, copiedOn: 'studio', files: [{ path: 'report.md', size: 13, sha256: '2'.repeat(64), stored: true }] },
+  ] })
+  window.perkos.tasks.folderDeliveryFile = folderDeliveryFile
+  try {
+    const [latest, earlier] = node.querySelectorAll('details.delivery-files')
+    expect(earlier.querySelector('button')).toBeNull()
+    await act(async () => latest.querySelector('button').click())
+    expect(folderDeliveryFile).toHaveBeenCalledExactlyOnceWith(reviewTask.id, 'saved', 'report.md')
+    expect(latest.querySelector('pre').textContent).toBe('Exact hand-in')
+    expect(latest.querySelector('a').download).toBe('report.md')
+    await act(async () => latest.querySelector('button').click())
+    expect(revokeUrl).toHaveBeenCalledWith('blob:delivery')
+  } finally {
+    createUrl.mockRestore()
+    revokeUrl.mockRestore()
+  }
+})
+
+it('binds a send-back to the selected criterion from the displayed delivery', async () => {
+  const current = { ...reviewTask, acceptance: 'Show the menu\n\nInclude tax', attempt: { runId: 'saved', runNumber: 2 } }
+  const { node } = await mount(current)
+  window.perkos.tasks.sendBackReviewAnchor = vi.fn(async () => {})
+  const button = text => [...node.querySelectorAll('button')].find(each => each.textContent === text)
+  await act(async () => button('Send back').click())
+  const choice = node.querySelector('.review-note select')
+  const note = node.querySelector('#review-note')
+  await act(async () => {
+    choice.value = '3'
+    choice.dispatchEvent(new Event('change', { bubbles: true }))
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'Please fix this.')
+    note.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => button('Send back to the agent').click())
+  expect(window.perkos.tasks.sendBackReviewAnchor).toHaveBeenCalledExactlyOnceWith(current.id, 'Please fix this.', reviewDeliveryRevision(current),
+    { kind: 'criterion', line: 3, text: 'Include tax' })
+})
+
+it('targets a saved file only from its current attempt', async () => {
+  const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:delivery')
+  const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  const current = { ...reviewTask, attempt: { runId: 'current', runNumber: 2 }, folderDeliveries: [
+    { runId: 'earlier', attempt: 1, copiedOn: 'studio', omitted: 0, files: [{ path: 'report.md', size: 3, sha256: '1'.repeat(64), stored: true }] },
+    { runId: 'current', attempt: 2, copiedOn: 'studio', omitted: 0, files: [{ path: 'report.md', size: 3, sha256: '2'.repeat(64), stored: true }] },
+  ] }
+  const { node } = await mount(current)
+  window.perkos.tasks.folderDeliveryFile = vi.fn(async () => btoa('123'))
+  window.perkos.tasks.sendBackReviewAnchor = vi.fn(async () => {})
+  const button = (scope, text) => [...scope.querySelectorAll('button')].find(each => each.textContent === text)
+  try {
+    const [latest, earlier] = node.querySelectorAll('details.delivery-files')
+    await act(async () => button(earlier, 'Open saved copy of report.md').click())
+    expect(button(earlier, 'Request changes to report.md')).toBeUndefined()
+    await act(async () => button(latest, 'Open saved copy of report.md').click())
+    await act(async () => button(latest, 'Request changes to report.md').click())
+    expect(node.querySelector('.review-note').textContent).toContain('Attempt 2 · report.md')
+    const note = node.querySelector('#review-note')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'Fix this file.')
+      note.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => button(node, 'Send back to the agent').click())
+    expect(window.perkos.tasks.sendBackReviewAnchor).toHaveBeenCalledExactlyOnceWith(current.id, 'Fix this file.', reviewDeliveryRevision(current),
+      { kind: 'file', runId: 'current', attempt: 2, path: 'report.md', sha256: '2'.repeat(64) })
+  } finally {
+    createUrl.mockRestore()
+    revokeUrl.mockRestore()
+  }
+})
+
+it('links a criterion to the selected saved file and preserves links from earlier deliveries', async () => {
+  const file = { path: 'report.md', size: 12, sha256: '1'.repeat(64), stored: true }
+  const delivery = { runId: 'current', attempt: 2, copiedOn: 'studio', files: [file], omitted: 0 }
+  const earlier = { ...delivery, runId: 'earlier', attempt: 1 }
+  const task = { ...reviewTask, acceptance: 'Include tax', ownerNode: 'studio', attempt: { runId: 'current', runNumber: 2 },
+    folderDeliveries: [earlier, delivery], folderCriterionEvidence: [{ runId: 'earlier', links: [
+      { line: 1, criterion: 'Earlier criterion', criterionHash: '2'.repeat(64), path: file.path, sha256: file.sha256 },
+    ] }] }
+  const { node } = await mount(task)
+  window.perkos.tasks.linkFolderCriterionEvidence = vi.fn(async () => task)
+  const [newest, previous] = node.querySelectorAll('details.delivery-files')
+  expect(previous.querySelector('[aria-label="Acceptance evidence"]').textContent).toContain('Earlier criterion · report.md')
+  expect(previous.querySelector('select')).toBeNull()
+  const [criterion, savedFile] = newest.querySelectorAll('select')
+  await act(async () => {
+    criterion.value = '1'
+    criterion.dispatchEvent(new Event('change', { bubbles: true }))
+    savedFile.value = file.path
+    savedFile.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  const link = [...newest.querySelectorAll('button')].find(button => button.textContent === 'Link evidence')
+  await act(async () => link.click())
+  expect(window.perkos.tasks.linkFolderCriterionEvidence).toHaveBeenCalledExactlyOnceWith(task.id, criterionEvidenceRevision(task),
+    { kind: 'criterion', line: 1, text: 'Include tax' },
+    { kind: 'file', runId: 'current', attempt: 2, path: file.path, sha256: file.sha256 })
+  expect(newest.textContent).toContain('Evidence linked.')
 })
 
 it('asks for another review when the attached attempt has ended', async () => {

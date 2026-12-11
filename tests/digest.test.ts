@@ -107,7 +107,7 @@ it('preserves the protected call lists', () => {
     'terminal.write', 'terminal.resize', 'terminal.close',
   ])
   expect([...PERSON_APPROVALS]).toEqual([
-    'tasks.approve', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
+    'tasks.approve', 'tasks.approveFolderDelivery', 'tasks.linkFolderCriterionEvidence', 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
     'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy', 'tasks.finishLinkedReplacementReview',
   ])
 })

@@ -123,6 +123,8 @@ export interface Bot {
   /** Let Runtime choose native reasoning effort for Codex builds. */
   codexAutoEffort?: boolean
   observedRuntime?: RuntimeIdentity
+  /** Positive revision of the saved agent definition. Older linked computers may omit it. */
+  profileVersion?: number
   /** Standing instructions sent as the system prompt. */
   instructions: string
   /** The most tokens the agent may use in a day, counted from midnight; none means no limit. */
@@ -307,6 +309,8 @@ export interface TaskAttempt {
   runId: string
   runNumber: number
   agentId: string
+  /** Agent definition selected for this execution, when the executing computer supplies it. */
+  agentProfileVersion?: number
 }
 
 export interface ContextTrim { window: number; budget: number; cut: Array<{ name: string; characters: number }> }
@@ -538,6 +542,7 @@ export interface TaskNote {
   state: 'queued' | 'delivered' | 'recorded'
   kind?: 'send-back'
   reviewRevision?: string
+  reviewAnchor?: import('./review-feedback').ReviewFeedbackAnchor
 }
 
 export interface MergeTurnOverruns {
@@ -873,6 +878,8 @@ export interface Task {
   supportDeliveries?: import('./support').SupportDelivery[]
   /** File metadata captured at hand-in for recent attempts in a plain folder. */
   folderDeliveries?: import('./folder-delivery').FolderDelivery[]
+  /** Acceptance evidence recorded by the reviewer against saved deliveries. */
+  folderCriterionEvidence?: import('./folder-delivery').FolderDeliveryEvidence[]
   /** Why the last run stopped without a result. */
   error?: string
   /** Up to eight recent send-back notes; emptied once a rule is proposed or matched. */
@@ -1360,7 +1367,7 @@ export interface Profile {
 }
 
 /** Fields a person sets when creating or editing a bot. */
-export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck' | 'routeClass'>
+export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck' | 'routeClass' | 'profileVersion'>
 
 /** Whether a runtime can answer now. */
 export type RuntimeState = 'unavailable' | 'needs-setup' | 'busy' | 'ready'
@@ -1397,6 +1404,8 @@ export interface BuiltinView {
     memoryGb: number
     /** How much of the memory a local model may use. */
     budgetGb: number
+    /** Snapshot from the computer's load sampler. Older nodes may omit it. */
+    freeMemory?: { gb: number; at: number }
     /** Free disk where the models are kept; absent when it could not be read. */
     freeDiskGb?: number
     /** Why no local model can run on it, when none can. */
@@ -1419,6 +1428,8 @@ export interface BuiltinModelView {
   source: string
   /** The model this variant was made from, when applicable. */
   base?: string
+  /** Format reported by the catalog filename, when recognizable. */
+  quantization?: string
   /** Seen to load and answer on the pinned engine. */
   tested: boolean
   sizeGb: number
@@ -2307,6 +2318,8 @@ export interface NodeLoadSample extends NodeDiskReading {
   tempC?: number
   tempCriticalC?: number
   memoryFreePercent: number
+  /** Unallocated physical memory. The pressure percentage may use a different measure. */
+  memoryFreeBytes?: number
   /** Aggregate Electron CPU and working-set memory. Older peers report CPU as a share of all cores. */
   app?: { cpuPercent: number; memoryBytes: number; cpuUnit?: 'percentOfOneCore' }
   work: NodeWorkLoad
@@ -2639,7 +2652,7 @@ export interface PerkosApi {
     moveWaitingBuild(taskId: string, ownerNode: string, agentId: string): Promise<void>
     list(projectId: string): Promise<Task[]>
     snapshot(projectId: string): Promise<BoardSnapshot>
-    create(draft: TaskDraft): Promise<Task>
+    create(draft: TaskDraft, requestId?: string): Promise<Task>
     confirmSplit(id: string, attemptId: string, revision: string): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
     remove(id: string, freeWaiters?: boolean): Promise<void>
@@ -2654,9 +2667,13 @@ export interface PerkosApi {
      * other work moves to Done at once.
      */
     mergeDecision(id: string, requestId: string, accept: boolean): Promise<void>
+    approveFolderDelivery(id: string, revision: string): Promise<Task>
     approve(id: string, supportRevision?: number): Promise<Task>
     /** Read the task’s own working copy on its owner computer, including uncommitted files. */
     diff(id: string): Promise<TaskDiff>
+    folderDeliveryFile(id: string, runId: string, path: string): Promise<string>
+    linkFolderCriterionEvidence(id: string, revision: string, criterion: import('./review-feedback').ReviewFeedbackAnchor,
+      file: import('./review-feedback').ReviewFeedbackAnchor): Promise<Task>
     reviewEvidence(id: string, reviewId: string): Promise<Pick<ReviewRecord, 'prompt' | 'diff'>>
     folder(id: string, path: string): Promise<TaskFolderEntry[]>
     file(id: string, path: string): Promise<TaskFileRead>
@@ -2668,6 +2685,7 @@ export interface PerkosApi {
     note(id: string, note: string, restart?: boolean): Promise<void>
     sendBack(id: string, note: string, requestId?: string): Promise<void | QueuedLinkedCall>
     sendBackReview(id: string, note: string, revision: string): Promise<void>
+    sendBackReviewAnchor(id: string, note: string, revision: string, anchor: import('./review-feedback').ReviewFeedbackAnchor): Promise<void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */
     reviewAgain(id: string): Promise<void>
     /** Settle a field changed on two computers at once: `kept` for the value shown, `other` for the one it was chosen over. */
