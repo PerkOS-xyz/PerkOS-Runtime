@@ -559,6 +559,47 @@ it('lists resolved conflict files first in the task changes', async () => {
 })
 
 
+it('requests changes from the selected row of the displayed Git review', async () => {
+  const { node } = await mount(reviewTask)
+  const revision = reviewDeliveryRevision(reviewTask)
+  const patch = '1'.repeat(64)
+  const file = { path: 'menu.txt', state: 'changed', diff: 'diff --git a/menu.txt b/menu.txt\n@@ -1 +1 @@\n-Tea\n+Coffee\n' }
+  window.perkos.tasks.diff = vi.fn(async () => ({
+    computer: { name: 'Owner' }, readAt: 0, files: [file],
+    versions: [
+      { name: 'Current review', reviewPatch: { id: patch, revision }, files: [file] },
+      { name: 'Now in the folder', files: [file] },
+    ],
+  }))
+  const send = vi.fn(async () => {})
+  window.perkos.tasks.sendBackReviewAnchor = send
+  const button = text => [...node.querySelectorAll('button')].find(each => each.textContent === text)
+  await act(async () => button('Show the changes').click())
+  const changeRow = (input, value) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  const row = node.querySelector('.task-changes input[type="number"]')
+  await act(async () => changeRow(row, '2'))
+  expect(button('Request changes on this line').disabled).toBe(true)
+  await act(async () => changeRow(row, '4'))
+  await act(async () => button('Request changes on this line').click())
+  expect(node.querySelector('.review-note').textContent).toContain('menu.txt · Diff line 4')
+  const note = node.querySelector('#review-note')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'Use tea.')
+    note.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => button('Send back to the agent').click())
+  expect(send).toHaveBeenCalledExactlyOnceWith(reviewTask.id, 'Use tea.', revision, { kind: 'git-line', path: 'menu.txt', row: 4, patch })
+  const version = node.querySelector('.task-changes select')
+  await act(async () => {
+    version.value = '1'
+    version.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(button('Request changes on this line')).toBeUndefined()
+})
+
 it('shows the original check time on the card and requests a fresh run', async () => {
   const note = 'Reused the passing run from 15:02 (same code)'
   const { node } = await mount({ ...reviewTask, worktree: '/project/task', mergeCheckReuse: `Typecheck · ${note}`,

@@ -10,7 +10,7 @@ import { useMergeTurnClock } from './MergeApproval'
 import { ManualMerge } from './ManualMerge'
 import { diffRowLines } from '../../../shared/diff-lines'
 import { TaskFiles, type FileJump } from './TaskFiles'
-import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useState } from 'react'
+import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
@@ -23,7 +23,7 @@ import { TaskChip } from './TaskChip'
 import { CodeView } from './CodeView'
 import { FolderDeliveryCopy } from './FolderDeliveryCopy'
 import { FolderCriterionEvidence } from './FolderCriterionEvidence'
-import { reviewCriteria, reviewFeedbackLabel, type ReviewFeedbackAnchor } from '../../../shared/review-feedback'
+import { reviewCriteria, reviewFeedbackLabel, type GitLineAnchor, type ReviewFeedbackAnchor } from '../../../shared/review-feedback'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { useOnDevice } from '../remote/device'
 
@@ -217,7 +217,10 @@ function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
 }
 
 /** What the task's branch changed, read from the computer that has its working copy when asked. */
-export function TaskChanges({ taskId, working = false, editBlocked, conflictFiles }: { taskId: string; working?: boolean; editBlocked?: string; conflictFiles?: string[] }) {
+export function TaskChanges({ taskId, working = false, editBlocked, conflictFiles, reviewRevision, onReviewLine }: {
+  taskId: string; working?: boolean; editBlocked?: string; conflictFiles?: string[]
+  reviewRevision?: string; onReviewLine?: (anchor: GitLineAnchor) => void
+}) {
   const [allFiles, setAllFiles] = useState(false)
   const [diff, setDiff] = useState<TaskDiff | undefined>()
   const [selected, setSelected] = useState('')
@@ -225,6 +228,7 @@ export function TaskChanges({ taskId, working = false, editBlocked, conflictFile
   const [loading, setLoading] = useState(false)
   const [versionIndex, setVersionIndex] = useState(0)
   const [jump, setJump] = useState<FileJump | undefined>()
+  const [lineChoice, setLineChoice] = useState<{ path: string; patch: string; row: string }>()
   const show = (): void => {
     setVersionIndex(0)
     setFailed(undefined)
@@ -232,7 +236,9 @@ export function TaskChanges({ taskId, working = false, editBlocked, conflictFile
     window.perkos.tasks.diff(taskId).then(value => {
       setDiff(value)
       const currentIndex = value.versions?.findIndex(item => item.name === 'Now in the folder') ?? -1
-      const initialIndex = currentIndex >= 0 && (working || value.versions?.[0]?.reason === 'This version was not recorded.') ? currentIndex : 0
+      const reviewIndex = reviewRevision === undefined ? -1 : value.versions?.findIndex(item => item.reviewPatch?.revision === reviewRevision) ?? -1
+      const initialIndex = reviewIndex >= 0 ? reviewIndex
+        : currentIndex >= 0 && (working || value.versions?.[0]?.reason === 'This version was not recorded.') ? currentIndex : 0
       setVersionIndex(initialIndex)
       const files = value.versions?.[initialIndex]?.files ?? value.files
       setSelected(previous => files.some(file => file.path === previous) ? previous : '')
@@ -245,7 +251,10 @@ export function TaskChanges({ taskId, working = false, editBlocked, conflictFile
   // Only the task's folder as it is now has the full file: any other version, or a deleted file, has none to open.
   const isCurrent = version === undefined || version.name === 'Now in the folder'
   const canOpen = file !== undefined && isCurrent && file.state !== 'deleted'
-  const rows = file ? diffRowLines(file.diff) : []
+  const rows = useMemo(() => file ? diffRowLines(file.diff) : [], [file])
+  const reviewPatch = version?.reviewPatch?.revision === reviewRevision ? version?.reviewPatch : undefined
+  const canReviewLine = reviewPatch !== undefined && onReviewLine !== undefined
+  const row = lineChoice?.path === file?.path && lineChoice?.patch === reviewPatch?.id ? lineChoice?.row ?? '' : ''
   return <section className="task-changes" aria-label="Task changes">
     {!working && resolved.size > 0 && <section aria-label="Resolved after a conflict with main">
       <h3>Resolved after a conflict with main</h3>
@@ -279,15 +288,24 @@ export function TaskChanges({ taskId, working = false, editBlocked, conflictFile
           ? <pre className="git-diff task-diff" aria-label={'Changes to ' + file.path}>No textual diff available.</pre>
           : <div>
             <CodeView text={file.diff} path={file.path} diff label={'Changes to ' + file.path}
-              onLineClick={canOpen ? row => {
-                const target = rows[row - 1]
+              onLineClick={canReviewLine ? clicked => {
+                if (rows[clicked - 1]) setLineChoice({ path: file.path, patch: reviewPatch.id, row: String(clicked) })
+              } : canOpen ? clicked => {
+                const target = rows[clicked - 1]
                 if (!target) return
                 setJump({ path: file.path, line: target.line })
                 setAllFiles(true)
               } : undefined} />
-            <p className="field-hint">{canOpen ? 'Click an added, unchanged or removed line to open the file at that line.'
+            {canReviewLine && <>
+              <p className="field-hint">Click a diff line or enter its number to attach your feedback.</p>
+              <label>Diff line <input type="number" min={1} max={rows.length} value={row} onChange={event =>
+                setLineChoice({ path: file.path, patch: reviewPatch.id, row: event.target.value })} /></label>
+              <button type="button" className="ghost" disabled={rows[Number(row) - 1] === undefined} onClick={() =>
+                onReviewLine({ kind: 'git-line', path: file.path, row: Number(row), patch: reviewPatch.id })}>Request changes on this line</button>
+            </>}
+            {!canReviewLine && <p className="field-hint">{canOpen ? 'Click an added, unchanged or removed line to open the file at that line.'
               : file.state === 'deleted' && isCurrent ? 'This file was deleted, so there is no file to open. The full file can be read only as it is now in the task’s folder.'
-                : 'The full file can be read only as it is now in the task’s folder.'}</p>
+                : 'The full file can be read only as it is now in the task’s folder.'}</p>}
           </div>)}
       </div>}
     </>}
@@ -836,10 +854,11 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 <div className="field review-note">
                   <label htmlFor="review-note">What should change?</label>
                   {note.label !== undefined && <p className="hint">{note.label}</p>}
-                  {note.anchor?.kind === 'file' ? <p className="hint">{reviewFeedbackLabel(note.anchor)}</p> : note.criteria.length > 0 && (
+                  {note.anchor !== undefined && note.anchor.kind !== 'criterion'
+                    ? <p className="hint">{reviewFeedbackLabel(note.anchor)}</p> : note.criteria.length > 0 && (
                     <label>
                       Apply feedback to
-                      <select value={note.anchor?.line ?? ''} onChange={event => setNote({
+                      <select value={note.anchor?.kind === 'criterion' ? note.anchor.line : ''} onChange={event => setNote({
                         ...note, anchor: note.criteria.find(criterion => criterion.line === Number(event.target.value)),
                       })}>
                         <option value="">Entire delivery</option>
@@ -867,6 +886,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   {checkingFresh ? 'Running fresh checks…' : 'Run fresh checks'}
                 </button>}
               {task !== undefined && supportDelivery === undefined && <TaskChanges key={task.id} taskId={task.id} conflictFiles={task.conflictFiles} working={run !== undefined || away !== undefined || task.status === 'In progress'}
+                reviewRevision={inReview ? reviewDeliveryRevision(task) : undefined}
+                onReviewLine={inReview && !shipping ? anchor => openReviewNote(task, anchor) : undefined}
                 editBlocked={checkingFresh ? 'Wait for the fresh checks to finish.' : shipping ? 'This task is being approved.' : task.status === 'Done' ? 'This task is Done.'
                   : merging ? 'This task’s pull request is waiting to merge.'
                     : task.reviewAttempt ? 'This task is being reviewed.'
