@@ -20,7 +20,7 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-async function fixture(withhold = false) {
+async function fixture(withhold = false, engineReply?: () => { mime: string; text: string } | undefined) {
   let forwarded = 0
   let closed = false
   let payload: unknown
@@ -36,7 +36,12 @@ async function fixture(withhold = false) {
     forwarded++
     payload = input
     key = request.headers.authorization
-    if (input.messages?.[0]?.content === 'fixture error') {
+    const reply = engineReply?.()
+    if (reply !== undefined) {
+      response.writeHead(200, { 'Content-Type': reply.mime })
+      response.write(reply.text.slice(0, 17))
+      response.end(reply.text.slice(17))
+    } else if (input.messages?.[0]?.content === 'fixture error') {
       response.writeHead(503).end()
     } else if (withhold) {
       response.on('close', () => { closed = true })
@@ -160,6 +165,46 @@ describe('desktop local inference API', () => {
     await server.api.start()
     const next = await server.api.reserve()
     expect(server.api.reservationUsage()).toMatchObject({ id: next.id, admitted: 0, completed: 0, upstreamRequests: 0 })
+  })
+
+  it('reconciles only the token counts the engine reports on completed reserved generations', async () => {
+    const data = (fields: unknown) => 'data: ' + JSON.stringify(fields) + '\r\n\r\n'
+    const json = (value: unknown) => ({ mime: 'application/json', text: JSON.stringify(value) })
+    const stream = (text: string) => ({ mime: 'text/event-stream', text })
+    const cases = [
+      { path: '/v1/chat/completions', ...json({ usage: { prompt_tokens: 17, completion_tokens: 5 } }) },
+      { path: '/v1/chat/completions', streaming: true,
+        ...stream(data({ usage: null }) + data({ usage: { prompt_tokens: 11, completion_tokens: 3 } }) + 'data: [DONE]\r\n\r\n') },
+      { path: '/v1/messages', streaming: true,
+        ...stream(data({ type: 'message_start', message: { usage: { input_tokens: 23, output_tokens: 1 } } })
+          + data({ type: 'message_delta', usage: { output_tokens: 4 } }) + data({ type: 'message_delta', usage: { output_tokens: 7 } })
+          + data({ type: 'message_stop' })) },
+      { path: '/v1/responses', streaming: true,
+        ...stream(data({ type: 'response.completed', response: { usage: { input_tokens: 13, output_tokens: 2 } } })) },
+      { path: '/v1/messages/count_tokens', ...json({ input_tokens: 1000 }) },
+      { path: '/v1/messages', ...json({ usage: { input_tokens: -1, output_tokens: 9 } }) },
+      { path: '/v1/responses', ...json({ text: 'x'.repeat(512 * 1024), usage: { input_tokens: 1, output_tokens: 2 } }) },
+      { path: '/v1/chat/completions', streaming: true,
+        ...stream(data({ usage: { prompt_tokens: 900, completion_tokens: 100 } })) },
+    ]
+    let index = 0
+    const server = await fixture(false, () => cases[index++])
+    const lease = await server.api.reserve()
+    const headers = { authorization: 'Bearer ' + lease.key }
+    for (const { path, streaming, text } of cases) {
+      const input = path === '/v1/responses' ? { model, input: 'Hello' } : body
+      const result = await server.request(path, { ...input, ...(streaming ? { stream: true } : {}) }, headers)
+      expect(result.status).toBe(200)
+      expect(await result.text()).toEqual(text)
+    }
+    await expect.poll(() => server.api.reservationUsage()).toMatchObject({
+      completed: cases.length, tokenUsage: { counted: 4, unreported: 3, input: 64, output: 17 },
+    })
+    const reading = server.api.reservationUsage()!
+    reading.tokenUsage!.input = 0
+    expect(server.api.reservationUsage()?.tokenUsage?.input).toBe(64)
+    await (await server.request('/v1/chat/completions', body)).text()
+    expect(server.api.reservationUsage()?.tokenUsage?.counted).toBe(4)
   })
 
   it.each(['revokes', 'expires'] as const)('%s a live reservation, cancels its stream and restores ordinary access', async action => {
