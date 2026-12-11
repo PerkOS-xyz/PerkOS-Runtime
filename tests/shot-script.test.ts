@@ -134,7 +134,8 @@ it('uses the configured timeout and reports a disposed frame as a capture tool f
   expect(exit).toHaveBeenCalledWith(1)
 })
 
-const measuringUsage = '(--out file.png | --measure-cpu seconds [--pause-animation name] [--offscreen])'
+const measuringUsage = '--measure-cpu seconds [--pause-animation name] [--offscreen]'
+const comparingUsage = '--measure-window seconds --out report.json [--contended reason]'
 
 async function refusedUsage(flags: string[]) {
   const error = vi.fn()
@@ -163,6 +164,12 @@ it.each([
   ['with another option as its name', ['--measure-cpu', '10', '--pause-animation', '--offscreen']],
 ])('rejects pausing an animation %s and prints usage', async (_case, flags) => {
   expect(await refusedUsage(flags)).toContain(measuringUsage)
+})
+
+it('rejects a window comparison above its duration limit and prints the supported options', async () => {
+  const usage = await refusedUsage(['--measure-window', '121', '--out', 'sample.json'])
+  expect(usage).toContain(measuringUsage)
+  expect(usage).toContain(comparingUsage)
 })
 
 it('refuses an unknown view and lists every discovered view', async () => {
