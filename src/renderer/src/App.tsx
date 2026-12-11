@@ -980,9 +980,10 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
             runtimes={runtimes}
             seed={starting.seed}
             onClose={() => setStarting(undefined)}
-            onCreated={made => {
+            onCreated={(made, firstTask) => {
               setStarting(undefined)
               setProjectId(made.id)
+              if (firstTask !== undefined) setOpenRequest({ projectId: made.id, taskIds: [firstTask.id], version: ++openRequestVersion.current })
               setView('project')
             }}
           />
