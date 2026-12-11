@@ -1,6 +1,7 @@
 import React, { useId, useState } from 'react'
 import type { ComputerUpdateAnswer, ComputerVersion, NodeView, UpdateRelease } from '../../../shared/contract'
 import { formatBuildVersion, updateWaitLine } from '../../../shared/build-version'
+import { agoText } from '../../../shared/recap'
 import { readUpdateRelease, updateReleaseId } from '../../../shared/update-release'
 
 type UpdateComputer = ComputerVersion & { id: string; name: string; canApprove: boolean; offline: boolean }
@@ -67,6 +68,7 @@ export function UpdateDecisionCard({ decision }: { decision: UpdateDecision }) {
   const [pending, setPending] = useState(false)
   const [error, setError] = useState('')
   const { release, computers } = decision
+  const since = new Date(decision.since ?? 0)
   const targets = computers.filter(node => canSelect(node) && selected.has(node.id))
   async function approve() {
     if (targets.length === 0 || pending) return
@@ -91,7 +93,10 @@ export function UpdateDecisionCard({ decision }: { decision: UpdateDecision }) {
 
   return <li className="inbox-row inbox-update" data-inbox-row={decision.id} tabIndex={-1} aria-labelledby={title}>
     <h2 id={title}>Runtime update · {release.commit.slice(0, 7)}</h2>
-    <p>{release.repository} · <code>{release.commit}</code></p>
+    <p className="inbox-context">
+      <span>{release.repository} · <code>{release.commit}</code></span>
+      {since.getTime() > 0 && <time dateTime={since.toISOString()} title={since.toLocaleString()}>{agoText(since.getTime(), Date.now())}</time>}
+    </p>
     <fieldset disabled={pending}>
       <legend>Computers</legend>
       {computers.map(computer => {
