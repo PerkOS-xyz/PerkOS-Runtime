@@ -3205,7 +3205,7 @@ export class Projects extends Service {
    * @param to - the computer and the agent.
    * @returns the task.
    */
-  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null; placement?: null; commandRetry?: true; recoverStarted?: true }): Task {
+  reassign(id: string, to: { ownerNode: string; ownerName: string; agentId?: string; agentName?: string; rebalanceNotice?: string; route?: Task['route']; pin?: null; placement?: null | { receipt: string }; commandRetry?: true; recoverStarted?: true }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     if (this.boardColumns(current.projectId)) throw new Error('Use the board workflow actions to assign this task.')

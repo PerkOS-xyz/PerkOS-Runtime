@@ -38,6 +38,7 @@ interface OwnerAnswer {
 export interface RouterStatus {
   version: number
   handoverReceipts?: true
+  placementReceipts?: true
   at: number
   nodeId: string
   name: string

@@ -846,22 +846,74 @@ export class OpLog {
       WHERE scope = ? AND entity = 'task' AND entity_id = ? AND node = ? AND field = 'route'
       AND json_extract(value, '$.last[#-1].receipt') = ? AND ${this.accepted('o')}`)
       .all(scope, taskId, this.node, receipt) as Array<{ id: string }>
-    const claim = (id: string | null | undefined) => {
-      const op = id ? this.authenticatedOperation.get(id) as OpRow | undefined : undefined
-      if (op?.signature == null || op.scope !== scope || op.entity !== 'task'
-        || op.entity_id !== taskId || op.field !== TASK_OWNERSHIP) return undefined
-      return { op, value: readTaskOwnership(JSON.parse(op.value)) }
-    }
     return rows.some(({ id }) => {
       const write = taskWrite(id)
-      const moved = claim(write?.claimId)
-      const previous = claim(moved?.op.base)
+      const moved = this.signedTaskClaim(scope, taskId, write?.claimId)
+      const previous = this.signedTaskClaim(scope, taskId, moved?.op.base)
       // A later route may preserve an older log entry. Only its original claim proves this receipt.
       return (this.authenticatedOperation.get(id) as OpRow | undefined)?.signature != null
         && write?.counter === nextOwnerCounter(counter) && moved?.op.node === this.node
         && moved.value?.counter === write.counter && moved.value.ownerNode === destination
         && previous?.value?.counter === counter && previous.value.ownerNode === this.node
     })
+  }
+
+  /** The pending placement and whether it was written under the owner's signed claim. */
+  routerPlacementRequest(scope: string, taskId: string, owner: string, counter: number | undefined):
+    { generation: string; signed: boolean } | undefined {
+    const placement = this.taskPlacement(scope, taskId, this.current(scope, 'task', taskId, 'placement')?.op)
+    if (placement?.node !== owner) return undefined
+    const legacyAssignment = this.legacyTaskAssignment(scope, taskId)
+    // Placement predates task ownership claims. A complete bare placement under a plain
+    // owner assignment is genuine old data. Missing proof on a claim-scoped write must wait.
+    if (legacyAssignment !== undefined) {
+      if (legacyAssignment.value === JSON.stringify(owner) && /^[a-f0-9-]{36}$/.test(placement.id)) {
+        return { generation: placement.id, signed: false }
+      }
+      return undefined
+    }
+    if (placement.signature == null) return undefined
+    const current = this.ownership(scope, taskId)
+    if (current?.claim.ownerNode !== owner || current.claim.counter !== counter) return undefined
+    const write = taskWrite(placement.id)
+    if (write?.claimId === current.id && write.counter === counter && this.signedTaskClaim(scope, taskId, current.id)) {
+      return { generation: placement.id, signed: true }
+    }
+  }
+
+  routerPlacementReceipt(scope: string, taskId: string, receipt: string, counter: number, destination: string,
+    generation: string): boolean {
+    const previous = this.taskPlacement(scope, taskId, generation)
+    const before = previous === undefined ? undefined : taskWrite(previous.id)
+    if (previous?.node !== this.node || previous.signature == null || before?.counter !== counter) return false
+    const originalClaim = this.signedTaskClaim(scope, taskId, before.claimId)
+    if (originalClaim?.value?.counter !== counter || originalClaim.value.ownerNode !== this.node) return false
+    const clears = this.database.prepare(`SELECT id FROM ${this.historyTable} o
+      WHERE scope = ? AND entity = 'task' AND entity_id = ? AND node = ? AND field = 'placement'
+      AND base = ? AND value = ? AND ${this.accepted('o')}`)
+      .all(scope, taskId, this.node, generation, JSON.stringify({ receipt })) as Array<{ id: string }>
+    return clears.some(({ id }) => {
+      if ((this.authenticatedOperation.get(id) as OpRow | undefined)?.signature == null) return false
+      const after = taskWrite(id)
+      if (after === undefined) return false
+      if (destination === this.node) return after.counter === counter && after.claimId === before.claimId
+      const moved = this.signedTaskClaim(scope, taskId, after.claimId)
+      return after.counter === nextOwnerCounter(counter) && moved?.op.node === this.node
+        && moved.op.base === before.claimId && moved.value?.counter === after.counter
+        && moved.value.ownerNode === destination && sequence(moved.value.seen, this.node) >= previous.seq
+    })
+  }
+
+  private taskPlacement(scope: string, taskId: string, id: string | undefined): OpRow | undefined {
+    const op = id === undefined ? undefined : this.authenticatedOperation.get(id) as OpRow | undefined
+    if (op?.scope === scope && op.entity === 'task' && op.entity_id === taskId
+      && op.field === 'placement' && Number.isSafeInteger(JSON.parse(op.value)?.at)) return op
+  }
+
+  private signedTaskClaim(scope: string, taskId: string, id: string | null | undefined) {
+    const op = id ? this.authenticatedOperation.get(id) as OpRow | undefined : undefined
+    if (op?.signature != null && op.scope === scope && op.entity === 'task'
+      && op.entity_id === taskId && op.field === TASK_OWNERSHIP) return { op, value: readTaskOwnership(JSON.parse(op.value)) }
   }
 
   private taskCreator(scope: string, id: string): string | undefined {
@@ -2393,6 +2445,15 @@ export class Oplog extends Service {
 
   routerHandoverReceipt(scope: string, taskId: string, receipt: string, counter: number, destination: string): boolean {
     return this.log.routerHandoverReceipt(scope, taskId, receipt, counter, destination)
+  }
+
+  routerPlacementRequest(scope: string, taskId: string, owner: string, counter: number | undefined) {
+    return this.log.routerPlacementRequest(scope, taskId, owner, counter)
+  }
+
+  routerPlacementReceipt(scope: string, taskId: string, receipt: string, counter: number, destination: string,
+    generation: string): boolean {
+    return this.log.routerPlacementReceipt(scope, taskId, receipt, counter, destination, generation)
   }
 
   /** See `OpLog.taskHistory`. */

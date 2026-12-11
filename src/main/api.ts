@@ -93,7 +93,7 @@ import type {} from './plugins/runtime-session'
 import { journalHandover } from './plugins/router/hand'
 import { AT_THE_WINDOW, type Asking, type Initiator, initiatorText, sayable } from '../shared/initiator'
 import { EXPIRED_TASK_LEASE_RULE, plainFolderReason, type RouterStatus } from '../shared/routing'
-import { handoverOperationId, validHandoverCounter, type HandoverOperation } from './plugins/router/handover-receipt'
+import { handoverOperationId, validHandoverCounter, validPlacementGeneration, type HandoverOperation } from './plugins/router/handover-receipt'
 import { AT_THE_COMPUTER } from './plugins/desks'
 import { isDeskImport } from './plugins/desks/portable'
 import { isLinkedRequestId } from '../shared/linked-timeout'
@@ -3323,27 +3323,39 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       }
       const requested = explanation.operation as Partial<HandoverOperation> | null | undefined
       const routerId = host.peer
+      const legacy = explanation.expectedLegacyPlacementId
+      if (legacy !== undefined && (typeof legacy !== 'string' || !/^[a-f0-9-]{36}$/.test(legacy)
+        || requested !== undefined || reason.rule !== 'placed' || !Number.isSafeInteger(reason.expectedPlacementAt))) {
+        return refuse('invalid placement identity')
+      }
+      const allowed = () => {
+        const grant = linkGrants.get(ctx.root)?.(routerId)
+        const choice = ctx.projects.router(task.projectId)
+        return choice?.nodeId === routerId && choice.moves === true && grant !== undefined
+          && linkCall(ctx, grant, 'router.handover', [taskId, destination, explanation]).allowed
+      }
       let operation: Parameters<typeof router.handover>[2]['operation']
       if (requested !== undefined) {
         if (requested === null || !validHandoverCounter(requested.counter) || requested.projectId !== task.projectId
-          || explanation.rule === 'placed' || explanation.rule === EXPIRED_TASK_LEASE_RULE || reason.expectedPlacementAt !== undefined
-          || (requested.receiptOnly !== undefined && requested.receiptOnly !== true)
-          || requested.id !== handoverOperationId(task.projectId, taskId, ctx.nodes.self().id, requested.counter, routerId, destination)) {
+          || (requested.receiptOnly !== undefined && requested.receiptOnly !== true)) return refuse('invalid handover identity')
+        const generation = requested.placementGeneration
+        const placement = requested.receiptOnly === true
+          ? reason.rule === 'handover receipt' && reason.deadline === 0 && reason.expectedPlacementAt === undefined
+          : reason.rule === 'placed' && Number.isSafeInteger(reason.expectedPlacementAt)
+        if ((generation === undefined
+          ? reason.rule === 'placed' || reason.rule === EXPIRED_TASK_LEASE_RULE || reason.expectedPlacementAt !== undefined
+          : !validPlacementGeneration(generation) || !placement || destination.agentId !== undefined)
+          || requested.id !== handoverOperationId(task.projectId, taskId, ctx.nodes.self().id, requested.counter, routerId, destination, generation)) {
           return refuse('invalid handover identity')
         }
-        const allowed = () => {
-          const grant = linkGrants.get(ctx.root)?.(routerId)
-          const choice = ctx.projects.router(task.projectId)
-          return choice?.nodeId === routerId && choice.moves === true && grant !== undefined
-            && linkCall(ctx, grant, 'router.handover', [taskId, destination, explanation]).allowed
-        }
-        operation = { id: requested.id, projectId: task.projectId, counter: requested.counter, receiptOnly: requested.receiptOnly, allowed }
+        operation = { id: requested.id, projectId: task.projectId, counter: requested.counter, receiptOnly: requested.receiptOnly, placementGeneration: generation, allowed }
         const known = router.checkHandoverReceipt(taskId, destination, operation)
         if (known !== undefined) return known
       }
       return ctx.projects.computerFolderReady(task.projectId, destination.ownerNode).then(ready => {
         if (ctx.projects.router(task.projectId)?.nodeId !== host.peer) return refuse('only the project router may ask by itself')
-        return ready ? router.handover(taskId, destination, { ...reason, operation })
+        if (legacy !== undefined && !allowed()) return refuse('router handover is no longer authorized')
+        return ready ? router.handover(taskId, destination, { ...reason, operation, expectedLegacyPlacementId: legacy })
           : refuse(plainFolderReason(ctx.projects.project(task.projectId)?.plainFolderHost, destination.ownerNode) ?? 'no folder')
       })
     },
