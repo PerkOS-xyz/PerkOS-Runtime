@@ -3,11 +3,26 @@ import { LOCAL_INFERENCE_RESERVATION as limits } from './contract'
 export const LINKED_INFERENCE_REQUEST = 'inference.link.requestV1'
 export const LINKED_INFERENCE_MODELS = 'inference.link.modelsV1'
 export const LINKED_INFERENCE_RELEASE = 'inference.link.releaseV1'
+export const LINKED_INFERENCE_START = 'inference.link.chatStartV1'
+export const LINKED_INFERENCE_PULL = 'inference.link.chatPullV1'
+export const LINKED_INFERENCE_CANCEL = 'inference.link.chatCancelV1'
+export const LINKED_INFERENCE_CHUNK_BYTES = 16 * 1024
+export const LINKED_INFERENCE_RESPONSE_BYTES = 1024 * 1024
 
-export function linkedInferenceMethod(method: unknown): method is
-  typeof LINKED_INFERENCE_REQUEST | typeof LINKED_INFERENCE_MODELS | typeof LINKED_INFERENCE_RELEASE {
+export type LinkedInferenceMethod = typeof LINKED_INFERENCE_REQUEST | typeof LINKED_INFERENCE_MODELS
+  | typeof LINKED_INFERENCE_RELEASE | typeof LINKED_INFERENCE_START | typeof LINKED_INFERENCE_PULL | typeof LINKED_INFERENCE_CANCEL
+
+export function linkedInferenceMethod(method: unknown): method is LinkedInferenceMethod {
   return method === LINKED_INFERENCE_REQUEST || method === LINKED_INFERENCE_MODELS || method === LINKED_INFERENCE_RELEASE
+    || method === LINKED_INFERENCE_START || method === LINKED_INFERENCE_PULL || method === LINKED_INFERENCE_CANCEL
 }
+
+export interface LinkedInferenceStart {
+  status: number
+  contentType?: 'application/json' | 'text/event-stream'
+}
+
+export type LinkedInferenceChunk = { chunk: string } | { done: true }
 
 export interface LinkedInferenceBinding {
   projectId: string

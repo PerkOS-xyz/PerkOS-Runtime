@@ -1,7 +1,7 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { once } from 'node:events'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
-import { Readable } from 'node:stream'
+import { PassThrough, Readable, type Writable } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
 import type { EngineRoute, LocalEngineSlot } from './core/runtime'
 import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation, type LocalInferenceReservationUsage, type LocalInferenceReservedConnection } from '../shared/contract'
@@ -12,7 +12,8 @@ import { MAX_RECEIPT_MODEL_LENGTH, readInferenceReceipt, writeInferenceReceipt }
 
 const maxBody = 1024 ** 2
 const host = '127.0.0.1'
-const paths = new Set<string>(['/v1/chat/completions', '/v1/responses', '/v1/messages', '/v1/messages/count_tokens'])
+const chatPath = '/v1/chat/completions'
+const paths = new Set<string>([chatPath, '/v1/responses', '/v1/messages', '/v1/messages/count_tokens'])
 type Selected = { model: string; route(): Promise<EngineRoute>; reservationRoute?(): Promise<EngineRoute> }
 
 interface Session {
@@ -40,6 +41,12 @@ interface LinkedReservation {
   signal: AbortSignal
   check(): void
   ended(id: string): void
+}
+
+interface InferenceOutput {
+  signal: AbortSignal
+  reject(status: number, message: string): void
+  open(status: number, contentType: string): Writable
 }
 
 const credentialDigest = (key: string): Buffer => createHash('sha256').update(key).digest()
@@ -83,9 +90,29 @@ function reply(response: ServerResponse, status: number, data: unknown): void {
   response.end(JSON.stringify(data))
 }
 
-function reject(response: ServerResponse, path: string, status: number, message: string): void {
+function inferenceError(path: string, status: number, message: string): object {
   const type = status === 401 ? 'authentication_error' : status === 429 ? 'rate_limit_error' : status >= 500 ? 'api_error' : 'invalid_request_error'
-  reply(response, status, { ...(path.startsWith('/v1/messages') ? { type: 'error' } : {}), error: { type, message } })
+  return { ...(path.startsWith('/v1/messages') ? { type: 'error' } : {}), error: { type, message } }
+}
+
+function reject(response: ServerResponse, path: string, status: number, message: string): void {
+  reply(response, status, inferenceError(path, status, message))
+}
+
+async function beforeAbort<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted()
+  let abort!: () => void
+  const interrupted = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason)
+    signal.addEventListener('abort', abort, { once: true })
+  })
+  try { return await Promise.race([run(), interrupted]) }
+  finally { signal.removeEventListener('abort', abort) }
+}
+
+function parseBody(body: string): unknown {
+  try { return JSON.parse(body) as unknown }
+  catch { throw new Error('Send a valid JSON request body.') }
 }
 
 async function readBody(request: IncomingMessage, limit: number, tooLarge: string, signal?: AbortSignal): Promise<unknown> {
@@ -101,8 +128,7 @@ async function readBody(request: IncomingMessage, limit: number, tooLarge: strin
       chunks.push(chunk)
     }
   } finally { signal?.removeEventListener('abort', stop) }
-  try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown }
-  catch { throw new Error('Send a valid JSON request body.') }
+  return parseBody(Buffer.concat(chunks).toString('utf8'))
 }
 
 /** A temporary, loopback-only connection to the selected model on this desktop. */
@@ -199,6 +225,52 @@ export class LocalInference {
     }
     return { model: reservation.model, contextWindow, maxBodyBytes: LOCAL_INFERENCE_RESERVATION.maxBodyBytes,
       maxOutputTokens: LOCAL_INFERENCE_RESERVATION.maxOutputTokens, requestsLeft: reservation.requestsLeft }
+  }
+
+  /** Use a linked slot inside the provider main process. Its request has no network credentials or target. */
+  async linkedChat(id: string, body: string, signal: AbortSignal): Promise<Response> {
+    const fail = (status: number, message: string) => Response.json(inferenceError(chatPath, status, message),
+      { status, headers: { 'cache-control': 'no-store' } })
+    const session = this.session
+    const reserved = session && this.activeReservation(session)
+    if (session === undefined || reserved?.id !== id || reserved.digest !== undefined) {
+      return fail(401, 'The inference reservation is unavailable.')
+    }
+    if (signal.aborted) return fail(503, 'The inference request ended.')
+    if (reserved.requestsLeft === 0) return fail(429, 'This reservation has used its request allowance.')
+    if (session.busy) return fail(429, 'The local API is already handling a request.')
+    if (this.linkedModels(id) === undefined) return fail(401, 'The inference reservation is unavailable.')
+    const { maxBodyBytes } = LOCAL_INFERENCE_RESERVATION
+    if (Buffer.byteLength(body, 'utf8') > maxBodyBytes) {
+      return fail(413, `The reservation accepts request bodies up to ${maxBodyBytes / 1024} KiB.`)
+    }
+
+    const disconnected = new AbortController()
+    return new Promise<Response>(resolve => {
+      let opened = false
+      const rejectRequest = (status: number, message: string) => {
+        if (opened) return
+        opened = true
+        resolve(fail(status, message))
+      }
+      const unavailable = () => rejectRequest(503, 'The inference request ended.')
+      void this.generate(session, reserved, chatPath, async () => parseBody(body), {
+        signal: AbortSignal.any([signal, disconnected.signal]),
+        reject: rejectRequest,
+        open: (status, contentType) => {
+          const highWaterMark = 16 * 1024
+          const stream = new PassThrough({ highWaterMark })
+          stream.once('close', () => { if (!stream.writableFinished) disconnected.abort() })
+          const readable = Readable.toWeb(stream, {
+            strategy: { highWaterMark, size: (chunk: Uint8Array) => chunk.byteLength },
+          }) as ReadableStream<Uint8Array>
+          const response = new Response(readable, { status, headers: { 'content-type': contentType, 'cache-control': 'no-store' } })
+          opened = true
+          resolve(response)
+          return stream
+        },
+      }).then(unavailable, unavailable)
+    })
   }
 
   private async openReservation(key: string | undefined, linked?: LinkedReservation): Promise<{ origin: string; reservation: Reservation }> {
@@ -355,20 +427,53 @@ export class LocalInference {
     }
     const models = path === '/v1/models' && request.method === 'GET'
     if (!models && !(request.method === 'POST' && paths.has(path))) return reject(response, path, 404, 'Unknown inference endpoint.')
-    if (models && reserved !== undefined) return sendModel(response, reserved.model, reserved)
-    if (!models && reserved === undefined && active !== undefined && active.requestsLeft > 0) {
+    if (models) {
+      if (reserved !== undefined) return sendModel(response, reserved.model, reserved)
+      const deadline = AbortSignal.timeout(120_000)
+      try {
+        const selected = await this.selected()
+        if (response.destroyed || session.controller.signal.aborted) return
+        deadline.throwIfAborted()
+        return sendModel(response, selected.model)
+      } catch {
+        if (response.destroyed || session.controller.signal.aborted) return
+        return deadline.aborted ? reject(response, path, 504, 'The local model did not answer in time.')
+          : reject(response, path, 503, 'The selected local model is unavailable or still starting.')
+      }
+    }
+    if (reserved === undefined && active !== undefined && active.requestsLeft > 0) {
       return reject(response, path, 429, 'Capacity is reserved for another local client.')
     }
-    if (!models && reserved?.requestsLeft === 0) return reject(response, path, 429, 'This reservation has used its request allowance.')
-    if (!models && session.busy) return reject(response, path, 429, 'The local API is already handling a request.')
-    if (!models && request.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
+    if (reserved?.requestsLeft === 0) return reject(response, path, 429, 'This reservation has used its request allowance.')
+    if (session.busy) return reject(response, path, 429, 'The local API is already handling a request.')
+    if (request.headers['content-type']?.split(';')[0]?.trim().toLowerCase() !== 'application/json') {
       return reject(response, path, 415, 'Use application/json.')
     }
     const bodyLimit = reserved === undefined ? maxBody : LOCAL_INFERENCE_RESERVATION.maxBodyBytes
     const tooLarge = reserved === undefined ? 'Request body exceeds 1 MiB.' : `The reservation accepts request bodies up to ${bodyLimit / 1024} KiB.`
-    if (!models && Number(request.headers['content-length']) > bodyLimit) return reject(response, path, 413, tooLarge)
+    if (Number(request.headers['content-length']) > bodyLimit) return reject(response, path, 413, tooLarge)
 
-    if (!models) session.busy = true
+    const disconnected = new AbortController()
+    const stop = (): void => disconnected.abort()
+    response.once('close', stop)
+    try {
+      await this.generate(session, reserved, path as InferencePath, signal => readBody(request, bodyLimit, tooLarge, signal), {
+        signal: disconnected.signal,
+        reject: (status, message) => {
+          if (response.destroyed) return
+          if (response.headersSent) response.destroy()
+          else reject(response, path, status, message)
+        },
+        open: (status, contentType) => response.writeHead(status, { 'Cache-Control': 'no-store', 'Content-Type': contentType }),
+      })
+    } finally {
+      response.removeListener('close', stop)
+    }
+  }
+
+  private async generate(session: Session, reserved: Reservation | undefined, path: InferencePath,
+    read: (signal?: AbortSignal) => Promise<unknown>, output: InferenceOutput): Promise<void> {
+    session.busy = true
     const usage = reserved?.usage
     let charged = false
     let waitingForSlot = false
@@ -382,39 +487,32 @@ export class LocalInference {
     let upstreamStartedAt: number | undefined
     let completed = false
     let meter: ReturnType<typeof observeInferenceTokens> | undefined
-    const disconnected = new AbortController()
-    const stop = (): void => disconnected.abort()
-    response.once('close', stop)
     const deadline = AbortSignal.timeout(reserved === undefined ? 120_000 : LOCAL_INFERENCE_RESERVATION.requestTimeoutMs)
-    const signal = AbortSignal.any([disconnected.signal, session.controller.signal, deadline, ...(reserved === undefined ? [] : [reserved.controller.signal])])
+    const signal = AbortSignal.any([output.signal, session.controller.signal, deadline, ...(reserved === undefined ? [] : [reserved.controller.signal])])
     try {
-      const selected = await this.selected()
+      const selected = await beforeAbort(signal, () => this.selected())
       signal.throwIfAborted()
-      if (models) {
-        sendModel(response, selected.model)
-        return
-      }
       if (reserved !== undefined && selected.model !== reserved.model) {
-        return reject(response, path, 409, 'The selected model changed. Create a new reservation for this model.')
+        return output.reject(409, 'The selected model changed. Create a new reservation for this model.')
       }
       let input: unknown
       try {
-        const body = await readBody(request, bodyLimit, tooLarge, reserved === undefined ? undefined : signal)
-        input = inferenceInput(path as InferencePath, body, selected.model, reserved === undefined ? 8192 : LOCAL_INFERENCE_RESERVATION.maxOutputTokens)
+        const body = await read(reserved === undefined ? undefined : signal)
+        input = inferenceInput(path, body, selected.model, reserved === undefined ? 8192 : LOCAL_INFERENCE_RESERVATION.maxOutputTokens)
       } catch (error) {
         if (reserved !== undefined) signal.throwIfAborted()
-        if (!signal.aborted) reject(response, path, 400, error instanceof Error ? error.message : 'Invalid inference request.')
+        if (!signal.aborted) output.reject(400, error instanceof Error ? error.message : 'Invalid inference request.')
         return
       }
       signal.throwIfAborted()
       const reservedRoute = reserved === undefined ? undefined : selected.reservationRoute
       waitingForSlot = reservedRoute !== undefined
-      const route = reserved?.engine?.route ?? await (reservedRoute ?? selected.route)()
+      const route = reserved?.engine?.route ?? await beforeAbort(signal, reservedRoute ?? selected.route)
       const apiKey = reserved?.engine?.slot.apiKey ?? route.apiKey
       signal.throwIfAborted()
       const base = localModelEndpoint(route, selected.model)
       if (waitingForSlot && !await hasFreeSlot(base, apiKey, signal)) {
-        return reject(response, path, 429, 'The local model has no available slots. Try again when a request finishes.')
+        return output.reject(429, 'The local model has no available slots. Try again when a request finishes.')
       }
       signal.throwIfAborted()
       waitingForSlot = false
@@ -429,26 +527,25 @@ export class LocalInference {
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
         body: JSON.stringify(input),
       })
-      if (!upstream.ok || upstream.body === null) {
+      // A successful status without a response body cannot carry an inference result.
+      if (!upstream.ok || upstream.body === null || upstream.status === 204 || upstream.status === 205) {
         await upstream.body?.cancel()
-        reject(response, path, upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502, 'The local model could not complete this request.')
+        output.reject(upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502, 'The local model could not complete this request.')
         return
       }
       const contentType = upstream.headers.get('content-type') ?? 'application/json'
-      if (usage !== undefined && path !== '/v1/messages/count_tokens') meter = observeInferenceTokens(path as InferencePath, contentType)
-      response.writeHead(upstream.status, { 'Cache-Control': 'no-store', 'Content-Type': contentType })
+      if (usage !== undefined && path !== '/v1/messages/count_tokens') meter = observeInferenceTokens(path, contentType)
+      const sink = output.open(upstream.status, contentType)
       const body = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0])
-      if (meter?.stream === undefined) await pipeline(body, response, { signal })
-      else await pipeline(body, meter.stream, response, { signal })
+      if (meter?.stream === undefined) await pipeline(body, sink, { signal })
+      else await pipeline(body, meter.stream, sink, { signal })
       completed = true
     } catch {
-      if (response.destroyed || disconnected.signal.aborted || session.controller.signal.aborted) return
-      if (response.headersSent) response.destroy()
-      else if (reserved?.controller.signal.aborted) reject(response, path, 401, 'The reservation ended.')
-      else if (deadline.aborted) reject(response, path, 504, 'The local model did not answer in time.')
-      else reject(response, path, 503, 'The selected local model is unavailable or still starting.')
+      if (output.signal.aborted || session.controller.signal.aborted) return
+      if (reserved?.controller.signal.aborted) output.reject(401, 'The reservation ended.')
+      else if (deadline.aborted) output.reject(504, 'The local model did not answer in time.')
+      else output.reject(503, 'The selected local model is unavailable or still starting.')
     } finally {
-      response.removeListener('close', stop)
       if (usage !== undefined && !waitingForSlot) {
         charge()
         if (upstreamStartedAt !== undefined) usage.upstreamElapsedMs += performance.now() - upstreamStartedAt
@@ -464,8 +561,12 @@ export class LocalInference {
               accounting.output += tokens.output
             }
           }
-        } else if (!deadline.aborted && (disconnected.signal.aborted || session.controller.signal.aborted || reserved?.controller.signal.aborted)) usage.cancelled++
-        else usage.failed++
+        } else {
+          const reason: unknown = output.signal.reason
+          const timedOut = deadline.aborted || (reason instanceof DOMException && reason.name === 'TimeoutError')
+          if (!timedOut && (output.signal.aborted || session.controller.signal.aborted || reserved?.controller.signal.aborted)) usage.cancelled++
+          else usage.failed++
+        }
         this.recordUsage(usage)
       }
       if (reserved?.requestsLeft === 0 && reserved.engine !== undefined) {
@@ -473,7 +574,7 @@ export class LocalInference {
         reserved.engine = undefined
         slot.release()
       }
-      if (!models) session.busy = false
+      session.busy = false
     }
   }
 }

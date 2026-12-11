@@ -39,7 +39,7 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-async function fixture(withhold = false, engineReply?: () => { mime: string; text: string } | undefined, file?: string, observeSlots = false, engineSlots?: number) {
+async function fixture(withhold = false, engineReply?: () => { mime: string; text: string; status?: number } | undefined, file?: string, observeSlots = false, engineSlots?: number) {
   let forwarded = 0
   let closed = false
   let payload: unknown
@@ -64,7 +64,7 @@ async function fixture(withhold = false, engineReply?: () => { mime: string; tex
     key = request.headers.authorization
     const reply = engineReply?.()
     if (reply !== undefined) {
-      response.writeHead(200, { 'Content-Type': reply.mime })
+      response.writeHead(reply.status ?? 200, { 'Content-Type': reply.mime })
       response.write(reply.text.slice(0, 17))
       response.end(reply.text.slice(17))
     } else if (input.messages?.[0]?.content === 'fixture error') {
@@ -110,6 +110,99 @@ async function fixture(withhold = false, engineReply?: () => { mime: string; tex
         headers: { authorization: 'Bearer ' + credential, 'content-type': 'application/json' }, body: JSON.stringify(input) }),
   }
 }
+
+async function linkedReservation(provider: LocalInference) {
+  const selection = await provider.linkedModel()
+  return provider.reserveForLink({ ...selection, expiresAt: Date.now() + LOCAL_INFERENCE_RESERVATION.durationMs,
+    signal: new AbortController().signal, check() {}, ended() {} })
+}
+
+describe('linked reservations in the provider', () => {
+  it('uses the local chat validator and counts usage without a loopback credential', async () => {
+    const stream = 'data: {"choices":[{"delta":{"content":"Ready"}}]}\n\n'
+      + 'data: {"usage":{"prompt_tokens":7,"completion_tokens":2}}\n\ndata: [DONE]\n\n'
+    const server = await fixture(false, () => ({ mime: 'text/event-stream', text: stream }), undefined, false, 1)
+    const signal = new AbortController().signal
+    const ordinary = await server.api.reserve()
+    expect((await server.api.linkedChat(ordinary.id, JSON.stringify(body), signal)).status).toBe(401)
+    expect(server.api.revokeReservation(ordinary.id)).toBe(true)
+
+    const linked = await linkedReservation(server.api)
+    const send = (request: unknown) => server.api.linkedChat(linked.id, JSON.stringify(request), signal)
+    expect(linked).not.toHaveProperty('key')
+    expect((await server.request('/v1/chat/completions', body, { authorization: `Bearer ${linked.id}` })).status).toBe(401)
+    expect((await send({ ...body, messages: [{ role: 'user', content: 'é'.repeat(LOCAL_INFERENCE_RESERVATION.maxBodyBytes) }] })).status).toBe(413)
+    expect(server.api.reservation()?.requestsLeft).toBe(linked.requestsLeft)
+    expect((await send({ ...body, model: 'different-model' })).status).toBe(400)
+    expect((await send({ ...body, max_completion_tokens: LOCAL_INFERENCE_RESERVATION.maxOutputTokens + 1 })).status).toBe(400)
+    expect(server.forwarded()).toBe(0)
+
+    const answer = await send({ ...body, stream: true, baseURL: 'http://outside.invalid/' })
+    expect(answer.status).toBe(200)
+    expect(answer.headers.get('content-type')).toBe('text/event-stream')
+    expect(await answer.text()).toBe(stream)
+    expect(server.payload()).toMatchObject({ model, max_tokens: LOCAL_INFERENCE_RESERVATION.maxOutputTokens })
+    expect(server.payload()).not.toHaveProperty('baseURL')
+    expect(server.key()).toBe(`Bearer ${nativeKey}`)
+    await expect.poll(() => server.api.reservationUsage()).toMatchObject({
+      admitted: 3, completed: 1, failed: 2, upstreamRequests: 1, tokenUsage: { counted: 1, input: 7, output: 2 },
+    })
+  })
+
+  it.each(['consumer cancels', 'provider revokes'] as const)('runs one linked generation and cancels it when the %s', async how => {
+    const server = await fixture(false, undefined, undefined, false, 1)
+    const linked = await linkedReservation(server.api)
+    const prompt = JSON.stringify({ ...body, stream: true })
+    const signal = new AbortController().signal
+    const response = await server.api.linkedChat(linked.id, prompt, signal)
+    expect(response.status).toBe(200)
+    const reader = response.body!.getReader()
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain('fixture')
+    expect((await server.api.linkedChat(linked.id, prompt, signal)).status).toBe(429)
+    expect(server.forwarded()).toBe(1)
+    if (how === 'consumer cancels') await reader.cancel()
+    else {
+      expect(server.api.revokeReservation(linked.id)).toBe(true)
+      await expect(reader.read()).rejects.toThrow()
+    }
+    await expect.poll(server.closed).toBe(true)
+    await expect.poll(() => server.api.reservationUsage()).toMatchObject({ admitted: 1, completed: 0, cancelled: 1, upstreamRequests: 1 })
+  })
+
+  it('turns an empty upstream success into a linked failure without opening a body stream', async () => {
+    const server = await fixture(false, () => ({ mime: 'application/json', text: '', status: 204 }), undefined, false, 1)
+    const linked = await linkedReservation(server.api)
+    const response = await server.api.linkedChat(linked.id, JSON.stringify(body), new AbortController().signal)
+    expect(response.status).toBe(502)
+    expect(await response.json()).toMatchObject({ error: { type: 'api_error' } })
+    await expect.poll(() => server.api.reservationUsage()).toMatchObject({ admitted: 1, failed: 1, completed: 0, upstreamRequests: 1 })
+  })
+
+  it('counts a linked transport deadline as a failure before the shared deadline fires', async () => {
+    const server = await fixture(true, undefined, undefined, false, 1)
+    const linked = await linkedReservation(server.api)
+    const transport = new AbortController()
+    const pending = server.api.linkedChat(linked.id, JSON.stringify(body), transport.signal)
+    await expect.poll(server.forwarded).toBe(1)
+    transport.abort(new DOMException('The linked deadline elapsed.', 'TimeoutError'))
+    await pending
+    await expect.poll(() => server.api.reservationUsage()).toMatchObject({ admitted: 1, failed: 1, cancelled: 0, upstreamRequests: 1 })
+  })
+
+  it('reports the shared reserved deadline before a linked stream opens', async () => {
+    const server = await fixture(true, undefined, undefined, false, 1)
+    const linked = await linkedReservation(server.api)
+    const timeout = new AbortController()
+    const original = AbortSignal.timeout
+    vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms =>
+      ms === LOCAL_INFERENCE_RESERVATION.requestTimeoutMs ? timeout.signal : original(ms))
+    const pending = server.api.linkedChat(linked.id, JSON.stringify(body), new AbortController().signal)
+    await expect.poll(server.forwarded).toBe(1)
+    timeout.abort()
+    expect((await pending).status).toBe(504)
+    await expect.poll(() => server.api.reservationUsage()).toMatchObject({ admitted: 1, failed: 1, cancelled: 0, upstreamRequests: 1 })
+  })
+})
 
 describe('desktop local inference API', () => {
   it('authenticates before loading a model and limits its routes to inference', async () => {
