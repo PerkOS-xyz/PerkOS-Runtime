@@ -3206,11 +3206,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return ctx.knowledge.lendingNotes()
     },
     'remote.lendingAudit': id => {
-      if (!host.local) throw new Error(NOT_FROM_A_DEVICE)
+      if (!host.local || host.peer !== undefined) throw new Error(NOT_FROM_A_DEVICE)
       return remoteOf(host).lending.auditTrail(text(id, 'lending grant'))
     },
     'remote.exportLendingAudit': id => {
-      if (!host.local || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
+      if (!host.local || host.peer !== undefined || !host.saveAudit) throw new Error(NOT_FROM_A_DEVICE)
       const trail = remoteOf(host).lending.auditTrail(text(id, 'lending grant'))
       return host.saveAudit('lending-audit.json', JSON.stringify(trail, null, 2))
     },

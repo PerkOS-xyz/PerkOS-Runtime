@@ -9,6 +9,7 @@ import { createApi, NOT_FROM_A_DEVICE } from '../src/main/api'
 import { AppWindows } from '../src/main/app-windows'
 import { connectBridge, EVENT_CHANNEL } from '../src/main/bridge'
 import { forwardEvents } from '../src/main/events'
+import type { RemoteAccess } from '../src/main/remote'
 import { BOARD_VERSION, type BoardDelta } from '../src/shared/board-events'
 
 import { buildApi } from '../src/shared/client'
@@ -35,14 +36,14 @@ function makeWindow() {
 }
 
 let cleanup: () => Promise<void>
-function setup(registered: boolean) {
+function setup(registered: boolean, remote?: RemoteAccess) {
   const ctx = new Context()
   const first = makeWindow()
   const second = makeWindow()
   const windows = registered ? new AppWindows() : undefined
   windows?.add(first.window)
   windows?.add(second.window)
-  const disconnect = connectBridge(ctx, first.window, undefined, windows)
+  const disconnect = connectBridge(ctx, first.window, remote, windows)
   cleanup = async () => {
     disconnect()
     await ctx.fiber.dispose()
@@ -269,6 +270,21 @@ it('limits Desk profile commands to registered desktop main frames', async () =>
     await call(second.event, ...args)
     expect(run).toHaveBeenCalledTimes(1)
   }
+})
+
+it('allows only a registered desktop main frame to read and export lending audit data', async () => {
+  const trail = { receiptHashes: ['test-hash'] }
+  const auditTrail = vi.fn(() => trail)
+  const { second } = setup(true, { lending: { auditTrail } } as unknown as RemoteAccess)
+  const read = handlers.get('perkos:remote.lendingAudit')!
+  const exportAudit = handlers.get('perkos:remote.exportLendingAudit')!
+  await expect(read(makeWindow().event, 'grant')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(exportAudit({ ...second.event, senderFrame: {} }, 'grant')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  expect(auditTrail).not.toHaveBeenCalled()
+  expect(save).not.toHaveBeenCalled()
+  await expect(read(second.event, 'grant')).resolves.toEqual(trail)
+  await expect(exportAudit(second.event, 'grant')).resolves.toBe(false)
+  expect(save).toHaveBeenCalledWith(second.window, expect.objectContaining({ title: 'Export audit trail' }))
 })
 
 it('previews and applies Desk updates only from a registered desktop main frame', async () => {

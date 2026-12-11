@@ -189,7 +189,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'mcp.list': () => remote?.connectedAgents() ?? [],
   }
   const protectedWindowCalls = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
-    'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat',
+    'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat', 'remote.lendingAudit', 'remote.exportLendingAudit',
     'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant',
     'tasks.deskHandoffs', 'tasks.offerDeskHandoff', 'tasks.decideDeskHandoff',
     'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile', 'tasks.knowledgeEvidence', 'desks.activationSummary', 'desks.updateFromFile'])
