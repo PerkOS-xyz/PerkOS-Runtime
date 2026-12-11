@@ -598,6 +598,7 @@ const UNTOUCHED_RETRY_SUFFIX = '. Retrying in 10 minutes.'
 const BROKEN_MAIN_NOTICE = 'merge-untouched-tests'
 const TASK_OWNERSHIP_LOST = new Error('This computer lost the task.')
 class UntouchedMergeRetry extends Error {}
+class BuildWorkspaceAccessWait extends Error {}
 
 function retryUntouchedMerge(error: unknown): string {
   if (error instanceof UntouchedMergeRetry) return error.message
@@ -1395,7 +1396,8 @@ export class Work extends Service {
           this.startTask(taskId, undefined, true)
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error)
-          this.ctx.projects.recordBuild(taskId, isFolderWait(reason)
+          if (error instanceof BuildWorkspaceAccessWait) this.waitForBuildWorkspace(task, reason)
+          else this.ctx.projects.recordBuild(taskId, isFolderWait(reason)
             ? { status: 'Backlog', dispatchState: null, waitNotice: reason }
             : { status: 'Backlog', dispatchState: 'held', error: reason })
         }
@@ -3463,7 +3465,8 @@ export class Work extends Service {
       if (task?.status !== 'In progress' || task.dispatchState !== 'after_update' || !this.ctx.projects.owns(task)) continue
       try { this.startTask(taskId, undefined, true) } catch (error) {
         const notice = error instanceof Error ? error.message : String(error)
-        this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'failed', waitNotice: null, error: notice })
+        if (error instanceof BuildWorkspaceAccessWait) this.waitForBuildWorkspace(task, notice)
+        else this.ctx.projects.recordBuild(taskId, { status: 'Backlog', dispatchState: 'failed', waitNotice: null, error: notice })
         this.logStartRefused(taskId, notice)
       }
     }
@@ -3577,6 +3580,7 @@ export class Work extends Service {
         agentId = task.agentId!
         agent = this.ctx.bots.get(agentId)!
       }
+      this.requireDeskWorkspaceAccess(task, agent)
       if (cannotRunCommands(agent, task.projectId)) {
         this.queueCommandRetry(task, agent, by)
         return
@@ -3676,6 +3680,7 @@ export class Work extends Service {
         && (task.agentId !== seat.agentId || task.ownerNode !== seat.nodeId)) {
         throw new Error('The build assignment no longer matches the builder seat.')
       }
+      this.requireDeskWorkspaceAccess(task, agent)
       const accessBlock = buildAccessNotice(agent, project.id)
       if (checkAccess && accessBlock) throw new Error(`${agent.name}: ${accessBlock}`)
       if (!localRuntimeAccess(this.ctx, agent.runtime).includes(project.access ?? 'ask')) throw new Error(NO_ACCESS_BUILDER)
@@ -7876,12 +7881,16 @@ export class Work extends Service {
     })
     if (borrowedReview) return
     const agent = this.ctx.bots.get(task.agentId ?? '')
-    if (agent !== undefined && cannotRunCommands(agent, task.projectId)) this.queueCommandRetry(task, agent, from)
-    else {
-      try { this.start(taskId, from) } catch (error) {
-        if (!(error instanceof Error && isFolderWait(error.message))) throw error
+    try {
+      if (agent !== undefined && cannotRunCommands(agent, task.projectId)) {
+        this.requireDeskWorkspaceAccess(task, agent)
+        this.queueCommandRetry(task, agent, from)
+      } else this.start(taskId, from)
+    } catch (error) {
+      if (error instanceof BuildWorkspaceAccessWait) this.waitForBuildWorkspace(task, error.message, from)
+      else if (error instanceof Error && isFolderWait(error.message)) {
         this.ctx.projects.record(taskId, { status: 'Backlog', waitNotice: error.message }, from)
-      }
+      } else throw error
     }
   }
 
@@ -8068,19 +8077,20 @@ export class Work extends Service {
         this.push(true)
         continue
       }
-      if (stage && stage.kind !== 'legacy') {
-        try {
+      try {
+        if (stage && stage.kind !== 'legacy') {
           const retryQueued = run.manual !== true && this.ctx.projects.project(task.projectId)?.autoRun === true
           this.stageAgent(task, stage, !retryQueued)
-        } catch (error) {
-          this.removeRun(id)
-          this.slotWaits.delete(id)
-          this.activity.forget(id)
-          this.ctx.projects.recordBuild(id, { status: 'Backlog', dispatchState: 'held', error: error instanceof Error ? error.message : String(error) })
-          this.note()
-          this.push(true)
-          continue
-        }
+        } else if (agent !== undefined) this.requireDeskWorkspaceAccess(task, agent)
+      } catch (error) {
+        this.removeRun(id)
+        this.slotWaits.delete(id)
+        this.activity.forget(id)
+        if (error instanceof BuildWorkspaceAccessWait) this.waitForBuildWorkspace(task, error.message, run.by)
+        else this.ctx.projects.recordBuild(id, { status: 'Backlog', dispatchState: 'held', error: error instanceof Error ? error.message : String(error) })
+        this.note()
+        this.push(true)
+        continue
       }
       if (agent && cannotRunCommands(agent, task.projectId)) {
         this.removeRun(id)
@@ -9496,6 +9506,22 @@ export class Work extends Service {
     }
 
     this.ctx.projects.recordBuild(task.id, { status: 'Backlog', dispatchState: 'failed', error: String(redact(reason)), waitNotice: null })
+  }
+
+  private requireDeskWorkspaceAccess(task: Task, agent: Bot): void {
+    const check = accessCheckForProject(agent.accessCheck, task.projectId)
+    if (check === undefined || (check.folderReady && check.passed.edit)) return
+    if (this.ctx.projects.project(task.projectId)?.desk === undefined) return
+    const folder = this.ctx.projects.readyFolder(task.projectId)
+    if (folder === undefined || folder.common !== undefined) return
+    const reason = agentAccessBlock(check)
+    if (reason !== undefined) throw new BuildWorkspaceAccessWait(`${agent.name}: ${reason}`)
+  }
+
+  private waitForBuildWorkspace(task: Task, waitNotice: string, by?: StartInitiator): void {
+    this.ctx.projects.recordBuild(task.id, {
+      status: 'Backlog', dispatchState: 'prerequisite_wait', error: null, waitNotice,
+    }, by)
   }
 
   private queueCommandRetry(task: Task, agent: Bot, by?: StartInitiator): void {
