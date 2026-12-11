@@ -55,6 +55,7 @@ export async function reviewCheckStates(ctx: Context, task: Task): Promise<Array
   const exact = (entry: LogEntry) => entry.attemptId === attempt.attemptId && entry.runId === attempt.runId
   const start = log.entries.findLast(entry => entry.event === 'task.started' && entry.nodeId === owner && exact(entry))
   const startedAt = start === undefined ? undefined : Date.parse(start.ts)
+  // Silent: An unreadable worktree cannot verify the recorded tree.
   const tree = task.worktree && states.includes('receipt') ? await reviewedTree(task.worktree).catch(() => undefined) : undefined
   return states.map((state, index) => {
     const line = proof[index]!
