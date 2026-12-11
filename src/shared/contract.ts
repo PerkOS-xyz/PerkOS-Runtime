@@ -1508,6 +1508,8 @@ export interface LocalInferenceReservationUsage {
   cancelled: number
   upstreamRequests: number
   upstreamElapsedMs: number
+  /** Engine-reported usage for completed generations in this reservation. */
+  tokenUsage?: { counted: number; unreported: number; input: number; output: number }
 }
 
 export interface LocalInferenceApi {

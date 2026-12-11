@@ -117,6 +117,11 @@ export function LocalInferenceControls({ model }: { model?: string }) {
             <dt>Failed or cancelled</dt><dd>{usage.failed} failed · {usage.cancelled} cancelled</dd>
             <dt>Engine requests</dt><dd>{usage.upstreamRequests}</dd>
             <dt>Elapsed for engine requests</dt><dd>{usage.upstreamElapsedMs.toLocaleString()} ms</dd>
+            {usage.tokenUsage && <>
+              <dt>Reported input tokens</dt><dd>{usage.tokenUsage.counted > 0 ? usage.tokenUsage.input.toLocaleString() : '—'}</dd>
+              <dt>Reported output tokens</dt><dd>{usage.tokenUsage.counted > 0 ? usage.tokenUsage.output.toLocaleString() : '—'}</dd>
+              <dt>Token counts reported</dt><dd>{usage.tokenUsage.counted} of {usage.tokenUsage.counted + usage.tokenUsage.unreported} completed generations</dd>
+            </>}
           </dl>}
         </details>
         {feedback && <p className={failed ? 'error-line' : 'hint'} role={failed ? 'alert' : 'status'}>{feedback}</p>}

@@ -6,6 +6,7 @@ import { pipeline } from 'node:stream/promises'
 import type { EngineRoute } from './core/runtime'
 import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation, type LocalInferenceReservationUsage, type LocalInferenceReservedConnection } from '../shared/contract'
 import { inferenceInput, type InferencePath } from './inference-input'
+import { observeInferenceTokens } from './inference-tokens'
 
 const maxBody = 1024 ** 2
 const host = '127.0.0.1'
@@ -111,7 +112,9 @@ export class LocalInference {
   }
 
   reservationUsage(): LocalInferenceReservationUsage | null {
-    return this.latestUsage === undefined ? null : { ...this.latestUsage, upstreamElapsedMs: Math.round(this.latestUsage.upstreamElapsedMs) }
+    const usage = this.latestUsage
+    return usage === undefined ? null : { ...usage, tokenUsage: usage.tokenUsage === undefined ? undefined : { ...usage.tokenUsage },
+      upstreamElapsedMs: Math.round(usage.upstreamElapsedMs) }
   }
 
   async reserve(): Promise<LocalInferenceReservedConnection> {
@@ -124,7 +127,8 @@ export class LocalInference {
     const id = randomUUID()
     const key = randomBytes(32).toString('base64url')
     const { durationMs, requests } = LOCAL_INFERENCE_RESERVATION
-    const usage = { id, model, admitted: 0, completed: 0, failed: 0, cancelled: 0, upstreamRequests: 0, upstreamElapsedMs: 0 }
+    const usage: LocalInferenceReservationUsage = { id, model, admitted: 0, completed: 0, failed: 0, cancelled: 0,
+      upstreamRequests: 0, upstreamElapsedMs: 0, tokenUsage: { counted: 0, unreported: 0, input: 0, output: 0 } }
     const reservation = {
       id, model, usage, digest: credentialDigest(key), requestsLeft: requests, expiresAt: Date.now() + durationMs,
       controller: new AbortController(),
@@ -228,6 +232,7 @@ export class LocalInference {
     }
     let upstreamStartedAt: number | undefined
     let completed = false
+    let meter: ReturnType<typeof observeInferenceTokens> | undefined
     const disconnected = new AbortController()
     const stop = (): void => disconnected.abort()
     response.once('close', stop)
@@ -274,10 +279,12 @@ export class LocalInference {
         reject(response, path, upstream.status >= 400 && upstream.status < 500 ? upstream.status : 502, 'The local model could not complete this request.')
         return
       }
-      response.writeHead(upstream.status, {
-        'Cache-Control': 'no-store', 'Content-Type': upstream.headers.get('content-type') ?? 'application/json',
-      })
-      await pipeline(Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]), response, { signal })
+      const contentType = upstream.headers.get('content-type') ?? 'application/json'
+      if (usage !== undefined && path !== '/v1/messages/count_tokens') meter = observeInferenceTokens(path as InferencePath, contentType)
+      response.writeHead(upstream.status, { 'Cache-Control': 'no-store', 'Content-Type': contentType })
+      const body = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0])
+      if (meter?.stream === undefined) await pipeline(body, response, { signal })
+      else await pipeline(body, meter.stream, response, { signal })
       completed = true
     } catch {
       if (response.destroyed || disconnected.signal.aborted || session.controller.signal.aborted) return
@@ -289,8 +296,19 @@ export class LocalInference {
       response.removeListener('close', stop)
       if (usage !== undefined) {
         if (upstreamStartedAt !== undefined) usage.upstreamElapsedMs += performance.now() - upstreamStartedAt
-        if (completed) usage.completed++
-        else if (!deadline.aborted && (disconnected.signal.aborted || session.controller.signal.aborted || reserved?.controller.signal.aborted)) usage.cancelled++
+        if (completed) {
+          usage.completed++
+          const accounting = usage.tokenUsage
+          if (meter !== undefined && accounting !== undefined) {
+            const tokens = meter.tokens()
+            if (tokens === undefined) accounting.unreported++
+            else {
+              accounting.counted++
+              accounting.input += tokens.input
+              accounting.output += tokens.output
+            }
+          }
+        } else if (!deadline.aborted && (disconnected.signal.aborted || session.controller.signal.aborted || reserved?.controller.signal.aborted)) usage.cancelled++
         else usage.failed++
       }
       if (!models) session.busy = false
