@@ -18,6 +18,7 @@ import { Scheduler } from '../src/main/core/scheduler'
 import { Work } from '../src/main/core/work'
 import { linkGrants } from '../src/main/link-permission'
 import * as router from '../src/main/plugins/router'
+import { handoverOperationId } from '../src/main/plugins/router/handover-receipt'
 import { LINK_ACTIONS, type Task } from '../src/shared/contract'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { EXPIRED_TASK_LEASE_RULE, TASK_LEASE_TAKEOVER_MS } from '../src/shared/routing'
@@ -323,6 +324,72 @@ it('moves a ready task in one write and journals where it went and why', async (
   expect(await ctx.scheduler.look()).toEqual([])
   expect(() => ctx.work.start(task.id)).toThrow('Destination does this task')
   expect(ctx.work.states()).toEqual([])
+})
+
+it('recovers the exact signed handover after a lost response and a restart', async () => {
+  const counter = task.ownerCounter!
+  const from = ctx.nodes.self().id
+  const allow = () => linkGrants.set(ctx.root, id => id === peer.peer ? {
+    projects: [projectId], agents: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: 1, givenBy: 'Owner',
+  } : undefined)
+  ctx.projects.setRouter(projectId, { nodeId: peer.peer!, name: 'Router', moves: true })
+  allow()
+  const id = handoverOperationId(projectId, task.id, from, counter, peer.peer!, target)
+  const operation = { id, projectId, counter }
+  const send = (to = target, details = operation, receiptOnly = false, deadline = Date.now() + 5_000) =>
+    createApi(ctx, peer).handlers['router.handover']!(task.id, to, {
+      ...why, expectedAgentId: builderId, deadline, operation: { ...details, ...(receiptOnly ? { receiptOnly: true } : {}) },
+    })
+
+  const at = Date.now() - 301_000
+  patch({ route: { moves: 0, at, last: [{ ...why, at, from, to: target.ownerNode, receipt: id }] } })
+  expect(await send(target, operation, true)).toEqual({ moved: false, reason: 'handover receipt unavailable' })
+  const firstWrite = vi.spyOn(ctx.oplog, 'write')
+  await send() // The transport discards this response.
+  expect(firstWrite).toHaveBeenCalledOnce()
+  expect(ctx.projects.task(task.id)).toMatchObject({ ...target, ownerCounter: counter + 1, route: { moves: 1 } })
+  const archived = await ctx.oplog.compact(Date.now() + 31 * 24 * 60 * 60_000)
+  expect(archived).toBeGreaterThan(0)
+  expect(ctx.oplog.since(projectScope(projectId), {}).some(op => op.field === 'route')).toBe(false)
+  await ctx.fiber.dispose()
+
+  ctx = await computer(dataDir)
+  await ctx.plugin(router, { dataDir })
+  allow()
+  const write = vi.spyOn(ctx.oplog, 'write')
+  const folder = vi.spyOn(ctx.projects, 'computerFolderReady').mockResolvedValue(false)
+  expect(await send(target, operation, true, 0)).toEqual({ moved: true })
+  expect(await send(target, operation, false, 0)).toEqual({ moved: true })
+  expect(folder).not.toHaveBeenCalled()
+  expect(await send({ ...target, agentId: 'different' }, operation, true)).toMatchObject({ moved: false, reason: 'invalid handover identity' })
+  expect(await send(target, { ...operation, projectId: 'different' }, true)).toMatchObject({ moved: false, reason: 'invalid handover identity' })
+  linkGrants.delete(ctx.root)
+  expect(await send(target, operation, true)).toMatchObject({ moved: false, reason: 'router handover is no longer authorized' })
+  allow()
+  ctx.projects.setRouter(projectId, { nodeId: 'replacement', name: 'Replacement', moves: true })
+  expect(await send(target, operation, true)).toMatchObject({ moved: false, reason: 'only the project router may ask by itself' })
+  expect(write.mock.calls.filter(([, entity]) => entity === 'task')).toEqual([])
+  expect(ctx.projects.task(task.id)).toMatchObject({ ...target, ownerCounter: counter + 1, route: { moves: 1 } })
+})
+
+it('refuses a handover when the link is revoked during the folder check', async () => {
+  ctx.projects.setRouter(projectId, { nodeId: peer.peer!, name: 'Router', moves: true })
+  linkGrants.set(ctx.root, () => ({
+    projects: [projectId], agents: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: 1, givenBy: 'Owner',
+  }))
+  const counter = task.ownerCounter!
+  const id = handoverOperationId(projectId, task.id, ctx.nodes.self().id, counter, peer.peer!, target)
+  vi.spyOn(ctx.projects, 'computerFolderReady').mockImplementation(async () => {
+    linkGrants.delete(ctx.root)
+    return true
+  })
+  const write = vi.spyOn(ctx.oplog, 'write')
+  const result = await createApi(ctx, peer).handlers['router.handover']!(task.id, target, {
+    ...why, operation: { id, projectId, counter },
+  })
+  expect(result).toEqual({ moved: false, reason: 'router handover is no longer authorized' })
+  expect(write).not.toHaveBeenCalled()
+  expect(ctx.projects.task(task.id)).toMatchObject({ ownerNode: ctx.nodes.self().id, ownerCounter: counter })
 })
 
 it.each([
