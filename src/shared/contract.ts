@@ -1397,6 +1397,8 @@ export interface BuiltinView {
     memoryGb: number
     /** How much of the memory a local model may use. */
     budgetGb: number
+    /** Snapshot from the computer's load sampler. Older nodes may omit it. */
+    freeMemory?: { gb: number; at: number }
     /** Free disk where the models are kept; absent when it could not be read. */
     freeDiskGb?: number
     /** Why no local model can run on it, when none can. */
@@ -1419,6 +1421,8 @@ export interface BuiltinModelView {
   source: string
   /** The model this variant was made from, when applicable. */
   base?: string
+  /** Format reported by the catalog filename, when recognizable. */
+  quantization?: string
   /** Seen to load and answer on the pinned engine. */
   tested: boolean
   sizeGb: number
@@ -2307,6 +2311,8 @@ export interface NodeLoadSample extends NodeDiskReading {
   tempC?: number
   tempCriticalC?: number
   memoryFreePercent: number
+  /** Unallocated physical memory. The pressure percentage may use a different measure. */
+  memoryFreeBytes?: number
   /** Aggregate Electron CPU and working-set memory. Older peers report CPU as a share of all cores. */
   app?: { cpuPercent: number; memoryBytes: number; cpuUnit?: 'percentOfOneCore' }
   work: NodeWorkLoad

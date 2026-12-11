@@ -969,6 +969,50 @@ it('edits with the linked computer’s Codex catalog and its default', async () 
   expect(select.selectedOptions[0].textContent).toBe("gpt-6.1-sol (not in this CLI's list)")
 })
 
+it('shows local model readiness from the selected node and omits stale free memory', async () => {
+  const studioModel = {
+    id: 'studio-model', label: 'Studio local model', quantization: 'Q4_K_M', needMemoryGb: 14.2, fitsMemory: true, onDisk: true,
+    loaded: { context: 32768 },
+  }
+  const builtin = { ...runtime, id: 'builtin', models: [studioModel.id], defaultModel: studioModel.id,
+    builtin: {
+      computer: { budgetGb: 38.4, freeMemory: { gb: 21.6, at: Date.now() } },
+      execution: { context: 65536, slots: 2, pending: true },
+      models: [studioModel],
+    },
+  }
+  const laptop = { ...builtin, builtin: { ...builtin.builtin,
+    computer: { budgetGb: 19.2, freeMemory: { gb: 17.5, at: Date.now() - 60_000 } },
+    models: [{ ...studioModel, label: 'Laptop local model', loaded: undefined }],
+  } }
+  const bot = { ...existing, runtime: 'builtin', model: '' }
+  call.mockImplementation(async (id, method) => method === 'runtimes.list' ? [id === 'studio' ? builtin : laptop] : undefined)
+  const show = async computer => act(async () => root.render(<BotDialog bot={bot} computer={computer} runtimes={[]} onClose={() => {}} onSaved={() => {}} />))
+  const hint = () => container.querySelector('#bot-model + [role="status"]').textContent
+  await show(nodes[0])
+  expect(hint()).toContain('Studio local model · Q4_K_M on Studio Mac')
+  expect(hint()).toContain('65,536 tokens per request, up to 2 concurrent requests after the next model start')
+  expect(hint()).toContain('Currently loaded with 32,768 tokens per request')
+  expect(hint()).toContain('Estimated memory 14.2 GB of 38.4 GB budget')
+  expect(hint()).toContain('21.6 GB free at')
+
+  await show(nodes[1])
+  expect(hint()).toContain('Laptop local model · Q4_K_M on Laptop')
+  expect(hint()).toContain('Current free memory unknown')
+  expect(hint()).not.toContain('Studio local model')
+  expect(hint()).not.toContain('17.5 GB')
+})
+
+it('explains why an agent cannot use the built-in model on its computer', async () => {
+  const builtin = { ...runtime, id: 'builtin', models: [], defaultModel: '', state: 'unavailable',
+    builtin: { computer: { blocked: 'This computer has too little memory.' }, models: [] },
+  }
+  call.mockImplementation(async (_id, method) => method === 'runtimes.list' ? [builtin] : undefined)
+  await act(async () => root.render(<BotDialog bot={{ ...existing, runtime: 'builtin' }} computer={nodes[0]} runtimes={[]} onClose={() => {}} onSaved={() => {}} />))
+  expect(container.querySelector('#bot-model + [role="status"]').textContent)
+    .toContain('This computer has too little memory. Check Settings → Models on Studio Mac, or select another runtime.')
+})
+
 it('retains a saved Codex model that the CLI no longer lists', async () => {
   const codex = { ...runtime, id: 'codex', models: ['gpt-6.2-sol'], defaultModel: 'gpt-6.2-sol' }
   const bot = { id: 'existing', name: 'Builder', role: 'builder', runtime: 'codex', model: 'older-model', instructions: '', createdAt: 1 }
