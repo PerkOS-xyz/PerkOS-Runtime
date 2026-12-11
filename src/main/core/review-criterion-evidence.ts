@@ -4,11 +4,12 @@ import { open } from 'node:fs/promises'
 import { join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Task, TaskProof } from '../../shared/contract'
-import { currentCapture, currentCheck, type ReviewArtifact } from '../../shared/review-criterion-evidence'
+import { currentCapture, currentCheck, reviewCheckState, type ReviewArtifact, type ReviewCheckState } from '../../shared/review-criterion-evidence'
 import { gitReviewPatch } from './git-review-feedback'
 import { reviewedTree } from './reviewer-merge'
 import { field } from './json'
 import { checkEvidenceDigest } from './proof'
+import type { LogEntry } from '../../shared/logs'
 
 async function verifyPng(dataDir: string, sha: string): Promise<boolean> {
   const file = await open(join(dataDir, 'proof-images', sha + '.png'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
@@ -32,6 +33,45 @@ export function artifactProof(task: Task, artifact: ReviewArtifact): TaskProof |
   if (artifact.kind === 'check') return currentCheck(task, artifact.receipt)
 }
 
+function recordedReceipt(entry: LogEntry, proof: TaskProof, owner: string): boolean {
+  return entry.event === 'check.finished' && entry.nodeId === owner && proof.executionReceipt !== undefined
+    && field(entry.data, 'executionReceipt') === proof.executionReceipt && field(entry.data, 'evidenceDigest') === checkEvidenceDigest(proof)
+}
+
+function sameRecordedCheck(entry: LogEntry, proof: TaskProof, owner: string): boolean {
+  return entry.event === 'check.finished' && entry.nodeId === owner && field(entry.data, 'command') === proof.command
+    && field(entry.data, 'label') === proof.label.slice(0, 60) && field(entry.data, 'status') === proof.status
+    && field(entry.data, 'tree') === proof.tree && field(entry.data, 'computer') === proof.computer
+}
+
+export async function reviewCheckStates(ctx: Context, task: Task): Promise<Array<ReviewCheckState | null>> {
+  const proof = task.proof ?? []
+  const states = proof.map(line => reviewCheckState(task, line) ?? null)
+  const attempt = task.attempt
+  if (attempt === undefined || !states.some(state => state === 'receipt' || state === 'recorded')) return states
+  const owner = ctx.nodes.self().id
+  const log = await ctx.get('log')?.query({ eventPrefixes: ['check.finished', 'task.started'], projectId: task.projectId, taskId: task.id, limit: 200 })
+  if (!log) return states
+  const exact = (entry: LogEntry) => entry.attemptId === attempt.attemptId && entry.runId === attempt.runId
+  const start = log.entries.findLast(entry => entry.event === 'task.started' && entry.nodeId === owner && exact(entry))
+  const startedAt = start === undefined ? undefined : Date.parse(start.ts)
+  // Silent: An unreadable worktree cannot verify the recorded tree.
+  const tree = task.worktree && states.includes('receipt') ? await reviewedTree(task.worktree).catch(() => undefined) : undefined
+  return states.map((state, index) => {
+    const line = proof[index]!
+    if (state === 'recorded' && line.computer !== undefined && log.entries.some(entry =>
+      exact(entry) && field(entry.data, 'proofSource') === 'peer' && sameRecordedCheck(entry, line, owner))) return 'peer'
+    if (state === 'recorded' && startedAt !== undefined && line.at < startedAt && log.entries.some(entry => {
+      const recordedAt = Date.parse(entry.ts)
+      return !!entry.runId && !exact(entry) && sameRecordedCheck(entry, line, owner) && recordedAt >= line.at && recordedAt < startedAt
+    })) return 'historical'
+    if (state !== 'receipt') return state
+    const records = log.entries.filter(entry => recordedReceipt(entry, line, owner))
+    if (records.some(exact)) return !task.worktree || (line.tree !== undefined && line.tree === tree) ? 'verified' : 'unverified'
+    return records.some(entry => entry.attemptId && entry.runId) ? 'historical' : 'unverified'
+  })
+}
+
 export async function verifiedReviewArtifact(ctx: Context, task: Task, artifact: ReviewArtifact): Promise<string | undefined> {
   if (artifact.kind === 'diff') {
     const diff = await gitReviewPatch(task)
@@ -51,7 +91,6 @@ export async function verifiedReviewArtifact(ctx: Context, task: Task, artifact:
   const journal = await ctx.get('log')?.query({
     eventPrefix: 'check.finished', projectId: task.projectId, taskId: task.id, attemptId: attempt.attemptId, limit: 200,
   })
-  if (!journal?.entries.some(entry => entry.event === 'check.finished' && entry.nodeId === owner && entry.runId === attempt.runId
-    && field(entry.data, 'executionReceipt') === artifact.receipt && field(entry.data, 'evidenceDigest') === checkEvidenceDigest(proof))) return undefined
+  if (!journal?.entries.some(entry => entry.runId === attempt.runId && recordedReceipt(entry, proof, owner))) return undefined
   return `${proof.label} (${proof.status})`
 }

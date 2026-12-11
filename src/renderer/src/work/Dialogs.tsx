@@ -16,6 +16,7 @@ import { TaskFiles, type FileJump } from './TaskFiles'
 import { type CSSProperties, type ReactNode, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitPullRequest, SquareTerminal, X } from 'lucide-react'
 import type { Project, Task, TaskDiff, TaskConflict, TaskDraft, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
+import { reviewChecksRevision, reviewCheckState, type ReviewCheckState } from '../../../shared/review-criterion-evidence'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
 import { folderDeliveryApprovalRevision, reviewDeliveryLabel, reviewDeliveryRevision, editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
 import { BLOCKED_PROOF_NOTICE, isMergeTurnWaiting, MERGE_RUNNING, MERGE_TURN_WAITING, repairsToday } from '../../../shared/review-exits'
@@ -193,19 +194,32 @@ export function LookAfterMerge({ taskId, look, proof }: { taskId: string; look: 
   )
 }
 
+const CHECK_STATE: Record<ReviewCheckState, string> = {
+  historical: 'Earlier check · no verified receipt for this delivery',
+  'other-tree': 'Check of a different tree',
+  reused: 'Reused result · no execution receipt for this attempt',
+  recorded: 'Recorded result · no execution receipt',
+  peer: 'Check from a linked computer · no owner execution receipt',
+  receipt: 'Receipt available · verification required',
+  unverified: 'Receipt could not be verified for this delivery',
+  verified: 'Verified for this attempt',
+}
+
 /** The checks run on a task's work and what shipping it did; a failed check shows what it printed. */
-function ProofList({ taskId, proof }: { taskId: string; proof: TaskProof[] }) {
+function ProofList({ taskId, proof, checks }: { taskId: string; proof: TaskProof[]; checks?: Array<ReviewCheckState | null> }) {
   const icon = { passed: CircleCheck, failed: CircleX, skipped: CircleMinus }
   return (
     <ul className="proof-list" aria-label="Checks of the work">
       {proof.map((line, index) => {
         const Icon = icon[line.status]
+        const check = checks?.[index]
         const link = isShipping(line) && line.note?.startsWith('https://') === true ? line.note : undefined
         return (
           <li key={`${line.label}-${index}`} data-status={line.status}>
             <div className="proof-row">
               <Icon className="proof-icon" aria-label={line.status} />
               <span className="proof-label">{line.label}</span>
+              {check && <small className="field-hint">{CHECK_STATE[check]}</small>}
               {line.captureToolFailure && <span title={line.captureToolFailure}>Could not capture (tool)</span>}
               {line.command !== undefined && <code className="proof-command">{line.command}</code>}
               {link !== undefined && <button type="button" className="ghost icon-label proof-link" onClick={() => void window.perkos.openExternal(link)}><ExternalLink aria-hidden="true" />Open on GitHub</button>}
@@ -591,6 +605,23 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
     )
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
+  const checkRevision = inReview && task?.proof?.some(line => line.command !== undefined) ? reviewChecksRevision(task) : undefined
+  const checkProof = task?.proof
+  const checkTaskId = task?.id
+  const [ownerChecks, setOwnerChecks] = useState<{ revision: string; proof: TaskProof[]; checks: Array<ReviewCheckState | null> }>()
+  useEffect(() => {
+    const readChecks = window.perkos?.tasks?.reviewChecks
+    if (checkTaskId === undefined || checkRevision === undefined || checkProof === undefined || readChecks === undefined) return
+    let active = true
+    void readChecks(checkTaskId, checkRevision).then(checks => {
+      if (active && Array.isArray(checks) && checks.length === checkProof.length) setOwnerChecks({ revision: checkRevision, proof: checkProof, checks })
+    }, () => {})
+    return () => { active = false }
+  }, [checkTaskId, checkRevision, checkProof])
+  const checks = checkRevision === undefined || !task ? undefined
+    : ownerChecks?.revision === checkRevision && ownerChecks.proof === checkProof ? ownerChecks.checks
+      : checkProof?.map(line => reviewCheckState(task, line) ?? null)
+
   const supportDelivery = task?.supportDeliveries?.at(-1)
   const folderApproval = folderDeliveryApprovalRevision(task)
   const mergeReuse = task?.mergeRequest?.mergeCheckReuse || task?.mergeCheckReuse
@@ -954,7 +985,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               )}
 
               {task?.lookAfterMerge !== undefined && <LookAfterMerge taskId={task.id} look={task.lookAfterMerge} proof={task.proof} />}
-              {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} />}
+              {run === undefined && away === undefined && task?.proof !== undefined && <ProofList taskId={task.id} proof={task.proof} checks={checks} />}
               {mergeReuse && <ul className="proof-list" aria-label="Reused merge checks">
                 {mergeReuse.split('\n').map((line, index) => <li key={index}>{line}</li>)}
               </ul>}
@@ -973,7 +1004,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     : task.reviewAttempt ? 'This task is being reviewed.'
                       : run !== undefined || away !== undefined || ['queued', 'working', 'after_update'].includes(task.dispatchState ?? '') ? 'Work is in progress.' : undefined} />}
               {task !== undefined && <ReviewCriterionEvidence key={'criterion-evidence:' + task.id + (reviewDiff?.path ?? '') + (reviewDiff?.sha256 ?? '')}
-                task={task} editable={inReview && !onDevice && !shipping}
+                task={task} editable={inReview && !onDevice && !shipping} checks={checks}
                 diff={reviewDiff?.revision === reviewDeliveryRevision(task) ? { kind: 'diff', path: reviewDiff.path, sha256: reviewDiff.sha256 } : undefined} />}
               {run === undefined && away === undefined && task?.error !== undefined && <p className="error-line" role="status">Last try: {task.error}</p>}
               {mergeOutput !== undefined && <details>

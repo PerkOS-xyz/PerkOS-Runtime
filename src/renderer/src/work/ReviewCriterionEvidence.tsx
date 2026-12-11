@@ -1,11 +1,11 @@
 import { useState } from 'react'
 import type { Task } from '../../../shared/contract'
-import { currentCapture, currentCheck, type ReviewArtifact } from '../../../shared/review-criterion-evidence'
+import { currentCapture, currentCheck, type ReviewArtifact, type ReviewCheckState } from '../../../shared/review-criterion-evidence'
 import { reviewDeliveryRevision } from '../../../shared/review'
 import { reviewCriteria } from '../../../shared/review-feedback'
 
-export function ReviewCriterionEvidence({ task, editable, diff }: {
-  task: Task; editable: boolean; diff?: Extract<ReviewArtifact, { kind: 'diff' }>
+export function ReviewCriterionEvidence({ task, editable, diff, checks }: {
+  task: Task; editable: boolean; diff?: Extract<ReviewArtifact, { kind: 'diff' }>; checks?: Array<ReviewCheckState | null>
 }) {
   const [line, setLine] = useState('')
   const [choice, setChoice] = useState(diff === undefined ? '' : JSON.stringify(diff))
@@ -15,8 +15,10 @@ export function ReviewCriterionEvidence({ task, editable, diff }: {
   const history = task.reviewCriterionEvidence ?? []
   const criteria = reviewCriteria(task.acceptance)
   const artifacts: Array<{ artifact: ReviewArtifact; label: string }> = []
-  for (const proof of task.proof ?? []) {
-    if (proof.executionReceipt !== undefined && currentCheck(task, proof.executionReceipt) === proof) {
+  for (const [index, proof] of (task.proof ?? []).entries()) {
+    const check = checks?.[index]
+    if ((check === undefined || check === 'verified' || check === 'receipt') &&
+      proof.executionReceipt !== undefined && currentCheck(task, proof.executionReceipt) === proof) {
       artifacts.push({ artifact: { kind: 'check', receipt: proof.executionReceipt }, label: proof.label + ' (' + proof.status + ')' })
     }
     if (proof.image && currentCapture(task, proof.image.id) === proof) {
@@ -25,17 +27,17 @@ export function ReviewCriterionEvidence({ task, editable, diff }: {
   }
   if (diff !== undefined) artifacts.push({ artifact: diff, label: 'Diff · ' + diff.path })
   const canLink = editable && task.attempt !== undefined && criteria.length > 0 && artifacts.length > 0
+  const selected = artifacts.find(entry => JSON.stringify(entry.artifact) === choice)?.artifact
   if (!canLink && history.length === 0) return null
 
   async function link() {
     const criterion = criteria.find(entry => String(entry.line) === line)
-    const artifact = artifacts.find(entry => JSON.stringify(entry.artifact) === choice)?.artifact
-    if (!canLink || saving || criterion === undefined || artifact === undefined) return
+    if (!canLink || saving || criterion === undefined || selected === undefined) return
     setSaving(true)
     setMessage('')
     setError(false)
     try {
-      await window.perkos.tasks.linkReviewCriterionEvidence(task.id, reviewDeliveryRevision(task), criterion, artifact)
+      await window.perkos.tasks.linkReviewCriterionEvidence(task.id, reviewDeliveryRevision(task), criterion, selected)
       setMessage('Evidence linked.')
     } catch (failure) {
       setError(true)
@@ -63,7 +65,7 @@ export function ReviewCriterionEvidence({ task, editable, diff }: {
           })}
         </select>
       </label>
-      <button type="button" className="ghost" disabled={saving || line === '' || choice === ''} onClick={() => void link()}>Link check or artifact</button>
+      <button type="button" className="ghost" disabled={saving || line === '' || selected === undefined} onClick={() => void link()}>Link check or artifact</button>
     </div>}
     {message && <p role={error ? 'alert' : 'status'}>{message}</p>}
   </section>

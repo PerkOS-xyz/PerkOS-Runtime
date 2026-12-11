@@ -77,12 +77,12 @@ it('declares the output files on a new plain-folder task', async () => {
 })
 
 const board = [4, 40, 41, 42, 45].map(n => ({ id: String(n), code: 'TASK-' + n, name: 'Title ' + n, projectId: 'project', status: 'Backlog' }))
-async function mount(task, tasks = board, crews = []) {
+async function mount(task, tasks = board, crews = [], taskApi = {}) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const create = vi.fn(async fields => ({ ...fields, id: 'new' }))
   const update = vi.fn(async (id, fields) => ({ id, ...fields }))
   const onClose = vi.fn()
-  window.perkos = { tasks: { create, update } }
+  window.perkos = { tasks: { create, update, ...taskApi } }
   const node = document.createElement('div')
   root = createRoot(node)
   await act(async () => root.render(<TaskDialog task={task} tasks={tasks} projectId="project" crews={crews} onClose={onClose} />))
@@ -825,4 +825,30 @@ it('shows the original check time on the card and requests a fresh run', async (
   expect(fresh).toBeDefined()
   await act(async () => fresh.click())
   expect(runFreshChecks).toHaveBeenCalledExactlyOnceWith(reviewTask.id)
+})
+
+
+it('keeps historical, reused and current checks readable and offers only the verified result for linking', async () => {
+  const verified = '12345678-1234-1234-1234-123456789012'
+  const unverified = '22222222-1111-1111-1111-123456789012'
+  const task = { ...reviewTask, acceptance: 'Show totals', attempt: { runId: 'run-2', runNumber: 2 }, editedAt: 100, proof: [
+    { label: 'Earlier check', command: 'npm run old', status: 'failed', at: 99, note: 'Retained output.' },
+    { label: 'Peer check', command: 'npm run peer', status: 'passed', at: 120 },
+    { label: 'Reused check', command: 'npm run reuse', status: 'passed', at: 120, reusedFrom: 20 },
+    { label: 'Current check', command: 'npm run current', status: 'passed', at: 120 },
+    { label: 'Owner check', command: 'npm run owner', status: 'passed', at: 120, executionReceipt: verified },
+    { label: 'Unknown receipt', command: 'npm run unknown', status: 'passed', at: 120, executionReceipt: unverified },
+  ] }
+  const { node } = await mount(task, [task], [], {
+    reviewChecks: vi.fn(async () => ['historical', 'peer', 'reused', 'recorded', 'verified', 'unverified']),
+  })
+  const checks = node.querySelector('[aria-label="Checks of the work"]')
+  expect(checks.textContent).toContain('Earlier check · no verified receipt for this delivery')
+  expect(checks.textContent).toContain('Retained output.')
+  expect(checks.textContent).toContain('Check from a linked computer · no owner execution receipt')
+  expect(checks.textContent).toContain('Reused result · no execution receipt for this attempt')
+  expect(checks.textContent).toContain('Recorded result · no execution receipt')
+  expect(checks.textContent).toContain('Verified for this attempt')
+  const [, evidence] = node.querySelectorAll('[aria-label="Checks and artifact evidence"] select')
+  expect([...evidence.options].map(option => option.textContent)).toEqual(['Choose evidence', 'Owner check (passed)'])
 })

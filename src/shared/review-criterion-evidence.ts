@@ -1,5 +1,6 @@
-import type { Task } from './contract'
+import type { Task, TaskProof } from './contract'
 import { isDeliveryPath } from './folder-delivery'
+import { reviewDeliveryRevision } from './review'
 
 export const LINK_REVIEW_CRITERION_EVIDENCE = 'tasks.linkReviewCriterionEvidence'
 export const REVIEW_EVIDENCE_HISTORY = 5
@@ -52,8 +53,21 @@ export function currentCapture(task: Task, sha: string) {
   })
 }
 
+export const REVIEW_CHECKS = 'tasks.reviewChecks'
+export type ReviewCheckState = 'historical' | 'other-tree' | 'reused' | 'recorded' | 'peer' | 'receipt' | 'unverified' | 'verified'
+
+/** Fresh checks can update proof without changing the delivery revision. */
+export const reviewChecksRevision = (task: Task): string => JSON.stringify([reviewDeliveryRevision(task), task.updatedAt])
+
+export function reviewCheckState(task: Task, line: TaskProof): ReviewCheckState | undefined {
+  if (line.command === undefined || line.status === 'skipped' || line.timedOut) return undefined
+  if (line.reusedFrom !== undefined) return 'reused'
+  if (task.editedAt !== undefined && line.at < task.editedAt) return 'historical'
+  if (task.worktree !== undefined && task.reviewTree !== undefined && line.tree !== undefined && line.tree !== task.reviewTree) return 'other-tree'
+  return line.executionReceipt !== undefined ? 'receipt' : 'recorded'
+}
+
 export function currentCheck(task: Task, receipt: string) {
   return task.proof?.find(line => line.executionReceipt === receipt && (!task.worktree || line.tree !== undefined)
-    && (task.editedAt === undefined || line.at >= task.editedAt)
-    && line.command !== undefined && line.status !== 'skipped' && line.reusedFrom === undefined && !line.timedOut)
+    && reviewCheckState(task, line) === 'receipt')
 }
