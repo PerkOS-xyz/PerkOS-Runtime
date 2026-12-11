@@ -37,14 +37,19 @@ function parseJson(value: string): unknown {
   catch { return undefined }
 }
 
+function* streamData(contents: string): Generator<string> {
+  for (const event of contents.split(/\r?\n\r?\n/)) {
+    const data = event.split(/\r?\n/).filter(line => line.startsWith('data:'))
+      .map(line => line.slice(5).replace(/^ /, '')).join('\n')
+    if (data) yield data
+  }
+}
+
 function streamTokens(path: InferencePath, contents: string): Tokens | undefined {
   let chat: Tokens | undefined
   let messageInput: unknown
   let messageOutput: unknown
-  for (const event of contents.split(/\r?\n\r?\n/)) {
-    const data = event.split(/\r?\n/).filter(line => line.startsWith('data:'))
-      .map(line => line.slice(5).replace(/^ /, '')).join('\n')
-    if (!data) continue
+  for (const data of streamData(contents)) {
     if (data === '[DONE]') return chat
     const frame = parseJson(data)
     const type = field(frame, 'type')
@@ -59,12 +64,12 @@ function streamTokens(path: InferencePath, contents: string): Tokens | undefined
   }
 }
 
-export function observeInferenceTokens(path: InferencePath, contentType: string): {
+function observeResponse<T>(contentType: string, read: (body: string, streaming: boolean) => T | undefined): {
   stream?: Transform
-  tokens(): Tokens | undefined
+  result(): T | undefined
 } {
   const mime = contentType.split(';', 1)[0]?.trim().toLowerCase()
-  if (mime !== 'application/json' && mime !== 'text/event-stream') return { tokens: () => undefined }
+  if (mime !== 'application/json' && mime !== 'text/event-stream') return { result: () => undefined }
   let captured: Buffer[] | undefined = []
   let size = 0
   const stream = new Transform({
@@ -79,11 +84,44 @@ export function observeInferenceTokens(path: InferencePath, contentType: string)
   })
   return {
     stream,
-    tokens: () => {
+    result: () => {
       if (captured === undefined) return
       const body = Buffer.concat(captured, size).toString('utf8')
       captured = undefined
-      return mime === 'text/event-stream' ? streamTokens(path, body) : jsonTokens(path, parseJson(body))
+      return read(body, mime === 'text/event-stream')
     },
   }
+}
+
+export function observeInferenceTokens(path: InferencePath, contentType: string) {
+  const { stream, result } = observeResponse(contentType, (body, streaming) =>
+    streaming ? streamTokens(path, body) : jsonTokens(path, parseJson(body)))
+  return { stream, tokens: result }
+}
+
+type FinishReason = 'stop' | 'length' | 'toolCalls'
+
+function finishReason(event: unknown): FinishReason | undefined {
+  const choices = field(event, 'choices')
+  if (!Array.isArray(choices) || choices.length !== 1 || field(choices[0], 'index') !== 0) return
+  const reason = field(choices[0], 'finish_reason')
+  if (reason === 'tool_calls') return 'toolCalls'
+  if (reason === 'length' || reason === 'stop') return reason
+}
+
+function streamFinish(contents: string): FinishReason | undefined {
+  let reason: FinishReason | undefined
+  for (const data of streamData(contents)) {
+    if (data === '[DONE]') return reason
+    const frame = parseJson(data)
+    if (frame === undefined || field(frame, 'error') !== undefined || field(frame, 'type') === 'error') return
+    const found = finishReason(frame)
+    if (reason !== undefined && found !== undefined && found !== reason) return
+    reason ??= found
+  }
+}
+
+export function observeChatCompletion(contentType: string) {
+  return observeResponse(contentType, (body, streaming) =>
+    streaming ? streamFinish(body) : finishReason(parseJson(body)))
 }
