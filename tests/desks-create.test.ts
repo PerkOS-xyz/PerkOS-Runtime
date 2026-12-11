@@ -31,7 +31,6 @@ import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import supportTriage from '../docs/desks/support-triage.json'
 import operationsRoutine from '../docs/desks/operations-routine.json'
 import { sharedData, testCheckout } from './shared-data'
-import * as review from '../src/shared/review'
 
 const folders: string[] = []
 const supportCard = deskCard(readDesk(supportTriage))
@@ -1094,6 +1093,7 @@ describe('first-use recommendation from Sparky', () => {
       } else {
         expect(delivery.supportDeliveries?.at(-1)?.summary).toContain('Low priority')
       }
+      const review = await import('../src/shared/review')
       const exactDelivery = 'folderDeliveryApprovalRevision' in review && typeof review.folderDeliveryApprovalRevision === 'function'
         ? review.folderDeliveryApprovalRevision(delivery) : undefined
       const approved = exactDelivery === undefined
@@ -1509,6 +1509,7 @@ it('runs both seats of the portable Operations Desk through human Review in a fo
       }] })
       return task.folderDeliveries
     }
+    const review = await import('../src/shared/review')
     const approve = (taskId: string) => {
       const approveDelivery = local.handlers['tasks.approveFolderDelivery']
       if (approveDelivery === undefined) return local.handlers['tasks.approve']!(taskId)
