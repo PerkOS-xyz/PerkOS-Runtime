@@ -27,8 +27,10 @@ import { heartbeatExpired, isLinkedRequestId, LINK_EVENT_CHARS, LINK_EVENT_CHUNK
 import { BOARD_VERSION, type BoardDelta, type BoardSnapshot } from '../shared/board-events'
 import { serveSupport, supportApiPath, supportMcpPath } from './support-http'
 import { accountSupportCalls } from '../shared/support'
-import { LINKED_INFERENCE_MODELS, LINKED_INFERENCE_RELEASE, LINKED_INFERENCE_REQUEST, linkedInferenceMethod, readLinkedInferenceBinding,
-  type LinkedInferenceBinding, type LinkedInferenceOffer, type LinkedInferencePeer } from '../shared/linked-inference'
+import { LINKED_INFERENCE_CANCEL, LINKED_INFERENCE_MODELS, LINKED_INFERENCE_PULL, LINKED_INFERENCE_RELEASE, LINKED_INFERENCE_REQUEST,
+  LINKED_INFERENCE_START, linkedInferenceMethod, readLinkedInferenceBinding, type LinkedInferenceBinding, type LinkedInferenceMethod,
+  type LinkedInferenceOffer, type LinkedInferencePeer } from '../shared/linked-inference'
+import { LinkedInferenceTurn } from './linked-inference-turn'
 import type { LocalInference } from './local-inference'
 import { LINK_ACTIONS, LOCAL_INFERENCE_RESERVATION, type CoreEvent, type DeviceScope, type DeviceView, type EncryptionPublicJwk, type LendingOffer, type LendingRequestView, type LinkInvitation, type LinkPermission, type LinkRequest, type RemoteReach, type RemoteStatus, type Task } from '../shared/contract'
 import { ROUTE_CLASS_LABELS } from '../shared/model-choice'
@@ -352,6 +354,7 @@ interface LinkedInferenceHold {
   id: string
   binding: LinkedInferenceBinding
   connection: AbortSignal
+  turn?: LinkedInferenceTurn
   check(): void
 }
 
@@ -802,7 +805,16 @@ export class RemoteAccess {
   private releaseLinkedInference(hold: LinkedInferenceHold): boolean {
     if (this.linkedInferenceHold !== hold) return false
     this.linkedInferenceHold = undefined
+    hold.turn?.close()
     return hold.provider.source.revokeReservation(hold.id)
+  }
+
+  private requireLinkedInferenceHold(hold: LinkedInferenceHold): void {
+    if (this.linkedInferenceHold !== hold) throw new LinkedInferenceRefused('The inference reservation is unavailable.')
+    try { hold.check() } catch (error) {
+      this.releaseLinkedInference(hold)
+      throw error
+    }
   }
 
   private recheckLinkedInference(): void {
@@ -829,29 +841,61 @@ export class RemoteAccess {
         permission.givenAt, permissionDraft(permission)], until: permission.until }
   }
 
-  private async receiveLinkedInference(method: typeof LINKED_INFERENCE_REQUEST | typeof LINKED_INFERENCE_MODELS | typeof LINKED_INFERENCE_RELEASE,
+  private async linkedInferenceChat(method: typeof LINKED_INFERENCE_START | typeof LINKED_INFERENCE_PULL | typeof LINKED_INFERENCE_CANCEL,
+    hold: LinkedInferenceHold, id: unknown, body: unknown) {
+    if (!isLinkedRequestId(id)) throw new LinkedInferenceRefused('Use the approved inference turn.')
+    const current = hold.turn
+    if (method === LINKED_INFERENCE_CANCEL) {
+      if (current?.id === id) current.close()
+      return true
+    }
+    if (method === LINKED_INFERENCE_PULL) {
+      if (current?.id !== id) throw new LinkedInferenceRefused('The inference turn is unavailable.')
+      const chunk = await current.pull()
+      this.requireLinkedInferenceHold(hold)
+      return chunk
+    }
+    if (current !== undefined) throw new LinkedInferenceRefused('The reservation already has an inference turn running.')
+    if (typeof body !== 'string' || Buffer.byteLength(body) > LOCAL_INFERENCE_RESERVATION.maxBodyBytes) {
+      throw new LinkedInferenceRefused('The turn exceeds the reservation’s byte limit.')
+    }
+    const turn = new LinkedInferenceTurn(id, hold.connection, () => {
+      if (hold.turn === turn) hold.turn = undefined
+    })
+    hold.turn = turn
+    try {
+      const started = await turn.start(signal => hold.provider.source.linkedChat(hold.id, body, signal))
+      this.requireLinkedInferenceHold(hold)
+      return started
+    } catch (error) {
+      turn.close()
+      throw error
+    }
+  }
+
+  private async receiveLinkedInference(method: LinkedInferenceMethod,
     args: unknown[], deviceId: string, nodeId: string, key: PublicJwk, connection: AbortSignal) {
     connection.throwIfAborted()
     const current = this.linkedInferencePeer(deviceId, nodeId, key)
     const provider = this.linkedInferenceProvider
     if (provider === undefined) throw new LinkedInferenceRefused('Open Runtime on the inference provider.')
+    const chatCall = method === LINKED_INFERENCE_START || method === LINKED_INFERENCE_PULL || method === LINKED_INFERENCE_CANCEL
+    const argumentsExpected = method === LINKED_INFERENCE_REQUEST ? 1 : method === LINKED_INFERENCE_START ? 4 : chatCall ? 3 : 2
     const binding = readLinkedInferenceBinding(args[method === LINKED_INFERENCE_REQUEST ? 0 : 1])
-    if (binding === undefined || args.length !== (method === LINKED_INFERENCE_REQUEST ? 1 : 2)) {
+    if (binding === undefined || args.length !== argumentsExpected) {
       throw new LinkedInferenceRefused('Use the approved Desk Build seat.')
     }
     if (method !== LINKED_INFERENCE_REQUEST) {
-      if (typeof args[0] !== 'string' || !/^[a-f0-9-]{36}$/.test(args[0])) throw new LinkedInferenceRefused('The inference reservation is unavailable.')
+      if (!isLinkedRequestId(args[0])) throw new LinkedInferenceRefused('The inference reservation is unavailable.')
       const hold = this.linkedInferenceHold
       if (method === LINKED_INFERENCE_RELEASE && hold?.id !== args[0]) return true
       if (hold?.id !== args[0] || hold.connection !== connection || !isDeepStrictEqual(hold.binding, binding)) {
         if (method === LINKED_INFERENCE_RELEASE) return false
         throw new LinkedInferenceRefused('The inference reservation is unavailable.')
       }
-      try { hold.check() } catch (error) {
-        this.releaseLinkedInference(hold)
-        throw error
-      }
+      this.requireLinkedInferenceHold(hold)
       if (method === LINKED_INFERENCE_RELEASE) return this.releaseLinkedInference(hold)
+      if (chatCall) return this.linkedInferenceChat(method, hold, args[2], args[3])
       const models = provider.source.linkedModels(hold.id)
       if (models !== undefined) return models
       this.releaseLinkedInference(hold)
@@ -890,7 +934,11 @@ export class RemoteAccess {
         const reservation = await provider.source.reserveForLink({
           model, sessionSignal, expiresAt, signal: connection, check: checkOpening,
           ended: id => {
-            if (this.linkedInferenceHold?.id === id) this.linkedInferenceHold = undefined
+            const hold = this.linkedInferenceHold
+            if (hold?.id === id) {
+              this.linkedInferenceHold = undefined
+              hold.turn?.close()
+            }
           },
         })
         try {
@@ -902,7 +950,11 @@ export class RemoteAccess {
           provider.source.revokeReservation(reservation.id)
           throw error
         }
-        this.linkedInferenceHold = { provider, id: reservation.id, binding, connection, check }
+        const checkHold = () => {
+          check()
+          if (Date.now() >= reservation.expiresAt) throw new LinkedInferenceRefused('The inference reservation has expired.')
+        }
+        this.linkedInferenceHold = { provider, id: reservation.id, binding, connection, check: checkHold }
         return reservation
       }, signal)
     } finally {

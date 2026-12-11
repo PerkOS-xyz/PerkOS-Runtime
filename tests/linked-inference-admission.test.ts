@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { once } from 'node:events'
 import { mkdtempSync, rmSync } from 'node:fs'
-import { createServer, type Server } from 'node:http'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -15,7 +15,7 @@ import { LocalInference } from '../src/main/local-inference'
 import { RemoteAccess } from '../src/main/remote'
 import { LOCAL_INFERENCE_RESERVATION as limits } from '../src/shared/contract'
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
-import { LINKED_INFERENCE_MODELS, LINKED_INFERENCE_RELEASE, LINKED_INFERENCE_REQUEST,
+import { LINKED_INFERENCE_CANCEL, LINKED_INFERENCE_MODELS, LINKED_INFERENCE_PULL, LINKED_INFERENCE_RELEASE, LINKED_INFERENCE_REQUEST, LINKED_INFERENCE_START,
   type LinkedInferenceBinding, type LinkedInferenceOffer, type LinkedInferencePeer } from '../src/shared/linked-inference'
 import { freePort } from './free-port'
 import { linkComputers } from './link-fixture'
@@ -54,7 +54,7 @@ async function computer() {
   return { ctx, dir }
 }
 
-async function fixture() {
+async function fixture(replyToChat?: (req: IncomingMessage, res: ServerResponse) => void) {
   const [provider, holder, other] = await Promise.all([computer(), computer(), computer()])
   const remote = new RemoteAccess(provider.ctx, { dataDir: provider.dir, webRoot: join(provider.dir, 'web'), port: await freePort() })
   machines.find(machine => machine.ctx === provider.ctx)!.remote = remote
@@ -76,8 +76,11 @@ async function fixture() {
       res.writeHead(200).end()
     } else if (req.url === '/v1/chat/completions' && req.method === 'POST') {
       chat(req.headers.authorization)
-      req.resume()
-      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content: 'Ready' } }] }))
+      if (replyToChat) replyToChat(req, res)
+      else {
+        req.resume()
+        res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ choices: [{ message: { content: 'Ready' } }] }))
+      }
     } else {
       res.writeHead(404).end()
     }
@@ -219,4 +222,63 @@ it.each(['revoked link', 'restarted API'] as const)('refuses consent approved af
   expect(await outcome).toHaveProperty('error')
   expect(local.reservation()).toBeNull()
   expect(slotChecks).not.toHaveBeenCalled()
+}, 15_000)
+
+const chatInput = JSON.stringify({
+  model, messages: [{ role: 'user', content: 'Synthetic Desk report' }], max_tokens: 16, stream: true,
+})
+const streamStart = 'data: {"choices":[{"delta":{"content":"Listo ✅"}}]}\n\n'
+const streamEnd = 'data: {"choices":[{"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":2}}\n\ndata: [DONE]\n\n'
+
+it('streams the exact approved Desk model over TLS without forwarding an engine credential', async () => {
+  const { binding, holderNodes, providerId, chat, local, wrongPeer, use } = await fixture((req, res) => {
+    req.resume()
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    res.end(streamStart + streamEnd)
+  })
+  const grant = await holderNodes.requestLinkedInference(providerId, binding)
+  const foreign = { ...binding, agentId: randomUUID() }
+  await expect(wrongPeer(LINKED_INFERENCE_START, [grant.id, binding, randomUUID(), chatInput], BY_ITSELF)).rejects.toThrow()
+  await expect(use(LINKED_INFERENCE_START, [grant.id, foreign, randomUUID(), chatInput], BY_ITSELF)).rejects.toThrow()
+  await expect(use(LINKED_INFERENCE_START, [grant.id, binding, randomUUID(), 'x'.repeat(limits.maxBodyBytes + 1)], BY_ITSELF)).rejects.toThrow()
+  expect(chat).not.toHaveBeenCalled()
+
+  const result = await holderNodes.linkedInferenceChat(providerId, grant.id, binding, chatInput, new AbortController().signal)
+  expect(result.status).toBe(200)
+  expect([...result.headers]).toEqual([['content-type', 'text/event-stream']])
+  expect(await result.text()).toBe(streamStart + streamEnd)
+  expect(chat).toHaveBeenCalledExactlyOnceWith('Bearer fixture-slot-key')
+  await expect.poll(() => local.reservationUsage()).toMatchObject({ admitted: 1, completed: 1, upstreamRequests: 1,
+    tokenUsage: { counted: 1, input: 12, output: 2 } })
+  await expect(holderNodes.releaseLinkedInference(providerId, grant.id, binding)).resolves.toBe(true)
+}, 15_000)
+
+it.each(['cancel', 'revoke', 'expiry'] as const)('closes the pending provider stream after %s', async action => {
+  const disconnected = vi.fn()
+  const { binding, holderNodes, providerId, local, chat, endLink, use, wrongPeer } = await fixture((req, res) => {
+    req.resume()
+    res.once('close', disconnected)
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' })
+    res.write(streamStart)
+  })
+  const grant = await holderNodes.requestLinkedInference(providerId, binding)
+  const id = randomUUID()
+  const args = [grant.id, binding, id]
+  await expect(use(LINKED_INFERENCE_START, [...args, chatInput], BY_ITSELF)).resolves.toEqual({ status: 200, contentType: 'text/event-stream' })
+  await expect(use(LINKED_INFERENCE_START, [grant.id, binding, randomUUID(), chatInput], BY_ITSELF)).rejects.toThrow()
+  await expect(wrongPeer(LINKED_INFERENCE_CANCEL, args, BY_ITSELF)).rejects.toThrow()
+  await expect(use(LINKED_INFERENCE_PULL, args, BY_ITSELF)).resolves.toEqual({ chunk: Buffer.from(streamStart).toString('base64') })
+  expect(disconnected).not.toHaveBeenCalled()
+  if (action === 'cancel') {
+    await expect(use(LINKED_INFERENCE_CANCEL, args, BY_ITSELF)).resolves.toBe(true)
+  } else if (action === 'revoke') {
+    endLink()
+  } else {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(grant.expiresAt + 1)
+  }
+  await expect(use(LINKED_INFERENCE_PULL, args, BY_ITSELF)).rejects.toThrow()
+  await expect.poll(() => disconnected.mock.calls.length).toBe(1)
+  await expect.poll(() => local.reservationUsage()?.cancelled).toBe(1)
+  expect(chat).toHaveBeenCalledOnce()
 }, 15_000)
