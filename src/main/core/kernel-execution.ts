@@ -4,7 +4,8 @@ import { join } from 'node:path'
 import { checkServerIdentity } from 'node:tls'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { WebSocket } from 'ws'
-import type { KernelAdmissionView, KernelExecutionView, KernelRunView } from '../../shared/kernel-execution'
+import type { KernelAdmissionView, KernelCloudTransferPreview, KernelExecutionView, KernelProjectTarget, KernelRunView } from '../../shared/kernel-execution'
+import { projectScope } from './board'
 import { field } from './json'
 import { readJson, writeJson } from './store'
 
@@ -21,13 +22,13 @@ const revision = (value: unknown): value is number => typeof value === 'number' 
 const cursor = (value: unknown): value is string => typeof value === 'string' && value.length > 0 && value.length <= 512
 const digest = (parts: readonly unknown[]): string => createHash('sha256').update(JSON.stringify(parts)).digest('hex')
 
-interface Target {
-  scope: { organizationId: string; projectId: string }
-  authority: { authorityId: string; authorityEpoch: number }
+interface CloudTransferTarget extends KernelProjectTarget {
+  account: KernelCloudTransferPreview['account']
 }
-interface Profile extends Target {
+interface Profile extends KernelProjectTarget {
   runtimeProjectId: string; runtimeOrgId: string; principalId: string; configurationRef: string
   origin: string; certificate: string; token: string; fingerprint: string
+  cloudTransferTarget?: CloudTransferTarget
 }
 interface Run extends KernelRunView {
   cursor: string | null
@@ -39,24 +40,43 @@ interface Journal {
   runs: Record<string, Run>
 }
 
+function targetFrom(value: unknown): KernelProjectTarget | undefined {
+  const scope = field(value, 'scope')
+  const authority = field(value, 'authority')
+  const organizationId = field(scope, 'organizationId')
+  const projectId = field(scope, 'projectId')
+  const authorityId = field(authority, 'authorityId')
+  const authorityEpoch = field(authority, 'authorityEpoch')
+  if (id(organizationId) && id(projectId) && id(authorityId) && revision(authorityEpoch)) {
+    return { scope: { organizationId, projectId }, authority: { authorityId, authorityEpoch } }
+  }
+}
+
+function cloudTransferTargetFrom(value: unknown): CloudTransferTarget | undefined {
+  const target = targetFrom(value)
+  const account = field(value, 'account')
+  const chain = field(account, 'chain')
+  const wallet = field(account, 'wallet')
+  if (target && (chain === 'evm' || chain === 'solana' || chain === 'stellar') && id(wallet)) {
+    return { ...target, account: { chain, wallet: chain === 'evm' ? wallet.toLowerCase() : wallet } }
+  }
+}
+
 function profileAt(file: string): Profile | undefined {
   const value = readJson(file, null)
   if (value === null) return
   const record = value as Record<string, unknown>
   const { runtimeProjectId, runtimeOrgId, principalId, configurationRef, certificate, token } = record
-  const scope = { organizationId: field(record.scope, 'organizationId'), projectId: field(record.scope, 'projectId') }
-  const authority = { authorityId: field(record.authority, 'authorityId'), authorityEpoch: field(record.authority, 'authorityEpoch') }
-  if (!id(runtimeProjectId) || !id(runtimeOrgId) || !id(principalId) || !id(configurationRef)
-    || !id(scope.organizationId) || !id(scope.projectId) || !id(authority.authorityId) || !revision(authority.authorityEpoch)
+  const target = targetFrom(record)
+  if (!id(runtimeProjectId) || !id(runtimeOrgId) || !id(principalId) || !id(configurationRef) || !target
     || typeof certificate !== 'string' || typeof token !== 'string' || !/^[!-~]{1,4096}$/.test(token)
     || typeof record.origin !== 'string') throw new Error('The local Kernel binding is invalid.')
   const origin = new URL(record.origin)
   if (origin.protocol !== 'https:' || !['127.0.0.1', '[::1]'].includes(origin.hostname) || origin.pathname !== '/'
     || origin.username || origin.password || origin.search || origin.hash) throw new Error('The local Kernel origin is invalid.')
   return { runtimeProjectId, runtimeOrgId, principalId, configurationRef, origin: origin.origin, certificate, token,
-    fingerprint: new X509Certificate(certificate).fingerprint256,
-    scope: { organizationId: scope.organizationId, projectId: scope.projectId },
-    authority: { authorityId: authority.authorityId, authorityEpoch: authority.authorityEpoch } }
+    fingerprint: new X509Certificate(certificate).fingerprint256, ...target,
+    cloudTransferTarget: cloudTransferTargetFrom(record.cloudTransferPreview) }
 }
 
 function matchesTarget(value: unknown, profile: Profile): boolean {
@@ -108,6 +128,7 @@ export class KernelExecution extends Service {
   static readonly inject = ['projects']
   private readonly profile: Profile | undefined
   private readonly file: string
+  private readonly bindingFile: string
   private readonly active = new Map<string, { socket?: WebSocket; retry?: ReturnType<typeof setTimeout> }>()
   private readonly starts = new Map<string, Promise<KernelAdmissionView>>()
   private journal: Journal
@@ -115,7 +136,8 @@ export class KernelExecution extends Service {
 
   constructor(ctx: Context, { dataDir }: { dataDir: string }) {
     super(ctx, 'kernelExecution')
-    try { this.profile = profileAt(join(dataDir, 'kernel-execution.json')) }
+    this.bindingFile = join(dataDir, 'kernel-execution.json')
+    try { this.profile = profileAt(this.bindingFile) }
     catch { this.profile = undefined }
     const profile = this.profile
     const binding = profile && digest([profile.runtimeProjectId, profile.runtimeOrgId, profile.scope, profile.authority,
@@ -161,9 +183,50 @@ export class KernelExecution extends Service {
   }
 
   view(projectId: string): KernelExecutionView {
-    if (!this.enabled(projectId)) return { available: false, admissions: [], runs: [] }
+    const profile = this.enabled(projectId)
+    if (!profile) return { available: false, admissions: [], runs: [] }
     const runs = Object.values(this.journal.runs).map(({ runId, attemptId, state, problem }) => ({ runId, attemptId, state, problem }))
-    return { available: true, runs, admissions: Object.values(this.journal.admissions) }
+    return { available: true, runs, admissions: Object.values(this.journal.admissions),
+      ...(profile.cloudTransferTarget ? { cloudTransferPreview: true } : {}) }
+  }
+
+  previewCloudTransfer(projectId: string): KernelCloudTransferPreview {
+    const profile = this.require(projectId)
+    const project = this.ctx.projects.project(projectId)
+    if (!project || this.ctx.projects.isLocalOnly(projectId)) throw new Error('This project stays on this computer.')
+    // Re-read the destination so an operator can revoke or change it during a confirmation.
+    const binding = profileAt(this.bindingFile)
+    const destination = binding?.cloudTransferTarget
+    if (!destination || binding.runtimeProjectId !== projectId || binding.runtimeOrgId !== profile.runtimeOrgId) {
+      throw new Error('Set up a Cloud preview destination for this project.')
+    }
+    const signedIn = this.ctx.get('account')?.get()
+    const wallet = signedIn?.chain === 'evm' ? signedIn.wallet.toLowerCase() : signedIn?.wallet
+    const account = destination.account
+    if (!signedIn || signedIn.chain !== account.chain || wallet !== account.wallet) {
+      throw new Error('Sign in with the PerkOS account configured for this Cloud preview.')
+    }
+    const privacy = this.ctx.get('knowledge')?.syncPolicy(projectScope(projectId))
+    if (!privacy || privacy.orgId !== project.orgId || (privacy.scopeLabel ?? 'open') !== 'open') {
+      throw new Error('This Cloud preview requires an Open project scope.')
+    }
+    const metadata: KernelCloudTransferPreview['metadata'] = {
+      intent: 'transfer-project',
+      source: { organizationId: project.orgId, projectId },
+      scope: destination.scope,
+      authority: destination.authority,
+    }
+    const key = digest(['cloud-transfer-preview-v1', account, metadata])
+    return { account, projectName: project.name, metadata, key, revision: digest([key, signedIn.signedInAt, project.name]) }
+  }
+
+  async confirmCloudTransferPreview(projectId: string, expectedRevision: string, confirm: (preview: KernelCloudTransferPreview) => Promise<boolean>): Promise<boolean> {
+    const preview = this.previewCloudTransfer(projectId)
+    const changed = 'The Cloud preview changed. Open it again before confirming.'
+    if (preview.revision !== expectedRevision) throw new Error(changed)
+    if (!await confirm(preview)) return false
+    if (this.previewCloudTransfer(projectId).revision !== expectedRevision) throw new Error(changed)
+    return true
   }
 
   start(projectId: string, taskId: string, taskRevision: number): Promise<KernelAdmissionView> {

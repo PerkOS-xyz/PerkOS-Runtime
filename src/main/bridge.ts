@@ -52,6 +52,17 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       detail: `Repository ${release.repository}\nCommit ${release.commit}\nComputers ${computers.join(', ')}\n\nThe selected computers will build this exact commit, which can run dependency install scripts. Each restarts when its work is finished.`,
       buttons: ['Cancel', 'Approve update'], defaultId: 0, cancelId: 0,
     })).response === 1,
+    confirmCloudTransferPreview: async preview => (await dialog.showMessageBox(dialogWindow(), {
+      type: 'question',
+      message: 'Confirm this Cloud transfer preview?',
+      detail: [
+        JSON.stringify(preview.projectName) + ' · ' + preview.account.chain + ' · ' + preview.account.wallet,
+        JSON.stringify(preview.metadata, null, 2),
+        'Intent key ' + preview.key,
+        'This confirms the preview on this computer only.',
+      ].join('\n\n'),
+      buttons: ['Cancel', 'Confirm preview'], defaultId: 0, cancelId: 0,
+    })).response === 1,
     confirmPrivateKnowledge: async warning => (await dialog.showMessageBox(dialogWindow(), {
       type: 'warning', detail: warning,
       message: warning === PRIVATE_EXIT_WARNING ? 'Turn off Private for this knowledge scope?' : 'Make this knowledge scope Private?',
@@ -187,7 +198,8 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant'])
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
-      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || linkDecisions.has(name)) {
+      if (name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.')
+        || name === 'kernelExecution.previewCloudTransfer' || name === 'kernelExecution.confirmCloudTransferPreview' || linkDecisions.has(name)) {
         const ownsSender = windows === undefined
           ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
           : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)

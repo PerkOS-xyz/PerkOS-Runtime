@@ -7,9 +7,15 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { expect, it, vi } from 'vitest'
+import type { AccountView } from '../src/shared/contract'
+import type { KernelCloudTransferPreview } from '../src/shared/kernel-execution'
+import { businessScope } from '../src/shared/knowledge-privacy'
 import { createApi } from '../src/main/api'
+import type { Account } from '../src/main/core/account'
 import { Bots } from '../src/main/core/bots'
 import { KernelExecution } from '../src/main/core/kernel-execution'
+import { Knowledge } from '../src/main/core/knowledge'
+import { KNOWLEDGE_PRIVACY_FILE, saveKnowledgePrivacy } from '../src/main/core/knowledge-privacy'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { writeJson } from '../src/main/core/store'
@@ -30,6 +36,16 @@ async function boot(dataDir: string): Promise<Context> {
   return ctx
 }
 
+function disposableCertificate(dir: string) {
+  const config = join(dir, 'tls.conf')
+  const certificateFile = join(dir, 'tls.crt')
+  const keyFile = join(dir, 'tls.key')
+  writeFileSync(config, '[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=Test Kernel\n[ext]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:true\n')
+  execFileSync('openssl', ['req', '-new', '-x509', '-nodes', '-days', '1', '-newkey', 'rsa:2048',
+    '-keyout', keyFile, '-out', certificateFile, '-config', config], { stdio: 'ignore' })
+  return { certificate: readFileSync(certificateFile, 'utf8'), keyFile }
+}
+
 it('does not offer admission without a local operator binding', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-kernel-disabled-'))
   const ctx = await boot(dir)
@@ -44,15 +60,110 @@ it('does not offer admission without a local operator binding', async () => {
   }
 })
 
+it('previews and confirms only the current local account, open project and selected Cloud scope', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-cloud-preview-'))
+  const ctx = await boot(dir)
+  const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+  const confirm = vi.fn(async (_preview: KernelCloudTransferPreview) => true)
+  const desktop = createApi(ctx, { ...host, local: true, confirmCloudTransferPreview: confirm })
+  const agent = createApi(ctx, { ...host, local: false, scope: 'coordinate', mcp: true, confirmCloudTransferPreview: confirm })
+  try {
+    const { certificate } = disposableCertificate(dir)
+    const signedIn: AccountView = { chain: 'evm', wallet: '0xA123', signedInAt: 1 }
+    let account: AccountView | undefined = signedIn
+    ctx.provide('account')
+    ctx.set('account', { get: () => account } as unknown as Account)
+    await ctx.plugin(Knowledge, { dir: join(dir, 'knowledge') })
+    const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Local project name', goal: 'Project goal remains local' })
+    const other = ctx.projects.create({ orgId: project.orgId, name: 'Other project' })
+    const saved = {
+      ...target, runtimeProjectId: project.id, runtimeOrgId: project.orgId, principalId: actor.principalId,
+      configurationRef: 'config-local', origin: 'https://127.0.0.1:1', token, certificate,
+      cloudTransferPreview: {
+        account: { chain: signedIn.chain, wallet: signedIn.wallet },
+        scope: { organizationId: 'cloud_org', projectId: 'destination' },
+        authority: { authorityId: 'cloud_authority', authorityEpoch: 3 },
+        ignored: ['synthetic-note', '/ignored/private/path'],
+      },
+    }
+    const bindingFile = join(dir, 'kernel-execution.json')
+    writeJson(bindingFile, saved)
+    await ctx.plugin(KernelExecution, { dataDir: dir })
+    expect(ctx.kernelExecution.view(project.id)).toMatchObject({ available: true, cloudTransferPreview: true })
+
+    const preview = (): KernelCloudTransferPreview =>
+      desktop.handlers['kernelExecution.previewCloudTransfer']!(project.id) as KernelCloudTransferPreview
+    const approve = (revision: string) => desktop.handlers['kernelExecution.confirmCloudTransferPreview']!(project.id, revision)
+    const first = preview()
+    expect(first).toEqual({
+      account: { chain: 'evm', wallet: '0xa123' },
+      projectName: project.name,
+      metadata: {
+        intent: 'transfer-project', source: { organizationId: project.orgId, projectId: project.id },
+        scope: saved.cloudTransferPreview.scope, authority: saved.cloudTransferPreview.authority,
+      },
+      key: expect.stringMatching(/^[a-f0-9]{64}$/),
+      revision: expect.stringMatching(/^[a-f0-9]{64}$/),
+    })
+    const { scope, authority } = saved.cloudTransferPreview
+    expect(() => agent.handlers['kernelExecution.previewCloudTransfer']!(project.id)).toThrow()
+    expect(() => agent.handlers['kernelExecution.confirmCloudTransferPreview']!(project.id, first.revision)).toThrow()
+    expect(() => ctx.kernelExecution.previewCloudTransfer(other.id)).toThrow('local Kernel binding')
+    expect(confirm).not.toHaveBeenCalled()
+
+    writeJson(bindingFile, { ...saved, token: 'rotated-token' })
+    expect(preview()).toEqual(first)
+    confirm.mockResolvedValueOnce(false)
+    expect(await approve(first.revision)).toBe(false)
+    expect(await approve(first.revision)).toBe(true)
+    expect(confirm).toHaveBeenLastCalledWith(first)
+    expect(existsSync(join(dir, 'kernel-executions'))).toBe(false)
+
+    account = { ...signedIn, wallet: '0xOTHER' }
+    expect(() => preview()).toThrow('Sign in')
+    await expect(approve(first.revision)).rejects.toThrow('Sign in')
+    account = { ...signedIn, chain: 'solana' }
+    expect(() => preview()).toThrow('Sign in')
+    account = undefined
+    expect(() => preview()).toThrow('Sign in')
+    account = { ...signedIn, signedInAt: 2 }
+    expect(preview()).toMatchObject({ key: first.key })
+    await expect(approve(first.revision)).rejects.toThrow('preview changed')
+    account = signedIn
+
+    confirm.mockImplementationOnce(async () => {
+      writeJson(bindingFile, { ...saved, cloudTransferPreview: { ...saved.cloudTransferPreview, scope: { ...scope, projectId: 'new_destination' } } })
+      return true
+    })
+    await expect(approve(first.revision)).rejects.toThrow('preview changed')
+    expect(preview().key).not.toBe(first.key)
+    writeJson(bindingFile, { ...saved, cloudTransferPreview: { ...saved.cloudTransferPreview, authority: { ...authority, authorityEpoch: 4 } } })
+    expect(preview().key).not.toBe(first.key)
+    writeJson(bindingFile, saved)
+
+    const business = { kind: 'scope', id: businessScope(project.orgId) } as const
+    confirm.mockImplementationOnce(async () => {
+      saveKnowledgePrivacy(dir, business, 'private')
+      return true
+    })
+    await expect(approve(first.revision)).rejects.toThrow('Open project scope')
+    expect(() => preview()).toThrow('Open project scope')
+    saveKnowledgePrivacy(dir, business, 'trusted')
+    expect(() => preview()).toThrow('Open project scope')
+    writeFileSync(join(dir, KNOWLEDGE_PRIVACY_FILE), 'broken settings')
+    expect(() => preview()).toThrow('privacy settings are invalid')
+    expect(existsSync(join(dir, 'kernel-executions'))).toBe(false)
+  } finally {
+    desktop.dispose()
+    agent.dispose()
+    await ctx.fiber.dispose()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 it.skipIf(kernelModule === undefined)('admits once in real TLS Kernel, retakes a lost receipt and follows an independently admitted run', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-kernel-'))
-  const config = join(dir, 'tls.conf')
-  const certificateFile = join(dir, 'tls.crt')
-  const keyFile = join(dir, 'tls.key')
-  writeFileSync(config, '[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=Test Kernel\n[ext]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:true\n')
-  execFileSync('openssl', ['req', '-new', '-x509', '-nodes', '-days', '1', '-newkey', 'rsa:2048',
-    '-keyout', keyFile, '-out', certificateFile, '-config', config], { stdio: 'ignore' })
-  const certificate = readFileSync(certificateFile, 'utf8')
+  const { certificate, keyFile } = disposableCertificate(dir)
   const { startKernelServer } = await import(pathToFileURL(kernelModule!).href) as {
     startKernelServer(config: unknown): Promise<{ address: { port: number }; close(): Promise<void> }>
   }
