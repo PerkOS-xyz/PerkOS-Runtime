@@ -50,3 +50,7 @@ The record contains public transport certificates only. In the enrolled project'
 After recording the intent, choose **Reserve Cloud destination** and confirm on the desktop before approving in the browser. Runtime uses the account sign-in host for the browser approval and the separate enrolled issuer for the grant. Loading the profile makes no reservation requests. Headless Runtime keeps the reservation connector disabled.
 
 For a trial with a separate sign-in host, launch Runtime with `PERKOS_ACCOUNT_ISSUER` set to the trial HTTPS issuer origin and `PERKOS_ACCOUNT_AUTHORIZE_URL` set to the trusted HTTPS sign-in page. Runtime opens Cloud approval on that page's origin. Use a fresh desktop data directory for the trial account.
+
+## Follow an enrolled Cloud run
+
+The authorized Cloud card receives a stable admission key from its issuer. Runtime stores the public enrollment separately from the start and follow credentials, which use the system's protected store. The follow credential is bound to the Run and Attempt in the saved receipt. Runtime opens that Run's history at its beginning, then resumes from the last confirmed cursor after a restart. When the follow credential is unavailable, the card stays held and resumes once access is available.

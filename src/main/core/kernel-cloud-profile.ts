@@ -118,15 +118,29 @@ export interface CloudBoardEnrollment extends KernelProjectTarget {
   certificate: string
   fingerprint: string
   intent: string
-  token: string
+  startRequestId?: string
+  token?: string
 }
 
-export async function readCloudBoardEnrollment(dataDir: string, secrets: Secrets): Promise<CloudBoardEnrollment | undefined> {
+export type CloudBoardRunRef = { runId: string; attemptId: string }
+export type CloudBoardEnrollmentLoader = (run?: CloudBoardRunRef) => Promise<CloudBoardEnrollment | undefined>
+
+const cloudBoardFields = ['runtimeProjectId', 'runtimeOrgId', 'localTaskId', 'planningRevision', 'kernelTaskId',
+  'kernelTaskRevision', 'accountId', 'principalId', 'configurationRef', 'origin', 'certificate', 'target'] as const
+const startRequestIdPattern = /^[A-Za-z0-9][A-Za-z0-9_-]{42}$/
+const scopedStartToken = /^pks_start_[A-Za-z0-9_-]{43}$/
+const scopedFollowToken = /^pks_follow_[A-Za-z0-9_-]{43}$/
+
+export async function readCloudBoardEnrollment(dataDir: string, secrets: Secrets,
+  run?: CloudBoardRunRef): Promise<CloudBoardEnrollment | undefined> {
   const bytes = await readLocalFile(join(dataDir, 'kernel-cloud-board.json'))
   if (!bytes) return
   const value: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
-  if (!fields(value, 'runtimeProjectId', 'runtimeOrgId', 'localTaskId', 'planningRevision', 'kernelTaskId',
-    'kernelTaskRevision', 'accountId', 'principalId', 'configurationRef', 'origin', 'certificate', 'target')) throw invalid()
+  const scoped = fields(value, ...cloudBoardFields, 'startRequestId')
+  if (!scoped && !fields(value, ...cloudBoardFields)) throw invalid()
+  const startRequestId = field(value, 'startRequestId')
+  if (scoped && (typeof startRequestId !== 'string' || !startRequestIdPattern.test(startRequestId))) throw invalid()
+  if (run && (!id(run.runId) || !id(run.attemptId))) throw invalid()
   const { runtimeProjectId, runtimeOrgId, localTaskId, planningRevision, kernelTaskId, kernelTaskRevision, accountId, principalId,
     configurationRef } = value
   if (!id(runtimeProjectId) || !id(runtimeOrgId) || !id(localTaskId) || !id(kernelTaskId) || !epoch(kernelTaskRevision)
@@ -137,11 +151,20 @@ export async function readCloudBoardEnrollment(dataDir: string, secrets: Secrets
   const bound = target(value.target)
   const fingerprint = leaf.fingerprint256
   const descriptor = { runtimeProjectId, runtimeOrgId, localTaskId, planningRevision, kernelTaskId, kernelTaskRevision,
-    accountId, principalId, configurationRef, origin: value.origin, fingerprint, ...bound }
+    accountId, principalId, configurationRef, origin: value.origin, fingerprint,
+    ...(typeof startRequestId === 'string' && { startRequestId }), ...bound }
   const intent = createHash('sha256').update(JSON.stringify(descriptor)).digest('hex')
-  const token = await secrets.get(`kernel-cloud-board/${intent}/token`)
-  if (typeof token !== 'string' || !/^[!-~]{1,4096}$/.test(token)) throw invalid()
-  return { ...descriptor, intent, certificate: leaf.toString(), token }
+  const record = { ...descriptor, intent, certificate: leaf.toString() }
+  const reference = `kernel-cloud-board/${intent}`
+  if (scoped) {
+    const suffix = run ? `runs/${run.runId}/attempts/${run.attemptId}/follow` : 'token'
+    const token = await secrets.get(`${reference}/${suffix}`)
+    const expected = run ? scopedFollowToken : scopedStartToken
+    return { ...record, ...(typeof token === 'string' && expected.test(token) && { token }) }
+  }
+  const token = await secrets.get(`${reference}/token`)
+  if (typeof token !== 'string' || !/^[!-~]{1,4096}$/.test(token) || /^pks_(?:start|follow)_/.test(token)) throw invalid()
+  return { ...record, token }
 }
 
 export async function provisionCloudReservationKey(dataDir: string, secrets: Secrets, browserOrigin: string,
