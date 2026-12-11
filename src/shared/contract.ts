@@ -737,11 +737,15 @@ export interface RepairedMergeChecks {
   checkedAt: number
 }
 
+export type MergeBaseMove = { baseRef: string; previousBase: string; observedBase: string }
+export type ManualBaseMoveApproval = MergeBaseMove & { approval: string }
+
 type ManualMergeResume = { repository: string; branch: string; base: string; approvalAt?: number; approvalBy?: string; runId?: string }
   & (
-    | { retryAt: number; repairedChecks?: never; turn?: never }
-    | { retryAt?: never; repairedChecks: RepairedMergeChecks; turn?: never }
-    | { retryAt?: never; repairedChecks?: never; turn: { approval: string; consent: string; tree: string } }
+    | { retryAt: number; repairedChecks?: never; turn?: never; baseMove?: never }
+    | { retryAt?: never; repairedChecks: RepairedMergeChecks; turn?: never; baseMove?: never }
+    | { retryAt?: never; repairedChecks?: never; turn: { approval: string; consent: string; tree: string }; baseMove?: never }
+    | { retryAt?: never; repairedChecks?: never; turn?: never; baseMove: ManualBaseMoveApproval & { consent: string; tree: string } }
   )
 
 /** The selected merger recorded the exact request before sending it to the provider. */

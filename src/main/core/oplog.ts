@@ -22,7 +22,7 @@ import { dirname, resolve } from 'node:path'
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { isDeepStrictEqual } from 'node:util'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { TaskConflict } from '../../shared/contract'
+import type { ManualBaseMoveApproval, TaskConflict } from '../../shared/contract'
 import { nextOwnerCounter, staleTaskWrite, TASK_LEASE, taskLeaseExpired } from '../../shared/routing'
 import { PERSON_APPROVED } from '../../shared/review-exits'
 import { dbSubject, type Transaction } from './db'
@@ -389,7 +389,7 @@ function personApprovalField(entity: string, field: string, json: string): boole
   return (entity === 'task' && ((field === 'approvalBy' && json === '"person"')
     || (field === 'reviewNotice' && json === JSON.stringify(PERSON_APPROVED))))
     || (entity === 'merge-request' && ((field === 'sensitiveApprovals' && json !== '[]' && json !== 'null')
-      || (field === 'resumeManualMerge' && json === 'true') || field === 'submission' || field === 'turnApproval'))
+      || (field === 'resumeManualMerge' && json === 'true') || field === 'submission' || field === 'turnApproval' || field === 'baseMoveApproval'))
 }
 
 /**
@@ -1073,7 +1073,7 @@ export class OpLog {
       return 'refused'
     }
     if (!atWindow && personApprovalField(entity, field, json)) return 'refused'
-    if (entity === 'merge-request' && (field === 'submission' || field === 'turnApproval')) {
+    if (entity === 'merge-request' && (field === 'submission' || field === 'turnApproval' || field === 'baseMoveApproval')) {
       const merger = this.current(scope, 'project', scope.slice('project:'.length), 'merger')
       return merger && (JSON.parse(merger.value) as { nodeId?: string } | null)?.nodeId === node ? 'allowed' : 'refused'
     }
@@ -1408,11 +1408,12 @@ export class OpLog {
   }
 
   /** Return the projected, signed window decision for a manual merge retry. */
-  manualMergeResumeConsent(scope: string, taskId: string, turnApproval?: string): string | undefined {
-    const current = this.current(scope, 'merge-request', taskId, turnApproval === undefined ? 'resumeManualMerge' : 'turnApproval')
-    if (current?.value !== JSON.stringify(turnApproval ?? true) || !current.op.endsWith(':window')) return undefined
+  manualMergeResumeConsent(scope: string, taskId: string, approval?: string | ManualBaseMoveApproval): string | undefined {
+    const field = approval === undefined ? 'resumeManualMerge' : typeof approval === 'string' ? 'turnApproval' : 'baseMoveApproval'
+    const current = this.current(scope, 'merge-request', taskId, field)
+    if (current?.value !== JSON.stringify(approval ?? true) || !current.op.endsWith(':window')) return undefined
     const op = this.authenticatedOperation.get(current.op) as OpRow | undefined
-    return op?.signature && (turnApproval === undefined || op.node === this.node) ? current.op : undefined
+    return op?.signature && (approval === undefined || op.node === this.node) ? current.op : undefined
   }
 
   authoredField(scope: string, entity: string, entityId: string, node: string, field: string): unknown {
@@ -2399,8 +2400,8 @@ export class Oplog extends Service {
     return this.log.taskHistory(scope, fields)
   }
 
-  manualMergeResumeConsent(scope: string, taskId: string, turnApproval?: string): string | undefined {
-    return this.log.manualMergeResumeConsent(scope, taskId, turnApproval)
+  manualMergeResumeConsent(scope: string, taskId: string, approval?: string | ManualBaseMoveApproval): string | undefined {
+    return this.log.manualMergeResumeConsent(scope, taskId, approval)
   }
 
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {

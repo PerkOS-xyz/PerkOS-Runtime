@@ -34,7 +34,7 @@ import { cpus } from 'node:os'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { hasPendingMergeRequest, hasPendingMergeSubmission, MERGE_RESULT_UNCONFIRMED } from '../../shared/merges'
-import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, MergeSubmission, Project, ProjectCleanupOffer, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskCompletion, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, ManualBaseMoveApproval, MergeSubmission, Project, ProjectCleanupOffer, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskCompletion, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
 import { CLOSED_WITHOUT_MERGE, taskHasMergeTarget, taskSatisfiesWait } from '../../shared/tasks'
 import { SUPPORT_DELIVERY_HISTORY, SUPPORT_DELIVERY_LIMIT, SUPPORT_TRIAGE_DESK_ID } from '../../shared/support'
@@ -1322,7 +1322,7 @@ export class Projects extends Service {
 
   private readMergeRequest(projectId: string, value: Record<string, unknown> | undefined): Task['mergeRequest'] {
     if (!value || !['id', 'head', 'pr', 'summary', 'state', 'reason'].every(key => typeof value[key] === 'string')) return undefined
-    const { tries, blockedAt, retryAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, mergeTurnOverruns, submission, turnApproval: _turnApproval, ...card } = value
+    const { tries, blockedAt, retryAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, mergeTurnOverruns, submission, turnApproval: _turnApproval, baseMoveApproval: _baseMoveApproval, ...card } = value
     if (typeof card.reason === 'string' && card.reason.endsWith(' (holder unknown).')) {
       card.reason = this.legacyMergeTurnNotice(card.reason, this.merger(projectId)?.nodeId)
     }
@@ -1365,7 +1365,7 @@ export class Projects extends Service {
   }
 
   /** @param by - who set this step of the merge going, for the journal. */
-  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']> & { turnApproval?: string | null },
+  recordMerge(task: Task, value: NonNullable<Task['mergeRequest']> & { turnApproval?: string | null; baseMoveApproval?: ManualBaseMoveApproval | null },
     by?: Initiator, summary?: MergeSummary | null, wait?: Task['mergeTurnWait']): void {
     if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the selected computer prepares a merge.')
     const previous = this.mergeRequest(task.projectId, task.id)

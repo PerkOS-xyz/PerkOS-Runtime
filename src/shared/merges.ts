@@ -1,6 +1,6 @@
 import type { MergeSubmission, Project, Task } from './contract'
 import { manualMergeLine } from './review'
-import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isGithubMergeRetry, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, isMergeTurnWaiting, isMergeTurnRetry, MERGE_TURN_COOLING, MERGE_TURN_LOW_DISK, MERGE_TURN_MEMORY, MERGE_TURN_STOP, MERGE_TURN_WAITING } from './review-exits'
+import { CHECKS_OUTSIDE_TEST, CHECKS_WITHOUT_CHANGE, isGithubMergeRetry, isMergeBaseMoved, MERGE_BASE_MOVED, MERGE_BASE_MOVED_BLOCK, MERGE_BASE_MOVED_STOP, MERGE_BASE_REWRITTEN, isMergeTurnWaiting, isMergeTurnRetry, MERGE_TURN_COOLING, MERGE_TURN_LOW_DISK, MERGE_TURN_MEMORY, MERGE_TURN_STOP, MERGE_TURN_WAITING } from './review-exits'
 
 export const MERGE_RESULT_UNCONFIRMED = 'The merge outcome is unconfirmed. PerkOS will keep this merge on hold while it checks the pull request.'
 
@@ -47,7 +47,7 @@ export function formatMergeTurnWait(notice: string | undefined, wait: Task['merg
 }
 
 export function canRetryMergeCard(request: Task['mergeRequest']): boolean {
-  return request?.state === 'blocked' && (request.reason.startsWith(CHECKS_WITHOUT_CHANGE) || request.reason === MERGE_BASE_MOVED_STOP)
+  return request?.state === 'blocked' && (request.reason.startsWith(CHECKS_WITHOUT_CHANGE) || request.reason === MERGE_BASE_MOVED_STOP || request.reason === MERGE_BASE_REWRITTEN)
 }
 
 export function canRetryOwnerMerge(task: Pick<Task, 'status' | 'dispatchState' | 'approvalBy' | 'reviewNotice'>): boolean {
