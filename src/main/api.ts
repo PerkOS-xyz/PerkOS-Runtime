@@ -180,7 +180,6 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease',
-  'tasks.knowledgeEvidence',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
 ])
@@ -1926,10 +1925,6 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const from = startsBy()
       return onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), from, restart === true))
     },
-    'tasks.knowledgeEvidence': (projectId, taskId) => {
-      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
-      return ctx.get('knowledge')?.dispatchSources(text(projectId, 'project'), text(taskId, 'task'))
-    },
     'tasks.sendBack': (id, note, request) => sendBack(id, note, startsBy(),
       host.peer === undefined ? sendBackRequestId(request) : undefined,
       host.peer !== undefined && typeof request === 'object' && request !== null
@@ -2038,6 +2033,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'tasks.writeFile': (id, path, hash, contents) => onOwner(id, 'tasks.writeFile', [path, hash, contents], taskId => ctx.work.saveTaskFile(taskId, path, hash, contents, by)),
     'tasks.runFreshChecks': id => onOwner(id, 'tasks.runFreshChecks', [], taskId => ctx.work.runFreshChecks(taskId, by)),
     'tasks.finishEditing': id => onOwner(id, 'tasks.finishEditing', [], taskId => ctx.work.finishTaskEditing(taskId)),
+    'tasks.knowledgeEvidence': (projectId, taskId) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      return ctx.get('knowledge')?.dispatchSources(text(projectId, 'project'), text(taskId, 'task'))
+    },
     [TASK_RUN_EVIDENCE]: (projectId, taskId) => taskRunEvidence(ctx, text(projectId, 'project'), text(taskId, 'task')),
     [MAIN_TEST_CALL]: (projectId, file) => {
       if (behind?.for.kind !== 'sparky') throw new Error(NOT_FOR_AN_AGENT)

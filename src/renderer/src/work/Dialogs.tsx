@@ -1,4 +1,3 @@
-import { TaskKnowledgeEvidence } from './TaskKnowledgeEvidence'
 import { ReviewMedia } from './ReviewMedia'
 import { resolveBoardColumn, type BoardColumn } from '../../../shared/board-columns'
 import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
@@ -21,6 +20,7 @@ import { CLOSED_WITHOUT_MERGE, resolveTaskParents, waitingFor } from '../../../s
 import { AgentOrb } from '../avatars/AgentOrb'
 import { agentOf, type Crew, crewOf, ownerShort } from './crews'
 import { TaskChip } from './TaskChip'
+import { TaskKnowledgeEvidence } from './TaskKnowledgeEvidence'
 import { CodeView } from './CodeView'
 import { TerminalPanel } from '../chat/TerminalPanel'
 import { useOnDevice } from '../remote/device'
