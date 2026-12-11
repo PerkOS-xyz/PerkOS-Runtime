@@ -2450,14 +2450,17 @@ const unreadableTurns = new Map<string, MergeTurnLease>()
 
 export class CheckedMainPushRefused extends Error {
   readonly output: string[]
+  readonly explicitRejection: boolean
 
-  constructor(result: Run) {
+  constructor(result: Run, ref: string) {
     const sanitize = (line: string) => String(redact(line
       .replace(/(https?:\/\/)[^/\s]+@/gi, '$1[redacted]@')
       .replace(/(authorization\s*:\s*basic\s+)\S+/gi, '$1[redacted]')))
     const remote = result.stderr.match(/^remote: ([^\r\n]+\S)/m)?.[1]
-    const rejection = result.stdout.match(/^!\t[^\r\n]*\t\[(?:remote )?rejected\] \(([^\r\n]+)\)\r?$/m)?.[1]
+    const rejected = result.stdout.match(/^!\t([^\r\n]*)\t\[(?:remote )?rejected\] \(([^\r\n]+)\)\r?$/m)
+    const rejection = rejected?.[1]?.endsWith(':' + ref) ? rejected[2] : undefined
     super(sanitize(remote ?? (rejection ? `Git refused the push (${rejection}).` : failure(result, 'GitHub could not advance main to the checked merge.').message)))
+    this.explicitRejection = rejection !== undefined
     this.output = [result.stdout, result.stderr].flatMap(stream =>
       stream.trimEnd().split('\n').filter(Boolean).slice(0, 12).map(sanitize))
   }
@@ -2492,7 +2495,7 @@ export async function gitAdvanceCheckedMain(folder: string, repo: string, branch
     // A push that went through is reported even when the stop came after it: main has advanced.
     if (result.code === 0) return 'advanced'
     signal?.throwIfAborted()
-    throw new CheckedMainPushRefused(result)
+    throw new CheckedMainPushRefused(result, ref)
   } finally { await removeRunTemp(isolated) }
 }
 

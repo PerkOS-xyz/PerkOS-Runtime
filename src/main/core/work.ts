@@ -60,7 +60,7 @@ import { type Context, Service } from '@deepseek-ai/cordis'
 import { buildPreference, NO_ACCESS_BUILDER, NO_ACCESS_REVIEWER, NO_BUILDER, RUNTIME_ACCESS_ACTION, runtimeAccess, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
 import { type Initiator, initiatorText } from '../../shared/initiator'
 import { DEFAULT_CLEANUP_GRACE_HOURS, MAX_BUILDER_LIMIT, type RouteClass } from '../../shared/contract'
-import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskCompletion, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
+import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, MergeSubmission, PlannedTask, Project, ProofCaptureRun, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskCompletion, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, nextOwnerCounter, queuedWorkRecorded, TASK_LEASE_RENEW_MS } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
 import { field } from './json'
@@ -75,7 +75,7 @@ import { PromptContextSizeError } from '../plugins/runtime-ollama'
 import { wasMerged } from '../../shared/leftover'
 import { measureMergePhase } from './merge-telemetry'
 import { makeMergeTemp, outsideTaskStep, releaseWorkFolderTemp, removeMergeTemp, removeRunTemp, removeTaskTemp, type TaskStepKind, useWorkFolderTemp, withTaskStep } from './run-temp'
-import { gitAdvanceCheckedMain, baseBranch, CommitSecretError, folderRepository, gitBranchInMain, gitBuildBase, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, gitTaskMergePending, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, WorktreeRecoveryError, worktreeAdd, removeMergedTaskBranch, removePublishedWorktree } from './git'
+import { gitAdvanceCheckedMain, baseBranch, CheckedMainPushRefused, CommitSecretError, folderRepository, gitBranchInMain, gitBuildBase, gitDefaultComparisonBase, githubPullRequestAccess, gitTaskComparisonPoints, gitTaskDiff, gitTaskMergePending, git, gitFresh, hostGithub, gitExclude, gitFinishMerge, gitMergeBase, gitMergeTurnStore, githubRepo, gitCommitTaskEdit, gitRecordTaskWork, isGitRemoteRefusal, mergeBaseMessage, gitPush, gitStatus, gitWorkDiff, withGitTiming, type MergeBaseResult, type TaskPushRepair, WorktreeRecoveryError, worktreeAdd, removeMergedTaskBranch, removePublishedWorktree } from './git'
 import { gitHubPullRequestState } from './git'
 import { prepareAgentWorkspace, projectWorktreeRoots, taskWorktreePaths, worktreeRemove } from './git'
 import { CheckCache } from './check-cache'
@@ -91,7 +91,7 @@ import { buildReferences, missingBuildReferences, prerequisiteProducer } from '.
 import { peerAgents } from './sparky-proposals'
 import { canFinishReplacedReview, replacementPullRequest } from '../../shared/sparky-proposal'
 import { PAUSED } from './brakes'
-import { blockedSensitivePath, CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, fetchMergeBase, GithubMergeLimited, githubMergeLimit, mergeGithubRequest, mergeTestCount, MERGE_CHECK_RETRY_STOPPED, type MainCheckResult, type MergeAttempt, type MergeOptions, type PeerMergeProof, type PullRequestMergeResult, peerMergeNotes, peerMergeProof, recheckMergeBase, requireGithubChecks, mergeReviewedTask, NOTHING_TO_MERGE, restoreGithubMergeLimit, reviewedTree, TEST_REDUCTION_NOTICE, warmChecks } from './reviewer-merge'
+import { blockedSensitivePath, CATCH_UP_NOTICE, checkPeerBuildSuite, checkPeerMerge, countNumstat, CHECKS_WITHOUT_CHANGE, fetchMergeBase, GithubMergeLimited, githubMergeLimit, mergeGithubRequest, mergeTestCount, MERGE_CHECK_RETRY_STOPPED, MERGE_RESULT_UNCONFIRMED, MergeSubmissionUnconfirmed, type MainCheckResult, type MergeAttempt, type MergeOptions, type PeerMergeProof, type PullRequestMergeResult, peerMergeNotes, peerMergeProof, recheckMergeBase, requireGithubChecks, mergeReviewedTask, NOTHING_TO_MERGE, restoreGithubMergeLimit, reviewedTree, TEST_REDUCTION_NOTICE, warmChecks } from './reviewer-merge'
 import { inspectSensitivePath, readSensitiveBlob, sensitiveMergePath } from './merge-sensitive'
 import { closeEmptyPullRequest, githubPullRequests, PullRequestPublishError, type PullRequests, shipTask } from './ship'
 import { githubFix, isPullRequestHandoff, PULL_REQUEST_OPENED, pullRequestFailure, pullRequestNotice, pullRequestRetryNotice, type PullRequestDiagnosis } from './pull-request-retry'
@@ -182,7 +182,6 @@ const LOOKING: Initiator = { kind: 'sparky' }
 /** The reviewer agent, for the steps of its own review. */
 const REVIEWER: Initiator = { kind: 'reviewer' }
 
-const MERGE_RESULT_UNCONFIRMED = 'The merge outcome is unconfirmed. PerkOS will keep this merge on hold while it checks the pull request.'
 const TRAIN_SEND_BACK = /^Merge train (?:conflict in|checks failed in) /
 
 /** Approval authority is assigned by the receiving API from its own device permissions. */
@@ -4289,33 +4288,39 @@ export class Work extends Service {
         && fresh.mergeRequest?.id === requestId && fresh.mergeRequest.state === 'merging'
         && (!workflow || (fresh.approvalBy === 'person' && this.workflowReviewMatches(task)))) return fresh
     }
-    const submitPullRequestMerge = !automatic && by && personDirected(by) ? async (baseRef: string, send: () => Promise<PullRequestMergeResult>) => {
-      const card = activeApproval()?.mergeRequest
-      if (!card || card.submission) throw new Error(MERGE_RESULT_UNCONFIRMED)
+    const submitPullRequestMerge: MergeOptions['submitPullRequestMerge'] = !automatic && by && personDirected(by) ? async (baseRef, send, train) => {
+      const fresh = activeApproval()
+      const card = fresh?.mergeRequest
+      if (!card || card.submission || (train && (fresh?.pushRepo?.toLowerCase() !== train.repository || fresh?.branch !== task.branch))) {
+        throw new MergeSubmissionUnconfirmed()
+      }
       const actor = initiatorText(by)
-      const receiptId = createHash('sha256').update(JSON.stringify([task.projectId, taskId, requestId, request.pr, request.head, baseRef, actor])).digest('hex')
-      this.ctx.projects.recordMergeSubmission(task, card, { receiptId, requestId, pr: request.pr, head: request.head, baseRef, actor, at: Date.now() })
+      const identity = [task.projectId, taskId, requestId, request.pr, request.head, baseRef, actor]
+      const receiptId = createHash('sha256').update(JSON.stringify(train ? [...identity, train] : identity)).digest('hex')
+      this.ctx.projects.recordMergeSubmission(task, card, { receiptId, requestId, pr: request.pr, head: request.head, baseRef, actor, at: Date.now(), ...(train && { train }) })
       const clearDeclined = () => {
         const current = activeApproval()?.mergeRequest
-        if (current?.submission?.receiptId !== receiptId) throw new Error(MERGE_RESULT_UNCONFIRMED)
+        if (current?.submission?.receiptId !== receiptId) throw new MergeSubmissionUnconfirmed()
         this.ctx.projects.recordMergeSubmission(task, current, null)
       }
       let result: PullRequestMergeResult
       try {
         result = await send()
       } catch (error) {
-        if (error instanceof GithubMergeLimited || (error instanceof Error && isMergeBaseMoved(error.message))) {
+        const declined = train ? error instanceof CheckedMainPushRefused && error.explicitRejection
+          : error instanceof GithubMergeLimited || (error instanceof Error && isMergeBaseMoved(error.message))
+        if (declined) {
           clearDeclined()
           throw error
         }
-        throw new Error(MERGE_RESULT_UNCONFIRMED, { cause: error })
+        throw new MergeSubmissionUnconfirmed(error)
       }
       if (result?.merged === true) return result
-      if (result?.merged === false || isMergeBaseMoved(result?.message)) {
+      if (result?.merged === false || (!train && isMergeBaseMoved(result?.message))) {
         clearDeclined()
         return result
       }
-      throw new Error(MERGE_RESULT_UNCONFIRMED)
+      throw new MergeSubmissionUnconfirmed()
     } : undefined
     const fields = { ...mergeJournal(task), by }
     const automaticMerge = automatic && !resumeGithub && (!resumeTurnWait || project.mergeAfterApproval === true)
@@ -4482,6 +4487,19 @@ export class Work extends Service {
     return typeof main.object?.sha === 'string' && main.object.sha !== overruns.base
   }
 
+  private async mergeTrainCommitLanded(github: typeof hostGithub, task: Task, receipt: MergeSubmission): Promise<boolean> {
+    const train = receipt.train
+    if (!train || task.pushRepo?.toLowerCase() !== train.repository || !/^[\w.-]+\/[\w.-]+$/.test(train.repository)
+      || !/^[a-f0-9]{40}$/.test(train.commit)) return false
+    const route = 'repos/' + train.repository
+    const ref: unknown = JSON.parse(await github(['api', route + '/git/ref/heads/' + receipt.baseRef]))
+    const tip = field(field(ref, 'object'), 'sha')
+    if (typeof tip !== 'string' || !/^[a-f0-9]{40}$/.test(tip)) return false
+    if (tip === train.commit) return true
+    const comparison: unknown = JSON.parse(await github(['api', route + '/compare/' + train.commit + '...' + tip]))
+    return field(comparison, 'status') === 'ahead' && field(field(comparison, 'merge_base_commit'), 'sha') === train.commit
+  }
+
   private async prepareTaskMerge(project: Project, task: Task, reconcileOnly: boolean): Promise<void> {
     const updater = this.ctx.nodes.updater
     const held = () => reconcileOnly || this.diskHold !== undefined || updater?.draining || updater?.applying
@@ -4513,7 +4531,13 @@ export class Work extends Service {
         const matches = pr.number === Number(old.pr.split('/').pop()) && pr.head?.sha === old.head && pr.head?.ref === current.branch
           && typeof current.pushRepo === 'string' && pr.head?.repo?.full_name?.toLowerCase() === current.pushRepo.toLowerCase()
           && pr.base?.ref === old.submission.baseRef && pr.base?.repo?.full_name?.toLowerCase() === current.pushRepo.toLowerCase()
-        if (matches && pr.state === 'closed' && pr.merged === true) {
+        let confirmed = matches && pr.state === 'closed' && pr.merged === true
+        if (confirmed && old.submission.train !== undefined) {
+          confirmed = await this.mergeTrainCommitLanded(github, current, old.submission)
+          if (this.gone() || updater?.applying || this.ctx.projects.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id
+            || this.ctx.projects.task(task.id) !== current) return
+        }
+        if (confirmed) {
           this.ctx.projects.recordMerge(current, { ...card, state: 'merged', reason: '' }, LOOKING, null)
           if (this.ctx.projects.owns(current)) await this.applyPullRequestState(current, old.pr, {
             state: 'MERGED', url: old.pr, number: pr.number, headRefOid: pr.head.sha, baseRefName: pr.base.ref, mergedAt: pr.merged_at,
@@ -5461,6 +5485,8 @@ export class Work extends Service {
     } else if (pr?.state === 'CLOSED' && task.dispatchState === 'awaiting_merge') {
       const current = this.ctx.projects.currentBoardTask(task.projectId, task.id)
       if (current?.pr === url && current.dispatchState === 'awaiting_merge' && this.ctx.projects.owns(current)) {
+        if (current.mergeRequest?.submission?.train !== undefined && current.mergeRequest.submission.pr === url
+          && current.mergeRequest.state !== 'merged') return undefined
         this.ctx.projects.record(task.id, { dispatchState: null, error: `Pull request #${pr.number} was closed without merging. Approve again to open a new one, or send it back.` })
       }
     }
