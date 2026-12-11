@@ -126,7 +126,10 @@ it('shows the desk order and owners and opens the entry form without assignment 
     input.dispatchEvent(new Event('input', { bubbles: true }))
   })
   await click(button(host, 'Add task'))
-  expect(api.create).toHaveBeenCalledExactlyOnceWith({ projectId: project.id, name: 'New request', prompt: '', priority: 'Medium', parents: [] })
+  expect(api.create).toHaveBeenCalledExactlyOnceWith(
+    { projectId: project.id, name: 'New request', prompt: '', priority: 'Medium', parents: [] },
+    expect.stringMatching(/^[a-f0-9]{32}$/),
+  )
 })
 
 it('uses Build as the entry on a desk without planning', async () => {

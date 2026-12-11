@@ -2643,7 +2643,7 @@ export interface PerkosApi {
     moveWaitingBuild(taskId: string, ownerNode: string, agentId: string): Promise<void>
     list(projectId: string): Promise<Task[]>
     snapshot(projectId: string): Promise<BoardSnapshot>
-    create(draft: TaskDraft): Promise<Task>
+    create(draft: TaskDraft, requestId?: string): Promise<Task>
     confirmSplit(id: string, attemptId: string, revision: string): Promise<Task>
     update(id: string, patch: Partial<Omit<TaskDraft, 'projectId'>>): Promise<Task>
     remove(id: string, freeWaiters?: boolean): Promise<void>

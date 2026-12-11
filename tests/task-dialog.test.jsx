@@ -39,7 +39,7 @@ it.each(['In progress', 'Done'])('saves a new task with a %s wait and starts onl
   const button = [...node.querySelectorAll('button')].find(each => each.textContent === label)
   expect(button).toBeDefined()
   await act(async () => button.click())
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({ name: 'After', status: 'Backlog', parents: ['parent'] }))
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ name: 'After', status: 'Backlog', parents: ['parent'] }), expect.any(String))
   expect(start).toHaveBeenCalledTimes(status === 'Done' ? 1 : 0)
 })
 
@@ -56,6 +56,20 @@ async function mount(task, tasks = board, crews = []) {
   await act(async () => root.render(<TaskDialog task={task} tasks={tasks} projectId="project" crews={crews} onClose={onClose} />))
   return { node, create, update, onClose }
 }
+
+it('reuses the request ID when a task creation response is lost', async () => {
+  const { node, create, onClose } = await mount()
+  create.mockRejectedValueOnce(new Error('Connection lost'))
+  await type(node, '#task-name', 'Retryable task')
+  await submit(node)
+  expect(node.textContent).toContain('Connection lost')
+  expect(onClose).not.toHaveBeenCalled()
+  await submit(node)
+  expect(create).toHaveBeenCalledTimes(2)
+  expect(create.mock.calls[0]).toEqual(create.mock.calls[1])
+  expect(create.mock.calls[1][1]).toMatch(/^[a-f0-9]{32}$/)
+  expect(onClose).toHaveBeenCalledOnce()
+})
 
 it('keeps the delivery selected when the send-back note opened', async () => {
   const first = { ...board[0], status: 'Review', result: 'First delivery', ownerNode: 'studio',
@@ -284,7 +298,7 @@ it.each([
   await type(node, '#task-parents', text)
   expect(node.querySelectorAll('.parent-chip')).toHaveLength(0)
   await submit(node)
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({ parents: ids }))
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ parents: ids }), expect.any(String))
 })
 it('typing TASK-41 creates no partial chips; Enter resolves only the complete number', async () => {
   const { node, create } = await mount()
