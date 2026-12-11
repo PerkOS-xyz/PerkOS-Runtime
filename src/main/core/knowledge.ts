@@ -23,7 +23,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, type FSWatcher, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, watch, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { CoreEvent, KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgePrivacy, KnowledgePrivacyLabel, KnowledgePrivacyTarget, KnowledgeScope, LendingNoteOption, Project, RouteClass, Task } from '../../shared/contract'
+import type { CoreEvent, KnowledgeDraft, KnowledgeNote, KnowledgeNoteView, KnowledgePrivacy, KnowledgePrivacyLabel, KnowledgePrivacyTarget, KnowledgeScope, LendingNoteOption, Project, ReviewRecord, RouteClass, Task } from '../../shared/contract'
 import { businessOfScope, businessScope, isPrivacyLabel, noteLabel, type PrivacyNote } from '../../shared/knowledge-privacy'
 import { looksPersonal, looksSecret, type PersonalData } from '../../shared/knowledge-scan'
 import type {} from './chats'
@@ -35,7 +35,7 @@ import { explicitLabel, holdsBackSync, isPrivateProject, mergeKnowledgePrivacy, 
 import { discardOpenKnowledgeHistory } from './knowledge-sync'
 import type { KnowledgeSanitizer } from './knowledge-sanitize'
 import { excerptOf, fileTitle, formatNote, parseNote, withNoteId } from './knowledge/note'
-import { readKnowledgeReceipts, recordSource, sourceRevision, writeKnowledgeReceipt, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
+import { readKnowledgeReceipts, readReviewerReceipts, recordSource, sourceRevision, writeKnowledgeReceipt, writeReviewerReceipt, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
 import type { KnowledgeEvidence } from '../../shared/knowledge-evidence'
 import type { SyncChange, SyncContent, SyncEntry } from './knowledge/sync'
 import { readJson, writeJson } from './store'
@@ -1892,18 +1892,33 @@ export class Knowledge extends Service {
     }
   }
 
+  recordReviewerSources(record: ReviewRecord, routeClass: RouteClass | undefined, sources: KnowledgeSource[]): void {
+    try {
+      const task = this.ctx.projects.task(record.taskId, record.projectId)
+      if (!task?.attempt || task.status !== 'Review' || task.attempt.runId !== record.attempt?.runId ||
+        task.reviewAttempt !== (record.part?.group ?? record.id) || task.ownerNode !== record.nodeId || !this.ctx.projects.owns(task)) return
+      const current = this.ctx.projects.reviewRecord(record.projectId, record.id)
+      if (current?.state !== 'reviewing' || current.source !== record.source || current.taskId !== task.id ||
+        current.agentId !== record.agentId || current.nodeId !== record.nodeId) return
+      writeReviewerReceipt(this.dataDir, task, record, routeClass, sources)
+    } catch {
+      this.ctx.get('log')?.write('warn', 'knowledge.receipt-unavailable', { projectId: record.projectId, taskId: record.taskId, reviewId: record.id })
+    }
+  }
+
   dispatchSources(projectId: string, taskId: string): KnowledgeEvidence | undefined {
     const task = this.ctx.projects.task(taskId, projectId)
     const project = this.ctx.projects.project(projectId)
     if (!project || !task || task.projectId !== projectId || !task.attempt || task.ownerNode === undefined || !this.ctx.projects.owns(task)) return
     const { runId: currentRunId, runNumber } = task.attempt
     const receipts = readKnowledgeReceipts(this.dataDir, task).reverse()
-    if (receipts.length === 0) return
+    const reviews = readReviewerReceipts(this.dataDir, task).reverse().filter(receipt => receipt.nodeId === task.ownerNode)
+    if (receipts.length === 0 && reviews.length === 0) return
     const scopes = new Map<string, KnowledgeNote[]>()
-    const history = receipts.map(({ runId, attempt, routeClass, sources }) => {
+    const reveal = (routeClass: RouteClass | undefined, sources: KnowledgeSource[]) => {
       // Re-evaluate the policy for the route that actually received each source.
       const policy = this.privacyFilter(routeClass, project.folder ?? '.')
-      const evidence = sources.map(({ scopeId, id, kind, revision }): KnowledgeEvidence['sources'][number] => {
+      return sources.map(({ scopeId, id, kind, revision }): KnowledgeEvidence['sources'][number] => {
         const ref = { scopeId, id }
         if ((scopeId !== GLOBAL_SCOPE && scopeId !== `project:${projectId}`) || !policy(ref) || policy.labelFor(ref) !== 'open') {
           return { kind, state: 'restricted' }
@@ -1917,11 +1932,13 @@ export class Knowledge extends Service {
         if (!note || !this.safe(note)) return { kind, state: 'unavailable' }
         return { kind, state: sourceRevision(note) === revision ? 'available' : 'changed', title: note.title }
       })
-      return { runId, attempt, sources: evidence }
-    })
+    }
+    const history = receipts.map(({ runId, attempt, routeClass, sources }) => ({ runId, attempt, sources: reveal(routeClass, sources) }))
     const current = history.find(receipt => receipt.runId === currentRunId)
     const previous = history.filter(receipt => receipt !== current)
-    return { attempt: runNumber, sources: current?.sources ?? [], ...(previous.length ? { previous } : {}) }
+    const reviewer = reviews.map(({ reviewId, runId, attempt, round, part, routeClass, sources }) =>
+      ({ reviewId, deliveryId: runId, attempt, round, part, sources: reveal(routeClass, sources) }))
+    return { attempt: runNumber, sources: current?.sources ?? [], ...(previous.length ? { previous } : {}), ...(reviewer.length ? { reviewer } : {}) }
   }
 
   /** The existing short list, excluding matched notes already supplied with text. */

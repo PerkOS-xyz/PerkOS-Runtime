@@ -10,10 +10,10 @@ import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
 import { Runtimes } from '../src/main/core/runtimes'
-import { Work, REVIEW_INSTRUCTIONS, reviewPrompt, promptContext } from '../src/main/core/work'
+import { Work, REVIEW_INSTRUCTIONS, reviewPrompt, reviewSource, promptContext } from '../src/main/core/work'
 import { Log } from '../src/main/core/log'
 import { Knowledge } from '../src/main/core/knowledge'
-import { fittedSources, readKnowledgeReceipts, writeKnowledgeReceipt, type KnowledgeSourceSpan } from '../src/main/core/knowledge/receipts'
+import { fittedSources, readKnowledgeReceipts, readReviewerReceipts, writeKnowledgeReceipt, type KnowledgeSourceSpan } from '../src/main/core/knowledge/receipts'
 import { createApi } from '../src/main/api'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { sparkyOf } from '../src/shared/setup'
@@ -67,7 +67,7 @@ async function machine() {
   cleanup.push(async () => { await ctx.fiber.dispose(); rmSync(dataDir, { recursive: true, force: true }) })
   await plugBoard(ctx, dataDir)
   await ctx.plugin(ProjectChat)
-  await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
+  await ctx.plugin(Work, { dataDir, builderSpacingMs: 0, reviewSpacingMs: 0 })
   await ctx.plugin(Log, { dataDir })
   const requests: RuntimeChatRequest[] = []
   const runtime: BotRuntime = {
@@ -331,6 +331,69 @@ it('budgets reviews and journals trimmed evidence', async () => {
   expect(requests[0]!.bot.instructions).toBe(REVIEW_INSTRUCTIONS)
   expect(contextSize(REVIEW_INSTRUCTIONS + '\n\n' + requests[0]!.messages[0]!.content)).toBeLessThanOrEqual(4096)
   expect((await ctx.log.query({ eventPrefix: 'context.trimmed' })).entries.reverse().length).toBeGreaterThan(0)
+})
+
+it.each([[true, false], [true, true], [false, false]] as const)('records reviewer sources after model output (%s, masked %s)', async (emitsOutput, mask) => {
+  const { ctx, bot, project, requests, runtime, dataDir } = await machine()
+  await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+  const scope = `project:${project.id}`
+  const ruleBody = 'Review the quasar seal with fixture-review@example.test.'
+  const rule = ctx.knowledge.write(scope, { title: 'Reviewer rule', category: 'Rules', body: ruleBody })
+  if (mask) {
+    const status = await runtime.status()
+    runtime.status = async () => ({ ...status, local: false, routeClass: 'own-vendor' })
+    ctx.projects.update(project.id, { sanitizeKnowledge: true })
+  }
+  ctx.knowledge.write(scope, { title: 'Rule outside budget', category: 'Rules', body: 'Long documentation. '.repeat(150) })
+  const privateRule = ctx.knowledge.write(scope, { title: 'Private reviewer rule', category: 'Rules', body: 'Keep this private.' })
+  ctx.knowledge.setPrivacy({ kind: 'note', id: privateRule.id }, 'private')
+  const reviewer = ctx.bots.create({ name: 'Reviewer', role: 'reviewer', runtime: runtime.id, model: 'm', instructions: '' })
+  runtime.chat = async function* (request) {
+    requests.push(request)
+    yield { type: 'status', text: 'Waiting for the model' }
+    if (emitsOutput) yield { type: 'text', delta: 'Which seal should we use?\nDECISION: direction\nVERDICT: ask the person' }
+  }
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Verify seal', prompt: 'Check the seal.', agentId: bot.id })
+  const self = ctx.nodes.self()
+  const reviewId = 'review-seal'
+  const attempt = { attemptId: `${task.id}:2`, runNumber: 2, runId: 'delivered-seal', agentId: bot.id }
+  const delivery = ctx.projects.record(task.id, { status: 'Review', attempt, reviewAttempt: reviewId })
+  ctx.projects.createReview({ id: reviewId, projectId: project.id, taskId: task.id, round: 1, agentId: reviewer.id, agentName: reviewer.name,
+    nodeId: self.id, nodeName: self.name, source: reviewSource(delivery), prompt: reviewPrompt(delivery, 'diff'),
+    state: 'queued', note: '', createdAt: Date.now() })
+  ctx.projects.setReview(project.id, 'reviewer')
+  await ctx.work.reviewTasks()
+  await expect.poll(() => ctx.projects.reviewRecord(project.id, reviewId)?.state).toBe(emitsOutput ? 'asked the person' : 'failed')
+  ctx.projects.setReview(project.id, 'person')
+
+  const prompt = requests[0]?.messages[0]?.content
+  expect(prompt).toContain(mask ? 'Review the quasar seal with [EMAIL_1].' : ruleBody)
+  if (mask) expect(prompt).not.toContain('fixture-review@example.test')
+  expect(prompt).not.toContain('Rule outside budget')
+  expect(prompt).not.toContain('Private reviewer rule')
+  const read = () => ctx.knowledge.dispatchSources(project.id, task.id)
+  const receipts = readReviewerReceipts(dataDir, delivery)
+  const journal = (await ctx.log.query({ eventPrefix: 'knowledge.sent', agentId: reviewer.id })).entries
+  expect(journal.map(entry => entry.data)).toEqual(emitsOutput ? [{ sourceCount: 1 }] : [])
+  if (!emitsOutput) {
+    expect(receipts).toHaveLength(0)
+    expect(read()).toBeUndefined()
+    return
+  }
+  expect(receipts).toEqual([expect.objectContaining({
+    reviewId, round: 1, attempt: 2, runId: attempt.runId, agentId: reviewer.id, nodeId: self.id,
+    sources: [expect.objectContaining({ id: rule.id, kind: 'rule' })],
+  })])
+  expect(JSON.stringify(receipts)).not.toContain('quasar seal')
+  expect(read()).toEqual({ attempt: 2, sources: [], reviewer: [{
+    reviewId, round: 1, attempt: 2, deliveryId: attempt.runId, sources: [{ title: rule.title, kind: 'rule', state: 'available' }],
+  }] })
+  ctx.knowledge.write(scope, { id: rule.id, title: rule.title, category: 'Rules', body: 'Use the revised procedure.' })
+  expect(read()?.reviewer?.[0]?.sources).toEqual([{ title: rule.title, kind: 'rule', state: 'changed' }])
+  ctx.knowledge.setPrivacy({ kind: 'note', id: rule.id }, 'private')
+  expect(read()?.reviewer?.[0]?.sources).toEqual([{ kind: 'rule', state: 'restricted' }])
+  ctx.projects.reassign(task.id, { ownerNode: 'different-node', ownerName: 'Different node' })
+  expect(read()).toBeUndefined()
 })
 
 it.each([undefined, 131072])('keeps the last 40 shared messages with window %s', async window => {

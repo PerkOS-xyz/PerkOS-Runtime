@@ -7,6 +7,14 @@ export interface KnowledgeEvidenceSource {
 export interface KnowledgeEvidence {
   attempt: number
   sources: KnowledgeEvidenceSource[]
+  reviewer?: Array<{
+    reviewId: string
+    deliveryId: string
+    attempt: number
+    round: number
+    part?: { index: number; total: number }
+    sources: KnowledgeEvidenceSource[]
+  }>
   previous?: Array<{
     runId: string
     attempt?: number

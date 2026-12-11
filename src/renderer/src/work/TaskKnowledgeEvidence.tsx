@@ -10,7 +10,7 @@ function Sources({ sources }: { sources: KnowledgeEvidenceSource[] }) {
   </li>)}</ul>
 }
 
-export function TaskKnowledgeEvidence({ projectId, taskId }: { projectId: string; taskId: string }) {
+export function TaskKnowledgeEvidence({ projectId, taskId, reviewRevision }: { projectId: string; taskId: string; reviewRevision?: string }) {
   const [open, setOpen] = useState(false)
   const [result, setResult] = useState<KnowledgeEvidence | null>()
   const [error, setError] = useState(false)
@@ -34,7 +34,7 @@ export function TaskKnowledgeEvidence({ projectId, taskId }: { projectId: string
       if (event.type === 'knowledge' || event.type === 'knowledge/privacy') refresh()
     })
     return () => { active = false; stop?.() }
-  }, [open, projectId, taskId])
+  }, [open, projectId, taskId, reviewRevision])
 
   return <details className="field" onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>Knowledge sources</summary>
@@ -43,14 +43,22 @@ export function TaskKnowledgeEvidence({ projectId, taskId }: { projectId: string
         : result === undefined ? <p role="status">Checking sources…</p>
           : result === null ? <p>No source receipt for this attempt on this computer.</p>
             : <>
+              <h4>Builder sources</h4>
               {result.sources.length > 0 ? <>
-                <h4>Attempt {result.attempt}</h4>
+                <h5>Attempt {result.attempt}</h5>
                 <Sources sources={result.sources} />
               </> : <p>No source receipt for this attempt on this computer.</p>}
               {result.previous?.map(({ runId, attempt, sources }) => <div key={runId}>
-                <h4>{attempt === undefined ? 'Earlier recorded run' : `Attempt ${attempt} · earlier run`}</h4>
+                <h5>{attempt === undefined ? 'Earlier recorded run' : `Attempt ${attempt} · earlier run`}</h5>
                 <Sources sources={sources} />
               </div>)}
+              {!!result.reviewer?.length && <>
+                <h4>Reviewer sources</h4>
+                {result.reviewer.map(({ reviewId, attempt, round, part, sources }) => <div key={reviewId}>
+                  <h5>Delivery {attempt} · Round {round}{part && ` · Part ${part.index} of ${part.total}`}</h5>
+                  <Sources sources={sources} />
+                </div>)}
+              </>}
             </>}
     </>}
   </details>
