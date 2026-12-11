@@ -7,6 +7,7 @@ import type { BrowserWindow } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE } from '../src/main/api'
 import { AppWindows } from '../src/main/app-windows'
+import { PortableDesks } from '../src/main/plugins/desks/portable'
 import { connectBridge, EVENT_CHANNEL } from '../src/main/bridge'
 import { forwardEvents } from '../src/main/events'
 import { BOARD_VERSION, type BoardDelta } from '../src/shared/board-events'
@@ -193,8 +194,9 @@ it('exports checked desk JSON privately from the calling window and returns fals
     ],
   })
   const desk = { id: origin.id, version: origin.version }
+  let goal = 'A project to publish'
   const project = vi.fn(() => ({
-    name: 'Demo Desk', goal: 'A project to publish', desk,
+    name: 'Demo Desk', goal, desk,
     team: [{ seat: 'builder', role: 'builder', agentName: 'Local Builder', agentId: 'local-agent', nodeId: 'local-node' }],
   }))
   const forProject = vi.fn(() => origin)
@@ -227,6 +229,29 @@ it('exports checked desk JSON privately from the calling window and returns fals
     await expect(client.projects.exportDesk('p')).resolves.toBe(false)
     await expect(handlers.get('perkos:projects.exportDesk')!(makeWindow().event, 'p')).rejects.toThrow(NOT_FROM_A_DEVICE)
     expect(save).toHaveBeenCalledTimes(2)
+
+    const preview = await client.projects.previewDeskExport('p', {})
+    expect(preview.name).toBe('demo-desk.desk.json')
+    expect(preview.json).not.toContain('Current instructions')
+    expect(save).toHaveBeenCalledTimes(2)
+    expect(await readFile(filePath, 'utf8')).toBe(json)
+    await expect(client.projects.saveDeskExport('p', {}, preview.sha256)).resolves.toBe(false)
+    expect(await readFile(filePath, 'utf8')).toBe(json)
+    await expect(handlers.get('perkos:projects.previewDeskExport')!(makeWindow().event, 'p', {})).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(handlers.get('perkos:projects.saveDeskExport')!(makeWindow().event, 'p', {}, preview.sha256)).rejects.toThrow(NOT_FROM_A_DEVICE)
+
+    goal = 'Updated after preview'
+    await expect(client.projects.saveDeskExport('p', {}, preview.sha256)).rejects.toThrow('The Desk changed after preview')
+    expect(save).toHaveBeenCalledTimes(3)
+    goal = 'A project to publish'
+    const withInstructions = await client.projects.previewDeskExport('p', { includeInstructions: true })
+    expect(withInstructions.json).toContain('Current instructions')
+    await expect(client.projects.saveDeskExport('p', { includeInstructions: true }, preview.sha256)).rejects.toThrow('The Desk changed after preview')
+    save.mockResolvedValueOnce({ canceled: false, filePath })
+    await expect(client.projects.saveDeskExport('p', {}, preview.sha256)).resolves.toBe(true)
+    expect(await readFile(filePath, 'utf8')).toBe(preview.json)
+    const portable = new PortableDesks()
+    expect(portable.get(await portable.import(filePath))).toEqual(readDesk(JSON.parse(preview.json)))
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
@@ -235,7 +260,9 @@ it('exports checked desk JSON privately from the calling window and returns fals
 it('refuses a paired device before reading project data or saving a desk', () => {
   const saveDesk = vi.fn()
   const { handlers } = createApi({} as Context, { local: false, pickFolder: async () => undefined, openExternal: async () => {}, saveDesk })
-  expect(() => handlers['projects.exportDesk']!('p')).toThrow(NOT_FROM_A_DEVICE)
+  for (const method of ['projects.exportDesk', 'projects.previewDeskExport', 'projects.saveDeskExport']) {
+    expect(() => handlers[method]!('p', {}, 'hash')).toThrow(NOT_FROM_A_DEVICE)
+  }
   expect(saveDesk).not.toHaveBeenCalled()
 })
 

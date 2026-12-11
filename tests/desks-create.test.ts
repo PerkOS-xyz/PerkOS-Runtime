@@ -1308,7 +1308,11 @@ it('previews an exact Desk update and changes only its descriptor after confirma
     }
     const id = await previewOf({ version: 2, description: 'New support description', home: ['flow'] })
     const host = { pickFolder: async () => undefined, openExternal: async () => {} }
-    const local = createApi(ctx, { ...host, local: true }).handlers['desks.updateFromFile']!
+    const localHandlers = createApi(ctx, { ...host, local: true, saveDesk: async (_name, json) => {
+      writeFileSync(file, json)
+      return true
+    } }).handlers
+    const local = localHandlers['desks.updateFromFile']!
     const remote = createApi(ctx, { ...host, local: false }).handlers['desks.updateFromFile']!
     expect(() => remote(project.id, id)).toThrow(NOT_FROM_A_DEVICE)
     const workflow = await previewOf({ version: 2, seats: [{ ...current.seats[0]!, instructions: 'Changed instructions' }, ...current.seats.slice(1)] })
@@ -1324,6 +1328,18 @@ it('previews an exact Desk update and changes only its descriptor after confirma
     expect(ctx.projects.task(task.id)?.name).toBe('Existing task')
     expect(ctx.bots.get(original.team![0]!.agentId)?.instructions).toBe('Existing agent instructions')
     expect(() => local(project.id, id, 1)).toThrow('installed Desk changed')
+
+    expect(() => localHandlers['projects.previewDeskExport']!(project.id, { asUpdate: true })).toThrow('preserve this Desk’s template instructions')
+    const options = { asUpdate: true, includeInstructions: true }
+    const next = localHandlers['projects.previewDeskExport']!(project.id, options) as { name: string; json: string; sha256: string }
+    expect(next.name).toBe('support-triage-v3.desk.json')
+    expect(next.json).not.toContain('Existing agent instructions')
+    expect(await localHandlers['projects.saveDeskExport']!(project.id, options, next.sha256)).toBe(true)
+    const generated = await ctx.desks.importFile(file)
+    expect(local(project.id, generated)).toMatchObject({ from: 2, to: 3 })
+    expect(local(project.id, generated, 2)).toMatchObject({ to: 3 })
+    expect(ctx.projects.project(project.id)?.desk?.descriptor).toEqual(JSON.parse(next.json))
+    expect(ctx.bots.get(original.team![0]!.agentId)?.instructions).toBe('Existing agent instructions')
   } finally {
     await ctx.fiber.dispose()
   }
