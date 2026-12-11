@@ -255,14 +255,26 @@ afterEach(async () => {
 
 it('shows scheduler capacity, model, and access waits as Waiting in both card views', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  window.perkos = { coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {} }
+  const retryAt = Date.now() + 60_000
   host = document.createElement('div'); document.body.append(host); root = createRoot(host)
   const notices = [
     'Waits: every builder slot is taken (1 of 1 working)',
     'Waiting for a builder. Assigned builder does not have a ready model.',
     'Waiting for a builder. Assigned builder: Access check failed for editing files.',
   ]
-  const tasks = notices.map((waitNotice, index) => ({ ...task, id: String(index), code: 'TASK-' + index, waitNotice }))
+  const tasks = notices.map((waitNotice, index) => ({ ...task, id: String(index), code: 'TASK-' + index, ownerNode: 'local', waitNotice }))
+  window.perkos = {
+    coordination: { get: async () => ({ messages: [] }) }, onEvent: () => () => {},
+    tasks: { buildWaits: async () => ({
+      [tasks[2].id]: { ownerNode: 'local', notice: notices[2], accessCheckRetryAt: retryAt },
+      'old-owner': { ownerNode: 'linked', notice: notices[2], accessCheckRetryAt: retryAt },
+      expired: { ownerNode: 'local', notice: notices[2], accessCheckRetryAt: Date.now() - 1 },
+    }) },
+  }
+  const staleDates = [
+    { ...tasks[2], id: 'old-owner', code: 'OLD-OWNER' },
+    { ...tasks[2], id: 'expired', code: 'EXPIRED' },
+  ]
   const active = { ...task, id: 'active', code: 'ACTIVE', status: 'In progress', dispatchState: 'working', waitNotice: notices[0] }
   const done = { ...task, id: 'closed', code: 'CLOSED', status: 'Done', waitNotice: notices[0] }
   const stale = { ...task, id: 'other', code: 'OTHER', waitNotice: 'Informational note from an earlier stage.' }
@@ -271,7 +283,7 @@ it('shows scheduler capacity, model, and access waits as Waiting in both card vi
   expect(state({ ...active, status: 'Review', dispatchState: 'awaiting_merge' }).kind).toBe('merging')
   expect(state({ ...tasks[0], dispatchState: 'held' }).kind).toBe('ready')
   expect(compactTaskState(project, tasks[0], crews, undefined, [], true).kind).toBe('attention')
-  await act(async () => root.render(<ProjectBoard project={project} tasks={[...tasks, active, done, stale]}
+  await act(async () => root.render(<ProjectBoard project={project} tasks={[...tasks, ...staleDates, active, done, stale]}
     crews={crews} agents={[]} work={[]} onEdit={() => {}} />))
 
   const card = name => [...host.querySelectorAll('.board-card')].find(item => item.querySelector('.board-card-name')?.textContent.startsWith(name))
@@ -282,13 +294,20 @@ it('shows scheduler capacity, model, and access waits as Waiting in both card vi
     expect(pill(name).textContent).toBe('Waiting')
     expect(card(name).textContent).toContain(notice)
     expect(card(name).querySelector('[aria-label="Running now"]')).toBeNull()
+    expect(card(name).querySelector('time')?.dateTime).toBe(index === 2 ? new Date(retryAt).toISOString() : undefined)
   })
+  const expectStaleDatesAbsent = () => {
+    expect(card('OLD-OWNER').querySelector('time')).toBeNull()
+    expect(card('EXPIRED').querySelector('time')).toBeNull()
+  }
   expectWaiting()
+  expectStaleDatesAbsent()
   expect(pill('ACTIVE')?.dataset.state).toBe('working')
   expect(pill('CLOSED')?.dataset.state).toBe('done')
   expect(pill('OTHER')?.dataset.state).toBe('ready')
   await act(async () => host.querySelector('[aria-label="Compact view"]').click())
   expectWaiting()
+  expectStaleDatesAbsent()
 })
 
 it('keeps the status line above the board as builders go from busy to idle and filters cards', async () => {

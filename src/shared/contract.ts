@@ -1306,6 +1306,8 @@ export interface RosterNode {
 export interface BuildWait {
   ownerNode: string
   notice: string
+  /** Future access check scheduled by the owner for this project. */
+  accessCheckRetryAt?: number | undefined
   move?: { ownerNode: string; ownerName: string; agentId: string; agentName: string } | undefined
 }
 

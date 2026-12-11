@@ -719,6 +719,7 @@ export class Work extends Service {
   private readonly mergeRetries = new Set<ReturnType<typeof setTimeout>>()
   private readonly accessChecks = new Map<string, { stop: AbortController; automatic: boolean; project?: Project }>()
   private readonly accessRetries = new Map<string, { attempts: number; at: number }>()
+  private readonly scheduledAccessChecks = new Map<string, { projectId: string; checkedAt: number; retryAt: number }>()
   private readonly reconciling = new Map<string, Promise<PullRequestState>>()
   private readonly tidyEnabled: boolean
   private tidyTimer: ReturnType<typeof setTimeout> | undefined
@@ -8798,7 +8799,28 @@ export class Work extends Service {
     return false
   }
 
+  /** A live hint applies only to the access result, project, and task currently waiting for it. */
+  accessCheckRetryAt(task: Task): number | undefined {
+    if (task.ownerNode !== this.ctx.nodes.self().id || task.status !== 'Backlog' || task.dispatchState !== undefined
+      || !task.waitNotice?.startsWith('Waiting for a builder. ') || this.gone() || this.braked() || this.diskHold !== undefined
+      || this.ctx.get('nodeLoad')?.pressure === true || this.ctx.nodes.updater?.holdingStarts) return
+    const assigned = this.assignedAgent(task)
+    const now = Date.now()
+    let next = Infinity
+    for (const [id, check] of this.scheduledAccessChecks) {
+      if (check.projectId !== task.projectId || check.retryAt <= now || (assigned !== undefined && assigned !== id)
+        || this.accessChecks.has(id)) continue
+      const agent = this.ctx.bots.get(id)
+      const result = accessCheckForProject(agent?.accessCheck, task.projectId)
+      if (!agent || result?.at !== check.checkedAt) continue
+      const reason = agentAccessBlock(result)
+      if (reason !== undefined && task.waitNotice.includes(`${agent.name}: ${reason}`)) next = Math.min(next, check.retryAt)
+    }
+    return Number.isFinite(next) ? next : undefined
+  }
+
   retryFailedAccessChecks(now: number, boards: BoardPass): number | undefined {
+    this.scheduledAccessChecks.clear()
     if (this.gone() || this.braked() || this.diskHold !== undefined) return
     let next = Infinity
     let free: number | undefined
@@ -8840,6 +8862,7 @@ export class Work extends Service {
       const delay = ACCESS_CHECK_BACKOFF[Math.min(attempts, ACCESS_CHECK_BACKOFF.length - 1)]!
       const at = Math.max(result.at, retry?.at ?? result.at) + delay
       if (at > now) {
+        this.scheduledAccessChecks.set(agent.id, { projectId: board.project.id, checkedAt: result.at, retryAt: at })
         next = Math.min(next, at)
         continue
       }
