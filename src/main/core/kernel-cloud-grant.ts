@@ -110,6 +110,7 @@ export function createCloudReservationGrantClient({ origin, enrollment, ca, cert
     if (!identifier(intent.intentKey) || approved.accountId !== accountId || approved.principalId !== principalId ||
       approved.sourceOrigin !== sourceOrigin || approved.destinationOrigin !== destinationOrigin ||
       !isDeepStrictEqual(intent.source, source) || !isDeepStrictEqual(intent.destination, destination)) throw invalidEnrollment()
+    // Silent: the consent provider can include human session details in its error; report that approval is required.
     const owner = await resolveHumanConsent(structuredClone(approved), signal).catch(() => {
       signal.throwIfAborted()
       throw consentRequired()
@@ -117,6 +118,7 @@ export function createCloudReservationGrantClient({ origin, enrollment, ca, cert
     signal.throwIfAborted()
     const ownerExpiry = humanExpiry(owner, accountId)
     if (!owner || ownerExpiry === undefined) throw consentRequired()
+    // Silent: transport or response errors can contain credentials or private issuer details; expose only the stable failure.
     const value = await issue(endpoint, tls, owner, { bindingId, intent }, signal).catch(() => {
       signal.throwIfAborted()
       throw unavailable()
