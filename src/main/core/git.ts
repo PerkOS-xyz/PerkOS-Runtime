@@ -743,8 +743,13 @@ export async function gitStatus(folder: string): Promise<GitStatus> {
   return { repo: true, ...parsed, ...(base === undefined ? {} : { base }), ...(github === undefined ? {} : { github }) }
 }
 
+type CheckedRepository = { origin: string; common: string }
+type LocalRepository = { origin?: undefined; path: string; common: string }
+
 /** Identify the configured repository without contacting its origin or running repository programs. */
-export function folderRepository(folder: string): { origin: string; common: string } | undefined {
+export function folderRepository(folder: string): CheckedRepository | undefined
+export function folderRepository(folder: string, allowLocal: true): CheckedRepository | LocalRepository | undefined
+export function folderRepository(folder: string, allowLocal = false): CheckedRepository | LocalRepository | undefined {
   try {
     const checkout = repositoryRoot(folder)
     if (checkout === undefined) return
@@ -754,7 +759,21 @@ export function folderRepository(folder: string): { origin: string; common: stri
       cwd: top, env, encoding: 'utf8', timeout: 2_000, maxBuffer: 64 * 1024, stdio: ['ignore', 'pipe', 'ignore'],
     }).trim()
     if (realpathSync(read('rev-parse', '--show-toplevel')) !== top) return
-    const url = read('config', '--local', '--includes', '--get', 'remote.origin.url')
+    let url: string
+    try { url = read('config', '--local', '--includes', '--get', 'remote.origin.url') }
+    catch (error) {
+      if (!allowLocal || (error as { status?: number }).status !== 1) return
+      // A missing URL alone is insufficient. Other origin settings and older remote definitions also count.
+      try {
+        read('config', '--includes', '--get-regexp', '^remote\\.origin\\.')
+        return
+      } catch (error) {
+        if ((error as { status?: number }).status !== 1) return
+      }
+      if (read('remote').split('\n').includes('origin')) return
+      if (read('rev-parse', '--verify', 'HEAD^{commit}')) return { path: top, common }
+      return
+    }
     if (!url) return
     const origin = originFingerprint(url, top)
     if (origin !== undefined) return { origin, common }

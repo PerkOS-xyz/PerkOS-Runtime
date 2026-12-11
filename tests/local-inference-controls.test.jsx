@@ -28,6 +28,8 @@ it('shows the observed receipt after restart while the local API remains off', a
     await act(async () => { exportButton.click() })
     expect(exportReservationUsage).toHaveBeenCalledExactlyOnceWith(sha256)
     expect(reservationUsage).toHaveBeenCalledTimes(1)
+    expect(container.textContent).toContain('Some requests still have no recorded outcome.')
+    expect(container.querySelector('output')).toBeNull()
     expect(container.textContent).not.toContain('Copy reservation key')
   } finally {
     act(() => root.unmount())
@@ -82,6 +84,7 @@ it('shows usage from an older bridge without offering a receipt export', async (
     expect(Object.fromEntries(data)).toMatchObject({ Reservation: 'older-usage', 'Requests without a recorded outcome': '1' })
     expect(container.textContent).not.toContain('Export receipt')
     expect(container.textContent).not.toContain('SHA-256')
+    expect(container.textContent).toContain('A closed reservation receipt is required.')
     expect(exportReservationUsage).not.toHaveBeenCalled()
   } finally {
     act(() => root.unmount())

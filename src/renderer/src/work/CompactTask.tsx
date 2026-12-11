@@ -4,7 +4,10 @@ import { needsYou } from '../../../shared/needs-you'
 import { REVIEW_AGAIN } from '../../../shared/review-exits'
 import { pullNumber } from '../../../shared/proof'
 import { ownerMergeLine } from '../../../shared/merges'
+import { NO_ACCESS_BUILDER, NO_BUILDER } from '../../../shared/setup'
 import { agentOf, crewOf, type Crew } from './crews'
+
+export const BUILDER_WAIT_STATE = { kind: 'waiting', label: 'Waiting' } as const
 
 const pillLabels = {
   ready: 'Ready', done: 'Done', working: 'Working', queued: 'Queued', waiting: 'Waiting',
@@ -42,6 +45,12 @@ export function compactTaskState(project: Pick<Project, 'id' | 'review' | 'selfR
   }
   if (blockers.length) return { kind: 'waiting', label: `Waiting for ${blockers[0]!.code ?? blockers[0]!.name}${blockers.length > 1 ? ` +${blockers.length - 1}` : ''}` }
   if (task.dispatchState === 'prerequisite_wait') return { kind: 'waiting', label: 'Waiting for a prerequisite' }
+  const notice = task.waitNotice
+  if (task.status === 'Backlog' && task.dispatchState === undefined && notice !== undefined &&
+    (notice.startsWith('Waits: every builder slot is taken (') || notice.startsWith('Waiting for a builder. ')
+      || notice === 'Waiting for a builder with a ready model.' || notice === NO_ACCESS_BUILDER || notice === NO_BUILDER)) {
+    return BUILDER_WAIT_STATE
+  }
   if (task.status === 'Review') {
     if (task.reviewNotice === REVIEW_AGAIN) return { kind: 'reviewing', label: 'review queued' }
     const pending = task.reviews?.find(review => review.id === task.reviewAttempt && ['queued', 'reviewing'].includes(review.state))
@@ -64,8 +73,9 @@ export function WorkingDot() {
 }
 
 /** The full card made shorter: one-line title, the stage bar, one status line and the footer, all built by the board. */
-export function CompactTask({ task, needsYou, lit, running, steps, status, foot, onOpen }: { task: Task; needsYou: boolean; lit: boolean; running: boolean; steps: ReactNode; status: ReactNode; foot: ReactNode; onOpen: () => void }) {
+export function CompactTask({ task, needsYou, lit, running, waitingForBuilder, steps, status, foot, onOpen }: { task: Task; needsYou: boolean; lit: boolean; running: boolean; waitingForBuilder: boolean; steps: ReactNode; status: ReactNode; foot: ReactNode; onOpen: () => void }) {
   const title = task.code ? `${task.code} ${task.name}` : task.name
+  const titleLine = <span className="board-card-name compact-title" title={title}>{running && <WorkingDot />}{title}</span>
   return <div role="button" tabIndex={0} className="board-card board-compact-task" data-needs-you={needsYou} data-lit={lit || undefined} onClick={onOpen} onKeyDown={event => {
     if (event.target === event.currentTarget && (event.key === 'Enter' || event.key === ' ')) { event.preventDefault(); onOpen(); return }
     if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
@@ -74,7 +84,7 @@ export function CompactTask({ task, needsYou, lit, running, steps, status, foot,
     event.preventDefault()
     next?.focus()
   }}>
-    <span className="board-card-name compact-title" title={title}>{running && <WorkingDot />}{title}</span>
+    {waitingForBuilder ? <div className="board-card-heading">{titleLine}<TaskStatePill state={BUILDER_WAIT_STATE} /></div> : titleLine}
     {steps}
     {status}
     {foot}

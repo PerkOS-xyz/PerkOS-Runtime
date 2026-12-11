@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -11,6 +12,7 @@ import { projectScope, TASK } from '../src/main/core/board'
 import { Brakes } from '../src/main/core/brakes'
 import { Chats } from '../src/main/core/chats'
 import { Log } from '../src/main/core/log'
+import { OpLog } from '../src/main/core/oplog'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
 import { Roster } from '../src/main/core/roster'
@@ -142,6 +144,130 @@ it('gives a router task a local owner, then places it once without using a move'
   await advance(30_000)
   expect(write).toHaveBeenCalledOnce()
   expect(lines('router.placed')).toHaveLength(1)
+})
+
+it.each(['old owner', 'upgraded owner with old data', 'lost response'] as const)('places a remote task with %s', async mode => {
+  const ownerDir = join(dataDir, 'owner')
+  const owner = await computer(ownerDir)
+  try {
+    await owner.plugin(Roster)
+    await owner.plugin(router, { dataDir: ownerDir })
+    expect(owner.router.status().placementReceipts).toBe(true)
+    chooseRouter(true)
+    const self = ctx.nodes.self()
+    const other = owner.nodes.self()
+    const scope = projectScope(projectId)
+    const sync = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
+    owner.projects.adopt(ctx.projects.project(projectId)!)
+    sync(ctx, owner)
+    const historicalTaskId = mode === 'upgraded owner with old data' ? randomUUID() : undefined
+    if (historicalTaskId !== undefined) {
+      // Recreate the exact persisted placement of a pre-claim owner before upgrading.
+      const reader = new OpLog(owner.db.database, self.id, owner.db.transaction)
+      const lamport = owner.oplog.since(scope, {}).at(-1)?.lamport ?? 0
+      const seq = owner.oplog.vector(scope)[other.id] ?? 0
+      const at = Date.now()
+      const fields = { createdAt: at, name: 'Old pending task', status: 'Backlog', ownerNode: other.id,
+        ownerName: other.name, placement: { at } }
+      const old = Object.entries(fields).map(([field, value], index) => ({
+        scope, entity: TASK, entityId: historicalTaskId, id: randomUUID(), node: other.id, lamport: lamport + index + 1,
+        seq: seq + index + 1, field, value, base: null, at: new Date(at).toISOString(),
+      }))
+      const touched: Parameters<OpLog['apply']>[2] = []
+      expect(reader.apply(scope, old, touched, undefined, other.id).applied).toBe(old.length)
+      owner.emit('oplog/changed', scope, touched)
+    }
+    const waiting = historicalTaskId === undefined ? owner.projects.createTask({ projectId, name: 'First remote placement' })
+      : owner.projects.task(historicalTaskId, projectId)!
+    expect(waiting.placement).toBeDefined()
+    sync(owner, ctx)
+    const links = [{ ...ctx.nodes.list()[0]!, id: other.id, name: other.name }]
+    vi.mocked(ctx.nodes.list).mockReturnValue(links)
+    const localStatus = () => ({ ...status(), nodeId: self.id, name: self.name })
+    vi.spyOn(ctx.router, 'status').mockImplementation(localStatus)
+    vi.spyOn(owner.projects, 'computerFolderReady').mockResolvedValue(true)
+    linkGrants.set(owner.root, nodeId => nodeId === self.id ? {
+      projects: [projectId], agents: 'all', may: [...LINK_ACTIONS], completed: 0, givenAt: 1, givenBy: 'Project owner',
+    } : undefined)
+
+    const pending = new HandoverQueries(dataDir)
+    let advertisePlacement = mode !== 'old owner'
+    let restarted = false
+    const answer: typeof ctx.nodes.call = async (_id, method, args, asking) => {
+      if (method === 'router.status') return {
+        ...status(), nodeId: other.id, takes: false, handoverReceipts: true,
+        placementReceipts: advertisePlacement ? true : undefined,
+      }
+      const { operation } = args[2] as { operation?: HandoverOperation }
+      if (operation?.receiptOnly && !restarted) return undefined
+      const api = createApi(owner, { local: false, peer: self.id, asking, pickFolder: async () => undefined, openExternal: async () => {} })
+      try {
+        const result = await api.handlers[method]!(...args)
+        if (operation && !restarted) {
+          expect(pending.read()).toMatchObject([{ taskId: waiting.id, operation }])
+          expect(result).toMatchObject({ moved: true, placementReceipt: operation.id })
+          throw new Error('Lost placement response')
+        }
+        return result
+      } finally {
+        api.dispose()
+      }
+    }
+
+    const call = vi.spyOn(ctx.nodes, 'call').mockImplementation(answer)
+    if (mode === 'lost response') {
+      const proof = vi.spyOn(ctx.oplog, 'routerPlacementRequest').mockReturnValue(undefined)
+      await advance(15_000)
+      expect(call.mock.calls.filter(([, method]) => method === 'router.handover')).toEqual([])
+      expect(lines('router.placement_waiting')).toMatchObject([{ taskId: waiting.id }])
+      expect(owner.projects.task(waiting.id)?.placement).toBeDefined()
+      proof.mockRestore()
+      await advance(15_000)
+    } else await advance(300)
+    const placements = call.mock.calls.filter(([, method]) => method === 'router.handover')
+    expect(placements[0]?.[2][2]).toMatchObject({ rule: 'placed', expectedPlacementAt: waiting.placement!.at })
+    expect(owner.projects.task(waiting.id)).toMatchObject({ ownerNode: self.id, ownerCounter: (waiting.ownerCounter ?? 0) + 1 })
+    expect(owner.projects.task(waiting.id)?.placement).toBeUndefined()
+    expect(owner.projects.task(waiting.id)?.route).toBeUndefined()
+    if (mode !== 'lost response') {
+      expect(placements).toHaveLength(1)
+      expect(placements[0]?.[2][2]).not.toHaveProperty('operation')
+      expect(placements[0]?.[2][2]).toMatchObject(historicalTaskId === undefined ? {} : { expectedLegacyPlacementId: expect.any(String) })
+      expect(pending.read()).toEqual([])
+      return
+    }
+
+    const [record] = pending.read()
+    expect(record?.operation.placementGeneration).toBeDefined()
+    expect(ctx.projects.task(waiting.id)?.placement).toBeDefined()
+    await ctx.fiber.dispose()
+    ctx = await computer(dataDir)
+    ctx.on('log/entry', entry => { if (entry.event.startsWith('router.')) entries.push(entry) })
+    restarted = true
+    advertisePlacement = false
+    vi.spyOn(ctx.nodes, 'list').mockReturnValue(links)
+    const resumed = vi.spyOn(ctx.nodes, 'call').mockImplementation(answer)
+    await ctx.plugin(Roster)
+    await ctx.plugin(router, { dataDir })
+    vi.spyOn(ctx.router, 'status').mockImplementation(localStatus)
+    const handovers = () => resumed.mock.calls.filter(([, method]) => method === 'router.handover')
+    await advance(300)
+    expect(handovers()).toEqual([])
+    expect(pending.read()).toEqual([record])
+    advertisePlacement = true
+    await advance(15_000)
+    expect(handovers()).toEqual([[other.id, 'router.handover', [waiting.id, expect.objectContaining({ ownerNode: self.id }),
+      expect.objectContaining({ deadline: 0, operation: { ...record!.operation, receiptOnly: true } })], BY_ITSELF]])
+    expect(pending.read()).toEqual([])
+    expect(lines('router.handover_confirmed')).toHaveLength(1)
+    await advance(15_000)
+    expect(handovers()).toHaveLength(1)
+    sync(owner, ctx)
+    expect(ctx.projects.task(waiting.id)?.ownerNode).toBe(self.id)
+    expect(ctx.projects.task(waiting.id)?.placement).toBeUndefined()
+  } finally {
+    await owner.fiber.dispose()
+  }
 })
 
 it('keeps a task local when the destination cannot confirm its advertised folder', async () => {
@@ -1044,6 +1170,7 @@ it.each([false, true])('rechecks started leases after folder confirmation (renew
       ownerNode: remote, ownerCounter: stale.ownerCounter! + 1, status: 'Backlog',
     })
     expect(lines('router.moved')).toMatchObject([{ taskId: stale.id, data: { rule: EXPIRED_TASK_LEASE_RULE } }])
+    expect(ctx.projects.task(stale.id)?.route?.last.at(-1)?.receipt).toBeUndefined()
   }
   expect(ctx.projects.task(renewed.id)).toMatchObject({ ownerNode: owner, status: 'In progress' })
   expect(call.mock.calls.every(([id, method]) => id === remote && method === 'router.status')).toBe(true)

@@ -244,7 +244,8 @@ it('reconciles both exported copies and counts each agreed run and accepted task
   left.summary.acceptedTasks = 999
   const result = reconcileLendingAudits(grant, left, right)
   expect(result).toEqual({
-    state: 'matched', matchedReceipts: 4, pendingClaims: 0, divergentClaims: 0, observedUsage: { tasks: 1, tokens: 12, minutes: 5 },
+    state: 'matched', matchedReceipts: 4, pendingClaims: 0, divergentClaims: 0, metering: 'unverified',
+    observedUsage: { tasks: 1, tokens: 12, minutes: 5 },
   })
   expect(JSON.stringify(result)).not.toMatch(/private-task|bundleHash|patchHash|signature|grantId/)
 })
@@ -320,5 +321,44 @@ it.each(['receipt', 'outcome', 'replayed conflict'] as const)('reports a diverge
   }
   expect(reconcileLendingAudits(grant, left, right)).toEqual({
     state: 'divergent', matchedReceipts: 0, pendingClaims: 0, divergentClaims: 1, observedUsage: { tasks: 0, tokens: 0, minutes: 0 },
+  })
+})
+
+it('binds agreed metering to both signed audit heads and includes the returned attempt', () => {
+  const { lender, borrower, lent, borrowed, grant, details, sync } = fixture()
+  for (const [counter, outcome] of [[1, 'sent back'], [2, 'accepted']] as const) {
+    const receipt = signLendingReceipt(lender, grant, { ...details, counter })
+    const settled = countersignLendingReceipt(borrower, grant, receipt, outcome)
+    lent.recordReceipt(lender, receipt)
+    borrowed.recordReceipt(borrower, receipt)
+    lent.recordReceipt(lender, settled)
+    borrowed.recordReceipt(borrower, settled)
+  }
+  const stale = exportedCopy(borrowed.auditTrail(grant.id))
+  const left = exportedCopy(lent.auditTrail(grant.id))
+  expect(reconcileLendingAudits(grant, left, stale)).toMatchObject({ state: 'matched', metering: 'different' })
+
+  sync()
+  const right = exportedCopy(borrowed.auditTrail(grant.id))
+  const reconciled = { state: 'matched', matchedReceipts: 2, metering: 'agreed',
+    observedUsage: { tasks: 1, tokens: 6, minutes: 2.5 } }
+  expect(reconcileLendingAudits(grant, left, right)).toMatchObject(reconciled)
+  right.summary.meteredUsage = { tasks: 500, tokens: 500, minutes: 500 }
+  expect(reconcileLendingAudits(grant, left, right)).toMatchObject(reconciled)
+
+  expect(reconcileLendingAudits(grant, left, { ...right, meteringProof: stale.meteringProof })).toMatchObject({
+    state: 'matched', metering: 'unverified',
+  })
+  expect(reconcileLendingAudits(grant, left, { ...right, meteringProof: left.meteringProof })).toMatchObject({
+    state: 'matched', metering: 'unverified',
+  })
+  const { meteringProof: _proof, ...legacy } = right
+  expect(reconcileLendingAudits(grant, left, legacy)).toMatchObject({ state: 'matched', metering: 'unverified' })
+
+  // A metered attempt without a receipt can leave the two copies agreeing on older deliveries.
+  lent.recordUsage(grant.id, { tasks: 0, tokens: 2, minutes: 0.5 })
+  sync()
+  expect(reconcileLendingAudits(grant, lent.auditTrail(grant.id), borrowed.auditTrail(grant.id))).toMatchObject({
+    state: 'matched', metering: 'different', observedUsage: { tasks: 1, tokens: 6, minutes: 2.5 },
   })
 })

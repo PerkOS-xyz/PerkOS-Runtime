@@ -783,6 +783,8 @@ export type OwnerMergeSubmission = Pick<MergeSubmission, 'receiptId' | 'pr' | 'h
 export interface Task {
   /** The owner's durable intent to run this card at its enrolled Cloud authority. */
   cloudRunIntent?: string
+  /** This build requires its explicitly approved linked inference reservation. */
+  linkedInference?: true
   /** Identity of the notice left when no builder can take this task. */
   commandBlockId?: string
   /** Automatic retries after a refused shell edit in the current build. */
@@ -1587,6 +1589,14 @@ export interface LocalInferenceReceiptExport {
   sha256: string
 }
 
+export interface LinkedInferenceDeskView {
+  enabled: boolean
+  seats: Array<{ id: string; name: string; agentName: string }>
+  providers: Array<{ id: string; name: string }>
+  tasks?: Array<{ id: string; name: string; code?: string; selection: string }>
+  reservation?: { nodeId: string; seatId: string; model: string; expiresAt: number; requestsLeft: number; contextWindow: number; releasePending?: true; inUse?: true }
+}
+
 export interface LocalInferenceApi {
   status(): Promise<LocalInferenceConnection | null>
   start(): Promise<LocalInferenceConnection>
@@ -1597,6 +1607,11 @@ export interface LocalInferenceApi {
   exportReservationUsage(sha256: string): Promise<boolean>
   reserve(): Promise<LocalInferenceReservedConnection>
   revokeReservation(id: string): Promise<boolean>
+  linkedDesk(projectId: string): Promise<LinkedInferenceDeskView>
+  requestLinkedDesk(projectId: string, seatId: string, nodeId: string): Promise<LinkedInferenceDeskView>
+  checkLinkedDesk(projectId: string): Promise<LinkedInferenceDeskView>
+  releaseLinkedDesk(projectId: string): Promise<LinkedInferenceDeskView>
+  startLinkedDeskTask(projectId: string, taskId: string, selection: string): Promise<LinkedInferenceDeskView>
 }
 
 export interface RuntimeStatus {
@@ -2041,10 +2056,13 @@ export type LendingReconciliation =
       pendingClaims: number
       divergentClaims: number
       observedUsage: LendingUsage
+      /** Agreement between signed meter snapshots and the receipts for these exact journal heads. */
+      metering?: 'agreed' | 'different' | 'unverified'
     }
 
 export type LendingAudit = {
   grant: LendingGrant; issuerKey: PublicJwk; journal: LendingJournal; receiptHashes: string[]; summary: LendingAuditSummary
+  meteringProof?: string
 }
 
 export const LENDING_TASK_STATES = ['queued', 'running', 'waiting for an answer', 'done', 'failed', 'cancelled', 'rejected'] as const
@@ -2542,6 +2560,8 @@ export type CoreEvent =
   | { type: 'nodes/load'; local: NodeLoad; linked: Record<string, NodeLoad> }
   // Notes in a knowledge scope changed, here or in the folder.
   | { type: 'knowledge'; scopeId: string }
+  /** Desktop-only notice. Run details require a separate authorized read. */
+  | { type: 'kernel-execution/view-changed'; projectId: string }
   | { type: 'knowledge/personal'; scopeId: string; noteId: string; found: PersonalData[]; at: number }
   // The person changed a privacy label in this computer's window: all of this computer's labels.
   | { type: 'knowledge/privacy'; privacy: KnowledgePrivacy }
@@ -2839,6 +2859,7 @@ export interface PerkosApi {
     folderDeliveryFile(id: string, runId: string, path: string): Promise<string>
     linkFolderCriterionEvidence(id: string, revision: string, criterion: import('./review-feedback').ReviewFeedbackAnchor,
       file: import('./review-feedback').ReviewFeedbackAnchor): Promise<Task>
+    reviewCriterionCapture(id: string, projectId: string, ref: import('./review-criterion-evidence').ReviewCaptureRef): Promise<string>
     linkReviewCriterionEvidence(id: string, revision: string, criterion: import('./review-feedback').ReviewFeedbackAnchor,
       artifact: import('./review-criterion-evidence').ReviewArtifact): Promise<Task>
     reviewChecks(id: string, revision: string): Promise<Array<import('./review-criterion-evidence').ReviewCheckState | null> | undefined>

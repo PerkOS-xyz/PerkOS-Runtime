@@ -1809,6 +1809,7 @@ describe('first-use recommendation from Sparky', () => {
     const operations = deskId === operationsRoutine.id
     if (operations) writeFileSync(join(folder, 'case-input.txt'), 'The daily export contained 12 of 20 rows.')
     if (deskId === 'development') {
+      execFileSync('git', ['remote', 'remove', 'origin'], { cwd: folder })
       writeFileSync(join(folder, 'booking.md'), content)
       execFileSync('git', ['add', 'booking.md'], { cwd: folder })
       execFileSync('git', ['-c', 'user.name=Desk pilot fixture', '-c', 'user.email=fixture@example.test',
@@ -1960,11 +1961,17 @@ describe('first-use recommendation from Sparky', () => {
       expect(() => paired.handlers['tasks.start']!(task.id)).toThrow()
 
       await api.tasks.start(task.id)
-      await vi.waitFor(() => expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review' }), { timeout: 10_000 })
+      await vi.waitFor(() => {
+        const current = ctx.projects.task(task.id)
+        expect(current?.status, current?.error ?? current?.waitNotice).toBe('Review')
+      }, { timeout: 10_000 })
       expect(sentBuilds).toEqual([{ access: 'ask', botId: task.agentId }])
       const delivery = ctx.projects.task(task.id)!
       if (deskId === 'development') {
         expect(delivery.result).toContain('booking.md specifies an available time and a guest name.')
+        expect(delivery.worktree).toBeDefined()
+        expect(realpathSync(delivery.worktree!)).not.toBe(realpathSync(folder))
+        expect([delivery.pushRepo, delivery.pr]).toEqual([undefined, undefined])
       } else if (operations) {
         expect(readFileSync(join(folder, 'research.md'), 'utf8')).toContain('12 of 20 rows')
         expect(existsSync(join(folder, '.git'))).toBe(false)
@@ -1987,7 +1994,7 @@ describe('first-use recommendation from Sparky', () => {
       local.dispose()
       await ctx.fiber.dispose()
     }
-  })
+  }, 15_000)
 })
 
 describe('looking at a folder before anything is made', () => {

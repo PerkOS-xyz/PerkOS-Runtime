@@ -7,12 +7,13 @@ import { appendLendingEvent, emptyLendingJournal, lendingReceiptHash, lendingRec
   verifiesLendingReceipt, type LendingJournal, type LendingJournalEvent, type LendingReceipt,
   type LendingTaskJournalEvent, type SettledLendingReceipt } from '../plugins/lending/journal'
 import { signEnd, verifiesEnd } from './link-ended'
-import { signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
+import { proofKey, signedBy, thumbprintOf, type NodeKey, type PublicJwk } from './node-key'
 import { readJson, writeJson } from './store'
 
 export type { LendingReconciliation } from '../../shared/contract'
 
 const PROOF = 'perkos-lending-grant+jwt'
+const METER_PROOF = 'perkos-lending-audit-meter+jwt'
 export const LENDING_GRANTS_HEADER = 'perkos-lending-grants'
 const EMPTY_USAGE: LendingUsage = { tasks: 0, tokens: 0, minutes: 0 }
 type GrantBody = Omit<LendingGrant, 'signature'>
@@ -154,6 +155,13 @@ function addUsage(before: LendingUsage, delta: LendingUsage): LendingUsage {
   return usage
 }
 
+function meteredAgainst(meter: LendingUsage, receipts: LendingUsage, receiptCount: number): boolean {
+  // Minutes are stored as numbers. Allow only floating-point addition error.
+  const tolerance = Number.EPSILON * Math.max(1, receipts.minutes, meter.minutes) * Math.max(1, receiptCount)
+  return meter.tasks === receipts.tasks && meter.tokens === receipts.tokens
+    && Math.abs(meter.minutes - receipts.minutes) <= tolerance
+}
+
 const claimKey = ({ taskId, counter }: LendingTaskRef): string => JSON.stringify([taskId, counter])
 
 function auditSummary(record: KeptGrant, journal: LendingJournal, receipts: ReturnType<typeof lendingReceipts>): LendingAuditSummary {
@@ -171,10 +179,7 @@ function auditSummary(record: KeptGrant, journal: LendingJournal, receipts: Retu
       if (receipt.outcome === 'accepted') accepted.add(receipt.taskId)
     }
   }
-  // Compare unrounded values, allowing only floating-point addition error for minutes.
-  const tolerance = Number.EPSILON * Math.max(1, receiptUsage.minutes, meteredUsage?.minutes ?? 0) * Math.max(1, receipts.length)
-  const balanced = meteredUsage !== undefined && accepted.size === meteredUsage.tasks && receiptUsage.tokens === meteredUsage.tokens
-    && Math.abs(receiptUsage.minutes - meteredUsage.minutes) <= tolerance
+  const balanced = meteredUsage !== undefined && meteredAgainst(meteredUsage, { tasks: accepted.size, ...receiptUsage }, receipts.length)
   const reconciliation = meteredUsage === undefined ? 'unavailable' : !balanced ? 'difference'
     : observed.size > 0 || countersignedReceipts !== receipts.length ? 'pending'
     : receipts.length === 0 ? 'no-activity' : 'matched'
@@ -190,8 +195,16 @@ function auditSummary(record: KeptGrant, journal: LendingJournal, receipts: Retu
 type ClaimReceipt = Pick<LendingReceipt, 'taskId' | 'tokens' | 'minutes'> & { hash: string; outcome?: LendingOutcome }
 type ClaimEvidence = { receipt?: ClaimReceipt; divergent?: true }
 
+function auditMeter(proof: unknown, grant: LendingGrant, head: LendingJournal['head'], author: string): LendingUsage | undefined {
+  const key = proofKey(proof)
+  if (key === undefined || thumbprintOf(key) !== author) return undefined
+  const claims = signedBy(proof, key, METER_PROOF)
+  if (claims?.grantId !== grant.id || claims.head !== head) return undefined
+  return usageOf(claims.usage)
+}
+
 function readAuditCopy(value: unknown, direction: LendingGrantView['direction']) {
-  const { grant, issuerKey, journal } = fields(value)
+  const { grant, issuerKey, journal, meteringProof } = fields(value)
   const chain = journal as LendingJournal | undefined
   try {
     if (!chain || !Array.isArray(chain.entries) || !verifiesLendingGrant(grant, issuerKey as PublicJwk)) return undefined
@@ -221,7 +234,8 @@ function readAuditCopy(value: unknown, direction: LendingGrantView['direction'])
       existing.outcome = outcome
     }
   }
-  return { grant, claims, signed: chain.entries.length > 0 }
+  const author = direction === 'lent' ? grant.issuer : grant.holder
+  return { grant, claims, signed: chain.entries.length > 0, meter: auditMeter(meteringProof, grant, chain.head, author) }
 }
 
 /** Compare two audit exports against the caller's locally verified grant. Agreement covers the supplied copies. */
@@ -265,7 +279,15 @@ export function reconcileLendingAudits(expectedGrant: LendingGrant, lenderCopy: 
   const state = divergentClaims > 0 ? 'divergent'
     : pendingClaims > 0 || !lender.signed || !borrower.signed ? 'pending'
       : matchedReceipts === 0 ? 'no-activity' : 'matched'
-  return { state, matchedReceipts, pendingClaims, divergentClaims, observedUsage }
+  const comparison: Exclude<LendingReconciliation, { state: 'invalid' }> = {
+    state, matchedReceipts, pendingClaims, divergentClaims, observedUsage,
+  }
+  if (state !== 'matched') return comparison
+  if (lender.meter === undefined || borrower.meter === undefined) return { ...comparison, metering: 'unverified' }
+  const agreed = meteredAgainst(lender.meter, observedUsage, matchedReceipts)
+    && meteredAgainst(borrower.meter, observedUsage, matchedReceipts)
+    && meteredAgainst(lender.meter, borrower.meter, matchedReceipts)
+  return { ...comparison, metering: agreed ? 'agreed' : 'different' }
 }
 
 function endClaims(grant: LendingGrant, at: number) {
@@ -368,8 +390,12 @@ export class LendingGrants {
     if (record === undefined) throw new Error('This computer does not have that lending grant.')
     const journal = this.journalFor(record)
     const receipts = lendingReceipts(journal)
+    const summary = auditSummary(record, journal, receipts)
+    const author = this.localAuthor(record)
+    const meteringProof = author === undefined || summary.meteredUsage === undefined ? undefined
+      : author.sign(METER_PROOF, { grantId, head: journal.head, usage: summary.meteredUsage }, true)
     return { grant: record.grant, issuerKey: record.issuerKey, journal, receiptHashes: receipts.map(lendingReceiptHash),
-      summary: auditSummary(record, journal, receipts) }
+      summary, ...(meteringProof === undefined ? {} : { meteringProof }) }
   }
 
   reconcileAudit(grantId: string, peerCopy: unknown): LendingReconciliation {

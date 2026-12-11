@@ -105,6 +105,89 @@ it('shows receipt-backed and metered usage and verifies the local grant end in t
   }
 })
 
+it('estimates operating costs only for reconciled signed usage and resets on every comparison', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const grant = { id: 'grant', holder: 'A'.repeat(43), issuer: 'B'.repeat(43), seat: { id: 'agent', modelRoute: 'local' },
+    limits: { until: Date.now() + 60_000, taskLimit: 3, tokenBudget: 1_000_000, minuteBudget: 10 } }
+  const usage = { tasks: 2, tokens: 500_000, minutes: 2.5 }
+  const status = { enabled: false, port: 3170, urls: [], devices: [],
+    lendingGrants: [{ grant, direction: 'borrowed', peerName: 'Lender', usage }] }
+  const agreed = { state: 'matched', metering: 'agreed', matchedReceipts: 2, pendingClaims: 0, divergentClaims: 0, observedUsage: usage }
+  let finishComparison
+  const waiting = new Promise(resolve => { finishComparison = resolve })
+  const reconcile = vi.fn().mockResolvedValueOnce(agreed).mockReturnValueOnce(waiting)
+    .mockResolvedValueOnce({ ...agreed, metering: 'different' })
+    .mockResolvedValueOnce({ ...agreed, metering: 'unverified' })
+    .mockResolvedValueOnce({ ...agreed, metering: undefined })
+    .mockResolvedValueOnce({ ...agreed, observedUsage: { ...usage, tasks: 0 } })
+  const call = vi.fn(async method => method === 'remote.status' ? status : method === 'remote.reconcileLendingAudit' ? reconcile()
+    : method === 'remote.linkRequests' ? [] : undefined)
+  window.perkos = buildApi(call, () => () => {})
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  try {
+    await act(async () => root.render(<DevicesSection />))
+    const trail = [...container.querySelectorAll('details')].find(details => details.querySelector('summary').textContent === 'Lending audit trail')
+    await act(async () => { trail.open = true })
+    const button = [...trail.querySelectorAll('button')].find(each => each.textContent === 'Compare audit file')
+    const compare = () => act(async () => button.click())
+    const panel = () => trail.querySelector('[aria-label="Lending audit comparison"]')
+    const inputs = () => [...panel().querySelectorAll('fieldset input')]
+    const enter = (input, value) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await compare()
+    expect(call).toHaveBeenCalledWith('remote.reconcileLendingAudit', grant.id)
+    expect(panel().textContent).toContain('The receipts in both copies agree.')
+    expect(inputs().map(input => input.value)).toEqual(['', '', '', ''])
+    expect(panel().textContent).not.toContain('Total estimated cost')
+
+    const [currency, tokens, minutes, other] = inputs()
+    await enter(currency, 'USD')
+    await enter(tokens, '4')
+    await enter(minutes, '4')
+    expect(panel().textContent).toContain('Total estimated costUSD 12.00')
+    await enter(other, '3')
+    expect(panel().textContent).toContain('Total estimated costUSD 15.00')
+    expect(panel().textContent).toContain('Estimated cost per accepted deliveryUSD 7.50')
+    await enter(other, '-3')
+    expect(panel().textContent).toContain('Enter a supported currency code and nonnegative amounts')
+    expect(panel().textContent).not.toContain('USD 15.00')
+    await enter(other, '3')
+
+    await compare()
+    expect(panel()).toBeNull()
+    await act(async () => finishComparison(agreed))
+    expect(inputs().map(input => input.value)).toEqual(['', '', '', ''])
+    expect(panel().textContent).not.toContain('USD 15.00')
+
+    await compare()
+    expect(inputs()).toEqual([])
+    expect(panel().textContent).toContain('The receipts in both copies agree.')
+    expect(panel().textContent).toContain('The signed meters and receipt totals disagree.')
+    await compare()
+    expect(inputs()).toEqual([])
+    expect(panel().textContent).toContain('The signed metered totals could not be verified.')
+    await compare()
+    expect(inputs()).toEqual([])
+    expect(panel().textContent).toContain('Cost estimate unavailable.')
+
+    await compare()
+    const [nextCurrency, nextTokens, nextMinutes] = inputs()
+    await enter(nextCurrency, 'USD')
+    await enter(nextTokens, '4')
+    await enter(nextMinutes, '4')
+    expect(panel().textContent).toContain('Total estimated costUSD 12.00')
+    expect(panel().textContent).not.toContain('Estimated cost per accepted delivery')
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    delete window.perkos
+    vi.unstubAllGlobals()
+  }
+})
+
 it('puts the computer fingerprint in the HTTPS pairing QR and shows a new device at Only look', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const fingerprint = '56E9-D81A-390B-05D2'

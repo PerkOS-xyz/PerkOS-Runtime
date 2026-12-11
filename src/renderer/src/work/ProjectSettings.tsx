@@ -16,6 +16,7 @@ import { useOnDevice } from '../remote/device'
 import { ThemePreview } from '../ThemePreview'
 import { ReuseDeskProfile } from './ReuseDeskProfile'
 import { KernelProject } from './KernelProject'
+import { LinkedInferenceProject } from './LinkedInferenceProject'
 import { builtInThemes } from '../../public/theme-palette.js'
 
 const themeMarks = import.meta.glob<string>('../assets/theme-marks/*.{svg,png}', {
@@ -515,6 +516,7 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
         hint={workspaceChanged ? 'Save workspace changes before previewing access.' : undefined}>{() =>
         <ReuseDeskProfile key={project.id} projectId={project.id} disabled={disabled || workspaceChanged} />
       }</Setting>}
+      {section === 'Workspace' && !onDevice && !readOnly && project.desk?.descriptor && <LinkedInferenceProject key={project.id} projectId={project.id} disabled={disabled || workspaceChanged} />}
       {section === 'Workspace' && !onDevice && !readOnly && <KernelProject key={project.id} projectId={project.id} />}
       {workspace}
     </section>

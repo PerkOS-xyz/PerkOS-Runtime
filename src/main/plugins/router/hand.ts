@@ -37,11 +37,12 @@ interface HandoverWhy {
   text: string
   expectedAgentId?: string | null
   expectedPlacementAt?: number | undefined
+  expectedLegacyPlacementId?: string
   deadline?: number
   operation?: HandoverOperation & { allowed: () => boolean }
 }
 
-type HandoverResult = { moved: true } | { moved: false; reason: string }
+type HandoverResult = { moved: true; placementReceipt?: string } | { moved: false; reason: string }
 type ReclaimOwner = { nodeId: string; name: string; at: number } | { nodeId: string; counter: number }
 
 export function journalHandover(ctx: Context, taskId: string, task: Task | undefined, to: string | undefined, rule: string | undefined, reason: string, moved: boolean): void {
@@ -174,12 +175,13 @@ export class RouterHand extends Service {
 
   checkHandoverReceipt(taskId: string, to: HandoverTarget, operation: NonNullable<HandoverWhy['operation']>): HandoverResult | undefined {
     if (!operation.allowed()) return { moved: false, reason: 'router handover is no longer authorized' }
-    if (this.handoverReceipt(taskId, to, operation)) return { moved: true }
+    const scope = projectScope(operation.projectId)
+    if (operation.placementGeneration !== undefined) {
+      if (this.ctx.oplog.routerPlacementReceipt(scope, taskId, operation.id, operation.counter, to.ownerNode, operation.placementGeneration)) {
+        return { moved: true, placementReceipt: operation.id }
+      }
+    } else if (this.ctx.oplog.routerHandoverReceipt(scope, taskId, operation.id, operation.counter, to.ownerNode)) return { moved: true }
     if (operation.receiptOnly) return { moved: false, reason: 'handover receipt unavailable' }
-  }
-
-  private handoverReceipt(taskId: string, to: HandoverTarget, operation: HandoverOperation): boolean {
-    return this.ctx.oplog.routerHandoverReceipt(projectScope(operation.projectId), taskId, operation.id, operation.counter, to.ownerNode)
   }
 
   private hasWorkAhead(task: Task): boolean {
@@ -193,7 +195,15 @@ export class RouterHand extends Service {
   }
 
   reclaimStarted(taskId: string, to: HandoverTarget, why: HandoverWhy, owner: { nodeId: string; counter: number }): HandoverResult {
-    return this.moveTask(taskId, to, why, owner)
+    const result = this.moveTask(taskId, to, why, owner)
+    if (result.moved && why.rule === EXPIRED_TASK_LEASE_RULE) {
+      const task = this.ctx.projects.task(taskId)
+      const receipt = task?.route?.last.at(-1)?.receipt
+      if (task !== undefined && receipt !== undefined && !this.ctx.oplog.routerReclaimReceipt(projectScope(task.projectId), taskId, receipt)) {
+        throw new Error('The result of the expired lease reclaim could not be confirmed.')
+      }
+    }
+    return result
   }
 
   /** The lender can go quiet while the task's board owner is still online. */
@@ -262,12 +272,21 @@ export class RouterHand extends Service {
       if (project?.router?.moves !== true) return refuse('router moves are off')
       if (task.placement === undefined) return refuse('placement cleared')
       if (why.expectedPlacementAt !== undefined && task.placement.at !== why.expectedPlacementAt) return refuse('placement changed')
+      if (operation !== undefined || why.expectedLegacyPlacementId !== undefined) {
+        const placement = this.ctx.oplog.routerPlacementRequest(projectScope(task.projectId), taskId, self.id, task.ownerCounter)
+        if (placement === undefined || placement.signed !== (operation !== undefined)
+          || placement.generation !== (operation?.placementGeneration ?? why.expectedLegacyPlacementId)) return refuse('placement changed')
+      }
       if (task.agentId !== undefined || to.agentId !== undefined) return refuse('placement must have no agent')
       if (task.status !== 'Backlog' || task.dispatchState !== undefined) return refuse('not waiting in Backlog')
       if (!work.canRebalance(task)) return refuse('task cannot be placed')
-      const assigned = projects.reassign(taskId, { ownerNode: to.ownerNode, ownerName: to.ownerName, placement: null })
+      const assigned = projects.reassign(taskId, { ownerNode: to.ownerNode, ownerName: to.ownerName,
+        placement: operation === undefined ? null : { receipt: operation.id } })
       if (assigned.ownerNode !== to.ownerNode || assigned.placement !== undefined) return refuse('ownership authority is unavailable')
-      return { moved: true }
+      if (operation === undefined) return { moved: true }
+      const confirmed = this.checkHandoverReceipt(taskId, to, operation)
+      if (confirmed?.moved !== true) throw new Error('The result of the placement could not be confirmed.')
+      return confirmed
     }
     if (project?.autoRun !== true) return refuse('board does not run on its own')
     if (project.rebalanceWaiting === false) return refuse('moving waiting tasks is off')
@@ -312,10 +331,14 @@ export class RouterHand extends Service {
     const where = `${to.ownerName}${agentName === undefined ? '' : `, ${agentName}`}`
     const fromName = reclaim === undefined ? (ownerless ? 'no computer' : self.name)
       : expired ? task.ownerName ?? reclaim.nodeId : reclaim.name
+    const scope = projectScope(task.projectId)
+    const reclaimProof = expired && why.rule === EXPIRED_TASK_LEASE_RULE
+      ? this.ctx.oplog.routerReclaimProof(scope, taskId, reclaim.nodeId, reclaim.counter, to.ownerNode, to.agentId, at) : undefined
     const move = {
       at, from: task.ownerNode ?? '', fromName, to: to.ownerNode, toName: to.ownerName,
       ...(agentName === undefined ? {} : { agentName }), rule: why.rule, text: why.text,
       ...(operation === undefined ? {} : { receipt: operation.id }),
+      ...reclaimProof,
     }
     const assigned = projects.reassign(taskId, {
       ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName,
@@ -326,7 +349,7 @@ export class RouterHand extends Service {
     if (assigned.ownerNode !== to.ownerNode || assigned.agentId !== to.agentId || assigned.route?.moves !== (route?.moves ?? 0) + 1) {
       return refuse('ownership authority is unavailable')
     }
-    if (operation !== undefined && !this.handoverReceipt(taskId, to, operation)) {
+    if (operation !== undefined && this.checkHandoverReceipt(taskId, to, operation)?.moved !== true) {
       throw new Error('The result of the handover could not be confirmed.')
     }
     journalHandover(this.ctx, taskId, task, to.ownerNode, why.rule, why.text, true)
@@ -368,6 +391,7 @@ export class RouterHand extends Service {
     return {
       version: ROUTING_VERSION,
       handoverReceipts: true,
+      placementReceipts: true,
       at: Date.now(),
       nodeId: self.id,
       name: self.name,

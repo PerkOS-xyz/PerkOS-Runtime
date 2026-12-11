@@ -16,6 +16,7 @@ import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
   interface Context { kernelExecution: KernelExecution }
+  interface Events { 'kernel-execution/view-changed'(projectId: string): void }
 }
 
 const version = 'perkos.execution/v1alpha1'
@@ -269,10 +270,12 @@ export class KernelExecution extends Service {
     return profile
   }
 
-  private save(profile: Profile, journal: Journal): void {
+  private save(profile: Profile, journal: Journal, viewChanged: boolean): void {
     const stored = this.journals.get(profile)!
     writeJson(stored.file, journal)
     stored.data = journal
+    const projectId = profile.runtimeProjectId
+    if (viewChanged && this.enabled(projectId) === profile) this.ctx.emit('kernel-execution/view-changed', projectId)
   }
 
   private async cloudToken(profile: NonNullable<KernelExecution['cloudBoard']>): Promise<string | undefined> {
@@ -290,7 +293,7 @@ export class KernelExecution extends Service {
     if (task && account?.chain === 'evm' && account.wallet.toLowerCase() === accountId
       && this.journals.has(profile) && this.ctx.projects.localWorkflowOrigin(runtimeProjectId)
       && this.ctx.projects.project(runtimeProjectId)?.orgId === runtimeOrgId
-      && this.ctx.projects.owns(task) && task.status === 'Backlog'
+      && this.ctx.projects.owns(task) && task.status === 'Backlog' && !task.linkedInference
       && (stage === 'legacy' || stage === 'build')
       && this.ctx.projects.planningRevision(task) === planningRevision
       && waitingForTask(task, id => this.ctx.projects.task(id, runtimeProjectId)).length === 0) return task
@@ -572,9 +575,10 @@ export class KernelExecution extends Service {
     const running = this.starts.get(startKey)
     if (running) return running
     const journal = this.journals.get(profile)!.data
-    const before = journal.admissions[key] ?? { taskId, taskRevision, state: 'pending' }
+    const current = journal.admissions[key]
+    const before = current ?? { taskId, taskRevision, state: 'pending' }
     if (before.state !== 'pending') return Promise.resolve(before)
-    this.save(profile, { ...journal, admissions: { ...journal.admissions, [key]: before } })
+    this.save(profile, { ...journal, admissions: { ...journal.admissions, [key]: before } }, current === undefined)
     const result = this.admit(profile, token, key, before).finally(() => { this.starts.delete(startKey) })
     this.starts.set(startKey, result)
     return result
@@ -614,7 +618,7 @@ export class KernelExecution extends Service {
       run = Object.hasOwn(journal.runs, runId) ? journal.runs[runId]! : { runId, attemptId, state: 'queued', cursor: after }
     }
     this.save(profile, { admissions: { ...journal.admissions, [key]: settled },
-      runs: run === undefined ? journal.runs : { ...journal.runs, [run.runId]: run } })
+      runs: run === undefined ? journal.runs : { ...journal.runs, [run.runId]: run } }, true)
     if (run) this.watch(profile, run.runId)
     return settled
   }
@@ -625,13 +629,16 @@ export class KernelExecution extends Service {
     const journal = this.journals.get(profile)!.data
     const current = Object.hasOwn(journal.runs, runId) ? journal.runs[runId]! : { runId, cursor: null }
     const next = replay && current.problem === 'cursor' ? { runId, cursor: null } : { ...current, problem: undefined }
-    this.save(profile, { ...journal, runs: { ...journal.runs, [runId]: next } })
+    this.updateRun(profile, next)
     this.watch(profile, runId)
   }
 
   private updateRun(profile: Profile, run: Run): void {
     const journal = this.journals.get(profile)!.data
-    this.save(profile, { ...journal, runs: { ...journal.runs, [run.runId]: run } })
+    const previous = Object.hasOwn(journal.runs, run.runId) ? journal.runs[run.runId] : undefined
+    const viewChanged = previous === undefined || previous.attemptId !== run.attemptId
+      || previous.state !== run.state || previous.problem !== run.problem
+    this.save(profile, { ...journal, runs: { ...journal.runs, [run.runId]: run } }, viewChanged)
   }
 
   private watch(profile: Profile, runId: string, retryAccess = false): void {

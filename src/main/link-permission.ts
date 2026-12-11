@@ -13,7 +13,7 @@ import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW } from '../shared/sparky-proposal'
 import { TASK_RUN_EVIDENCE } from './core/task-run-evidence'
 import { APPROVE_FOLDER_DELIVERY, REVIEW_SEND_BACK_RECEIPT, SEND_BACK_REVIEW } from '../shared/review'
-import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS } from '../shared/review-criterion-evidence'
+import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, REVIEW_CRITERION_CAPTURE } from '../shared/review-criterion-evidence'
 import { COMMENT_ON_REVIEW } from '../shared/review-comments'
 
 const [see, assign, talk, approve, agents, settings] = LINK_ACTIONS
@@ -302,6 +302,10 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
       }] : []
     },
   ))
+  if (method === REVIEW_CRITERION_CAPTURE) {
+    const task = typeof first === 'string' && typeof second === 'string' ? ctx.get('projects')?.task(first, second) : undefined
+    return allow(task !== undefined && task.id === first && task.projectId === second && taskInPermission(permission, task))
+  }
   if (method === 'nodes.requestUpdate' || method === 'nodes.requestIdleUpdate') return allow(allResources)
   if (method === 'nodes.acceptUpdateRelease') return allow(full && permission.until === undefined && permission.taskLimit === undefined)
   if (method === 'chats.history') return allow(full ? typeof first === 'string' : grantedTaskChat(ctx, permission, first) !== undefined,
@@ -421,7 +425,8 @@ function linkGrantCall(ctx: Context, permission: LinkPermission, method: string,
   return allow(false)
 }
 
-function callProject(ctx: Context, method: string, [first, , third]: unknown[]): unknown {
+function callProject(ctx: Context, method: string, [first, second, third]: unknown[]): unknown {
+  if (method === REVIEW_CRITERION_CAPTURE) return second
   if (method === 'tasks.create' || method === 'tasks.createOnce') return field(first, 'projectId')
   if (method === 'projects.adopt') return field(first, 'id')
   if (method.startsWith('oplog.') || method.startsWith('knowledge.')) return typeof first === 'string' ? scopeProject(first) : undefined

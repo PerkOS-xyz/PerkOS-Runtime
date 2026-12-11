@@ -47,7 +47,7 @@ function makeWindow() {
   const state = { visible: true, minimized: false }
   const sender = { send: vi.fn(), mainFrame: {}, isDestroyed: () => false }
   const window = Object.assign(new EventEmitter(), { webContents: sender, isDestroyed: () => false,
-    isVisible: () => state.visible, isMinimized: () => state.minimized })
+    isFocused: () => false, isVisible: () => state.visible, isMinimized: () => state.minimized })
   return { window: window as unknown as BrowserWindow, event: { sender, senderFrame: sender.mainFrame }, state }
 }
 
@@ -63,7 +63,7 @@ function setup(registered: boolean, remote?: RemoteAccess, ctx = new Context()) 
     disconnect()
     await ctx.fiber.dispose()
   }
-  return { ctx, first, second }
+  return { ctx, first, second, disconnect }
 }
 
 afterEach(async () => {
@@ -507,6 +507,22 @@ it('limits Kernel execution commands to registered desktop main frames', async (
   })
 })
 
+it('sends only the Kernel project invalidation to registered desktop windows', () => {
+  const { ctx, first, second } = setup(true)
+  const shared = vi.fn()
+  const stopShared = forwardEvents(ctx, shared)
+  try {
+    ctx.emit('kernel-execution/view-changed', 'project')
+    const notice = { type: 'kernel-execution/view-changed', projectId: 'project' }
+    expect(first.event.sender.send).toHaveBeenCalledExactlyOnceWith(EVENT_CHANNEL, notice)
+    expect(second.event.sender.send).toHaveBeenCalledExactlyOnceWith(EVENT_CHANNEL, notice)
+    first.event.sender.send.mockImplementationOnce(() => { throw new Error('Window was destroyed') })
+    expect(() => ctx.emit('kernel-execution/view-changed', 'project')).not.toThrow()
+    expect(second.event.sender.send).toHaveBeenCalledTimes(2)
+    expect(shared).not.toHaveBeenCalled()
+  } finally { stopShared() }
+})
+
 it('creates a Desk handoff follow-up only from a registered desktop main frame', async () => {
   const { ctx, second } = setup(true)
   const created = { id: 'follow-up' }
@@ -524,7 +540,7 @@ it('creates a Desk handoff follow-up only from a registered desktop main frame',
 it('allows only a registered desktop main frame to read and export lending audit data', async () => {
   const trail = { receiptHashes: ['test-hash'] }
   const auditTrail = vi.fn(() => trail)
-  const { second } = setup(true, { lending: { auditTrail } } as unknown as RemoteAccess)
+  const { second } = setup(true, { lending: { auditTrail }, configureLinkedInference: () => () => {} } as unknown as RemoteAccess)
   const read = handlers.get('perkos:remote.lendingAudit')!
   const exportAudit = handlers.get('perkos:remote.exportLendingAudit')!
   await expect(read(makeWindow().event, 'grant')).rejects.toThrow(NOT_FROM_A_DEVICE)
@@ -534,6 +550,69 @@ it('allows only a registered desktop main frame to read and export lending audit
   await expect(read(second.event, 'grant')).resolves.toEqual(trail)
   await expect(exportAudit(second.event, 'grant')).resolves.toBe(false)
   expect(save).toHaveBeenCalledWith(second.window, expect.objectContaining({ title: 'Export audit trail' }))
+})
+
+it('asks for an exact linked inference reservation in a registered desktop', async () => {
+  const configure = vi.fn<RemoteAccess['configureLinkedInference']>(() => () => {})
+  const { first, second } = setup(true, { configureLinkedInference: configure } as unknown as RemoteAccess)
+  const request = handlers.get('perkos:inference.requestLinkedDesk')!
+  await expect(request(makeWindow().event, 'desk', 'builder', 'peer')).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(request({ ...second.event, senderFrame: {} }, 'desk', 'builder', 'peer')).rejects.toThrow(NOT_FROM_A_DEVICE)
+
+  const confirm = configure.mock.calls[0]![1]
+  const peer = { id: 'peer', name: 'Linked Mac', fingerprint: 'ABCD' }
+  const binding = { projectId: 'desk', seatId: 'builder', agentId: 'agent', revision: 'a'.repeat(64) }
+  const offer = { model: 'local-model', expiresAt: Date.now() + 60_000, requestsLeft: 8, maxBodyBytes: 32768, maxOutputTokens: 512 }
+  const controller = new AbortController()
+  message.mockResolvedValueOnce({ response: 1 })
+  await expect(confirm(peer, binding, offer, controller.signal)).resolves.toBe(true)
+  expect(message).toHaveBeenCalledExactlyOnceWith(first.window, expect.objectContaining({
+    message: 'Reserve this model for a linked Desk?',
+    detail: expect.stringContaining('Desk desk · Build seat builder · Agent agent'),
+    defaultId: 0, cancelId: 0, signal: controller.signal,
+  }))
+  controller.abort()
+  await expect(confirm(peer, binding, offer, controller.signal)).rejects.toThrow('aborted')
+  expect(message).toHaveBeenCalledOnce()
+})
+
+it('starts a selected linked inference task only from a registered desktop main frame', async () => {
+  const ctx = new Context()
+  ctx.provide('work')
+  const detach = vi.fn()
+  const bindLinkedInference = vi.fn(() => detach)
+  const startWithLinkedInference = vi.fn(async () => undefined)
+  ctx.set('work', { bindLinkedInference, startWithLinkedInference } as unknown as Context['work'])
+  Object.assign(ctx, { projects: { project: () => undefined }, nodes: { list: () => [] } })
+  const { second, disconnect } = setup(true, undefined, ctx)
+  const start = handlers.get('perkos:inference.startLinkedDeskTask')!
+  expect(bindLinkedInference).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ view: expect.any(Function) }))
+  const selection = 'a'.repeat(64)
+  await expect(start(makeWindow().event, 'desk', 'task', selection)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(start({ ...second.event, senderFrame: {} }, 'desk', 'task', selection)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(start(second.event, '', 'task', selection)).rejects.toThrow('Choose a Desk.')
+  await expect(start(second.event, 'desk', { id: 'task' }, selection)).rejects.toThrow('Choose a task.')
+  for (const invalid of [undefined, 'a'.repeat(63), 'g'.repeat(64)]) {
+    await expect(start(second.event, 'desk', 'task', invalid)).rejects.toThrow('Select the task again for this reservation.')
+  }
+  expect(startWithLinkedInference).not.toHaveBeenCalled()
+  await expect(start(second.event, 'desk', 'task', selection)).resolves.toMatchObject({ enabled: false, seats: [], providers: [] })
+  expect(startWithLinkedInference).toHaveBeenCalledExactlyOnceWith('task', 'desk', selection)
+
+  for (const scope of ['view', 'coordinate'] as const) {
+    const api = createApi(ctx, { local: false, scope, pickFolder: async () => undefined, openExternal: async () => undefined })
+    expect(api.handlers['inference.startLinkedDeskTask']).toBeUndefined()
+    api.dispose()
+  }
+  disconnect()
+  cleanup = async () => { await ctx.fiber.dispose() }
+  expect(detach).toHaveBeenCalledOnce()
+})
+
+it('reports that linked task execution is unavailable when Work is absent', async () => {
+  const { second } = setup(true)
+  const start = handlers.get('perkos:inference.startLinkedDeskTask')!
+  await expect(start(second.event, 'desk', 'task', 'a'.repeat(64))).rejects.toThrow('Task execution is unavailable.')
 })
 
 it('previews and applies Desk updates only from a registered desktop main frame', async () => {

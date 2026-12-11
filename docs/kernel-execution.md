@@ -1,6 +1,6 @@
 # Local Kernel execution in Runtime
 
-Project settings → Workspace shows **Kernel execution** when a local project has a Kernel binding. Use an existing Kernel Task ID and its current revision to start a Run. Use an existing Run ID to follow work started from another client. Kernel continues to own execution when the Runtime window or process closes. Reopen Runtime and refresh Kernel status to see its recovered state.
+Project settings → Workspace shows **Kernel execution** when a local project has a Kernel binding. Use an existing Kernel Task ID and its current revision to start a Run. Use an existing Run ID to follow work started from another client. Kernel continues to own execution when the Runtime window or process closes. Reopen Runtime to see the recovered Run and Attempt IDs. The panel updates as Kernel events arrive.
 
 Run Kernel on HTTPS loopback with TLS 1.3, using a certificate for its loopback IP. Set up the project, execution configuration and reviewer session at Kernel. The Runtime host operator places `kernel-execution.json` in Runtime's data directory with mode 0600 and these fields:
 
