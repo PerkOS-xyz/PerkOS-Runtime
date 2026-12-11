@@ -68,9 +68,10 @@ it('declares the output files on a new plain-folder task', async () => {
   await setFiles('cases/incident.md\ncases/escalation.md\ncases/incident.md')
   expect(button.disabled).toBe(false)
   await act(async () => button.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
-  expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+  expect(create).toHaveBeenCalledOnce()
+  expect(create.mock.calls[0]?.[0]).toMatchObject({
     projectId: 'project', name: 'Document the incident', files: ['cases/incident.md', 'cases/escalation.md'],
-  }))
+  })
 })
 
 const board = [4, 40, 41, 42, 45].map(n => ({ id: String(n), code: 'TASK-' + n, name: 'Title ' + n, projectId: 'project', status: 'Backlog' }))
