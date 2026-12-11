@@ -25,7 +25,6 @@ import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import supportTriage from '../docs/desks/support-triage.json'
 import { sharedData } from './shared-data'
 import type { DeskHandoff } from '../src/shared/desk-handoff'
-import type { Task } from '../src/shared/contract'
 import { projectScope } from '../src/main/core/board'
 import { Usage } from '../src/main/core/usage'
 
@@ -282,7 +281,7 @@ describe('the desks this computer has', () => {
       handoffs.decide(...args, 'accepted')
       expect(() => paired.handlers['tasks.createDeskHandoffFollowUp']!(...args)).toThrow()
       expect(ctx.projects.board(project.id)).toHaveLength(1)
-      const created = local.handlers['tasks.createDeskHandoffFollowUp']!(...args) as Task
+      const created = local.handlers['tasks.createDeskHandoffFollowUp']!(...args) as import('../src/shared/contract').Task
       expect(created).toMatchObject({ projectId: project.id, agentId: offer.to.agentId, ownerNode: task.ownerNode,
         prompt: offer.brief, acceptance: offer.acceptance, status: 'Backlog', dispatchState: 'held',
         pin: { agentId: offer.to.agentId, nodeId: task.ownerNode } })
