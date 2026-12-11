@@ -16,6 +16,7 @@ function decimalRatio(value: number): { numerator: bigint; denominator: bigint }
 export function estimateLendingCost(result: LendingReconciliation, currencyCode: string, tokenRate: string, minuteRate: string,
   otherCosts: string): LendingEstimate | undefined {
   if (result.state !== 'matched' || result.metering !== 'agreed' || result.pendingClaims !== 0 || result.divergentClaims !== 0
+    || (result.matchedRevocations ?? 0) > 0
     || !Number.isSafeInteger(result.matchedReceipts) || result.matchedReceipts <= 0) return
   const { tasks, tokens, minutes } = result.observedUsage
   if (!Number.isSafeInteger(tasks) || tasks < 0 || tasks > result.matchedReceipts

@@ -120,6 +120,7 @@ it('estimates operating costs only for reconciled signed usage and resets on eve
     .mockResolvedValueOnce({ ...agreed, metering: 'unverified' })
     .mockResolvedValueOnce({ ...agreed, metering: undefined })
     .mockResolvedValueOnce({ ...agreed, observedUsage: { ...usage, tasks: 0 } })
+    .mockResolvedValueOnce({ ...agreed, matchedRevocations: 1 })
   const call = vi.fn(async method => method === 'remote.status' ? status : method === 'remote.reconcileLendingAudit' ? reconcile()
     : method === 'remote.linkRequests' ? [] : undefined)
   window.perkos = buildApi(call, () => () => {})
@@ -180,6 +181,11 @@ it('estimates operating costs only for reconciled signed usage and resets on eve
     await enter(nextMinutes, '4')
     expect(panel().textContent).toContain('Total estimated costUSD 12.00')
     expect(panel().textContent).not.toContain('Estimated cost per accepted delivery')
+
+    await compare()
+    expect(inputs()).toEqual([])
+    expect(panel().textContent).toContain('Revoked attempts with agreed usage1')
+    expect(panel().textContent).toContain('Cost estimates are unavailable for trails with revoked attempts.')
   } finally {
     act(() => root.unmount())
     container.remove()

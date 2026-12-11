@@ -119,7 +119,10 @@ async function runBuiltin(route: EngineRoute, { prompt, memory, task, budget, si
     // llama.cpp can finish a partial UTF-8 character after n_predict.
     const max = Math.min(route.maxTokens, budget.remaining() - tokens.length, route.contextWindow - tokens.length) - 3
     if (max < 1) throw new Error('The lending prompt leaves no room in the token budget or model context.')
+    signal.throwIfAborted()
+    const finishGeneration = budget.beginGeneration()
     let spent = tokens.length + max + 3
+    let reported = false
     let answer: unknown
     try {
       answer = await post('/completion', { prompt: tokens, n_predict: max, json_schema: actionSchema, stream: false })
@@ -128,7 +131,8 @@ async function runBuiltin(route: EngineRoute, { prompt, memory, task, budget, si
         throw new Error('The built-in lending model returned invalid token usage.')
       }
       spent = tokens.length + predicted
-    } finally { budget.spend(spent) }
+      reported = field(answer, 'model') === route.model && field(answer, 'truncated') !== true
+    } finally { finishGeneration(spent, reported) }
     signal.throwIfAborted()
     const content = field(answer, 'content')
     if (field(answer, 'model') !== route.model || field(answer, 'truncated') === true || typeof content !== 'string') {

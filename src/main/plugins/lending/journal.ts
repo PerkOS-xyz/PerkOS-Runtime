@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import type { LendingGrant, LendingJournal, LendingJournalEntry, LendingJournalEvent, LendingOutcome, LendingReceipt, LendingTaskRef, SettledLendingReceipt } from '../../../shared/contract'
+import type { LendingGrant, LendingJournal, LendingJournalEntry, LendingJournalEvent, LendingOutcome, LendingReceipt, LendingRevokedUsage, LendingTaskRef, SettledLendingReceipt } from '../../../shared/contract'
 import { LEGACY_PROOF_MAX_CHARS } from '../../core/crypto-policy'
 import { proofKey, signedBy, thumbprintOf, type NodeKey } from '../../core/node-key'
 
@@ -8,6 +8,7 @@ export type { LendingJournal, LendingJournalEvent, LendingReceipt, LendingTaskJo
 const ENTRY_PROOF = 'perkos-lending-journal-v1+jwt'
 const RECEIPT_PROOF = 'perkos-lending-receipt-v1+jwt'
 const OUTCOME_PROOF = 'perkos-lending-outcome-v1+jwt'
+const REVOCATION_USAGE_PROOF = 'perkos-lending-revoked-usage-v1+jwt'
 const DELETION = 'sandbox and bundle deleted'
 const outcomes = ['accepted', 'sent back', 'rejected'] as const
 type ReceiptBody = Omit<LendingReceipt, 'signature'>
@@ -149,6 +150,49 @@ export function lendingReceipts(journal: LendingJournal): Array<LendingReceipt |
     if ('receipt' in event) receipts.set(lendingReceiptHash(event.receipt), event.receipt)
   }
   return [...receipts.values()]
+}
+
+type RevokedUsageBody = Omit<LendingRevokedUsage, 'signature'>
+
+function revokedUsageProof(grant: LendingGrant, body: RevokedUsageBody) {
+  return { grantSignature: grant.signature, ...body }
+}
+
+function validRevokedUsage(body: RevokedUsageBody, grant: LendingGrant): boolean {
+  return Object.keys(body).length === 5 && Object.keys(body.task).length === 3 && body.task.grantId === grant.id
+    && taskId(body.task.taskId) && whole(body.task.counter) && hash(body.bundleHash)
+    && whole(body.endedAt, grant.issuedAt) && whole(body.tokens) && minutesUsed(body.minutes)
+}
+
+export function signLendingRevokedUsage(key: NodeKey, grant: LendingGrant, body: RevokedUsageBody): LendingRevokedUsage {
+  if (key.thumbprint !== grant.issuer || !validRevokedUsage(body, grant)) throw new Error('Invalid revoked lending use.')
+  return { ...body, signature: key.sign(REVOCATION_USAGE_PROOF, { digest: digest(revokedUsageProof(grant, body)) }, true) }
+}
+
+/** The caller already verified this journal's author and chain. */
+export function supportsLendingRevokedUsage(value: unknown, grant: LendingGrant, journal: LendingJournal,
+  requireFinished = true): value is LendingRevokedUsage {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const { signature, ...body } = value as LendingRevokedUsage
+  try {
+    if (!validRevokedUsage(body, grant) || !verifies(revokedUsageProof(grant, body), signature, grant.issuer, REVOCATION_USAGE_PROOF)) return false
+    // A receipt for a returned patch and a revocation closure cannot meter the same claim.
+    if (lendingReceipts(journal).some(each => sameLendingClaim(each, body.task))) return false
+    const revokedAt = journal.entries.findIndex(({ event }) => event.kind === 'ended' && event.endedAt === body.endedAt)
+    if (revokedAt < 0) return false
+    const activity = journal.entries.flatMap(({ event }, index) =>
+      'task' in event && sameLendingClaim(event.task, body.task) ? [{ event, index }] : [])
+    const submitted = activity.filter(({ event }) => event.kind === 'submitted')
+    const started = activity.some(({ event, index }) => event.kind === 'started' && index < revokedAt)
+    const finished = activity.filter(({ event }) => event.kind === 'finished')
+    return submitted.length === 1 && submitted.every(({ event, index }) => event.kind === 'submitted'
+      && event.bundleHash === body.bundleHash && index < revokedAt) && started
+      && (finished.length === 1 || (!requireFinished && finished.length === 0))
+      && finished.every(({ event, index }) => event.kind === 'finished' && index > revokedAt
+        && event.tokens === body.tokens && event.minutes === body.minutes)
+  } catch {
+    return false
+  }
 }
 
 export function sameLendingClaim(a: LendingTaskRef, b: LendingTaskRef): boolean {

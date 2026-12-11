@@ -38,7 +38,7 @@ type Task = LendingTaskRef & {
 }
 type SavedRequest = LendingRequest & { at: number; network: LinkRequest['network'] }
 type SeatContext = ReturnType<LendingSeats['context']>
-type TokenBudget = { remaining(): number; spend(tokens: number): void }
+type TokenBudget = { remaining(): number; spend(tokens: number): void; beginGeneration(): (tokens: number, reported: boolean) => void }
 type WorkHandler<T> = (guest: GuestCommands, context: SeatContext, task: Work, budget: TokenBudget) => Promise<T>
 type RunOptions = {
   bundle?: { holder: string; issuerKey(): PublicJwk | undefined }
@@ -194,11 +194,21 @@ export class LendingDesk {
     const deadline = Math.min(grant.limits.until,
       started + Math.min(grant.limits.minuteBudget - record.usage.minutes, grant.limits.maxTaskMinutes) * 60_000)
     let tokens = 0
+    let openGenerations = 0
+    let allGenerationsReported = true
     const budget: TokenBudget = {
       remaining: () => grant.limits.tokenBudget - record.usage.tokens - tokens,
       spend: amount => {
         if (!whole(amount, 0) || amount > budget.remaining()) throw new Error('The lending task has no token budget left.')
         tokens += amount
+      },
+      beginGeneration: () => {
+        openGenerations++
+        return (amount, reported) => {
+          budget.spend(amount)
+          allGenerationsReported &&= reported
+          openGenerations--
+        }
       },
     }
     ref = { grantId: ref.grantId, taskId: ref.taskId, counter: ref.counter }
@@ -282,6 +292,9 @@ export class LendingDesk {
       this.grants.recordUsage(grant.id, { tasks: 0, tokens, minutes })
       this.audit({ kind: 'finished', task: ref, tokens, minutes })
       const ended = this.grants.list().find(each => each.grant.id === grant.id)?.endedAt !== undefined
+      if (ended && cleaned && guestSignal?.aborted === true && openGenerations === 0 && allGenerationsReported && 'bundleHash' in taskWork) {
+        this.grants.recordRevokedUsage(ref, taskWork.bundleHash, tokens, minutes)
+      }
       if (!cleaned || ended || (!sandboxClean && (!patch?.unfinished || guestSignal?.aborted !== false))) patch = undefined
       const receiptRun = this.journal !== undefined && cleaned && sandboxClean && 'bundleHash' in taskWork
         ? { startedAt: started, endedAt: Math.max(started, Date.now()), bundleHash: taskWork.bundleHash, tokens, minutes } : undefined
