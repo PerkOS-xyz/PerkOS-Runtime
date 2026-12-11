@@ -3,10 +3,12 @@ import type { ReviewRecord, Task, TaskAttempt } from '../../shared/contract'
 import type { LogFields } from '../../shared/logs'
 
 export function readTaskAttempt(taskId: string, value: unknown): TaskAttempt | undefined {
-  const { attemptId, runId, runNumber, agentId } = (value ?? {}) as Partial<TaskAttempt>
+  const { attemptId, runId, runNumber, agentId, agentProfileVersion } = (value ?? {}) as Partial<TaskAttempt>
   if (typeof runNumber !== 'number' || !Number.isSafeInteger(runNumber) || runNumber < 1 ||
     attemptId !== `${taskId}:${runNumber}` || typeof runId !== 'string' || typeof agentId !== 'string') return undefined
-  return { attemptId, runId, runNumber, agentId }
+  const version = typeof agentProfileVersion === 'number' && Number.isSafeInteger(agentProfileVersion) && agentProfileVersion > 0
+    ? agentProfileVersion : undefined
+  return { attemptId, runId, runNumber, agentId, ...(version === undefined ? {} : { agentProfileVersion: version }) }
 }
 
 export function taskJournal(task: Task | undefined): LogFields {

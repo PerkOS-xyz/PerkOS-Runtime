@@ -150,6 +150,7 @@ export function BotDialog({ bot, runtimes: localRuntimes, computer, onClose, onS
     <div className="scrim" role="presentation" onMouseDown={event => { if (event.target === event.currentTarget) onClose() }} onKeyDown={event => { if (event.key === 'Escape') onClose() }}>
       <div className="dialog" role="dialog" aria-modal="true" aria-labelledby="bot-dialog-title">
         <h2 id="bot-dialog-title"><AgentOrb name={draft.name.trim() === '' ? 'New agent' : draft.name} role={draft.role} avatar={avatar} size={64} />{bot === undefined ? 'New agent' : `Edit ${bot.name}`}{computer !== undefined && ` on ${computer.name}`}</h2>
+        {bot?.profileVersion !== undefined && <p className="hint">Saved profile v{bot.profileVersion}</p>}
         {error !== undefined && <p className="error-line" role="alert">{error}</p>}
         <div className="field">
           <label htmlFor="bot-name">Name</label>
