@@ -22,6 +22,7 @@ import type { ConflictView } from './oplog'
 import { MAX_VALUE, readTaskOwnership, TASK_OWNERSHIP } from './oplog'
 import type { BlockedProof, DispatchState, Task, TaskConflict, TaskPriority, TaskProof, TaskRepair, TaskStatus } from '../../shared/contract'
 import type { TaskPlanBrief, TaskPlanning, TaskReviewApproval } from '../../shared/contract'
+import { FOLDER_DELIVERY_BYTES, FOLDER_DELIVERY_FILES, FOLDER_DELIVERY_HISTORY, isDeliveryPath, type FolderDelivery } from '../../shared/folder-delivery'
 import { SUPPORT_DELIVERY_HISTORY, SUPPORT_DELIVERY_LIMIT, type SupportDelivery } from '../../shared/support'
 
 export function readMergeTurnOverruns(value: unknown): Task['mergeTurnOverruns'] {
@@ -177,6 +178,35 @@ function readSupportDeliveries(value: unknown): SupportDelivery[] | undefined {
   return deliveries
 }
 
+function readFolderDeliveries(value: unknown): FolderDelivery[] | undefined {
+  if (!Array.isArray(value) || value.length === 0 || value.length > FOLDER_DELIVERY_HISTORY) return undefined
+  const deliveries: FolderDelivery[] = []
+  const runs = new Set<string>()
+  for (const item of value) {
+    const runId = boundedText(field(item, 'runId'), 100)
+    const attempt = field(item, 'attempt')
+    const omitted = field(item, 'omitted')
+    const entries = field(item, 'files')
+    if (runId === undefined || runs.has(runId) || typeof attempt !== 'number' || !Number.isSafeInteger(attempt) || attempt < 1
+      || typeof omitted !== 'number' || !Number.isSafeInteger(omitted) || omitted < 0
+      || !Array.isArray(entries) || entries.length > FOLDER_DELIVERY_FILES || entries.length + omitted < 1) return undefined
+    const files: FolderDelivery['files'] = []
+    const paths = new Set<string>()
+    for (const entry of entries) {
+      const path = field(entry, 'path')
+      const size = field(entry, 'size')
+      const sha256 = field(entry, 'sha256')
+      if (!isDeliveryPath(path) || paths.has(path) || typeof size !== 'number' || !Number.isSafeInteger(size)
+        || size < 0 || size > FOLDER_DELIVERY_BYTES || typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) return undefined
+      paths.add(path)
+      files.push({ path, size, sha256 })
+    }
+    runs.add(runId)
+    deliveries.push({ runId, attempt, files, omitted })
+  }
+  return deliveries
+}
+
 function readPlanBrief(value: unknown): TaskPlanBrief | undefined {
   const prompt = boundedText(field(value, 'prompt'), 8000)
   const acceptance = boundedText(field(value, 'acceptance'), 4000)
@@ -274,6 +304,8 @@ export function readTask(projectId: string, id: string, fields: Record<string, u
   if (attempt !== undefined) optional.attempt = attempt
   const deliveries = readSupportDeliveries(fields.supportDeliveries)
   if (deliveries !== undefined) optional.supportDeliveries = deliveries
+  const folderDeliveries = readFolderDeliveries(fields.folderDeliveries)
+  if (folderDeliveries !== undefined) optional.folderDeliveries = folderDeliveries
   const approval = fields.mergeApproval as Task['mergeApproval'] | undefined
   if (typeof approval?.at === 'number' && Number.isFinite(approval.at)) {
     optional.mergeApproval = { at: approval.at, attempt: readTaskAttempt(id, approval.attempt) }

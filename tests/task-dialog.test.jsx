@@ -362,6 +362,22 @@ it('shows support versions and accepts the displayed delivery', async () => {
   expect(approve).toHaveBeenCalledWith(reviewTask.id, 2)
 })
 
+it('shows the declared file metadata under its hand-in attempt', async () => {
+  const previous = '1'.repeat(64)
+  const current = '2'.repeat(64)
+  const { node } = await mount({ ...reviewTask, folderDeliveries: [
+    { runId: 'first', attempt: 1, omitted: 0, files: [{ path: 'report.md', size: 14, sha256: previous }] },
+    { runId: 'second', attempt: 2, omitted: 1, files: [{ path: 'report.md', size: 18, sha256: current }] },
+  ] })
+  const [latest, earlier] = node.querySelectorAll('details.delivery-files')
+  expect(latest.querySelector('summary').textContent).toContain('Attempt 2')
+  expect(latest.textContent).toContain('report.md · 18 bytes')
+  expect(latest.querySelector('code').textContent).toBe(current)
+  expect(latest.textContent).toContain('1 file could not be recorded.')
+  expect(earlier.querySelector('summary').textContent).toContain('Attempt 1')
+  expect(earlier.querySelector('code').textContent).toBe(previous)
+})
+
 it('asks for another review when the attached attempt has ended', async () => {
   const { node } = await mount({ ...reviewTask, reviewAttempt: attempt.id, reviews: [attempt] })
   const reviewAgain = vi.fn(async () => {})

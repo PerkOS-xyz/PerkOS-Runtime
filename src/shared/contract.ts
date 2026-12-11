@@ -871,6 +871,8 @@ export interface Task {
   /** The agent's finished work from its last run, waiting in Review or kept once Done. */
   result?: string
   supportDeliveries?: import('./support').SupportDelivery[]
+  /** File metadata captured at hand-in for recent attempts in a plain folder. */
+  folderDeliveries?: import('./folder-delivery').FolderDelivery[]
   /** Why the last run stopped without a result. */
   error?: string
   /** Up to eight recent send-back notes; emptied once a rule is proposed or matched. */

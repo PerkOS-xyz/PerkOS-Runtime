@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import * as fsPromises from 'node:fs/promises'
 import { tmpdir } from 'node:os'
@@ -5206,20 +5207,53 @@ describe('agents working their tasks', () => {
       const item = setup(ctx, false).task('Ordinary folder')
       const folder = mkdirSync(join(dataDir, 'ordinary'), { recursive: true })!
       ctx.projects.setFolder(item.projectId, folder)
+      ctx.projects.record(item.id, { files: ['menu.txt', 'report.bin', 'shortcut/outside.txt', '.env', '../outside.txt', 'missing.txt', 'large.txt'] })
       writeFileSync(join(folder, 'package.json'), JSON.stringify({ scripts: { test: 'test -f menu.txt' } }))
+      writeFileSync(join(folder, '.env'), 'synthetic')
+      writeFileSync(join(dataDir, 'outside.txt'), 'out of scope')
+      writeFileSync(join(folder, 'large.txt'), Buffer.alloc(2 * 1024 * 1024 + 1))
+      symlinkSync(dataDir, join(folder, 'shortcut'), 'junction')
+      const binary = Buffer.from([0, 69, 128, 255])
+      let menu = 'Coffee and tea'
       reply = async function* (request) {
         expect(request.workspace?.folder).toBe(realpathSync(folder))
         expect(request.messages.at(-1)?.content).toContain('Work directly in the project folder.')
-        writeFileSync(join(request.workspace!.folder, 'menu.txt'), 'Coffee and tea')
-        yield 'Added menu.txt.'
+        writeFileSync(join(request.workspace!.folder, 'menu.txt'), menu)
+        writeFileSync(join(request.workspace!.folder, 'report.bin'), binary)
+        yield 'Added menu.txt and report.bin.'
       }
 
       ctx.work.start(item.id)
       await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().length === 0)
       expect(readFileSync(join(folder, 'menu.txt'), 'utf8')).toBe('Coffee and tea')
-      expect(ctx.projects.task(item.id)?.proof).toContainEqual(expect.objectContaining({ label: 'Tests', status: 'passed' }))
+      const first = ctx.projects.task(item.id)!
+      expect(first.proof).toContainEqual(expect.objectContaining({ label: 'Tests', status: 'passed' }))
+      const digest = (bytes: string | Buffer) => createHash('sha256').update(bytes).digest('hex')
+      const firstManifest = first.folderDeliveries?.[0]
+      expect(firstManifest).toEqual({
+        runId: first.attempt?.runId, attempt: 1, omitted: 5,
+        files: [
+          { path: 'menu.txt', size: 14, sha256: digest(menu) },
+          { path: 'report.bin', size: binary.length, sha256: digest(binary) },
+        ],
+      })
+      menu = 'Coffee and cake'
+      await ctx.work.sendBack(item.id, 'Update the menu')
+      await until(() => {
+        const next = ctx.projects.task(item.id)
+        return next?.status === 'Review' && next.attempt?.runNumber === 2 && ctx.work.states().length === 0
+      })
+      const second = ctx.projects.task(item.id)!
+      expect(second.folderDeliveries).toEqual([firstManifest, {
+        runId: second.attempt?.runId, attempt: 2, omitted: 5,
+        files: [
+          { path: 'menu.txt', size: 15, sha256: digest(menu) },
+          { path: 'report.bin', size: binary.length, sha256: digest(binary) },
+        ],
+      }])
       const done = await ctx.work.approve(item.id)
       expect(done.status).toBe('Done')
+      expect(done.folderDeliveries).toEqual(second.folderDeliveries)
       expect([done.branch, done.worktree, done.pr, done.mergeRequest]).toEqual([undefined, undefined, undefined, undefined])
       expect(existsSync(join(dataDir, 'worktrees'))).toBe(false)
       expect(existsSync(join(temp, 'data-worktrees'))).toBe(false)

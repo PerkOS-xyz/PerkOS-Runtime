@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, openSync, readSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { lstat, readdir, realpath } from 'node:fs/promises'
+import { lstat, open, readdir, realpath } from 'node:fs/promises'
 import { dirname, isAbsolute, relative, resolve, sep, win32 } from 'node:path'
 import type { TaskFileRead, TaskFolderEntry } from '../../shared/contract'
+import { FOLDER_DELIVERY_BYTES, FOLDER_DELIVERY_FILES, isDeliveryPath, type FolderDelivery, type FolderDeliveryFile } from '../../shared/folder-delivery'
 import { changedLinesOf } from '../../shared/diff-lines'
 import { gitListed, gitTaskDiff } from './git'
 
@@ -182,6 +183,50 @@ function writableTarget(folder: string, path: string): string {
   }
   if (protectedPath(inside(root, realpathSync(target)))) throw new SaveRefusal('This file is protected.')
   return target
+}
+
+async function fingerprint(folder: string, path: string, signal: AbortSignal): Promise<FolderDeliveryFile | undefined> {
+  const target = writableTarget(folder, path)
+  const expected = lstatSync(target)
+  if (!expected.isFile() || expected.nlink !== 1 || expected.size > FOLDER_DELIVERY_BYTES) return undefined
+  const handle = await open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0))
+  try {
+    const opened = await handle.stat()
+    if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== expected.dev || opened.ino !== expected.ino
+      || opened.size > FOLDER_DELIVERY_BYTES || writableTarget(folder, path) !== target) return undefined
+    const hash = createHash('sha256')
+    const buffer = Buffer.alloc(64 * 1024)
+    let size = 0
+    while (size <= FOLDER_DELIVERY_BYTES) {
+      signal.throwIfAborted()
+      const { bytesRead } = await handle.read(buffer, 0, Math.min(buffer.length, FOLDER_DELIVERY_BYTES + 1 - size), size)
+      if (bytesRead === 0) break
+      hash.update(buffer.subarray(0, bytesRead))
+      size += bytesRead
+    }
+    const after = lstatSync(writableTarget(folder, path))
+    if (size > FOLDER_DELIVERY_BYTES || size !== opened.size || after.size !== size
+      || after.dev !== opened.dev || after.ino !== opened.ino
+      || after.mtimeMs !== opened.mtimeMs || after.ctimeMs !== opened.ctimeMs) return undefined
+    return { path, size, sha256: hash.digest('hex') }
+  } finally { await handle.close() }
+}
+
+/** The task already shares these declared paths. Capture metadata only, without walking the project folder. */
+export async function captureDeliveryFiles(folder: string, paths: string[], signal: AbortSignal): Promise<Pick<FolderDelivery, 'files' | 'omitted'>> {
+  const candidates = [...new Set(paths.map(path => path.replaceAll('\\', '/')))]
+  const files: FolderDeliveryFile[] = []
+  for (const path of candidates.filter(path => isDeliveryPath(path) && !protectedPath(path)).slice(0, FOLDER_DELIVERY_FILES)) {
+    signal.throwIfAborted()
+    try {
+      const entry = await fingerprint(folder, path, signal)
+      if (entry !== undefined) files.push(entry)
+    } catch {
+      signal.throwIfAborted()
+      // A path can disappear or be unreadable. Report the omission without disclosing owner paths.
+    }
+  }
+  return { files, omitted: candidates.length - files.length }
 }
 
 export function taskSavedFileMatches(folder: string, path: string, hash: string): boolean {
