@@ -55,9 +55,13 @@ it('opens the selected decision from Home and focuses its current Inbox card', a
   const showAll = vi.fn()
   await act(async () => root.render(<HomeDecisions count={9} items={[
     { id: 'review', title: 'OR-12 · Receipt layout', project: 'Ordering', action: 'Approve', waitingTasks: 4 },
+    { id: 'permission', title: 'Permission', action: 'Review permission', since: 0 },
   ]} onOpen={open} />))
   expect(host.textContent).toContain('9 pending')
   expect(host.textContent).toContain('4 tasks wait')
+  const permission = [...host.querySelectorAll('.home-decision-row')].find(row => row.textContent.includes('Review permission'))
+  expect(permission.querySelector('time')).toBeNull()
+  expect(permission.textContent).not.toContain('Requested by')
   await click(host.querySelector('.home-decision-row'))
   expect(open).toHaveBeenCalledExactlyOnceWith('review')
 
@@ -244,11 +248,13 @@ it('clears feedback when the same row receives a new review revision', async () 
 it('groups the exact release once and approves only explicitly selected online computers', async () => {
   const release = { repository: 'perkos-xyz/perkos-runtime', commit: 'a'.repeat(40) }
   const waiting = { updateRelease: release, updateWaitReason: 'approval', version: '0.0.100' }
-  const updates = collectUpdateDecisions('local', { ...waiting, name: 'Laptop' }, [
-    { ...waiting, id: 'studio', name: 'Mac Studio', state: 'online', canApproveUpdateRelease: true },
+  const updates = collectUpdateDecisions('local', { ...waiting, name: 'Laptop', updatePendingSince: 400 }, [
+    { ...waiting, id: 'studio', name: 'Mac Studio', state: 'online', canApproveUpdateRelease: true, updatePendingSince: 300 },
     { ...waiting, id: 'mini', name: 'Mac mini', state: 'offline', canApproveUpdateRelease: false },
-    { ...waiting, id: 'current', name: 'Already installed', state: 'online', versionCommit: release.commit },
+    { ...waiting, id: 'preparing', name: 'Preparing', state: 'online', updateWaitReason: 'preparing', updatePendingSince: 100 },
+    { ...waiting, id: 'current', name: 'Already installed', state: 'online', versionCommit: release.commit, updatePendingSince: 200 },
   ])
+  expect(updates[0].since).toBe(300)
   const approveUpdateRelease = vi.fn().mockResolvedValue([{ id: 'studio', name: 'Mac Studio', answer: 'after-runs' }])
   vi.stubGlobal('perkos', { nodes: { approveUpdateRelease } })
   await act(async () => root.render(<InboxView snapshot={{ rows: [] }} updates={updates} {...callbacks} approvalsOnly

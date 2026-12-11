@@ -66,7 +66,7 @@ import { SparkyPanel } from './work/SparkyPanel'
 import { useSparkyUnread } from './work/useSparkyDesk'
 import { NodesView } from './nodes/NodesView'
 import { NodeChat } from './nodes/NodeChat'
-import { useNodes } from './nodes/useNodes'
+import { useNodes, type NodeTeam } from './nodes/useNodes'
 import { RailProjects } from './work/RailProjects'
 import { computerToOpen, projectsElsewhere } from './work/rail-projects'
 import { RemoteProjectChat } from './work/RemoteProjectChat'
@@ -1078,6 +1078,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
             sparky={sparky}
             summary={homeSummary}
             updateDecisions={updateDecisions}
+            teams={teams}
             firstDay={firstDay}
             bots={bots}
             orgs={orgs}
@@ -1346,6 +1347,7 @@ const selectInboxRows = (inbox: InboxState) => inbox.rows
 const selectInboxCount = (inbox: InboxState) => inbox.rows.length
 const selectInboxHome = (inbox: InboxState) => ({
   loading: inbox.loading,
+  localId: inbox.localId,
   incomplete: inbox.unavailableComputers.length > 0,
   review: inbox.homeReview,
   approvals: inbox.rows.filter(isInboxApproval),
@@ -1621,11 +1623,12 @@ function CrossProjectPage({ tasksPage, input, filters, onFiltersChange, onNaviga
     issues={[...issues, ...rosterGaps.map(computer => `Agent roster unavailable on ${computer.name}.`)]} />
 }
 
-function homeDecision(row: InboxRow): HomeDecision {
+function homeDecision(row: InboxRow, agentName: (nodeId: string | undefined, id: string | undefined) => string | undefined): HomeDecision {
   const task = row.kind === 'task' || row.kind === 'question' ? row.task : undefined
   const base = {
-    id: row.id, project: row.project?.name, waitingTasks: row.waitingTasks,
+    id: row.id, project: row.project?.name, waitingTasks: row.waitingTasks, since: row.since,
     computer: task?.ownerName ?? row.sourceName,
+    assignedAgent: task?.agentName ?? agentName(task?.ownerNode ?? task?.createdOn, task?.agentId),
     task: task !== undefined, highPriority: task?.priority === 'High',
   }
   if (row.kind === 'task') {
@@ -1642,12 +1645,15 @@ function homeDecision(row: InboxRow): HomeDecision {
     return { ...base, title, action: row.message.action?.label ?? 'Review decision', reason: row.message.text }
   }
   if (row.kind === 'plan') return { ...base, title: row.project.name, action: 'Approve plan' }
-  if (row.kind === 'approval') return { ...base, title: row.approval.tool, action: 'Review permission', reason: row.approval.reason }
+  if (row.kind === 'approval') return {
+    ...base, title: row.approval.tool, action: 'Review permission', reason: row.approval.reason,
+    requestedBy: agentName(row.sourceNode, row.botId),
+  }
   return { ...base, title: row.label ?? 'Sparky proposal', action: 'Review proposal', reason: row.proposal?.intro }
 }
 
-function LiveHome({ updateDecisions, ...props }: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed' | 'approvalCount' | 'approvalStatus' | 'approvalItems'>
-  & { updateDecisions: UpdateDecision[] }) {
+function LiveHome({ updateDecisions, teams, ...props }: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed' | 'approvalCount' | 'approvalStatus' | 'approvalItems'>
+  & { updateDecisions: UpdateDecision[]; teams: Readonly<Record<string, NodeTeam>> }) {
   const live = useLiveTurn(props.sparky?.id)
   const completed = useCompletedTurn(props.sparky?.id)
   const inbox = useInboxSelection(useContext(InboxContext)!, selectInboxHome)
@@ -1670,12 +1676,17 @@ function LiveHome({ updateDecisions, ...props }: Omit<ComponentProps<typeof Home
       return [{ ...item, action: 'open' as const, reason }]
     }), ...props.summary.review],
   }), [inbox.review, props.summary])
+  const agentName = (nodeId: string | undefined, id: string | undefined): string | undefined => {
+    if (nodeId === undefined || id === undefined) return undefined
+    const roster = nodeId === inbox.localId ? props.bots : teams[nodeId]?.bots
+    return roster?.find(agent => agent.id === id)?.name
+  }
   return <HomeView {...props} summary={summary} approvalCount={approvalCount} approvalStatus={approvalStatus}
     approvalItems={[...updateDecisions.map(decision => ({
-      id: decision.id,
+      id: decision.id, since: decision.since,
       title: 'Runtime update · ' + decision.release.commit.slice(0, 7),
       action: `${decision.computers.length} ${decision.computers.length === 1 ? 'computer' : 'computers'} · Review update`,
-    })), ...approvals.slice(0, 5).map(homeDecision)].slice(0, 5)} live={live} completed={completed} />
+    })), ...approvals.slice(0, 5).map(row => homeDecision(row, agentName))].slice(0, 5)} live={live} completed={completed} />
 }
 
 function useBoardView<T>(boards: BoardStore, projectId: string | undefined, select: (tasks: Task[]) => T): T {

@@ -4,7 +4,7 @@ import { formatBuildVersion, updateWaitLine } from '../../../shared/build-versio
 import { readUpdateRelease, updateReleaseId } from '../../../shared/update-release'
 
 type UpdateComputer = ComputerVersion & { id: string; name: string; canApprove: boolean; offline: boolean }
-export type UpdateDecision = { id: string; release: UpdateRelease; computers: UpdateComputer[] }
+export type UpdateDecision = { id: string; release: UpdateRelease; computers: UpdateComputer[]; since?: number | undefined }
 
 export function collectUpdateDecisions(localId: string | undefined, local: ComputerVersion & { name?: string },
   nodes: NodeView[]): UpdateDecision[] {
@@ -23,8 +23,13 @@ export function collectUpdateDecisions(localId: string | undefined, local: Compu
     if (current === undefined) groups.set(id, { id, release, computers: [computer] })
     else current.computers.push(computer)
   }
-  return [...groups.values()].filter(group => group.computers.some(computer =>
-    needsApproval(computer) || computer.updateFailedCommit === group.release.commit))
+  return [...groups.values()].flatMap(group => {
+    const pending = group.computers.filter(computer => needsApproval(computer) || computer.updateFailedCommit === group.release.commit)
+    if (pending.length === 0) return []
+    const dates = pending.map(computer => computer.updatePendingSince)
+      .filter((date): date is number => date !== undefined && Number.isFinite(date) && date > 0)
+    return [{ ...group, since: dates.length === 0 ? undefined : Math.min(...dates) }]
+  })
 }
 
 function needsApproval(computer: UpdateComputer): boolean {
