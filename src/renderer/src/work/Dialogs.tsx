@@ -621,6 +621,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               <h3 id="task-actions-label">Actions</h3>
               {summary?.checks !== undefined && <p className="task-summary-checks">{summary.checks}</p>}
               {task?.observedRuntime?.effort && <p className="task-summary-line">Build reasoning effort: {task.observedRuntime.effort}</p>}
+              {task?.attempt?.agentProfileVersion !== undefined && <p className="task-summary-line">Build agent profile v{task.attempt.agentProfileVersion}</p>}
               {summary?.missingCaptures !== undefined && <p className="task-summary-checks">{summary.missingCaptures}</p>}
               {canApprove && note === undefined && shipping && <p className="task-dialog-shipping">Committing, pushing and opening the pull request…</p>}
               {merging !== undefined && note === undefined && (manualHandoff && task !== undefined

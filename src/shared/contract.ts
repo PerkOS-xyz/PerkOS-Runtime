@@ -123,6 +123,8 @@ export interface Bot {
   /** Let Runtime choose native reasoning effort for Codex builds. */
   codexAutoEffort?: boolean
   observedRuntime?: RuntimeIdentity
+  /** Positive revision of the saved agent definition. Older linked computers may omit it. */
+  profileVersion?: number
   /** Standing instructions sent as the system prompt. */
   instructions: string
   /** The most tokens the agent may use in a day, counted from midnight; none means no limit. */
@@ -307,6 +309,8 @@ export interface TaskAttempt {
   runId: string
   runNumber: number
   agentId: string
+  /** Agent definition selected for this execution, when the executing computer supplies it. */
+  agentProfileVersion?: number
 }
 
 export interface ContextTrim { window: number; budget: number; cut: Array<{ name: string; characters: number }> }
@@ -1361,7 +1365,7 @@ export interface Profile {
 }
 
 /** Fields a person sets when creating or editing a bot. */
-export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck' | 'routeClass'>
+export type BotDraft = Omit<Bot, 'id' | 'createdAt' | 'observedRuntime' | 'commandOutcome' | 'commandDeniedUntil' | 'accessCheck' | 'routeClass' | 'profileVersion'>
 
 /** Whether a runtime can answer now. */
 export type RuntimeState = 'unavailable' | 'needs-setup' | 'busy' | 'ready'
