@@ -105,6 +105,51 @@ describe('the desks this computer has', () => {
     await ctx.fiber.dispose()
   })
 
+  it('installs Support Triage in a plain folder for a person to review', async () => {
+    const dataDir = catalogueFolder()
+    const ctx = await core(dataDir)
+    const desk = ctx.desks.get(supportTriage.id)
+    const create = (folder: string) => ctx.desks.create({ deskId: supportTriage.id, orgId: ctx.orgs.active(), atTheWindow: true, answers: {
+      values: { folder, name: 'Synthetic support desk' },
+      seats: { triage: { create: { name: 'Triage agent', runtime: 'fake', instructions: desk.seats[0]?.instructions } } },
+      power: {},
+    } })
+    try {
+      const before = ctx.bots.list().length
+      await expect(create(repository())).rejects.toThrow('Choose a support folder outside a Git repository.')
+      untouched(ctx, before)
+      const { project, agents } = await create(plainFolder())
+      expect(project).toMatchObject({ review: 'person', desk: { id: supportTriage.id, version: supportTriage.version } })
+      expect(project.autoRun).not.toBe(true)
+      expect(ctx.projects.readyFolder(project.id)).toEqual({ path: project.folder })
+      expect(agents).toMatchObject([{ role: 'builder', instructions: expect.stringContaining('approved task summary') }])
+      await ctx.plugin(Chats, { dataDir })
+      await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
+      await ctx.runtimes.refresh('fake')
+      const otherProject = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other project' })
+      const agent = agents[0]!
+      ctx.bots.saveAccessCheck(agent.id, { at: Date.now(), projectId: otherProject.id, folderReady: true,
+        passed: { read: true, edit: false, run: false, commit: false, github: true } })
+      const item = ctx.projects.createTask({ projectId: project.id, name: 'Review an approved summary', agentId: agent.id,
+        prompt: 'The empty panel appeared after setup. Determine the likely next step.' })
+      await ctx.work.start(item.id)
+      await vi.waitFor(() => expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Review', supportDeliveries: [{ revision: 1, summary: 'ok' }] }), { timeout: 10_000 })
+      await ctx.work.sendBack(item.id, 'Clarify the next action.')
+      await vi.waitFor(() => expect(ctx.projects.task(item.id)).toMatchObject({
+        status: 'Review', supportDeliveries: [{ revision: 1, summary: 'ok' }, { revision: 2, summary: 'ok' }],
+      }), { timeout: 10_000 })
+      const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
+      try {
+        await expect(api.handlers['tasks.approve']!(item.id, 1)).rejects.toThrow('The support delivery changed.')
+        const done = await api.handlers['tasks.approve']!(item.id, 2) as Awaited<ReturnType<typeof ctx.work.approve>>
+        expect(done).toMatchObject({ status: 'Done', agentId: agent.id })
+        expect(ctx.bots.get(agent.id)?.accessCheck?.projectId).toBe(otherProject.id)
+        expect([done.worktree, done.branch, done.pr]).toEqual([undefined, undefined, undefined])
+        expect(existsSync(join(project.folder!, '.git'))).toBe(false)
+      } finally { api.dispose() }
+    } finally { await ctx.fiber.dispose() }
+  })
+
   async function handedWork(ctx: Context) {
     const { project, agents } = await make(ctx, answers(repository(), { seats: {
       builder: { create: { name: 'Primary builder', runtime: 'fake' } },
@@ -185,51 +230,6 @@ describe('the desks this computer has', () => {
       ctx.projects.setAllowed(project.id, ['npm test'])
       expect(handoffs.view(project.id, task.id).handoffs).toContainEqual({ ...pinned, state: 'expired' })
       expect(() => handoffs.decide(project.id, task.id, pinned.requestId, 'accepted')).toThrow('expired')
-    } finally { await ctx.fiber.dispose() }
-  })
-
-  it('installs Support Triage in a plain folder for a person to review', async () => {
-    const dataDir = catalogueFolder()
-    const ctx = await core(dataDir)
-    const desk = ctx.desks.get(supportTriage.id)
-    const create = (folder: string) => ctx.desks.create({ deskId: supportTriage.id, orgId: ctx.orgs.active(), atTheWindow: true, answers: {
-      values: { folder, name: 'Synthetic support desk' },
-      seats: { triage: { create: { name: 'Triage agent', runtime: 'fake', instructions: desk.seats[0]?.instructions } } },
-      power: {},
-    } })
-    try {
-      const before = ctx.bots.list().length
-      await expect(create(repository())).rejects.toThrow('Choose a support folder outside a Git repository.')
-      untouched(ctx, before)
-      const { project, agents } = await create(plainFolder())
-      expect(project).toMatchObject({ review: 'person', desk: { id: supportTriage.id, version: supportTriage.version } })
-      expect(project.autoRun).not.toBe(true)
-      expect(ctx.projects.readyFolder(project.id)).toEqual({ path: project.folder })
-      expect(agents).toMatchObject([{ role: 'builder', instructions: expect.stringContaining('approved task summary') }])
-      await ctx.plugin(Chats, { dataDir })
-      await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
-      await ctx.runtimes.refresh('fake')
-      const otherProject = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other project' })
-      const agent = agents[0]!
-      ctx.bots.saveAccessCheck(agent.id, { at: Date.now(), projectId: otherProject.id, folderReady: true,
-        passed: { read: true, edit: false, run: false, commit: false, github: true } })
-      const item = ctx.projects.createTask({ projectId: project.id, name: 'Review an approved summary', agentId: agent.id,
-        prompt: 'The empty panel appeared after setup. Determine the likely next step.' })
-      await ctx.work.start(item.id)
-      await vi.waitFor(() => expect(ctx.projects.task(item.id)).toMatchObject({ status: 'Review', supportDeliveries: [{ revision: 1, summary: 'ok' }] }), { timeout: 10_000 })
-      await ctx.work.sendBack(item.id, 'Clarify the next action.')
-      await vi.waitFor(() => expect(ctx.projects.task(item.id)).toMatchObject({
-        status: 'Review', supportDeliveries: [{ revision: 1, summary: 'ok' }, { revision: 2, summary: 'ok' }],
-      }), { timeout: 10_000 })
-      const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => undefined })
-      try {
-        await expect(api.handlers['tasks.approve']!(item.id, 1)).rejects.toThrow('The support delivery changed.')
-        const done = await api.handlers['tasks.approve']!(item.id, 2) as Awaited<ReturnType<typeof ctx.work.approve>>
-        expect(done).toMatchObject({ status: 'Done', agentId: agent.id })
-        expect(ctx.bots.get(agent.id)?.accessCheck?.projectId).toBe(otherProject.id)
-        expect([done.worktree, done.branch, done.pr]).toEqual([undefined, undefined, undefined])
-        expect(existsSync(join(project.folder!, '.git'))).toBe(false)
-      } finally { api.dispose() }
     } finally { await ctx.fiber.dispose() }
   })
 
