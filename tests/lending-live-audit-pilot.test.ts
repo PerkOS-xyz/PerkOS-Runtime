@@ -1,8 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { createApi } from '../src/main/api'
@@ -27,6 +28,15 @@ import { sharedData, testCheckout } from './shared-data'
 
 const git = (folder: string, ...args: string[]) =>
   execFileSync('git', ['-C', folder, ...args], { encoding: 'utf8' }).trim()
+
+const useDocker = process.env.PERKOS_LENDING_REAL_DOCKER === '1'
+const docker = (...args: string[]) => execFileSync('docker', ['--host', 'unix:///var/run/docker.sock', ...args],
+  { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 20_000 }).trim()
+
+function sandboxContainers(dataDir: string): string[] {
+  const label = 'com.perkos.lending-sandbox=' + createHash('sha256').update(dataDir).digest('hex')
+  return docker('ps', '-aq', '--filter', 'label=' + label).split(/\s+/).filter(Boolean)
+}
 
 async function profile(dataDir: string, port: number, name: string) {
   const ctx = new Context()
@@ -101,30 +111,38 @@ async function localModel() {
 }
 
 it('retries the same signed returned card over pinned TLS and refuses a third run after revocation', async () => {
+  if (useDocker) {
+    expect(process.platform).toBe('linux')
+    expect(docker('info', '--format', '{{.OSType}}')).toBe('linux')
+  }
   const model = await localModel()
-  const grantsRunning = new Map<string, AbortController>()
-  const run = vi.spyOn(LendingSandbox.prototype, 'run').mockImplementation(async function (grant, folder, _deadline, work, capture) {
-    if (!/[/]perkos-lending-checkout-[^/]+[/]checkout$/.test(folder) || !capture) throw new Error('Unexpected synthetic checkout.')
-    const stop = new AbortController()
-    grantsRunning.set(grant.id, stop)
-    try {
-      await work({ signal: stop.signal, async run(argv, input) {
-        if (argv[0] !== '/usr/local/bin/node' || argv[3] !== '--' || argv[4] !== 'feature.txt' || typeof input !== 'string') {
-          throw new Error('Unexpected synthetic guest command.')
-        }
-        writeFileSync(resolve(folder, 'feature.txt'), input)
-        return ''
-      } })
-      git(folder, 'add', 'feature.txt')
-      git(folder, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Synthetic patch')
-      capture.collect(await createLendingPatch(folder, capture.base, grant.limits.maxPatchBytes))
-      return undefined as never
-    } finally { grantsRunning.delete(grant.id) }
-  })
-  const cancel = vi.spyOn(LendingSandbox.prototype, 'cancel').mockImplementation(id => {
-    grantsRunning.get(id)?.abort(new Error('Synthetic guest stopped by grant revoke.'))
-  })
+  const run = vi.spyOn(LendingSandbox.prototype, 'run')
+  const cancel = vi.spyOn(LendingSandbox.prototype, 'cancel')
   onTestFinished(() => { run.mockRestore(); cancel.mockRestore() })
+  if (!useDocker) {
+    const grantsRunning = new Map<string, AbortController>()
+    run.mockImplementation(async function (grant, folder, _deadline, work, capture) {
+      if (!/[/]perkos-lending-checkout-[^/]+[/]checkout$/.test(folder) || !capture) throw new Error('Unexpected synthetic checkout.')
+      const stop = new AbortController()
+      grantsRunning.set(grant.id, stop)
+      try {
+        await work({ signal: stop.signal, async run(argv, input) {
+          if (argv[0] !== '/usr/local/bin/node' || argv[3] !== '--' || argv[4] !== 'feature.txt' || typeof input !== 'string') {
+            throw new Error('Unexpected synthetic guest command.')
+          }
+          writeFileSync(resolve(folder, 'feature.txt'), input)
+          return ''
+        } })
+        git(folder, 'add', 'feature.txt')
+        git(folder, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.test', 'commit', '-qm', 'Synthetic patch')
+        capture.collect(await createLendingPatch(folder, capture.base, grant.limits.maxPatchBytes))
+        return undefined as never
+      } finally { grantsRunning.delete(grant.id) }
+    })
+    cancel.mockImplementation(id => {
+      grantsRunning.get(id)?.abort(new Error('Synthetic guest stopped by grant revoke.'))
+    })
+  }
 
   const lenderDir = mkdtempSync(join(tmpdir(), 'perkos-lending-audit-lender-'))
   const borrowerDir = mkdtempSync(join(tmpdir(), 'perkos-lending-audit-borrower-'))
@@ -205,7 +223,7 @@ it('retries the same signed returned card over pinned TLS and refuses a third ru
       expect(current.status, [current.error, current.waitNotice, current.reviewNotice].join(' | ')).toBe('Review')
       expect(borrower.ctx.work.states()).toEqual([])
       expect(readFileSync(join(current.worktree!, 'feature.txt'), 'utf8')).toBe(text)
-    }, { timeout: 8_000 })
+    }, { timeout: useDocker ? 55_000 : 8_000 })
   }
   await start(first.id)
   await review(first.id, 'first draft\n')
@@ -284,6 +302,18 @@ it('retries the same signed returned card over pinned TLS and refuses a third ru
     expect(borrower.remote.lending.journal(grant.id).entries.some(({ event }) =>
       event.kind === 'started' && event.task.taskId === interrupted.id)).toBe(true)
   })
+  let providerWorkspace: string | undefined
+  if (useDocker) {
+    const ids = sandboxContainers(lenderDir)
+    expect(ids).toHaveLength(1)
+    const mounts = JSON.parse(docker('inspect', '--format', '{{json .Mounts}}', ids[0]!)) as Array<{
+      Destination: string; Source: string; RW: boolean
+    }>
+    const checkout = mounts.find(mount => mount.Destination === '/checkout')
+    expect(checkout).toMatchObject({ RW: false, Source: expect.stringMatching(/perkos-lending-checkout-[^/]+\/checkout$/) })
+    providerWorkspace = dirname(checkout!.Source)
+    expect(existsSync(providerWorkspace)).toBe(true)
+  }
   lender.invoke('remote.endLendingGrant')(grant.id)
   await vi.waitFor(() => {
     expect(cancel).toHaveBeenCalledWith(grant.id)
@@ -295,6 +325,10 @@ it('retries the same signed returned card over pinned TLS and refuses a third ru
   })
   expect(borrower.ctx.projects.task(interrupted.id)?.status).not.toBe('Review')
   expect(receipts(lender)).toHaveLength(2)
+  if (providerWorkspace !== undefined) {
+    expect(sandboxContainers(lenderDir)).toEqual([])
+    expect(existsSync(providerWorkspace)).toBe(false)
+  }
 
   await Promise.all([lender.close(), borrower.close()])
   const resumedLender = await profile(lenderDir, lender.port, lender.name)
@@ -319,5 +353,6 @@ it('retries the same signed returned card over pinned TLS and refuses a third ru
   expect(borrowerAudit.summary.access).toEqual(providerAudit.summary.access)
   expect(receipts(resumedLender)).toEqual(receipts(resumedBorrower))
   expect(readFileSync(originalFile, 'utf8')).toBe('first draft\n')
-  console.info(JSON.stringify({ phase: 'revoked-during-run', access: providerAudit.summary.access.state, furtherAccessRejected: true }))
-}, 35_000)
+  console.info(JSON.stringify({ phase: 'revoked-during-run', access: providerAudit.summary.access.state,
+    furtherAccessRejected: true, sandbox: useDocker ? 'docker' : 'fixture' }))
+}, useDocker ? 180_000 : 35_000)
