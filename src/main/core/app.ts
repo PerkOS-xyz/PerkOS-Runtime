@@ -33,6 +33,7 @@ import { ProjectChat } from './project-chat'
 import { SparkyDesk } from './sparky-desk'
 import { watchRequests } from './sparky-requests'
 import { Projects } from './projects'
+import { KernelExecution } from './kernel-execution'
 import { Work } from './work'
 import { Runtimes } from './runtimes'
 import { type SecretBox, Secrets } from './secrets'
@@ -176,6 +177,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
   await ctx.plugin(LiveTurns)
   await ctx.plugin(Chats, { dataDir: options.dataDir })
   await ctx.plugin(Projects, { dataDir: options.dataDir })
+  await ctx.plugin(KernelExecution, { dataDir: options.dataDir })
   // Work can begin reconciling queued reviews while the other services load.
   if (options.nodeLoad !== false) await ctx.plugin(nodeLoad, {
     dataDir: options.dataDir, appLoad: options.appLoad, electronMetrics: options.electronMetrics, windowState: options.windowState,

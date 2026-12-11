@@ -299,6 +299,19 @@ it('limits Desk profile commands to registered desktop main frames', async () =>
   }
 })
 
+it('limits Kernel execution commands to registered desktop main frames', async () => {
+  const { second } = setup(true)
+  const calls = { view: ['project'], start: ['project', 'task', 1], follow: ['project', 'run'] }
+  for (const [method, args] of Object.entries(calls)) {
+    const call = handlers.get('perkos:kernelExecution.' + method)!
+    await expect(call(makeWindow().event, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(call({ ...second.event, senderFrame: {} }, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  }
+  await expect(handlers.get('perkos:kernelExecution.view')!(second.event, 'project')).resolves.toEqual({
+    available: false, runs: [], admissions: [],
+  })
+})
+
 it('creates a Desk handoff follow-up only from a registered desktop main frame', async () => {
   const { ctx, second } = setup(true)
   const created = { id: 'follow-up' }

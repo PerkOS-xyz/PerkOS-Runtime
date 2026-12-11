@@ -33,6 +33,26 @@ function buttons(text) { return [...container.querySelectorAll('button')].filter
 async function click(text, index = 0) { await act(async () => buttons(text)[index].click()) }
 function expectNoWrites() { for (const mock of Object.values(api)) expect(mock).not.toHaveBeenCalled() }
 
+it('starts and follows Kernel runs through the project Workspace panel', async () => {
+  const started = { taskId: 'task-1', taskRevision: 2, state: 'committed', runId: 'kernel-run' }
+  const view = vi.fn().mockResolvedValue({ available: true, admissions: [], runs: [] })
+  const start = vi.fn(async () => {
+    view.mockResolvedValue({ available: true, admissions: [started], runs: [{ runId: 'kernel-run', state: 'queued' }] })
+    return started
+  })
+  const follow = vi.fn().mockResolvedValue(undefined)
+  window.perkos.kernelExecution = { view, start, follow }
+  await render()
+  await change(field('Existing Kernel task ID'), 'task-1')
+  await change(field('Task revision'), '2')
+  await click('Start in Kernel')
+  expect(start).toHaveBeenCalledExactlyOnceWith('p', 'task-1', 2)
+  expect(container.querySelector('[aria-label="Tracked Kernel runs"]').textContent).toContain('kernel-run · queued')
+  await change(field('Kernel run ID'), 'from-other-client')
+  await click('Follow run')
+  expect(follow).toHaveBeenCalledExactlyOnceWith('p', 'from-other-client')
+})
+
 it('discloses file and note access under the Full access selection', async () => {
   await render()
   const access = field('Access')

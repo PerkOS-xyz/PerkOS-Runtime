@@ -185,6 +185,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
+  'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow',
   'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation',
   'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'desks.importFile', 'desks.updateFromFile', 'projects.previewDeskExport', 'projects.saveDeskExport',
@@ -1686,6 +1687,20 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'projects.setReview': (...args) => {
       requireWindowSetting()
       return projectActions['projects.setReview'](...args)
+    },
+    'kernelExecution.view': id => {
+      requireWindowSetting()
+      return ctx.get('kernelExecution')?.view(text(id, 'project')) ?? { available: false, runs: [], admissions: [] }
+    },
+    'kernelExecution.start': (id, taskId, revision) => {
+      requireWindowSetting()
+      if (typeof revision !== 'number' || !ctx.get('kernelExecution')) throw new Error('Configure Kernel before starting a run.')
+      return ctx.kernelExecution.start(text(id, 'project'), text(taskId, 'Kernel task'), revision)
+    },
+    'kernelExecution.follow': (id, runId, replay) => {
+      requireWindowSetting()
+      if (!ctx.get('kernelExecution')) throw new Error('Configure Kernel before following a run.')
+      ctx.kernelExecution.follow(text(id, 'project'), text(runId, 'Kernel run'), replay === true)
     },
     'projects.getSettings': id => projectSettings(projectForAction(id)),
     'projects.changeSetting': (id, change) => {
