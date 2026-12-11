@@ -316,6 +316,17 @@ it('sends task_create and task_send_back using project-scoped waits', async () =
   expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.create', args: [{ projectId: 'project', name: 'Next', prompt: 'Do it', agentId: 'agent', ownerNode: 'computer', priority: 'High', parents: ['TASK-1'] }] }))
   expect(calls).toContainEqual(expect.objectContaining({ method: 'tasks.sendBack', args: ['task-id', 'Fix it'] }))
 })
+it('forwards a stable task creation request without falling back to ordinary creation', async () => {
+  await client.pair('123456')
+  const request_id = 'next-report-001'
+  await callTool(client, 'task_create', { ...draft, request_id })
+  await callTool(client, 'task_create', { ...draft, request_id })
+  const forwarded = calls.filter(call => call.method.startsWith('tasks.create'))
+  expect(forwarded.map(({ method, args }) => ({ method, args }))).toEqual(Array.from({ length: 2 }, () => ({
+    method: 'tasks.createOnce', args: [{ projectId: 'project', name: 'Next', prompt: 'Do it' }, request_id],
+  })))
+})
+
 it('lets a router that moves tasks place a task with no assignment', async () => {
   projectRouter = router
   await client.pair('123456')

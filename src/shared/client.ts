@@ -197,7 +197,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       moveWaitingBuild: (taskId, ownerNode, agentId) => call('tasks.moveWaitingBuild', taskId, ownerNode, agentId),
       list: projectId => call('tasks.list', projectId),
       snapshot: projectId => call('tasks.snapshot', projectId),
-      create: draft => call('tasks.create', draft),
+      create: (draft, requestId) => requestId === undefined ? call('tasks.create', draft) : call('tasks.createOnce', draft, requestId),
       confirmSplit: (id, attemptId, revision) => call('tasks.confirmSplit', id, attemptId, revision),
       update: (id, patch) => call('tasks.update', id, patch),
       remove: (id, freeWaiters) => freeWaiters === undefined ? call('tasks.remove', id) : call('tasks.remove', id, freeWaiters),

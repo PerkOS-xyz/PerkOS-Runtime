@@ -1114,10 +1114,25 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     )
   }
 
-  const createTask = async (value: unknown, waitNote?: string) => {
+  const createTask = async (value: unknown, waitNote?: string, requestId?: string) => {
     const projectId = text(field(value, 'projectId'), 'project')
     const draft = { projectId, name: text(field(value, 'name'), 'name'), ...taskPatch(value, coordinate),
       ...(waitNote === undefined ? {} : { waitNote: waitNote.slice(0, 40_000) }) }
+    let receipt: { taskId: string; fingerprint: string } | undefined
+    if (requestId !== undefined) {
+      const actor = host.local ? ['window'] : host.peer !== undefined ? ['peer', host.peer]
+        : host.deviceId === undefined ? undefined : ['device', host.deviceId]
+      if (actor === undefined || !visibleToCaller(projectId)) throw new Error('A permitted task creation session is required.')
+      receipt = {
+        taskId: createHash('sha256').update(JSON.stringify(['task-create', ctx.nodes.self().id, actor, projectId, requestId])).digest('hex').slice(0, 32),
+        fingerprint: createHash('sha256').update(JSON.stringify(draft)).digest('hex'),
+      }
+      const replay = ctx.projects.taskForCreationRequest(projectId, receipt)
+      if (replay !== undefined) return taskWithWarning(replay)
+      if (host.mcp === true && !draft.agentId && !draft.ownerNode && ctx.projects.project(projectId)?.router?.moves !== true) {
+        throw new Error('Choose a computer or an agent. This project has no router that moves tasks.')
+      }
+    }
     if (coordinate && draft.files === undefined) {
       const folder = ctx.projects.project(projectId)?.folder
       if (folder !== undefined) {
@@ -1128,7 +1143,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     if (draft.ownerNode !== undefined || draft.agentId) {
       await ctx.projects.checkTaskComputer(projectId, draft.ownerNode ?? ctx.nodes.self().id)
     }
-    return withAssigneeStatus(projectId, draft.agentId, draft.ownerNode, status => taskWithWarning(ctx.projects.createTask(draft, by, undefined, status)))
+    return withAssigneeStatus(projectId, draft.agentId, draft.ownerNode, status => taskWithWarning(ctx.projects.createTask(draft, by, receipt, status)))
   }
   const invokeProposal = (...call: CheckedAction['call']): unknown => {
     const [method, ...args] = call
@@ -1783,6 +1798,12 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       }
     },
     'tasks.create': value => createTask(value),
+    'tasks.createOnce': (value, requestId) => {
+      if (typeof requestId !== 'string' || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(requestId)) {
+        throw new Error('Enter a task creation request ID with 1–128 letters, digits, dots, underscores or hyphens.')
+      }
+      return createTask(value, undefined, requestId)
+    },
     'tasks.confirmSplit': (id, attemptId, revision) => {
       if (!host.local || agent || coordinate || viewOnly || host.peer !== undefined) throw new Error(NOT_FROM_A_DEVICE)
       return ctx.projects.confirmTaskSplit(text(id, 'task'), text(attemptId, 'planning attempt'), text(revision, 'planning revision'), by)
