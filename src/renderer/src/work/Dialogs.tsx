@@ -752,6 +752,16 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                     <summary>Delivery {delivery.revision}</summary>
                     <pre className="work-text">{delivery.summary}</pre>
                   </details>)}
+                  {task.folderDeliveries?.slice().reverse().map(delivery => <details className="delivery-files" key={delivery.runId}>
+                    <summary>Declared files at hand-in · Attempt {delivery.attempt}</summary>
+                    {delivery.files.length > 0 && <ul>
+                      {delivery.files.map(file => <li key={file.path}>
+                        <span>{file.path} · {file.size.toLocaleString()} bytes</span><br />
+                        <small>SHA-256 <code>{file.sha256}</code></small>
+                      </li>)}
+                    </ul>}
+                    {delivery.omitted > 0 && <p className="field-hint">{delivery.omitted} {delivery.omitted === 1 ? 'file could' : 'files could'} not be recorded.</p>}
+                  </details>)}
                 </div>
               )}
 

@@ -2164,6 +2164,7 @@ button.column-progress:focus-visible { outline: 2px solid var(--ember-soft); out
 .work-head { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border-bottom: 1px solid var(--line); font-size: 13px; color: var(--text-muted); }
 /* The words take the room, not the agent's face beside them. */
 .work-head > span:not(.agent-face) { flex: 1; }
+.delivery-files { overflow-wrap: anywhere; }
 .work-text { margin: 0; padding: 12px; max-height: 240px; overflow-y: auto; white-space: pre-wrap; word-break: break-word; font-family: var(--font-display); font-size: 13.5px; line-height: 1.55; color: var(--text); }
 
 .review-actions { display: flex; align-items: center; gap: 8px; margin: 0 0 12px; }

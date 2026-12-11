@@ -2,7 +2,8 @@ import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
 import { backtickedScopeFiles, explicitMissingFileReply, MOST_SCOPE_FILES, readMissingFilePaths, requestedTestImports, scopeExpansion, scopePathList, scopeWithAdditions, taskScope } from './task-scope'
 import { searchBuilderScope } from './scope-search'
-import { readText } from './task-files'
+import { captureDeliveryFiles, readText } from './task-files'
+import { FOLDER_DELIVERY_HISTORY } from '../../shared/folder-delivery'
 import { setTimeout as delay } from 'node:timers/promises'
 import { BY_ITSELF } from '../../shared/initiator'
 import { sensitiveMergeApproval, DEFAULT_CHECK_MINUTES, MAX_CHECK_MINUTES, legacyPersonSendBack, taskReviewNotes } from '../../shared/review'
@@ -8842,8 +8843,21 @@ export class Work extends Service {
       }
       // The agent's own step: it hands the work in.
       if (run.restart !== undefined) return
+      const submitting = this.ctx.projects.task(taskId)
+      if (submitting?.status !== 'In progress' || submitting.attempt?.runId !== attempt.runId
+        || submitting.agentId !== agent.id || !this.ctx.projects.owns(submitting)) return
+      const declaredFiles = submitting.files
+      const delivery = worktree === undefined && declaredFiles?.length
+        ? await captureDeliveryFiles(folder, declaredFiles, run.controller.signal) : undefined
+      if (this.gone() || run.restart !== undefined) return
+      run.controller.signal.throwIfAborted()
       const ready = this.ctx.projects.task(taskId)
-      if (ready?.status !== 'In progress' || ready.agentId !== agent.id || !this.ctx.projects.owns(ready)) return
+      if (ready?.status !== 'In progress' || ready.agentId !== agent.id || ready.attempt?.runId !== attempt.runId || !this.ctx.projects.owns(ready)) return
+      const folderDeliveries = delivery !== undefined && JSON.stringify(declaredFiles) === JSON.stringify(ready.files)
+        && this.ctx.projects.project(ready.projectId)?.folder === project.folder
+        ? [...(ready.folderDeliveries ?? []).filter(item => item.runId !== attempt.runId),
+          { runId: attempt.runId, attempt: attempt.runNumber, ...delivery }].slice(-FOLDER_DELIVERY_HISTORY)
+        : undefined
       const blockedProof: BlockedProof[] = neededProof.map(issue => ({
         ...issue,
         path: checked.some(check => suppliesBlockedProof(check, issue.command)) ? 'app' : 'person',
@@ -8855,7 +8869,7 @@ export class Work extends Service {
         ...(ready.feedbackBy === 'sparky' && ready.feedback?.startsWith(RESULT_MISMATCH) ? { feedback: null, feedbackBy: null } : {}),
         ...(sizeNotice === undefined ? { changeSize: changeSize ?? null } : {}),
         ...(notice === undefined ? (ready.reviewNotice === PERSON_SENT_BACK ? { reviewNotice: null } : {}) : { reviewNotice: notice, reviewRetry: null }),
-        proof, ...(project.review === 'reviewer' ? { reviewTree: measuredTree ?? null } : {}),
+        proof, folderDeliveries, ...(project.review === 'reviewer' ? { reviewTree: measuredTree ?? null } : {}),
       }, { kind: 'agent', agentId: agent.id })
       for (const issue of blockedProof) {
         this.ctx.get('log')?.write('info', 'review.blocked_proof', { ...taskJournal(reviewed), data: { ...issue } })
