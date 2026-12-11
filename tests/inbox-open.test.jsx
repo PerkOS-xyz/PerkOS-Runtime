@@ -39,8 +39,13 @@ const task = (projectId, name) => ({
   id: 'review', projectId, name, code: 'T-1', status: 'Review', priority: 'Medium',
   prompt: name + ' instructions', result: name + ' result', createdAt: 1, updatedAt: 2,
 })
-const localTask = { ...task(local.id, 'Local review'), ownerName: 'Workstation', priority: 'High' }
-const remoteTask = task(remote.id, 'Remote review')
+const localTask = {
+  ...task(local.id, 'Local review'), ownerName: 'Workstation', priority: 'High',
+  statusAt: 1, updatedAt: 11, agentName: 'Local editor',
+}
+const remoteTask = {
+  ...task(remote.id, 'Remote review'), statusAt: 2, updatedAt: 12, ownerNode: peer.id, agentId: bot.id,
+}
 const snapshot = (projectId, tasks) => ({ type: 'tasks', projectId, version: 1, revision: 1, tasks })
 const approval = (chatId, reason) => ({
   chatId, turnId: 'turn', botId: bot.id, tools: [],
@@ -68,7 +73,7 @@ beforeEach(async () => {
       self: async () => ({ id: 'here', name: 'Workstation' }),
       list: async () => [other, peer],
       call: call = vi.fn(async (nodeId, method, args) => {
-        if (method === 'bots.list') return [bot]
+        if (method === 'bots.list') return [{ ...bot, name: nodeId === peer.id ? 'Studio agent' : 'Laptop agent' }]
         if (method === 'projects.list') return [remote]
         if (method === 'projects.overview') {
           if (nodeId === peer.id) markPeerOverviewRead()
@@ -147,7 +152,8 @@ it('explains a decision on Home and opens its exact task across businesses', asy
   await click(host.querySelector('.rail-tab[title^="Home ("]'))
   const preview = [...host.querySelectorAll('.home-decisions li')].find(item => item.textContent.includes('Local review'))
   expect(preview.textContent).toContain('Ready for your review')
-  expect(preview.textContent).toContain('Workstation · High priority')
+  expect(preview.textContent).toContain('Assigned to Local editor · Workstation · High priority')
+  expect(preview.querySelector('time')?.dateTime).toBe(new Date(localTask.statusAt).toISOString())
   await click(button('Open task', preview))
   expect(setActive).toHaveBeenCalledExactlyOnceWith('south')
   expect(host.querySelector('[role="dialog"]')?.dataset.task).toBe(localTask.id)
@@ -156,11 +162,24 @@ it('explains a decision on Home and opens its exact task across businesses', asy
 it('opens the exact linked task directly from Home', async () => {
   await click(host.querySelector('.rail-tab[title^="Home ("]'))
   const preview = [...host.querySelectorAll('.home-decisions li')].find(item => item.textContent.includes('Remote review'))
+  expect(preview.textContent).toContain('Assigned to Studio agent · Studio')
+  expect(preview.querySelector('time')?.dateTime).toBe(new Date(remoteTask.statusAt).toISOString())
+  const unassigned = [...host.querySelectorAll('.home-decisions li')].find(item => item.textContent.includes('Unrelated task'))
+  expect(unassigned?.textContent).toContain('Studio')
+  expect(unassigned?.textContent).not.toContain('Assigned to')
   await click(button('Open task', preview))
   expect(host.querySelector('h1')?.textContent).toBe('Task details')
   expect(host.textContent).toContain(remoteTask.prompt)
   expect(host.textContent).not.toContain('Unrelated task instructions')
   expect(setActive).not.toHaveBeenCalled()
+})
+
+it('shows the requester of a tool permission from its source computer', async () => {
+  await click(host.querySelector('.rail-tab[title^="Home ("]'))
+  const preview = [...host.querySelectorAll('.home-decisions li')].find(item =>
+    item.textContent.includes('Review permission') && item.textContent.includes('Laptop'))
+  expect(preview?.textContent).toContain('Requested by Laptop agent · Laptop')
+  expect(preview.querySelector('time')?.dateTime).toBe(new Date(3).toISOString())
 })
 
 it('opens the selected task once across businesses and keeps the board request consumed on return', async () => {
