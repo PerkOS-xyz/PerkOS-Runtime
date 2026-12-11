@@ -1846,6 +1846,7 @@ function Stage({ bot, updateNotice, runtime, history, notice, onEdit, onCleared,
 
       <Conversation
         speaker={bot}
+        knowledgeChatId={onDevice ? undefined : bot.id}
         liveTalk={!onDevice}
         above={!onDevice && runtime?.builtin?.vision === 'ready'
           ? <>{updateNotice}<InspectLocalImage key={bot.id} botId={bot.id} canPreview={working} onFix={working && live === undefined ? send : undefined} /></>

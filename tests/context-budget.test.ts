@@ -219,6 +219,93 @@ it('reads a legacy Knowledge receipt, keeps it through the next run and bounds t
   expect(readKnowledgeReceipts(dataDir, forRun(10)).map(receipt => receipt.attempt)).toEqual([3, 4, 5, 6, 7, 8, 9, 10])
 })
 
+it('keeps sources with the answer in its own chat and applies current project and privacy scopes', async () => {
+  const { ctx, bot, project, runtime, dataDir } = await machine()
+  runtime.contextWindow = () => undefined
+  await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+  const another = ctx.projects.create({ orgId: project.orgId, name: 'Another' })
+  const firstScope = `project:${project.id}`
+  const own = ctx.knowledge.write(firstScope, { title: 'First project manual', body: 'Quasar rollback from snapshot one.' })
+  ctx.knowledge.write(`project:${another.id}`, { title: 'Second project manual', body: 'Quasar rollback from snapshot two.' })
+  const shared = ctx.knowledge.write('global', { title: 'Shared manual', body: 'Quasar rollback from a shared backup.' })
+  const privateNote = ctx.knowledge.write(firstScope, { title: 'Restricted manual', body: 'Quasar rollback for the private branch.' })
+  ctx.knowledge.setPrivacy({ kind: 'note', id: privateNote.id }, 'private')
+  const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+  const local = createApi(ctx, { ...host, local: true })
+  const paired = createApi(ctx, { ...host, local: false, scope: 'view' })
+  cleanup.push(async () => { local.dispose(); paired.dispose() })
+  const read = (chatId: string, id: string) => local.handlers['chats.knowledgeEvidence']!(chatId, [id])
+  const sendProject = async (projectId: string) => {
+    const { turnId } = ctx.projectChat.send(projectId, 'Explain Quasar rollback.', bot.id)
+    const chatId = projectChatId(projectId, bot.id)
+    await expect.poll(() => ctx.chats.history(chatId).at(-1)?.id).toBe(turnId)
+    return { chatId, turnId }
+  }
+  const first = await sendProject(project.id)
+  const second = await sendProject(another.id)
+  const { turnId: ownTurn } = ctx.chats.send(bot.id, 'Explain Quasar rollback.')
+  await expect.poll(() => ctx.chats.history(bot.id).at(-1)?.id).toBe(ownTurn)
+  expect(read(first.chatId, first.turnId)).toEqual({ [first.turnId]: expect.arrayContaining([
+    { title: 'First project manual', kind: 'match', state: 'available' },
+    { title: 'Shared manual', kind: 'match', state: 'available' },
+  ]) })
+  expect(JSON.stringify(read(first.chatId, first.turnId))).not.toMatch(/Second project manual|Restricted manual/)
+  expect(JSON.stringify(read(second.chatId, second.turnId))).toContain('Second project manual')
+  expect(JSON.stringify(read(second.chatId, second.turnId))).not.toContain('First project manual')
+  expect(read(second.chatId, first.turnId)).toEqual({})
+  expect(read(bot.id, ownTurn)).toEqual({ [ownTurn]: [{ title: 'Shared manual', kind: 'match', state: 'available' }] })
+  expect(ctx.chats.history(first.chatId).at(-1)).not.toHaveProperty('knowledgeReceipt')
+  expect(() => paired.handlers['chats.knowledgeEvidence']!(first.chatId, [first.turnId])).toThrow()
+  ctx.knowledge.setPrivacy({ kind: 'note', id: own.id }, 'private')
+  const redacted = read(first.chatId, first.turnId)
+  expect(redacted).toMatchObject({ [first.turnId]: expect.arrayContaining([{ kind: 'match', state: 'restricted' }]) })
+  expect(JSON.stringify(redacted)).not.toContain(own.title)
+  ctx.knowledge.remove('global', shared.id)
+  expect(read(bot.id, ownTurn)).toEqual({ [ownTurn]: [{ kind: 'match', state: 'unavailable' }] })
+  ctx.projectChat.clear(project.id, bot.id)
+  expect(read(first.chatId, first.turnId)).toEqual({})
+  expect(read(second.chatId, second.turnId)).not.toEqual({})
+})
+
+it('excludes incomplete sources and clears a receipt when a chat is reset mid-reply', async () => {
+  const { ctx, bot, runtime, dataDir, requests } = await machine()
+  runtime.contextWindow = () => 850
+  await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })
+  ctx.knowledge.write('global', { title: 'Full reply manual', body: 'Use the Quasar seal.' })
+  ctx.knowledge.write('global', { title: 'Long manual', body: 'A longer secondary explanation. '.repeat(100) + 'Unsent manual footer.' })
+  const { turnId } = ctx.chats.send(bot.id, 'Explain the full reply manual and the long manual.')
+  await expect.poll(() => ctx.chats.history(bot.id).at(-1)?.id).toBe(turnId)
+  expect(requests[0]?.bot.instructions).toContain('Full reply manual')
+  expect(requests[0]?.bot.instructions).not.toContain('Unsent manual footer.')
+  expect(ctx.chats.knowledgeEvidence(bot.id, [turnId])).toEqual({ [turnId]: [
+    { kind: 'match', title: 'Full reply manual', state: 'available' },
+  ] })
+
+  runtime.chat = async function* (request) {
+    requests.push(request)
+    yield { type: 'status', text: 'Preparing answer' }
+  }
+  const { turnId: empty } = ctx.chats.send(bot.id, 'Explain the full reply manual.')
+  await expect.poll(() => requests.length).toBe(2)
+  expect(ctx.chats.knowledgeEvidence(bot.id, [empty])).toEqual({})
+
+  let resume = () => {}
+  const waiting = new Promise<void>(resolve => { resume = resolve })
+  runtime.chat = async function* (request) {
+    requests.push(request)
+    yield { type: 'text', delta: 'Started.' }
+    await waiting
+  }
+  const { turnId: running } = ctx.chats.send(bot.id, 'Explain the full reply manual.')
+  try {
+    await expect.poll(() => requests.length).toBe(3)
+    ctx.chats.clear(bot.id)
+  } finally { resume() }
+  await expect.poll(() => ctx.chats.answeringIn(id => id === bot.id)).toBe(false)
+  expect(ctx.chats.history(bot.id)).toEqual([])
+  expect(ctx.chats.knowledgeEvidence(bot.id, [turnId, running])).toEqual({})
+})
+
 it('uses fitted span positions instead of guessing sources from headings in Markdown', async () => {
   const { ctx, dataDir } = await machine()
   await ctx.plugin(Knowledge, { dir: join(dataDir, 'knowledge') })

@@ -101,7 +101,7 @@ it('preserves the protected call lists', () => {
     'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow',
     'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview',
     'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit',
-    'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
+    'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'chats.knowledgeEvidence', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
     'desks.importFile', 'desks.updateFromFile', 'projects.previewDeskExport', 'projects.saveDeskExport',
     'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes',
     'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file',

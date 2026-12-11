@@ -35,8 +35,8 @@ import { explicitLabel, holdsBackSync, isPrivateProject, mergeKnowledgePrivacy, 
 import { discardOpenKnowledgeHistory } from './knowledge-sync'
 import type { KnowledgeSanitizer } from './knowledge-sanitize'
 import { excerptOf, fileTitle, formatNote, parseNote, withNoteId } from './knowledge/note'
-import { readKnowledgeReceipts, readReviewerReceipts, recordSource, sourceRevision, writeKnowledgeReceipt, writeReviewerReceipt, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
-import type { KnowledgeEvidence } from '../../shared/knowledge-evidence'
+import { isKnowledgeSource, readKnowledgeReceipts, readReviewerReceipts, recordSource, sourceRevision, writeKnowledgeReceipt, writeReviewerReceipt, type KnowledgeSource, type KnowledgeSourceSpan } from './knowledge/receipts'
+import type { KnowledgeEvidence, KnowledgeEvidenceSource } from '../../shared/knowledge-evidence'
 import type { SyncChange, SyncContent, SyncEntry } from './knowledge/sync'
 import { readJson, writeJson } from './store'
 
@@ -1915,30 +1915,38 @@ export class Knowledge extends Service {
     const reviews = readReviewerReceipts(this.dataDir, task).reverse().filter(receipt => receipt.nodeId === task.ownerNode)
     if (receipts.length === 0 && reviews.length === 0) return
     const scopes = new Map<string, KnowledgeNote[]>()
-    const reveal = (routeClass: RouteClass | undefined, sources: KnowledgeSource[]) => {
-      // Re-evaluate the policy for the route that actually received each source.
-      const policy = this.privacyFilter(routeClass, project.folder ?? '.')
-      return sources.map(({ scopeId, id, kind, revision }): KnowledgeEvidence['sources'][number] => {
-        const ref = { scopeId, id }
-        if ((scopeId !== GLOBAL_SCOPE && scopeId !== `project:${projectId}`) || !policy(ref) || policy.labelFor(ref) !== 'open') {
-          return { kind, state: 'restricted' }
-        }
-        let notes = scopes.get(scopeId)
-        if (notes === undefined) {
-          notes = this.all(scopeId)
-          scopes.set(scopeId, notes)
-        }
-        const note = notes.find(each => each.id === id)
-        if (!note || !this.safe(note)) return { kind, state: 'unavailable' }
-        return { kind, state: sourceRevision(note) === revision ? 'available' : 'changed', title: note.title }
-      })
-    }
+    const reveal = (routeClass: RouteClass | undefined, sources: KnowledgeSource[]) =>
+      this.sourceViews(sources, routeClass, project.folder ?? '.', projectId, true, scopes)
     const history = receipts.map(({ runId, attempt, routeClass, sources }) => ({ runId, attempt, sources: reveal(routeClass, sources) }))
     const current = history.find(receipt => receipt.runId === currentRunId)
     const previous = history.filter(receipt => receipt !== current)
     const reviewer = reviews.map(({ reviewId, runId, attempt, round, part, routeClass, sources }) =>
       ({ reviewId, deliveryId: runId, attempt, round, part, sources: reveal(routeClass, sources) }))
     return { attempt: runNumber, sources: current?.sources ?? [], ...(previous.length ? { previous } : {}), ...(reviewer.length ? { reviewer } : {}) }
+  }
+
+  chatSources(receipt: { route?: RouteClass; projectId?: string; projectOnly?: boolean; folder?: true; sources: KnowledgeSource[] }, scopes: Map<string, KnowledgeNote[]>): KnowledgeEvidenceSource[] {
+    const { route, projectId, projectOnly, folder, sources } = receipt
+    if (!Array.isArray(sources) || (projectId !== undefined && !this.ctx.projects.project(projectId))) return []
+    return this.sourceViews(sources.filter(isKnowledgeSource), route, folder ? '.' : undefined, projectId, projectOnly !== true, scopes)
+  }
+
+  private sourceViews(sources: KnowledgeSource[], route: RouteClass | undefined, folder: string | undefined,
+    projectId: string | undefined, global: boolean, scopes = new Map<string, KnowledgeNote[]>()): KnowledgeEvidenceSource[] {
+    const policy = this.privacyFilter(route, folder)
+    return sources.map(({ scopeId, id, kind, revision }) => {
+      const ref = { scopeId, id }
+      const inScope = (global && scopeId === GLOBAL_SCOPE) || (projectId !== undefined && scopeId === `project:${projectId}`)
+      if (!inScope || !policy(ref) || policy.labelFor(ref) !== 'open') return { kind, state: 'restricted' }
+      let notes = scopes.get(scopeId)
+      if (notes === undefined) {
+        notes = this.all(scopeId)
+        scopes.set(scopeId, notes)
+      }
+      const note = notes.find(each => each.id === id)
+      if (!note || !this.safe(note)) return { kind, state: 'unavailable' }
+      return { kind, state: sourceRevision(note) === revision ? 'available' : 'changed', title: note.title }
+    })
   }
 
   /** The existing short list, excluding matched notes already supplied with text. */

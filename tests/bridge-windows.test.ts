@@ -299,6 +299,19 @@ it('limits Desk profile commands to registered desktop main frames', async () =>
   }
 })
 
+it('reads chat sources only from a registered desktop main frame', async () => {
+  const { ctx, second } = setup(true)
+  const knowledgeEvidence = vi.fn(() => ({}))
+  Object.assign(ctx, { chats: { knowledgeEvidence } })
+  const read = handlers.get('perkos:chats.knowledgeEvidence')!
+  const args = ['chat', ['reply']]
+  await expect(read(makeWindow().event, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(read({ ...second.event, senderFrame: {} }, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  expect(knowledgeEvidence).not.toHaveBeenCalled()
+  await expect(read(second.event, ...args)).resolves.toEqual({})
+  expect(knowledgeEvidence).toHaveBeenCalledExactlyOnceWith(...args)
+})
+
 it('limits Review comments through IPC to registered desktop main frames', async () => {
   const { second } = setup(true)
   const comment = handlers.get('perkos:tasks.commentOnReview')!
