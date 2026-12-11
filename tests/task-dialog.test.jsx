@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
+import { reviewCommentRevision } from '../src/shared/review-comments'
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { TaskDialog } from '../src/renderer/src/work/Dialogs'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { reviewDeliveryRevision } from '../src/shared/review'
+import { criterionEvidenceRevision } from '../src/shared/review-feedback'
 
 let root
 afterEach(() => { act(() => root?.unmount()); vi.unstubAllGlobals() })
@@ -39,23 +41,67 @@ it.each(['In progress', 'Done'])('saves a new task with a %s wait and starts onl
   const button = [...node.querySelectorAll('button')].find(each => each.textContent === label)
   expect(button).toBeDefined()
   await act(async () => button.click())
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({ name: 'After', status: 'Backlog', parents: ['parent'] }))
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ name: 'After', status: 'Backlog', parents: ['parent'] }), expect.any(String))
   expect(start).toHaveBeenCalledTimes(status === 'Done' ? 1 : 0)
 })
 
 
+it('declares the output files on a new plain-folder task', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const create = vi.fn(async fields => ({ ...fields, id: 'recorded' }))
+  window.perkos = { tasks: { create } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog plainFolder tasks={[]} projectId="project" crews={[]} onClose={() => {}} />))
+  await act(async () => {
+    const task = node.querySelector('#task-name')
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(task, 'Document the incident')
+    task.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const files = node.querySelector('#task-delivery-files')
+  const setFiles = value => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(files, value)
+    files.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const button = [...node.querySelectorAll('button')].find(each => each.textContent === 'Add task')
+  await setFiles('../outside.md')
+  expect(button.disabled).toBe(true)
+  expect(node.textContent).toContain('Enter paths relative to the project folder.')
+  await setFiles('cases/incident.md\ncases/escalation.md\ncases/incident.md')
+  expect(button.disabled).toBe(false)
+  await act(async () => button.form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+  expect(create).toHaveBeenCalledOnce()
+  expect(create.mock.calls[0]?.[0]).toMatchObject({
+    projectId: 'project', name: 'Document the incident', files: ['cases/incident.md', 'cases/escalation.md'],
+  })
+})
+
 const board = [4, 40, 41, 42, 45].map(n => ({ id: String(n), code: 'TASK-' + n, name: 'Title ' + n, projectId: 'project', status: 'Backlog' }))
-async function mount(task, tasks = board, crews = []) {
+async function mount(task, tasks = board, crews = [], taskApi = {}) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const create = vi.fn(async fields => ({ ...fields, id: 'new' }))
   const update = vi.fn(async (id, fields) => ({ id, ...fields }))
   const onClose = vi.fn()
-  window.perkos = { tasks: { create, update } }
+  window.perkos = { tasks: { create, update, ...taskApi } }
   const node = document.createElement('div')
   root = createRoot(node)
   await act(async () => root.render(<TaskDialog task={task} tasks={tasks} projectId="project" crews={crews} onClose={onClose} />))
   return { node, create, update, onClose }
 }
+
+it('reuses the request ID when a task creation response is lost', async () => {
+  const { node, create, onClose } = await mount()
+  create.mockRejectedValueOnce(new Error('Connection lost'))
+  await type(node, '#task-name', 'Retryable task')
+  await submit(node)
+  expect(node.textContent).toContain('Connection lost')
+  expect(onClose).not.toHaveBeenCalled()
+  await submit(node)
+  expect(create).toHaveBeenCalledTimes(2)
+  expect(create.mock.calls[0]).toEqual(create.mock.calls[1])
+  expect(create.mock.calls[1][1]).toMatch(/^[a-f0-9]{32}$/)
+  expect(onClose).toHaveBeenCalledOnce()
+})
 
 it('keeps the delivery selected when the send-back note opened', async () => {
   const first = { ...board[0], status: 'Review', result: 'First delivery', ownerNode: 'studio',
@@ -76,6 +122,211 @@ it('keeps the delivery selected when the send-back note opened', async () => {
   expect(window.perkos.tasks.sendBackReview).toHaveBeenCalledExactlyOnceWith(first.id, 'Fix the labels', reviewDeliveryRevision(first))
   expect(node.textContent).toContain('This delivery changed.')
   expect(onClose).not.toHaveBeenCalled()
+})
+
+it('offers and records a decision for a Desk handoff on this task attempt', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const task = { ...board[0], status: 'Review', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 } }
+  const from = { id: 'builder', name: 'Builder', agentId: 'source', agentName: 'Source agent', role: 'builder' }
+  const to = { id: 'second-builder', name: 'Second builder', agentId: 'target', agentName: 'Target agent', role: 'builder' }
+  const handoffs = []
+  const deskHandoffs = vi.fn(async () => ({ attempt: task.attempt, senders: [from], recipients: [to], handoffs: [...handoffs] }))
+  const offerDeskHandoff = vi.fn(async (projectId, taskId, draft) => handoffs.push({
+    ...draft, projectId, taskId, runNumber: 2, from, to, state: 'pending', expiresAt: Date.now() + 3600_000,
+  }))
+  const decideDeskHandoff = vi.fn(async (_projectId, _taskId, _requestId, decision) => {
+    handoffs[0].state = decision
+    handoffs[0].followUp = { state: 'ready' }
+  })
+  const createDeskHandoffFollowUp = vi.fn(async () => {
+    handoffs[0].followUp = { state: 'created', taskId: 'follow-up', taskCode: 'TASK-77', recipientStatus: 'waiting' }
+    throw new Error('Lost response')
+  })
+  const update = vi.fn()
+  window.perkos = { tasks: { deskHandoffs, offerDeskHandoff, decideDeskHandoff, createDeskHandoffFollowUp, update } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  const handoff = node.querySelector('[aria-label="Desk handoffs"]')
+  const button = text => [...handoff.querySelectorAll('button')].find(each => each.textContent === text)
+  expect(handoff.textContent).toContain('Offer a handoff for attempt 2')
+  expect(button('Offer handoff').disabled).toBe(true)
+  const recipient = handoff.querySelectorAll('select')[1]
+  const [brief, acceptance] = handoff.querySelectorAll('textarea')
+  await act(async () => {
+    recipient.value = to.id
+    recipient.dispatchEvent(new Event('change', { bubbles: true }))
+    const type = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+    for (const [input, value] of [[brief, 'Check the booking findings'], [acceptance, 'Explain duplicate bookings']]) {
+      type.call(input, value)
+      input.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+  })
+  await act(async () => button('Offer handoff').click())
+  expect(offerDeskHandoff).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, expect.objectContaining({
+    fromSeat: from.id, toSeat: to.id, runId: task.attempt.runId, brief: 'Check the booking findings', acceptance: 'Explain duplicate bookings',
+  }))
+  const requestId = offerDeskHandoff.mock.calls[0][2].requestId
+  expect(handoff.textContent).toContain('Attempt 2 · Pending')
+  await act(async () => button('Accept').click())
+  expect(decideDeskHandoff).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, requestId, 'accepted')
+  expect(handoff.textContent).toContain('Attempt 2 · Accepted')
+  await act(async () => button('Create follow-up in Backlog').click())
+  expect(createDeskHandoffFollowUp).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, requestId)
+  expect(handoff.textContent).toContain('Follow-up task TASK-77')
+  expect(handoff.textContent).not.toContain('Lost response')
+  expect(button('Create follow-up in Backlog')).toBeUndefined()
+  expect(handoff.textContent).toContain('Waiting for Target agent to respond.')
+  handoffs[0].followUp.recipientStatus = undefined
+  handoffs[0].recipientReceipt = { decision: 'acknowledged', at: Date.now() }
+  await act(async () => button('Refresh handoffs').click())
+  expect(handoff.textContent).toContain('Target agent acknowledged this handoff')
+  expect(update).not.toHaveBeenCalled()
+
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(brief, 'Draft for this attempt')
+    brief.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const next = { ...task, attempt: { runId: 'new-run', runNumber: 3 } }
+  deskHandoffs.mockResolvedValue({ attempt: next.attempt, senders: [from], recipients: [to], handoffs })
+  await act(async () => root.render(<TaskDialog task={next} tasks={[next]} projectId={next.projectId} crews={[]} onClose={() => {}} />))
+  const nextHandoff = node.querySelector('[aria-label="Desk handoffs"]')
+  expect(nextHandoff.textContent).toContain('Offer a handoff for attempt 3')
+  expect(nextHandoff.querySelector('textarea').value).toBe('')
+})
+
+it('asks the internal Desk recipient in chat from its held follow-up', async () => {
+  const task = { ...board[0], status: 'Review', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 } }
+  const handoff = { requestId: 'request', runNumber: 2, state: 'accepted', expiresAt: Date.now() + 120_000,
+    from: { name: 'Builder' }, to: { name: 'Second builder', agentName: 'Target agent' },
+    followUp: { state: 'created', taskId: 'follow-up', taskCode: 'TASK-77', recipientStatus: 'waiting', canAskRecipient: true } }
+  const deskHandoffs = vi.fn(async () => ({ handoffs: [handoff], senders: [], recipients: [] }))
+  const askDeskHandoffRecipient = vi.fn(async () => {
+    handoff.recipientReceipt = { decision: 'declined', at: Date.now() }
+    handoff.followUp.recipientStatus = undefined
+  })
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { tasks: { deskHandoffs, askDeskHandoffRecipient } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  const button = [...node.querySelectorAll('button')].find(each => each.textContent === 'Ask recipient in chat')
+  await act(async () => button.click())
+  expect(askDeskHandoffRecipient).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, 'request')
+  expect(node.textContent).toContain('Target agent declined this handoff')
+})
+
+it('verifies only the explicitly selected linked Desk seat in the current attempt', async () => {
+  const task = { ...board[0], status: 'Review', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 } }
+  const destination = { id: 'builder', name: 'Builder', role: 'builder', nodeId: 'there', nodeName: 'Linked computer',
+    agentId: 'agent', agentName: 'Writer' }
+  const deskHandoffs = vi.fn(async () => ({ attempt: task.attempt, handoffs: [], senders: [], recipients: [], linkedRecipients: [destination] }))
+  const previewLinkedDeskHandoff = vi.fn(async () => ({ runId: task.attempt.runId, destination, key: 'preview', offerId: 'held' }))
+  const sendLinkedDeskOffer = vi.fn(async () => ({ id: 'held', receivedAt: 0, expiresAt: 1000 }))
+  const getLinkedDeskOfferResult = vi.fn().mockResolvedValueOnce({ id: 'held', status: 'pending' })
+    .mockResolvedValueOnce({ id: 'held', status: 'decided', receipt: { decision: 'declined' } })
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { tasks: { deskHandoffs, previewLinkedDeskHandoff, sendLinkedDeskOffer, getLinkedDeskOfferResult } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  const handoff = node.querySelector('[aria-label="Desk handoffs"]')
+  const check = [...handoff.querySelectorAll('button')].find(each => each.textContent === 'Check linked seat')
+  expect(check.disabled).toBe(true)
+  const choice = handoff.querySelector('select')
+  await act(async () => {
+    choice.value = choice.options[1].value
+    choice.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await act(async () => check.click())
+  expect(previewLinkedDeskHandoff).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, task.attempt.runId,
+    destination.nodeId, destination.id, destination.agentId)
+  expect(handoff.textContent).toContain('Seat and permissions verified on Linked computer for this attempt.')
+  expect(sendLinkedDeskOffer).not.toHaveBeenCalled()
+  const send = [...handoff.querySelectorAll('button')].find(each => each.textContent === 'Send held proposal')
+  expect(send.disabled).toBe(true)
+  const [brief, criteria] = handoff.querySelectorAll('textarea')
+  await act(async () => {
+    const write = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
+    for (const [element, value] of [[brief, 'Check the reservation.'], [criteria, 'Name the duplicate.']]) {
+      write.call(element, value)
+      element.dispatchEvent(new Event('input', { bubbles: true }))
+    }
+  })
+  expect(send.disabled).toBe(false)
+  await act(async () => send.click())
+  expect(sendLinkedDeskOffer).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, task.attempt.runId,
+    destination.nodeId, destination.id, destination.agentId, 'preview', { brief: 'Check the reservation.', acceptance: 'Name the duplicate.' })
+  expect(handoff.textContent).toContain('Held proposal received.')
+  expect(getLinkedDeskOfferResult).not.toHaveBeenCalled()
+  const result = [...handoff.querySelectorAll('button')].find(button => button.textContent === 'Check linked decision')
+  await act(async () => result.click())
+  expect(getLinkedDeskOfferResult).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, task.attempt.runId,
+    destination.nodeId, destination.id, destination.agentId, 'preview', 'held')
+  expect(handoff.textContent).toContain('Waiting for the recipient’s decision.')
+  await act(async () => result.click())
+  expect(handoff.textContent).toContain('Recipient declined the proposal.')
+  const reattempted = { ...task, attempt: { runId: 'later', runNumber: 3 } }
+  deskHandoffs.mockResolvedValue({ attempt: reattempted.attempt, handoffs: [], senders: [], recipients: [], linkedRecipients: [destination] })
+  await act(async () => root.render(<TaskDialog task={reattempted} tasks={[reattempted]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  expect(node.textContent).not.toContain('Seat and permissions verified')
+})
+
+it('shows the last verified decision on a reopened sent proposal without querying the recipient', async () => {
+  const task = { ...board[0], status: 'Review', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 } }
+  const receipt = { id: 'held', runId: task.attempt.runId, seatId: 'escalate', decision: 'accepted', decidedAt: 1_700_000_000_000 }
+  const deskHandoffs = vi.fn(async () => ({ handoffs: [], senders: [], recipients: [], sentLinkedDecisions: [receipt], attempt: task.attempt }))
+  const getLinkedDeskOfferResult = vi.fn()
+  let onNodeEvent
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { tasks: { deskHandoffs, getLinkedDeskOfferResult }, onEvent: listener => {
+    onNodeEvent = listener
+    return () => {}
+  } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  const render = item => act(async () => root.render(<TaskDialog task={item} tasks={[item]} projectId={item.projectId} crews={[]} onClose={() => {}} />))
+  await render(task)
+  expect(node.textContent).toContain('Recipient accepted the linked proposal for escalate. Last verified decision')
+  expect(getLinkedDeskOfferResult).not.toHaveBeenCalled()
+  let resolveRefresh
+  deskHandoffs.mockImplementationOnce(() => new Promise(resolve => { resolveRefresh = resolve }))
+  await act(async () => onNodeEvent({ type: 'nodes', nodes: [] }))
+  expect(node.textContent).not.toContain('Recipient accepted the linked proposal')
+  expect(deskHandoffs).toHaveBeenCalledTimes(2)
+  expect(getLinkedDeskOfferResult).not.toHaveBeenCalled()
+  await act(async () => resolveRefresh({ handoffs: [], senders: [], recipients: [], attempt: task.attempt }))
+  expect(node.textContent).not.toContain('Recipient accepted the linked proposal')
+  const replaced = { ...task, attempt: { runId: 'new-run', runNumber: 3 } }
+  deskHandoffs.mockResolvedValue({ handoffs: [], senders: [], recipients: [], attempt: replaced.attempt })
+  await render(replaced)
+  expect(node.textContent).not.toContain('Recipient accepted the linked proposal')
+})
+
+it.each(['accepted', 'declined', 'prepared'])('records %s on a linked proposal without leaving its text visible', async action => {
+  const prepare = action === 'prepared'
+  const decision = prepare ? 'accepted' : action
+  const task = { ...board[0], status: 'Review', ownerNode: 'linked', attempt: { runId: 'reservation-run', runNumber: 1 } }
+  const held = { id: 'held-id', seatId: 'bookings', expiresAt: Date.now() + 60_000, brief: 'Synthetic booking', acceptance: 'Find the duplicate.' }
+  const receipt = { id: held.id, runId: task.attempt.runId, seatId: held.seatId, decision, decidedAt: Date.now(),
+    ...(prepare && { followUp: { taskId: 'local-follow-up', taskCode: 'TASK-2' } }) }
+  const deskHandoffs = vi.fn(async () => ({ handoffs: [], senders: [], recipients: [], linkedOffers: [held] }))
+  const settle = vi.fn(async () => {
+    deskHandoffs.mockResolvedValue({ handoffs: [], senders: [], recipients: [], linkedDecisions: [receipt] })
+    return receipt
+  })
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { tasks: { deskHandoffs, [prepare ? 'prepareLinkedDeskFollowUp' : 'decideLinkedDeskOffer']: settle } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  const label = prepare ? 'Accept and prepare' : decision === 'accepted' ? 'Accept proposal' : 'Decline proposal'
+  expect(node.textContent).toContain(held.brief)
+  await act(async () => [...node.querySelectorAll('button')].find(button => button.textContent === label).click())
+  expect(settle).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, held.id, ...(prepare ? [] : [decision]))
+  expect(node.textContent).not.toContain(held.brief)
+  if (prepare) expect(node.textContent).toContain('Follow-up TASK-2 prepared in Backlog')
+  expect(node.textContent).toContain((decision === 'accepted' ? 'Accepted' : 'Declined') + ' linked proposal')
 })
 
 const mergePr = 'https://github.com/a/b/pull/1005'
@@ -284,7 +535,7 @@ it.each([
   await type(node, '#task-parents', text)
   expect(node.querySelectorAll('.parent-chip')).toHaveLength(0)
   await submit(node)
-  expect(create).toHaveBeenCalledWith(expect.objectContaining({ parents: ids }))
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ parents: ids }), expect.any(String))
 })
 it('typing TASK-41 creates no partial chips; Enter resolves only the complete number', async () => {
   const { node, create } = await mount()
@@ -378,6 +629,132 @@ it('shows the declared file metadata under its hand-in attempt', async () => {
   expect(earlier.querySelector('code').textContent).toBe(previous)
 })
 
+it('opens a saved file from the selected attempt while older hash-only records stay visible', async () => {
+  const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:delivery')
+  const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  const folderDeliveryFile = vi.fn(async () => btoa('Exact hand-in'))
+  const { node } = await mount({ ...reviewTask, folderDeliveries: [
+    { runId: 'old', attempt: 1, omitted: 0, files: [{ path: 'report.md', size: 14, sha256: '1'.repeat(64) }] },
+    { runId: 'saved', attempt: 2, omitted: 0, copiedOn: 'studio', files: [{ path: 'report.md', size: 13, sha256: '2'.repeat(64), stored: true }] },
+  ] })
+  window.perkos.tasks.folderDeliveryFile = folderDeliveryFile
+  try {
+    const [latest, earlier] = node.querySelectorAll('details.delivery-files')
+    expect(earlier.querySelector('button')).toBeNull()
+    await act(async () => latest.querySelector('button').click())
+    expect(folderDeliveryFile).toHaveBeenCalledExactlyOnceWith(reviewTask.id, 'saved', 'report.md')
+    expect(latest.querySelector('pre').textContent).toBe('Exact hand-in')
+    expect(latest.querySelector('a').download).toBe('report.md')
+    await act(async () => latest.querySelector('button').click())
+    expect(revokeUrl).toHaveBeenCalledWith('blob:delivery')
+  } finally {
+    createUrl.mockRestore()
+    revokeUrl.mockRestore()
+  }
+})
+
+it('binds a send-back to the selected criterion from the displayed delivery', async () => {
+  const current = { ...reviewTask, acceptance: 'Show the menu\n\nInclude tax', attempt: { runId: 'saved', runNumber: 2 } }
+  const { node } = await mount(current)
+  window.perkos.tasks.sendBackReviewAnchor = vi.fn(async () => {})
+  const button = text => [...node.querySelectorAll('button')].find(each => each.textContent === text)
+  await act(async () => button('Send back').click())
+  const choice = node.querySelector('.review-note select')
+  const note = node.querySelector('#review-note')
+  await act(async () => {
+    choice.value = '3'
+    choice.dispatchEvent(new Event('change', { bubbles: true }))
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'Please fix this.')
+    note.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => button('Send back to the agent').click())
+  expect(window.perkos.tasks.sendBackReviewAnchor).toHaveBeenCalledExactlyOnceWith(current.id, 'Please fix this.', reviewDeliveryRevision(current),
+    { kind: 'criterion', line: 3, text: 'Include tax' })
+})
+
+it('saves an anchored review comment without sending the work back or closing the view', async () => {
+  const task = { ...reviewTask, acceptance: 'Include tax', attempt: { runId: 'current', runNumber: 2 } }
+  const { node, onClose } = await mount(task)
+  window.perkos.tasks.commentOnReview = vi.fn(async () => ({ status: 'recorded', noteId: 'receipt', at: 100 }))
+  window.perkos.tasks.sendBackReview = vi.fn()
+  const button = text => [...node.querySelectorAll('button')].find(each => each.textContent === text)
+  await act(async () => button('Add review comment').click())
+  const note = node.querySelector('#review-note')
+  const choice = node.querySelector('.review-note select')
+  await act(async () => {
+    choice.value = '1'
+    choice.dispatchEvent(new Event('change', { bubbles: true }))
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'The total is legible.')
+    note.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => button('Save comment').click())
+  expect(window.perkos.tasks.commentOnReview).toHaveBeenCalledExactlyOnceWith(task.id, 'The total is legible.',
+    reviewCommentRevision(task), { kind: 'criterion', line: 1, text: 'Include tax' })
+  expect(node.querySelector('[aria-label="Review comments"]').textContent).toContain('Review comment saved.')
+  expect(window.perkos.tasks.sendBackReview).not.toHaveBeenCalled()
+  expect(onClose).not.toHaveBeenCalled()
+})
+
+it('targets a saved file only from its current attempt', async () => {
+  const createUrl = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:delivery')
+  const revokeUrl = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+  const current = { ...reviewTask, attempt: { runId: 'current', runNumber: 2 }, folderDeliveries: [
+    { runId: 'earlier', attempt: 1, copiedOn: 'studio', omitted: 0, files: [{ path: 'report.md', size: 3, sha256: '1'.repeat(64), stored: true }] },
+    { runId: 'current', attempt: 2, copiedOn: 'studio', omitted: 0, files: [{ path: 'report.md', size: 3, sha256: '2'.repeat(64), stored: true }] },
+  ] }
+  const { node } = await mount(current)
+  window.perkos.tasks.folderDeliveryFile = vi.fn(async () => btoa('123'))
+  window.perkos.tasks.sendBackReviewAnchor = vi.fn(async () => {})
+  const button = (scope, text) => [...scope.querySelectorAll('button')].find(each => each.textContent === text)
+  try {
+    const [latest, earlier] = node.querySelectorAll('details.delivery-files')
+    await act(async () => button(earlier, 'Open saved copy of report.md').click())
+    expect(button(earlier, 'Request changes to report.md')).toBeUndefined()
+    await act(async () => button(latest, 'Open saved copy of report.md').click())
+    await act(async () => button(latest, 'Request changes to report.md').click())
+    expect(node.querySelector('.review-note').textContent).toContain('Attempt 2 · report.md')
+    const note = node.querySelector('#review-note')
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'Fix this file.')
+      note.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => button(node, 'Send back to the agent').click())
+    expect(window.perkos.tasks.sendBackReviewAnchor).toHaveBeenCalledExactlyOnceWith(current.id, 'Fix this file.', reviewDeliveryRevision(current),
+      { kind: 'file', runId: 'current', attempt: 2, path: 'report.md', sha256: '2'.repeat(64) })
+  } finally {
+    createUrl.mockRestore()
+    revokeUrl.mockRestore()
+  }
+})
+
+it('links a criterion to the selected saved file and preserves links from earlier deliveries', async () => {
+  const file = { path: 'report.md', size: 12, sha256: '1'.repeat(64), stored: true }
+  const delivery = { runId: 'current', attempt: 2, copiedOn: 'studio', files: [file], omitted: 0 }
+  const earlier = { ...delivery, runId: 'earlier', attempt: 1 }
+  const task = { ...reviewTask, acceptance: 'Include tax', ownerNode: 'studio', attempt: { runId: 'current', runNumber: 2 },
+    folderDeliveries: [earlier, delivery], folderCriterionEvidence: [{ runId: 'earlier', links: [
+      { line: 1, criterion: 'Earlier criterion', criterionHash: '2'.repeat(64), path: file.path, sha256: file.sha256 },
+    ] }] }
+  const { node } = await mount(task)
+  window.perkos.tasks.linkFolderCriterionEvidence = vi.fn(async () => task)
+  const [newest, previous] = node.querySelectorAll('details.delivery-files')
+  expect(previous.querySelector('[aria-label="Acceptance evidence"]').textContent).toContain('Earlier criterion · report.md')
+  expect(previous.querySelector('select')).toBeNull()
+  const [criterion, savedFile] = newest.querySelectorAll('select')
+  await act(async () => {
+    criterion.value = '1'
+    criterion.dispatchEvent(new Event('change', { bubbles: true }))
+    savedFile.value = file.path
+    savedFile.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  const link = [...newest.querySelectorAll('button')].find(button => button.textContent === 'Link evidence')
+  await act(async () => link.click())
+  expect(window.perkos.tasks.linkFolderCriterionEvidence).toHaveBeenCalledExactlyOnceWith(task.id, criterionEvidenceRevision(task),
+    { kind: 'criterion', line: 1, text: 'Include tax' },
+    { kind: 'file', runId: 'current', attempt: 2, path: file.path, sha256: file.sha256 })
+  expect(newest.textContent).toContain('Evidence linked.')
+})
+
 it('asks for another review when the attached attempt has ended', async () => {
   const { node } = await mount({ ...reviewTask, reviewAttempt: attempt.id, reviews: [attempt] })
   const reviewAgain = vi.fn(async () => {})
@@ -455,6 +832,71 @@ it('lists resolved conflict files first in the task changes', async () => {
 })
 
 
+it('requests changes from the selected row of the displayed Git review', async () => {
+  const { node } = await mount(reviewTask)
+  const revision = reviewDeliveryRevision(reviewTask)
+  const patch = '1'.repeat(64)
+  const file = { path: 'menu.txt', state: 'changed', diff: 'diff --git a/menu.txt b/menu.txt\n@@ -1 +1 @@\n-Tea\n+Coffee\n' }
+  window.perkos.tasks.diff = vi.fn(async () => ({
+    computer: { name: 'Owner' }, readAt: 0, files: [file],
+    versions: [
+      { name: 'Current review', reviewPatch: { id: patch, revision }, files: [file] },
+      { name: 'Now in the folder', files: [file] },
+    ],
+  }))
+  const send = vi.fn(async () => {})
+  window.perkos.tasks.sendBackReviewAnchor = send
+  const button = text => [...node.querySelectorAll('button')].find(each => each.textContent === text)
+  await act(async () => button('Show the changes').click())
+  const changeRow = (input, value) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }
+  const row = node.querySelector('.task-changes input[type="number"]')
+  await act(async () => changeRow(row, '2'))
+  expect(button('Request changes on this line').disabled).toBe(true)
+  await act(async () => changeRow(row, '4'))
+  await act(async () => button('Request changes on this line').click())
+  expect(node.querySelector('.review-note').textContent).toContain('menu.txt · Diff line 4')
+  const note = node.querySelector('#review-note')
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(note, 'Use tea.')
+    note.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await act(async () => button('Send back to the agent').click())
+  expect(send).toHaveBeenCalledExactlyOnceWith(reviewTask.id, 'Use tea.', revision, { kind: 'git-line', path: 'menu.txt', row: 4, patch })
+  const version = node.querySelector('.task-changes select')
+  await act(async () => {
+    version.value = '1'
+    version.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(button('Request changes on this line')).toBeUndefined()
+})
+
+it('links a run check to a criterion and keeps earlier evidence visible in Review', async () => {
+  const receipt = '12345678-1234-1234-1234-123456789012'
+  const task = { ...reviewTask, acceptance: 'Show totals', attempt: { runId: 'new', runNumber: 2 },
+    proof: [{ label: 'Build', status: 'passed', command: 'npm run build', at: 100, executionReceipt: receipt }],
+    reviewCriterionEvidence: [{ runId: 'old', attempt: 1, revision: 'old-revision',
+      links: [{ line: 1, criterion: 'Show prices', criterionHash: '1'.repeat(64), label: 'Earlier check (passed)', artifact: { kind: 'check', receipt } }] }],
+  }
+  const { node } = await mount(task)
+  window.perkos.tasks.linkReviewCriterionEvidence = vi.fn(async () => task)
+  const section = node.querySelector('[aria-label="Checks and artifact evidence"]')
+  expect(section.textContent).toContain('Attempt 1 · Show prices · Earlier check (passed)')
+  const [criterion, evidence] = section.querySelectorAll('select')
+  await act(async () => {
+    criterion.value = '1'
+    criterion.dispatchEvent(new Event('change', { bubbles: true }))
+    evidence.value = JSON.stringify({ kind: 'check', receipt })
+    evidence.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await act(async () => section.querySelector('button').click())
+  expect(window.perkos.tasks.linkReviewCriterionEvidence).toHaveBeenCalledExactlyOnceWith(task.id, reviewDeliveryRevision(task),
+    { kind: 'criterion', line: 1, text: 'Show totals' }, { kind: 'check', receipt })
+  expect(section.querySelector('[role="status"]').textContent).toBe('Evidence linked.')
+})
+
 it('shows the original check time on the card and requests a fresh run', async () => {
   const note = 'Reused the passing run from 15:02 (same code)'
   const { node } = await mount({ ...reviewTask, worktree: '/project/task', mergeCheckReuse: `Typecheck · ${note}`,
@@ -467,4 +909,30 @@ it('shows the original check time on the card and requests a fresh run', async (
   expect(fresh).toBeDefined()
   await act(async () => fresh.click())
   expect(runFreshChecks).toHaveBeenCalledExactlyOnceWith(reviewTask.id)
+})
+
+
+it('keeps historical, reused and current checks readable and offers only the verified result for linking', async () => {
+  const verified = '12345678-1234-1234-1234-123456789012'
+  const unverified = '22222222-1111-1111-1111-123456789012'
+  const task = { ...reviewTask, acceptance: 'Show totals', attempt: { runId: 'run-2', runNumber: 2 }, editedAt: 100, proof: [
+    { label: 'Earlier check', command: 'npm run old', status: 'failed', at: 99, note: 'Retained output.' },
+    { label: 'Peer check', command: 'npm run peer', status: 'passed', at: 120 },
+    { label: 'Reused check', command: 'npm run reuse', status: 'passed', at: 120, reusedFrom: 20 },
+    { label: 'Current check', command: 'npm run current', status: 'passed', at: 120 },
+    { label: 'Owner check', command: 'npm run owner', status: 'passed', at: 120, executionReceipt: verified },
+    { label: 'Unknown receipt', command: 'npm run unknown', status: 'passed', at: 120, executionReceipt: unverified },
+  ] }
+  const { node } = await mount(task, [task], [], {
+    reviewChecks: vi.fn(async () => ['historical', 'peer', 'reused', 'recorded', 'verified', 'unverified']),
+  })
+  const checks = node.querySelector('[aria-label="Checks of the work"]')
+  expect(checks.textContent).toContain('Earlier check · no verified receipt for this delivery')
+  expect(checks.textContent).toContain('Retained output.')
+  expect(checks.textContent).toContain('Check from a linked computer · no owner execution receipt')
+  expect(checks.textContent).toContain('Reused result · no execution receipt for this attempt')
+  expect(checks.textContent).toContain('Recorded result · no execution receipt')
+  expect(checks.textContent).toContain('Verified for this attempt')
+  const [, evidence] = node.querySelectorAll('[aria-label="Checks and artifact evidence"] select')
+  expect([...evidence.options].map(option => option.textContent)).toEqual(['Choose evidence', 'Owner check (passed)'])
 })

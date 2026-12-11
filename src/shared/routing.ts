@@ -37,6 +37,7 @@ interface OwnerAnswer {
 
 export interface RouterStatus {
   version: number
+  handoverReceipts?: true
   at: number
   nodeId: string
   name: string
@@ -57,6 +58,7 @@ export interface RouterStatus {
   /** Builders with active work or multiple queued runs. */
   workAhead?: string[]
   builders: Array<{ id: string; name: string; runtime: string; model?: string; modelUnavailable?: true
+    modelState?: 'ready' | 'memory' | 'not-listed' | 'runtime-unavailable'
     role?: string; accessLevels?: readonly AccessMode[]; buildAccessNotice?: string; free: boolean; idleSince?: number }>
   projects: Record<string, { folder: boolean; held: boolean; builders: string[]; accessFailures?: Record<string, string>; permissionsBlocked?: true; githubAccessBlocked?: true }>
 }
@@ -240,8 +242,16 @@ export function skippedBuilders(project: RouteInput['project'], status: RouterSt
     && buildAgentExclusion(project, status.nodeId, builder.id) !== undefined) ?? []
 }
 
+function allowedBuilders(input: Pick<RouteInput, 'project' | 'settings'>, status: RouterStatus, builders = projectBuilders(input, status)) {
+  return builders.filter(builder => buildAgentExclusion(input.project, status.nodeId, builder.id) === undefined)
+}
+
 function eligibleBuilders(input: Pick<RouteInput, 'project' | 'settings'>, status: RouterStatus) {
-  return projectBuilders(input, status).filter(builder => !builder.modelUnavailable && buildAgentExclusion(input.project, status.nodeId, builder.id) === undefined)
+  return allowedBuilders(input, status).filter(builder => !builder.modelUnavailable)
+}
+
+export function unavailableBuilderModels(input: Pick<RouteInput, 'project' | 'settings'>, status: RouterStatus) {
+  return allowedBuilders(input, status).filter(builder => builder.modelUnavailable)
 }
 
 function freeSlots(status: RouterStatus, promised?: Promised, limit = status.limit): number {
@@ -255,7 +265,7 @@ function capacityBlock(status: RouterStatus, now: number): CapacityBlock | undef
     && (memory.freePercent < 20 || (memory.swapUsedPercent ?? 0) > 80)) return 'memory'
 }
 
-function capacityBlockText(status: RouterStatus, block: CapacityBlock): string {
+export function capacityBlockText(status: RouterStatus, block: CapacityBlock): string {
   if (block === 'memory') {
     const { freePercent, swapUsedPercent } = status.memory!
     return freePercent < 20 ? `${status.name} had ${freePercent}% free memory, below the 20% routing minimum.`
@@ -356,7 +366,7 @@ function destinationBlock(nodeId: string, { statuses, now, settings, project, bo
   if (status.limit === 0) return 'no free slot'
   const builders = projectBuilders({ project, settings }, status)
   if (builders.length === 0) return local.permissionsBlocked || Object.keys(local.accessFailures ?? {}).length > 0 ? 'project permissions' : 'no builder'
-  const allowed = builders.filter(builder => buildAgentExclusion(project, status.nodeId, builder.id) === undefined)
+  const allowed = allowedBuilders({ project, settings }, status, builders)
   if (allowed.length === 0) return BUILD_AGENT_EXCLUDED
   if (allowed.every(builder => builder.modelUnavailable)) return 'no ready model'
   const owned = board.filter(task => task.ownerNode === nodeId)
@@ -375,7 +385,7 @@ export function buildAvailability(nodeId: string, input: AvailabilityInput):
   return builders.length === 0 ? { reason: 'no free builder' } : { builders }
 }
 
-function moveAvailability(nodeId: string, input: AvailabilityInput) {
+export function moveAvailability(nodeId: string, input: AvailabilityInput) {
   const { reason, builders } = buildAvailability(nodeId, input)
   const status = input.statuses[nodeId]!
   if (builders === undefined) {

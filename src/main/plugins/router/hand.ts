@@ -13,6 +13,8 @@ import { isFolderWait, type BoardPass } from '../../core/projects'
 import { localBuilderModel, localRuntimeAccess, projectBuilders } from '../../core/runtime'
 import type { RouterLook } from './look'
 import { isBorrowedSeat } from '../lending/borrower'
+import { projectScope } from '../../core/board'
+import type { HandoverOperation } from './handover-receipt'
 
 declare module '@deepseek-ai/cordis' {
   interface Context {
@@ -36,6 +38,7 @@ interface HandoverWhy {
   expectedAgentId?: string | null
   expectedPlacementAt?: number | undefined
   deadline?: number
+  operation?: HandoverOperation & { allowed: () => boolean }
 }
 
 type HandoverResult = { moved: true } | { moved: false; reason: string }
@@ -169,6 +172,16 @@ export class RouterHand extends Service {
     return this.moveTask(taskId, to, why)
   }
 
+  checkHandoverReceipt(taskId: string, to: HandoverTarget, operation: NonNullable<HandoverWhy['operation']>): HandoverResult | undefined {
+    if (!operation.allowed()) return { moved: false, reason: 'router handover is no longer authorized' }
+    if (this.handoverReceipt(taskId, to, operation)) return { moved: true }
+    if (operation.receiptOnly) return { moved: false, reason: 'handover receipt unavailable' }
+  }
+
+  private handoverReceipt(taskId: string, to: HandoverTarget, operation: HandoverOperation): boolean {
+    return this.ctx.oplog.routerHandoverReceipt(projectScope(operation.projectId), taskId, operation.id, operation.counter, to.ownerNode)
+  }
+
   private hasWorkAhead(task: Task): boolean {
     return this.ctx.work.states().some(run => run.agentId === task.agentId && run.taskId !== task.id
       && (run.state === 'working' || !isFolderWait(run.text)))
@@ -208,6 +221,13 @@ export class RouterHand extends Service {
     }
     if (brakes.stopped) return refuse('emergency stop')
     if (task === undefined) return refuse('task missing')
+    const operation = why.operation
+    if (operation !== undefined) {
+      const known = this.checkHandoverReceipt(taskId, to, operation)
+      if (known !== undefined) return known.moved ? known : refuse(known.reason)
+      if (task.ownerNode !== self.id || task.projectId !== operation.projectId || task.ownerCounter !== operation.counter
+        || !this.ctx.oplog.signedHandoverOwner(projectScope(task.projectId), taskId, operation.counter)) return refuse('owner changed')
+    }
     if (isBorrowedSeat(task.agentId) && reclaim === undefined) return refuse('task is assigned to a borrowed seat')
     if (project !== undefined && this.ctx.get('scheduler')?.sharedStartsHeld(project)) return refuse('waiting for shared project sync')
     const ownerless = task.ownerNode === undefined
@@ -295,6 +315,7 @@ export class RouterHand extends Service {
     const move = {
       at, from: task.ownerNode ?? '', fromName, to: to.ownerNode, toName: to.ownerName,
       ...(agentName === undefined ? {} : { agentName }), rule: why.rule, text: why.text,
+      ...(operation === undefined ? {} : { receipt: operation.id }),
     }
     const assigned = projects.reassign(taskId, {
       ownerNode: to.ownerNode, ownerName: to.ownerName, agentId: to.agentId, agentName,
@@ -304,6 +325,9 @@ export class RouterHand extends Service {
     })
     if (assigned.ownerNode !== to.ownerNode || assigned.agentId !== to.agentId || assigned.route?.moves !== (route?.moves ?? 0) + 1) {
       return refuse('ownership authority is unavailable')
+    }
+    if (operation !== undefined && !this.handoverReceipt(taskId, to, operation)) {
+      throw new Error('The result of the handover could not be confirmed.')
     }
     journalHandover(this.ctx, taskId, task, to.ownerNode, why.rule, why.text, true)
     return { moved: true }
@@ -343,6 +367,7 @@ export class RouterHand extends Service {
 
     return {
       version: ROUTING_VERSION,
+      handoverReceipts: true,
       at: Date.now(),
       nodeId: self.id,
       name: self.name,

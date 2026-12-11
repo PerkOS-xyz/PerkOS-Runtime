@@ -121,6 +121,7 @@ export const UNTOUCHED_FAILURES = /^Merge checks failed in tests this task did n
 export const UNTOUCHED_FAILURES_STOP = 'Merge checks keep failing in tests this task did not change:'
 export const UNTOUCHED_REGRESSION = 'This change breaks tests it did not edit'
 export const MERGE_BASE_MOVED = 'Main moved while merging. Checking again.'
+export const MERGE_BASE_REWRITTEN = 'The destination branch history changed. Review the pull request and merge again.'
 export const MERGE_BASE_MOVED_STOP = 'Main moved during five merge attempts.'
 export const MERGE_BASE_MOVED_BLOCK = `Waiting for you: ${MERGE_BASE_MOVED_STOP}`
 

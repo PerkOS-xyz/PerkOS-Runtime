@@ -1,3 +1,4 @@
+import { useOnDevice } from '../remote/device'
 import type { RunAssignment } from '../../../shared/work-assignments'
 import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { MergeTray } from './MergeTray'
@@ -36,6 +37,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
   onSend: (text: string) => void
   onCleared: () => void
 }) {
+  const onDevice = useOnDevice()
   // The agents with work on this board first.
   const members = [...team].sort((a, b) => Number(tasks.some(task => task.agentId === b.id)) - Number(tasks.some(task => task.agentId === a.id)))
   const agent = members.find(bot => bot.id === speaker)
@@ -150,6 +152,7 @@ export function ProjectChat({ project, sparky, team, tasks, work, speaker, answe
             <Conversation
               key={speaker ?? 'team'}
               draftKey={'team:' + projectChatId(project.id, speaker)}
+              knowledgeChatId={onDevice ? undefined : projectChatId(project.id, speaker)}
               compact
               multilineComposer
               liveTalk

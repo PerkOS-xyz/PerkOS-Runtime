@@ -7,10 +7,16 @@
  * step fails, so a desk never leaves half a team behind. The team's permissions come from the person's answers
  * and the defaults for a new project.
  */
+import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { Bot, Project } from '../../../shared/contract'
-import { DESK_CONTEXT_PREFIX, type Desk, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, type DeskRelease, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
+import type { Bot, Project, Task } from '../../../shared/contract'
+import { DESK_FIRST_TASK_LIMITS, type DeskFirstTask, firstTaskSeat, seatAcceptsProfile } from '../../../shared/desk-wizard'
+import { modelName } from '../../../shared/model-choice'
+import { ACCESS_LABEL, runtimeAccess, runtimeAccessNotice } from '../../../shared/setup'
+import { hasUnseen } from '../../../shared/unseen'
+import { field } from '../../core/json'
+import { DESK_CONTEXT_PREFIX, OPERATIONS_FOLDER_REQUIRED, OPERATIONS_ROUTINE_DESK_ID, type Desk, type DeskActivationSummary, type DeskAnswers, type DeskCard, type DeskOrigin, type DeskPickerCatalogue, type DeskRelease, DeskError, type DeskLook, type ProjectSeat, answerFor, checkAnswers, deskCard } from '../../../shared/desks'
 import { projectChatId } from '../../../shared/chats'
 import { shortNodeName } from '../../../shared/projects-across-nodes'
 import { sparkyOf } from '../../../shared/setup'
@@ -22,10 +28,14 @@ import type {} from '../../core/bots'
 import type {} from '../../core/chats'
 import type {} from '../../core/nodes'
 import type {} from '../../core/orgs'
+import { DeskHandoffs } from './handoffs'
 import type {} from '../../core/projects'
 import type {} from '../../core/runtimes'
 import type {} from '../../core/log'
+import type {} from '../../core/db'
 import { DeskCatalogue } from './catalogue'
+import { DeskActivationMetrics } from './activation-metrics'
+import { isDeskImport, PortableDesks } from './portable'
 import { PluginActivations, type PluginExecutor } from '../tool-plugins/activation'
 import { resolveDeskPlugins } from '../tool-plugins/resolver'
 import { PluginReadiness, supportsUse } from '../tool-plugins/readiness'
@@ -33,6 +43,8 @@ import { SeatToolScope, commandAllowed, executeSeatCommand, pluginArgv } from '.
 import type { BotRuntime } from '../../core/runtime'
 import type { Command } from '../../../shared/plugin-api'
 import type { PluginReviewAction, PluginReviews, VerifiedPluginPin } from '../../../shared/plugin-api'
+import type { DeskProfileOption, DeskProfilePreview, DeskProfileSeat } from '../../../shared/desks'
+import { runtimeAccess as profileRuntimeAccess } from '../../../shared/setup'
 import { SUPPORT_TRIAGE_DESK_ID } from '../../../shared/support'
 
 declare module '@deepseek-ai/cordis' {
@@ -44,18 +56,42 @@ declare module '@deepseek-ai/cordis' {
 /** What a person is told when an answer is theirs to give at the computer itself. */
 export const AT_THE_COMPUTER = 'Choose review mode, allowed commands, who merges, merging after approval and what happens to stuck work in PerkOS Runtime on the computer itself.'
 
-export class Desks extends Service {
-  static readonly inject = ['projects', 'bots', 'orgs', 'runtimes', 'nodes']
+export type CreateDesk = { deskId: string; version?: number; release?: DeskRelease; orgId: string; answers: unknown; atTheWindow: boolean; firstTask?: unknown }
+type DeskCreation = { project: Project; agents: Bot[]; firstTask?: Task }
+type DeskPreparation = { desk: Desk; answers: DeskAnswers; folder: string | undefined; firstSeat: ReturnType<typeof firstTaskSeat> }
 
+function readFirstTask(value: unknown): DeskFirstTask {
+  const requestId = field(value, 'requestId')
+  if (typeof requestId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(requestId)) {
+    throw new Error('Open the desk again to confirm a first task.')
+  }
+  const read = (key: keyof typeof DESK_FIRST_TASK_LIMITS, label: string) => {
+    const text = field(value, key)
+    if (typeof text !== 'string' || text.trim() === '' || text.length > DESK_FIRST_TASK_LIMITS[key] || hasUnseen(text)
+      || (key === 'name' && /[\r\n]/.test(text))) throw new Error(`Enter a valid first task ${label}.`)
+    return text.trim()
+  }
+  return { requestId, name: read('name', 'name'), prompt: read('prompt', 'objective'), acceptance: read('acceptance', 'acceptance criteria') }
+}
+
+export class Desks extends Service {
+  private readonly creating = new Map<string, { fingerprint: string; result: Promise<DeskCreation> }>()
+  static readonly inject = ['projects', 'bots', 'orgs', 'runtimes', 'nodes', 'db']
+
+  readonly handoffs: DeskHandoffs | undefined
   private readonly fetcher: typeof fetch
   private readonly catalogue: DeskCatalogue
+  private readonly portable = new PortableDesks()
   private readonly activations: PluginActivations
+  private readonly metrics: DeskActivationMetrics
   private readonly plugins: PluginReadiness | undefined
 
   constructor(ctx: Context, config: { dataDir?: string; fetcher?: typeof fetch } = {}) {
     super(ctx, 'desks')
     this.fetcher = config.fetcher ?? fetch
+    this.handoffs = config.dataDir === undefined ? undefined : new DeskHandoffs(ctx, config.dataDir)
     this.activations = new PluginActivations(ctx)
+    this.metrics = new DeskActivationMetrics(ctx)
     ctx.effect(() => () => this.activations.dispose())
     const discard = () => this.activations.discardChanged()
     ctx.on('projects/changed', discard)
@@ -77,6 +113,10 @@ export class Desks extends Service {
       ctx.get('log')?.write(event === 'desks.read' ? 'info' : 'warn', event, { data })
     })
     ctx.effect(() => () => this.catalogue.dispose())
+  }
+
+  activationSummary(): DeskActivationSummary[] {
+    return this.metrics.summary(this.ctx.orgs.active())
   }
 
   async pluginReviews(projectId: string, lock: string, action?: PluginReviewAction): Promise<PluginReviews> {
@@ -227,9 +267,73 @@ export class Desks extends Service {
     }
   }
 
+  private profileReuseScope(projectId: string) {
+    const project = this.ctx.projects.project(projectId)
+    const desk = project?.desk?.descriptor
+    if (!project || !desk || !this.ctx.projects.projectMadeHere(projectId)) {
+      throw new Error('Choose a desk project created on this computer.')
+    }
+    const nodeId = this.ctx.nodes.self().id
+    const access = project.access ?? 'ask'
+    const team = project.team ?? []
+    const bots = this.ctx.bots.list()
+    const sparky = sparkyOf(bots)
+    const available = bots.filter(bot => {
+      if (bot.orgId !== project.orgId || bot.id === sparky?.id || bot.runtime === 'session'
+        || team.some(seat => seat.agentId === bot.id && seat.nodeId === nodeId)) return false
+      const runtime = this.ctx.runtimes.get(bot.runtime)
+      return runtime !== undefined && profileRuntimeAccess(runtime.id, runtime.accessLevels).includes(access)
+    })
+    const seats = desk.seats.filter(seat => !team.some(assignment => assignment.seat === seat.id))
+      .map(seat => ({ seat, profiles: available.filter(bot => seatAcceptsProfile(seat, bot)) }))
+    return { project, desk, nodeId, access, seats }
+  }
+
+  reusableProfiles(projectId: string): DeskProfileSeat[] {
+    return this.profileReuseScope(projectId).seats.map(({ seat, profiles }) => ({
+      id: seat.id, name: seat.name, profiles: profiles.map(profileOption),
+    }))
+  }
+
+  profilePreview(projectId: string, seatId: string, agentId: string): DeskProfilePreview {
+    const { project, desk, nodeId, access, seats } = this.profileReuseScope(projectId)
+    const selection = seats.find(each => each.seat.id === seatId)
+    const bot = selection?.profiles.find(each => each.id === agentId)
+    if (!selection || !bot) throw new Error('This profile is unavailable for the selected seat.')
+    const seat = selection.seat
+    const assignment = { seat: seat.id, role: seat.role, agentId, agentName: bot.name, nodeId }
+    const preview = {
+      seat: assignment, profile: profileOption(bot), runtime: bot.runtime, model: bot.model || undefined,
+      dailyTokens: bot.dailyTokens, access, workspaceConfigured: project.folder !== undefined, sanitizeKnowledge: project.sanitizeKnowledge === true,
+      reviewSeat: seat.role.trim().toLowerCase() === 'reviewer', allowedCommands: project.allow?.length ?? 0,
+      integrations: seat.uses ?? [],
+    }
+    const revision = createHash('sha256').update(JSON.stringify([
+      project.id, project.orgId, desk.id, desk.version, project.folder, project.allow,
+      desk.pluginsLock, preview,
+    ])).digest('hex')
+    return { ...preview, revision }
+  }
+
+  assignProfile(projectId: string, seatId: string, agentId: string, revision: string): ProjectSeat {
+    const preview = this.profilePreview(projectId, seatId, agentId)
+    if (revision !== preview.revision) throw new Error('The project permissions or agent profile changed. Preview access again.')
+    this.ctx.projects.addTeamAgents(projectId, [preview.seat])
+    return preview.seat
+  }
+
   chosenDesk(id: string, version?: number, refreshRelease = true): Desk | Promise<Desk> {
+    if (isDeskImport(id)) return this.portable.get(id)
     const desk = this.get(id, version)
     return desk.repository && typeof desk.release === 'string' ? this.catalogue.openRelease(desk, desk.repository, refreshRelease) : desk
+  }
+
+  importFile(path: string): Promise<string> {
+    return this.portable.import(path)
+  }
+
+  updateFromFile(projectId: string, previewId: string, approvedVersion?: number) {
+    return this.ctx.projects.deskUpdate(projectId, this.portable.get(previewId), approvedVersion)
   }
 
   picker(): Promise<DeskPickerCatalogue> {
@@ -280,7 +384,49 @@ export class Desks extends Service {
    * @returns the project, and the agents made for its seats.
    * @throws with a sentence when an answer is missing or cannot be taken; nothing is made then.
    */
-  async create(input: { deskId: string; version?: number; release?: DeskRelease; orgId: string; answers: unknown; atTheWindow: boolean }): Promise<{ project: Project; agents: Bot[] }> {
+  async create(input: CreateDesk, reviewedRevision?: string): Promise<DeskCreation> {
+    if (input.firstTask === undefined) return this.createDesk(input)
+    if (!input.atTheWindow) throw new Error('Confirm the first task in PerkOS Runtime on this computer.')
+    const firstTask = readFirstTask(input.firstTask)
+    const { requestId } = firstTask
+    const fingerprint = createHash('sha256').update(JSON.stringify([
+      input.orgId, input.deskId, input.version, input.release, input.answers, firstTask,
+    ])).digest('hex')
+    const changed = 'These answers changed. Retry with the original answers or open Projects.'
+    const active = this.creating.get(requestId)
+    if (active !== undefined) {
+      if (active.fingerprint !== fingerprint) throw new Error(changed)
+      return active.result
+    }
+    const saved = this.ctx.db.database.prepare(
+      'SELECT fingerprint, project_id, task_id, agent_ids FROM desk_first_task_requests WHERE id = ?',
+    ).get(requestId)
+    if (saved !== undefined) {
+      if (saved.fingerprint !== fingerprint) throw new Error(changed)
+      if (typeof saved.project_id !== 'string' || typeof saved.task_id !== 'string' || typeof saved.agent_ids !== 'string') {
+        throw new Error('Setup was interrupted. Check Projects before creating another desk.')
+      }
+      const project = this.ctx.projects.project(saved.project_id)
+      const task = this.ctx.projects.task(saved.task_id, saved.project_id)
+      if (project?.orgId !== input.orgId || task === undefined) throw new Error('The first task or its project is no longer available.')
+      const made = JSON.parse(saved.agent_ids) as string[]
+      const agents = this.ctx.bots.list().filter(agent => made.includes(agent.id))
+      return { project, agents, firstTask: task }
+    }
+    const result = this.createDesk(input, { firstTask, fingerprint }, reviewedRevision)
+    this.creating.set(requestId, { fingerprint, result })
+    try { return await result }
+    finally { this.creating.delete(requestId) }
+  }
+
+  async reviewFirstTask(input: CreateDesk) {
+    if (!input.atTheWindow) throw new Error('Review the first task in PerkOS Runtime on this computer.')
+    const firstTask = readFirstTask(input.firstTask)
+    return this.firstTaskReview(input, firstTask, await this.prepareDesk(input, firstTask))
+  }
+
+  private async prepareDesk(input: CreateDesk, firstTask?: DeskFirstTask): Promise<DeskPreparation> {
+    if (isDeskImport(input.deskId) && !input.atTheWindow) throw new Error('Open the Desk file in PerkOS on this computer.')
     const desk = await this.chosenDesk(input.deskId, undefined, false)
     const release = typeof desk.release === 'object' ? desk.release : undefined
     if ((input.version !== undefined && desk.version !== input.version) ||
@@ -297,6 +443,8 @@ export class Desks extends Service {
     if (!this.ctx.orgs.has(input.orgId)) throw new Error('That business no longer exists.')
     const power = answers.power
     const supportTriage = desk.id === SUPPORT_TRIAGE_DESK_ID
+    const operationsSetup = firstTask !== undefined && desk.id === OPERATIONS_ROUTINE_DESK_ID
+    if (operationsSetup && power['project.review'] === 'reviewer') throw new Error('Review the first Operations task yourself.')
     if (desk.columns) {
       if (!input.atTheWindow) throw new Error('Create custom boards in PerkOS Runtime on this computer.')
       if (power['project.review'] === 'person' || power['project.mergeAfterApproval'] === true) {
@@ -311,15 +459,20 @@ export class Desks extends Service {
     // Everything that can refuse, before anything is made.
     const typed = answerFor(desk, answers, 'project.folder')
     const folder = typed === undefined ? undefined : checkFolderPath(typed)
-    if (supportTriage && folder !== undefined && (await gitStatus(folder)).repo) {
-      throw new Error('Choose a support folder outside a Git repository.')
+    if ((supportTriage || operationsSetup) && folder !== undefined && (await gitStatus(folder)).repo) {
+      throw new Error(operationsSetup ? OPERATIONS_FOLDER_REQUIRED : 'Choose a support folder outside a Git repository.')
     }
+    const bots = this.ctx.bots.list()
+    const coordinator = operationsSetup ? sparkyOf(bots)?.id : undefined
     for (const seat of desk.seats) {
       const answer = answers.seats[seat.id]
       if (answer === undefined) continue
       if ('agentId' in answer) {
-        const bot = this.ctx.bots.list().find(each => each.id === answer.agentId)
+        const bot = bots.find(each => each.id === answer.agentId)
         if (bot === undefined) throw new Error(`${seat.name}: that agent no longer exists.`)
+        if (operationsSetup && (bot.id === coordinator || !seatAcceptsProfile(seat, bot))) {
+          throw new Error(`${seat.name}: choose an agent that can build tasks in this seat.`)
+        }
         // An agent of no business works anywhere; one of another business does not work here.
         if (bot.orgId !== undefined && bot.orgId !== input.orgId) throw new Error(`${bot.name} works for another business.`)
       } else if (this.ctx.runtimes.get(answer.create.runtime) === undefined) {
@@ -327,12 +480,110 @@ export class Desks extends Service {
       }
     }
 
+    const firstSeat = firstTask === undefined ? undefined : firstTaskSeat(desk)
+    if (firstTask !== undefined) {
+      const choice = firstSeat === undefined ? undefined : answers.seats[firstSeat.id]
+      const existing = choice !== undefined && 'agentId' in choice ? this.ctx.bots.get(choice.agentId) : undefined
+      const agent = choice !== undefined && 'create' in choice ? choice.create : existing
+      if (!agent || !firstSeat || existing?.role.trim().toLowerCase() === 'reviewer') {
+        throw new Error('Choose a builder in the team step before confirming a first task.')
+      }
+      if (folder === undefined) throw new Error('Choose the working folder before confirming a first task.')
+      const runtime = this.ctx.runtimes.get(agent.runtime)
+      const notice = runtimeAccessNotice(agent.runtime, runtimeAccess(agent.runtime, runtime?.accessLevels), power['project.access'] ?? 'ask')
+      if (notice !== undefined) throw new Error(notice)
+    }
+
+    return { desk, answers, folder, firstSeat }
+  }
+
+  private async firstTaskReview(input: CreateDesk, firstTask: DeskFirstTask, { desk, answers, folder }: DeskPreparation) {
+    if (folder === undefined) throw new Error('Choose the working folder before confirming a first task.')
+    const look = await this.look(folder)
+    const org = this.ctx.orgs.list().find(item => item.id === input.orgId)
+    if (org === undefined) throw new Error('That business no longer exists.')
+    const self = this.ctx.nodes.self()
+    const runtime = this.ctx.runtimes.known()
+    const power = answers.power
+    const seatRows = desk.seats.flatMap(seat => {
+      const choice = answers.seats[seat.id]
+      if (choice === undefined) return []
+      const existing = 'agentId' in choice ? this.ctx.bots.get(choice.agentId) : undefined
+      const agent = 'create' in choice ? choice.create : existing
+      if (agent === undefined) throw new Error(`${seat.name}: that agent no longer exists.`)
+      const status = runtime.find(item => item.id === agent.runtime)
+      return [{
+        label: `${seat.name} · ${agent.name}`,
+        details: [
+          modelName(status, agent.runtime, agent.model ?? ''),
+          ...(seat.uses?.length ? ['Required capabilities: ' + seat.uses.join(', ')] : []),
+          ...('create' in choice && choice.create.instructions ? [choice.create.instructions] : []),
+          ...(agent.dailyTokens ? [`${agent.dailyTokens.toLocaleString('en-US')} tokens a day`] : []),
+        ],
+        agent: [existing?.id, existing?.orgId, existing?.role, existing?.instructions, agent.runtime, status?.accessLevels, status?.tools],
+      }]
+    })
+    const rows = [
+      { label: `${answerFor(desk, answers, 'project.name') ?? desk.name} · ${org.name}`, details: [
+        `${desk.name} v${desk.version}`, `Working folder: ${folder}`, `Computer: ${self.name}`,
+        ...(look.repo ? [look.github ? 'GitHub: ' + look.github : 'Local Git repository'] : ['Folder without Git']),
+        ...(look.branch ? ['Branch: ' + look.branch] : []),
+        ...desk.steps.flatMap(step => step.questions.flatMap(question =>
+          (question.kind === 'text' || question.kind === 'long-text') && answers.values[question.id]
+            ? [`${question.label}: ${answers.values[question.id]}`] : [])),
+      ] },
+      { label: 'First task · ' + firstTask.name, details: [firstTask.prompt, 'Acceptance criteria: ' + firstTask.acceptance, 'Waits in Backlog until you start it.'] },
+      ...seatRows.map(({ label, details }) => ({ label, details })),
+      { label: 'What the team may do', details: [
+        `Access: ${ACCESS_LABEL[power['project.access'] ?? 'ask']}`,
+        ...(power['project.allow']?.length ? ['Allowed commands: ' + power['project.allow'].join(', ')] : []),
+        desk.id === SUPPORT_TRIAGE_DESK_ID || desk.id === OPERATIONS_ROUTINE_DESK_ID || power['project.review'] === 'person'
+          ? 'Review: You' : 'Review: A reviewer agent',
+        ...(look.repo ? [
+          power['project.merger'] ? `Merge seat: ${power['project.merger'].seat}` : 'Merge: You, on GitHub',
+          power['project.mergeAfterApproval'] ? 'After approval: Merge automatically' : 'After approval: Ask first',
+        ] : ['After acceptance: Close the task in this Desk']),
+        power['project.selfRepair'] === false ? 'Stuck work: Ask first' : 'Stuck work: Sparky moves it',
+        desk.id === SUPPORT_TRIAGE_DESK_ID || power['project.autoRun'] === false ? 'Board: Start tasks manually'
+          : power['project.autoRun'] ? 'Board: Start eligible tasks automatically' : 'Board: Start automatically if a builder is eligible',
+        ...[look.setup, ...look.checks].flatMap(command => command
+          ? [`${command.label}: ${command.command}${power['project.access'] !== 'full' && !command.runsInAskFirst ? ' (requires Full access)' : ''}`] : []),
+      ] },
+    ]
+    const revision = createHash('sha256').update(JSON.stringify([input.orgId, self.id, desk, answers, rows, seatRows.map(row => row.agent)])).digest('hex')
+    return { rows, revision }
+  }
+
+  private async createDesk(input: CreateDesk, setup?: { firstTask: DeskFirstTask; fingerprint: string }, reviewedRevision?: string): Promise<DeskCreation> {
+    const prepared = await this.prepareDesk(input, setup?.firstTask)
+    const { desk, answers, folder, firstSeat } = prepared
+    if (reviewedRevision !== undefined) {
+      if (!setup || (await this.firstTaskReview(input, setup.firstTask, prepared)).revision !== reviewedRevision) {
+        throw new Error('The desk setup changed. Open the desk to review it again.')
+      }
+    }
+    const power = answers.power
+    const supportTriage = desk.id === SUPPORT_TRIAGE_DESK_ID
     const self = this.ctx.nodes.self()
     const made: Bot[] = []
     const goal = [answerFor(desk, answers, 'project.goal'), ...desk.steps.flatMap(step => step.questions.flatMap(question =>
       (question.kind === 'text' || question.kind === 'long-text') && question.fills.startsWith(DESK_CONTEXT_PREFIX) && answers.values[question.id]
         ? [`${question.label}: ${answers.values[question.id]}`] : []))].filter(Boolean).join('\n')
-    const project = this.ctx.projects.create({ orgId: input.orgId, name: answerFor(desk, answers, 'project.name') ?? desk.name, goal }, desk.columns !== undefined)
+    const projectDraft = { orgId: input.orgId, name: answerFor(desk, answers, 'project.name') ?? desk.name, goal }
+    const before = setup === undefined ? undefined : new Set(this.ctx.projects.list().map(each => each.id))
+    if (setup !== undefined) this.ctx.db.database.prepare('INSERT INTO desk_first_task_requests (id, fingerprint) VALUES (?, ?)')
+      .run(setup.firstTask.requestId, setup.fingerprint)
+    let project: Project
+    try {
+      project = this.ctx.projects.create(projectDraft, desk.columns !== undefined)
+    } catch (error) {
+      // Project creation publishes its local record before writing shared state.
+      // Allow retry only if there is no new project to finish or inspect.
+      if (setup !== undefined && before !== undefined && this.ctx.projects.list().every(each => before.has(each.id))) {
+        this.ctx.db.database.prepare('DELETE FROM desk_first_task_requests WHERE id = ?').run(setup.firstTask.requestId)
+      }
+      throw error
+    }
     try {
       if (desk.theme !== undefined) this.ctx.projects.update(project.id, { theme: desk.theme })
       if (folder !== undefined) this.ctx.projects.setFolder(project.id, folder)
@@ -350,7 +601,7 @@ export class Desks extends Service {
       }
       if (power['project.access'] === 'full') this.ctx.projects.setAccess(project.id, 'full')
       if (power['project.allow'] !== undefined && power['project.allow'].length > 0) this.ctx.projects.setAllowed(project.id, power['project.allow'])
-      if (supportTriage) this.ctx.projects.setReview(project.id, 'person')
+      if (supportTriage || (setup !== undefined && desk.id === OPERATIONS_ROUTINE_DESK_ID)) this.ctx.projects.setReview(project.id, 'person')
       else if (input.atTheWindow && power['project.review'] !== undefined) this.ctx.projects.setReview(project.id, power['project.review'])
       const merger = power['project.merger']
       if (merger !== undefined && merger !== null) {
@@ -361,12 +612,31 @@ export class Desks extends Service {
       if (power['project.selfRepair'] === false) this.ctx.projects.setSelfRepair(project.id, false)
       this.ctx.projects.setDesk(project.id, { id: desk.id, version: desk.version, name: desk.name, descriptor: desk }, team)
       // Last: a board that runs on its own starts as soon as it has work.
-      return { project: this.ctx.projects.initializeTaskRouting(project.id, supportTriage ? false : power['project.autoRun'], input.atTheWindow), agents: made }
+      const ready = this.ctx.projects.initializeTaskRouting(project.id, supportTriage ? false : power['project.autoRun'], input.atTheWindow)
+      if (setup === undefined) return { project: ready, agents: made }
+      const builder = team.find(each => each.seat === firstSeat?.id)
+      if (builder === undefined) throw new Error('The first task’s builder is no longer available.')
+      const { requestId, name, prompt, acceptance } = setup.firstTask
+      return this.ctx.db.transaction(() => {
+        const firstTask = this.ctx.projects.createTask({
+          projectId: project.id, name, prompt, acceptance, agentId: builder.agentId, ownerNode: self.id, holdForStart: true,
+        }, { kind: 'person' })
+        this.ctx.db.database.prepare(`
+          UPDATE desk_first_task_requests SET project_id = ?, task_id = ?, agent_ids = ?, org_id = ?, desk_id = ?, desk_version = ?
+          WHERE id = ?
+        `).run(project.id, firstTask.id, JSON.stringify(made.map(agent => agent.id)), project.orgId, desk.id, desk.version, requestId)
+        return { project: ready, agents: made, firstTask }
+      })
     } catch (error) {
       // Nothing is left half made: the project and the agents made for it go.
       for (const bot of made) this.ctx.bots.remove(bot.id)
       this.ctx.projects.remove(project.id)
+      if (setup !== undefined) this.ctx.db.database.prepare('DELETE FROM desk_first_task_requests WHERE id = ?').run(setup.firstTask.requestId)
       throw error
     }
   }
+}
+
+function profileOption(bot: Bot): DeskProfileOption {
+  return { id: bot.id, name: bot.name, version: bot.profileVersion }
 }

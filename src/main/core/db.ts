@@ -201,6 +201,29 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX support_reports_recent ON support_reports (created_at DESC, id DESC);
     `,
   },
+  {
+    version: 8,
+    sql: `
+      CREATE TABLE desk_first_task_requests (
+        id TEXT PRIMARY KEY,
+        fingerprint TEXT NOT NULL,
+        project_id TEXT,
+        task_id TEXT,
+        agent_ids TEXT
+      );
+    `,
+  },
+  {
+    version: 9,
+    sql: `
+      ALTER TABLE desk_first_task_requests ADD COLUMN org_id TEXT;
+      ALTER TABLE desk_first_task_requests ADD COLUMN desk_id TEXT;
+      ALTER TABLE desk_first_task_requests ADD COLUMN desk_version INTEGER;
+      ALTER TABLE desk_first_task_requests ADD COLUMN activated_at INTEGER;
+      ALTER TABLE desk_first_task_requests ADD COLUMN repeated_at INTEGER;
+      CREATE INDEX desk_first_task_project ON desk_first_task_requests(project_id);
+    `,
+  },
 ]
 
 const subjects = new Set([
