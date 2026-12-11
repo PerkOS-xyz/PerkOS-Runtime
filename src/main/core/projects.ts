@@ -33,7 +33,7 @@ import { accessSync, constants, existsSync, lstatSync, readdirSync, realpathSync
 import { cpus } from 'node:os'
 import { isAbsolute, join, dirname, resolve } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
-import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, Project, ProjectCleanupOffer, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskCompletion, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
+import type { AccessMode, BuilderLimit, DispatchState, FeedbackBy, MergeSubmission, Project, ProjectCleanupOffer, ProjectFolderJob, ProjectFolderPreview, ProjectFolderReadiness, ProjectFolderStatus, ProjectRepository, ReviewRecord, Routine, Task, TaskCompletion, TaskDraft, TaskPlanning, TaskProof, TaskReview, TaskStatus } from '../../shared/contract'
 import { DEFAULT_CLEANUP_GRACE_HOURS, isCleanupGraceHours } from '../../shared/contract'
 import { CLOSED_WITHOUT_MERGE, taskHasMergeTarget, taskSatisfiesWait } from '../../shared/tasks'
 import { SUPPORT_DELIVERY_HISTORY, SUPPORT_DELIVERY_LIMIT, SUPPORT_TRIAGE_DESK_ID } from '../../shared/support'
@@ -1318,12 +1318,16 @@ export class Projects extends Service {
 
   private readMergeRequest(projectId: string, value: Record<string, unknown> | undefined): Task['mergeRequest'] {
     if (!value || !['id', 'head', 'pr', 'summary', 'state', 'reason'].every(key => typeof value[key] === 'string')) return undefined
-    const { tries, blockedAt, retryAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, mergeTurnOverruns, ...card } = value
+    const { tries, blockedAt, retryAt, checksWithout, resumeManualMerge, checksPassed, mergeCheckReuse, mergeTurnOverruns, submission, ...card } = value
     if (typeof card.reason === 'string' && card.reason.endsWith(' (holder unknown).')) {
       card.reason = this.legacyMergeTurnNotice(card.reason, this.merger(projectId)?.nodeId)
     }
     const overruns = readMergeTurnOverruns(mergeTurnOverruns)
-    return { ...card, ...(overruns ? { mergeTurnOverruns: overruns } : {}), ...(typeof tries === 'number' ? { tries } : {}), ...(typeof blockedAt === 'number' ? { blockedAt } : {}),
+    const receipt = submission as Partial<MergeSubmission> | null | undefined
+    const exactSubmission = receipt && typeof receipt.receiptId === 'string' && /^[a-f0-9]{64}$/.test(receipt.receiptId)
+      && typeof receipt.requestId === 'string' && typeof receipt.actor === 'string' && typeof receipt.baseRef === 'string' && Number.isSafeInteger(receipt.at)
+      && receipt.pr === card.pr && receipt.head === card.head ? receipt as MergeSubmission : undefined
+    return { ...card, ...(exactSubmission ? { submission: exactSubmission } : {}), ...(overruns ? { mergeTurnOverruns: overruns } : {}), ...(typeof tries === 'number' ? { tries } : {}), ...(typeof blockedAt === 'number' ? { blockedAt } : {}),
       ...(typeof retryAt === 'number' && Number.isFinite(retryAt) ? { retryAt } : {}),
       ...(typeof checksPassed === 'number' && Number.isSafeInteger(checksPassed) && checksPassed > 0 ? { checksPassed } : {}),
       ...(checksWithout ? { checksWithout } : {}), ...(typeof mergeCheckReuse === 'string' && mergeCheckReuse ? { mergeCheckReuse } : {}),
@@ -1343,12 +1347,25 @@ export class Projects extends Service {
     if (task.reviewNotice) task.reviewNotice = this.legacyMergeTurnNotice(task.reviewNotice, task.ownerNode, task.ownerName)
   }
 
+  /** A status refresh cannot overwrite the receipt of a request sent to the provider. */
+  recordMergeSubmission(task: Task, request: NonNullable<Task['mergeRequest']>, submission: MergeSubmission | null): void {
+    const current = this.mergeRequest(task.projectId, task.id)
+    if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id || current?.id !== request.id
+      || current.pr !== request.pr || current.head !== request.head || current.state !== 'merging'
+      || (submission === null
+        ? request.submission === undefined || current.submission?.receiptId !== request.submission.receiptId
+        : current.submission !== undefined || submission.requestId !== request.id || submission.pr !== request.pr || submission.head !== request.head)) {
+      throw new Error('The approved merge changed before its receipt could be recorded.')
+    }
+    this.ctx.oplog.write(projectScope(task.projectId), 'merge-request', task.id, { submission }, 'window')
+  }
+
   /** @param by - who set this step of the merge going, for the journal. */
   recordMerge(task: Task, value: NonNullable<Task['mergeRequest']>, by?: Initiator, summary?: MergeSummary | null, wait?: Task['mergeTurnWait']): void {
     if (this.merger(task.projectId)?.nodeId !== this.ctx.nodes.self().id) throw new Error('Only the selected computer prepares a merge.')
     const previous = this.mergeRequest(task.projectId, task.id)
     const fieldsToSave = {
-      ...value, mergeTurnOverruns: value.mergeTurnOverruns ?? null, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
+      ...value, submission: undefined, mergeTurnOverruns: value.mergeTurnOverruns ?? null, tries: value.tries ?? null, blockedAt: value.blockedAt ?? null, checksWithout: value.checksWithout ?? null,
       retryAt: value.state === 'retry' ? value.retryAt ?? null : null,
       resumeManualMerge: value.resumeManualMerge ?? null, mergeCheckReuse: value.mergeCheckReuse ?? '',
       checksPassed: value.state === 'merged' ? value.checksPassed ?? null : null,

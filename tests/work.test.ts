@@ -3500,7 +3500,7 @@ it.each(['answer', 'error'])('handles a pending agent %s after the runtime is di
   }
 })
 
-it.each([true, false])('records only the commit returned by the completed merge (GitHub returned its SHA: %s)', async returnsSha => {
+it.each(['with SHA', 'without SHA', 'refused', 'lost'] as const)('records and recovers the exact manual merge (response %s)', async response => {
   const repo = testCheckout(dataDir)
   const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
   const origin = join(temp, 'origin.git')
@@ -3522,30 +3522,43 @@ it.each([true, false])('records only the commit returned by the completed merge 
 
   let landed: string | undefined
   let latest = base
+  let observedHead = head
+  let observedBase = 'main'
+  let writes = 0
+  let reported = response !== 'lost'
   let tree: string | undefined
   const repository = { full_name: 'test/runtime' }
   const pr = 'https://github.com/test/runtime/pull/1'
   const github = async (args: string[]) => {
     const route = args.find(arg => arg.startsWith('repos/'))!
     if (args.includes('PUT')) {
+      writes += 1
+      expect(args).toContain('sha=' + head)
+      if (response === 'refused') return JSON.stringify({ merged: false, message: 'Not permitted' })
       tree = git('merge-tree', '--write-tree', base, head)
       landed = git('commit-tree', tree, '-p', base, '-p', head, '-m', 'Merge pull request')
       git('push', 'origin', `${landed}:refs/heads/main`)
       latest = git('commit-tree', tree, '-p', landed, '-m', 'Later commit with the same tree')
       git('push', 'origin', `${latest}:refs/heads/main`)
-      return JSON.stringify({ merged: true, ...(returnsSha && { sha: landed }) })
+      if (response === 'lost') throw new Error('The connection ended before the response')
+      return JSON.stringify({ merged: true, ...(response === 'with SHA' && { sha: landed }) })
     }
     if (route.endsWith('/git/ref/heads/main')) return JSON.stringify({ object: { sha: latest } })
-    if (route.endsWith('/pulls/1')) return JSON.stringify({ number: 1, state: landed ? 'closed' : 'open', merged: landed !== undefined, mergeable: true,
-      base: { ref: 'main', sha: base, repo: repository }, head: { ref: 'feature', sha: head, repo: repository } })
+    if (route.endsWith('/pulls/1')) return JSON.stringify({ number: 1, state: landed && reported ? 'closed' : 'open', merged: landed !== undefined && reported, mergeable: true,
+      base: { ref: observedBase, sha: base, repo: repository }, head: { ref: 'feature', sha: observedHead, repo: repository } })
     if (route.includes('/commits/')) return '{}'
     return JSON.stringify({ default_branch: 'main' })
   }
-  const ctx = await core({
+  const dependencies: PullRequests = {
     open: async () => { throw new Error('Unexpected pull request creation') },
     find: async () => undefined,
-    view: async () => ({ state: landed ? 'MERGED' : 'OPEN', headRefOid: head, number: 1, url: pr, title: 'Checked update' }),
-  }, github, undefined, true)
+    view: async () => ({ state: landed && reported ? 'MERGED' : 'OPEN', headRefOid: observedHead, baseRefName: observedBase, number: 1, url: pr, title: 'Checked update' }),
+  }
+  let ctx = await core(dependencies, github, undefined, true)
+  const decide = (id: string, request: string) => {
+    const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {} })
+    return api.handlers['tasks.mergeDecision']!(id, request, true)
+  }
   try {
     const task = setup(ctx, false).task('Checked update')
     const scope = 'project:' + task.projectId
@@ -3556,16 +3569,50 @@ it.each([true, false])('records only the commit returned by the completed merge 
     const approved = ctx.projects.record(task.id, { status: 'Review', dispatchState: 'awaiting_merge', approvedHead: head,
       pr, branch: 'feature', pushRepo: 'test/runtime' })
     ctx.projects.recordMerge(approved, { id: 'merge', state: 'ready', head, pr, reason: '', summary: '' })
-    await ctx.work.mergeDecision(task.id, 'merge', true, { kind: 'person' })
+    await decide(task.id, 'superseded')
+    expect(writes).toBe(0)
+    await decide(task.id, 'merge')
+    expect(writes).toBe(1)
+    const submission = ctx.projects.task(task.id)?.mergeRequest?.submission
+    if (response === 'refused') {
+      expect(submission).toBeUndefined()
+      expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ state: 'blocked', reason: 'GitHub refused the merge' })
+      expect(landed).toBeUndefined()
+      return
+    }
+    expect(submission).toMatchObject({ requestId: 'merge', head, pr, baseRef: 'main', actor: 'person:window' })
+    if (response === 'lost') {
+      expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ state: 'blocked', reason: expect.stringContaining('unconfirmed') })
+      await ctx.fiber.dispose()
+      ctx = await core(dependencies, github, undefined, true)
+      expect(ctx.projects.task(task.id)?.mergeRequest?.submission).toEqual(submission)
+      ctx.projects.setMergeAfterApproval(task.projectId, true)
+      await decide(task.id, 'merge')
+      expect(writes).toBe(1)
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked' } })
+      reported = true
+      observedHead = base
+      await ctx.work.checkMerges()
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked' } })
+      observedHead = head
+      observedBase = 'other'
+      await ctx.work.checkMerges()
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Review', mergeRequest: { state: 'blocked' } })
+      observedBase = 'main'
+      await ctx.work.checkMerges()
+      expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Done', mergeRequest: { state: 'merged', submission } })
+      expect(writes).toBe(1)
+      return
+    }
 
     expect(ctx.projects.task(task.id)?.mergeRequest).toMatchObject({ state: 'merged', head, checksPassed: 1, reason: '' })
     expect(landed).toBeDefined()
     expect(latest).not.toBe(landed)
     const rows = ctx.oplog.list(scope, VERIFIED_MAIN_MERGE)
-    expect(rows).toEqual(returnsSha ? [{ id: landed, fields: { evidence: { repository: 'test/runtime', commit: landed, tree, taskId: task.id, pr } } }] : [])
+    expect(rows).toEqual(response === 'with SHA' ? [{ id: landed, fields: { evidence: { repository: 'test/runtime', commit: landed, tree, taskId: task.id, pr } } }] : [])
     ctx.oplog.write(scope, 'project', task.projectId, { repository: { owner: 'test', name: 'runtime', revision: 1 } })
     const verified = (commit: string) => verifiedMergeTree(ctx, 'https://github.com/test/runtime.git', commit, () => false)
-    expect(verified(landed!)).toBe(returnsSha ? tree : undefined)
+    expect(verified(landed!)).toBe(response === 'with SHA' ? tree : undefined)
     expect(verified(latest)).toBeUndefined()
   } finally { await ctx.fiber.dispose() }
 })
