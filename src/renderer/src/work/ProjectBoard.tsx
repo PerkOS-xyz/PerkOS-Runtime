@@ -1084,6 +1084,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
           columns={columns}
           initiallyShowTerminal={dialog.terminal === true}
           projectFolder={project.folder}
+          plainFolder={project.folder !== undefined && git?.repo === false}
           projectId={project.id}
           sparky={project.selfRepair !== false}
           router={project.router}

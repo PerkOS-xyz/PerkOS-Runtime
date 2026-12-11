@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -6,6 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { DESK_COLUMNS_FORMAT, type Desk, deskCard, readDesk } from '../src/shared/desks'
 import { buildApi, type Call } from '../src/shared/client'
+import type { Task } from '../src/shared/contract'
 import { type ApiHost, COMPUTER_ONLY, createApi, NOT_FROM_A_DEVICE, VIEW_CALLS } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -25,6 +27,7 @@ import { PLUGIN_CATALOGUE_SOURCE } from '../src/shared/plugin-api'
 import sdk from './fixtures/tool-plugins/sdk-required-tools.json'
 import snapshot from '../src/main/plugins/desks/public-snapshot.json'
 import supportTriage from '../docs/desks/support-triage.json'
+import operationsRoutine from '../docs/desks/operations-routine.json'
 import { sharedData } from './shared-data'
 
 const folders: string[] = []
@@ -1272,6 +1275,106 @@ it('previews a portable Support Desk privately and preserves its no-Git guard on
       agents: [{ name: 'Triage', instructions: 'Triage the request.' }],
     })
   } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('runs both seats of the portable Operations Desk through human Review in a folder without Git', async () => {
+  const profile = catalogueFolder()
+  const folder = plainFolder()
+  const imported = join(profile, 'operations-routine.json')
+  writeFileSync(imported, JSON.stringify(operationsRoutine))
+  const ctx = await core(profile)
+  const local = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {}, pickDesk: async () => imported })
+  try {
+    const builds: string[] = []
+    const researchPath = 'research.md'
+    const escalationPath = 'escalation.md'
+    const evidence = 'Daily export produced 12 of 20 expected rows.\n'
+    const research = '# Export findings\nEvidence: case-input.txt. Eight rows are missing. Cause unknown. Next check: compare the export source rows.\n'
+    const escalation = '# Escalation draft\nImpact: eight rows. Evidence: research.md. Urgency: review today. Owner: reconciliation team. Decision: authorize a rerun after checking the source.\n'
+    writeFileSync(join(folder, 'case-input.txt'), evidence)
+    ctx.effect(() => ctx.runtimes.add({
+      ...fake, id: 'operations-fixture', worksInFolders: true,
+      status: async () => ({ ...await fake.status(), id: 'operations-fixture' }),
+      async *chat(request) {
+        const { bot, workspace } = request
+        expect(workspace?.folder).toBe(folder)
+        expect(workspace?.access).toBe('ask')
+        builds.push(bot.name)
+        if (bot.name === 'Operations investigator') {
+          expect(bot.instructions).toContain('research memo')
+          expect(readFileSync(join(folder, 'case-input.txt'), 'utf8')).toBe(evidence)
+          writeFileSync(join(folder, researchPath), research)
+          yield { type: 'text', delta: 'Research memo ready for review.' }
+        } else {
+          expect(bot.name).toBe('Escalation writer')
+          expect(bot.instructions).toContain('accepted research memo')
+          expect(readFileSync(join(folder, researchPath), 'utf8')).toBe(research)
+          writeFileSync(join(folder, escalationPath), escalation)
+          yield { type: 'text', delta: 'Escalation draft ready for review.' }
+        }
+      },
+    }))
+    await ctx.plugin(Chats, { dataDir: profile })
+    await ctx.plugin(Work, { dataDir: profile, builderSpacingMs: 0 })
+    await ctx.runtimes.refresh('operations-fixture')
+
+    const preview = await local.handlers['desks.importFile']!() as string
+    const desk = await local.handlers['desks.get']!(preview) as Desk
+    expect(desk).toMatchObject({ id: operationsRoutine.id, name: 'Operations Routine' })
+    expect(ctx.projects.list()).toEqual([])
+    const seats = Object.fromEntries(desk.seats.map(seat => [seat.id, {
+      create: { name: seat.name, runtime: 'operations-fixture', instructions: seat.instructions },
+    }]))
+    const { project, agents } = await local.handlers['desks.create']!({
+      deskId: preview, version: desk.version, orgId: ctx.orgs.active(),
+      answers: { values: { folder, name: desk.name }, seats, power: { 'project.review': 'person', 'project.autoRun': false } },
+    }) as Awaited<ReturnType<Context['desks']['create']>>
+    expect(project).toMatchObject({ folder, review: 'person', team: [{ seat: 'investigate' }, { seat: 'escalate' }] })
+    expect(project.autoRun).not.toBe(true)
+    expect(ctx.projects.readyFolder(project.id)).toEqual({ path: folder })
+    const [investigator, writer] = agents
+    const makeTask = (value: Partial<Task>) => local.handlers['tasks.create']!({
+      projectId: project.id, ownerNode: ctx.nodes.self().id, ...value,
+    }) as Promise<Task>
+    const analysis = await makeTask({ name: 'Investigate a short export', agentId: investigator!.id,
+      prompt: 'Read case-input.txt and write research.md.', acceptance: 'Evidence reference, impact, unknown cause and a next check.', files: [researchPath] })
+    const draft = await makeTask({ name: 'Draft the export escalation', agentId: writer!.id, parents: [analysis.id],
+      prompt: 'Read the accepted research.md and write escalation.md.', acceptance: 'Impact, evidence, urgency, suggested owner and decision.', files: [escalationPath] })
+
+    expect([analysis.status, draft.status]).toEqual(['Backlog', 'Backlog'])
+    expect(draft.parents).toEqual([analysis.id])
+    expect(builds).toEqual([])
+    await local.handlers['tasks.start']!(analysis.id)
+    await vi.waitFor(() => expect(ctx.projects.task(analysis.id)).toMatchObject({ status: 'Review' }))
+    expect(ctx.projects.task(draft.id)).toMatchObject({ status: 'Backlog' })
+    expect(existsSync(join(folder, escalationPath))).toBe(false)
+
+    const verify = (taskId: string, path: string, content: string, agentId: string) => {
+      const task = ctx.projects.task(taskId)!
+      expect(task).toMatchObject({ status: 'Review', attempt: { agentId }, folderDeliveries: [{
+        runId: task.attempt?.runId, attempt: 1, files: [{
+          path, size: Buffer.byteLength(content), sha256: createHash('sha256').update(content).digest('hex'),
+        }],
+      }] })
+      return task.folderDeliveries
+    }
+    const researchReceipt = verify(analysis.id, researchPath, research, investigator!.id)
+    await expect(local.handlers['tasks.approve']!(analysis.id)).resolves.toMatchObject({ status: 'Done', folderDeliveries: researchReceipt })
+    expect(ctx.projects.task(draft.id)).toMatchObject({ status: 'Backlog' })
+    await local.handlers['tasks.start']!(draft.id)
+    await vi.waitFor(() => expect(ctx.projects.task(draft.id)).toMatchObject({ status: 'Review' }))
+    const escalationReceipt = verify(draft.id, escalationPath, escalation, writer!.id)
+    await expect(local.handlers['tasks.approve']!(draft.id)).resolves.toMatchObject({ status: 'Done', folderDeliveries: escalationReceipt })
+    expect(builds).toEqual(['Operations investigator', 'Escalation writer'])
+    expect(readFileSync(join(folder, escalationPath), 'utf8')).toBe(escalation)
+    expect(existsSync(join(folder, '.git'))).toBe(false)
+    for (const task of [ctx.projects.task(analysis.id), ctx.projects.task(draft.id)]) {
+      expect([task?.branch, task?.worktree, task?.pr, task?.mergeRequest]).toEqual([undefined, undefined, undefined, undefined])
+    }
+  } finally {
+    local.dispose()
     await ctx.fiber.dispose()
   }
 })
