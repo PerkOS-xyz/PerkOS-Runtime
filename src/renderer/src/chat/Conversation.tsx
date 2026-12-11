@@ -254,11 +254,15 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
   const faceOf = (bot: Bot) => (bot.avatar === undefined ? {} : { avatar: bot.avatar })
   const liveAuthor = authorOf(live?.botId)
   const waiting = useMemo(() => waitingForSparky(history), [history])
-  const evidenceIds = JSON.stringify(history.slice(firstVisible, endVisible).flatMap(message =>
-    message.role === 'assistant' && message.id !== undefined ? [message.id] : []))
+  const evidenceIds = useMemo(() => knowledgeChatId === undefined ? '[]' : JSON.stringify(
+    history.slice(firstVisible, endVisible).flatMap(message =>
+      message.role === 'assistant' && message.id !== undefined ? [message.id] : []),
+  ), [knowledgeChatId, history, firstVisible, endVisible])
   const [evidence, setEvidence] = useState<{ chatId: string; sources: Record<string, KnowledgeEvidenceSource[]> }>()
   useEffect(() => {
-    if (knowledgeChatId === undefined || window.perkos.chats?.knowledgeEvidence === undefined || evidenceIds === '[]') return
+    const api = window.perkos
+    const readEvidence = api?.chats?.knowledgeEvidence
+    if (knowledgeChatId === undefined || readEvidence === undefined || evidenceIds === '[]') return
     let active = true
     let request = 0
     const refresh = () => {
@@ -266,12 +270,12 @@ export function Conversation({ speaker, team, authorLabel, history, live, comple
       setEvidence(previous => previous?.chatId !== knowledgeChatId ? undefined : {
         chatId: knowledgeChatId, sources: Object.fromEntries(Object.keys(previous.sources).map(id => [id, []])),
       })
-      void window.perkos.chats.knowledgeEvidence(knowledgeChatId, JSON.parse(evidenceIds) as string[]).then(sources => {
+      void readEvidence(knowledgeChatId, JSON.parse(evidenceIds) as string[]).then(sources => {
         if (active && request === next) setEvidence({ chatId: knowledgeChatId, sources })
       }, () => { if (active && request === next) setEvidence(undefined) })
     }
     refresh()
-    const stop = window.perkos.onEvent?.(event => {
+    const stop = api?.onEvent?.(event => {
       if (event.type === 'knowledge' || event.type === 'knowledge/privacy') refresh()
     })
     return () => { active = false; stop?.() }
