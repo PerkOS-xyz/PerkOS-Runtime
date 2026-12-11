@@ -29,3 +29,30 @@ it('shows the observed receipt after restart while the local API remains off', a
     vi.unstubAllGlobals()
   }
 })
+
+it('stops the API when the bridge has reservation controls and no usage method', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const stop = vi.fn(async () => null)
+  window.runtimeInference = {
+    status: async () => ({ origin: 'http://127.0.0.1:3171', key: 'ordinary-key' }),
+    reservation: async () => null,
+    stop,
+  }
+  const container = document.body.appendChild(document.createElement('div'))
+  const root = createRoot(container)
+  try {
+    await act(async () => { root.render(<LocalInferenceControls model="fixture-model" />) })
+    const button = label => [...container.querySelectorAll('button')].find(button => button.textContent === label)
+    expect(button('Refresh reservation usage')).toBeUndefined()
+    await act(async () => { button('Stop API').click() })
+    expect(stop).toHaveBeenCalledOnce()
+    expect(button('Start API')).toBeDefined()
+    expect(container.querySelector('[role="status"]').textContent).toBe('Local API stopped.')
+    expect(container.querySelector('[role="alert"]')).toBeNull()
+  } finally {
+    act(() => root.unmount())
+    container.remove()
+    delete window.runtimeInference
+    vi.unstubAllGlobals()
+  }
+})
