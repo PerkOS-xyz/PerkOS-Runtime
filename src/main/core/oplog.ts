@@ -544,6 +544,7 @@ export class OpLog {
   private readonly skippedBase?: StatementSync
   private readonly insertCompacted?: StatementSync
   private readonly keepCompacted?: StatementSync
+  private readonly authoredReads = new Map<AuthoredFields, StatementSync>()
   private readonly deferredSeq = new Map<string, number>()
   private deferredClock = 0
   constructor(
@@ -1570,11 +1571,15 @@ export class OpLog {
 
   /** Read fields from the designated writer rather than the merged value. */
   authored(scope: string, entity: string, entityId: string, node: string, fields: AuthoredFields = 'all'): Record<string, unknown> {
-    const reviewEvidence = "('prompt', 'diff', 'promptTrims', 'alternate', 'openRulesReceipt')"
-    const filter = fields === 'all' ? '' : `AND field ${fields === 'summary' ? 'NOT IN' : 'IN'} ${reviewEvidence}`
-    const rows = this.database.prepare(`SELECT field, value FROM ${this.historyTable} o
-      WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? AND value IS NOT NULL AND ${this.accepted('o')} ${filter} ORDER BY seq`)
-      .all(scope, entity, entityId, node) as Array<{ field: string; value: string }>
+    let statement = this.authoredReads.get(fields)
+    if (statement === undefined) {
+      const reviewEvidence = "('prompt', 'diff', 'promptTrims', 'alternate', 'openRulesReceipt')"
+      const filter = fields === 'all' ? '' : `AND field ${fields === 'summary' ? 'NOT IN' : 'IN'} ${reviewEvidence}`
+      statement = this.database.prepare(`SELECT field, value FROM ${this.historyTable} o
+        WHERE scope = ? AND entity = ? AND entity_id = ? AND node = ? AND value IS NOT NULL AND ${this.accepted('o')} ${filter} ORDER BY seq`)
+      this.authoredReads.set(fields, statement)
+    }
+    const rows = statement.all(scope, entity, entityId, node) as Array<{ field: string; value: string }>
     return Object.fromEntries(rows.map(row => [row.field, JSON.parse(row.value)]))
   }
 

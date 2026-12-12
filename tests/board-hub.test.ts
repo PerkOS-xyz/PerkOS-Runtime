@@ -211,3 +211,22 @@ it('serves task and project reads from memory and refreshes settings on a projec
   expect(ctx.projects.list()[0]?.autoRun).toBe(true)
   expect(prepare).not.toHaveBeenCalled()
 })
+
+it('reuses authored Review statements while auditing fresh review history', () => {
+  const { project, scope } = makeBoard(2)
+  const owner = ctx.nodes.self().id
+  ctx.oplog.write(scope, 'task', 'task-0', { ownerNode: owner })
+  ctx.oplog.write(scope, 'review', 'review-0', { taskId: 'task-0', nodeId: owner, createdAt: 0, round: 1 })
+  ctx.oplog.write(scope, 'review', 'review-0', { state: 'approved', note: 'Initial result', finishedAt: 1 })
+  expect(ctx.projects.task('task-0')?.reviews).toMatchObject([{ state: 'approved', note: 'Initial result' }])
+
+  const generation = ctx.oplog.scopeGeneration(scope)
+  const writer = new OpLog(ctx.db.database, owner, ctx.db.transaction)
+  writer.write(scope, 'review', 'review-0', { state: 'sent back', note: 'Later result', finishedAt: 2 })
+  expect(ctx.oplog.scopeGeneration(scope)).toBe(generation)
+  const prepare = vi.spyOn(ctx.db.database, 'prepare')
+  vi.advanceTimersByTime(300_000)
+
+  expect(ctx.projects.task('task-0')?.reviews).toMatchObject([{ state: 'sent back', note: 'Later result' }])
+  expect(prepare.mock.calls.filter(([sql]) => sql.includes('SELECT field, value FROM') && sql.includes('ORDER BY seq'))).toHaveLength(0)
+})
