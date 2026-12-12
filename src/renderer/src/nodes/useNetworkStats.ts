@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import type { NodeView, PerkosApi } from '../../../shared/contract'
 import type { StatFacts } from '../../../shared/stats'
 import { activityRange } from '../agents/activityFormat'
+import { watchVisiblePolling } from '../visible-polling'
 
 export type NetworkStatsRange = 'today' | '7d' | '30d'
 
@@ -38,12 +39,12 @@ export function useNetworkStats(range: NetworkStatsRange, nodes: readonly NodeVi
 
     const ids = [HERE, ...JSON.parse(online) as string[]]
     const inFlight = new Set<string>()
-    let active = true
+    let visibleCycle: object | undefined
 
-    const read = async (id: string, request: { from: number; to: number }) => {
+    async function read(id: string, request: { from: number; to: number }, cycle: object) {
       try {
         const facts = await (id === HERE ? api.stats?.get(request) : api.nodes.call<StatFacts>(id, 'stats.get', [request]))
-        if (active && facts && Number.isFinite(facts.from) && Number.isFinite(facts.to)
+        if (visibleCycle === cycle && facts && Number.isFinite(facts.from) && Number.isFinite(facts.to)
           && Array.isArray(facts.steps) && Array.isArray(facts.reviews) && Array.isArray(facts.tasks)
           && Array.isArray(facts.projects) && Array.isArray(facts.agents)) {
           answers.set(id, { facts, savedAt: Date.now() })
@@ -52,25 +53,32 @@ export function useNetworkStats(range: NetworkStatsRange, nodes: readonly NodeVi
         // Keep the most recent successful answer for this computer and range.
       } finally {
         inFlight.delete(id)
-        if (active) setReading({ pending: inFlight.size })
+        if (visibleCycle === cycle) setReading({ pending: inFlight.size })
+        // Let the old read settle before refreshing this computer after reopening.
+        else if (visibleCycle !== undefined) refresh(visibleCycle, [id])
       }
     }
 
-    const refresh = () => {
-      const { to, todayFrom } = activityRange(Date.now())
-      const from = range === 'today' ? todayFrom : to - (range === '7d' ? 7 : 30) * DAY
-      const ready = ids.filter(id => !inFlight.has(id))
+    function refresh(cycle: object, targets = ids) {
+      if (visibleCycle !== cycle) return
+      const ready = targets.filter(id => !inFlight.has(id))
       for (const id of ready) inFlight.add(id)
       setReading({ pending: inFlight.size })
-      for (const id of ready) void read(id, { from, to })
+      const { to, todayFrom } = activityRange(Date.now())
+      const from = range === 'today' ? todayFrom : to - (range === '7d' ? 7 : 30) * DAY
+      for (const id of ready) void read(id, { from, to }, cycle)
     }
 
-    refresh()
-    const timer = window.setInterval(refresh, 60_000)
-    return () => {
-      active = false
-      window.clearInterval(timer)
-    }
+    return watchVisiblePolling(() => {
+      const cycle = {}
+      visibleCycle = cycle
+      refresh(cycle)
+      const timer = window.setInterval(() => refresh(cycle), 60_000)
+      return () => {
+        visibleCycle = undefined
+        window.clearInterval(timer)
+      }
+    }, () => setReading(current => current.pending === 0 ? current : { pending: 0 }))
   }, [api, enabled, online, range])
 
   const answers = api === undefined ? undefined : session.get(api)?.get(range)
