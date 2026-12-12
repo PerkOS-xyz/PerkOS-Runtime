@@ -272,6 +272,7 @@ export class Engine extends Service {
     } finally {
       if (isolated) {
         if (this.live.get(turn.chatId)?.agent === agent) this.live.delete(turn.chatId)
+        // Silent: This isolated driver is already discarded. A close error must preserve the turn outcome.
         await kernel.close(agent).catch(() => undefined)
       }
     }

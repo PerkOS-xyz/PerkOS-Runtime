@@ -38,6 +38,7 @@ export function linkedHandoffFileTool(read: (signal: AbortSignal) => Promise<Buf
       }
       const signal = AbortSignal.any([run, call.signal])
       if (signal.aborted) throw new Error(unavailable)
+      // Silent: The tool reports unavailable without exposing private transport errors to the agent.
       const bytes = await read(signal).catch(() => undefined)
       if (signal.aborted || bytes === undefined || bytes.length > FOLDER_DELIVERY_BYTES
         || (offset >= bytes.length && (offset !== 0 || bytes.length !== 0))
