@@ -11,6 +11,11 @@ export const REVIEW_AGAIN_CHANGED = 'This review changed. Refresh the task befor
 export const REVIEW_AGAIN_CLIENT_UPDATE = 'Update Runtime on the computer where you opened this review, then refresh the task.'
 export const REVIEW_AGAIN_REVISION_PREFIX = 'review-again-v2:'
 
+export interface ReviewAgainReceipt {
+  status: 'requested'
+  at: number
+}
+
 export interface ReviewNoteReceipt {
   status: 'recorded'
   noteId: string
