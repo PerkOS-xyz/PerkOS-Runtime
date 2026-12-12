@@ -2,7 +2,7 @@ import { generateKeyPairSync } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { LendingGrants, reconcileLendingAudits } from '../src/main/core/lending-grant'
 import { NodeKey } from '../src/main/core/node-key'
 import { appendLendingEvent, countersignLendingReceipt, lendingContentHash, lendingReceiptHash, lendingReceipts, signLendingReceipt,
@@ -248,6 +248,61 @@ it('reconciles both exported copies and counts each agreed run and accepted task
     observedUsage: { tasks: 1, tokens: 12, minutes: 5 },
   })
   expect(JSON.stringify(result)).not.toMatch(/private-task|bundleHash|patchHash|signature|grantId/)
+})
+
+it('requires a same-grant revocation witness for each author and exact journal head', () => {
+  const { lender, borrower, lent, borrowed, grant, sync } = fixture()
+  const stale = borrowed.auditTrail(grant.id)
+  lent.end(grant.id)
+  sync()
+  const left = exportedCopy(lent.auditTrail(grant.id))
+  const right = exportedCopy(borrowed.auditTrail(grant.id))
+  const endedAt = left.summary.access.at!
+  expect(reconcileLendingAudits(grant, left, right)).toMatchObject({ agreedGrantEndAt: endedAt })
+  const [head, body, signature] = right.grantEndProof!.split('.')
+  const tampered = `${head}.${body}.${signature![0] === 'A' ? 'B' : 'A'}${signature!.slice(1)}`
+  const claims = JSON.parse(Buffer.from(body!, 'base64url').toString('utf8')) as Record<string, unknown>
+  const signEndWitness = (overrides: Record<string, unknown>) => borrower.sign('perkos-lending-audit-grant-end-v1+jwt', { ...claims, ...overrides }, true)
+  const differentEnd = { ...right, journal: appendLendingEvent(stale.journal, grant, borrower, { kind: 'ended', endedAt: endedAt + 1 }) }
+  differentEnd.grantEndProof = signEndWitness({ head: differentEnd.journal.head, endedAt: endedAt + 1 })
+  const another = lent.issue(lender, borrower.jwk, 'Borrower', grant)
+  borrowed.receive('Lender', lender.jwk, borrower, lent.updates(lender, borrower.thumbprint, another.id)[0]!)
+  lent.end(another.id)
+  borrowed.receive('Lender', lender.jwk, borrower, lent.updates(lender, borrower.thumbprint, another.id)[0]!)
+  const other = borrowed.auditTrail(another.id)
+  for (const copy of [
+    { ...stale, summary: right.summary, grantEndProof: right.grantEndProof },
+    { ...right, grantEndProof: undefined },
+    { ...right, grantEndProof: tampered },
+    { ...right, grantEndProof: left.grantEndProof },
+    { ...right, grantEndProof: signEndWitness({ grantDigest: 'different' }) },
+    { ...right, grantEndProof: other.grantEndProof },
+    differentEnd,
+  ]) {
+    expect(reconcileLendingAudits(grant, left, copy)).toMatchObject({ state: 'no-activity' })
+    expect(reconcileLendingAudits(grant, left, copy)).not.toHaveProperty('agreedGrantEndAt')
+  }
+  expect(reconcileLendingAudits(grant, left, other)).toEqual({ state: 'invalid', invalid: 'contract' })
+})
+
+it('leaves an ended device link and an already expired grant without explicit revocation evidence', () => {
+  const unlinked = fixture('-link-ended')
+  const expired = fixture('-expired')
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(expired.grant.limits.until)
+  try {
+    unlinked.lent.endLink(unlinked.borrower.jwk, 'lent')
+    unlinked.borrowed.endLink(unlinked.lender.jwk, 'borrowed')
+    expired.lent.end(expired.grant.id)
+    expired.sync()
+    for (const { lent, borrowed, grant } of [unlinked, expired]) {
+      const copies = [lent.auditTrail(grant.id), borrowed.auditTrail(grant.id)] as const
+      for (const copy of copies) {
+        expect(copy.summary.access.journalSigned).toBe(true)
+        expect(copy.grantEndProof).toBeUndefined()
+      }
+      expect(reconcileLendingAudits(grant, ...copies)).not.toHaveProperty('agreedGrantEndAt')
+    }
+  } finally { clock.mockRestore() }
 })
 
 it('leaves a missing receipt or a stale copy of the outcome pending', () => {

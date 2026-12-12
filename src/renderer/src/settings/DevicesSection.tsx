@@ -122,6 +122,9 @@ function LendingCopyComparison({ result }: { result: LendingReconciliation }) {
     <p role="status">{result.state === 'matched' && result.matchedRevocations !== undefined
       ? 'The signed evidence in both copies agrees.' : COPY_COMPARISON_LABEL[result.state]}</p>
     {result.state !== 'invalid' && <dl>
+      <dt>Grant revocation</dt><dd>{result.agreedGrantEndAt === undefined
+        ? 'These copies do not verify that both computers recorded revocation.'
+        : `Both copies verify the grant revocation effective ${new Date(result.agreedGrantEndAt).toLocaleString()}.`}</dd>
       <dt>Agreed receipts</dt><dd>{result.matchedReceipts}</dd>
       {result.matchedRevocations !== undefined && <><dt>Revoked attempts with agreed usage</dt><dd>{result.matchedRevocations}</dd></>}
       <dt>Pending claims</dt><dd>{result.pendingClaims}</dd>

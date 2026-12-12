@@ -53,10 +53,9 @@ export class LinkEndNotes {
   }
 }
 
-export function verifiesEnd(proof: unknown, key: PublicJwk | undefined, link: EndedLink): boolean {
+export function verifiesEnd(proof: unknown, key: PublicJwk | undefined, link: EndedLink, now = Date.now()): boolean {
   const claims = key === undefined ? undefined : signedBy(proof, key, PROOF)
   if (claims?.from !== link.from || claims.to !== link.to || claims.grant !== link.grant || claims.at !== link.at) return false
-  const now = Date.now()
   return typeof claims.until === 'number' && claims.until > now && claims.until <= now + LINK_END_MS + 120_000
 }
 
