@@ -50,10 +50,10 @@ export async function runDecision(projectId: string, asked: Asked, taskIds: read
         else if (atTheWindow()) {
           const api = window.perkos.tasks
           const request = api.requestReviewAgain ?? api.reviewAgainExact
-          try { await request(task.id, reviewAgainRevision(task)) }
+          try { await request(task.id, await reviewAgainRevision(task)) }
           catch (failure) {
             const saved = await api.pendingReviewAgain?.(task.id).catch(() => undefined)
-            if (saved !== undefined) throw new Error(reason(failure) + ' Open the task to check the earlier review request.')
+            if (saved) throw new Error(reason(failure) + ' Open the task to check the earlier review request.')
             throw failure
           }
         } else await window.perkos.tasks.reviewAgain(task.id)
