@@ -554,8 +554,9 @@ it.each([false, true])('allows coordination reads, acknowledgments, drop-wait an
   const review = ctx.coordinator.ask(ctx.projects.task(task.id)!, 'Review again?', { kind: 'review-again', label: 'Review again' })
   await call(host, 'coordination.act', project.id, review)
   // Without a local repair service, the request is carried to the owner for review.
-  expect(ctx.coordinator.messages(project.id).find(message => message.id === review)).toMatchObject({ ok: true, answer: expect.stringContaining('reviewing') })
-  expect(ctx.oplog.get(`project:${project.id}`, 'coordination', review)?.['carry']).toBe(true)
+  expect(ctx.coordinator.messages(project.id).find(message => message.id === review)).toMatchObject({ ok: true, answer: 'Waiting for the computer that owns this review.' })
+  expect(ctx.oplog.get(`project:${project.id}`, 'coordination', review)).toMatchObject({ reviewAgainCarry: true, ok: true })
+  expect(ctx.oplog.get(`project:${project.id}`, 'coordination', review)?.['carry']).toBeUndefined()
   expect(ctx.projects.task(task.id)?.status).toBe('Review')
   expect((await steps(task)).some(line => /^task\.(approved|done) /.test(line))).toBe(false)
 })

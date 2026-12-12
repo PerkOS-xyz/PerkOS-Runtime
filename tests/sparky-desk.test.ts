@@ -34,6 +34,7 @@ import { Orgs } from '../src/main/core/orgs'
 import { OplogSync } from '../src/main/core/oplog-sync'
 import { ProjectChat } from '../src/main/core/project-chat'
 import { Projects } from '../src/main/core/projects'
+import { Repair } from '../src/main/core/repair'
 import { Roster } from '../src/main/core/roster'
 import type { BotRuntime, RuntimeChatRequest } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -1845,12 +1846,14 @@ describe("a project's own chat with Sparky", () => {
 
   it("says what Sparky decided on its own, and never the person's own Review again a second time", async () => {
     const ctx = await core(true)
+    await ctx.plugin(Repair, { everyMs: 0 })
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
     const { project, task } = stuck(ctx)
     // The person presses Review again on Sparky's question: their own line says it, so it is not news.
-    const question = ctx.coordinator.ask(task, 'Review it again?', { kind: 'review-again', label: 'Review again' })
+    const question = ctx.coordinator.ask(ctx.projects.task(task.id, project.id)!, 'Review it again?', { kind: 'review-again', label: 'Review again' })
     ctx.coordinator.act(project.id, question, { kind: 'person' })
     expect(ctx.coordinator.messages(project.id).find(message => message.id === question)).toMatchObject({ ok: true, answer: 'Sparky is reviewing Checkout page again.' })
+    expect(ctx.projects.task(task.id, project.id)?.repair?.note).toBe(ASKED_AGAIN)
     await vi.advanceTimersByTimeAsync(60)
     expect(cards(ctx.sparkyDesk.history(project.id), 'news')).toEqual([])
     expect(ctx.sparkyDesk.unread()).toEqual({})
@@ -1909,6 +1912,7 @@ describe("a project's own chat with Sparky", () => {
 
   it('says a start, another review and a dropped wait only for a task that shows it', async () => {
     const ctx = await core(true)
+    await ctx.plugin(Repair, { everyMs: 0 })
     const { project, task } = stuck(ctx)
     const second = ctx.projects.createTask({ projectId: project.id, name: 'Cart' })
     ctx.projects.record(second.id, { status: 'Review', result: 'Built it.', reviewNotice: 'Waiting for you: checks: npm test' })
@@ -1924,8 +1928,9 @@ describe("a project's own chat with Sparky", () => {
     expect(said(project.id, 'drop-wait', [waiting.id])).toMatchObject({ content: `${waiting.code} Price list could not: It still waits for a task that is stuck in Review.`, card: { taskIds: [] } })
 
     // Review again from Sparky's question settles the question; from the card, the task keeps the ask.
-    const question = ctx.coordinator.ask(task, 'Review it again?', { kind: 'review-again', label: 'Review again' })
+    const question = ctx.coordinator.ask(ctx.projects.task(task.id, project.id)!, 'Review it again?', { kind: 'review-again', label: 'Review again' })
     ctx.coordinator.act(project.id, question, { kind: 'person' })
+    expect(ctx.projects.task(task.id, project.id)?.repair?.note).toBe(ASKED_AGAIN)
     ctx.projects.record(second.id, { repair: { version: '1', count: 0, done: [], times: [], note: ASKED_AGAIN }, reviewNotice: null })
     expect(said(project.id, 'review-again', [task.id, second.id])).toMatchObject({ content: `You asked for another review of ${task.code} Checkout page and ${second.code} Cart.`, card: { taskIds: [task.id, second.id] } })
 

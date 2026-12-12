@@ -14,6 +14,8 @@ import { LINK_ACTIONS, type CoreEvent, type ReviewRecord } from '../src/shared/c
 import { AT_THE_WINDOW, BY_ITSELF } from '../src/shared/initiator'
 import { projectChatId } from '../src/shared/chats'
 import { Chats } from '../src/main/core/chats'
+import { Coordinator } from '../src/main/core/coordinator'
+import { Repair } from '../src/main/core/repair'
 import { Home } from '../src/main/core/home'
 import { Knowledge } from '../src/main/core/knowledge'
 import { OWNER_OPEN_REVIEW_RULES, reviewRuleData, reviewRuleDigest, type KnowledgeSourceSpan } from '../src/main/core/knowledge/receipts'
@@ -366,6 +368,59 @@ it('pulls a lent project over a one-way read-only link only while its lender kee
   await expect(laptop.ctx.oplogSync.refreshProject(project.id)).resolves.toBe(false)
   await expect(laptop.ctx.oplogSync.sync(homeId, [scope])).resolves.toMatchObject([{ scope, pulled: { applied: 0, refused: 0 } }])
   expect(laptop.ctx.oplog.get(scope, 'note', 'after')).toBeUndefined()
+})
+
+it.each([false, true])('only applies an exact review request already delivered when its direct link is revoked (%s)', async delivered => {
+  const { home, laptop, homeId } = await pair({ manual: true })
+  const owner = home.ctx
+  const source = laptop.ctx
+  for (const { ctx, dataDir } of [home, laptop]) {
+    await ctx.plugin(Runtimes)
+    await ctx.plugin(Chats, { dataDir })
+    await ctx.plugin(Work, { dataDir, reviewSpacingMs: 0 })
+    await ctx.plugin(Roster)
+    await ctx.plugin(Coordinator)
+  }
+  await owner.plugin(Repair, { everyMs: 0 })
+  const project = owner.projects.create({ orgId: owner.orgs.active(), name: 'Review on the owner' })
+  owner.projects.setReview(project.id, 'person')
+  const scope = 'project:' + project.id
+  const task = owner.projects.createTask({ projectId: project.id, name: 'Reviewed delivery', ownerNode: owner.nodes.self().id })
+  const delivery = owner.projects.record(task.id, { status: 'Review', result: 'Review artifact',
+    reviewRounds: 4, reviewNotice: 'The person needs to review this task.' })
+  expect(delivery.ownerNode).toBe(homeId)
+  const question = owner.coordinator.ask(delivery, 'Review this again?', { kind: 'review-again', label: 'Review again' })
+  source.projects.adopt(project)
+  await source.oplogSync.sync(homeId, [scope])
+  expect(source.coordinator.messages(project.id).find(row => row.id === question)?.action?.kind).toBe('review-again')
+  // Persist the normal action only on the sending side, with automatic sync off.
+  source.coordinator.act(project.id, question, { kind: 'person' })
+  expect(owner.oplog.get(scope, 'coordination', question)?.reviewAgainCarry).toBeUndefined()
+  const pending = source.oplog.since(scope, owner.oplog.vector(scope))
+  expect(pending).toContainEqual(expect.objectContaining({ field: 'reviewAgainCarry', entityId: question, value: true, signature: expect.any(String) }))
+
+  const remote = home.remote!
+  const devices = remote.status().devices
+  expect(devices).toHaveLength(1)
+  const grant = linkGrants.get(owner.root)?.(source.nodes.self().id)!
+  expect(linkCall(owner, grant, 'oplog.apply', [scope, pending]).allowed).toBe(true)
+  const scoped = { ...grant, projects: [project.id], may: ['see state', 'assign tasks'] as typeof grant.may }
+  expect(linkCall(owner, scoped, 'coordination.act', [project.id, question]).allowed).toBe(true)
+  expect(linkCall(owner, scoped, 'oplog.apply', [scope, pending]).allowed).toBe(false)
+  if (delivered) {
+    await source.nodes.call(homeId, 'oplog.apply', [scope, pending], BY_ITSELF)
+    expect(owner.oplog.get(scope, 'coordination', question)?.reviewAgainCarry).toBe(true)
+  }
+  remote.revoke(devices[0]!.id)
+  expect(linkGrants.get(owner.root)?.(source.nodes.self().id)).toBeUndefined()
+  await expect(source.nodes.call(homeId, 'oplog.apply', [scope, pending], BY_ITSELF)).rejects.toThrow()
+  const review = vi.spyOn(owner.repair, 'reviewAgain')
+  await owner.repair.pass()
+  expect(review).toHaveBeenCalledTimes(delivered ? 1 : 0)
+  expect(owner.projects.task(task.id)?.reviewRounds).toBe(delivered ? undefined : 4)
+  const result = owner.oplog.get(scope, 'coordination', question)
+  expect(result?.reviewAgainCarry).toBe(delivered ? true : undefined)
+  expect(result?.carried).toBe(delivered ? true : undefined)
 })
 
 it('catching up an offline laptop after 40 days sends current values and keeps unacknowledged history on the source', async () => {

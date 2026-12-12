@@ -6,8 +6,9 @@ import { Context } from '@deepseek-ai/cordis'
 import { afterEach, expect, it, vi } from 'vitest'
 import { Bots } from '../src/main/core/bots'
 import { Health } from '../src/main/core/health'
+import { EXACT_REVIEW_QUESTION, REVIEW_QUESTION_CHANGED } from '../src/main/core/review-question'
 import { Chats } from '../src/main/core/chats'
-import { Coordinator } from '../src/main/core/coordinator'
+import { Coordinator, postReviewEscalation } from '../src/main/core/coordinator'
 import { Log, type LogEntry } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -22,7 +23,7 @@ import * as knowledgeNote from '../src/main/core/knowledge/note'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
 import { projectScope, TASK } from '../src/main/core/board'
 import { manualMergeLine, reviewCardLine } from '../src/shared/review'
-import { attemptReviews, roundLimitRethinking, roundTwoRethinking } from '../src/shared/review-rounds'
+import { attemptReviews, roundLimitRethinking, roundTwoRethinking, stoppedReviewRounds } from '../src/shared/review-rounds'
 import { CHANGED_AFTER_MAIN, decideNotice, MERGE_CARD_CONFLICT, NETWORK_RETRY_LIMIT, NETWORK_RETRY_MS, noticeLine, REVIEW_AFTER_MAIN, reviewExit } from '../src/shared/review-exits'
 import { TASK_LEASE_TAKEOVER_MS } from '../src/shared/routing'
 import { projectChatId } from '../src/shared/chats'
@@ -39,8 +40,8 @@ afterEach(async () => {
   asked = []
 })
 
-async function machine(view?: () => Promise<GitPullRequest | undefined>, github = async (_args: readonly string[]): Promise<string> => { throw new Error('Fake GitHub: unexpected call') }): Promise<Context> {
-  const dir = mkdtempSync(join(tmpdir(), 'perkos-repair-'))
+async function machine(view?: () => Promise<GitPullRequest | undefined>, github = async (_args: readonly string[]): Promise<string> => { throw new Error('Fake GitHub: unexpected call') },
+  dir = mkdtempSync(join(tmpdir(), 'perkos-repair-'))): Promise<Context> {
   vi.spyOn(mergePolicy, 'reviewedTree').mockResolvedValue('review-tree')
   const ctx = new Context()
   machines.push({ ctx, dir })
@@ -1247,4 +1248,173 @@ it.each([
     expect(reviewCardLine('reviewer', current)).toBe(CHANGED_AFTER_MAIN)
     expect(github).not.toHaveBeenCalled()
   }
+})
+
+
+it('does not restart another review from a saved old question', async () => {
+  const ctx = await machine()
+  const { project, task } = board(ctx)
+  const earlier = ctx.projects.record(task.id, { status: 'Review', result: 'First delivery',
+    reviewTree: 'first', reviewRounds: 4, reviewNotice: 'The person needs to review this task.' })
+  ctx.projects.record(task.id, { result: 'Replacement delivery', reviewTree: 'second', reviewRounds: 4 })
+  const message = ctx.coordinator.ask(earlier, 'Review this delivery again?', { kind: 'review-again', label: 'Review again' })
+  expect(() => ctx.coordinator.act(project.id, message, { kind: 'person' })).toThrow(REVIEW_QUESTION_CHANGED)
+  expect(ctx.projects.task(task.id)).toMatchObject({ result: 'Replacement delivery', reviewRounds: 4 })
+  expect(ctx.oplog.get(projectScope(project.id), 'coordination', message)).toMatchObject({
+    ok: true, carried: true, answer: REVIEW_QUESTION_CHANGED,
+  })
+})
+
+it.each(['exact', 'superseded', 'legacy'] as const)('reconciles a saved %s review question only on the owner after reopening', async kind => {
+  const source = await machine()
+  const { project, task } = board(source)
+  source.projects.setReview(project.id, 'person')
+  const first = source.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewTree: 'first',
+    reviewRounds: 4, reviewNotice: 'The person needs to review this task.' })
+  const message = source.coordinator.ask(first, 'Review this delivery again?', { kind: 'review-again', label: 'Review again' })
+  const scope = projectScope(project.id)
+  const record = () => source.oplog.get(scope, 'coordination', message)
+  if (kind === 'legacy') {
+    source.oplog.write(scope, 'coordination', message, { carry: true, ok: true, action: { kind: 'review-again', label: 'Review again' } })
+  } else {
+    const caller = vi.spyOn(source.nodes, 'self').mockReturnValue({ id: 'laptop', name: 'Laptop' })
+    try {
+      expect(record()?.action).toMatchObject({ kind: EXACT_REVIEW_QUESTION, revision: expect.stringMatching(/^[a-f0-9]{64}$/) })
+      source.coordinator.act(project.id, message, { kind: 'person' })
+      source.coordinator.act(project.id, message, { kind: 'person' })
+      expect(record()).toMatchObject({ ok: true, reviewAgainCarry: true, answer: 'Waiting for the computer that owns this review.' })
+      expect(record()?.carry).toBeUndefined()
+      expect(record()?.carried).toBeUndefined()
+    } finally { caller.mockRestore() }
+  }
+  if (kind === 'superseded') source.projects.record(task.id, { result: 'Replacement delivery', reviewTree: 'second', reviewRounds: 4 })
+  const original = machines.pop()!
+  await source.fiber.dispose()
+  const owner = await machine(undefined, undefined, original.dir)
+  const restart = vi.spyOn(owner.repair, 'reviewAgain')
+  if (kind === 'exact') {
+    owner.db.database.exec(`
+      CREATE TEMP TRIGGER interrupt_review_ack BEFORE INSERT ON ops
+      WHEN NEW.entity = 'coordination' AND NEW.field = 'carried'
+      BEGIN SELECT RAISE(ABORT, 'Review acknowledgment interrupted'); END;
+    `)
+    await expect(owner.repair.pass()).rejects.toThrow('Review acknowledgment interrupted')
+    expect(owner.projects.task(task.id)?.reviewRounds).toBe(4)
+    expect(owner.oplog.get(scope, 'coordination', message)?.carried).toBeUndefined()
+    owner.db.database.exec('DROP TRIGGER interrupt_review_ack')
+    restart.mockClear()
+  }
+  await owner.repair.pass()
+  await owner.repair.pass()
+  expect(restart).toHaveBeenCalledTimes(kind === 'exact' ? 1 : 0)
+  expect(owner.projects.task(task.id)?.reviewRounds).toBe(kind === 'exact' ? undefined : 4)
+  expect(owner.oplog.get(scope, 'coordination', message)).toMatchObject({
+    ok: true, carried: true, answer: kind === 'exact' ? expect.stringContaining('is reviewing') : REVIEW_QUESTION_CHANGED,
+  })
+})
+
+it.each(['behind', 'missing'] as const)('lets a %s replica queue a separately arrived question without settling it', async state => {
+  const owner = await machine()
+  const author = await machine()
+  const replica = await machine()
+  const { project, task } = board(owner)
+  owner.projects.setReview(project.id, 'person')
+  const scope = projectScope(project.id)
+  for (const host of [owner, author, replica]) {
+    writeFileSync(join(host.db.dataDir!, 'devices.json'), JSON.stringify([owner, author, replica]
+      .filter(peer => peer !== host).map(peer => ({ nodeId: peer.nodes.self().id, key: peer.nodes.key!.jwk }))))
+  }
+  for (const peer of [author, replica]) peer.projects.adopt(project)
+  const copy = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
+  // The author sees the delivery. The replica has only the earlier Backlog card, or no task yet.
+  if (state === 'behind') copy(owner, replica)
+  owner.projects.record(task.id, { status: 'Review', result: 'Current delivery', reviewTree: 'new-tree',
+    reviewRounds: 4, reviewNotice: 'The person needs to review this task.' })
+  copy(owner, author)
+  const question = author.coordinator.ask(author.projects.task(task.id)!, 'Review this delivery again?', { kind: 'review-again', label: 'Review again' })
+  // Authors can be caught up independently in the project log: deliver only this author's signed operations.
+  replica.oplog.apply(scope, author.oplog.since(scope, replica.oplog.vector(scope)).filter(op => op.node === author.nodes.self().id))
+  const message = (ctx: Context) => ctx.oplog.get(scope, 'coordination', question)
+  expect(replica.projects.task(task.id)?.status).toBe(state === 'behind' ? 'Backlog' : undefined)
+  // Older coordinators only render rows whose wire kind is question or escalation.
+  expect(message(replica)).toMatchObject({ kind: EXACT_REVIEW_QUESTION, action: { kind: EXACT_REVIEW_QUESTION } })
+  expect(replica.coordinator.messages(project.id).find(row => row.id === question)).toMatchObject({
+    kind: 'question', action: { kind: 'review-again' },
+  })
+  replica.coordinator.settle(project.id)
+  expect(message(replica)?.ok).toBeUndefined()
+  expect(() => replica.coordinator.act(project.id, question, { kind: 'person' })).not.toThrow()
+  expect(message(replica)).toMatchObject({ reviewAgainCarry: true, answer: 'Waiting for the computer that owns this review.' })
+  expect(message(replica)?.carried).toBeUndefined()
+
+  copy(author, owner)
+  copy(owner, replica)
+  expect(replica.projects.task(task.id)?.reviewRounds).toBe(4)
+  expect(message(replica)?.carried).toBeUndefined()
+  copy(replica, owner)
+  const review = vi.spyOn(owner.repair, 'reviewAgain')
+  await owner.repair.pass()
+  await owner.repair.pass()
+  expect(review).toHaveBeenCalledOnce()
+  expect(owner.projects.task(task.id)?.reviewRounds).toBeUndefined()
+  copy(owner, replica)
+  expect(message(replica)).toMatchObject({ ok: true, carried: true, answer: expect.stringContaining('is reviewing') })
+})
+
+it.each(['open', 'queued'] as const)('settles a deleted task’s %s Review question only on its owner', async state => {
+  const owner = await machine()
+  const replica = await machine()
+  const { project, task } = board(owner)
+  const delivery = owner.projects.record(task.id, { status: 'Review', result: 'The delivery',
+    reviewRounds: 4, reviewNotice: 'Needs another review.' })
+  expect(delivery.ownerNode).toBe(owner.nodes.self().id)
+  const scope = projectScope(project.id)
+  for (const [host, peer] of [[owner, replica], [replica, owner]] as const) {
+    writeFileSync(join(host.db.dataDir!, 'devices.json'), JSON.stringify([
+      { nodeId: peer.nodes.self().id, key: peer.nodes.key!.jwk },
+    ]))
+  }
+  replica.projects.adopt(project)
+  const copy = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
+  const question = owner.coordinator.ask(delivery, 'Review this delivery again?', { kind: 'review-again', label: 'Review again' })
+  const message = (host: Context) => host.oplog.get(scope, 'coordination', question)
+  copy(owner, replica)
+  if (state === 'queued') {
+    replica.coordinator.act(project.id, question, { kind: 'person' })
+    expect(message(replica)?.reviewAgainCarry).toBe(true)
+    copy(replica, owner)
+  }
+  const review = vi.spyOn(owner.repair, 'reviewAgain')
+  owner.projects.removeTask(task.id)
+  expect(owner.projects.task(task.id)).toBeUndefined()
+  replica.oplog.apply(scope, owner.oplog.since(scope, replica.oplog.vector(scope)).filter(op => op.entity === TASK))
+  expect(replica.oplog.get(scope, TASK, task.id)).toMatchObject({ deleted: true, ownerNode: owner.nodes.self().id })
+  expect(replica.projects.task(task.id)).toBeUndefined()
+  replica.coordinator.settle(project.id)
+  expect(replica.coordinator.applyReviewQuestion(project.id, question)).toBe('waiting')
+  expect(message(replica)?.carried).toBeUndefined()
+  if (state === 'queued') expect(owner.coordinator.applyReviewQuestion(project.id, question)).toBe('stale')
+  else owner.coordinator.settle(project.id)
+  const settled = { ok: true, carried: true, answer: REVIEW_QUESTION_CHANGED }
+  expect(message(owner)).toMatchObject(settled)
+  expect(owner.coordinator.settle(project.id)).toBe(0)
+  expect(owner.coordinator.applyReviewQuestion(project.id, question)).toBe('stale')
+  expect(review).not.toHaveBeenCalled()
+  copy(owner, replica)
+  expect(message(replica)).toMatchObject(settled)
+})
+
+it('keeps an exact Review question unchanged when another delivery escalates', async () => {
+  const owner = await machine()
+  const { project, task } = board(owner)
+  const first = owner.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewRounds: 4 })
+  const question = owner.coordinator.ask(first, 'Review the first delivery?', { kind: 'review-again', label: 'Review again' })
+  const scope = projectScope(project.id)
+  const original = owner.oplog.get(scope, 'coordination', question)
+  const replacement = owner.projects.record(task.id, { result: 'Replacement delivery', reviewNotice: stoppedReviewRounds(4) })
+  postReviewEscalation(owner, replacement, 'The replacement has a different review problem.', 'Review the replacement?')
+  expect(owner.oplog.get(scope, 'coordination', question)).toEqual(original)
+  expect(owner.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
+    text: 'Review the replacement?', detail: 'The replacement has a different review problem.',
+  }))
 })

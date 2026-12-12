@@ -606,19 +606,18 @@ export class Repair extends Service {
     const scope = projectScope(project.id)
     for (const message of this.ctx.oplog.list(scope, MESSAGE)) {
       const fields = message.fields
-      if (fields['carry'] !== true || fields['carried'] === true) continue
+      if (fields['carried'] === true) continue
       const action = fields['action'] as { kind?: string; nodeId?: string } | undefined
-      if (action?.kind === 'keep-latest' && action.nodeId === self) {
+      if (fields['carry'] === true && action?.kind === 'keep-latest' && action.nodeId === self) {
         this.ctx.nodes.keepLatest(true)
         writes.push({ scope, entity: MESSAGE, id: message.id, fields: { carried: true } })
         continue
       }
-      if (typeof fields['taskId'] !== 'string') continue
-      if (project.selfRepair === false) continue
+      const reviewRequest = fields['reviewAgainCarry'] === true || (fields['carry'] === true && action?.kind === 'review-again')
+      if (!reviewRequest || typeof fields['taskId'] !== 'string' || project.selfRepair === false) continue
       const task = tasks.get(fields['taskId'])
       if (task === undefined || task.ownerNode !== self) continue
-      writes.push({ scope, entity: MESSAGE, id: message.id, fields: { carried: true } })
-      this.reviewAgain(task)
+      this.ctx.get('coordinator')?.applyReviewQuestion(project.id, message.id)
     }
   }
 
