@@ -248,7 +248,8 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
   const archiveApproval = { request: vi.fn<NonNullable<NonNullable<ConstructorParameters<typeof KernelExecution>[1]['cloudReservation']>['archiveApproval']>['request']>(),
     open: vi.fn() }
   const requestMaterializationGrant = vi.fn(async () => ({ token: permit, expiresAt }))
-  const connector = { destination: endpoint, deviceIdentity: { cert: certificate, key: readFileSync(keyFile) }, requestArchiveGrant, archiveApproval, stagingApproval, requestMaterializationGrant, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
+  const requestActivationGrant = vi.fn(async () => ({ token: permit, expiresAt }))
+  const connector = { destination: endpoint, deviceIdentity: { cert: certificate, key: readFileSync(keyFile) }, requestArchiveGrant, archiveApproval, stagingApproval, requestMaterializationGrant, requestActivationGrant, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
     ({ intent, token: permit, expiresAt: new Date(Date.now() + 60_000).toISOString() })) }
   const reserve = vi.spyOn(CloudReservation, 'reserveKernelCloudTransfer')
     .mockRejectedValueOnce(new Error('The Kernel did not confirm transfers.destination.receive.'))
@@ -264,12 +265,15 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     creationReceipt: { receiptId: 'creation_receipt', commandKeyDigest: 'sha256:' + 'c'.repeat(64),
       payloadDigest: attestation.payloadDigest, body: { status: 'retired' } },
   } } }
-  const content = { contentBase64Url: 'YWJj', proofs, coverageProof: {} }
+  const archiveDigest = 'sha256:' + 'd'.repeat(64)
+  const content = { contentBase64Url: 'YWJj', proofs, coverageProof: { coverage: { archiveDigest }, signature } }
   const loadArchive = vi.spyOn(CloudReservation, 'readKernelCloudArchive').mockResolvedValue(content)
   const staged = { state: 'staged' as const, receiptId: 'kernel-stage-receipt' }
   const stageSend = vi.spyOn(CloudReservation, 'stageKernelCloudArchive').mockResolvedValue(staged)
   const materialized = { state: 'materialized' as const, receiptId: 'materialized-exact-task' }
   const materializeSend = vi.spyOn(CloudReservation, 'materializeKernelCloudTask').mockResolvedValue(materialized)
+  const activated = { state: 'activated' as const, receiptId: 'activation-exact-task' }
+  const activateSend = vi.spyOn(CloudReservation, 'activateKernelCloudTask').mockResolvedValue(activated)
   const confirm = vi.fn(async (_details: import('../src/shared/kernel-execution').KernelCloudReservationConfirmation) => true)
   const confirmTask = vi.fn<(details: import('../src/shared/kernel-execution').KernelCloudTransferTaskConfirmation) => Promise<boolean>>(async () => true)
   const host = { pickFolder: async () => undefined, openExternal: async () => undefined, confirmCloudTransferReservation: confirm,
@@ -345,6 +349,8 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     const stageMethod = 'kernelExecution.cloudStagingApproval'
     const submitStage = (selection: string) => desktop!.handlers['kernelExecution.stageCloudTransferArchive']!(project.id, selection)
     const submitMaterialization = (selection: string, stagedId: string) => desktop!.handlers['kernelExecution.materializeCloudTransferTask']!(project.id, selection, stagedId)
+    const submitActivation = (selection: string, materializedId: string) =>
+      desktop!.handlers['kernelExecution.activateCloudTransferTask']!(project.id, selection, materializedId)
     const staging = (selection: string, action: 'open' | 'check') => desktop!.handlers[stageMethod]!(project.id, selection, action)
     const approveExport = (selection: string) => desktop!.handlers['kernelExecution.openCloudArchiveApproval']!(project.id, selection)
     const select = (selection: string) => desktop!.handlers[selectMethod]!(project.id, selection)
@@ -372,6 +378,7 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
       expect(() => mcp.handlers['kernelExecution.openCloudArchiveApproval']!(project.id, eligible.revision)).toThrow()
       expect(() => mcp.handlers['kernelExecution.stageCloudTransferArchive']!(project.id, eligible.revision)).toThrow()
       expect(() => mcp.handlers['kernelExecution.materializeCloudTransferTask']!(project.id, eligible.revision, staged.receiptId)).toThrow()
+      expect(() => mcp.handlers['kernelExecution.activateCloudTransferTask']!(project.id, eligible.revision, materialized.receiptId)).toThrow()
       expect(() => mcp.handlers['kernelExecution.previewCloudTransfer']!(project.id)).toThrow()
     } finally { mcp.dispose() }
     expect(confirmTask).not.toHaveBeenCalled()
@@ -548,6 +555,46 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     expect(readFileSync(materializationFile, 'utf8')).not.toContain(permit)
     await expect(retry()).resolves.toEqual(materialized)
     expect(materializeSend).toHaveBeenCalledTimes(2)
+    const activate = () => submitActivation(eligible.revision, materialized.receiptId)
+    expect(display()).toMatchObject({ materialization: materialized, activationAvailable: true })
+    await expect(submitActivation(eligible.revision, staged.receiptId)).rejects.toThrow('exact materialized task')
+    await expect(activate()).rejects.toThrow('Load the exact approved archive')
+    expect(requestActivationGrant).not.toHaveBeenCalled()
+    requestArchiveGrant.mockResolvedValueOnce(grant)
+    await expect(readArchive(eligible.revision)).resolves.toBe(true)
+    requestActivationGrant.mockImplementationOnce(async () => {
+      ctx.emit('account/changed', undefined)
+      return { token: permit, expiresAt }
+    })
+    await expect(activate()).rejects.toThrow(/aborted/i)
+    expect(activateSend).not.toHaveBeenCalled()
+    requestArchiveGrant.mockResolvedValueOnce(grant)
+    await expect(readArchive(eligible.revision)).resolves.toBe(true)
+    activateSend.mockRejectedValueOnce(new Error('Lost activation response.'))
+    await expect(activate()).rejects.toThrow('Lost activation')
+    expect(display().activation).toEqual({ state: 'request-started' })
+    desktop?.dispose()
+    await ctx.fiber.dispose()
+    ctx = await boot(dir)
+    await load()
+    await expect(activate()).rejects.toThrow('Load the exact approved archive')
+    requestArchiveGrant.mockResolvedValueOnce(grant)
+    loadArchive.mockResolvedValueOnce({ ...content, coverageProof: { coverage: { archiveDigest: 'sha256:' + 'e'.repeat(64) }, signature } })
+    await expect(readArchive(eligible.revision)).resolves.toBe(true)
+    await expect(activate()).rejects.toThrow('original approved archive')
+    requestArchiveGrant.mockResolvedValueOnce(grant)
+    await expect(readArchive(eligible.revision)).resolves.toBe(true)
+    await expect(Promise.all([activate(), activate()])).resolves.toEqual([activated, activated])
+    expect(requestActivationGrant).toHaveBeenLastCalledWith(expect.objectContaining({ subject: {
+      destinationReceiptId: archive.destinationReceiptId, materializedReceiptId: materialized.receiptId,
+      sourceReceiptId, taskId, taskRevision, archiveDigest,
+    } }), expect.any(AbortSignal))
+    expect(activateSend).toHaveBeenCalledTimes(2)
+    expect(display()).toMatchObject({ materialization: materialized, activation: activated })
+    const activationRecord = readFileSync(join(dir, 'kernel-cloud-reservations', preview.key + '.activate.json'), 'utf8')
+    for (const secret of [permit, content.contentBase64Url, signature]) expect(activationRecord).not.toContain(secret)
+    await expect(activate()).resolves.toEqual(activated)
+    expect(activateSend).toHaveBeenCalledTimes(2)
     requestArchiveGrant.mockResolvedValueOnce(grant)
     loadArchive.mockImplementationOnce(async () => {
       ctx.emit('account/changed', undefined)
@@ -572,6 +619,8 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     reserve.mockRestore()
     loadArchive.mockRestore()
     stageSend.mockRestore()
+    materializeSend.mockRestore()
+    activateSend.mockRestore()
     await ctx.fiber.dispose()
     rmSync(dir, { recursive: true, force: true })
   }

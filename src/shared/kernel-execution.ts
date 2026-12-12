@@ -26,7 +26,11 @@ export interface KernelCloudTransferPreview {
   materializationAvailable?: true
   materializationNeedsArchive?: true
   materialization?: KernelCloudMaterializationState
+  activationAvailable?: true
+  activation?: KernelCloudActivationState
 }
+
+export type KernelCloudActivationState = { state: 'request-started' | 'needs-recovery' } | { state: 'activated'; receiptId: string }
 
 export type KernelCloudMaterializationState = { state: 'request-started' | 'needs-recovery' } | { state: 'materialized'; receiptId: string }
 export type KernelCloudStagingState = { state: 'request-started' | 'needs-recovery' } | { state: 'staged'; receiptId: string }

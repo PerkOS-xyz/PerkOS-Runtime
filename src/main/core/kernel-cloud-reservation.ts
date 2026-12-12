@@ -12,7 +12,8 @@ const maxArchiveBytes = 128 * 1024
 export const archivedTaskExportCommand = 'transfers.source.exportTaskContent'
 const stageCommand = 'transfers.destination.stageTaskContent'
 export const materializeTaskCommand = 'transfers.destination.materializeTask'
-type TransferCommand = Command | typeof archivedTaskExportCommand | typeof stageCommand | typeof materializeTaskCommand
+export const activateTaskCommand = 'transfers.destination.activateTask'
+type TransferCommand = Command | typeof archivedTaskExportCommand | typeof stageCommand | typeof materializeTaskCommand | typeof activateTaskCommand
 export interface ArchivedTaskSubject { sourceReceiptId: string; taskId: string; taskRevision: number }
 export interface ArchivedTaskExportGrant {
   token: string; expiresAt: string; intent: Intent; command: typeof archivedTaskExportCommand; subject: ArchivedTaskSubject
@@ -184,6 +185,7 @@ export async function readKernelCloudArchive(options: Omit<Reservation, 'grant' 
 type CloudArchive = Awaited<ReturnType<typeof readKernelCloudArchive>>
 type StagingSubject = { destinationReceiptId: string; taskId: string; taskRevision: number }
 export type MaterializationSubject = StagingSubject & { stagedReceiptId: string }
+export type ActivationSubject = StagingSubject & { materializedReceiptId: string; sourceReceiptId: string; archiveDigest: string }
 export type MaterializationProofs = { sourceProof: unknown; contentProof: unknown; provenanceProof: unknown }
 
 export function validMaterializationSubject(subject: MaterializationSubject) {
@@ -292,6 +294,52 @@ export async function materializeKernelCloudTask(options: Pick<Reservation, 'int
     field(answer, 'kind') === 'MaterializedTaskReceipt' && field(receipt, 'status') === 'materialized' && identifier(receiptId) &&
     identifier(importCommitId) && Object.entries(subject).every(([key, expected]) => field(receipt, key) === expected), command)
   return { state: 'materialized' as const, receiptId }
+}
+
+export function validActivationSubject(subject: ActivationSubject) {
+  return Object.keys(subject).length === 6 && identifier(subject.destinationReceiptId) && identifier(subject.materializedReceiptId) &&
+    identifier(subject.sourceReceiptId) && identifier(subject.taskId) && Number.isSafeInteger(subject.taskRevision) &&
+    subject.taskRevision > 0 && sha256(subject.archiveDigest)
+}
+
+export function cloudActivationArchiveDigest(archive: CloudArchive) {
+  const digest = field(field(archive.coverageProof, 'coverage'), 'archiveDigest')
+  if (typeof digest !== 'string' || !sha256(digest)) throw new Error('Load the approved archive again.')
+  return digest
+}
+
+/** Open admission only for the approved materialized task. The signed proofs exclude archive bytes. */
+export async function activateKernelCloudTask(options: Pick<Reservation, 'intent' | 'destination' | 'deviceIdentity'> & {
+  subject: ActivationSubject; archive: CloudArchive; grant: { token: string; expiresAt: string }
+}, signal: AbortSignal) {
+  const { intent, destination, deviceIdentity, subject, archive, grant } = options
+  const requestId = randomUUID()
+  const command = activateTaskCommand
+  if (!validActivationSubject(subject) || !/^pt_[a-f0-9]{32}_[A-Za-z0-9_-]{43}$/.test(grant.token) ||
+    !(Date.parse(grant.expiresAt) > Date.now())) throw new Error('The activation approval is invalid or expired.')
+  const { coverageProof } = archive
+  const { sourceProof, contentProof, provenanceProof } = archiveMaterializationProofs(archive, cloudStagingAttestationDigest(archive)) ?? {}
+  const manifestProof = field(archive.proofs, 'manifest')
+  const attestation = field(contentProof, 'attestation')
+  const body = { apiVersion, requestId, command, intent, subject, sourceProof, contentProof, provenanceProof, manifestProof, coverageProof }
+  requireReceipt(Boolean(sourceProof && contentProof && provenanceProof) && signed(manifestProof) && signed(coverageProof) &&
+    cloudActivationArchiveDigest(archive) === subject.archiveDigest && field(attestation, 'sourceReceiptId') === subject.sourceReceiptId &&
+    field(attestation, 'taskId') === subject.taskId && field(attestation, 'taskRevision') === subject.taskRevision &&
+    Buffer.byteLength(JSON.stringify(body)) <= 24 * 1024, command)
+  signal.throwIfAborted()
+  const answer = await post(endpoint(destination, deviceIdentity), command, grant.token, body, signal).catch(() => {
+    signal.throwIfAborted()
+    throw new Error('Kernel did not confirm activation. Recover the same materialized task.')
+  })
+  signal.throwIfAborted()
+  const receipt = field(answer, 'receipt')
+  const receiptId = field(receipt, 'receiptId')
+  requireReceipt(field(answer, 'apiVersion') === apiVersion && field(answer, 'requestId') === requestId &&
+    field(answer, 'kind') === 'SingleTaskActivationReceipt' && identifier(receiptId) && timestamp(field(receipt, 'recordedAt')) &&
+    field(receipt, 'destinationReceiptId') === subject.destinationReceiptId &&
+    field(receipt, 'materializedReceiptId') === subject.materializedReceiptId &&
+    field(receipt, 'sourceReceiptId') === subject.sourceReceiptId, command)
+  return { state: 'activated' as const, receiptId }
 }
 
 /** Executes an already approved transfer reservation, leaving the destination pending import. */

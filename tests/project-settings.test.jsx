@@ -323,8 +323,9 @@ it('selects the exact archived task after a separate action and clears it when a
   const listeners = new Set()
   const stageCloudTransferArchive = vi.fn()
   const materializeCloudTransferTask = vi.fn()
+  const activateCloudTransferTask = vi.fn()
   window.perkos.kernelExecution = { view, previewCloudTransfer, selectCloudTransferTask, loadCloudTransferArchive, openCloudArchiveApproval,
-    cloudStagingApproval, stageCloudTransferArchive, materializeCloudTransferTask }
+    cloudStagingApproval, stageCloudTransferArchive, materializeCloudTransferTask, activateCloudTransferTask }
   window.perkos.onEvent = listener => {
     listeners.add(listener)
     return () => listeners.delete(listener)
@@ -391,8 +392,8 @@ it('selects the exact archived task after a separate action and clears it when a
     throw new Error('Materialization reply was lost.')
   }).mockImplementationOnce(async () => {
     const materialization = { state: 'materialized', receiptId: 'import-receipt' }
-    previewCloudTransfer.mockResolvedValue({ ...loaded, staging: { state: 'staged', receiptId: 'kernel-receipt' },
-      materializationAvailable: true, materialization })
+    previewCloudTransfer.mockResolvedValue({ ...loaded, archiveLoaded: undefined, staging: { state: 'staged', receiptId: 'kernel-receipt' },
+      materializationAvailable: true, materialization, activationAvailable: true })
     return materialization
   })
   await click('Materialize staged task')
@@ -401,6 +402,26 @@ it('selects the exact archived task after a separate action and clears it when a
   expect(materializeCloudTransferTask.mock.calls).toEqual(Array(2).fill(['p', taskSelection.revision, 'kernel-receipt']))
   expect(container.textContent).toContain('Task materialized at the destination. Receipt import-receipt. Activation requires separate approval.')
   expect(buttons('Materialize staged task')).toHaveLength(0)
+  expect(buttons('Activate task at destination')).toHaveLength(0)
+  const canActivate = { ...loaded, staging: { state: 'staged', receiptId: 'kernel-receipt' },
+    materializationAvailable: true, activationAvailable: true,
+    materialization: { state: 'materialized', receiptId: 'import-receipt' } }
+  previewCloudTransfer.mockResolvedValue(canActivate)
+  loadCloudTransferArchive.mockResolvedValueOnce(true)
+  await click('Load approved archive')
+  activateCloudTransferTask.mockImplementationOnce(async () => {
+    previewCloudTransfer.mockResolvedValue({ ...canActivate, activation: { state: 'request-started' } })
+    throw new Error('Activation reply was lost.')
+  }).mockImplementationOnce(async () => {
+    const activation = { state: 'activated', receiptId: 'activation-receipt' }
+    previewCloudTransfer.mockResolvedValue({ ...canActivate, activation })
+    return activation
+  })
+  await click('Activate task at destination')
+  await click('Recover activation receipt')
+  expect(activateCloudTransferTask.mock.calls).toEqual(Array(2).fill(['p', taskSelection.revision, 'import-receipt']))
+  expect(container.textContent).toContain('Task activated at the destination. Receipt activation-receipt.')
+  expect(buttons('Activate task at destination')).toHaveLength(0)
 })
 
 it('discloses file and note access under the Full access selection', async () => {
