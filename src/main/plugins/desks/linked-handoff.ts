@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Project, Task } from '../../../shared/contract'
-import type { LinkedDeskHandoffClaim, LinkedDeskHandoffDestination } from '../../../shared/desk-handoff'
+import type { LinkedDeskFollowUpDestination, LinkedDeskHandoffClaim, LinkedDeskHandoffDestination } from '../../../shared/desk-handoff'
 import { buildAgentExclusion, buildNodeExclusion } from '../../../shared/routing'
 import { runtimeAccess } from '../../../shared/setup'
 import { field } from '../../core/json'
@@ -21,6 +21,23 @@ function assignedSeats(project: Project) {
 function destinationSeats(project: Project) {
   return assignedSeats(project).filter(seat => seat.role.trim().toLowerCase() !== 'reviewer'
     && !buildNodeExclusion(project, seat.nodeId) && !buildAgentExclusion(project, seat.nodeId, seat.agentId))
+}
+
+export function localFollowUpDestination(ctx: Context, source: Project, project: Project, claim: LinkedDeskHandoffClaim): LinkedDeskFollowUpDestination | undefined {
+  if (project.orgId !== source.orgId || ctx.projects.boardColumns(project.id)) return undefined
+  const self = ctx.nodes.self().id
+  const seats = destinationSeats(project).filter(member => member.nodeId === self && member.agentId === claim.agentId)
+  const seat = seats[0]
+  const bot = ctx.bots.get(claim.agentId)
+  const runtime = bot && ctx.runtimes.get(bot.runtime)
+  if (seats.length !== 1 || !seat || !bot || !runtime || bot.role.trim().toLowerCase() === 'reviewer'
+    || (bot.orgId !== undefined && bot.orgId !== project.orgId)
+    || !runtimeAccess(runtime.id, runtime.accessLevels).includes(project.access ?? 'ask')) return undefined
+  const folder = ctx.projects.readyFolder(project.id)
+  if (!folder) return undefined
+  return { projectId: project.id, name: project.name, seatId: seat.id, seatName: seat.name,
+    key: digest([source.id, project.id, project.orgId, claim.taskId, claim.attemptId, claim.seatId, seat.id, self, bot.id,
+      linkedHandoffPolicy(project), folder.path, folder.common, ctx.projects.folderOrigin(project.id)]) }
 }
 
 export function linkedHandoffDestinations(ctx: Context, project: Project): LinkedDeskHandoffDestination[] {

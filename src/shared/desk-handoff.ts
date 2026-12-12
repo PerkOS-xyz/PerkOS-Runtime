@@ -99,8 +99,20 @@ export interface LinkedDeskOfferReceipt {
 }
 type LinkedDeskOfferEvidence = { reviewCheckComputer?: string; reviewFile?: ReviewFileRef }
 
+export interface LinkedDeskFollowUpTarget {
+  projectId: string
+  seatId: string
+  key: string
+}
+
+export interface LinkedDeskFollowUpDestination extends LinkedDeskFollowUpTarget {
+  name: string
+  seatName: string
+}
+
 export interface LinkedDeskOffer extends Omit<LinkedDeskOfferDraft, 'reviewCheck' | 'reviewFile'>, LinkedDeskOfferReceipt, LinkedDeskOfferEvidence {
   seatId: string
+  followUpDestinations?: LinkedDeskFollowUpDestination[]
 }
 
 export type LinkedDeskOfferDecision = 'accepted' | 'declined'
@@ -110,7 +122,7 @@ export interface LinkedDeskOfferDecisionReceipt {
   seatId: string
   decision: LinkedDeskOfferDecision
   decidedAt: number
-  followUp?: { taskId: string; taskCode?: string }
+  followUp?: { taskId: string; taskCode?: string; projectId?: string; projectName?: string }
 }
 
 export type LinkedDeskOfferResult = { id: string; status: 'pending' | 'unavailable' }

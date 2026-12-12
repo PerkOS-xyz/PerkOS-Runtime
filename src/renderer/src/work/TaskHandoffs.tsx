@@ -4,7 +4,7 @@ import { savedReviewFile, type ReviewFileRef } from '../../../shared/folder-deli
 import { reviewCheckLink, type ReviewCheckRef } from '../../../shared/review-criterion-evidence'
 import { CheckReceipt, SavedCheck } from './ReviewCriterionEvidence'
 import { FolderDeliveryCopy } from './FolderDeliveryCopy'
-import { DESK_HANDOFF_LIMITS, type DeskHandoffDecision, type DeskHandoffState, type DeskHandoffView, type LinkedDeskHandoffDestination, type LinkedDeskHandoffPreview, type LinkedDeskOfferDecisionReceipt, type LinkedDeskOfferResult } from '../../../shared/desk-handoff'
+import { DESK_HANDOFF_LIMITS, type DeskHandoffDecision, type DeskHandoffState, type DeskHandoffView, type LinkedDeskFollowUpTarget, type LinkedDeskHandoffDestination, type LinkedDeskHandoffPreview, type LinkedDeskOffer, type LinkedDeskOfferDecisionReceipt, type LinkedDeskOfferResult } from '../../../shared/desk-handoff'
 
 const LABELS: Record<DeskHandoffState, string> = {
   pending: 'Pending', accepted: 'Accepted', refused: 'Refused', cancelled: 'Cancelled', expired: 'Expired',
@@ -24,6 +24,34 @@ function LinkedOfferCheck({ projectId, taskId, offerId, computer }: { projectId:
 function LinkedOfferFile({ projectId, taskId, offerId, file }: { projectId: string; taskId: string; offerId: string; file: ReviewFileRef }) {
   const load = useCallback(() => window.perkos.tasks.linkedDeskOfferFile(projectId, taskId, offerId), [projectId, taskId, offerId])
   return <FolderDeliveryCopy taskId={taskId} runId={file.runId} file={file} load={load} />
+}
+
+function LinkedOfferActions({ record, projectId, busy, prepare, decide }: {
+  record: LinkedDeskOffer; projectId: string; busy: boolean
+  prepare: (target?: LinkedDeskFollowUpTarget) => void
+  decide: (decision: 'accepted' | 'declined') => void
+}) {
+  const [selected, setSelected] = useState<string>()
+  const destinations = record.followUpDestinations
+  const here = destinations?.find(item => item.projectId === projectId)
+  const target = destinations?.find(item => item.key === (selected ?? here?.key))
+  const targetKey = target?.key ?? ''
+  return <>
+    {destinations?.length === 0 && <p className="field-hint">No Desk on this computer has a ready folder for the assigned agent.</p>}
+    {destinations && destinations.length > 0 && (destinations.length > 1 || here === undefined) &&
+      <label className="field">Desk for follow-up
+        <select value={targetKey} disabled={busy} onChange={event => setSelected(event.currentTarget.value)}>
+          <option value="">Choose a Desk on this computer</option>
+          {destinations.map(item => <option key={item.key} value={item.key}>{item.name} · {item.seatName}</option>)}
+        </select>
+      </label>}
+    <div className="dialog-actions">
+      <button type="button" className="primary" disabled={busy || (destinations !== undefined && target === undefined)}
+        onClick={() => prepare(target && { projectId: target.projectId, seatId: target.seatId, key: target.key })}>Accept and prepare</button>
+      <button type="button" className="ghost" disabled={busy} onClick={() => decide('accepted')}>Accept proposal</button>
+      <button type="button" className="ghost" disabled={busy} onClick={() => decide('declined')}>Decline proposal</button>
+    </div>
+  </>
 }
 
 export function TaskHandoffs({ task }: { task: Task }) {
@@ -201,20 +229,18 @@ export function TaskHandoffs({ task }: { task: Task }) {
         offerId={record.id} computer={record.reviewCheckComputer} />}
       {attachedFile(record)}
       <p>Expires {new Date(record.expiresAt).toLocaleString()}</p>
-      <p className="field-hint">Preparing leaves a held task in Backlog. This computer needs an authorized project folder to prepare and start it.</p>
-      <div className="dialog-actions">
-        <button type="button" className="primary" disabled={busy}
-          onClick={() => recordLinkedDecision(() => window.perkos.tasks.prepareLinkedDeskFollowUp(projectId, id, record.id))}>Accept and prepare</button>
-        {(['accepted', 'declined'] as const).map(decision => <button key={decision} type="button" className="ghost" disabled={busy}
-          onClick={() => recordLinkedDecision(() => window.perkos.tasks.decideLinkedDeskOffer(projectId, id, record.id, decision))}>
-          {decision === 'accepted' ? 'Accept proposal' : 'Decline proposal'}
-        </button>)}
-      </div>
+      <p className="field-hint">Preparing leaves a held task in Backlog until you start it.</p>
+      <LinkedOfferActions record={record} projectId={projectId} busy={busy}
+        prepare={target => recordLinkedDecision(() => target === undefined
+          ? window.perkos.tasks.prepareLinkedDeskFollowUp(projectId, id, record.id)
+          : window.perkos.tasks.prepareLinkedDeskFollowUp(projectId, id, record.id, target))}
+        decide={decision => recordLinkedDecision(() => window.perkos.tasks.decideLinkedDeskOffer(projectId, id, record.id, decision))} />
     </details>)}
     {linkedDecisions.map(record => <div key={record.id}>
       <p>{record.decision === 'accepted' ? 'Accepted' : 'Declined'} linked proposal · {record.seatId}
         {' · '}{new Date(record.decidedAt).toLocaleString()}
         {record.followUp && <> · Follow-up {record.followUp.taskCode ?? record.followUp.taskId} prepared in Backlog</>}</p>
+      {record.followUp?.projectName && <p>Desk for follow-up · {record.followUp.projectName}</p>}
       {record.decision === 'accepted' && record.reviewCheckComputer !== undefined &&
         <LinkedOfferCheck key={JSON.stringify([record.seatId, record.reviewCheckComputer, refresh])}
           projectId={projectId} taskId={id} offerId={record.id} computer={record.reviewCheckComputer} />}

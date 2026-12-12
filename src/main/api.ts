@@ -2312,9 +2312,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (decision !== 'accepted' && decision !== 'declined') throw new Error('Choose a decision for the linked Desk proposal.')
       return decideLinkedOffer(ctx, text(projectId, 'project'), text(taskId, 'task'), text(offerId, 'proposal'), decision)
     },
-    'tasks.prepareLinkedDeskFollowUp': (projectId, taskId, offerId) => {
+    'tasks.prepareLinkedDeskFollowUp': (projectId, taskId, offerId, target) => {
       if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
-      return decideLinkedOffer(ctx, text(projectId, 'project'), text(taskId, 'task'), text(offerId, 'proposal'), 'prepare')
+      return decideLinkedOffer(ctx, text(projectId, 'project'), text(taskId, 'task'), text(offerId, 'proposal'), 'prepare', target)
     },
     [LINKED_DESK_HANDOFF_PREFLIGHT]: (project, claim) => {
       const peer = host.peer

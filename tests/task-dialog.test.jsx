@@ -582,12 +582,59 @@ it.each(['accepted', 'declined', 'prepared'])('records %s on a linked proposal w
   const label = prepare ? 'Accept and prepare' : decision === 'accepted' ? 'Accept proposal' : 'Decline proposal'
   expect(node.textContent).toContain(held.brief)
   expect(node.textContent).toContain(held.outputFile)
+  expect(node.textContent).not.toContain('Desk for follow-up')
   await act(async () => [...node.querySelectorAll('button')].find(button => button.textContent === label).click())
   expect(settle).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, held.id, ...(prepare ? [] : [decision]))
   expect(node.textContent).not.toContain(held.brief)
   expect(node.textContent).not.toContain(held.outputFile)
   if (prepare) expect(node.textContent).toContain('Follow-up TASK-2 prepared in Backlog')
   expect(node.textContent).toContain((decision === 'accepted' ? 'Accepted' : 'Declined') + ' linked proposal')
+})
+
+it('requires choosing an authorized Desk and sends only the destination identity when preparing a follow-up', async () => {
+  const task = { ...board[0], status: 'Review', ownerNode: 'linked', attempt: { runId: 'reservation-run', runNumber: 1 } }
+  const support = { projectId: 'support-desk', name: 'Support Desk', seatId: 'triage', seatName: 'Support triage',
+    key: 'a'.repeat(64), folder: '/example/private/support' }
+  const operations = { projectId: 'operations-desk', name: 'Operations Desk', seatId: 'triage', seatName: 'Operations triage',
+    key: 'b'.repeat(64), folder: '/example/private/operations' }
+  const held = { id: 'held-id', seatId: 'bookings', expiresAt: Date.now() + 60_000,
+    brief: 'Synthetic booking', acceptance: 'Find the duplicate.', followUpDestinations: [support, operations] }
+  const receipt = { id: held.id, runId: task.attempt.runId, seatId: held.seatId, decision: 'accepted', decidedAt: Date.now(),
+    followUp: { taskId: 'follow-up', taskCode: 'TASK-12', projectId: operations.projectId, projectName: operations.name } }
+  const deskHandoffs = vi.fn(async () => ({ handoffs: [], senders: [], recipients: [], linkedOffers: [held] }))
+  const prepareLinkedDeskFollowUp = vi.fn(async () => {
+    deskHandoffs.mockResolvedValue({ handoffs: [], senders: [], recipients: [], linkedDecisions: [receipt] })
+    return receipt
+  })
+  const { node } = await mount(task, [task], [], { deskHandoffs, prepareLinkedDeskFollowUp })
+  const handoffs = node.querySelector('[aria-label="Desk handoffs"]')
+  const button = name => [...handoffs.querySelectorAll('button')].find(each => each.textContent === name)
+  const select = [...handoffs.querySelectorAll('label')].find(label => label.textContent.startsWith('Desk for follow-up'))?.querySelector('select')
+  expect(select).toBeDefined()
+  expect(select.value).toBe('')
+  expect(button('Accept and prepare').disabled).toBe(true)
+  expect(button('Accept proposal').disabled).toBe(false)
+  await act(async () => button('Accept and prepare').click())
+  expect(prepareLinkedDeskFollowUp).not.toHaveBeenCalled()
+
+  const options = [...select.options]
+  expect(options.map(option => option.textContent)).toContain('Support Desk · Support triage')
+  const chosen = options.find(option => option.textContent === 'Operations Desk · Operations triage')
+  expect(chosen).toBeDefined()
+  await act(async () => {
+    select.value = chosen.value
+    select.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(button('Accept and prepare').disabled).toBe(false)
+  await act(async () => button('Accept and prepare').click())
+  expect(prepareLinkedDeskFollowUp).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, held.id, {
+    projectId: operations.projectId, seatId: operations.seatId, key: operations.key,
+  })
+  expect(handoffs.textContent).toContain('Accepted linked proposal')
+  expect(handoffs.textContent).toContain('TASK-12')
+  expect(handoffs.textContent).toContain('Operations Desk')
+  expect(handoffs.textContent).toContain('Backlog')
+  expect(handoffs.textContent).not.toContain(held.brief)
 })
 
 const mergePr = 'https://github.com/a/b/pull/1005'

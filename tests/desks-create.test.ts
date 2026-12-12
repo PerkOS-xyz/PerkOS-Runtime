@@ -88,7 +88,7 @@ function catalogueFolder(): string {
   return dir
 }
 
-async function loopbackHandoffModel() {
+async function loopbackHandoffModel(output?: { path: string; contents: string }) {
   const requests: string[] = []
   const model = 'm'
   const server = createServer((request, response) => {
@@ -102,12 +102,16 @@ async function loopbackHandoffModel() {
     request.once('end', () => {
       const parsed = JSON.parse(body) as { messages: unknown[] }
       requests.push(JSON.stringify(parsed.messages))
-      const payload = (delta: object, finishReason: 'stop' | null) => `data: ${JSON.stringify({
+      const payload = (delta: object, finishReason: 'stop' | 'tool_calls' | null) => `data: ${JSON.stringify({
         id: 'synthetic-follow-up', object: 'chat.completion.chunk', created: 1, model,
         choices: [{ index: 0, delta, finish_reason: finishReason }],
       })}\n\n`
+      const write = output !== undefined && requests.length === 1
+      const delta = write ? { role: 'assistant', tool_calls: [{ index: 0, id: 'write-booking-report', type: 'function',
+        function: { name: 'write', arguments: JSON.stringify({ file_path: output.path, content: output.contents }) } }] }
+        : { role: 'assistant', content: 'Checked the booking labels.' }
       response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(
-        payload({ role: 'assistant', content: 'Checked the booking labels.' }, null) + payload({}, 'stop') + 'data: [DONE]\n\n',
+        payload(delta, null) + payload({}, write ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n',
       )
     })
   })
@@ -637,7 +641,7 @@ describe('the desks this computer has', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it.each(['revoked', 'expired', 'stale', 'accepted', 'declined', 'foreign-folder', 'prepared', 'review-check', 'accepted-check', 'prepared-check', 'declined-check', 'accepted-file'] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
+  it.each(['revoked', 'expired', 'stale', 'accepted', 'declined', 'foreign-folder', 'prepared', 'review-check', 'accepted-check', 'prepared-check', 'declined-check', 'accepted-file', 'prepared-file'] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
     const ownerDir = catalogueFolder()
     const owner = await core(ownerDir)
     const otherDir = catalogueFolder()
@@ -657,6 +661,10 @@ describe('the desks this computer has', () => {
     }
     let custodian: RemoteAccess | undefined
     let model: Awaited<ReturnType<typeof loopbackHandoffModel>> | undefined
+    const expectedFile = 'booking-report.md'
+    const output = { path: expectedFile, contents: 'The follow-up checked the booking labels.' }
+    const alternate = outcome === 'prepared-file'
+    const withFile = alternate || outcome === 'accepted-file'
     const registerModel = () => {
       if (model) {
         const { runtime } = model
@@ -664,19 +672,20 @@ describe('the desks this computer has', () => {
       }
     }
     try {
-      if (outcome === 'prepared-check') {
-        model = await loopbackHandoffModel()
+      if (alternate || outcome === 'prepared-check') {
+        model = await loopbackHandoffModel(alternate ? output : undefined)
         registerModel()
       }
       await remote.setReach('local')
       await remote.enable()
       const target = await linkComputers(owner.nodes, remote)
       const project = owner.projects.create({ orgId: owner.orgs.active(), name: 'Booking desk fixture' })
-      const folder = outcome === 'foreign-folder' || outcome === 'accepted-file' ? plainFolder() : undefined
+      const folder = outcome === 'foreign-folder' || withFile ? plainFolder() : undefined
       if (folder !== undefined) owner.projects.setFolder(project.id, folder)
       const adopted = other.projects.adopt(project, owner.nodes.self().id)
       const builder = owner.bots.create({ name: 'Reception', role: 'builder', runtime: 'fake', model: 'm', instructions: '' })
-      const agent = other.bots.create({ name: 'Bookings', orgId: adopted.orgId, role: 'builder', runtime: model?.runtime.id ?? 'fake', model: 'm', instructions: '' })
+      const agent = other.bots.create({ name: 'Bookings', orgId: alternate ? undefined : adopted.orgId, role: 'builder',
+        runtime: model?.runtime.id ?? 'fake', model: 'm', instructions: '' }, { unscoped: alternate })
       const descriptor = readDesk({ ...supportTriage, id: 'booking-fixture', name: 'Bookings', description: 'Organize reception bookings.',
         seats: [supportTriage.seats[0], { id: 'bookings', role: 'builder', name: 'Bookings', instructions: 'Review the booking notes.' }],
         steps: [...supportTriage.steps, { id: 'choose-bookings', title: 'Bookings', questions: [{ id: 'booking-seat', kind: 'seat', seat: 'bookings' }] }] })
@@ -717,13 +726,15 @@ describe('the desks this computer has', () => {
         return { runId, path: filePath, size: file.size, sha256: file.sha256,
           line: criterion.line, criterionHash: createHash('sha256').update(criterion.text).digest('hex') }
       }
+      const replacementContents = 'The replacement delivery lists different reservations.'
       let reviewFile: ReviewFileRef | undefined
-      if (outcome === 'accepted-file') {
+      let reviewCheck: ReviewCheckRef | undefined
+      if (withFile) {
         reviewFile = await saveFiles(1, originalContents)
-        const next = await saveFiles(2, 'The replacement delivery lists different reservations.')
+        if (alternate) reviewCheck = await saveCheck()
+        const next = await saveFiles(2, replacementContents)
         expect(next.sha256).not.toBe(reviewFile.sha256)
       }
-      let reviewCheck: ReviewCheckRef | undefined
       if (withCheck) {
         for (const run of [1, 2, 3, 4, 5]) {
           begin(run)
@@ -776,10 +787,9 @@ describe('the desks this computer has', () => {
         target.id, draft.toSeat, agent.id, proof.key, id)
       await expect(lookup()).resolves.toEqual({ id: proof.offerId, status: 'unavailable' })
       await expect(lookup('unrelated-offer')).rejects.toThrow('Open the current linked Desk proposal')
-      const expectedFile = 'booking-report.md'
       const offer = { brief: 'Check the booking labels.', acceptance: criterion.text, tokenBudget: 100,
         ...(reviewCheck === undefined ? {} : { reviewCheck }), ...(reviewFile === undefined ? {} : { reviewFile }),
-        ...(outcome === 'prepared' ? { outputFile: expectedFile } : {}) }
+        ...(outcome === 'prepared' || alternate ? { outputFile: expectedFile } : {}) }
       const submit = (value = offer) => desktop.handlers['tasks.sendLinkedDeskOffer']!(project.id, task.id, draft.runId,
         target.id, draft.toSeat, agent.id, proof.key, value)
       if (outcome === 'prepared') {
@@ -831,7 +841,8 @@ describe('the desks this computer has', () => {
       const args = [project.id, task.id, receipt.id] as const
       const decide = (decision: LinkedDeskOfferDecision = 'accepted') =>
         receiverWindow.handlers['tasks.decideLinkedDeskOffer']!(...args, decision) as LinkedDeskOfferDecisionReceipt
-      const prepare = () => receiverWindow.handlers['tasks.prepareLinkedDeskFollowUp']!(...args) as LinkedDeskOfferDecisionReceipt
+      const prepare = (...selection: [destination?: { projectId: string; seatId: string; key: string }]) =>
+        receiverWindow.handlers['tasks.prepareLinkedDeskFollowUp']!(...args, ...selection) as LinkedDeskOfferDecisionReceipt
       const view = () => other.desks.handoffs!.view(project.id, task.id)
       expect(() => receiverDevice.handlers['tasks.prepareLinkedDeskFollowUp']!(...args)).toThrow()
       expect(() => receiverDevice.handlers['tasks.decideLinkedDeskOffer']!(...args, 'accepted')).toThrow()
@@ -854,6 +865,139 @@ describe('the desks this computer has', () => {
         await vi.waitFor(async () => { await expect(open()).resolves.toBe(encoded) })
         expect(view().linkedOffers?.[0]?.reviewFile).toEqual(reviewFile)
         await expect(receiverWindow.handlers['tasks.linkedDeskOfferFile']!(project.id, 'another-task', receipt.id)).rejects.toThrow('unavailable')
+        if (alternate) {
+          const destinationFolder = plainFolder()
+          const destination = other.projects.create({ orgId: adopted.orgId, name: 'Local booking follow-ups' })
+          const lookalike = other.bots.create({ name: agent.name, orgId: adopted.orgId, runtime: agent.runtime,
+            role: 'builder', model: agent.model, instructions: '' })
+          const assign = (deskId: string, assignee = agent) => other.projects.setDesk(deskId,
+            { id: descriptor.id, version: descriptor.version, name: descriptor.name, descriptor }, [
+              { seat: 'bookings', role: 'builder', agentId: assignee.id, agentName: assignee.name, nodeId: other.nodes.self().id },
+            ])
+          assign(destination.id)
+          other.projects.setFolder(destination.id, destinationFolder)
+          other.projects.setReview(destination.id, 'person')
+          other.projects.setAutoRun(destination.id, false)
+          const wrongAgent = other.projects.create({ orgId: adopted.orgId, name: 'Different booking agent' })
+          assign(wrongAgent.id, lookalike)
+          other.projects.setFolder(wrongAgent.id, plainFolder())
+          const noFolder = other.projects.create({ orgId: adopted.orgId, name: 'Bookings without a folder' })
+          assign(noFolder.id)
+          const wrongOrg = other.projects.create({ orgId: other.orgs.create('Other booking business').id, name: 'Other business desk' })
+          other.orgs.setActive(adopted.orgId)
+          assign(wrongOrg.id)
+          other.projects.setFolder(wrongOrg.id, plainFolder())
+          expect(agent.orgId).toBeUndefined()
+          other.projects.setFolder(project.id, plainFolder())
+
+          const choices = () => view().linkedOffers?.[0]?.followUpDestinations
+          expect(choices()).toEqual([{
+            projectId: destination.id, name: destination.name, seatId: 'bookings', seatName: 'Bookings', key: expect.any(String),
+          }])
+          const select = () => {
+            const { projectId, seatId, key } = choices()![0]!
+            return { projectId, seatId, key }
+          }
+          const selected = select()
+          await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'pending' })
+          const pendingResultCall = calls.mock.calls.findLast(([, method]) => method === LINKED_DESK_HANDOFF_RESULT)!
+          await expect(realCall(...pendingResultCall)).resolves.toEqual({ id: receipt.id, status: 'pending' })
+          expect(prepare).toThrow('folder lives only on the computer where it was set up')
+          expect(() => prepare({ ...selected, projectId: project.id })).toThrow('Choose a current Desk')
+          expect(() => prepare({ ...selected, projectId: wrongAgent.id })).toThrow('Choose a current Desk')
+          expect(() => prepare({ ...selected, seatId: 'triage' })).toThrow('Choose a current Desk')
+          expect(() => prepare({ ...selected, key: '0'.repeat(64) })).toThrow('Choose a current Desk')
+          expect(() => receiverDevice.handlers['tasks.prepareLinkedDeskFollowUp']!(...args, selected)).toThrow()
+          assign(destination.id, lookalike)
+          expect(choices() ?? []).toEqual([])
+          expect(() => prepare(selected)).toThrow('Choose a current Desk')
+          assign(destination.id)
+          const priorFolder = select()
+          other.projects.setFolder(destination.id, plainFolder())
+          expect(select().key).not.toBe(priorFolder.key)
+          expect(() => prepare(priorFolder)).toThrow('Choose a current Desk')
+          expect(other.projects.board(destination.id)).toHaveLength(0)
+          expect(view().linkedDecisions).toBeUndefined()
+          other.projects.setFolder(destination.id, destinationFolder)
+          const choice = select()
+
+          const outside = join(catalogueFolder(), 'owner-only.md')
+          const sourceOutput = join(folder!, expectedFile)
+          writeFileSync(outside, 'Owner folder must stay untouched.')
+          symlinkSync(outside, sourceOutput)
+          const create = other.projects.createTask.bind(other.projects)
+          vi.spyOn(other.projects, 'createTask').mockImplementationOnce((...input) => {
+            create(...input)
+            throw new Error('Stopped after creating the alternate follow-up.')
+          })
+          expect(() => prepare(choice)).toThrow('Stopped after creating the alternate follow-up')
+          const [interrupted] = other.projects.board(destination.id)
+          expect(interrupted).toMatchObject({ dispatchState: 'held', projectId: destination.id, agentId: agent.id })
+          expect(other.projects.board(project.id)).toHaveLength(1)
+
+          await closeReceiver()
+          other = await core(otherDir)
+          registerModel()
+          remote = new RemoteAccess(other, { dataDir: otherDir, webRoot: otherDir, port })
+          receiverWindow = createApi(other, { ...host, local: true })
+          receiverDevice = createApi(other, { ...host, local: false, mcp: true, scope: 'coordinate' })
+          await remote.setReach('local')
+          await remote.enable()
+          const prepared = prepare(choice)
+          expect(prepared).toMatchObject({ id: receipt.id, decision: 'accepted',
+            followUp: { projectId: destination.id, taskId: interrupted!.id } })
+          expect(prepare(choice)).toEqual(prepared)
+          expect(() => prepare({ ...choice, projectId: wrongAgent.id })).toThrow('already has a decision')
+          expect(decide()).toEqual(prepared)
+          expect(view().linkedOffers).toBeUndefined()
+          expect(view().linkedDecisions).toEqual([{ ...prepared, reviewFile, reviewCheckComputer: owner.nodes.self().id }])
+          expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')
+          expect(other.projects.board(project.id)).toHaveLength(1)
+          expect(other.projects.board(destination.id)).toHaveLength(1)
+          expect(other.projects.task(interrupted!.id, destination.id)).toMatchObject({
+            name: `Follow up with ${agent.name}`, status: 'Backlog', dispatchState: 'held', files: [expectedFile],
+            prompt: offer.brief, acceptance: offer.acceptance,
+            ownerNode: other.nodes.self().id, pin: { nodeId: other.nodes.self().id, agentId: agent.id },
+          })
+          await vi.waitFor(async () => { await expect(open()).resolves.toBe(encoded) })
+          const { followUp: _localFollowUp, ...peerReceipt } = prepared
+          const peerResult = { id: receipt.id, status: 'decided', receipt: peerReceipt }
+          await vi.waitFor(() => expect(owner.nodes.list().find(node => node.id === target.id)?.state).toBe('online'), { timeout: 5_000 })
+          await expect(lookup()).resolves.toEqual(peerResult)
+          const rawResultCall = calls.mock.calls.findLast(([, method]) => method === LINKED_DESK_HANDOFF_RESULT)!
+          await expect(realCall(...rawResultCall)).resolves.toEqual(peerResult)
+          expect(owner.desks.handoffs?.view(project.id, task.id).sentLinkedDecisions).toEqual([peerReceipt])
+          expect(owner.projects.project(destination.id)).toBeUndefined()
+
+          const { requests, runtime } = model!
+          await other.runtimes.refresh(runtime.id)
+          await other.plugin(Chats, { dataDir: otherDir })
+          await other.plugin(Engine, { dataDir: otherDir })
+          await other.plugin(Work, { dataDir: otherDir, builderSpacingMs: 0 })
+          vi.spyOn(other.work, 'checkAgentAccess').mockImplementation(() => {})
+          const receiverCalls = vi.spyOn(other.nodes, 'call')
+          expect(requests).toEqual([])
+          await receiverWindow.handlers['tasks.start']!(interrupted!.id, REGISTERED_WINDOW_START)
+          await vi.waitFor(() => expect(other.projects.task(interrupted!.id, destination.id)).toMatchObject({
+            status: 'Review', attempt: { agentId: agent.id }, folderDeliveries: [{
+              files: [expect.objectContaining({ path: expectedFile, stored: true })],
+            }],
+          }), { timeout: 10_000 })
+          expect(readFileSync(join(destinationFolder, expectedFile), 'utf8')).toBe(output.contents)
+          expect(existsSync(join(destinationFolder, filePath))).toBe(false)
+          expect(requests[0]).toMatch(/Historical Review check: failed · [0-9T:.Z-]+ · 36 ms\./)
+          expect(receiverCalls).toHaveBeenCalledWith(owner.nodes.self().id, REVIEW_CRITERION_CHECK,
+            [task.id, project.id, expect.objectContaining({ ref: reviewCheck })], AT_THE_WINDOW)
+          expect(receiverCalls.mock.calls.some(([, method]) => method === FOLDER_DELIVERY_FILE)).toBe(false)
+          expect(requests.join('\n')).not.toContain(originalContents)
+          expect(requests.join('\n')).not.toContain(encoded)
+          expect(readFileSync(join(folder!, filePath), 'utf8')).toBe(replacementContents)
+          expect(readFileSync(outside, 'utf8')).toBe('Owner folder must stay untouched.')
+          expect(readFileSync(sourceOutput, 'utf8')).toBe('Owner folder must stay untouched.')
+          expect(owner.projects.task(task.id, project.id)).toEqual(task)
+          expect(prepare(choice)).toEqual(prepared)
+          return
+        }
         expect(decide()).toMatchObject({ decision: 'accepted' })
         expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')
         expect(view().linkedDecisions?.[0]?.reviewFile).toEqual(reviewFile)
@@ -1142,6 +1286,7 @@ describe('the desks this computer has', () => {
         await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'decided', receipt: peerReceipt })
         expect(new DeskHandoffs(owner, ownerDir).view(project.id, task.id).sentLinkedDecisions).toEqual([peerReceipt])
         expect(followUp?.taskId).toBeDefined()
+        expect(followUp).not.toHaveProperty('projectId')
         const follow = other.projects.task(followUp!.taskId)!
         expect(follow).toMatchObject({
           projectId: project.id, status: 'Backlog', dispatchState: 'held', prompt: offer.brief, acceptance: offer.acceptance,
@@ -1302,7 +1447,7 @@ describe('the desks this computer has', () => {
       await closeReceiver()
       await model?.dispose()
     }
-  })
+  }, 15_000)
 
   async function handoffWithSavedCheck(ctx: Context) {
     const { project, task, draft } = await handedWork(ctx, true)
