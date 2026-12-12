@@ -32,7 +32,10 @@ it('builds two default steps for a project with no origin or team', () => {
     id: 'desk', description: 'A desk made from 123 !!!.',
     seats: [{ id: 'builder', role: 'builder', name: 'Builder' }],
     steps: [
-      { title: 'The project', questions: [{ kind: 'text', fills: 'project.name' }, { kind: 'long-text', fills: 'project.goal' }] },
+      { title: 'The project', questions: [
+        { kind: 'text', fills: 'project.name' }, { kind: 'long-text', fills: 'project.goal' },
+        { kind: 'folder', fills: 'project.folder', label: 'Working folder' },
+      ] },
       { title: 'The team', questions: [{ kind: 'seat', seat: 'builder' }] },
     ],
   })

@@ -35,6 +35,7 @@ function exportSteps(origin: Desk | undefined, seats: Desk['seats'], seatIds: Re
     id: 'project', title: 'The project', questions: [
       { id: 'name', kind: 'text', fills: 'project.name', label: 'Project name' },
       { id: 'goal', kind: 'long-text', fills: 'project.goal', label: 'Project goal' },
+      { id: 'folder', kind: 'folder', fills: 'project.folder', label: 'Working folder' },
     ],
   }]
   const used = new Set(steps.flatMap(step => [step.id, ...step.questions.map(question => question.id)]))
