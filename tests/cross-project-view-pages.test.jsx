@@ -149,6 +149,30 @@ it('filters agent runs, handles unavailable activity, and ticks elapsed time fro
   expect(container.textContent).toContain('Approve menu')
 })
 
+it('updates elapsed labels without rendering stable agent and task rows again', () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(100_000)
+  const readTitle = vi.fn(value => value)
+  const agents = Array.from({ length: 48 }, (_, index) => ({
+    id: `agent-${index}`, name: `Agent ${index}`, computer: here, availability: 'available',
+    runs: [
+      { id: 'active', get title() { return readTitle('Active task') }, project: cafe, state: 'working', startedAt: 95_000 },
+      { id: 'waiting', get title() { return readTitle('Queued task') }, project: cafe, state: 'queued' },
+    ],
+  }))
+
+  render(MyAgentsWorkView, { agents })
+  expect(readTitle).toHaveBeenCalledTimes(96)
+  expect(vi.getTimerCount()).toBe(1)
+  expect(container.textContent).toContain('5 s elapsed')
+  readTitle.mockClear()
+
+  for (let tick = 0; tick < 5; tick++) act(() => vi.advanceTimersByTime(1000))
+
+  expect(container.textContent).toContain('10 s elapsed')
+  expect(readTitle).not.toHaveBeenCalled()
+})
+
 it('pauses the elapsed display when the native window hides and catches up when shown', () => {
   vi.useFakeTimers()
   vi.setSystemTime(100_000)
