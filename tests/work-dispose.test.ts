@@ -137,23 +137,25 @@ it.each(['shipment', 'rejection'])('drops approval %s after disposal', async out
 })
 
 function heldRuntime() {
-  const entered = vi.fn()
+  const ready = deferred<void>()
+  const entered = vi.fn(() => ready.resolve())
   const result = deferred<string>()
   ctx.runtimes.add({
     id: 'fake',
     status: async () => ({ id: 'fake', label: 'Fake', where: 'In the test', local: true, state: 'ready', detail: 'Ready.', models: ['m'], defaultModel: 'm', actions: [] }),
     async *chat() { entered(); yield { type: 'text', delta: await result.promise } },
   })
-  return { entered, result }
+  return { entered, ready: ready.promise, result }
 }
 
 it('drops a late runtime error and removes the run after disposal', async () => {
-  const { entered, result } = heldRuntime()
+  const { entered, ready, result } = heldRuntime()
   const { task } = createTask()
   const work = ctx.work
   const record = vi.spyOn(ctx.projects, 'record')
   work.start(task.id)
-  await expect.poll(() => entered.mock.calls.length).toBe(1)
+  await ready
+  expect(entered).toHaveBeenCalledOnce()
   await dispose()
   record.mockClear()
   result.reject(new Error('Runtime failed'))
@@ -164,12 +166,13 @@ it('drops a late runtime error and removes the run after disposal', async () => 
 })
 
 it('drops a chat reply after disposal without handing off to teammates', async () => {
-  const { entered, result } = heldRuntime()
+  const { entered, ready, result } = heldRuntime()
   const { task } = createTask()
   const chats = ctx.chats
   const next = vi.fn(() => [])
   chats.converse({ id: 'shared', botId: task.agentId!, shared: true, next }, 'Hello')
-  await expect.poll(() => entered.mock.calls.length).toBe(1)
+  await ready
+  expect(entered).toHaveBeenCalledOnce()
   await dispose()
   result.resolve('Late reply')
   await flush()
