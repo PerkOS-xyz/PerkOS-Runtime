@@ -3,7 +3,7 @@ import { criterionEvidenceRevision, folderEvidenceFor, readReviewFeedbackAnchor,
 import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
 import { LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT, LINKED_DESK_HANDOFF_RESULT } from '../shared/desk-handoff'
 import { confirmsLinkedEvidenceAuthority, verifyLinkedHandoff } from './plugins/desks/linked-handoff'
-import { decideLinkedOffer, holdLinkedOffer, linkedOfferProof, linkedOfferResult, linkedOfferCheck, linkedOfferReviewDiff, linkedOfferReviewFile } from './plugins/desks/linked-offer'
+import { decideLinkedOffer, holdLinkedOffer, linkedOfferProof, linkedOfferResult, linkedOfferCheck, linkedOfferReviewCapture, linkedOfferReviewDiff, linkedOfferReviewFile } from './plugins/desks/linked-offer'
 import { sparkyChatId } from '../shared/chats'
 import { REVIEW_LIMIT } from '../shared/review-limit'
 import { MAX_PROOF_PATCH_BYTES } from './core/merge-check-computer'
@@ -62,7 +62,7 @@ import { LINK_ACTIONS, MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus, WorkState } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import { artifactProof, CAPTURE_UNAVAILABLE, CHECK_RECEIPT_UNAVAILABLE, readVerifiedCapture, reviewCheckStates, savedReviewCheck, verifiedCaptureData, verifiedReviewArtifact } from './core/review-criterion-evidence'
-import { LINK_REVIEW_CRITERION_EVIDENCE, readReviewArtifact, readReviewCaptureRef, readReviewCheckReceipt, readReviewCheckRef, reviewCheckLink, REVIEW_CHECKS, reviewChecksRevision, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT, type ReviewCaptureRef, type ReviewCheckRef } from '../shared/review-criterion-evidence'
+import { LINK_REVIEW_CRITERION_EVIDENCE, readReviewArtifact, readReviewCaptureRef, readReviewCheckReceipt, readReviewCheckRef, reviewCaptureLink, reviewCheckLink, REVIEW_CHECKS, reviewChecksRevision, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT, type ReviewCaptureRef, type ReviewCheckRef } from '../shared/review-criterion-evidence'
 import { isSavedReviewDiffText, readSavedReviewDiff, saveReviewDiff } from './core/review-diff-store'
 import { readReviewDiffRef, reviewDiffLink, REVIEW_CRITERION_DIFF, type ReviewDiffRef } from '../shared/review-criterion-evidence'
 import { gitReviewLineMatches, gitReviewPatch } from './core/git-review-feedback'
@@ -208,7 +208,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
   'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.selectCloudTransferTask', 'kernelExecution.loadCloudTransferArchive',
   'kernelExecution.provisionCloudReservationKey',
-  'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck', 'tasks.linkedDeskOfferFile', 'tasks.linkedDeskOfferDiff',
+  'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck', 'tasks.linkedDeskOfferFile', 'tasks.linkedDeskOfferDiff', 'tasks.linkedDeskOfferCapture',
   'chats.knowledgeEvidence', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'desks.importFile', 'desks.updateFromFile', 'projects.previewDeskExport', 'projects.saveDeskExport',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
@@ -756,9 +756,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     if (device) throw new Error('Only linked computers sync knowledge.')
   }
   const visibleToCaller = (id: string): boolean => host.peer === undefined || !ctx.projects.isLocalOnly?.(id)
-  const linkedReviewCapture = async (computer: string, id: string, projectId: string, ref: ReviewCaptureRef): Promise<string> => {
+  const linkedReviewCapture = async (computer: string, id: string, projectId: string, request: ReviewCaptureRef
+    | { ref: ReviewCaptureRef; deskHandoff: { ownerCounter: number | null; policy: string; seatId: string; agentId: string } }): Promise<string> => {
+    const ref = 'ref' in request ? request.ref : request
     try {
-      const data = await ctx.nodes.call(computer, REVIEW_CRITERION_CAPTURE, [id, projectId, ref], through())
+      const data = await ctx.nodes.call(computer, REVIEW_CRITERION_CAPTURE, [id, projectId, request], through())
       return verifiedCaptureData(data, ref.sha256)
     } catch { throw new Error(CAPTURE_UNAVAILABLE) }
   }
@@ -2405,6 +2407,16 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (!isDeepStrictEqual(lookup(), saved)) throw new Error(diffUnavailable)
       return diff
     },
+    'tasks.linkedDeskOfferCapture': async (project, task, offer) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      const projectId = text(project, 'project'), taskId = text(task, 'task'), offerId = text(offer, 'proposal')
+      const lookup = () => linkedOfferReviewCapture(ctx, projectId, taskId, offerId)
+      const saved = lookup()
+      if (saved === undefined) throw new Error(CAPTURE_UNAVAILABLE)
+      const image = await linkedReviewCapture(saved.computer, taskId, projectId, saved.request)
+      if (!isDeepStrictEqual(lookup(), saved)) throw new Error(CAPTURE_UNAVAILABLE)
+      return image
+    },
     'tasks.decideLinkedDeskOffer': (projectId, taskId, offerId, decision) => {
       if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
       if (decision !== 'accepted' && decision !== 'declined') throw new Error('Choose a decision for the linked Desk proposal.')
@@ -2422,7 +2434,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       }
       const { key, nodeId } = verifyLinkedHandoff(ctx, text(project, 'project'), peer, claim)
       return { key, nodeId, proof: linkedOfferProof(key, grant), decisionResults: true,
-        supportsOutputFile: true, supportsReviewCheck: true, supportsReviewFile: true, supportsReviewDiff: true }
+        supportsOutputFile: true, supportsReviewCheck: true, supportsReviewFile: true, supportsReviewDiff: true, supportsReviewCapture: true }
     },
     [LINKED_DESK_HANDOFF_OFFER]: (project, claim, proof, draft) => {
       const peer = host.peer
@@ -2625,8 +2637,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return png.toString('base64')
     },
     [REVIEW_CRITERION_CAPTURE]: async (taskId, projectId, value) => {
-      if (!windowCaller && !desktopPeer) throw new Error(CAPTURE_UNAVAILABLE)
-      const ref = readReviewCaptureRef(value)
+      const authority = field(value, 'deskHandoff')
+      if ((!windowCaller && !desktopPeer) || (authority !== undefined && !desktopPeer)) throw new Error(CAPTURE_UNAVAILABLE)
+      const ref = readReviewCaptureRef(authority === undefined ? value : field(value, 'ref'))
       if (typeof taskId !== 'string' || !taskId || typeof projectId !== 'string' || !projectId || ref === undefined) {
         throw new Error(CAPTURE_UNAVAILABLE)
       }
@@ -2639,10 +2652,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
             throw new Error(CAPTURE_UNAVAILABLE)
           }
         }
-        const entry = task.reviewCriterionEvidence?.find(group => group.runId === ref.runId && group.revision === ref.revision)
-        const link = entry?.links.find(item => item.line === ref.line && item.criterionHash === ref.criterionHash
-          && item.artifact.kind === 'capture' && item.artifact.sha256 === ref.sha256)
-        if (!link) throw new Error(CAPTURE_UNAVAILABLE)
+        const link = reviewCaptureLink(task, ref)
+        if (!link || (authority !== undefined && (host.peer === undefined || !ctx.projects.owns(task)
+          || !confirmsLinkedEvidenceAuthority(ctx, task, host.peer, authority)))) throw new Error(CAPTURE_UNAVAILABLE)
         return link
       }
       const link = lookup()

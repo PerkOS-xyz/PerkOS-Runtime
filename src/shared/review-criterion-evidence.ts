@@ -73,6 +73,12 @@ export function readReviewCaptureRef(value: unknown): ReviewCaptureRef | undefin
   return typeof hash === 'string' && sha256.test(hash) ? { ...criterion, sha256: hash } : undefined
 }
 
+export function reviewCaptureLink(task: Task, ref: ReviewCaptureRef) {
+  return task.reviewCriterionEvidence?.find(group => group.runId === ref.runId && group.revision === ref.revision)
+    ?.links.find(link => link.line === ref.line && link.criterionHash === ref.criterionHash
+      && link.artifact.kind === 'capture' && link.artifact.sha256 === ref.sha256)
+}
+
 export function readReviewCheckRef(value: unknown): ReviewCheckRef | undefined {
   const criterion = readReviewCriterionRef(value)
   if (criterion === undefined) return undefined

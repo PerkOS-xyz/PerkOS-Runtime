@@ -14,11 +14,11 @@ import { readAction } from '../src/shared/sparky-actions'
 import { APPROVE_FOLDER_DELIVERY, folderDeliveryApprovalRevision, reviewDeliveryRevision } from '../src/shared/review'
 import { criterionEvidenceRevision } from '../src/shared/review-feedback'
 import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE, type ReviewFileRef } from '../src/shared/folder-delivery'
-import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF, type ReviewCheckRef, type ReviewDiffRef } from '../src/shared/review-criterion-evidence'
+import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF, type ReviewCaptureRef, type ReviewCheckRef, type ReviewDiffRef } from '../src/shared/review-criterion-evidence'
 import { taskJournal } from '../src/main/core/attempt-journal'
 import { captureDeliveryFiles } from '../src/main/core/task-files'
 import { saveReviewDiff } from '../src/main/core/review-diff-store'
-import { checkJournal } from '../src/main/core/proof'
+import { checkJournal, storeProofImage } from '../src/main/core/proof'
 import type { Task } from '../src/shared/contract'
 import { type ApiHost, COMPUTER_ONLY, createApi, NOT_FROM_A_DEVICE, REGISTERED_WINDOW_START, VIEW_CALLS, WORK_PERMISSION } from '../src/main/api'
 import { PERSON_APPROVED } from '../src/shared/review-exits'
@@ -657,7 +657,7 @@ describe('the desks this computer has', () => {
   it.each([
     'revoked', 'expired', 'stale', 'accepted', 'declined', 'foreign-folder', 'prepared',
     'accepted-later', 'accepted-later-done', 'accepted-later-expired', 'accepted-later-revoked', 'accepted-later-stale', 'accepted-legacy',
-    'review-check', 'accepted-check', 'prepared-check', 'declined-check', 'accepted-file', 'prepared-file', 'prepared-file-revoked', 'prepared-file-dispatch-revoked', 'prepared-diff',
+    'review-check', 'accepted-check', 'prepared-check', 'declined-check', 'accepted-file', 'prepared-file', 'prepared-file-revoked', 'prepared-file-dispatch-revoked', 'prepared-diff', 'accepted-capture',
   ] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
     const ownerDir = catalogueFolder()
     const owner = await core(ownerDir)
@@ -784,7 +784,23 @@ describe('the desks this computer has', () => {
         reviewDiff = capture(1, originalContents)
         expect(capture(2, replacementContents).contentSha256).not.toBe(reviewDiff.contentSha256)
       }
-      const task = reviewFile === undefined && reviewDiff === undefined ? begin(withCheck ? 6 : 1) : owner.projects.task(card.id)!
+      let reviewCapture: ReviewCaptureRef | undefined
+      const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64')
+      if (outcome === 'accepted-capture') {
+        const run = begin(1)
+        const attempt = run.attempt!
+        const image = await storeProofImage(ownerDir, png)
+        const capture = { taskId: card.id, attemptId: attempt.attemptId, runId: attempt.runId, runNumber: 1,
+          computer: owner.nodes.self().id, shot: { size: '1x1', view: 'home' } }
+        const latest = owner.projects.record(card.id, { proof: [{ status: 'passed', label: 'Booking screenshot', at: Date.now(), image, capture }] })
+        const sha256 = createHash('sha256').update(png).digest('hex')
+        reviewCapture = { runId: attempt.runId, revision: reviewDeliveryRevision(latest), sha256, line: criterion.line,
+          criterionHash: createHash('sha256').update(criterion.text).digest('hex') }
+        await desktop.handlers[LINK_REVIEW_CRITERION_EVIDENCE]!(card.id, reviewCapture.revision, criterion, { kind: 'capture', sha256 })
+        begin(2)
+      }
+      const task = reviewFile === undefined && reviewDiff === undefined && reviewCapture === undefined
+        ? begin(withCheck ? 6 : 1) : owner.projects.task(card.id)!
       const draft = { runId: task.attempt!.runId, toSeat: 'bookings' }
       const handler = desktop.handlers['tasks.previewLinkedDeskHandoff']!
       const check = (runId = draft.runId) => handler(project.id, task.id, runId, target.id, draft.toSeat, agent.id)
@@ -831,7 +847,7 @@ describe('the desks this computer has', () => {
       await expect(lookup('unrelated-offer')).rejects.toThrow('Open the current linked Desk proposal')
       const offer = { brief: 'Check the booking labels.', acceptance: criterion.text, tokenBudget: 100,
         ...(reviewCheck === undefined ? {} : { reviewCheck }), ...(reviewFile === undefined ? {} : { reviewFile }),
-        ...(reviewDiff === undefined ? {} : { reviewDiff }),
+        ...(reviewDiff === undefined ? {} : { reviewDiff }), ...(reviewCapture === undefined ? {} : { reviewCapture }),
         ...(outcome === 'prepared' || alternate || deferred ? { outputFile: expectedFile } : {}) }
       const submit = (value = offer) => desktop.handlers['tasks.sendLinkedDeskOffer']!(project.id, task.id, draft.runId,
         target.id, draft.toSeat, agent.id, proof.key, value)
@@ -875,13 +891,22 @@ describe('the desks this computer has', () => {
         await expect(submit()).rejects.toThrow('supports saved Review diffs')
         await expect(submit({ ...offer, reviewDiff: { ...reviewDiff, contentSha256: '0'.repeat(64) } })).rejects.toThrow('retained on this computer')
       }
+      if (reviewCapture !== undefined) {
+        expect(proof.supportsReviewCapture).toBe(true)
+        calls.mockImplementationOnce(async (...input) => {
+          const { supportsReviewCapture: _legacy, ...reply } = await realCall(...input) as Record<string, unknown>
+          return reply
+        })
+        await expect(submit()).rejects.toThrow('supports saved Review screenshots')
+        await expect(submit({ ...offer, reviewCapture: { ...reviewCapture, sha256: '0'.repeat(64) } })).rejects.toThrow('retained on this computer')
+      }
       const receipt = await submit() as import('../src/shared/desk-handoff').LinkedDeskOfferReceipt
       expect(receipt.id).toBe(proof.offerId)
       await expect(submit()).resolves.toEqual(receipt)
       await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'pending' })
       expect(owner.desks.handoffs?.view(project.id, task.id).sentLinkedDecisions).toBeUndefined()
       await expect(submit({ ...offer, brief: 'A different brief.' })).rejects.toThrow('different held proposal')
-      const { reviewCheck: _check, reviewFile: _file, reviewDiff: _diff, ...visibleOffer } = offer
+      const { reviewCheck: _check, reviewFile: _file, reviewDiff: _diff, reviewCapture: _capture, ...visibleOffer } = offer
       expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toEqual([expect.objectContaining(visibleOffer)])
       const sent = calls.mock.calls.find(([, method]) => method === LINKED_DESK_HANDOFF_OFFER)![2]
       const resultRequest = calls.mock.calls.find(([, method]) => method === LINKED_DESK_HANDOFF_RESULT)!
@@ -899,6 +924,40 @@ describe('the desks this computer has', () => {
       expect(() => receiverDevice.handlers['tasks.prepareLinkedDeskFollowUp']!(...args)).toThrow()
       expect(() => receiverDevice.handlers['tasks.decideLinkedDeskOffer']!(...args, 'accepted')).toThrow()
       expect(() => receiverWindow.handlers['tasks.decideLinkedDeskOffer']!(project.id, 'unrelated-task', receipt.id, 'accepted')).toThrow('on this task')
+
+      if (reviewCapture !== undefined) {
+        const open = () => receiverWindow.handlers['tasks.linkedDeskOfferCapture']!(...args)
+        expect(view().linkedOffers?.[0]?.reviewCapture).toBeUndefined()
+        await expect(open()).rejects.toThrow('unavailable')
+        expect(() => receiverDevice.handlers['tasks.linkedDeskOfferCapture']!(...args)).toThrow(NOT_FROM_A_DEVICE)
+        custodian = new RemoteAccess(owner, { dataDir: ownerDir, webRoot: ownerDir, port: await freePort() })
+        await custodian.setReach('local')
+        await custodian.enable()
+        await linkComputers(other.nodes, custodian)
+        const reader = custodian.status().devices.find(item => item.computer)!
+        const granted = { projects: [project.id], agents: [builder.id], may: ['see state'] }
+        custodian.setLinkPermission(reader.id, granted)
+        await vi.waitFor(async () => { await expect(open()).resolves.toBe(png.toString('base64')) })
+        expect(view().linkedOffers?.[0]?.reviewCapture).toEqual(reviewCapture)
+        decide()
+        await closeReceiver()
+        other = await core(otherDir)
+        remote = new RemoteAccess(other, { dataDir: otherDir, webRoot: otherDir, port })
+        receiverWindow = createApi(other, { ...host, local: true })
+        receiverDevice = createApi(other, { ...host, local: false, mcp: true, scope: 'coordinate' })
+        await remote.setReach('local')
+        await remote.enable()
+        await vi.waitFor(async () => { await expect(open()).resolves.toBe(png.toString('base64')) })
+        expect(view().linkedDecisions?.[0]?.reviewCapture).toEqual(reviewCapture)
+        const path = join(ownerDir, 'proof-images', reviewCapture.sha256 + '.png')
+        writeFileSync(path, Buffer.concat([png, Buffer.from([1])]))
+        await expect(open()).rejects.toThrow('unavailable')
+        writeFileSync(path, png)
+        custodian.setLinkPermission(reader.id, { ...granted, agents: [agent.id] })
+        await vi.waitFor(async () => { await expect(open()).rejects.toThrow('unavailable') })
+        expect(view().linkedDecisions?.[0]?.reviewCapture).toBeUndefined()
+        return
+      }
 
       if (reviewDiff !== undefined) {
         const open = () => receiverWindow.handlers['tasks.linkedDeskOfferDiff']!(...args)

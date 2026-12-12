@@ -639,6 +639,37 @@ it('discards a proposal diff that arrives after access to the linked computer is
   expect(handoff().querySelector('pre')).toBeNull()
 })
 
+it('removes a linked proposal screenshot and ignores a late read when access changes', async () => {
+  const capture = { runId: 'first', revision: 'revision-1', line: 1, sha256: '1'.repeat(64), criterionHash: '2'.repeat(64) }
+  const task = { ...board[0], status: 'Done', ownerNode: 'linked' }
+  const decision = { id: 'accepted-screenshot', seatId: 'bookings', decision: 'accepted', decidedAt: Date.now() }
+  const view = reviewCapture => ({ handoffs: [], senders: [], recipients: [], linkedDecisions: [{ ...decision, reviewCapture }] })
+  const deskHandoffs = vi.fn().mockResolvedValue(view(capture))
+  let finish
+  const attached = vi.fn(() => new Promise(resolve => { finish = resolve }))
+  const listeners = new Set()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { tasks: { deskHandoffs, linkedDeskOfferCapture: attached }, onEvent: listen => {
+    listeners.add(listen)
+    return () => listeners.delete(listen)
+  } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  const handoff = () => node.querySelector('[aria-label="Desk handoffs"]')
+  const button = name => [...handoff().querySelectorAll('button')].find(each => each.textContent === name)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  await act(async () => button('Open screenshot').click())
+  expect(attached).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, decision.id)
+  deskHandoffs.mockResolvedValue(view(undefined))
+  await act(async () => {
+    for (const listener of Array.from(listeners)) listener({ type: 'node/reset', nodeId: task.ownerNode, sharingChanged: true })
+  })
+  await act(async () => finish('aHVtYW4tdmlldw=='))
+  expect(button('Open screenshot')).toBeUndefined()
+  expect(handoff().querySelector('img')).toBeNull()
+  expect(handoff().textContent).toContain('Accepted linked proposal · bookings')
+})
+
 it.each(['accepted', 'declined', 'prepared'])('records %s on a linked proposal without leaving its text visible', async action => {
   const prepare = action === 'prepared'
   const decision = prepare ? 'accepted' : action

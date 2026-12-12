@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Task } from '../../../shared/contract'
 import { savedReviewFile, type ReviewFileRef } from '../../../shared/folder-delivery'
-import { reviewCheckLink, type ReviewCheckRef, type ReviewDiffRef } from '../../../shared/review-criterion-evidence'
-import { CheckReceipt, SavedCheck, SavedDiff } from './ReviewCriterionEvidence'
+import { reviewCheckLink, type ReviewCaptureRef, type ReviewCheckRef, type ReviewDiffRef } from '../../../shared/review-criterion-evidence'
+import { CheckReceipt, SavedCheck, SavedDiff, SavedScreenshot } from './ReviewCriterionEvidence'
 import { FolderDeliveryCopy } from './FolderDeliveryCopy'
 import { DESK_HANDOFF_LIMITS, type DeskHandoffDecision, type DeskHandoffState, type DeskHandoffView, type LinkedDeskFollowUpTarget, type LinkedDeskHandoffDestination, type LinkedDeskHandoffPreview, type LinkedDeskFollowUpDestination, type LinkedDeskOfferDecisionReceipt, type LinkedDeskOfferResult } from '../../../shared/desk-handoff'
 
@@ -31,6 +31,13 @@ function LinkedOfferDiff({ projectId, taskId, offerId, diff, computer }: {
 }) {
   const load = useCallback(() => window.perkos.tasks.linkedDeskOfferDiff(projectId, taskId, offerId), [projectId, taskId, offerId])
   return <SavedDiff projectId={projectId} taskId={taskId} diff={diff} computer={computer} linked load={load} />
+}
+
+function LinkedOfferCapture({ projectId, taskId, offerId, capture, computer }: {
+  projectId: string; taskId: string; offerId: string; capture: ReviewCaptureRef; computer: string
+}) {
+  const load = useCallback(() => window.perkos.tasks.linkedDeskOfferCapture(projectId, taskId, offerId), [projectId, taskId, offerId])
+  return <SavedScreenshot projectId={projectId} taskId={taskId} capture={capture} origin={computer} label="Saved Review screenshot" load={load} />
 }
 
 function LinkedOfferActions({ destinations, projectId, busy, prepare, decide }: {
@@ -109,6 +116,11 @@ export function TaskHandoffs({ task }: { task: Task }) {
       path: link.artifact.path, sha256: link.artifact.sha256, contentSha256: link.savedDiff.sha256, size: link.savedDiff.size }
     return [{ key: JSON.stringify(ref), ref, title: `Attempt ${entry.attempt} · diff · ${link.artifact.path} · ${link.criterion}` }]
   })), [ownerNode, task.reviewCriterionEvidence])
+  const reviewCaptures = useMemo(() => (task.reviewCriterionEvidence ?? []).flatMap(entry => entry.links.flatMap(link => {
+    if (ownerNode === undefined || link.artifact.kind !== 'capture' || link.captureComputer !== ownerNode) return []
+    const ref = { runId: entry.runId, revision: entry.revision, line: link.line, criterionHash: link.criterionHash, sha256: link.artifact.sha256 }
+    return [{ key: JSON.stringify(ref), ref, title: `Attempt ${entry.attempt} · screenshot · ${link.criterion} · ${link.label}` }]
+  })), [ownerNode, task.reviewCriterionEvidence])
   const runId = attempt?.runId
 
   useEffect(() => {
@@ -123,7 +135,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
         if (current?.key !== viewKey || current.value === undefined) return current
         return { key: viewKey, value: { ...current.value, linkedOffers: [], sentLinkedDecisions: [],
           linkedDecisions: current.value.linkedDecisions?.map(decision => ({
-            ...decision, reviewCheckComputer: undefined, reviewFile: undefined, reviewDiff: undefined, preparation: undefined,
+            ...decision, reviewCheckComputer: undefined, reviewFile: undefined, reviewDiff: undefined, reviewCapture: undefined, preparation: undefined,
           })) } }
       })
       setLinkedResult(undefined)
@@ -139,8 +151,8 @@ export function TaskHandoffs({ task }: { task: Task }) {
       if (!alive) return
       checkingOffers = Boolean(found?.linkedOffers?.length || found?.linkedDecisions?.length
         || found?.sentLinkedDecisions?.length || found?.linkedRecipients?.length)
-      checkingPreparationOrFile = Boolean(found?.linkedOffers?.some(offer => offer.reviewFile !== undefined || offer.reviewDiff !== undefined)
-        || found?.linkedDecisions?.some(decision => decision.preparation !== undefined || decision.reviewFile !== undefined || decision.reviewDiff !== undefined))
+      checkingPreparationOrFile = Boolean(found?.linkedOffers?.some(offer => offer.reviewFile !== undefined || offer.reviewDiff !== undefined || offer.reviewCapture !== undefined)
+        || found?.linkedDecisions?.some(decision => decision.preparation !== undefined || decision.reviewFile !== undefined || decision.reviewDiff !== undefined || decision.reviewCapture !== undefined))
       setView({ key: viewKey, value: found })
       setError(previous => previous?.followUpRequest !== undefined && found?.handoffs.some(item =>
         item.requestId === previous.followUpRequest && item.followUp?.state === 'created') ? undefined : previous)
@@ -179,7 +191,13 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const linkedCheckUnavailable = linkedCheckKey !== '' && linkedCheck === undefined
   const linkedFile = reviewFiles.find(item => item.key === linkedFileKey)?.ref
   const linkedDiff = reviewDiffs.find(item => item.key === linkedFileKey)?.ref
-  const linkedFileUnavailable = linkedFileKey !== '' && linkedFile === undefined && linkedDiff === undefined
+  const linkedCapture = reviewCaptures.find(item => item.key === linkedFileKey)?.ref
+  const linkedFileUnavailable = linkedFileKey !== '' && linkedFile === undefined && linkedDiff === undefined && linkedCapture === undefined
+  const attachedItems = [...reviewFiles, ...reviewDiffs, ...reviewCaptures]
+  const attachmentLabel = reviewCaptures.length > 0 ? 'Saved Review attachment'
+    : reviewDiffs.length > 0 ? 'Saved file or Review diff' : 'Saved delivery file'
+  const noAttachment = reviewCaptures.length > 0 ? 'No saved attachment'
+    : reviewDiffs.length > 0 ? 'No saved file or diff' : 'No saved delivery file'
   const save = (action: () => Promise<unknown>, after?: () => void, followUpRequest?: string) => {
     if (saving.current) return
     saving.current = true
@@ -221,7 +239,11 @@ export function TaskHandoffs({ task }: { task: Task }) {
       <SavedCheck taskId={id} projectId={projectId} check={check} origin={saved.link.checkComputer} linked={false} />
     </div>
   }
-  const attachedFile = (record: { id: string; reviewFile?: ReviewFileRef; reviewDiff?: ReviewDiffRef }) => {
+  const attachedFile = (record: { id: string; reviewFile?: ReviewFileRef; reviewDiff?: ReviewDiffRef; reviewCapture?: ReviewCaptureRef }) => {
+    const capture = record.reviewCapture
+    if (capture !== undefined && ownerNode !== undefined) {
+      return <LinkedOfferCapture key={JSON.stringify([ownerNode, capture])} projectId={projectId} taskId={id} offerId={record.id} capture={capture} computer={ownerNode} />
+    }
     const diff = record.reviewDiff
     if (diff !== undefined && ownerNode !== undefined) {
       return <LinkedOfferDiff key={JSON.stringify(diff)} projectId={projectId} taskId={id} offerId={record.id} diff={diff} computer={ownerNode} />
@@ -351,31 +373,35 @@ export function TaskHandoffs({ task }: { task: Task }) {
             </label>}
             {linkedCheck !== undefined && verified.supportsReviewCheck !== true &&
               <p className="field-hint">Update Runtime on the linked computer to include a saved Review check.</p>}
-            {(reviewFiles.length > 0 || reviewDiffs.length > 0 || linkedFileKey !== '') && <label className="field">
-              {reviewDiffs.length > 0 ? 'Saved file or Review diff' : 'Saved delivery file'}
+            {(attachedItems.length > 0 || linkedFileKey !== '') && <label className="field">
+              {attachmentLabel}
               <select value={linkedFileKey} disabled={busy} onChange={event => setLinkedFileKey(event.currentTarget.value)}>
-                <option value="">{reviewDiffs.length > 0 ? 'No saved file or diff' : 'No saved delivery file'}</option>
+                <option value="">{noAttachment}</option>
                 {linkedFileUnavailable && <option value={linkedFileKey}>Saved evidence unavailable</option>}
-                {[...reviewFiles, ...reviewDiffs].map(item => <option key={item.key} value={item.key}>{item.title}</option>)}
+                {attachedItems.map(item => <option key={item.key} value={item.key}>{item.title}</option>)}
               </select>
             </label>}
             {linkedFile !== undefined && verified.supportsReviewFile !== true &&
               <p className="field-hint">Update Runtime on the linked computer to include a saved delivery file.</p>}
             {linkedDiff !== undefined && verified.supportsReviewDiff !== true &&
               <p className="field-hint">Update Runtime on the linked computer to include a saved Review diff.</p>}
+            {linkedCapture !== undefined && verified.supportsReviewCapture !== true &&
+              <p className="field-hint">Update Runtime on the linked computer to include a saved Review screenshot.</p>}
             {expectedFile !== '' && verified.supportsOutputFile !== true &&
               <p className="field-hint">Update Runtime on the linked computer to include an expected file.</p>}
             <button type="button" className="primary" disabled={busy || !brief.trim() || !acceptance.trim() || !budgetValid
               || linkedCheckUnavailable || (linkedCheck !== undefined && verified.supportsReviewCheck !== true)
               || linkedFileUnavailable || (linkedFile !== undefined && verified.supportsReviewFile !== true)
               || (linkedDiff !== undefined && verified.supportsReviewDiff !== true)
+              || (linkedCapture !== undefined && verified.supportsReviewCapture !== true)
               || (expectedFile !== '' && verified.supportsOutputFile !== true)}
               onClick={() => save(async () => {
                 const target = verified.destination
                 await window.perkos.tasks.sendLinkedDeskOffer(projectId, id, verified.runId, target.nodeId, target.id, target.agentId,
                   verified.key, { ...draft, ...(linkedCheck === undefined ? {} : { reviewCheck: linkedCheck }),
                     ...(linkedFile === undefined ? {} : { reviewFile: linkedFile }),
-                    ...(linkedDiff === undefined ? {} : { reviewDiff: linkedDiff }) })
+                    ...(linkedDiff === undefined ? {} : { reviewDiff: linkedDiff }),
+                    ...(linkedCapture === undefined ? {} : { reviewCapture: linkedCapture }) })
                 setSentKey(verified.key)
                 setLinkedResult(undefined)
               })}>Send held proposal</button>

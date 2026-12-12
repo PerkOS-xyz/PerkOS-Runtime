@@ -11,7 +11,7 @@ import { buildAgentExclusion } from '../../../shared/routing'
 import { supportsReview } from '../../../shared/review'
 import { runtimeAccess } from '../../../shared/setup'
 import { hasUnseen } from '../../../shared/unseen'
-import { readReviewCheckRef, reviewCheckLink, type ReviewCheckRef } from '../../../shared/review-criterion-evidence'
+import { readReviewCheckRef, reviewCaptureLink, reviewCheckLink, type ReviewCheckRef } from '../../../shared/review-criterion-evidence'
 import { savedReviewFile } from '../../../shared/folder-delivery'
 import { field } from '../../core/json'
 import { readJson, writeJson } from '../../core/store'
@@ -92,18 +92,19 @@ export class DeskHandoffs {
   }
 
   async previewLinkedRecipient(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string): Promise<LinkedDeskHandoffPreview> {
-    const { destination, key, claim, supportsOutputFile, supportsReviewCheck, supportsReviewFile, supportsReviewDiff } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
+    const { destination, key, claim, supportsOutputFile, supportsReviewCheck, supportsReviewFile, supportsReviewDiff, supportsReviewCapture } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
     return { destination, runId, key, offerId: linkedOfferId(projectId, this.ctx.nodes.self().id, nodeId, claim),
       ...(supportsOutputFile ? { supportsOutputFile: true as const } : {}),
       ...(supportsReviewCheck ? { supportsReviewCheck: true as const } : {}),
       ...(supportsReviewFile ? { supportsReviewFile: true as const } : {}),
-      ...(supportsReviewDiff ? { supportsReviewDiff: true as const } : {}) }
+      ...(supportsReviewDiff ? { supportsReviewDiff: true as const } : {}),
+      ...(supportsReviewCapture ? { supportsReviewCapture: true as const } : {}) }
   }
 
   async sendLinkedOffer(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,
     previewKey: string, input: unknown): Promise<LinkedDeskOfferReceipt> {
     const draft = readLinkedOfferDraft(input)
-    const { key, claim, proof, supportsOutputFile, supportsReviewCheck, supportsReviewFile, supportsReviewDiff } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
+    const { key, claim, proof, supportsOutputFile, supportsReviewCheck, supportsReviewFile, supportsReviewDiff, supportsReviewCapture } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
     if (key !== previewKey) throw new Error('Verify this Desk seat again before sending a held proposal.')
     if (proof === undefined) throw new Error('The linked computer needs a Runtime version that can hold Desk proposals.')
     if (draft.outputFile !== undefined && !supportsOutputFile) {
@@ -127,6 +128,13 @@ export class DeskHandoffs {
       if (!supportsReviewDiff) throw new Error('The linked computer needs a Runtime version that supports saved Review diffs in Desk handoffs.')
       if (!retainedHandoffDiff(this.ctx.projects.task(taskId, projectId), draft.reviewDiff, owner)) {
         throw new Error('Choose a saved Review diff retained on this computer.')
+      }
+    }
+    if (draft.reviewCapture !== undefined) {
+      if (!supportsReviewCapture) throw new Error('The linked computer needs a Runtime version that supports saved Review screenshots in Desk handoffs.')
+      const task = this.ctx.projects.task(taskId, projectId)
+      if (task === undefined || reviewCaptureLink(task, draft.reviewCapture)?.captureComputer !== owner) {
+        throw new Error('Choose a saved Review screenshot retained on this computer.')
       }
     }
     const id = linkedOfferId(projectId, owner, nodeId, claim)
@@ -251,7 +259,8 @@ export class DeskHandoffs {
     }
     return { destination, key, claim: current, proof: field(verified, 'proof'), decisionResults: field(verified, 'decisionResults') === true,
       supportsOutputFile: field(verified, 'supportsOutputFile') === true, supportsReviewCheck: field(verified, 'supportsReviewCheck') === true,
-      supportsReviewFile: field(verified, 'supportsReviewFile') === true, supportsReviewDiff: field(verified, 'supportsReviewDiff') === true }
+      supportsReviewFile: field(verified, 'supportsReviewFile') === true, supportsReviewDiff: field(verified, 'supportsReviewDiff') === true,
+      supportsReviewCapture: field(verified, 'supportsReviewCapture') === true }
   }
 
   offer(projectId: string, taskId: string, value: unknown): DeskHandoff {
