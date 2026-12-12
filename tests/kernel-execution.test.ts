@@ -1,10 +1,11 @@
 import { DatabaseSync } from 'node:sqlite'
 import { execFileSync } from 'node:child_process'
-import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto'
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { createServer, request } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type { TLSSocket } from 'node:tls'
 import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { expect, it, vi } from 'vitest'
@@ -230,12 +231,12 @@ it('records an explicit local Cloud intent and revalidates its scope and authori
 it('records separate Cloud consent and reconciles an uncertain reservation without saving the permit', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-cloud-journal-'))
   let ctx = await boot(dir)
-  const certificate = disposableCertificate(dir).certificate
+  const { certificate, keyFile } = disposableCertificate(dir)
   const account: AccountView = { chain: 'evm', wallet: '0x' + '2'.repeat(40), signedInAt: 1 }
   type Plan = Parameters<typeof CloudReservation.reserveKernelCloudTransfer>[0]
   const permit = 'pt_' + randomBytes(16).toString('hex') + '_' + randomBytes(32).toString('base64url')
   const endpoint = { origin: 'https://127.0.0.1:2', certificate }
-  const connector = { destination: endpoint, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
+  const connector = { destination: endpoint, deviceIdentity: { cert: certificate, key: readFileSync(keyFile) }, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
     ({ intent, token: permit, expiresAt: new Date(Date.now() + 60_000).toISOString() })) }
   const reserve = vi.spyOn(CloudReservation, 'reserveKernelCloudTransfer')
     .mockRejectedValueOnce(new Error('The Kernel did not confirm transfers.destination.receive.'))
@@ -334,7 +335,7 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
 it('cancels a pending Cloud approval before the Kernel request starts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-cloud-cancel-'))
   const ctx = await boot(dir)
-  const certificate = disposableCertificate(dir).certificate
+  const { certificate, keyFile } = disposableCertificate(dir)
   const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Cloud approval fixture' })
   const account: AccountView = { chain: 'evm', wallet: '0x' + '2'.repeat(40), signedInAt: 1 }
   type Plan = Parameters<typeof CloudReservation.reserveKernelCloudTransfer>[0]
@@ -357,7 +358,8 @@ it('cancels a pending Cloud approval before the Kernel request starts', async ()
     ctx.set('account', { get: () => account } as unknown as Account)
     await ctx.plugin(Knowledge, { dir: join(dir, 'knowledge') })
     await ctx.plugin(KernelExecution, { dataDir: dir, cloudReservation: {
-      destination: { origin: 'https://127.0.0.1:2', certificate }, requestGrant,
+      destination: { origin: 'https://127.0.0.1:2', certificate },
+      deviceIdentity: { cert: certificate, key: readFileSync(keyFile) }, requestGrant,
     } })
     const display = () => ctx.kernelExecution.previewCloudTransfer(project.id)
     const { key, revision } = display()
@@ -407,6 +409,96 @@ it('cancels a pending Cloud approval before the Kernel request starts', async ()
   }
 })
 
+it('presents the enrolled device to both pinned Kernel peers and sends the grant only on their transfer paths', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-transfer-mtls-'))
+  const identity = (name: string) => {
+    const folder = join(dir, name)
+    mkdirSync(folder)
+    const { certificate, keyFile } = disposableCertificate(folder)
+    return { cert: certificate, key: readFileSync(keyFile) }
+  }
+  const deviceIdentity = identity('device')
+  const otherDevice = identity('unregistered')
+  const sourceIdentity = identity('source')
+  const ca = identity('destination-ca')
+  const leafCert = join(dir, 'receiver.crt'), leafKey = join(dir, 'receiver.key'), ext = join(dir, 'receiver.ext')
+  const csr = join(dir, 'receiver.csr')
+  writeFileSync(ext, 'subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:false\n')
+  execFileSync('openssl', ['req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
+    '-nodes', '-subj', '/CN=Transfer receiver', '-keyout', leafKey, '-out', csr], { stdio: 'ignore' })
+  execFileSync('openssl', ['x509', '-req', '-in', csr, '-CA', join(dir, 'destination-ca', 'tls.crt'), '-CAkey',
+    join(dir, 'destination-ca', 'tls.key'), '-CAcreateserial', '-days', '1', '-extfile', ext, '-out', leafCert], { stdio: 'ignore' })
+  const destinationIdentity = { cert: readFileSync(leafCert, 'utf8'), key: readFileSync(leafKey) }
+  const destination = { ...target, authority: { authorityId: 'cloud_kernel', authorityEpoch: 2 } }
+  const intent = { intentKey: 'transfer-fixture', source: target, destination }
+  const accountId = '0x' + 'd'.repeat(40)
+  const grant = { intent, token: 'pt_' + randomBytes(16).toString('hex') + '_' + randomBytes(32).toString('base64url'),
+    expiresAt: new Date(Date.now() + 45_000).toISOString() }
+  const recordedAt = new Date().toISOString()
+  const fenceReceipt = { ...intent, receiptId: 'source', recordedAt, actorPrincipalId: actor.principalId,
+    authorityBindingDigest: 'sha256:' + 'a'.repeat(64),
+    payloadDigest: CloudReservation.kernelPayloadDigest({ intent, actorPrincipalId: actor.principalId }) }
+  const proof = { type: 'perkos.source-transfer-proof/v1', accountId, receipt: fenceReceipt, signature: 'A'.repeat(86) }
+  const destinationReceipt = { ...intent, accountId, recordedAt, status: 'pending-import', receiptId: 'destination',
+    sourceReceiptId: fenceReceipt.receiptId, sourceReceiptDigest: CloudReservation.kernelPayloadDigest(fenceReceipt) }
+  const seen: Array<{ role: string; path?: string; session: string | null; fingerprint: string; bearer?: string; body: object }> = []
+  const servers: ReturnType<typeof createServer>[] = []
+  async function listen(role: string, identity: typeof sourceIdentity) {
+    const server = createServer({ ...identity, ca: deviceIdentity.cert, requestCert: true, rejectUnauthorized: true,
+      minVersion: 'TLSv1.3' }, (req, res) => {
+      const socket = req.socket as TLSSocket
+      let bytes = ''
+      req.setEncoding('utf8').on('data', chunk => { bytes += chunk }).on('end', () => {
+        const body = JSON.parse(bytes)
+        seen.push({ role, path: req.url, session: socket.getProtocol(), fingerprint: socket.getPeerCertificate().fingerprint256,
+          bearer: req.headers.authorization, body })
+        const replies: Record<string, object> = {
+          'source:/v1alpha1/transfers.source.fence': { kind: 'SourceTransferFenceReceipt', receipt: fenceReceipt },
+          'source:/v1alpha1/transfers.source.prove': { kind: 'SourceTransferProof', proof },
+          'destination:/v1alpha1/transfers.destination.receive': { kind: 'DestinationTransferReceipt', receipt: destinationReceipt },
+        }
+        const reply = replies[role + ':' + req.url]
+        if (!reply) return res.writeHead(404).end()
+        res.writeHead(200, { 'content-type': 'application/json' })
+          .end(JSON.stringify({ apiVersion: body.apiVersion, requestId: body.requestId, ...reply }))
+      })
+    })
+    servers.push(server)
+    server.listen(0, '127.0.0.1')
+    await new Promise<void>((resolve, reject) => server.once('listening', resolve).once('error', reject))
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Missing fixture address.')
+    return { origin: 'https://127.0.0.1:' + address.port, certificate: identity.cert }
+  }
+  try {
+    const source = await listen('source', sourceIdentity)
+    const destination = await listen('destination', destinationIdentity)
+    const options = { intent, accountId, principalId: actor.principalId, grant, source, destination, deviceIdentity }
+    await expect(CloudReservation.reserveKernelCloudTransfer({ ...options, deviceIdentity: otherDevice }))
+      .rejects.toThrow('did not confirm transfers.source.fence')
+    await expect(CloudReservation.reserveKernelCloudTransfer({ ...options, source: { ...source, certificate: ca.cert } }))
+      .rejects.toThrow('did not confirm transfers.source.fence')
+    expect(seen).toEqual([])
+    await expect(CloudReservation.reserveKernelCloudTransfer({ ...options, destination: { ...destination, certificate: ca.cert } }))
+      .rejects.toThrow('did not confirm transfers.destination.receive')
+    expect(seen.map(({ role }) => role)).toEqual(['source', 'source'])
+    seen.length = 0
+    await expect(CloudReservation.reserveKernelCloudTransfer(options)).resolves.toEqual({
+      state: 'pending-import', intentKey: intent.intentKey, receiptId: 'destination', sourceReceiptId: 'source', recordedAt,
+    })
+    const fingerprint = new X509Certificate(deviceIdentity.cert).fingerprint256
+    const expected = (role: string, command: string, fields = {}) => ({
+      role, path: '/v1alpha1/' + command, session: 'TLSv1.3', fingerprint, bearer: 'Bearer ' + grant.token,
+      body: { apiVersion: 'perkos.execution/v1alpha1', command, intent, requestId: expect.any(String), ...fields },
+    })
+    expect(seen).toEqual([expected('source', 'transfers.source.fence'), expected('source', 'transfers.source.prove'),
+      expected('destination', 'transfers.destination.receive', { proof })])
+  } finally {
+    await Promise.all(servers.map(server => new Promise<void>(resolve => server.close(() => resolve()))))
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 it.skipIf(kernelModule === undefined)('reserves the exact destination across two TLS Kernel hosts and safely replays the receipt', async () => {
   const { reserveKernelCloudTransfer } = CloudReservation
   const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-kernel-reserve-'))
@@ -447,7 +539,11 @@ it.skipIf(kernelModule === undefined)('reserves the exact destination across two
     receiver = await startKernelServer(receiverOptions)
     const bound = (server: NonNullable<typeof source>, certificate: string) =>
       ({ origin: 'https://127.0.0.1:' + server.address.port, certificate })
+    const deviceDir = join(dir, 'device')
+    mkdirSync(deviceDir)
+    const device = disposableCertificate(deviceDir)
     const options = { intent, accountId, principalId: actor.principalId, grant,
+      deviceIdentity: { cert: device.certificate, key: readFileSync(device.keyFile) },
       source: bound(source, sourceListen.tls.cert), destination: bound(receiver, destinationListen.tls.cert) }
     await expect(reserveKernelCloudTransfer({ ...options, source: bound(source, destinationListen.tls.cert) }))
       .rejects.toThrow('did not confirm transfers.source.fence')
