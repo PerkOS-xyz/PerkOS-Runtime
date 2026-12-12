@@ -3,7 +3,7 @@ import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, REVIEW_CRITERION_CAPTURE
 import { COMMENT_ON_REVIEW } from './review-comments'
 import { SEND_BACK_REVIEW_ANCHOR } from './review-feedback'
 import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from './folder-delivery'
-import { APPROVE_FOLDER_DELIVERY, REVIEW_AGAIN_EXACT } from './review'
+import { APPROVE_FOLDER_DELIVERY, DISCARD_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, REQUEST_REVIEW_AGAIN, REVIEW_AGAIN_EXACT } from './review'
 /**
  * The client half of the contract: `window.perkos` built from one generic
  * call and one event subscription, so the window's IPC and other devices'
@@ -288,6 +288,10 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       sendBackReviewAnchor: (id, note, revision, anchor) => call(SEND_BACK_REVIEW_ANCHOR, id, note, revision, anchor),
       reviewAgain: id => call('tasks.reviewAgain', id),
       reviewAgainExact: (id, revision) => call(REVIEW_AGAIN_EXACT, id, revision),
+      requestReviewAgain: (id, revision) => call(REQUEST_REVIEW_AGAIN, id, revision),
+      pendingReviewAgain: id => call(PENDING_REVIEW_AGAIN, id),
+      recoverReviewAgain: (id, requestId) => call(RECOVER_REVIEW_AGAIN, id, requestId),
+      discardReviewAgain: (id, requestId) => call(DISCARD_REVIEW_AGAIN, id, requestId),
       resolve: (id, conflictId, choice) => call('tasks.resolve', id, conflictId, choice),
     },
     checks: {

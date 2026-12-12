@@ -2940,6 +2940,10 @@ export interface PerkosApi {
     /** Have a task stuck in Review reviewed again, with fresh rounds. */
     reviewAgain(id: string): Promise<void>
     reviewAgainExact(id: string, revision: string): Promise<import('./review').ReviewAgainReceipt | null | void>
+    requestReviewAgain(id: string, revision: string): Promise<import('./review').ReviewAgainReceipt>
+    pendingReviewAgain(id: string): Promise<import('./review').PendingReviewAgain | undefined>
+    recoverReviewAgain(id: string, requestId: string): Promise<import('./review').ReviewAgainLookup>
+    discardReviewAgain(id: string, requestId: string): Promise<void>
     /** Settle a field changed on two computers at once: `kept` for the value shown, `other` for the one it was chosen over. */
     resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Promise<Task>
   }

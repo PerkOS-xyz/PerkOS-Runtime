@@ -12,6 +12,7 @@ import { agentClients, agentInvitationPrompt, type AgentClient, type AgentPermis
 import { LOCAL_INFERENCE_RESERVATION_CHANGED, type CoreEvent } from '../shared/contract'
 import { FOLDER_DELIVERY_FILE } from '../shared/folder-delivery'
 import { REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF } from '../shared/review-criterion-evidence'
+import { DISCARD_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, REQUEST_REVIEW_AGAIN, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT } from '../shared/review'
 import { createApi, NOT_FROM_A_DEVICE, REGISTERED_WINDOW_START, type Handler } from './api'
 import { nativeWindowVisible, type AppWindows } from './app-windows'
 import { desktopNodeLoad } from './desktop-node-load'
@@ -354,7 +355,10 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'mcp.list': () => remote?.connectedAgents() ?? [],
     'windows.visible': () => nativeWindowVisible(dialogWindow()),
   }
-  const protectedWindowCalls = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
+  const reviewAgainWindowCalls = new Set<string>([
+    REQUEST_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, DISCARD_REVIEW_AGAIN, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT,
+  ])
+  const protectedWindowCalls = new Set([...reviewAgainWindowCalls, 'remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
     'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit',
     'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant', 'tasks.returnedLendingChoices',
     'tasks.deskHandoffs', 'tasks.offerDeskHandoff', 'tasks.decideDeskHandoff', 'tasks.createDeskHandoffFollowUp', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck', 'tasks.linkedDeskOfferFile', 'tasks.linkedDeskOfferDiff', 'tasks.linkedDeskOfferCapture',
@@ -372,6 +376,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
         : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)
       const forwardsReview = name === 'nodes.call' && (args[1] === REVIEW_CRITERION_DIFF
         || args[1] === REVIEW_CRITERION_CAPTURE || args[1] === REVIEW_CRITERION_CHECK
+        || (typeof args[1] === 'string' && reviewAgainWindowCalls.has(args[1]))
         || (args[1] === FOLDER_DELIVERY_FILE && Array.isArray(args[2]) && field(args[2][2], 'deskHandoff') !== undefined))
       if (forwardsReview || name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || protectedWindowCalls.has(name)) {
         if (!ownsSender()) throw new Error(NOT_FROM_A_DEVICE)

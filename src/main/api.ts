@@ -1,4 +1,5 @@
 import { DISCARD_TASK_NOTE, EXACT_TASK_NOTE, PENDING_TASK_NOTE, SEND_TASK_NOTE_DRAFT, taskNoteRevision, type PendingTaskNote, type TaskNoteReceipt } from '../shared/task-note'
+import { forgetReviewAgain, readPendingReviewAgain, requirePendingReviewAgain, REVIEW_AGAIN_PENDING, reviewAgainScope, saveReviewAgain } from './core/pending-review-again'
 import { discardTaskNote, keepTaskNote, pendingTaskNote, taskNoteSlot } from './core/pending-task-note'
 import { COMMENT_ON_REVIEW, REVIEW_COMMENT_CHARS, REVIEW_COMMENT_LIMIT, reviewCommentRevision, type ReviewComment } from '../shared/review-comments'
 import { criterionEvidenceRevision, folderEvidenceFor, readReviewFeedbackAnchor, reviewFeedbackAnchorMatches, reviewFeedbackText, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../shared/review-feedback'
@@ -104,9 +105,13 @@ import { handoverOperationId, validHandoverCounter, validPlacementGeneration, ty
 import { AT_THE_COMPUTER } from './plugins/desks'
 import { isDeskImport } from './plugins/desks/portable'
 import { isLinkedRequestId } from '../shared/linked-timeout'
-import { APPROVE_FOLDER_DELIVERY, canReviewAgain, folderDeliveryApprovalRevision, REVIEW_AGAIN_CHANGED, REVIEW_AGAIN_CLIENT_UPDATE, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_REVISION_PREFIX, reviewAgainRevisionData, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryLabel, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewAgainReceipt, type ReviewNoteReceipt, type ReviewSendBackReceipt } from '../shared/review'
+import { APPROVE_FOLDER_DELIVERY, canReviewAgain, DISCARD_REVIEW_AGAIN, folderDeliveryApprovalRevision, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, REQUEST_REVIEW_AGAIN, REVIEW_AGAIN_CHANGED, REVIEW_AGAIN_CLIENT_UPDATE, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT, REVIEW_AGAIN_REVISION_PREFIX, reviewAgainRevisionData, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryLabel, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewAgainLookup, type ReviewAgainReceipt, type ReviewNoteReceipt, type ReviewSendBackReceipt } from '../shared/review'
 import { isPrivacyLabel } from '../shared/knowledge-privacy'
 import { setKnowledgeScopePrivacy } from './core/knowledge-keys'
+
+function currentReviewAgainRevision(task: Task): string {
+  return REVIEW_AGAIN_REVISION_PREFIX + createHash('sha256').update(reviewAgainRevisionData(task)).digest('hex')
+}
 
 /** Only the linked transport can attach an authenticated delivery ID to a send-back. */
 export const LINKED_SEND_BACK = Symbol('linked send-back')
@@ -205,6 +210,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
+  REQUEST_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, DISCARD_REVIEW_AGAIN,
   'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.retryDetails', 'kernelExecution.retry', 'kernelExecution.follow',
   'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan',
   'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
@@ -886,6 +892,21 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     const revision = text(value, 'run revision')
     if (revision.length > 4_096 || !isLinkedRequestId(requestId)) throw new Error('Open the active run before sending a note.')
     return { note: message, revision, requestId }
+  }
+  const lookupReviewAgain = async (scope: Omit<ReturnType<typeof reviewAgainScope>, 'orgId'>, revisionHash: string): Promise<ReviewAgainLookup> => {
+    const { task, ownerNode, ownerCounter } = scope
+    const args = [task.id, task.projectId, ownerNode, ownerCounter, revisionHash]
+    try {
+      const receipt = await (ctx.projects.owns(task) ? handlers[REVIEW_AGAIN_RECEIPT]!(...args)
+        : ctx.nodes.call(ownerNode, REVIEW_AGAIN_RECEIPT, args, through(), { projectId: task.projectId })) as ReviewAgainLookup
+      if (receipt?.status === 'requested' && Number.isSafeInteger(receipt.at)) return { status: 'requested', at: receipt.at }
+      if (receipt?.status === 'not-recorded') return { status: 'not-recorded' }
+    } catch (error) {
+      // Older links authorize an unknown method as a settings call before finding no handler.
+      if (!(error instanceof Error) || (error.message !== `Unknown call ${REVIEW_AGAIN_RECEIPT}.`
+        && error.message !== `This computer is not allowed to ${LINK_ACTIONS[5]} here.`)) throw error
+    }
+    throw new Error('Update Runtime on the computer that owns this review to check saved review requests.')
   }
   const desktopCaller = () => {
     if (host.local) return 'window'
@@ -2344,15 +2365,93 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (task === undefined) throw new Error('That task no longer exists.')
       if (ctx.get('repair')?.reviewAgain(task, by) !== true) throw new Error('It cannot be reviewed again right now: it is being reviewed or merged, or everything is stopped.')
     }),
+    [REQUEST_REVIEW_AGAIN]: async (id, value) => {
+      const taskId = text(id, 'task')
+      const revision = text(value, 'review revision')
+      const current = () => {
+        const scope = reviewAgainScope(ctx, taskId)
+        if (revision.length > 4_096 || currentReviewAgainRevision(scope.task) !== revision || !canReviewAgain(scope.task)
+          || hasPendingMergeSubmission(scope.task)) throw new Error(REVIEW_AGAIN_CHANGED)
+        return scope
+      }
+      const first = current()
+      if (readPendingReviewAgain(ctx.db.database, first)) throw new Error(REVIEW_AGAIN_PENDING)
+      const hash = createHash('sha256').update(revision).digest('hex')
+      // Older owners can perform the exact request but cannot retain its receipt.
+      const prior = await lookupReviewAgain(first, hash)
+      const scope = current()
+      if (scope.orgId !== first.orgId || scope.ownerNode !== first.ownerNode || scope.ownerCounter !== first.ownerCounter) {
+        throw new Error(REVIEW_AGAIN_CHANGED)
+      }
+      const requestId = saveReviewAgain(ctx.db.database, scope, hash)
+      if (prior.status === 'requested') return prior
+      const receipt = await handlers[REVIEW_AGAIN_EXACT]!(taskId, revision) as ReviewAgainReceipt | undefined
+      requirePendingReviewAgain(ctx, taskId, requestId)
+      if (receipt?.status !== 'requested' || !Number.isSafeInteger(receipt.at)) {
+        throw new Error('The computer that owns this review did not confirm the request. Check the saved request.')
+      }
+      return { status: 'requested', at: receipt.at } satisfies ReviewAgainReceipt
+    },
+    [PENDING_REVIEW_AGAIN]: id => {
+      const pending = readPendingReviewAgain(ctx.db.database, reviewAgainScope(ctx, text(id, 'task')))
+      return pending && { requestId: pending.requestId, openedAt: pending.openedAt, delivery: pending.delivery ?? undefined }
+    },
+    [DISCARD_REVIEW_AGAIN]: (id, requestId) => {
+      forgetReviewAgain(ctx.db.database, reviewAgainScope(ctx, text(id, 'task')), text(requestId, 'review request'))
+    },
+    [RECOVER_REVIEW_AGAIN]: async (id, value) => {
+      const taskId = text(id, 'task')
+      const requestId = text(value, 'review request')
+      const { scope, pending } = requirePendingReviewAgain(ctx, taskId, requestId)
+      const receipt = await lookupReviewAgain(scope, pending.revisionHash)
+      requirePendingReviewAgain(ctx, taskId, requestId)
+      return receipt
+    },
+    [REVIEW_AGAIN_RECEIPT]: (id, projectId, owner, counter, hash): ReviewAgainLookup => {
+      if (!windowCaller && !desktopPeer) throw new Error(NOT_FROM_A_DEVICE)
+      const taskId = text(id, 'task')
+      const task = ctx.projects.task(taskId)
+      if (!task || task.projectId !== projectId || !ctx.projects.owns(task) || !visibleToCaller(task.projectId)
+        || (windowCaller && ctx.projects.project(task.projectId)?.orgId !== ctx.orgs.active())
+        || (task.ownerNode ?? ctx.nodes.self().id) !== owner || (task.ownerCounter ?? 0) !== counter
+        || typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) throw new Error(REVIEW_AGAIN_CHANGED)
+      if (host.peer !== undefined) {
+        const grant = linkGrants.get(ctx.root)?.(host.peer)
+        if (grant === undefined || !linkCall(ctx, grant, REVIEW_AGAIN_RECEIPT, [taskId, projectId, owner, counter, hash]).allowed) {
+          throw new Error(NOT_FROM_A_DEVICE)
+        }
+      }
+      const row = ctx.db.database.prepare(`
+        SELECT requested_at FROM review_again_receipts
+        WHERE project_id=? AND task_id=? AND owner_node=? AND owner_counter=? AND revision_hash=? AND caller=?
+      `).get(task.projectId, taskId, owner, counter, hash, desktopCaller())
+      return typeof row?.requested_at === 'number' ? { status: 'requested', at: row.requested_at } : { status: 'not-recorded' }
+    },
     [REVIEW_AGAIN_EXACT]: (id, value) => {
       if (!windowCaller && !desktopPeer) throw new Error(NOT_FROM_A_DEVICE)
       const taskId = text(id, 'task')
       const revision = text(value, 'review revision')
-      if (revision.length <= 4_096 && revision.startsWith('[')) throw new Error(REVIEW_AGAIN_CLIENT_UPDATE)
-      if (!revision.startsWith(REVIEW_AGAIN_REVISION_PREFIX) || !/^[a-f0-9]{64}$/.test(revision.slice(REVIEW_AGAIN_REVISION_PREFIX.length))) {
+      const legacy = revision.length <= 4_096 && revision.startsWith('[')
+      if (!legacy && (!revision.startsWith(REVIEW_AGAIN_REVISION_PREFIX) || !/^[a-f0-9]{64}$/.test(revision.slice(REVIEW_AGAIN_REVISION_PREFIX.length)))) {
         throw new Error(REVIEW_AGAIN_CHANGED)
       }
       const revisionHash = createHash('sha256').update(revision).digest('hex')
+      // An older card can check a recorded receipt. A linked owner must never receive a legacy restart request.
+      if (legacy) {
+        const task = ctx.projects.task(taskId)
+        if (!task || !visibleToCaller(task.projectId)
+          || (windowCaller && ctx.projects.project(task.projectId)?.orgId !== ctx.orgs.active())) throw new Error(REVIEW_AGAIN_CHANGED)
+        const scope = { task, ownerNode: task.ownerNode ?? ctx.nodes.self().id, ownerCounter: task.ownerCounter ?? 0 }
+        return lookupReviewAgain(scope, revisionHash).then(receipt => {
+          if (windowCaller) {
+            const current = reviewAgainScope(ctx, taskId)
+            if (current.task.projectId !== task.projectId || current.ownerNode !== scope.ownerNode
+              || current.ownerCounter !== scope.ownerCounter) throw new Error(REVIEW_AGAIN_CHANGED)
+          }
+          if (receipt.status !== 'requested') throw new Error(REVIEW_AGAIN_CLIENT_UPDATE)
+          return receipt
+        })
+      }
       const caller = desktopCaller()
       return onOwner(taskId, REVIEW_AGAIN_EXACT, [revision], async currentId => {
         const current = (): Task => {
@@ -2377,8 +2476,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
           return { status: 'requested', at: row.requested_at }
         }
         const requireCurrentReview = (task: Task) => {
-          const exact = REVIEW_AGAIN_REVISION_PREFIX + createHash('sha256').update(reviewAgainRevisionData(task)).digest('hex')
-          if (exact !== revision || !canReviewAgain(task) || hasPendingMergeSubmission(task)) {
+          if (currentReviewAgainRevision(task) !== revision || !canReviewAgain(task) || hasPendingMergeSubmission(task)) {
             throw new Error(REVIEW_AGAIN_CHANGED)
           }
         }

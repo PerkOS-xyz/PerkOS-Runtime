@@ -7,6 +7,11 @@ import { missingCaptureSummary } from './proof'
 export const SEND_BACK_REVIEW = 'tasks.sendBackReview'
 export const REVIEW_SEND_BACK_RECEIPT = 'tasks.reviewSendBackReceipt'
 export const REVIEW_AGAIN_EXACT = 'tasks.reviewAgainExact'
+export const REVIEW_AGAIN_RECEIPT = 'tasks.reviewAgainReceipt'
+export const REQUEST_REVIEW_AGAIN = 'tasks.requestReviewAgain'
+export const PENDING_REVIEW_AGAIN = 'tasks.pendingReviewAgain'
+export const RECOVER_REVIEW_AGAIN = 'tasks.recoverReviewAgain'
+export const DISCARD_REVIEW_AGAIN = 'tasks.discardReviewAgain'
 export const REVIEW_AGAIN_CHANGED = 'This review changed. Refresh the task before requesting another review.'
 export const REVIEW_AGAIN_CLIENT_UPDATE = 'Update Runtime on the computer where you opened this review, then refresh the task.'
 export const REVIEW_AGAIN_REVISION_PREFIX = 'review-again-v2:'
@@ -15,6 +20,14 @@ export interface ReviewAgainReceipt {
   status: 'requested'
   at: number
 }
+
+export interface PendingReviewAgain {
+  requestId: string
+  openedAt: number
+  delivery?: string
+}
+
+export type ReviewAgainLookup = ReviewAgainReceipt | { status: 'not-recorded' }
 
 export interface ReviewNoteReceipt {
   status: 'recorded'
