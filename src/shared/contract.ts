@@ -2922,6 +2922,7 @@ export interface PerkosApi {
     linkedDeskOfferCheck(projectId: string, taskId: string, offerId: string): Promise<import('./review-criterion-evidence').ReviewCheckReceipt>
     linkedDeskOfferFile(projectId: string, taskId: string, offerId: string): Promise<string>
     linkedDeskOfferDiff(projectId: string, taskId: string, offerId: string): Promise<string>
+    linkedDeskOfferCapture(projectId: string, taskId: string, offerId: string): Promise<string>
     prepareLinkedDeskFollowUp(projectId: string, taskId: string, offerId: string, target?: import('./desk-handoff').LinkedDeskFollowUpTarget):
       Promise<import('./desk-handoff').LinkedDeskOfferDecisionReceipt>
     getLinkedDeskOfferResult(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,

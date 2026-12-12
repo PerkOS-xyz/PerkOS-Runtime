@@ -5,7 +5,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { LinkPermission, Project, Task } from '../../../shared/contract'
 import { DESK_HANDOFF_LIMITS, LINKED_DESK_HANDOFF_OFFER } from '../../../shared/desk-handoff'
 import type { DeskHandoffView, LinkedDeskFollowUpTarget, LinkedDeskHandoffClaim, LinkedDeskOffer, LinkedDeskOfferDecision, LinkedDeskOfferDecisionReceipt, LinkedDeskOfferDraft, LinkedDeskOfferReceipt, LinkedDeskOfferResult } from '../../../shared/desk-handoff'
-import { readReviewCheckRef, readReviewDiffRef, reviewDiffLink, type ReviewCheckRef, type ReviewDiffRef } from '../../../shared/review-criterion-evidence'
+import { readReviewCaptureRef, readReviewCheckRef, readReviewDiffRef, reviewCaptureLink, reviewDiffLink, type ReviewCaptureRef, type ReviewCheckRef, type ReviewDiffRef } from '../../../shared/review-criterion-evidence'
 import { protectedPath, readReviewFileRef, savedReviewFile, type ReviewFileRef } from '../../../shared/folder-delivery'
 import { nextOwnerCounter } from '../../../shared/routing'
 import { hasUnseen } from '../../../shared/unseen'
@@ -50,10 +50,14 @@ export function readLinkedOfferDraft(input: unknown): LinkedDeskOfferDraft {
   const diff = field(input, 'reviewDiff')
   const reviewDiff = readReviewDiffRef(diff)
   if (diff !== undefined && reviewDiff === undefined) throw new Error('Choose a saved diff from this task’s Review evidence.')
-  if (reviewDiff !== undefined && reviewFile !== undefined) throw new Error('Choose one saved file or diff for this Desk proposal.')
+  const capture = field(input, 'reviewCapture')
+  const reviewCapture = readReviewCaptureRef(capture)
+  if (capture !== undefined && reviewCapture === undefined) throw new Error('Choose a saved screenshot from this task’s Review evidence.')
+  if ([reviewFile, reviewDiff, reviewCapture].filter(Boolean).length > 1) throw new Error('Choose one saved attachment for this Desk proposal.')
   return { brief: read('brief'), acceptance: read('acceptance'), ...(typeof tokenBudget === 'number' ? { tokenBudget } : {}),
     ...(outputFile === undefined ? {} : { outputFile }), ...(reviewCheck === undefined ? {} : { reviewCheck }),
-    ...(reviewFile === undefined ? {} : { reviewFile }), ...(reviewDiff === undefined ? {} : { reviewDiff }) }
+    ...(reviewFile === undefined ? {} : { reviewFile }), ...(reviewDiff === undefined ? {} : { reviewDiff }),
+    ...(reviewCapture === undefined ? {} : { reviewCapture }) }
 }
 
 export function linkedOfferId(projectId: string, owner: string, receiver: string, claim: LinkedDeskHandoffClaim): string {
@@ -69,6 +73,7 @@ type HeldOffer = LinkedDeskOfferReceipt & {
   acceptedCheck?: AttachedCheck
   acceptedFile?: Attachment<ReviewFileRef>
   acceptedDiff?: Attachment<ReviewDiffRef>
+  acceptedCapture?: Attachment<ReviewCaptureRef>
   preparation?: Pick<LinkedDeskOfferDecisionReceipt, 'runId' | 'seatId' | 'decidedAt'> & { destination?: LinkedDeskFollowUpTarget }
   acceptedDestination?: LinkedDeskFollowUpTarget
 }
@@ -106,11 +111,14 @@ function settle(record: HeldOffer, decisionReceipt: LinkedDeskOfferDecisionRecei
     ? { computer: body.nodeId, claim: body.claim, ref: body.reviewFile } : undefined
   const acceptedDiff = decisionReceipt.decision === 'accepted' && body?.reviewDiff !== undefined
     ? { computer: body.nodeId, claim: body.claim, ref: body.reviewDiff } : undefined
+  const acceptedCapture = decisionReceipt.decision === 'accepted' && body?.reviewCapture !== undefined
+    ? { computer: body.nodeId, claim: body.claim, ref: body.reviewCapture } : undefined
   const acceptedDestination = decisionReceipt.followUp === undefined ? undefined : record.preparation?.destination
   const retained = decisionReceipt.decision === 'accepted' && decisionReceipt.followUp === undefined ? body : undefined
   return { ...record, body: retained, preparation: undefined, decisionReceipt,
     ...(acceptedCheck === undefined ? {} : { acceptedCheck }), ...(acceptedFile === undefined ? {} : { acceptedFile }),
-    ...(acceptedDiff === undefined ? {} : { acceptedDiff }), ...(acceptedDestination === undefined ? {} : { acceptedDestination }) }
+    ...(acceptedDiff === undefined ? {} : { acceptedDiff }), ...(acceptedCapture === undefined ? {} : { acceptedCapture }),
+    ...(acceptedDestination === undefined ? {} : { acceptedDestination }) }
 }
 
 export function readLinkedOffers(ctx: Context, projectId: string, taskId: string): HeldOffer[] {
@@ -208,17 +216,35 @@ export function retainedHandoffDiff(task: Task | undefined, ref: ReviewDiffRef, 
   return saved?.computer === computer && (saved.oldPath === undefined || !protectedPath(saved.oldPath))
 }
 
-function offerDiffAttachment(ctx: Context, projectId: string, taskId: string, record: HeldOffer, body: HeldOffer['body']) {
-  const accepted = currentAcceptedAttachment(ctx, projectId, taskId, record, record.acceptedDiff)
+function offerReviewAttachment<Ref>(ctx: Context, projectId: string, taskId: string, record: HeldOffer,
+  body: HeldOffer['body'], attachment: Attachment<Ref> | undefined, offered: Ref | undefined, read: (value: unknown) => Ref | undefined,
+  retained: (task: Task, ref: Ref, computer: string) => boolean) {
+  const accepted = currentAcceptedAttachment(ctx, projectId, taskId, record, attachment)
   const computer = accepted?.computer ?? body?.nodeId
   const claim = accepted?.claim ?? body?.claim
-  const ref = readReviewDiffRef(accepted?.ref ?? body?.reviewDiff)
-  if (!computer || !claim || !ref) return
+  const ref = read(accepted?.ref ?? offered)
+  if (!computer || !claim || ref === undefined) return
   const task = ctx.projects.task(taskId, projectId)
   const sharing = ctx.nodes.sharingFrom(computer)
   const node = ctx.nodes.list().find(candidate => candidate.id === computer)
   if (task && sharing && node?.encrypted === true && node.permissionEnded == null
-    && taskInPermission(sharing, task) && retainedHandoffDiff(task, ref, computer)) return { computer, claim, ref }
+    && taskInPermission(sharing, task) && retained(task, ref, computer)) return { computer, claim, ref }
+}
+
+function offerDiffAttachment(ctx: Context, projectId: string, taskId: string, record: HeldOffer, body: HeldOffer['body']) {
+  return offerReviewAttachment(ctx, projectId, taskId, record, body, record.acceptedDiff, body?.reviewDiff, readReviewDiffRef, retainedHandoffDiff)
+}
+
+function offerCaptureAttachment(ctx: Context, projectId: string, taskId: string, record: HeldOffer, body: HeldOffer['body']) {
+  return offerReviewAttachment(ctx, projectId, taskId, record, body, record.acceptedCapture, body?.reviewCapture, readReviewCaptureRef,
+    (task, ref, computer) => reviewCaptureLink(task, ref)?.captureComputer === computer)
+}
+
+export function linkedOfferReviewCapture(ctx: Context, projectId: string, taskId: string, id: string) {
+  if (!/^[a-f0-9]{64}$/.test(id) || ctx.get('projects')?.task(taskId, projectId)?.projectId !== projectId) return undefined
+  const record = readLinkedOffers(ctx, projectId, taskId).find(offer => offer.id === id)
+  const capture = record && offerCaptureAttachment(ctx, projectId, taskId, record, currentBody(ctx, projectId, taskId, record))
+  if (capture !== undefined) return attachmentRequest(capture)
 }
 
 export function linkedOfferReviewDiff(ctx: Context, projectId: string, taskId: string, id: string) {
@@ -317,14 +343,16 @@ export function linkedOffersView(ctx: Context, projectId: string, taskId: string
       const check = currentAcceptedAttachment(ctx, projectId, taskId, record, record.acceptedCheck)
       const file = offerFileAttachment(ctx, projectId, taskId, record, undefined)
       const diff = offerDiffAttachment(ctx, projectId, taskId, record, undefined)
-      decisions.push({ ...decisionReceipt, ...(diff === undefined ? {} : { reviewDiff: diff.ref }), ...(check === undefined ? {} : { reviewCheckComputer: check.computer }),
+      const capture = offerCaptureAttachment(ctx, projectId, taskId, record, undefined)
+      decisions.push({ ...decisionReceipt, ...(capture === undefined ? {} : { reviewCapture: capture.ref }), ...(diff === undefined ? {} : { reviewDiff: diff.ref }), ...(check === undefined ? {} : { reviewCheckComputer: check.computer }),
         ...(file === undefined ? {} : { reviewFile: file.ref }),
         ...(allowed === undefined ? {} : { preparation: { expiresAt, destinations } }) })
     } else if (allowed !== undefined) {
-      const { nodeId, claim, reviewCheck, reviewFile: _reviewFile, reviewDiff: _reviewDiff, ...draft } = allowed
+      const { nodeId, claim, reviewCheck, reviewFile: _reviewFile, reviewDiff: _reviewDiff, reviewCapture: _reviewCapture, ...draft } = allowed
       const file = offerFileAttachment(ctx, projectId, taskId, record, allowed)
       const diff = offerDiffAttachment(ctx, projectId, taskId, record, allowed)
-      pending.push({ ...(diff === undefined ? {} : { reviewDiff: diff.ref }), id, receivedAt, expiresAt, ...draft, seatId: claim.seatId, followUpDestinations: destinations,
+      const capture = offerCaptureAttachment(ctx, projectId, taskId, record, allowed)
+      pending.push({ ...(capture === undefined ? {} : { reviewCapture: capture.ref }), ...(diff === undefined ? {} : { reviewDiff: diff.ref }), id, receivedAt, expiresAt, ...draft, seatId: claim.seatId, followUpDestinations: destinations,
         ...(reviewCheck === undefined ? {} : { reviewCheckComputer: nodeId }), ...(file === undefined ? {} : { reviewFile: file.ref }) })
     }
     return body && allowed === undefined ? { ...record, body: undefined, preparation: undefined } : record
@@ -375,7 +403,7 @@ export function decideLinkedOffer(ctx: Context, projectId: string, taskId: strin
     const preparation = offer.preparation ?? { ...reference, destination }
     const identity = followUpIdentity(projectId, taskId, offer, destination)
     save({ ...offer, preparation })
-    if (body.reviewCheck !== undefined || body.reviewFile !== undefined || body.reviewDiff !== undefined) {
+    if (body.reviewCheck !== undefined || body.reviewFile !== undefined || body.reviewDiff !== undefined || body.reviewCapture !== undefined) {
       writeJson(followUpFile(ctx, targetId, identity.taskId), {
         sourceTaskId: taskId, offerId: id, ...(destination === undefined ? {} : { sourceProjectId: projectId }),
       } satisfies FollowUpLocator)

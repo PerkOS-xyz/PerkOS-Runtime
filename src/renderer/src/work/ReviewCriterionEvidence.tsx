@@ -43,8 +43,8 @@ export function SavedDiff({ taskId, projectId, diff, computer, linked, load }: {
   </div>
 }
 
-function SavedScreenshot({ taskId, projectId, capture, origin, label }: {
-  taskId: string; projectId: string; capture: ReviewCaptureRef; origin: string | undefined; label: string
+export function SavedScreenshot({ taskId, projectId, capture, origin, label, load }: {
+  taskId: string; projectId: string; capture: ReviewCaptureRef; origin: string | undefined; label: string; load?: () => Promise<string>
 }) {
   const [open, setOpen] = useState(false)
   const [src, setSrc] = useState<string>()
@@ -54,13 +54,19 @@ function SavedScreenshot({ taskId, projectId, capture, origin, label }: {
     if (!open) return
     let active = true
     const ref = { runId, revision, line, criterionHash, sha256 }
-    const request = origin === undefined ? window.perkos.tasks.reviewCriterionCapture(taskId, projectId, ref)
+    const stop = origin === undefined ? undefined : window.perkos.onEvent?.(event => {
+      if (event.type !== 'node/reset' || event.nodeId !== origin) return
+      active = false
+      setSrc(undefined)
+      setFailed(true)
+    })
+    const request = load ? load() : origin === undefined ? window.perkos.tasks.reviewCriterionCapture(taskId, projectId, ref)
       : window.perkos.nodes.call<string>(origin, REVIEW_CRITERION_CAPTURE, [taskId, projectId, ref])
     void request.then(data => {
       if (active) setSrc('data:image/png;base64,' + data)
     }).catch(() => { if (active) setFailed(true) })
-    return () => { active = false }
-  }, [open, taskId, projectId, runId, revision, line, criterionHash, sha256, origin])
+    return () => { active = false; stop?.() }
+  }, [open, taskId, projectId, runId, revision, line, criterionHash, sha256, origin, load])
 
   if (!open) return <button type="button" className="ghost" onClick={() => setOpen(true)}>Open screenshot</button>
   return <div className="proof-shot">
