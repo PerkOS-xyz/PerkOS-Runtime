@@ -1,3 +1,52 @@
+async function checkListMotion({ contents }) {
+  const stripe = await contents.executeJavaScript(`(() => {
+    const computer = document.querySelector('.computer[data-state="online"]')
+    if (!computer) throw new Error('Online computer is missing from the Nodes list')
+    const style = getComputedStyle(computer, '::before')
+    return { content: style.content, animation: style.animationName }
+  })()`)
+  console.log('Nodes online marker:', JSON.stringify(stripe))
+  if (stripe.content === 'none' || stripe.animation !== 'none') {
+    throw new Error('The online marker must stay visible and static')
+  }
+}
+
+async function checkMapMotion({ contents }) {
+  const motion = await contents.executeJavaScript(`(() => {
+    const halo = document.querySelector('.netmap-halo')
+    const mergeTrack = document.querySelector('.netmap-track[data-kind="merge"]')
+    const history = mergeTrack?.querySelector('.netmap-track-line')
+    const tethers = [...document.querySelectorAll('.netmap-tether')]
+    const live = ['review', 'merge'].map(kind => {
+      const code = kind === 'review' ? 'TASK-217' : 'TASK-218'
+      const pulse = [...document.querySelectorAll('.netmap-track[data-kind="' + kind + '"] .netmap-pulse')]
+        .find(element => element.getAttribute('aria-label')?.includes(code))
+      return { kind, code: pulse?.getAttribute('aria-label'), running: pulse?.getAnimations().some(
+        animation => animation.playState === 'running' && animation.animationName === 'netmap-track-pulse'
+      ) ?? false }
+    })
+    return {
+      halo: halo ? getComputedStyle(halo).animationName : null,
+      merger: document.querySelector('.netmap-card[data-merger="true"] .netmap-pill')?.textContent,
+      tethers: tethers.map(tether => getComputedStyle(tether).animationName),
+      history: history ? getComputedStyle(history).animationName : null,
+      arrow: history?.getAttribute('marker-end'),
+      count: mergeTrack?.querySelector('.netmap-track-chip')?.getAttribute('aria-label'),
+      beads: document.querySelectorAll('.netmap-beads').length,
+      live,
+    }
+  })()`)
+  console.log('Nodes map motion:', JSON.stringify(motion))
+  if (motion.merger !== 'MERGER' || motion.halo !== 'none' || motion.history !== 'none'
+    || !motion.arrow || !motion.count || motion.beads !== 0
+    || motion.tethers.length === 0 || motion.tethers.some(animation => animation !== 'none')) {
+    throw new Error('Merger, builder links and completed merge history must stay visible and static')
+  }
+  if (motion.live.some(pulse => !pulse.running)) {
+    throw new Error('Current review and merge pulses must run with motion enabled')
+  }
+}
+
 async function check({ contents, option, size }) {
   const layout = await contents.executeJavaScript(`(async () => {
     const panel = document.querySelector('.netmap-panel')
@@ -98,7 +147,7 @@ async function prepareUnlinkCleanup({ contents }) {
 }
 
 export default [
-  { name: 'nodes', component: 'ShotNodes' },
+  { name: 'nodes', component: 'ShotNodes', measure: { check: checkListMotion } },
   { name: 'nodes-disk-use', component: 'ShotNodes', query: { shot: 'nodes', diskUse: 'true' }, ready: '.computer-disk [role="status"]' },
   { name: 'nodes-builder-room', component: 'ShotNodes', query: { shot: 'nodes', builderRoom: 'true' } },
   { name: 'node-link-join', component: 'ShotNodes', query: { shot: 'nodes', linkWaiting: 'true' }, ready: '#link-invitation' },
@@ -107,5 +156,5 @@ export default [
   { name: 'nodes-update-planned', component: 'ShotNodes', query: { shot: 'nodes', updateBatch: 'planned' } },
   { name: 'nodes-update-draining', component: 'ShotNodes', query: { shot: 'nodes', updateBatch: 'draining' } },
   { name: 'nodes-unlink-cleanup', component: 'ShotNodes', query: { shot: 'nodes', unlinkCleanup: 'true' }, prepare: prepareUnlinkCleanup, paint: true },
-  { name: 'nodes-map', component: 'ShotNodesMap', check, paint: true },
+  { name: 'nodes-map', component: 'ShotNodesMap', check, paint: true, measure: { check: checkMapMotion } },
 ]
