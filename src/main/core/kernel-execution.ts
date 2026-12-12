@@ -5,16 +5,16 @@ import { checkServerIdentity } from 'node:tls'
 import { isDeepStrictEqual } from 'node:util'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { type RawData, WebSocket } from 'ws'
-import type { KernelCloudMaterializationState, KernelCloudStagingApproval, KernelCloudStagingState, KernelAdmissionView, KernelCloudBoardView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudReservationStatus, KernelCloudReviewPlan, KernelCloudReviewSelection, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelCloudTransferTaskConfirmation, KernelCloudTransferTaskSelection, KernelExecutionView, KernelProjectTarget, KernelRetryDetails, KernelRunView } from '../../shared/kernel-execution'
+import type { KernelCloudActivationState, KernelCloudMaterializationState, KernelCloudStagingApproval, KernelCloudStagingState, KernelAdmissionView, KernelCloudBoardView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudReservationStatus, KernelCloudReviewPlan, KernelCloudReviewSelection, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelCloudTransferTaskConfirmation, KernelCloudTransferTaskSelection, KernelExecutionView, KernelProjectTarget, KernelRetryDetails, KernelRunView } from '../../shared/kernel-execution'
 import { kernelRunCanRetry } from '../../shared/kernel-execution'
 import { neverStarted } from '../../shared/routing'
 import { waitingForTask } from '../../shared/tasks'
 import { projectScope } from './board'
 import { field } from './json'
-import { archiveMaterializationProofs, cloudStagingAttestationDigest, kernelPayloadDigest, materializationProofs, materializeKernelCloudTask,
+import { activateKernelCloudTask, archiveMaterializationProofs, cloudActivationArchiveDigest, cloudStagingAttestationDigest, kernelPayloadDigest, materializationProofs, materializeKernelCloudTask,
   readKernelCloudArchive, reserveKernelCloudTransfer, stageKernelCloudArchive, type ArchivedTaskExportGrant,
   type MaterializationProofs } from './kernel-cloud-reservation'
-import type { CloudArchiveExportRequest, createCloudMaterializationGrantClient, createCloudStagingGrantClient } from './kernel-cloud-grant'
+import type { CloudArchiveExportRequest, createCloudActivationGrantClient, createCloudMaterializationGrantClient, createCloudStagingGrantClient } from './kernel-cloud-grant'
 import type { createCloudStagingBrowser } from './kernel-cloud-staging'
 import { cloudExecutionTargetDigest, type CloudBoardAccountCredentials } from './kernel-cloud-account-credentials'
 import type { CloudBoardEnrollment, CloudBoardEnrollmentLoader } from './kernel-cloud-profile'
@@ -55,6 +55,7 @@ interface CloudReservationConnector {
     request(plan: CloudArchiveExportRequest, signal: AbortSignal): Promise<string>
     open(url: string): void
   }
+  requestActivationGrant?: ReturnType<typeof createCloudActivationGrantClient>
   requestMaterializationGrant?: ReturnType<typeof createCloudMaterializationGrantClient>
   stagingApproval?: { open: ReturnType<typeof createCloudStagingBrowser>; requestGrant: ReturnType<typeof createCloudStagingGrantClient> }
 }
@@ -243,6 +244,22 @@ type StageReceipt = Extract<KernelCloudStagingState, { state: 'staged' }>
 type StageRecord = { proof: string; proofs?: MaterializationProofs; result: { state: 'request-started' } | StageReceipt }
 type MaterializationReceipt = Extract<KernelCloudMaterializationState, { state: 'materialized' }>
 
+type ActivationReceipt = Extract<KernelCloudActivationState, { state: 'activated' }>
+type ActivationRecord = { archiveDigest: string; result: ActivationReceipt | { state: 'request-started' } }
+
+function readActivationRecord(file: string, key: string): ActivationRecord | undefined {
+  const value = reservationJournal(file)
+  if (value === undefined) return
+  const archiveDigest = field(value, 'archiveDigest')
+  if (field(value, 'key') === key && typeof archiveDigest === 'string' && /^sha256:[a-f0-9]{64}$/.test(archiveDigest)) {
+    const state = field(value, 'state')
+    const receiptId = field(value, 'receiptId')
+    if (state === 'request-started') return { archiveDigest, result: { state } }
+    if (state === 'activated' && id(receiptId)) return { archiveDigest, result: { state, receiptId } }
+  }
+  throw new Error('Restore the original activation record for this materialized task.')
+}
+
 function readMaterializationRecord(file: string, key: string): KernelCloudMaterializationState | undefined {
   const value = reservationJournal(file)
   if (value === undefined) return
@@ -295,6 +312,7 @@ export class KernelExecution extends Service {
   private archiveRead?: { revision: string; controller: AbortController; result: Promise<boolean> }
   private archiveApproval?: { revision: string; controller: AbortController; result: Promise<boolean> }
   private readonly stageRequests = new Map<string, Promise<StageReceipt>>()
+  private readonly activationRequests = new Map<string, Promise<ActivationReceipt>>()
   private readonly materializationRequests = new Map<string, Promise<MaterializationReceipt>>()
   private materializationAccess = new AbortController()
   private loadedArchive?: { revision: string; archive: Awaited<ReturnType<typeof readKernelCloudArchive>>; expiry: AbortSignal }
@@ -618,7 +636,7 @@ export class KernelExecution extends Service {
     // Re-read the binding so the operator can revoke it during a confirmation.
     const binding = profileAt(this.bindingFile)
     const preview = this.cloudTransferPreview(profile, binding)
-    const { reservation, taskSelection, staging, materialization, materializationNeedsArchive } = this.reservationStatus(preview, binding)
+    const { reservation, taskSelection, staging, materialization, materializationNeedsArchive, activation } = this.reservationStatus(preview, binding)
     const active = this.reservations.get(preview.key)
     const approvalPending = active?.revision === preview.revision &&
       active.approval.awaiting && !active.approval.controller.signal.aborted
@@ -630,12 +648,14 @@ export class KernelExecution extends Service {
       ...(taskSelection && { taskSelection }), ...(archiveAvailable && { archiveAvailable: true }), ...(staging && { staging }),
       ...(archiveLoaded && { archiveLoaded: true }), ...(archiveApprovalAvailable && { archiveApprovalAvailable: true }),
       ...(staging?.state === 'staged' && this.cloudReservation?.requestMaterializationGrant && { materializationAvailable: true }),
-      ...(materialization && { materialization }), ...(materializationNeedsArchive && { materializationNeedsArchive }) }
+      ...(materialization && { materialization }), ...(materializationNeedsArchive && { materializationNeedsArchive }),
+      ...(materialization?.state === 'materialized' && this.cloudReservation?.requestActivationGrant && { activationAvailable: true }),
+      ...(activation && { activation }) }
   }
 
   private reservationStatus(preview: KernelCloudTransferPreview, profile: Profile | undefined): {
     reservation?: KernelCloudReservationStatus; taskSelection?: KernelCloudTransferTaskSelection; staging?: KernelCloudStagingState
-    materialization?: KernelCloudMaterializationState; materializationNeedsArchive?: true
+    materialization?: KernelCloudMaterializationState; materializationNeedsArchive?: true; activation?: KernelCloudActivationState
   } {
     try {
       const saved = reservationJournal(join(this.reservationDirectory, preview.key + '.json'))
@@ -655,11 +675,16 @@ export class KernelExecution extends Service {
       const staging = stage?.result
       if (!stage || staging?.state !== 'staged' || !this.cloudReservation.requestMaterializationGrant) return { reservation, taskSelection, staging }
       const materializationKey = digest([key, staging.receiptId, stage.proof])
+      const status = { reservation, taskSelection, staging, ...(!stage.proofs && { materializationNeedsArchive: true as const }) }
+      let materialization: KernelCloudMaterializationState | undefined
+      try { materialization = readMaterializationRecord(this.materializationFile(reservation.intentKey), materializationKey) }
+      catch { return { ...status, materialization: { state: 'needs-recovery' } } }
+      if (materialization?.state !== 'materialized' || !this.cloudReservation.requestActivationGrant) return { ...status, materialization }
       try {
-        return { reservation, taskSelection, staging,
-          ...(!stage.proofs && { materializationNeedsArchive: true }),
-          materialization: readMaterializationRecord(this.materializationFile(reservation.intentKey), materializationKey) }
-      } catch { return { reservation, taskSelection, staging, materialization: { state: 'needs-recovery' } } }
+        const activationKey = digest([materializationKey, materialization.receiptId])
+        const activation = readActivationRecord(this.activationFile(reservation.intentKey), activationKey)?.result
+        return { ...status, materialization, activation }
+      } catch { return { ...status, materialization, activation: { state: 'needs-recovery' } } }
     } catch { // Silent: Preserve the preview and ask the operator to restore a matching reservation record.
       return { reservation: { state: 'needs-recovery' } }
     }
@@ -796,7 +821,7 @@ export class KernelExecution extends Service {
       (needsArchive && !preview.archiveLoaded)) throw new Error('Refresh the archived task and destination in the Cloud preview.')
     const { plan, binding } = this.reservationPlan(projectId, preview.revision, connector)
     const { intent, accountId, principalId, source, destination } = plan
-    return { key: stageKey(binding, reservation, taskSelection), plan: { intent, accountId, principalId,
+    return { key: stageKey(binding, reservation, taskSelection), sourceReceiptId: reservation.sourceReceiptId, plan: { intent, accountId, principalId,
       sourceOrigin: source.origin, destinationOrigin: destination.origin,
       subject: { destinationReceiptId: reservation.receiptId, taskId: taskSelection.taskId, taskRevision: taskSelection.taskRevision } } }
   }
@@ -880,6 +905,58 @@ export class KernelExecution extends Service {
       return receipt
     })().finally(() => this.materializationRequests.delete(current.key))
     this.materializationRequests.set(current.key, run)
+    return run
+  }
+
+  private activationFile(intentKey: string) {
+    return join(this.reservationDirectory, intentKey + '.activate.json')
+  }
+
+  async activateCloudTransferTask(projectId: string, revision: string, materializedReceiptId: string): Promise<ActivationReceipt> {
+    const connector = this.cloudReservation
+    const issue = connector?.requestActivationGrant
+    if (!connector || !issue || this.stopped) throw new Error('Cloud task activation is unavailable.')
+    const read = () => {
+      const { key, sourceReceiptId, plan } = this.stagingSelection(projectId, revision, connector, false)
+      const stage = readStageRecord(this.stageFile(plan.intent.intentKey), key)
+      if (stage?.result.state !== 'staged') throw new Error('Refresh the exact materialized task and receipt.')
+      const materializationKey = digest([key, stage.result.receiptId, stage.proof])
+      const materialized = readMaterializationRecord(this.materializationFile(plan.intent.intentKey), materializationKey)
+      if (materialized?.state !== 'materialized' || materialized.receiptId !== materializedReceiptId) {
+        throw new Error('Refresh the exact materialized task and receipt.')
+      }
+      return { key: digest([materializationKey, materializedReceiptId]), attestationDigest: stage.proof, sourceReceiptId, plan }
+    }
+    const current = read()
+    const file = this.activationFile(current.plan.intent.intentKey)
+    const stored = readActivationRecord(file, current.key)
+    if (stored?.result.state === 'activated') return stored.result
+    const loaded = this.loadedArchive
+    if (!loaded || loaded.revision !== revision || loaded.expiry.aborted ||
+      cloudStagingAttestationDigest(loaded.archive) !== current.attestationDigest) {
+      throw new Error('Load the exact approved archive again before activating the task.')
+    }
+    const archiveDigest = cloudActivationArchiveDigest(loaded.archive)
+    if (stored && stored.archiveDigest !== archiveDigest) throw new Error('Recover activation with the original approved archive.')
+    const active = this.activationRequests.get(current.key)
+    if (active) return active
+    const subject = { ...current.plan.subject, sourceReceiptId: current.sourceReceiptId, materializedReceiptId, archiveDigest }
+    const signal = AbortSignal.any([this.reservationAbort.signal, this.materializationAccess.signal, loaded.expiry])
+    const check = () => {
+      signal.throwIfAborted()
+      if (this.loadedArchive !== loaded || !isDeepStrictEqual(read(), current)) throw new Error(cloudPreviewChanged)
+    }
+    const run = (async () => {
+      const grant = await issue({ ...current.plan, subject }, signal)
+      check()
+      writeJson(file, { key: current.key, archiveDigest, state: 'request-started' })
+      const receipt = await activateKernelCloudTask({ intent: current.plan.intent, destination: connector.destination,
+        deviceIdentity: connector.deviceIdentity, subject, archive: loaded.archive, grant }, signal)
+      check()
+      writeJson(file, { key: current.key, archiveDigest, ...receipt })
+      return receipt
+    })().finally(() => this.activationRequests.delete(current.key))
+    this.activationRequests.set(current.key, run)
     return run
   }
 

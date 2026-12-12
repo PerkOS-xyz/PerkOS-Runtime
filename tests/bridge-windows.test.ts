@@ -583,6 +583,7 @@ it('limits Kernel execution commands to registered desktop main frames', async (
     openCloudArchiveApproval: ['project', 'selection'], loadCloudTransferArchive: ['project', 'selection'],
     cloudStagingApproval: ['project', 'selection', 'open'], stageCloudTransferArchive: ['project', 'selection'],
     materializeCloudTransferTask: ['project', 'selection', 'stage-receipt'],
+    activateCloudTransferTask: ['project', 'selection', 'materialized-receipt'],
   }
   for (const [method, args] of Object.entries(calls)) {
     const call = handlers.get('perkos:kernelExecution.' + method)!

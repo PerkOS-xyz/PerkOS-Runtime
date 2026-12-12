@@ -3,7 +3,8 @@ import { isDeepStrictEqual } from 'node:util'
 import type { KernelProjectTarget } from '../../shared/kernel-execution'
 import { field } from './json'
 import { archivedTaskExportCommand, validArchivedTaskSubject, type ArchivedTaskExportGrant, type ArchivedTaskSubject,
-  materializeTaskCommand, validMaterializationSubject, type MaterializationSubject, type reserveKernelCloudTransfer } from './kernel-cloud-reservation'
+  activateTaskCommand, materializeTaskCommand, validActivationSubject, validMaterializationSubject,
+  type ActivationSubject, type MaterializationSubject, type reserveKernelCloudTransfer } from './kernel-cloud-reservation'
 
 type Reservation = Parameters<typeof reserveKernelCloudTransfer>[0]
 type Grant = Reservation['grant']
@@ -15,6 +16,8 @@ export type CloudStagingRequest = CloudReservationRequest & {
 }
 
 type CloudMaterializationRequest = CloudReservationRequest & { subject: MaterializationSubject }
+
+type CloudActivationRequest = CloudReservationRequest & { subject: ActivationSubject }
 
 interface Enrollment extends Omit<CloudReservationRequest, 'intent'> {
   bindingId: string
@@ -245,6 +248,28 @@ export function createCloudMaterializationGrantClient(issuer: IssuerTransport) {
     } catch {
       signal.throwIfAborted()
       throw new Error('PerkOS could not confirm separate approval to materialize this staged task.')
+    }
+  }
+}
+
+/** Activation requires its own exact approval at the private issuer. */
+export function createCloudActivationGrantClient(issuer: IssuerTransport) {
+  const { bindingId, origin, tls, verify } = enrolledIssuer(issuer)
+  const endpoint = new URL('/v1alpha1/grants/activate-task', origin)
+  return async (plan: CloudActivationRequest, signal: AbortSignal) => {
+    const approved = structuredClone(plan)
+    verify(approved)
+    const { intent, subject } = approved
+    if (!validActivationSubject(subject)) throw new Error('The activation selection is invalid.')
+    const command = activateTaskCommand
+    try {
+      signal.throwIfAborted()
+      const reply = await issue(endpoint, tls, undefined, { bindingId, intent, command, subject }, signal)
+      signal.throwIfAborted()
+      return confirmedGrant(reply, { intent, command, subject })
+    } catch {
+      signal.throwIfAborted()
+      throw new Error('PerkOS could not confirm separate approval to activate this materialized task.')
     }
   }
 }

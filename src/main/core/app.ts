@@ -36,7 +36,7 @@ import { watchRequests } from './sparky-requests'
 import { Projects } from './projects'
 import { KernelExecution } from './kernel-execution'
 import { CloudBoardAccountCredentials } from './kernel-cloud-account-credentials'
-import { createCloudArchiveExportGrantClient, createCloudMaterializationGrantClient, createCloudReservationGrantClient, createCloudStagingGrantClient } from './kernel-cloud-grant'
+import { createCloudActivationGrantClient, createCloudArchiveExportGrantClient, createCloudMaterializationGrantClient, createCloudReservationGrantClient, createCloudStagingGrantClient } from './kernel-cloud-grant'
 import { createCloudStagingBrowser } from './kernel-cloud-staging'
 import { readCloudBoardEnrollment, readCloudReservationEnrollment, type CloudBoardEnrollmentLoader } from './kernel-cloud-profile'
 import { Work } from './work'
@@ -222,7 +222,8 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
             { bindingId: issuer.enrollment.bindingId, intentKey: intent.intentKey, ...subject }, accountId, signal),
         } }),
         ...(issuer.mode === 'approval-handle' && options.openUrl && {
-          requestMaterializationGrant: createCloudMaterializationGrantClient(issuer), stagingApproval: {
+          requestActivationGrant: createCloudActivationGrantClient(issuer), requestMaterializationGrant: createCloudMaterializationGrantClient(issuer),
+          stagingApproval: {
             open: createCloudStagingBrowser(ctx.account.cloudBrowserOrigin(), issuer.enrollment.bindingId,
               (wallet, body, signal) => ctx.account.cloudStagingLink(wallet, body, signal), options.openUrl),
             requestGrant: createCloudStagingGrantClient(issuer),
