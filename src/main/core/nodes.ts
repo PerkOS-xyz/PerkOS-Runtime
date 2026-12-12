@@ -510,6 +510,7 @@ export class Nodes extends Service {
   private readonly flushing = new Set<string>()
   private readonly again = new Set<string>()
   private readonly shares = new Map<string, LinkShare>()
+  private readonly awaitingDeskDecisionShares = new Set<string>()
   private readonly sharingRevisions = new Map<string, number>()
   private readonly busyRetry = new Map<string, NodeJS.Timeout>()
   private readonly sendingTaskCalls = new Set<string>()
@@ -1555,6 +1556,7 @@ export class Nodes extends Service {
     this.paused.delete(nodeId)
     this.ctx.secrets.delete(`node/${nodeId}`)
     this.shares.delete(nodeId)
+    this.awaitingDeskDecisionShares.delete(nodeId)
     this.sharingRevisions.delete(nodeId)
     this.builderWaits.delete(nodeId)
     clearTimeout(this.busyRetry.get(nodeId))
@@ -2146,6 +2148,9 @@ export class Nodes extends Service {
         this.deliverTaskCalls(nodeId)
       },
       disconnected: reason => journal?.disconnect(reason),
+      awaitingShare: () => {
+        if (this.links.get(nodeId) === link) this.awaitingDeskDecisionShares.add(nodeId)
+      },
       state: (open, encrypted, tls) => {
         if (open) journal = new PeerLinkJournal(this.ctx.get('log'), nodeId, 'outgoing', tls)
         else {
@@ -2190,7 +2195,7 @@ export class Nodes extends Service {
           this.ctx.emit('lending/received', node.name, node.key, this.key, update)
         }
       },
-      share: share => this.receiveShare(nodeId, share),
+      share: share => this.links.get(nodeId) === link && this.receiveShare(nodeId, share),
       permissionEnded: at => {
         if (this.links.get(nodeId) !== link) return
         const linked = this.linked()
@@ -2307,6 +2312,11 @@ export class Nodes extends Service {
     return this.shares.get(nodeId)
   }
 
+  /** Keep the last confirmed permission offline, and wait for the new socket's share on reconnect. */
+  deskDecisionShare(nodeId: string): LinkShare | undefined {
+    return this.awaitingDeskDecisionShares.has(nodeId) ? undefined : this.sharingFrom(nodeId)
+  }
+
   rosterShares(): Map<string, RosterNode> {
     return new Map([...this.shares].flatMap(([nodeId, share]) => share.roster === undefined ? [] : [[nodeId, share.roster]]))
   }
@@ -2315,7 +2325,11 @@ export class Nodes extends Service {
     if (share.roster !== undefined && (share.roster?.nodeId !== nodeId || !Array.isArray(share.roster.agents))) return false
     const linked = this.linked()
     const before = this.shares.get(nodeId)
-    if (JSON.stringify(before) === JSON.stringify(share)) return false
+    const confirmed = this.awaitingDeskDecisionShares.delete(nodeId)
+    if (JSON.stringify(before) === JSON.stringify(share)) {
+      if (confirmed) this.changed()
+      return false
+    }
     const changed = JSON.stringify([before?.agents ?? 'all', before?.projects ?? 'all'])
       !== JSON.stringify([share.agents, share.projects])
     this.shares.set(nodeId, share)
@@ -2337,7 +2351,7 @@ export class Nodes extends Service {
       void this.refresh(nodeId)
     }
     this.ctx.emit('roster/reviewCapability')
-    if (changed || before?.builderLimitEditable !== share.builderLimitEditable
+    if (confirmed || changed || before?.builderLimitEditable !== share.builderLimitEditable
       || before?.deskDecisionReadUntil !== share.deskDecisionReadUntil) this.changed()
     return changed
   }

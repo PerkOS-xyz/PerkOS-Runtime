@@ -523,6 +523,31 @@ it('shows the last verified decision on a reopened sent proposal without queryin
   expect(node.textContent).not.toContain('Recipient accepted the linked proposal')
 })
 
+it('refreshes a closed Desk decision when the current linked permission arrives', async () => {
+  const task = { ...board[0], status: 'Done', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 } }
+  const receipt = { id: 'held', runId: task.attempt.runId, seatId: 'escalate', decision: 'accepted', decidedAt: 1_700_000_000_000 }
+  const pending = { handoffs: [], senders: [], recipients: [], attempt: task.attempt, watchLinkedDecisions: true }
+  const ready = { ...pending, sentLinkedDecisions: [receipt] }
+  const deskHandoffs = vi.fn().mockResolvedValueOnce(ready).mockResolvedValueOnce(pending).mockResolvedValueOnce(ready)
+  let onNodeEvent
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { tasks: { deskHandoffs }, onEvent: listener => {
+    onNodeEvent = listener
+    return () => {}
+  } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  const accepted = () => node.textContent.includes('Recipient accepted the linked proposal for escalate.')
+  const changed = () => act(async () => onNodeEvent({ type: 'nodes', nodes: [] }))
+  expect(accepted()).toBe(true)
+  await changed()
+  expect(accepted()).toBe(false)
+  await changed()
+  expect(accepted()).toBe(true)
+  expect(deskHandoffs).toHaveBeenCalledTimes(3)
+})
+
 it('opens an exact linked proposal check and clears its result on permission reset', async () => {
   const task = { ...board[0], status: 'Review', ownerNode: 'linked', attempt: { runId: 'build-run', runNumber: 2 } }
   const held = { id: 'held-id', seatId: 'bookings', expiresAt: Date.now() + 60_000,

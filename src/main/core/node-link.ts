@@ -42,6 +42,8 @@ export const LINK_RENEW_CALL = 'link.renew'
 export type BorrowedTaskCall = 'lend.submit' | 'lend.status' | 'lend.result' | 'lend.cancel' | 'lend.outcome'
 
 export interface LinkEvents {
+  /** The new connection has yet to confirm its sharing permissions. */
+  awaitingShare?(): void
   /** The link opened or closed. */
   state(open: boolean, encrypted?: boolean, tls?: LinkTlsDetails): void
   connected?(handshake?: LinkHandshake): void
@@ -557,6 +559,7 @@ export class NodeLink {
     let tls: LinkTlsDetails | undefined
     socket.once('upgrade', response => { tls = linkTlsDetails(response.socket) })
     socket.on('open', () => {
+      this.on.awaitingShare?.()
       if (key !== undefined) this.options.learnKey?.(key)
       if (learnedPort !== undefined) this.options.requireTls?.(learnedPort)
       opened = true
