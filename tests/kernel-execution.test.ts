@@ -1481,10 +1481,11 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
   const artifact = vi.fn<Account['cloudReviewArtifact']>(async (_account, request) => {
     const text = 'Fixture plan at revision ' + request.reviewRevision
     return {
-      apiVersion: version, kind: 'ExecutionReviewArtifact', requestId: request.requestId,
+      apiVersion: version, kind: request.accessOnly ? 'ExecutionReviewArtifactAccess' : 'ExecutionReviewArtifact', requestId: request.requestId,
       runId: ids.runId, attemptId: ids.attemptId, stepId: request.stepId, reviewId: 'review',
       reviewApprovalId: request.reviewApprovalId, reviewRevision: request.reviewRevision, part: request.part,
-      digest: 'sha256:' + createHash('sha256').update(text).digest('hex'), mediaType: 'text/markdown; charset=utf-8', text,
+      digest: 'sha256:' + createHash('sha256').update(text).digest('hex'),
+      ...(!request.accessOnly && { mediaType: 'text/markdown; charset=utf-8', text }),
     }
   })
   const accountPort = { get: () => activeAccount, device: () => ({ deviceId: 'desktop-device' }), cloudExecutionGrant: mint,
@@ -1663,12 +1664,15 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
     await vi.waitFor(() => expect(savedRun()).toMatchObject({ cursor: 'follow-10', sequence: '10' }))
     expect(savedRun().cloudReviews).toEqual([firstReview, seventhReview])
     expect((await view())?.run).not.toHaveProperty('cloudReviews')
+    const replacement = { attemptId: ids.attemptId, stepId: 'verify', approvalId: 'approval-replacement', reviewRevision: 8 }
     if (mode === 'account') {
       const open = 'kernelExecution.openCloudReviewPlan'
+      const check = 'kernelExecution.checkCloudReviewPlan'
       const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
       const desktop = createApi(ctx, { ...host, local: true })
       const agent = createApi(ctx, { ...host, local: false, scope: 'coordinate', mcp: true })
       expect(() => agent.handlers[open]!(project.id, card.id)).toThrow()
+      expect(() => agent.handlers[check]!(project.id, card.id, { generation: 1, revision: 1 })).toThrow()
       expect(await desktop.handlers[open]!(project.id, card.id, { generation: 1, revision: 1 })).toBeUndefined()
       const latest = await ctx.kernelExecution.openCloudReviewPlan(project.id, card.id)
       expect(latest).toEqual({ generation: expect.any(Number), revision: 7, previousRevision: 1, text: 'Fixture plan at revision 7' })
@@ -1679,6 +1683,29 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
       }, expect.any(AbortSignal))
       expect(await ctx.kernelExecution.openCloudReviewPlan(project.id, card.id, { generation: latest!.generation, revision: 1 }))
         .toEqual({ generation: latest!.generation, revision: 1, text: 'Fixture plan at revision 1' })
+
+      const previous = { generation: latest!.generation, revision: 1 }
+      const verify = (selection = previous) => desktop.handlers[check]!(project.id, card.id, selection)
+      expect(await verify()).toBe('allowed')
+      expect(artifact).toHaveBeenLastCalledWith(account.wallet, expect.objectContaining({
+        reviewApprovalId: firstReview.approvalId, reviewRevision: 1, accessOnly: true,
+        expectedDigest: 'sha256:' + createHash('sha256').update('Fixture plan at revision 1').digest('hex'),
+      }), expect.any(AbortSignal))
+      artifact.mockResolvedValueOnce({ kind: 'ExecutionReviewArtifact', text: 'Private legacy bytes' })
+      expect(await verify()).toBe('needs-update')
+      expect(await verify()).toBe('unavailable')
+      await desktop.handlers[open]!(project.id, card.id, previous)
+      const checking = Promise.withResolvers<void>(), delayed = Promise.withResolvers<unknown>()
+      artifact.mockImplementationOnce(() => { checking.resolve(); return delayed.promise })
+      const oldCheck = verify()
+      await checking.promise
+      publishReview(11, replacement.approvalId, replacement.reviewRevision)
+      await vi.waitFor(() => expect(savedRun().cloudReviews).toContainEqual(replacement))
+      const updated = await desktop.handlers[open]!(project.id, card.id)
+      expect(updated).toMatchObject({ revision: 8, text: 'Fixture plan at revision 8' })
+      delayed.resolve({ kind: 'ExecutionReviewArtifact', text: 'Delayed output from the previous revision' })
+      expect(await oldCheck).toBe('unavailable')
+      expect(await verify({ generation: updated.generation, revision: updated.revision })).toBe('allowed')
 
       const valid = artifact.getMockImplementation()!
       artifact.mockImplementationOnce(async (...args) => ({ ...await valid(...args) as object, digest: 'sha256:' + 'a'.repeat(64) }))
@@ -1700,7 +1727,7 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
       expect(await read).toBeUndefined()
       activeAccount = account
     }
-    if (mode === 'account') publishReview(11, 'another-attempt-approval', 8, 'another-attempt')
+    if (mode === 'account') publishReview(12, 'another-attempt-approval', 9, 'another-attempt')
     else publish(11, 'another-run')
     await vi.waitFor(async () => expect(await view()).toMatchObject({ receiptId: 'scoped-receipt',
       run: { runId: ids.runId, attemptId: ids.attemptId, state: 'running', problem: 'cursor' } }))
@@ -1712,7 +1739,8 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
       expect(mint).toHaveBeenCalledTimes(before)
     }
     const journal = readFileSync(journalPath, 'utf8')
-    expect(savedRun()).toMatchObject({ cursor: 'follow-10', cloudReviews: [firstReview, seventhReview] })
+    expect(savedRun()).toMatchObject(mode === 'account' ? { cursor: 'follow-11', cloudReviews: [firstReview, seventhReview, replacement] }
+      : { cursor: 'follow-10', cloudReviews: [firstReview, seventhReview] })
     expect(journal).not.toContain('not part of the locator')
     for (const secret of [startToken, followToken, issuedFollow]) {
       expect(journal).not.toContain(secret)

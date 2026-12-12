@@ -206,7 +206,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.retryDetails', 'kernelExecution.retry', 'kernelExecution.follow',
-  'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan',
+  'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan', 'kernelExecution.checkCloudReviewPlan',
   'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
   'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.selectCloudTransferTask', 'kernelExecution.openCloudArchiveApproval',
   'kernelExecution.loadCloudTransferArchive', 'kernelExecution.cloudStagingApproval',
@@ -1935,6 +1935,14 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1)) return
       return ctx.get('kernelExecution')?.openCloudReviewPlan(text(id, 'project'), text(taskId, 'task'),
         typeof generation === 'number' && typeof revision === 'number' ? { generation, revision } : undefined)
+    },
+    'kernelExecution.checkCloudReviewPlan': (id, taskId, selection) => {
+      requireWindowSetting()
+      const generation = field(selection, 'generation')
+      const revision = field(selection, 'revision')
+      if (typeof generation !== 'number' || !Number.isSafeInteger(generation) || generation < 1 ||
+        typeof revision !== 'number' || !Number.isSafeInteger(revision) || revision < 1) return 'unavailable'
+      return ctx.get('kernelExecution')?.checkCloudReviewPlan(text(id, 'project'), text(taskId, 'task'), { generation, revision })
     },
     'kernelExecution.follow': (id, runId, replay) => {
       requireWindowSetting()

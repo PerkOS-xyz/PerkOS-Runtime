@@ -1,27 +1,85 @@
 import { useEffect, useRef, useState } from 'react'
 import { watchVisiblePolling } from '../visible-polling'
-import type { KernelCloudBoardView, KernelCloudReviewPlan, KernelCloudReviewSelection } from '../../../shared/kernel-execution'
+import type { KernelCloudBoardView, KernelCloudReviewAccess, KernelCloudReviewPlan, KernelCloudReviewSelection } from '../../../shared/kernel-execution'
 
 const refreshMs = 5000
 
 function CloudReviewPlan({ projectId, taskId }: { projectId: string; taskId: string }) {
   const sequence = useRef(0)
   const [plan, setPlan] = useState<KernelCloudReviewPlan>()
-  const [status, setStatus] = useState<'loading' | 'unavailable'>()
+  const [shown, setShown] = useState(false)
+  const [status, setStatus] = useState<'loading' | 'unavailable' | 'needs-update'>()
   useEffect(() => {
     const stop = window.perkos.onEvent?.(event => {
       if (event.type === 'account' || (event.type === 'kernel-execution/view-changed' && event.cloudReview && event.projectId === projectId)) {
         sequence.current++
         setPlan(undefined)
+        setShown(false)
         setStatus(current => current === 'loading' ? 'unavailable' : undefined)
       }
     })
     return () => { sequence.current++; stop?.() }
   }, [projectId])
 
+  useEffect(() => {
+    if (!plan) return
+    const { generation, revision } = plan
+    const request = sequence.current
+    let visible = false
+    let active = false
+    let checking = false
+    let stopped = false
+    let focusVersion = 0
+    let timer: number | undefined
+    const check = async () => {
+      if (!active || checking) return
+      checking = true
+      const focus = focusVersion
+      let result: KernelCloudReviewAccess | undefined
+      try { result = await window.perkos.kernelExecution.checkCloudReviewPlan?.(projectId, taskId, { generation, revision }) }
+      catch { /* The permission could not be verified. */ }
+      checking = false
+      if (stopped || !active || sequence.current !== request) return
+      if (focus !== focusVersion) { void check(); return }
+      if (result !== 'allowed') {
+        setShown(false)
+        setPlan(undefined)
+        setStatus(result === 'needs-update' ? 'needs-update' : 'unavailable')
+        return
+      }
+      setShown(true)
+      timer = window.setTimeout(() => { void check() }, refreshMs)
+    }
+    const update = () => {
+      if (stopped) return
+      const next = visible && document.hasFocus()
+      if (next === active) return
+      active = next
+      focusVersion++
+      window.clearTimeout(timer)
+      if (active) void check()
+      else setShown(false)
+    }
+    const stopVisibility = watchVisiblePolling(() => {
+      visible = true
+      update()
+      return () => { visible = false; update() }
+    })
+    window.addEventListener('focus', update)
+    window.addEventListener('blur', update)
+    return () => {
+      stopped = true
+      window.clearTimeout(timer)
+      stopVisibility()
+      window.removeEventListener('focus', update)
+      window.removeEventListener('blur', update)
+    }
+  }, [plan, projectId, taskId])
+
   const open = async (selection?: KernelCloudReviewSelection) => {
     const ticket = ++sequence.current
     setPlan(undefined)
+    setShown(false)
     setStatus('loading')
     let result: KernelCloudReviewPlan | undefined
     try { result = await window.perkos.kernelExecution.openCloudReviewPlan(projectId, taskId, selection) }
@@ -35,12 +93,13 @@ function CloudReviewPlan({ projectId, taskId }: { projectId: string; taskId: str
     <button type="button" disabled={status === 'loading'} onClick={() => void open()}>Open latest plan</button>
     {status === 'loading' && <p role="status">Opening the Cloud Review plan…</p>}
     {status === 'unavailable' && <p role="status">The Cloud Review plan is unavailable.</p>}
-    {plan && <>
+    {status === 'needs-update' && <p role="status">Update the Cloud Review service to verify access.</p>}
+    {plan && shown && <>
       <h4>Plan revision {plan.revision}</h4>
       <pre className="work-text">{plan.text}</pre>
       {previous !== undefined && <button type="button" onClick={() =>
         void open({ generation: plan.generation, revision: previous })}>Open revision {previous}</button>}
-      <button type="button" onClick={() => setPlan(undefined)}>Close plan</button>
+      <button type="button" onClick={() => { sequence.current++; setShown(false); setPlan(undefined) }}>Close plan</button>
     </>}
   </section>
 }

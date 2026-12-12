@@ -2700,6 +2700,7 @@ export interface PerkosApi {
     cloudBoard(projectId: string, taskId: string): Promise<import('./kernel-execution').KernelCloudBoardView | undefined>
     startCloudBoard(projectId: string, taskId: string, revision: string): Promise<import('./kernel-execution').KernelCloudBoardView>
     openCloudReviewPlan(projectId: string, taskId: string, selection?: import('./kernel-execution').KernelCloudReviewSelection): Promise<import('./kernel-execution').KernelCloudReviewPlan | undefined>
+    checkCloudReviewPlan(projectId: string, taskId: string, selection: import('./kernel-execution').KernelCloudReviewSelection): Promise<import('./kernel-execution').KernelCloudReviewAccess | undefined>
     view(projectId: string): Promise<import('./kernel-execution').KernelExecutionView>
     start(projectId: string, taskId: string, taskRevision: number): Promise<import('./kernel-execution').KernelAdmissionView>
     retryDetails(projectId: string, originalRunId: string): Promise<import('./kernel-execution').KernelRetryDetails | null>

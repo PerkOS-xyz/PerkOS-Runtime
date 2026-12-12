@@ -103,6 +103,8 @@ export interface KernelCloudReviewSelection {
   revision: number
 }
 
+export type KernelCloudReviewAccess = 'allowed' | 'unavailable' | 'needs-update'
+
 export interface KernelCloudReviewPlan extends KernelCloudReviewSelection {
   text: string
   previousRevision?: number
