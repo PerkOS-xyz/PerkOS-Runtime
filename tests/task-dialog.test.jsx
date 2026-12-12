@@ -125,9 +125,14 @@ it('keeps the delivery selected when the send-back note opened', async () => {
   expect(onClose).not.toHaveBeenCalled()
 })
 
-it('offers and records a decision for a Desk handoff on this task attempt', async () => {
+it('offers a Desk handoff with an exact historical check and opens the saved receipt', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
-  const task = { ...board[0], status: 'Review', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 } }
+  const reviewCheck = { runId: 'prior-run', revision: 'prior-revision', line: 1, criterionHash: 'a'.repeat(64), receipt: '352148a3-2bd0-4be9-8fbf-a02bb1a3a40b' }
+  const task = { ...board[0], status: 'Review', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 },
+    reviewCriterionEvidence: [{ runId: reviewCheck.runId, revision: reviewCheck.revision, attempt: 1, links: [{
+      line: reviewCheck.line, criterionHash: reviewCheck.criterionHash, criterion: 'No duplicate bookings.', label: 'Booking check',
+      artifact: { kind: 'check', receipt: reviewCheck.receipt },
+    }] }] }
   const from = { id: 'builder', name: 'Builder', agentId: 'source', agentName: 'Source agent', role: 'builder' }
   const to = { id: 'second-builder', name: 'Second builder', agentId: 'target', agentName: 'Target agent', role: 'builder' }
   const handoffs = []
@@ -144,7 +149,8 @@ it('offers and records a decision for a Desk handoff on this task attempt', asyn
     throw new Error('Lost response')
   })
   const update = vi.fn()
-  window.perkos = { tasks: { deskHandoffs, offerDeskHandoff, decideDeskHandoff, createDeskHandoffFollowUp, update } }
+  const reviewCriterionCheck = vi.fn(async () => ({ status: 'failed', finishedAt: Date.now(), durationMs: 42 }))
+  window.perkos = { tasks: { deskHandoffs, offerDeskHandoff, decideDeskHandoff, createDeskHandoffFollowUp, update, reviewCriterionCheck } }
   const node = document.createElement('div')
   root = createRoot(node)
   await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
@@ -157,6 +163,9 @@ it('offers and records a decision for a Desk handoff on this task attempt', asyn
   await act(async () => {
     recipient.value = to.id
     recipient.dispatchEvent(new Event('change', { bubbles: true }))
+    const check = [...handoff.querySelectorAll('label')].find(label => label.textContent.startsWith('Saved Review check')).querySelector('select')
+    check.value = check.options[1].value
+    check.dispatchEvent(new Event('change', { bubbles: true }))
     const type = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set
     for (const [input, value] of [[brief, 'Check the booking findings'], [acceptance, 'Explain duplicate bookings']]) {
       type.call(input, value)
@@ -166,12 +175,18 @@ it('offers and records a decision for a Desk handoff on this task attempt', asyn
   await act(async () => button('Offer handoff').click())
   expect(offerDeskHandoff).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, expect.objectContaining({
     fromSeat: from.id, toSeat: to.id, runId: task.attempt.runId, brief: 'Check the booking findings', acceptance: 'Explain duplicate bookings',
+    reviewCheck,
   }))
   const requestId = offerDeskHandoff.mock.calls[0][2].requestId
   expect(handoff.textContent).toContain('Attempt 2 · Pending')
   await act(async () => button('Accept').click())
   expect(decideDeskHandoff).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, requestId, 'accepted')
   expect(handoff.textContent).toContain('Attempt 2 · Accepted')
+  expect(handoff.textContent).toContain('Review evidence · Attempt 1')
+  expect(reviewCriterionCheck).not.toHaveBeenCalled()
+  await act(async () => button('Open check receipt').click())
+  expect(reviewCriterionCheck).toHaveBeenCalledExactlyOnceWith(task.id, task.projectId, reviewCheck)
+  expect(handoff.textContent).toMatch(/Failed.*42 ms/)
   await act(async () => button('Create follow-up in Backlog').click())
   expect(createDeskHandoffFollowUp).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, requestId)
   expect(handoff.textContent).toContain('Follow-up task TASK-77')

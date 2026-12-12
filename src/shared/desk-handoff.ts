@@ -1,3 +1,5 @@
+import type { ReviewCheckRef } from './review-criterion-evidence'
+
 /** A desktop person's offer between two seats in the same Desk and task attempt. */
 export type DeskHandoffState = 'pending' | 'accepted' | 'refused' | 'cancelled' | 'expired'
 export type DeskHandoffDecision = Exclude<DeskHandoffState, 'pending' | 'expired'>
@@ -19,6 +21,7 @@ export interface DeskHandoffDraft {
   acceptance: string
   tokenBudget?: number
   outputFile?: string
+  reviewCheck?: ReviewCheckRef
 }
 
 export interface DeskHandoff extends Omit<DeskHandoffDraft, 'fromSeat' | 'toSeat'> {

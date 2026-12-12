@@ -80,6 +80,13 @@ export function readReviewCheckRef(value: unknown): ReviewCheckRef | undefined {
   return artifact?.kind === 'check' ? { ...criterion, receipt: artifact.receipt } : undefined
 }
 
+export function reviewCheckLink(task: Task, ref: ReviewCheckRef) {
+  const entry = task.reviewCriterionEvidence?.find(group => group.runId === ref.runId && group.revision === ref.revision)
+  const link = entry?.links.find(item => item.line === ref.line && item.criterionHash === ref.criterionHash
+    && item.artifact.kind === 'check' && item.artifact.receipt === ref.receipt)
+  if (entry !== undefined && link !== undefined) return { link, attempt: entry.attempt }
+}
+
 export function readReviewCheckReceipt(value: unknown): ReviewCheckReceipt | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const { status, finishedAt, durationMs } = value as Partial<ReviewCheckReceipt>
