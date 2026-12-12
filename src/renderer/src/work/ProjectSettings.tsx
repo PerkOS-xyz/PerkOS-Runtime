@@ -516,8 +516,8 @@ export function ProjectSettings({ project, crews, tasks = [], projectTasks = tas
         hint={workspaceChanged ? 'Save workspace changes before previewing access.' : undefined}>{() =>
         <ReuseDeskProfile key={project.id} projectId={project.id} disabled={disabled || workspaceChanged} />
       }</Setting>}
-      {section === 'Workspace' && !onDevice && !readOnly && project.desk?.descriptor && <LinkedInferenceProject key={project.id} projectId={project.id} disabled={disabled || workspaceChanged} />}
-      {section === 'Workspace' && !onDevice && !readOnly && <KernelProject key={project.id} projectId={project.id} />}
+      {section === 'Workspace' && !onDevice && !readOnly && project.desk?.descriptor && <LinkedInferenceProject key={`linked-inference:${project.id}`} projectId={project.id} disabled={disabled || workspaceChanged} />}
+      {section === 'Workspace' && !onDevice && !readOnly && <KernelProject key={`kernel:${project.id}`} projectId={project.id} />}
       {workspace}
     </section>
     <section hidden={section !== 'Review and merge'} className="project-settings-section"><h2>Review and merge</h2>

@@ -54,6 +54,54 @@ it('starts and follows Kernel runs through the project Workspace panel', async (
   expect(follow).toHaveBeenCalledExactlyOnceWith('p', 'from-other-client')
 })
 
+it('keeps both Desk Workspace panels separate and resets their input when switching projects', async ({ onTestFinished }) => {
+  const errors = vi.spyOn(console, 'error')
+  onTestFinished(() => { errors.mockRestore(); vi.unstubAllGlobals() })
+  const first = { ...project, id: 'c5344f37-d09f-4a68-ad08-0d44a25f7302', desk: { id: 'support', version: 1, descriptor: {} } }
+  const second = { ...first, id: 'ab374833-7e13-4b20-8824-97aafc370c2f' }
+  const inference = {
+    enabled: true,
+    seats: [
+      { id: 'triage', name: 'Triage', agentName: 'Triage agent' },
+      { id: 'resolve', name: 'Resolve', agentName: 'Resolution agent' },
+    ],
+    providers: [{ id: 'provider', name: 'Inference computer' }],
+  }
+  const delayed = Promise.withResolvers()
+  const linkedDesk = vi.fn().mockResolvedValue(inference)
+  const requestLinkedDesk = vi.fn().mockReturnValueOnce(delayed.promise).mockResolvedValue(inference)
+  vi.stubGlobal('runtimeInference', { linkedDesk, requestLinkedDesk })
+  window.perkos.onEvent = () => () => {}
+  const view = vi.fn().mockResolvedValue({ available: true, admissions: [], runs: [] })
+  const start = vi.fn().mockResolvedValue({ state: 'committed' })
+  window.perkos.kernelExecution = { view, start }
+  const builderSeat = () => container.querySelector('[aria-label="Linked inference reservation"] select')
+
+  await render({ project: first })
+  expect(container.querySelector('[aria-label="Kernel execution"]')).not.toBeNull()
+  await change(builderSeat(), 'resolve')
+  await change(field('Existing Kernel task ID'), 'first-task')
+  await click('Start in Kernel')
+  await click('Request reservation')
+  expect(start).toHaveBeenCalledExactlyOnceWith(first.id, 'first-task', 1)
+  expect(requestLinkedDesk).toHaveBeenCalledExactlyOnceWith(first.id, 'resolve', 'provider')
+
+  await render({ project: second })
+  await act(async () => delayed.reject(new Error('Old project request failed')))
+  expect(container.textContent).not.toContain('Old project request failed')
+  expect(field('Existing Kernel task ID').value).toBe('')
+  expect(builderSeat().value).toBe('triage')
+  expect(view).toHaveBeenLastCalledWith(second.id)
+  expect(linkedDesk).toHaveBeenLastCalledWith(second.id)
+  await click('Request reservation')
+  expect(requestLinkedDesk).toHaveBeenLastCalledWith(second.id, 'triage', 'provider')
+
+  await render({ project: second, readOnly: true })
+  expect(builderSeat()).toBeNull()
+  expect(container.querySelector('[aria-label="Kernel execution"]')).toBeNull()
+  expect(errors.mock.calls.filter(([message]) => String(message).includes('Encountered two children with the same key'))).toEqual([])
+})
+
 it('refreshes the active Kernel project and ignores older reads and events after leaving it', async () => {
   const initial = Promise.withResolvers()
   const delayFromOldProject = Promise.withResolvers()
