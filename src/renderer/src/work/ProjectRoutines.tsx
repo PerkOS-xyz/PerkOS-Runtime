@@ -126,12 +126,16 @@ export function ProjectRoutines({ projectId, crews, tasks, onOpenTask }: {
     {routines?.map(routine => {
       const { id, name, agentId, ownerNode, every, enabled, prompt, acceptance, files, lastRunAt, lastTaskId } = routine
       const task = tasks.find(task => task.id === lastTaskId && task.projectId === projectId)
+      const now = Date.now()
+      const dueAt = nextRun(routine, now)
+      const waitsForPreviousTask = enabled && dueAt <= now && task !== undefined && task.status !== 'Done'
       const frequency = every.kind === 'hours' ? `Every ${every.hours === 1 ? 'hour' : `${every.hours} hours`}`
         : `Every day at ${clockPart(every.hour)}:${clockPart(every.minute)}`
       return <SettingRow key={id} label={name} help={<>
         {agentOf(crews, routine)?.name ?? agentId} · {crewOf(crews, routine)?.name ?? ownerNode} · {frequency}<br />
-        Last run: {lastRunAt === undefined ? 'Never' : dateTime(lastRunAt)} · Next run: {enabled ? dateTime(nextRun(routine, Date.now())) : 'Off'}
-        {task && <> · <button type="button" className="link-button" onClick={() => onOpenTask(task)}>{task.code ?? task.name}</button></>}
+        Last run: {lastRunAt === undefined ? 'Never' : dateTime(lastRunAt)} · Next run: {enabled ? dateTime(dueAt) : 'Off'}
+        {task && <> · {waitsForPreviousTask && 'Waiting for '}<button type="button" className="link-button"
+          onClick={() => onOpenTask(task)}>{task.code ?? task.name}</button></>}
         {files && files.length > 0 && <><br />Delivery files · {files.join(', ')}</>}
       </>}>
         <div className="computer-name-control">

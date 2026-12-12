@@ -362,6 +362,28 @@ it('shows Routines after Knowledge and opens the last run on the board', async (
   expect(host.querySelector('[role="dialog"]').textContent).toBe('Count beans')
 })
 
+it('links the overdue routine wait to its previous delivery until that task is done', async () => {
+  const dueAt = routine.lastRunAt + routine.every.hours * 3_600_000
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(dueAt - 1)
+  mockRoutines([routine])
+  const review = { ...lastTask, status: 'Review' }
+  await render({ tasks: [review] })
+  await click(tab('Routines'))
+  const panel = host.querySelector('[role="tabpanel"][aria-label="Routines"]')
+  expect(panel.textContent).not.toContain('Waiting for')
+
+  vi.setSystemTime(dueAt)
+  await render({ tasks: [review] })
+  expect(panel.textContent).toContain('Waiting for SHOP-7')
+  await click(button('SHOP-7'))
+  expect(host.querySelector('[role="dialog"]').textContent).toBe('Count beans')
+
+  await render({ tasks: [{ ...review, status: 'Done' }] })
+  await click(tab('Routines'))
+  expect(host.querySelector('[role="tabpanel"][aria-label="Routines"]').textContent).not.toContain('Waiting for')
+})
+
 it('saves the switch on a paired device and deletes only after confirmation', async () => {
   mockRoutines([routine])
   await render({ onDevice: true })
