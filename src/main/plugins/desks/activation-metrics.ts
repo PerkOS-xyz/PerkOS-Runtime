@@ -12,12 +12,14 @@ interface Receipt {
   activated_at: number | null
 }
 
-const acceptanceFields = new Set(['status', 'statusAt', 'reviewNotice', 'approvalBy', 'completion', 'attempt', 'result'])
+const acceptanceFields = new Set(['status', 'statusAt', 'reviewClosedAt', 'reviewNotice', 'approvalBy', 'completion', 'attempt', 'result'])
 
 function acceptedAt(task: Task | undefined): number | undefined {
   if (!task || task.status !== 'Done' || !task.attempt || !task.result?.trim()
-    || task.reviewClosed || task.completion?.kind === 'closed-without-merge') return undefined
-  if (task.completion || task.reviewNotice === PERSON_APPROVED || task.approvalBy === 'person' || task.approvalBy === 'reviewer') {
+    || task.completion?.kind === 'closed-without-merge') return undefined
+  // Closing Review also records a verified merge of the task's branch or pull request.
+  if (task.completion) return task.statusAt
+  if (!task.reviewClosed && (task.reviewNotice === PERSON_APPROVED || task.approvalBy === 'person' || task.approvalBy === 'reviewer')) {
     return task.statusAt
   }
 }

@@ -328,6 +328,51 @@ describe('the desks this computer has', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
+  it('counts verified Git closures as Desk acceptance after reopening, while ignoring dismissals', async () => {
+    const dataDir = catalogueFolder()
+    let ctx = await core(dataDir)
+    const by = { kind: 'person' } as const
+    const summary = { deskId: 'development', version: 1, created: 1, activated: 0, repeated: 0 }
+    try {
+      const { project, agents, firstTask } = await ctx.desks.create({
+        deskId: 'development', orgId: ctx.orgs.active(), atTheWindow: true, answers: answers(repository()),
+        firstTask: { requestId: '845ff4bb-48b8-4bf9-adea-b4a68f5913a7',
+          name: 'Update the booking guide', prompt: 'Describe the booking rules.', acceptance: 'The document lists the required fields.' },
+      })
+      const agentId = agents[0]!.id
+      const delivered = (task: Task) => ctx.projects.recordBuild(task.id, { status: 'Review', result: 'Updated the guide.',
+        attempt: { runNumber: 1, runId: task.id, attemptId: task.id + ':1', agentId } })
+      const finish = (task: Task, completion: NonNullable<Task['completion']>) =>
+        ctx.projects.finishReplacedReview(task, 'The owner checked the result.', by, completion)
+      const first = delivered(firstTask!)
+      finish(first, { kind: 'closed-without-merge' })
+      expect(ctx.projects.task(first.id)).toMatchObject({ status: 'Review', reviewNotice: 'Closed without merge' })
+      expect(ctx.desks.activationSummary()).toEqual([summary])
+
+      const branch = { kind: 'branch-in-main', branch: 'perkos/booking', head: 'a'.repeat(40) } as const
+      finish(ctx.projects.task(first.id)!, branch)
+      expect(ctx.projects.task(first.id)).toMatchObject({ status: 'Done', reviewClosed: true, completion: branch, attempt: first.attempt })
+      const activated = { ...summary, activated: 1 }
+      expect(ctx.desks.activationSummary()).toEqual([activated])
+
+      const newTask = (name: string) => ctx.projects.createTask({ projectId: project.id, name, agentId }, by)
+      const unverified = delivered(newTask('Close without proof'))
+      ctx.projects.record(unverified.id, { status: 'Done', reviewClosed: true, reviewNotice: PERSON_APPROVED }, by)
+      expect(ctx.projects.task(unverified.id)).toMatchObject({ status: 'Done', reviewClosed: true })
+      expect(ctx.desks.activationSummary()).toEqual([activated])
+
+      const second = delivered(newTask('Update the cancellation guide'))
+      const merged = { kind: 'pull-request', pr: 'https://github.com/example/project/pull/2' } as const
+      finish(second, merged)
+      expect(ctx.projects.task(second.id)).toMatchObject({ status: 'Done', reviewClosed: true, completion: merged, attempt: second.attempt })
+      const repeated = { ...activated, repeated: 1 }
+      expect(ctx.desks.activationSummary()).toEqual([repeated])
+      await ctx.fiber.dispose()
+      ctx = await core(dataDir)
+      expect(ctx.desks.activationSummary()).toEqual([repeated])
+    } finally { await ctx.fiber.dispose() }
+  })
+
   it('preserves the reservation when setup throws after publishing a project', async () => {
     const ctx = await core()
     try {
