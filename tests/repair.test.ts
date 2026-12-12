@@ -1360,3 +1360,46 @@ it.each(['behind', 'missing'] as const)('lets a %s replica queue a separately ar
   copy(owner, replica)
   expect(message(replica)).toMatchObject({ ok: true, carried: true, answer: expect.stringContaining('is reviewing') })
 })
+
+it.each(['open', 'queued'] as const)('settles a deleted task’s %s Review question only on its owner', async state => {
+  const owner = await machine()
+  const replica = await machine()
+  const { project, task } = board(owner)
+  const delivery = owner.projects.record(task.id, { status: 'Review', result: 'The delivery',
+    reviewRounds: 4, reviewNotice: 'Needs another review.' })
+  expect(delivery.ownerNode).toBe(owner.nodes.self().id)
+  const scope = projectScope(project.id)
+  for (const [host, peer] of [[owner, replica], [replica, owner]] as const) {
+    writeFileSync(join(host.db.dataDir!, 'devices.json'), JSON.stringify([
+      { nodeId: peer.nodes.self().id, key: peer.nodes.key!.jwk },
+    ]))
+  }
+  replica.projects.adopt(project)
+  const copy = (from: Context, to: Context) => to.oplog.apply(scope, from.oplog.since(scope, to.oplog.vector(scope)))
+  const question = owner.coordinator.ask(delivery, 'Review this delivery again?', { kind: 'review-again', label: 'Review again' })
+  const message = (host: Context) => host.oplog.get(scope, 'coordination', question)
+  copy(owner, replica)
+  if (state === 'queued') {
+    replica.coordinator.act(project.id, question, { kind: 'person' })
+    expect(message(replica)?.reviewAgainCarry).toBe(true)
+    copy(replica, owner)
+  }
+  const review = vi.spyOn(owner.repair, 'reviewAgain')
+  owner.projects.removeTask(task.id)
+  expect(owner.projects.task(task.id)).toBeUndefined()
+  replica.oplog.apply(scope, owner.oplog.since(scope, replica.oplog.vector(scope)).filter(op => op.entity === TASK))
+  expect(replica.oplog.get(scope, TASK, task.id)).toMatchObject({ deleted: true, ownerNode: owner.nodes.self().id })
+  expect(replica.projects.task(task.id)).toBeUndefined()
+  replica.coordinator.settle(project.id)
+  expect(replica.coordinator.applyReviewQuestion(project.id, question)).toBe('waiting')
+  expect(message(replica)?.carried).toBeUndefined()
+  if (state === 'queued') expect(owner.coordinator.applyReviewQuestion(project.id, question)).toBe('stale')
+  else owner.coordinator.settle(project.id)
+  const settled = { ok: true, carried: true, answer: REVIEW_QUESTION_CHANGED }
+  expect(message(owner)).toMatchObject(settled)
+  expect(owner.coordinator.settle(project.id)).toBe(0)
+  expect(owner.coordinator.applyReviewQuestion(project.id, question)).toBe('stale')
+  expect(review).not.toHaveBeenCalled()
+  copy(owner, replica)
+  expect(message(replica)).toMatchObject(settled)
+})

@@ -532,7 +532,8 @@ export class Coordinator extends Service {
     // Settling one changes the project, which asks to settle again: once is enough.
     if (this.settling || this.ctx.get('brakes')?.stopped === true) return 0
     this.settling = true
-    const changes: Array<{ id: string; answer: string; log?: LogFields }> = []
+    const changes: Array<{ id: string; answer: string; log?: LogFields; deletedReview?: true }> = []
+    const scope = projectScope(projectId)
     try {
       for (const proposal of this.ruleProposals(projectId)) {
         if (!proposal.stale) continue
@@ -542,7 +543,18 @@ export class Coordinator extends Service {
       const taskFor = (id: string) => board?.byId.get(id)
       for (const message of this.messages(projectId)) {
         const task = message.taskId === undefined ? undefined : taskFor(message.taskId)
-        if (message.action?.kind === 'review-again' && (!task || !this.ctx.projects.owns(task))) continue
+        if (message.action?.kind === 'review-again') {
+          if (task === undefined) {
+            const question = this.ctx.oplog.get(scope, MESSAGE, message.id)
+            if (question !== undefined && question.carried !== true
+              && (question.ok !== true || question.reviewAgainCarry === true || question.carry === true)
+              && this.ownsDeletedReviewTask(scope, message.taskId)) {
+              changes.push({ id: message.id, answer: REVIEW_QUESTION_CHANGED, deletedReview: true })
+            }
+            continue
+          }
+          if (!this.ctx.projects.owns(task)) continue
+        }
         let answer = settledBy(message, taskFor)
         if (answer === undefined && message.ok !== true && message.action?.kind === 'drop-wait' && message.action.blockerId !== undefined) {
           const { parentId, blockerId } = message.action
@@ -569,7 +581,10 @@ export class Coordinator extends Service {
         } })
       }
       if (changes.length > 0) this.ctx.oplog.transaction(() => {
-        for (const { id, answer } of changes) this.close(projectId, id, answer)
+        for (const { id, answer, deletedReview } of changes) {
+          if (deletedReview) this.applyReviewQuestion(projectId, id)
+          else this.close(projectId, id, answer)
+        }
       })
       for (const { log } of changes) if (log) this.ctx.get('log')?.write('info', 'coordination.settled', log)
     } finally { this.settling = false }
@@ -721,19 +736,34 @@ export class Coordinator extends Service {
     }
   }
 
+  private ownsDeletedReviewTask(scope: string, taskId: string | undefined): boolean {
+    if (taskId === undefined) return false
+    const task = this.ctx.oplog.get(scope, TASK, taskId)
+    if (task?.deleted !== true) return false
+    const self = this.ctx.nodes.self().id
+    return typeof task.ownerNode === 'string' ? task.ownerNode === self
+      : this.ctx.oplog.authoredField(scope, TASK, taskId, self, 'deleted') === true
+  }
+
   /** Consume an exact saved question once on its owner, with its acknowledgment in the same transaction. */
   applyReviewQuestion(projectId: string, messageId: string, by?: Initiator): 'started' | 'waiting' | 'stale' {
     const scope = projectScope(projectId)
     const fields = this.ctx.oplog.get(scope, MESSAGE, messageId)
     if (fields === undefined) return 'stale'
     if (fields.carried === true) return fields.answer === REVIEW_QUESTION_CHANGED ? 'stale' : 'started'
-    const task = typeof fields.taskId === 'string' ? this.ctx.projects.task(fields.taskId, projectId) : undefined
-    // A replica can receive the question before the board that the question refers to.
-    if (!task || !this.ctx.projects.owns(task)) return 'waiting'
-    const action = fields.action
+    const taskId = typeof fields.taskId === 'string' ? fields.taskId : undefined
+    const task = taskId === undefined ? undefined : this.ctx.projects.task(taskId, projectId)
     const settle = (answer: string) => this.ctx.oplog.write(scope, MESSAGE, messageId, {
       ok: true, carried: true, answer, ...(by === undefined ? {} : { settledBy: initiatorText(by) }),
     })
+    // A question may arrive before the task. A local tombstone makes that absence conclusive.
+    if (task === undefined) {
+      if (!this.ownsDeletedReviewTask(scope, taskId)) return 'waiting'
+      settle(REVIEW_QUESTION_CHANGED)
+      return 'stale'
+    }
+    if (!this.ctx.projects.owns(task)) return 'waiting'
+    const action = fields.action
     if (task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || hasPendingMergeSubmission(task)
       || fields.kind !== EXACT_REVIEW_QUESTION || field(action, 'kind') !== EXACT_REVIEW_QUESTION
       || field(action, 'revision') !== reviewQuestionRevision(task)) {
