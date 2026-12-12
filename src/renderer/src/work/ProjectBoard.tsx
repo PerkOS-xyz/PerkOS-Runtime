@@ -35,7 +35,7 @@ import { SettingSelect } from '../settings/SettingControls'
 import { cycleId, cycleTasks } from '../../../shared/cycles'
 import { boardActivityVisible } from '../../../shared/activity'
 import { CardActivity } from './CardActivity'
-import { doneLine, manualMergeLine, reviewCardLine, savedFolderDelivery } from '../../../shared/review'
+import { doneLine, manualMergeLine, reviewApprovalLabel, reviewCardLine, savedFolderDelivery } from '../../../shared/review'
 import { BLOCKED_PROOF_NOTICE, isMergeTurnWaiting, isReviewAfterMain, PERSON_STOPPED, personApprovalLine, repairsToday, REVIEW_AGAIN, REVIEW_UPDATE_DRAINING } from '../../../shared/review-exits'
 import { formatMergeTurnWait, mergeCardState, mergeFailureOutput, mergeTurnLine, ownerMergeLine } from '../../../shared/merges'
 import { reviewHoldNotice } from '../../../shared/review-limit'
@@ -1216,7 +1216,7 @@ const TaskCard = memo(function TaskCard({
   const custom = stage.kind !== 'legacy'
   const mayApprove = !readOnly && (!custom || stage.kind === 'approve')
   const needsSavedReview = savedFolderDelivery(task) !== undefined
-  const approveLabel = needsSavedReview ? 'Open review' : task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'
+  const approveLabel = needsSavedReview ? 'Open review' : reviewApprovalLabel(task)
   const approveCard = () => { if (needsSavedReview) openTask(task); else void approve(task) }
   const stageMessage = stage.kind === 'legacy' ? undefined
     : stage.kind === 'plan' && task.planning?.state === 'running' ? 'Planning is in progress.' : stage.notice

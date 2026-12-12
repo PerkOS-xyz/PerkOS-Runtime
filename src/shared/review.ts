@@ -16,6 +16,10 @@ export type ReviewSendBackReceipt = ReviewNoteReceipt
 
 export const APPROVE_FOLDER_DELIVERY = 'tasks.approveFolderDelivery'
 
+export function reviewApprovalLabel(task: Pick<Task, 'worktree'>): string {
+  return task.worktree === undefined ? 'Approve' : 'Approve changes'
+}
+
 export function savedFolderDelivery(task: Task | undefined): import('./folder-delivery').FolderDelivery | undefined {
   const latest = task?.folderDeliveries?.at(-1)
   return task?.status === 'Review' && latest?.copiedOn !== undefined && latest.runId === task.attempt?.runId ? latest : undefined

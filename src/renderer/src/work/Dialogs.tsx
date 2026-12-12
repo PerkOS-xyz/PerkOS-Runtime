@@ -22,7 +22,7 @@ import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitP
 import type { Project, Task, TaskDiff, TaskConflict, TaskDraft, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { reviewChecksRevision, reviewCheckState, type ReviewCheckState } from '../../../shared/review-criterion-evidence'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
-import { folderDeliveryApprovalRevision, reviewDeliveryLabel, reviewDeliveryRevision, editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
+import { folderDeliveryApprovalRevision, reviewApprovalLabel, reviewDeliveryLabel, reviewDeliveryRevision, editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
 import { BLOCKED_PROOF_NOTICE, isMergeTurnWaiting, MERGE_RUNNING, MERGE_TURN_WAITING, repairsToday } from '../../../shared/review-exits'
 import { CLOSED_WITHOUT_MERGE, resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -744,7 +744,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {task?.observedRuntime?.effort && <p className="task-summary-line">Build reasoning effort: {task.observedRuntime.effort}</p>}
               {task?.attempt?.agentProfileVersion !== undefined && <p className="task-summary-line">Build agent profile v{task.attempt.agentProfileVersion}</p>}
               {summary?.missingCaptures !== undefined && <p className="task-summary-checks">{summary.missingCaptures}</p>}
-              {canApprove && note === undefined && shipping && <p className="task-dialog-shipping">Committing, pushing and opening the pull request…</p>}
+              {canApprove && note === undefined && shipping && <p className="task-dialog-shipping">Approving the changes…</p>}
               {merging !== undefined && note === undefined && (manualHandoff && task !== undefined
                 ? <ManualMerge task={task} sparky={sparky} today={today} />
                 : <p className="task-dialog-shipping" role="status">{mergeStatus ?? (needsGitHubMerge
@@ -755,7 +755,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   const approval = folderApproval !== undefined ? window.perkos.tasks.approveFolderDelivery(task!.id, folderApproval)
                     : window.perkos.tasks.approve(task!.id, supportDelivery?.revision)
                   act(approval.finally(() => setShipping(false)))
-                }}>{supportDelivery || folderApproval !== undefined ? 'Accept delivery' : task!.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
+                }}>{supportDelivery || folderApproval !== undefined ? 'Accept delivery' : reviewApprovalLabel(task!)}</button>
               )}
               {merging !== undefined && needsGitHubMerge && note === undefined && (
                 <button type="button" className="primary" onClick={() => void window.perkos.openExternal(merging)}>Open on GitHub</button>

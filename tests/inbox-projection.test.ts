@@ -29,7 +29,7 @@ it('projects person Review with board actions and omits automatic Review', () =>
     expect.objectContaining({
       kind: 'task', task: person, sourceNode: 'studio', sourceName: 'Studio', since: 25,
       actions: [
-        { kind: 'approve', label: 'Approve and open a pull request' },
+        { kind: 'approve', label: 'Approve changes' },
         { kind: 'send-back', requiresNote: true },
       ],
     }),

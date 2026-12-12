@@ -48,6 +48,35 @@ it.each(['In progress', 'Done'])('saves a new task with a %s wait and starts onl
 })
 
 
+it.each([
+  ['local Git checkout', {}],
+  ['Git checkout with a known destination', { pushRepo: 'example/project' }],
+  ['linked Git checkout with an unknown destination', { ownerNode: 'linked' }],
+])('approves changes in a %s without promising a pull request', async (_, delivery) => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const settled = Promise.withResolvers()
+  const approve = vi.fn(() => settled.promise)
+  window.perkos = { tasks: { approve } }
+  const task = { id: 'delivered', name: 'Fix a guide', projectId: 'project', status: 'Review',
+    worktree: '/synthetic/checkout', result: 'Edited the guide.', ...delivery }
+  const crews = [
+    { nodeId: 'local', name: 'Local', short: 'Local', local: true, offline: false, agents: [] },
+    { nodeId: 'linked', name: 'Linked', short: 'Linked', local: false, offline: false, agents: [] },
+  ]
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={crews} onClose={() => {}} />))
+  const button = [...node.querySelectorAll('button')].find(each => each.textContent === 'Approve changes')
+  expect(button).toBeDefined()
+  await act(async () => button.click())
+  expect(approve).toHaveBeenCalledExactlyOnceWith(task.id, undefined)
+  expect(button.disabled).toBe(true)
+  expect(node.textContent).toContain('Approving the changes…')
+  expect(node.textContent).not.toContain('pushing and opening the pull request')
+  await act(async () => settled.resolve({ ...task, status: 'Done' }))
+  expect(button.disabled).toBe(false)
+})
+
 it('declares the output files on a new plain-folder task', async () => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const create = vi.fn(async fields => ({ ...fields, id: 'recorded' }))

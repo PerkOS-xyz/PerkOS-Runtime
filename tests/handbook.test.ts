@@ -220,7 +220,7 @@ const NAMES: Array<[string, string, string?]> = [
   ['Start each task on its own once what it waits for is done', 'src/renderer/src/work/PlanDialog.tsx'],
   ['Show the changes', 'src/renderer/src/work/Dialogs.tsx'],
   ['Send back', 'src/renderer/src/work/Dialogs.tsx'],
-  ['Approve and open a pull request', 'src/renderer/src/work/Dialogs.tsx'],
+  ['Approve changes', 'src/shared/review.ts'],
   ['Sparky picks', 'src/renderer/src/work/Dialogs.tsx'],
   ['Nobody yet', 'src/renderer/src/work/Dialogs.tsx'],
   ['Delete task', 'src/renderer/src/work/Dialogs.tsx', '>Delete task</button>'],

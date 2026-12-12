@@ -4,7 +4,7 @@ import type { Bot, CoordinationMessage, Task } from '../../../shared/contract'
 import { groupNotices, noticeParts, noticeSummary, plainNote, type NoticeKind } from '../../../shared/sparky-notes'
 import { AgentOrb } from '../avatars/AgentOrb'
 import { wasMerged } from '../../../shared/leftover'
-import { savedFolderDelivery } from '../../../shared/review'
+import { reviewApprovalLabel, savedFolderDelivery } from '../../../shared/review'
 import { latestSendBackReason } from '../../../shared/review-reasons'
 
 const ICON: Record<NoticeKind, typeof CircleAlert> = { computer: MonitorSmartphone, wait: Hourglass, rounds: Undo2, attention: CircleAlert }
@@ -175,7 +175,7 @@ export function SparkyNotes({ projectId, sparky, questions, handled, tasks, onOp
                 <input type="checkbox" aria-label={`Select ${task?.name ?? 'Computer health'}`} disabled={busy} checked={selected.includes(message.id)} onChange={event => setSelected(previous => event.target.checked ? [...previous, message.id] : previous.filter(id => id !== message.id))} />
                 {eligible(task) && <>
                   {wasMerged(task) ? <button className="sparky-note-primary" disabled={busy} onClick={() => void decide([task], 'done')}>Mark done</button> : <>
-                    {task.dispatchState !== 'awaiting_merge' && savedFolderDelivery(task) === undefined && <button className="sparky-note-primary" disabled={busy} onClick={() => void decide([task], 'approve')}>{task.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>}
+                    {task.dispatchState !== 'awaiting_merge' && savedFolderDelivery(task) === undefined && <button className="sparky-note-primary" disabled={busy} onClick={() => void decide([task], 'approve')}>{reviewApprovalLabel(task)}</button>}
                     {editing === message.id ? noteForm([task]) : <button className="ghost" disabled={busy} onClick={() => { setEditing(message.id); setNote('') }}>Send back</button>}
                   </>}
                 </>}
