@@ -67,8 +67,8 @@ const reason = (value: unknown): string => (value instanceof Error ? value.messa
 const plural = (count: number, one: string, many: string): string => `${count} ${count === 1 ? one : many}`
 
 /**
- * Sparky's head sits inside a slow ring of marks and a ring that fills while a job runs. The glow breathes
- * while Sparky listens, pulses faster while it thinks or acts, and brightens while it speaks.
+ * Sparky's head sits inside a ring of marks and a ring that fills as a job progresses.
+ * The glow stays still while Sparky listens, then pulses when it thinks, acts or speaks.
  * News triggers a ripple. With reduced motion the glow stays still.
  * @param progress - how far a job is, from 0 to 1; undefined when none runs, and an open arc for one of no known length.
  */

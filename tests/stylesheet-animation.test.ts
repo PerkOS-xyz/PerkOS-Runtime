@@ -102,6 +102,60 @@ it('stops the Home glow and voice wave when reduced motion is preferred', () => 
   }
 })
 
+it('animates project Sparky only while a response or job is active', () => {
+  const css = parse(stylesheet)
+  css.walkRules(rule => {
+    if (rule.selector.includes('.sparky-chip')) {
+      // jsdom cannot measure pseudo-elements. Give the status dot an equivalent element.
+      rule.selector = rule.selector.replaceAll('::before', ' .fixture-status-dot')
+    }
+  })
+  const fixture = document.createElement('div')
+  fixture.innerHTML = `
+    <section class="sparky-panel">
+      <div class="sparky-orb" data-phase="listening">
+        <span class="sparky-orb-halo"></span>
+        <span class="sparky-orb-ring-layer sparky-orb-marks-layer"></span>
+        <span class="sparky-orb-ring-layer sparky-orb-job-layer"></span>
+      </div>
+      <span class="sparky-chip" data-phase="listening"><i class="fixture-status-dot"></i>Listening</span>
+    </section>
+    <button class="desk-rail desk-rail-sparky"><span class="desk-rail-orb"></span><b class="desk-rail-count">2</b></button>
+  `
+  const style = document.createElement('style')
+  style.textContent = css.toString()
+  fixture.append(style)
+  document.body.append(fixture)
+
+  try {
+    const orb = fixture.querySelector<HTMLElement>('.sparky-orb')!
+    const chip = fixture.querySelector<HTMLElement>('.sparky-chip')!
+    const animation = (selector: string) => getComputedStyle(fixture.querySelector(selector)!).animation
+    const halo = '.sparky-orb-halo', marks = '.sparky-orb-marks-layer', dot = '.fixture-status-dot'
+    for (const selector of [halo, marks, dot, '.desk-rail-orb']) expect(animation(selector)).not.toContain('infinite')
+
+    for (const phase of ['thinking', 'acting', 'speaking']) {
+      orb.dataset.phase = phase
+      chip.dataset.phase = phase
+      expect(animation(halo)).toContain('orb-breathe')
+      expect(animation(marks)).toContain('spin')
+      expect(animation(dot)).toContain('tool-pulse')
+      expect(animation('.desk-rail-orb')).not.toContain('infinite')
+    }
+
+    orb.dataset.job = 'open'
+    expect(animation('.sparky-orb-job-layer')).toContain('orb-job')
+    orb.dataset.job = 'known'
+    expect(animation('.sparky-orb-job-layer')).not.toContain('infinite')
+    delete orb.dataset.job
+    orb.dataset.phase = 'listening'
+    chip.dataset.phase = 'listening'
+    for (const selector of [halo, marks, dot]) expect(animation(selector)).not.toContain('infinite')
+  } finally {
+    fixture.remove()
+  }
+})
+
 it('keeps the introductory Home composer glow still', () => {
   const animations: string[] = []
   parse(stylesheet).walkRules(rule => {
