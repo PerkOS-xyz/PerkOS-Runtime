@@ -78,7 +78,13 @@ async function main(): Promise<void> {
   const root = resolve(import.meta.dirname, '../..')
   const release = acquireInstanceLock(dataDir)
   if (!release) { app.exit(0); return }
-  process.once('exit', release)
+  let acknowledgeUpdateQuit: (() => void) | undefined
+  let stoppedCleanly = false
+  process.once('exit', code => {
+    try { if (code === 0 && stoppedCleanly) acknowledgeUpdateQuit?.() }
+    catch (error) { crashes.record('warn', 'watchdog.failed', 'Could not confirm the updated app quit', { message: String(error) }) }
+    finally { release() }
+  })
   try { recordUpdateLaunch(dataDir, root, __PERKOS_COMMIT__) }
   catch (error) { crashes.record('warn', 'watchdog.failed', 'Could not record the update launch', { message: String(error) }) }
   let primaryWindow: BrowserWindow | undefined
@@ -349,7 +355,7 @@ async function main(): Promise<void> {
   if (rendererUrl !== undefined) await window.loadURL(rendererUrl)
   else await window.loadFile(join(import.meta.dirname, '../renderer/index.html'))
   if (!app.isPackaged && rendererUrl === undefined) {
-    try { recordUpdateReady(dataDir, root, __PERKOS_COMMIT__) }
+    try { acknowledgeUpdateQuit = recordUpdateReady(dataDir, root, __PERKOS_COMMIT__) }
     catch (error) { crashes.record('warn', 'watchdog.failed', 'Could not confirm the updated app started', { message: String(error) }) }
   }
 
@@ -541,6 +547,7 @@ async function main(): Promise<void> {
     failed: error => ctx.get('log')?.error('app.lifecycle', 'lifecycle.ts finish', error),
     stopping: () => { watchdog.stop(); ctx.nodes.updater?.beginQuit() },
     stopServer: shutdownBuiltinEngines,
+    stopped: () => { stoppedCleanly = true },
     dispose: async () => {
       noteStopping(ctx, 'quit')
       if (ctx.brakes.stopped !== true) await ctx.nodes.updater?.applyOnQuit()

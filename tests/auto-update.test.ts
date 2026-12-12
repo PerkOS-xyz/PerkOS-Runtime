@@ -1247,6 +1247,112 @@ it.each([
   }
 })
 
+it('preserves proof of an exact desktop Quit across a later launch', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'perkos-update-quit-'))
+  folders.push(dataDir)
+  const temporary = join(dataDir, 'generation')
+  const root = '/app'
+  const target = 'b'.repeat(40)
+  const checkpoint = join(temporary, 'startup-confirmed.json')
+  const quitMarker = join(temporary, 'quit-confirmed.json')
+  const lock = join(dataDir, 'runtime.pid')
+  await mkdir(temporary)
+  await writeFile(join(dataDir, 'update-recovery.json'), JSON.stringify({ root, target, temporary }))
+  expect(recordUpdateReady(dataDir, root, target)).toBeUndefined()
+  const release = acquireInstanceLock(dataDir)!
+  try {
+    const quit = recordUpdateReady(dataDir, root, target)
+    expect(quit).toBeTypeOf('function')
+    expect(existsSync(quitMarker)).toBe(false)
+    const exact = JSON.stringify({ dataDir, root, target, temporary, pid: process.pid })
+    expect(await readFile(checkpoint, 'utf8')).toBe(exact)
+
+    await writeFile(lock, String(process.pid + 1))
+    quit!()
+    expect(existsSync(quitMarker)).toBe(false)
+    await writeFile(lock, String(process.pid))
+    await writeFile(checkpoint, JSON.stringify({ dataDir, root, target, temporary, pid: process.pid + 1 }))
+    quit!()
+    expect(existsSync(quitMarker)).toBe(false)
+
+    await writeFile(checkpoint, exact)
+    quit!()
+    expect(await readFile(quitMarker, 'utf8')).toBe(exact)
+    // Simulate the pair left by an earlier owner while this process holds the next lock.
+    const earlier = JSON.stringify({ dataDir, root, target, temporary, pid: process.pid + 1 })
+    await writeFile(checkpoint, earlier)
+    await writeFile(quitMarker, earlier)
+    expect(recordUpdateReady(dataDir, root, target)).toBeUndefined()
+    expect(await readFile(checkpoint, 'utf8')).toBe(earlier)
+    expect(await readFile(quitMarker, 'utf8')).toBe(earlier)
+
+    await rm(temporary, { recursive: true })
+    quit!()
+    expect(existsSync(temporary)).toBe(false)
+  } finally { release() }
+})
+
+it.each([
+  { name: 'clean Quit between probes', verdict: 'retire' },
+  { name: 'clean Quit followed by a live owner', successor: true, verdict: 'retire' },
+  { name: 'clean Quit at the rollback lock', atLock: true, verdict: 'retire' },
+  { name: 'abrupt death between probes', noQuit: true, verdict: 'rollback' },
+  { name: 'wrong Quit PID', wrong: 'pid', verdict: 'rollback' },
+  { name: 'wrong Quit profile', wrong: 'dataDir', verdict: 'rollback' },
+  { name: 'a Quit marker without proof of startup', noStartup: true, verdict: 'rollback' },
+  { name: 'wrong Quit PID with a live owner', wrong: 'pid', successor: true, verdict: 'leave' },
+] as const)('handles $name after an update', async scenario => {
+  const dataDir = '/fixture/profile'
+  const root = '/fixture/checkout'
+  const temporary = '/fixture/backup'
+  const target = 'b'.repeat(40)
+  const readyPid = 456
+  const nextPid = 457
+  const lock = join(dataDir, 'runtime.pid')
+  const ready = join(temporary, 'startup-confirmed.json')
+  const quit = join(temporary, 'quit-confirmed.json')
+  const logFile = join(dataDir, 'recovery.log')
+  const proof = { dataDir, root, target, temporary, pid: readyPid }
+  let time = 0
+  let claimed = false
+  const currentPid = () => (!('noStartup' in scenario) && time >= 100 && time < 400) ? readyPid
+    : ('successor' in scenario && time >= 400) ? nextPid : undefined
+  const missing = () => Object.assign(new Error('missing'), { code: 'ENOENT' })
+  const git = vi.fn()
+  const spawn = vi.fn(() => ({ unref() {} }))
+  const rm = vi.fn()
+  const unlink = vi.fn()
+  const writeFile = vi.fn(async (file: string) => { if (file === lock) claimed = true })
+  await runInNewContext(recoveryScript({ root, temporary, before: 'a'.repeat(40), target, port: 3170,
+    parent: 123, folders: [], logFile }), {
+    require: (name: string) => name === 'node:fs/promises' ? {
+      access: async () => {}, stat: async () => { throw missing() },
+      async readFile(file: string) {
+        const pid = currentPid()
+        if (file === lock && pid !== undefined) return String(pid)
+        if (file === ready && time >= 100 && !('noStartup' in scenario)) return JSON.stringify(proof)
+        if (file === quit && time >= 400 && !('noQuit' in scenario) && (!('atLock' in scenario) || claimed)) {
+          return JSON.stringify({ ...proof, ...('wrong' in scenario && (scenario.wrong === 'pid'
+            ? { pid: nextPid } : { dataDir: '/fixture/other-profile' })) })
+        }
+        throw missing()
+      },
+      appendFile: vi.fn(), writeFile, unlink, rm, rename: vi.fn(),
+    } : name === 'node:path' ? { join, dirname } : { execFileSync: git, spawn },
+    process: { pid: 789, env: {}, kill(pid: number) {
+      if (pid !== currentPid()) throw Object.assign(Error('exited'), { code: 'ESRCH' })
+    } },
+    Date: { now: () => time }, setTimeout(resolve: () => void, ms: number) { time += ms; resolve() },
+  })
+  const rolledBack = scenario.verdict === 'rollback'
+  expect(git).toHaveBeenCalledTimes(rolledBack ? 1 : 0)
+  expect(spawn).toHaveBeenCalledTimes(rolledBack ? 1 : 0)
+  expect(rm).toHaveBeenCalledTimes(scenario.verdict === 'leave' ? 0 : 1)
+  expect(claimed).toBe(rolledBack || 'atLock' in scenario)
+  expect(unlink).toHaveBeenCalledTimes(claimed ? 1 : 0)
+  expect(time).toBe(scenario.verdict === 'retire' && !('atLock' in scenario) ? 1_000 : 90_000)
+})
+
 it('does not count looking for an update as updating', async () => {
   const f = await setup()
   // This computer already runs the newest version.

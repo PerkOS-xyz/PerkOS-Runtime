@@ -26,8 +26,10 @@ function setup(count = 1, places?: Array<{ label: string }>) {
   })
   const dispose = vi.fn(async () => {})
   const stopServer = vi.fn(async () => {})
-  keepRunning(window as unknown as BrowserWindow, { icon: '', count: () => count, subscribe: () => () => {}, stopServer, dispose, ...(places === undefined ? {} : { places }) })
-  return { window, dispose, stopServer }
+  const finished = vi.fn()
+  keepRunning(window as unknown as BrowserWindow, { icon: '', count: () => count, subscribe: () => () => {},
+    stopServer, dispose, stopped: finished, ...(places === undefined ? {} : { places }) })
+  return { window, dispose, stopServer, finished }
 }
 function emitQuit() {
   const event = { preventDefault: vi.fn() }
@@ -71,12 +73,25 @@ describe('desktop background lifecycle', () => {
     expect(app.quit).not.toHaveBeenCalled()
   })
   it('quits after acceptance and disposes only once', async () => {
-    const { window, dispose } = setup()
+    const { window, dispose, finished } = setup()
     emitQuit()
     ipcMain.emit('perkos:quit-answer', { sender: window.webContents }, true)
     ipcMain.emit('perkos:quit-answer', { sender: window.webContents }, true)
     await vi.waitFor(() => expect(app.quit).toHaveBeenCalledOnce())
     expect(dispose).toHaveBeenCalledOnce()
+    expect(finished).toHaveBeenCalledOnce()
+    expect(finished.mock.invocationCallOrder[0]).toBeGreaterThan(dispose.mock.invocationCallOrder[0]!)
+  })
+  it.each(['stopServer', 'dispose'] as const)('does not confirm a clean Quit when %s fails', async step => {
+    const handles = setup(0)
+    handles[step].mockRejectedValueOnce(new Error('fixture failure'))
+    const stderr = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      emitQuit()
+      await vi.waitFor(() => expect(app.quit).toHaveBeenCalledOnce())
+      expect(handles.dispose).toHaveBeenCalledOnce()
+      expect(handles.finished).not.toHaveBeenCalled()
+    } finally { stderr.mockRestore() }
   })
   it('quits without asking when idle and retries if Electron remains resident', async () => {
     const { window, dispose, stopServer } = setup(0)
