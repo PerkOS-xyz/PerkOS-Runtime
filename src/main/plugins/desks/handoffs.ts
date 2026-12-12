@@ -84,7 +84,8 @@ export class DeskHandoffs {
     const sent = project ? this.sentLinkedDecisions(task, project, destinations) : []
     return { ...(task.attempt === undefined ? {} : { attempt: { runId: task.attempt.runId, runNumber: task.attempt.runNumber } }),
       ...linkedOffersView(this.ctx, projectId, taskId), ...(linked.length === 0 ? {} : { linkedRecipients: linked }),
-      ...(sent.length ? { sentLinkedDecisions: sent } : {}), senders, recipients, handoffs }
+      ...(sent.length ? { sentLinkedDecisions: sent } : {}),
+      ...(historical && destinations.length > 0 && { watchLinkedDecisions: true }), senders, recipients, handoffs }
   }
 
   reviewEvidenceForFollowUp(task: Task) {
@@ -210,7 +211,7 @@ export class DeskHandoffs {
 
   private linkedDecisionAuthority(projectId: string, nodeId: string, agentId: string): { authorityExpiresAt?: number } | undefined {
     const node = this.ctx.nodes.list().find(candidate => candidate.id === nodeId)
-    const share = this.ctx.nodes.sharingFrom(nodeId)
+    const share = this.ctx.nodes.deskDecisionShare(nodeId)
     if (node?.encrypted !== true || node.permissionEnded != null || !share
       || !includesId(share.projects, projectId) || !includesId(share.agents, agentId)) return
     const until = share.deskDecisionReadUntil

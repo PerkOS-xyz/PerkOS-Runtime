@@ -150,7 +150,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
     void window.perkos.tasks.deskHandoffs(projectId, id).then(found => {
       if (!alive) return
       checkingOffers = Boolean(found?.linkedOffers?.length || found?.linkedDecisions?.length
-        || found?.sentLinkedDecisions?.length || found?.linkedRecipients?.length)
+        || found?.sentLinkedDecisions?.length || found?.linkedRecipients?.length || found?.watchLinkedDecisions)
       checkingPreparationOrFile = Boolean(found?.linkedOffers?.some(offer => offer.reviewFile !== undefined || offer.reviewDiff !== undefined || offer.reviewCapture !== undefined)
         || found?.linkedDecisions?.some(decision => decision.preparation !== undefined || decision.reviewFile !== undefined || decision.reviewDiff !== undefined || decision.reviewCapture !== undefined))
       setView({ key: viewKey, value: found })
