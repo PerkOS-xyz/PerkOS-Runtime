@@ -181,9 +181,12 @@ it('abandons a result in flight when the borrower receives a revocation and cann
   let deliver!: (payload: LendingPatchPayload) => void
   f.result(() => new Promise(resolve => { deliver = resolve }))
   await f.start()
-  await f.firstSubmit()
   await vi.waitFor(() => expect(deliver).toBeDefined(), { timeout: 5000 })
-  const call = f.send.mock.calls.find(([, , method]) => method === 'lend.result')!
+  const submitted = f.send.mock.calls.findIndex(([, , method]) => method === 'lend.submit')
+  const resultRequested = f.send.mock.calls.findIndex(([, , method]) => method === 'lend.result')
+  expect(submitted).toBeGreaterThanOrEqual(0)
+  expect(resultRequested).toBeGreaterThan(submitted)
+  const call = f.send.mock.calls[resultRequested]!
   const borrower = f.ctx.nodes.key!
   const report = vi.fn()
   f.grants.configureJournal(() => borrower, report)
