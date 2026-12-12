@@ -2,7 +2,7 @@ import type { ApprovalView, ChatMessage, CoordinationMessage, InboxProposal, Liv
 import { wasMerged } from './leftover'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeCardState } from './merges'
 import { needsYou, type NeedsYouItem } from './needs-you'
-import { manualMergeLine, sensitiveMergeApproval } from './review'
+import { manualMergeLine, reviewApprovalLabel, sensitiveMergeApproval } from './review'
 import { personApprovalLine, repairsToday } from './review-exits'
 import { settledBy } from './sparky-notes'
 import type { SparkyCard } from './sparky-status'
@@ -161,7 +161,7 @@ function taskActions(project: InboxProject, task: Task, item: NeedsYouItem, toda
   }
 
   const canReview = task.status === 'Review' && task.result !== undefined && !awaitingMerge && request === undefined
-  if (canReview) actions.push({ kind: 'approve', label: task.worktree === undefined ? 'Approve' : 'Approve and open a pull request' })
+  if (canReview) actions.push({ kind: 'approve', label: reviewApprovalLabel(task) })
   if (canReview || mergeDialog) actions.push({ kind: 'send-back', requiresNote: true })
   return actions
 }

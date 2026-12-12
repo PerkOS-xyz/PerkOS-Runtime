@@ -43,7 +43,7 @@ it.each([
 })
 it('shows the tooltip and accessible name, including tasks without a folder', async () => {
   const button = await render()
-  expect(button.title).toBe('Approve and open a pull request')
+  expect(button.title).toBe('Approve changes')
   expect(button.getAttribute('aria-label')).toBe(button.title)
   expect((await render({ worktree: undefined })).getAttribute('aria-label')).toBe('Approve')
 })

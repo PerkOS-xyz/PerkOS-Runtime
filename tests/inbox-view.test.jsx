@@ -11,7 +11,7 @@ const review = {
   id: 'review', title: 'Ready for review', business: 'Cafe', project: 'Ordering',
   task: { code: 'OR-12', name: 'Receipt layout' }, computer: 'Studio', since: 300,
   evidence: [{ label: 'Tests', text: 'Receipt tests passed.' }],
-  actions: [{ id: 'approve', label: 'Approve and open a pull request' }, { id: 'send-back', label: 'Send back', requiresFeedback: true }],
+  actions: [{ id: 'approve', label: 'Approve changes' }, { id: 'send-back', label: 'Send back', requiresFeedback: true }],
   destinations: [{ id: 'task', label: 'Open task' }],
 }
 const question = {
@@ -153,7 +153,7 @@ it('labels required feedback, rejects whitespace and passes a trimmed note only 
   await change('  Fix the alignment.  ')
   expect(sendBack.getAttribute('aria-disabled')).toBe('false')
   await click(sendBack)
-  await click(button('Approve and open a pull request'))
+  await click(button('Approve changes'))
   expect(callbacks.onAction.mock.calls).toEqual([
     [review, review.actions[1], { feedback: 'Fix the alignment.' }],
     [review, review.actions[0], {}],
@@ -197,7 +197,7 @@ it('keeps available rows in incomplete results and distinguishes loading and emp
 it('moves focus to the next row and then to the heading as focused rows resolve', async () => {
   await render([review, question])
   callbacks.onAction.mockImplementation(() => root.render(<InboxView snapshot={{ rows: [question] }} {...callbacks} />))
-  const approve = button('Approve and open a pull request')
+  const approve = button('Approve changes')
   approve.focus()
   await click(approve)
   expect(document.activeElement).toBe(host.querySelector('li'))
@@ -218,8 +218,8 @@ it('keeps settlement retry available after refresh removes the decided row', asy
   const retry = vi.fn().mockRejectedValueOnce(new Error('Still offline.')).mockResolvedValueOnce(undefined)
   callbacks.onAction.mockRejectedValue(new InboxFollowUpError('Task saved. Reminder still open.', retry))
   await render([review])
-  await click(button('Approve and open a pull request'))
-  expect(button('Approve and open a pull request').getAttribute('aria-disabled')).toBe('true')
+  await click(button('Approve changes'))
+  expect(button('Approve changes').getAttribute('aria-disabled')).toBe('true')
   await render([])
   expect(host.querySelector('[role=alert]').textContent).toBe('Task saved. Reminder still open.')
   await click(button('Retry follow-up'))

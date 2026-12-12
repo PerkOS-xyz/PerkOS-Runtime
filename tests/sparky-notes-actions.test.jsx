@@ -51,7 +51,7 @@ async function type(value) {
 
 it('approves a notice and removes it after success', async () => {
   await mount([task('one', { worktree: '/work' })])
-  await click(button('Approve and open a pull request'))
+  await click(button('Approve changes'))
   expect(window.perkos.tasks.approve).toHaveBeenCalledWith('one')
   expect(window.perkos.coordination.done).toHaveBeenCalledWith('p', 'notice-one')
   expect(container.querySelector('.sparky-note')).toBeNull()
@@ -131,7 +131,7 @@ it('puts decisions ahead of suggestions and keeps the original notice controls',
   expect([...container.querySelectorAll('h3')].map(node => node.textContent)).toEqual(['Needs your decision', 'Suggestions to accept'])
   expect([...container.querySelectorAll('.sparky-note-task')].map(node => node.textContent)).toEqual(['Task stopped', 'Task approval', 'Task suggestion'])
   expect(container.querySelector('.sparky-note-headline').textContent).toContain('Stopped after 3 reviewer rounds')
-  expect(button('Approve and open a pull request')).toBeTruthy()
+  expect(button('Approve changes')).toBeTruthy()
   expect(container.querySelector('summary').textContent).toBe('Sparky handled 1 lately')
   await click(button('Show reviewer note'))
   expect(container.querySelector('.sparky-note-detail').textContent).toBe('Check the labels.')
