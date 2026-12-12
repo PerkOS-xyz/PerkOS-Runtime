@@ -3,7 +3,7 @@ import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, REVIEW_CRITERION_CAPTURE
 import { COMMENT_ON_REVIEW } from './review-comments'
 import { SEND_BACK_REVIEW_ANCHOR } from './review-feedback'
 import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from './folder-delivery'
-import { APPROVE_FOLDER_DELIVERY } from './review'
+import { APPROVE_EXACT_REVIEW, APPROVE_FOLDER_DELIVERY } from './review'
 /**
  * The client half of the contract: `window.perkos` built from one generic
  * call and one event subscription, so the window's IPC and other devices'
@@ -243,6 +243,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       stop: id => call('tasks.stop', id),
       mergeDecision: (id, requestId, accept) => call('tasks.mergeDecision', id, requestId, accept),
       approveFolderDelivery: (id, revision) => call(APPROVE_FOLDER_DELIVERY, id, revision),
+      approveExactReview: (id, revision, supportRevision) => supportRevision === undefined
+        ? call(APPROVE_EXACT_REVIEW, id, revision) : call(APPROVE_EXACT_REVIEW, id, revision, supportRevision),
       approve: (id, supportRevision) => supportRevision === undefined ? call('tasks.approve', id) : call('tasks.approve', id, supportRevision),
       diff: id => call('tasks.diff', id),
       folderDeliveryFile: (id, run, path) => call(FOLDER_DELIVERY_FILE, id, run, path),

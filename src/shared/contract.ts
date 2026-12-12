@@ -2890,6 +2890,7 @@ export interface PerkosApi {
      */
     mergeDecision(id: string, requestId: string, accept: boolean): Promise<void>
     approveFolderDelivery(id: string, revision: string): Promise<Task>
+    approveExactReview(id: string, revision: string, supportRevision?: number): Promise<Task>
     approve(id: string, supportRevision?: number): Promise<Task>
     /** Read the task’s own working copy on its owner computer, including uncommitted files. */
     diff(id: string): Promise<TaskDiff>

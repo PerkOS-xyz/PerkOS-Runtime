@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 import { act, createElement } from 'react'
+import { webcrypto } from 'node:crypto'
 import { createRoot } from 'react-dom/client'
-import { reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
+import { APPROVE_EXACT_REVIEW, reviewApprovalRevision, reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import { BoardStore } from '../src/renderer/src/work/activity-store'
 // @ts-expect-error The Node test tsconfig has no JSX setting. Vitest loads the renderer component.
 import { TaskDialog } from '../src/renderer/src/work/Dialogs'
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ChatMessage, CoordinationMessage, ProjectPlan, Task } from '../src/shared/contract'
 import {
   createInboxActionHandler, InboxFollowUpError, messageDecisionRevision, planDecisionRevision,
@@ -28,7 +29,7 @@ function setup(atWindow = true) {
   const api = {
     nodes: { self: vi.fn(async () => ({ id: 'local' })), call: vi.fn() },
     tasks: {
-      list: vi.fn(async () => [task]), approve: vi.fn(), sendBackReview: vi.fn(), update: vi.fn(), mergeDecision: vi.fn(),
+      list: vi.fn(async () => [task]), approve: vi.fn(), approveExactReview: vi.fn(), sendBackReview: vi.fn(), update: vi.fn(), mergeDecision: vi.fn(),
     },
     projects: {
       list: vi.fn(async () => [{ id: 'p', merger: { nodeId: 'peer' } }]),
@@ -125,10 +126,13 @@ it.each([false, true])('asks what to do with waiting tasks before deleting (%s)'
 })
 
 describe('Inbox decisions', () => {
+  beforeEach(() => vi.stubGlobal('crypto', webcrypto))
+  afterEach(() => vi.unstubAllGlobals())
   it('dispatches approve, send back with trimmed feedback, and mark done', async () => {
     const { api, refresh, submit, setTasks } = setup()
     await submit(taskAction())
-    expect(api.tasks.approve).toHaveBeenCalledWith('t')
+    expect(api.tasks.approveExactReview).toHaveBeenCalledWith('t', await reviewApprovalRevision(task), undefined)
+    expect(api.tasks.approve).not.toHaveBeenCalled()
     const back = { ...taskAction(), choice: 'send-back' } as const
     await expect(submit(back, { feedback: '   ' })).rejects.toThrow('Enter feedback')
     expect(api.tasks.sendBackReview).not.toHaveBeenCalled()
@@ -143,11 +147,12 @@ describe('Inbox decisions', () => {
 
   it('uses the owner-aware handler for shared tasks and scoped peer calls for remote-only tasks', async () => {
     const { api, submit, setTasks } = setup()
-    const owned = { ...task, ownerNode: 'peer', worktree: '/worktree' }
+    const owned = { ...task, ownerNode: 'peer' }
     setTasks([owned])
     setTasks([owned], 'peer')
     await submit(taskAction(owned, 'peer'))
-    expect(api.tasks.approve).toHaveBeenCalledExactlyOnceWith('t')
+    expect(api.tasks.approveExactReview).toHaveBeenCalledExactlyOnceWith('t', await reviewApprovalRevision(owned), undefined)
+    expect(api.tasks.approve).not.toHaveBeenCalled()
     expect(api.nodes.call).not.toHaveBeenCalled()
     expect(api.tasks.list).not.toHaveBeenCalled()
     api.projects.list.mockResolvedValue([])
@@ -157,6 +162,22 @@ describe('Inbox decisions', () => {
     await submit({ ...taskAction(owned, 'peer'), choice: 'send-back' }, { feedback: 'Revise' })
     expect(api.nodes.call).toHaveBeenLastCalledWith('peer', SEND_BACK_REVIEW, ['t', 'Revise', reviewDeliveryRevision(owned)])
     expect(api.tasks.sendBackReview).not.toHaveBeenCalled()
+  })
+
+  it('asks to update an older owner without falling back to the task-only approval', async () => {
+    const { api, submit, setTasks } = setup()
+    const owned = { ...task, ownerNode: 'peer' }
+    setTasks([owned], 'peer')
+    api.projects.list.mockResolvedValue([])
+    api.nodes.call.mockImplementation(async (_node, method) => {
+      if (method === 'projects.list') return [{ id: 'p' }]
+      throw new Error(`Unknown call ${method}.`)
+    })
+    await expect(submit(taskAction(owned, 'peer'))).rejects.toThrow('Update Runtime on the computer that owns this review')
+    expect(api.nodes.call.mock.calls).toEqual([
+      ['peer', 'projects.list', []], ['peer', APPROVE_EXACT_REVIEW, ['t', await reviewApprovalRevision(owned)]],
+    ])
+    expect(api.tasks.approve).not.toHaveBeenCalled()
   })
 
   it('refreshes when a linked read is denied and does not try the decision through another route', async () => {
@@ -196,8 +217,18 @@ describe('Inbox decisions', () => {
     } as Task
     setTasks([saved])
     await expect(submit(taskAction(saved))).rejects.toThrow('Open Review')
+    expect(api.tasks.approveExactReview).not.toHaveBeenCalled()
     expect(api.tasks.approve).not.toHaveBeenCalled()
     expect(api.nodes.call).not.toHaveBeenCalled()
+  })
+
+  it('takes repository deliveries through Review without approving them from Inbox', async () => {
+    const { api, setTasks, submit } = setup()
+    const repository = { ...task, branch: 'delivery' }
+    setTasks([repository])
+    await expect(submit(taskAction(repository))).rejects.toThrow('Open Review')
+    expect(api.tasks.approveExactReview).not.toHaveBeenCalled()
+    expect(api.tasks.approve).not.toHaveBeenCalled()
   })
 
   it('approves a sensitive merge only for the current approved head and exact path', async () => {
@@ -297,14 +328,14 @@ describe('Inbox decisions', () => {
 
   it('refreshes after a lost task response and rejects retrying the old review', async () => {
     const { api, refresh, submit, setTasks } = setup()
-    api.tasks.approve.mockImplementationOnce(async () => {
+    api.tasks.approveExactReview.mockImplementationOnce(async () => {
       setTasks([{ ...task, status: 'Done' }])
       throw new Error('Connection closed')
     })
     await expect(submit(taskAction())).rejects.toThrow('Connection closed')
     expect(refresh).toHaveBeenCalledOnce()
     await expect(submit(taskAction())).rejects.toThrow('decision changed')
-    expect(api.tasks.approve).toHaveBeenCalledOnce()
+    expect(api.tasks.approveExactReview).toHaveBeenCalledOnce()
   })
 
   it('refreshes and retries only open matching reminders after an ambiguous settlement response', async () => {
@@ -321,7 +352,7 @@ describe('Inbox decisions', () => {
     expect.assert(error instanceof InboxFollowUpError)
     expect(refresh).toHaveBeenCalledOnce()
     await error.retry()
-    expect(api.tasks.approve).toHaveBeenCalledOnce()
+    expect(api.tasks.approveExactReview).toHaveBeenCalledOnce()
     expect(api.coordination.done.mock.calls).toEqual([['p', 'm'], ['p', 'last']])
     expect(refresh).toHaveBeenCalledTimes(2)
   })

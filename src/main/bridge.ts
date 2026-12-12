@@ -11,6 +11,7 @@ import { app, type BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell
 import { agentClients, agentInvitationPrompt, type AgentClient, type AgentPermission } from '../shared/agent-setup'
 import { LOCAL_INFERENCE_RESERVATION_CHANGED, type CoreEvent } from '../shared/contract'
 import { FOLDER_DELIVERY_FILE } from '../shared/folder-delivery'
+import { APPROVE_EXACT_REVIEW } from '../shared/review'
 import { REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF } from '../shared/review-criterion-evidence'
 import { createApi, NOT_FROM_A_DEVICE, REGISTERED_WINDOW_START, type Handler } from './api'
 import { nativeWindowVisible, type AppWindows } from './app-windows'
@@ -363,6 +364,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan',
     'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow', 'tasks.linkReviewCriterionEvidence', 'tasks.commentOnReview', REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK,
     'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer', 'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.selectCloudTransferTask', 'kernelExecution.openCloudArchiveApproval', 'kernelExecution.loadCloudTransferArchive', 'kernelExecution.cloudStagingApproval', 'kernelExecution.provisionCloudReservationKey', 'windows.visible'])
+  protectedWindowCalls.add(APPROVE_EXACT_REVIEW)
   protectedWindowCalls.add(REVIEW_CRITERION_DIFF)
   protectedWindowCalls.add('nodes.watchLoad')
   for (const [name, handler] of Object.entries(handlers)) {
@@ -370,7 +372,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       const ownsSender = () => windows === undefined
         ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
         : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)
-      const forwardsReview = name === 'nodes.call' && (args[1] === REVIEW_CRITERION_DIFF
+      const forwardsReview = name === 'nodes.call' && (args[1] === APPROVE_EXACT_REVIEW || args[1] === REVIEW_CRITERION_DIFF
         || args[1] === REVIEW_CRITERION_CAPTURE || args[1] === REVIEW_CRITERION_CHECK
         || (args[1] === FOLDER_DELIVERY_FILE && Array.isArray(args[2]) && field(args[2][2], 'deskHandoff') !== undefined))
       if (forwardsReview || name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || protectedWindowCalls.has(name)) {

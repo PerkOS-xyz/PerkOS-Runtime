@@ -1,3 +1,7 @@
+import { SUPPORT_TRIAGE_DESK_ID } from '../src/shared/support'
+import { buildApi } from '../src/shared/client'
+import { BoardStore } from '../src/renderer/src/work/activity-store'
+import { createInboxActionHandler, taskDecisionRevision } from '../src/renderer/src/inbox/inboxActions'
 import { COMMENT_ON_REVIEW, reviewCommentRevision } from '../src/shared/review-comments'
 import { legacyComputer } from './link-fixture'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -27,7 +31,7 @@ import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../src/sha
 import { linkGrants } from '../src/main/link-permission'
 import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, REVIEW_CRITERION_CAPTURE, reviewChecksRevision, type ReviewArtifact } from '../src/shared/review-criterion-evidence'
 import { criterionEvidenceRevision, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../src/shared/review-feedback'
-import { REVIEW_SEND_BACK_RECEIPT, reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
+import { REVIEW_SEND_BACK_RECEIPT, reviewApprovalRevision, reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { reviewSource, Work } from '../src/main/core/work'
@@ -1144,4 +1148,48 @@ it('journals the applied high effort beside the runtime-reported model', async (
     .toMatchObject({ model: 'reported-model', effort: 'high' })
   expect(ctx.projects.task(task.id)?.observedRuntime).toMatchObject({ model: 'reported-model', effort: 'high' })
   expect(ctx.bots.get(cook.id)?.observedRuntime).toMatchObject({ model: 'reported-model', effort: 'high' })
+})
+
+it.each([false, true])('guards the Inbox approval across an edit (Support: %s)', async support => {
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Review decisions' })
+  if (support) ctx.projects.setDesk(project.id, { id: SUPPORT_TRIAGE_DESK_ID, version: 1, name: 'Support Triage' }, [])
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Check the draft' })
+  const first = ctx.projects.record(task.id, { status: 'Review', result: 'First draft' })
+  const api = buildApi(<T>(method: string, ...args: unknown[]) => call(windowHost, method, ...args) as Promise<T>, () => () => {})
+  if (support) {
+    expect(first.supportDeliveries).toEqual([{ revision: 1, summary: 'First draft' }])
+    await expect(api.tasks.approveExactReview(task.id, await reviewApprovalRevision(first), 2)).rejects.toThrow('This delivery changed.')
+  }
+  const boards = new BoardStore(async () => ({ type: 'tasks', projectId: project.id, tasks: [first] }))
+  const submit = createInboxActionHandler({ api, boards, refresh: () => undefined, atWindow: () => true })
+  const decision = (shown: Task) => ({ id: 'approve', label: 'Approve', decision: {
+    kind: 'task' as const, choice: 'approve' as const, nodeId: ctx.nodes.self().id,
+    projectId: shown.projectId, taskId: shown.id, revision: taskDecisionRevision(shown),
+  } })
+  let pause!: () => void
+  let resume!: () => void
+  const entered = new Promise<void>(resolve => { pause = resolve })
+  const editing = new Promise<void>(resolve => { resume = resolve })
+  const finish = vi.spyOn(ctx.work, 'finishTaskEditing').mockImplementationOnce(() => {
+    pause()
+    return editing
+  })
+  try {
+    const pending = submit(undefined, decision(first), {})
+    await Promise.race([entered, pending.then(() => { throw new Error('Approval did not wait for editing.') })])
+    if (support) ctx.projects.record(task.id, { status: 'Backlog' })
+    const replacement = ctx.projects.record(task.id, { status: 'Review', result: 'Replacement draft' })
+    if (support) expect(replacement.supportDeliveries?.at(-1)).toEqual({ revision: 2, summary: 'Replacement draft' })
+    resume()
+    const returned = await pending.then(() => ({ approved: true }), error => ({ error: String(error) }))
+    expect({ ...returned, status: ctx.projects.task(task.id)?.status }).toEqual({
+      error: expect.stringMatching(/delivery changed|review changed/i), status: 'Review',
+    })
+    expect(ctx.projects.task(task.id)?.result).toBe(replacement.result)
+    expect((await steps(task)).filter(step => step.startsWith('task.approved'))).toHaveLength(0)
+    boards.handle({ type: 'tasks', projectId: project.id, tasks: [replacement] })
+    await expect(submit(undefined, decision(replacement), {})).resolves.toBeUndefined()
+    expect(ctx.projects.task(task.id)).toMatchObject({ status: 'Done', result: replacement.result })
+    expect((await steps(task)).filter(step => step.startsWith('task.approved'))).toEqual(['task.approved person:window'])
+  } finally { resume(); finish.mockRestore() }
 })

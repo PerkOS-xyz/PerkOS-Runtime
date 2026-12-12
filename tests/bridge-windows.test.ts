@@ -515,6 +515,18 @@ it('reads chat sources only from a registered desktop main frame', async () => {
   expect(knowledgeEvidence).toHaveBeenCalledExactlyOnceWith(...args)
 })
 
+it('limits exact Review approval to registered desktop main frames', async () => {
+  const { second } = setup(true)
+  const approve = handlers.get('perkos:tasks.approveExactReview')!
+  const forward = handlers.get('perkos:nodes.call')!
+  const args = ['task', 'not-a-revision']
+  for (const event of [makeWindow().event, { ...second.event, senderFrame: {} }]) {
+    await expect(approve(event, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(forward(event, 'linked', 'tasks.approveExactReview', args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  }
+  await expect(approve(second.event, ...args)).rejects.toThrow('This delivery changed.')
+})
+
 it('limits Review comments through IPC to registered desktop main frames', async () => {
   const { second } = setup(true)
   const comment = handlers.get('perkos:tasks.commentOnReview')!

@@ -1,7 +1,7 @@
 import { NO_ACCESS_REVIEWER } from './setup'
 import { identityLabel } from './model'
 import { BLOCKED_PROOF_NOTICE, CHECKS_OUTSIDE_TEST, commitSecretDetails, isReviewAfterMain, mergeAgainTries, MERGE_CARD_CONFLICT, noticeLine, personApprovalLine, PERSON_STOPPED, REVIEW_AGAIN, reviewExit } from './review-exits'
-import type { Bot, Org, Project, ReviewRecord, Task, TaskNote, TaskReview } from './contract'
+import { LINK_ACTIONS, type Bot, type Org, type Project, type ReviewRecord, type Task, type TaskNote, type TaskReview } from './contract'
 import { missingCaptureSummary } from './proof'
 
 export const SEND_BACK_REVIEW = 'tasks.sendBackReview'
@@ -15,6 +15,30 @@ export interface ReviewNoteReceipt {
 export type ReviewSendBackReceipt = ReviewNoteReceipt
 
 export const APPROVE_FOLDER_DELIVERY = 'tasks.approveFolderDelivery'
+export const APPROVE_EXACT_REVIEW = 'tasks.approveExactReview'
+export const REVIEW_APPROVAL_CHANGED = 'This delivery changed. Open the current review before approving.'
+
+export function reviewApprovalError(error: unknown): unknown {
+  if (error instanceof Error && (error.message === `Unknown call ${APPROVE_EXACT_REVIEW}.`
+    || error.message === `This computer is not allowed to ${LINK_ACTIONS[5]} here.`)) {
+    return new Error('Update Runtime on the computer that owns this review, then open the current delivery before approving.')
+  }
+  return error
+}
+
+/** The fields the desktop and the owner can both use to identify the delivery. */
+export function reviewApprovalRevisionData(task: Task): string {
+  return JSON.stringify([
+    task.projectId, task.ownerCounter ?? 0, task.attempt?.attemptId, task.result, task.dispatchState,
+    task.branch, task.pushRepo, task.pr, task.reviewApproval?.reviewId, reviewDeliveryRevision(task),
+  ])
+}
+
+export async function reviewApprovalRevision(task: Task): Promise<string> {
+  if (!globalThis.crypto?.subtle) throw new Error('Open this review in PerkOS Runtime to approve the delivery.')
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(reviewApprovalRevisionData(task)))
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+}
 
 export function savedFolderDelivery(task: Task | undefined): import('./folder-delivery').FolderDelivery | undefined {
   const latest = task?.folderDeliveries?.at(-1)
