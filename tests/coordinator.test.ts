@@ -418,7 +418,7 @@ it('checks device permission and refuses a linked update when work starts during
   const run = vi.fn(async (_cwd: string, _command: string, args: string[]) => {
     if (args[0] === 'fetch' && workStartsDuringFetch) busy = true
     if (args[0] === 'branch') return 'main'
-    if (args[0] === 'ls-remote') return 'ref: refs/heads/main\tHEAD'
+    if (args[0] === 'ls-remote') return `ref: refs/heads/main\tHEAD\n${target}\tHEAD`
     if (args[0] === 'rev-parse') return args[1] === 'HEAD' ? head : args[1] === '--is-shallow-repository' ? 'true' : target
     return ''
   })
