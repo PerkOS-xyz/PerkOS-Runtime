@@ -1,7 +1,7 @@
 const { execFileSync } = require('node:child_process')
 const { createHash } = require('node:crypto')
 const { readFileSync, readdirSync } = require('node:fs')
-const { cpus, release } = require('node:os')
+const { cpus, freemem, release, totalmem } = require('node:os')
 const { join } = require('node:path')
 const { setTimeout: delay } = require('node:timers/promises')
 const { startMacosGpuSampling } = require('./shot-macos-gpu.cjs')
@@ -48,7 +48,46 @@ function hostCpu() {
   const cores = cpus()
   const idle = cores.reduce((sum, cpu) => sum + cpu.times.idle, 0)
   const total = cores.reduce((sum, cpu) => sum + Object.values(cpu.times).reduce((all, value) => all + value, 0), 0)
-  return { cores: cores.length, idle, total }
+  return { cores: cores.length, idle, total, freeMemoryKiB: Math.trunc(freemem() / 1024) }
+}
+
+function hostBusyPercent(before, after) {
+  const total = after.total - before.total
+  const idle = after.idle - before.idle
+  return before.cores > 0 && before.cores === after.cores && total > 0 && idle >= 0 && idle <= total
+    ? 100 * (total - idle) / total : null
+}
+
+const round = value => value === null ? null : Number(value.toFixed(3))
+
+async function sampleBeforeLaunch({ seconds, contention, sampleMacosGpu }) {
+  const beganAt = new Date().toISOString()
+  const durationMs = seconds * 1000
+  const before = hostCpu()
+  const start = performance.now()
+  const finishGpu = sampleMacosGpu ? startMacosGpuSampling(durationMs) : undefined
+  await delay(durationMs)
+  const elapsedMs = performance.now() - start
+  const gpuHardware = finishGpu?.()
+  const after = hostCpu()
+  const busy = hostBusyPercent(before, after)
+  const invalid = []
+  if (contention) invalid.push(contention)
+  if (busy === null) invalid.push('Host CPU could not be checked for contention.')
+  else if (busy >= hostOtherCpuLimit) invalid.push('Host CPU reached the contention limit before launch.')
+  return {
+    beganAt, elapsedMs: round(elapsedMs), cpuComparable: invalid.length === 0, invalid,
+    hostBusyCpuPercent: round(busy), hostTotalMemoryKiB: Math.trunc(totalmem() / 1024),
+    hostFreeMemoryKiB: { start: before.freeMemoryKiB, end: after.freeMemoryKiB },
+    gpuHardwareUtilizationPercent: round(gpuHardware?.percent ?? null),
+    ...(gpuHardware && { gpuHardwareReadingCount: gpuHardware.count }),
+  }
+}
+
+function workingSetKiB(metrics, includes) {
+  const values = metrics.filter(includes).map(metric => metric.memory?.workingSetSize)
+  return values.length > 0 && values.every(value => Number.isFinite(value) && value > 0)
+    ? values.reduce((sum, value) => sum + value, 0) : null
 }
 
 function cpuPercent(before, after, elapsedMs, includes) {
@@ -75,12 +114,8 @@ function summarizeSample({ expected, activity, begin, end, nativeChanges, elapse
   const appCpu = cpuPercent(begin.metrics, end.metrics, elapsedMs, () => true)
   const rendererCpu = cpuPercent(begin.metrics, end.metrics, elapsedMs, metric => metric.pid === begin.rendererPid)
   const gpuProcessCpu = cpuPercent(begin.metrics, end.metrics, elapsedMs, metric => metric.type === 'GPU')
-  const hostTotal = end.host.total - begin.host.total
-  const hostIdle = end.host.idle - begin.host.idle
-  const cores = begin.host.cores
-  const hostBusy = cores > 0 && cores === end.host.cores && hostTotal > 0 && hostIdle >= 0 && hostIdle <= hostTotal
-    ? 100 * (hostTotal - hostIdle) / hostTotal : null
-  const hostOther = hostBusy === null || appCpu === null ? null : Math.max(0, hostBusy - appCpu / cores)
+  const hostBusy = hostBusyPercent(begin.host, end.host)
+  const hostOther = hostBusy === null || appCpu === null ? null : Math.max(0, hostBusy - appCpu / begin.host.cores)
   const frameDelta = end.visibility.frames - begin.visibility.frames
   const expectedDocumentVisibility = expected === 'visible' ? 'visible' : 'hidden'
   const documentVisibilityMatchedState = begin.visibility.visibility === expectedDocumentVisibility && end.visibility.visibility === expectedDocumentVisibility
@@ -96,12 +131,19 @@ function summarizeSample({ expected, activity, begin, end, nativeChanges, elapse
   }
   if (begin.rendererPid !== end.rendererPid || rendererCpu === null) invalid.push('Renderer CPU is unavailable for this interval.')
   if (expected === 'visible' && activity === 'synthetic' && frameDelta <= 0) invalid.push('The visible synthetic animation produced no frames.')
-  const round = value => value === null ? null : Number(value.toFixed(3))
+  const memory = includes => ({
+    start: workingSetKiB(begin.metrics, includes),
+    end: workingSetKiB(end.metrics, includes),
+  })
+  const rendererMemoryKiB = { start: workingSetKiB(begin.metrics, metric => metric.pid === begin.rendererPid),
+    end: workingSetKiB(end.metrics, metric => metric.pid === end.rendererPid) }
   return {
     state: expected, activity, cpuComparable: invalid.length === 0, invalid, elapsedMs: round(elapsedMs),
     start: begin.visibility, end: end.visibility, documentVisibilityMatchedState, nativeChanges, syntheticFrames: frameDelta,
     appCpuPercentOfOneCore: round(appCpu), rendererCpuPercentOfOneCore: round(rendererCpu),
     gpuProcessCpuPercentOfOneCore: round(gpuProcessCpu), hostBusyCpuPercent: round(hostBusy), otherHostCpuPercent: round(hostOther),
+    memoryKiB: { application: memory(() => true), renderer: rendererMemoryKiB, gpuProcess: memory(metric => metric.type === 'GPU'),
+      hostFree: { start: begin.host.freeMemoryKiB ?? null, end: end.host.freeMemoryKiB ?? null } },
     gpuHardwareUtilizationPercent: round(gpuHardware?.percent ?? null),
     ...(gpuHardware && { gpuHardwareReadingCount: gpuHardware.count }),
   }
@@ -139,7 +181,7 @@ function installStimulus() {
   }
 }
 
-async function compareWindowLoad({ window, app, seconds, contention, sampleMacosGpu, fixture }) {
+async function compareWindowLoad({ window, app, seconds, contention, sampleMacosGpu, beforeLaunch, fixture }) {
   const build = identifyBuild()
   const measuredAt = new Date().toISOString()
   const contents = window.webContents
@@ -201,7 +243,7 @@ async function compareWindowLoad({ window, app, seconds, contention, sampleMacos
   })
   return {
     measuredAt, build, fixture, requestedSecondsPerSample: seconds, settleMs, hostOtherCpuLimit,
-    backgroundDifferences,
+    beforeLaunch: beforeLaunch ?? null, backgroundDifferences,
     gpuHardwareMetric: samples.some(sample => sample.gpuHardwareUtilizationPercent !== null)
       ? 'macos-system-ioaccelerator-device-utilization' : 'unavailable',
     cpuComparable: samples.every(sample => sample.cpuComparable),
@@ -209,4 +251,4 @@ async function compareWindowLoad({ window, app, seconds, contention, sampleMacos
   }
 }
 
-module.exports = { compareWindowLoad, summarizeSample }
+module.exports = { compareWindowLoad, sampleBeforeLaunch, summarizeSample }

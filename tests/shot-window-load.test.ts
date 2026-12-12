@@ -6,14 +6,17 @@ import { runShot } from './shot-fixture'
 
 const require = createRequire(import.meta.url)
 const { summarizeSample } = require('../scripts/shot-window-load.cjs')
-const metric = (pid: number, type: string, seconds: number) => ({ pid, type, cpu: { cumulativeCPUUsage: seconds } })
+const metric = (pid: number, type: string, seconds: number, workingSetSize?: number) => ({
+  pid, type, cpu: { cumulativeCPUUsage: seconds }, ...(workingSetSize === undefined ? {} : { memory: { workingSetSize } }),
+})
 const visible = { visible: true, minimized: false, nativeFocused: true, focused: true, visibility: 'visible', changes: 0, frames: 0 }
 const hidden = { ...visible, visible: false, nativeFocused: false, focused: false, visibility: 'hidden' }
 const minimized = { ...hidden, visible: true, minimized: true }
 const snapshot = (visibility = visible, end = false) => ({
   visibility, rendererPid: 2,
-  metrics: [metric(1, 'Browser', end ? 7 : 6), metric(2, 'Tab', end ? 14.5 : 6), metric(3, 'GPU', end ? 1.5 : 1)],
-  host: { cores: 10, total: end ? 100_000 : 0, idle: end ? 87_000 : 0 },
+  metrics: [metric(1, 'Browser', end ? 7 : 6, 10_000), metric(2, 'Tab', end ? 14.5 : 6, end ? 14_000 : 13_000),
+    metric(3, 'GPU', end ? 1.5 : 1, 3000)],
+  host: { cores: 10, total: end ? 100_000 : 0, idle: end ? 87_000 : 0, freeMemoryKiB: end ? 99_000 : 100_000 },
 })
 
 describe('window load samples', () => {
@@ -23,6 +26,8 @@ describe('window load samples', () => {
     expect(result).toMatchObject({
       cpuComparable: true, syntheticFrames: 600, appCpuPercentOfOneCore: 100, rendererCpuPercentOfOneCore: 85,
       gpuProcessCpuPercentOfOneCore: 5, gpuHardwareUtilizationPercent: null, hostBusyCpuPercent: 13, otherHostCpuPercent: 3,
+      memoryKiB: { application: { start: 26_000, end: 27_000 }, renderer: { start: 13_000, end: 14_000 },
+        gpuProcess: { start: 3000, end: 3000 }, hostFree: { start: 100_000, end: 99_000 } },
     })
   })
 
@@ -86,6 +91,7 @@ describe('window load samples', () => {
     const result = summarizeSample({ expected: 'visible', activity: 'idle', begin, end, nativeChanges: [], elapsedMs: 10_000 })
     expect(result).toMatchObject({
       cpuComparable: false, rendererCpuPercentOfOneCore: null, gpuProcessCpuPercentOfOneCore: null, gpuHardwareUtilizationPercent: null,
+      memoryKiB: { application: { start: 23_000, end: null }, renderer: { start: 13_000, end: null }, gpuProcess: { start: null, end: null } },
     })
   })
 
@@ -100,8 +106,9 @@ describe('window load samples', () => {
   })
 
   it('passes the GPU flag from the window comparison command to the benchmark', async () => {
-    const shot = await runShot({ view: 'home', comparison: { comparable: true, sampleMacosGpu: true } })
-    expect(shot.comparisons).toEqual([[expect.objectContaining({ sampleMacosGpu: true, seconds: 10 })]])
+    const beforeLaunch = { cpuComparable: false, hostBusyCpuPercent: 14.5 }
+    const shot = await runShot({ view: 'home', comparison: { comparable: true, sampleMacosGpu: true, beforeLaunch } })
+    expect(shot.comparisons).toEqual([[expect.objectContaining({ sampleMacosGpu: true, seconds: 10, beforeLaunch })]])
     expect(shot.exits).toEqual([0])
   })
 
@@ -118,11 +125,14 @@ describe('window load samples', () => {
     const modules: Record<string, unknown> = {
       'node:child_process': { execFileSync: () => '' },
       'node:fs': { readdirSync: () => [] },
-      'node:os': { cpus: () => [{ times: { user: now / 100, idle: now } }], release: () => 'synthetic' },
+      'node:os': { cpus: () => [{ times: { user: now / 100, idle: now } }], freemem: () => 16 * 1024 ** 2, totalmem: () => 32 * 1024 ** 2, release: () => 'synthetic' },
       'node:timers/promises': { setTimeout: async (ms: number) => { now += ms } },
       './shot-macos-gpu.cjs': { startMacosGpuSampling },
     }
-    const module = { exports: { compareWindowLoad: async (_options: unknown): Promise<unknown> => undefined } }
+    const module = { exports: {
+      compareWindowLoad: async (_options: unknown): Promise<unknown> => undefined,
+      sampleBeforeLaunch: async (_options: unknown): Promise<unknown> => undefined,
+    } }
     runInNewContext(await readFile(new URL('../scripts/shot-window-load.cjs', import.meta.url), 'utf8'), {
       module, require: (name: string) => modules[name] ?? require(name),
       process: { platform: 'darwin', versions: {} }, performance: { now: () => now },
@@ -157,6 +167,12 @@ describe('window load samples', () => {
       samples: Array(6).fill(expect.objectContaining({ gpuHardwareUtilizationPercent: 37.5, gpuHardwareReadingCount: 2,
         gpuProcessCpuPercentOfOneCore: 0.5 })),
     })
+    const baseline = await module.exports.sampleBeforeLaunch({ seconds: 10, sampleMacosGpu: true })
+    expect(baseline).toMatchObject({ cpuComparable: true, elapsedMs: 10_000, hostBusyCpuPercent: 0.99,
+      hostTotalMemoryKiB: 32_768, hostFreeMemoryKiB: { start: 16_384, end: 16_384 },
+      gpuHardwareUtilizationPercent: 37.5, gpuHardwareReadingCount: 2,
+    })
+    expect(await module.exports.compareWindowLoad({ ...options, beforeLaunch: baseline })).toMatchObject({ beforeLaunch: baseline })
   })
 
   it('requires the launcher’s temporary profile before opening a comparison window', async () => {

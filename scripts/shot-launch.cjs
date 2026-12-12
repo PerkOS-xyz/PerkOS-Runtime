@@ -9,7 +9,7 @@ function fail(reason) {
   process.exitCode = 1
 }
 
-function main(args) {
+async function main(args) {
   if (!args.length || (args.length === 1 && args[0] === '--list')) {
     const views = discoverViews()
     if (args.length) console.log([...views.keys()].join('\n'))
@@ -28,9 +28,22 @@ function main(args) {
       : 'Renderer build is unreadable: ' + error.message)
   }
 
-  const data = mkdtempSync(join(tmpdir(), 'perkos-shot-'))
-  const env = { ...process.env, PERKOS_SHOT_DATA: data }
+  const option = name => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1] }
+  const env = { ...process.env }
   delete env.ELECTRON_RUN_AS_NODE
+  delete env.PERKOS_SHOT_BEFORE_LAUNCH
+  const seconds = Number(option('--measure-window'))
+  const output = option('--out')
+  if (Number.isFinite(seconds) && seconds >= 1 && seconds <= 120 && output && !output.startsWith('--')
+    && /^\d+x\d+$/.test(option('--size') ?? '') && discoverViews().has(option('--view'))
+    && !args.includes('--offscreen') && !args.includes('--measure-cpu')) {
+    const { sampleBeforeLaunch } = require('./shot-window-load.cjs')
+    env.PERKOS_SHOT_BEFORE_LAUNCH = JSON.stringify(await sampleBeforeLaunch({
+      seconds, contention: option('--contended'), sampleMacosGpu: args.includes('--sample-macos-gpu'),
+    }))
+  }
+  const data = mkdtempSync(join(tmpdir(), 'perkos-shot-'))
+  env.PERKOS_SHOT_DATA = data
   const cleanup = () => {
     // On Windows, Chromium releases profile locks only after the child exits.
     try { rmSync(data, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }) }
@@ -64,5 +77,4 @@ function main(args) {
   }
 }
 
-try { main(process.argv.slice(2)) }
-catch (error) { fail(error.message) }
+main(process.argv.slice(2)).catch(error => fail(error.message))

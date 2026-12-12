@@ -14,6 +14,7 @@ async function launchShot(args: string[], buildError?: Error) {
   const child = Object.assign(new EventEmitter(), { stderr: new EventEmitter() })
   const spawn = vi.fn(() => child)
   const rmSync = vi.fn()
+  const sampleBeforeLaunch = vi.fn(async () => ({ hostBusyCpuPercent: 6, cpuComparable: true }))
   const stderr = { write: vi.fn() }
   const process = { argv: ['node', 'shot-launch.cjs', ...args], env: {}, platform: 'darwin', stderr, exitCode: 0 }
   const console = { log: vi.fn(), error: vi.fn() }
@@ -26,15 +27,16 @@ async function launchShot(args: string[], buildError?: Error) {
       rmSync,
     },
     './shot-views.cjs': registry,
+    './shot-window-load.cjs': { sampleBeforeLaunch },
     electron: '/electron',
   }
-  runInNewContext(await readFile(new URL('../scripts/shot-launch.cjs', import.meta.url), 'utf8'), {
+  await runInNewContext(await readFile(new URL('../scripts/shot-launch.cjs', import.meta.url), 'utf8'), {
     require: (name: keyof typeof modules) => modules[name] ?? require(name),
     __dirname: '/scripts',
     process,
     console,
   })
-  return { child, spawn, rmSync, process, console, stderr }
+  return { child, spawn, rmSync, sampleBeforeLaunch, process, console, stderr }
 }
 
 it('lists every registered view without starting Electron or requiring a build', async () => {
@@ -67,6 +69,17 @@ it('reports an Electron abort once and removes the temporary profile', async () 
   expect(shot.console.error.mock.calls).toEqual([['Capture tool: Electron terminated by SIGABRT. Run the capture in an unrestricted desktop session.']])
   expect(shot.stderr.write).not.toHaveBeenCalled()
   expect(shot.rmSync).toHaveBeenCalledWith('/tmp/perkos-shot-fixture', expect.any(Object))
+})
+
+it('samples the host before the window comparison launches Electron', async () => {
+  const args = ['--size', '1280x800', '--view', 'board', '--out', 'fixture.json',
+    '--measure-window', '10', '--sample-macos-gpu', '--contended', 'another workload']
+  const shot = await launchShot(args)
+  expect(shot.sampleBeforeLaunch).toHaveBeenCalledExactlyOnceWith({ seconds: 10, contention: 'another workload', sampleMacosGpu: true })
+  expect(shot.sampleBeforeLaunch.mock.invocationCallOrder[0]).toBeLessThan(shot.spawn.mock.invocationCallOrder[0]!)
+  expect(shot.spawn).toHaveBeenCalledWith('/electron', [join('/scripts', 'shot.cjs'), ...args], expect.objectContaining({
+    env: expect.objectContaining({ PERKOS_SHOT_BEFORE_LAUNCH: '{"hostBusyCpuPercent":6,"cpuComparable":true}' }),
+  }))
 })
 
 it('preserves capture diagnostics when Electron exits normally', async () => {

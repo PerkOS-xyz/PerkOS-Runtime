@@ -145,7 +145,8 @@ if (!size || (comparing ? measuring || offscreen || !output || output.startsWith
       if (rendererErrors.length) throw new Error(`Renderer errors: ${rendererErrors.join('\n')}`)
       if (comparing) {
         const { compareWindowLoad } = require('./shot-window-load.cjs')
-        const report = await compareWindowLoad({ window, app, seconds, contention, sampleMacosGpu,
+        const beforeLaunch = JSON.parse(process.env.PERKOS_SHOT_BEFORE_LAUNCH ?? 'null')
+        const report = await compareWindowLoad({ window, app, seconds, contention, sampleMacosGpu, beforeLaunch,
           fixture: { view, width: Number(size[1]), height: Number(size[2]), query } })
         if (rendererErrors.length) throw new Error(pageError())
         await writeArtifact(out, JSON.stringify(report, null, 2) + '\n')
