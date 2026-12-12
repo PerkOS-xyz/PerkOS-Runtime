@@ -279,10 +279,10 @@ export class Engine extends Service {
   }
 
   /** Accept steering only while this conversation has a running driver. */
-  async steer(chatId: string, text: string): Promise<boolean> {
+  async steer(chatId: string, text: string, stillCurrent?: () => boolean): Promise<boolean> {
     const kernel = await this.kernel
     const current = this.live.get(chatId)
-    if (kernel === undefined || current === undefined || current.agent.status !== 'running') return false
+    if (kernel === undefined || current === undefined || current.agent.status !== 'running' || stillCurrent?.() === false) return false
     kernel.steer(current.agent, text)
     return true
   }

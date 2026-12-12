@@ -1,3 +1,4 @@
+import { EXACT_TASK_NOTE } from '../shared/task-note'
 import { SEND_BACK_REVIEW_ANCHOR } from '../shared/review-feedback'
 import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../shared/folder-delivery'
 import type { Context } from '@deepseek-ai/cordis'
@@ -20,7 +21,7 @@ const [see, assign, talk, approve, agents, settings] = LINK_ACTIONS
 const groups: ReadonlyArray<readonly [LinkAction, string]> = [
   [assign, `tasks.create tasks.createOnce tasks.update tasks.remove tasks.start tasks.stop tasks.resolve tasks.moveWaitingBuild
     coordination.done coordination.act router.handover plans.draft plans.update plans.discard`],
-  [talk, `tasks.note chats.send chats.stop chats.clear projects.chat.send projects.chat.stop projects.chat.clear
+  [talk, `tasks.note ${EXACT_TASK_NOTE} chats.send chats.stop chats.clear projects.chat.send projects.chat.stop projects.chat.clear
     projects.sparky.send projects.sparky.stop projects.sparky.clear home.send nodes.send nodes.cancel`],
   [approve, `tasks.reviewAgain tasks.sendBack ${SEND_BACK_REVIEW} ${SEND_BACK_REVIEW_ANCHOR} ${REVIEW_SEND_BACK_RECEIPT} projects.setMergeAfterApproval projects.setMerger`],
   [agents, 'bots.create bots.update bots.remove bots.copy bots.checkAccess'],
@@ -491,7 +492,7 @@ function filterLocalResult(ctx: Context, method: string, result: unknown): unkno
 }
 
 const TASK_CALLS = new Set([
-  'tasks.remove', 'tasks.start', 'tasks.stop', 'tasks.note', 'tasks.moveWaitingBuild', 'tasks.resolve',
+  'tasks.remove', 'tasks.start', 'tasks.stop', 'tasks.note', EXACT_TASK_NOTE, 'tasks.moveWaitingBuild', 'tasks.resolve',
   'tasks.reviewAgain', 'tasks.sendBack', SEND_BACK_REVIEW, SEND_BACK_REVIEW_ANCHOR, REVIEW_SEND_BACK_RECEIPT, 'tasks.approve', APPROVE_FOLDER_DELIVERY, LINK_FOLDER_CRITERION_EVIDENCE, LINK_REVIEW_CRITERION_EVIDENCE, COMMENT_ON_REVIEW, 'tasks.mergeDecision', 'tasks.windowMergeDecision',
   'tasks.writeFile', 'tasks.finishEditing', 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'tasks.diff', 'tasks.reviewEvidence', REVIEW_CHECKS,
   'proof.image', TASK_RUN_EVIDENCE, 'router.handover', FINISH_LINKED_REPLACEMENT,

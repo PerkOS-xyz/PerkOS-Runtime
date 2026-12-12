@@ -2908,6 +2908,7 @@ export interface PerkosApi {
     runFreshChecks(id: string): Promise<void>
     /** Return the work with a note; the agent does it again. */
     note(id: string, note: string, restart?: boolean): Promise<void>
+    noteExact(id: string, note: string, revision: string, requestId: string): Promise<import('./task-note').TaskNoteReceipt>
     deskHandoffs(projectId: string, taskId: string): Promise<import('./desk-handoff').DeskHandoffView | undefined>
     offerDeskHandoff(projectId: string, taskId: string, draft: import('./desk-handoff').DeskHandoffDraft): Promise<import('./desk-handoff').DeskHandoff>
     decideDeskHandoff(projectId: string, taskId: string, requestId: string, decision: import('./desk-handoff').DeskHandoffDecision): Promise<import('./desk-handoff').DeskHandoff>

@@ -1,3 +1,4 @@
+import { EXACT_TASK_NOTE } from './task-note'
 import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF } from './review-criterion-evidence'
 import { COMMENT_ON_REVIEW } from './review-comments'
 import { SEND_BACK_REVIEW_ANCHOR } from './review-feedback'
@@ -257,6 +258,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       finishEditing: id => call('tasks.finishEditing', id),
       runFreshChecks: id => call('tasks.runFreshChecks', id),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
+      noteExact: (id, note, revision, requestId) => call(EXACT_TASK_NOTE, id, note, revision, requestId),
       deskHandoffs: (projectId, taskId) => call('tasks.deskHandoffs', projectId, taskId),
       offerDeskHandoff: (projectId, taskId, draft) => call('tasks.offerDeskHandoff', projectId, taskId, draft),
       decideDeskHandoff: (projectId, taskId, requestId, decision) => call('tasks.decideDeskHandoff', projectId, taskId, requestId, decision),
