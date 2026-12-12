@@ -3,9 +3,12 @@ import { watchVisiblePolling } from '../visible-polling'
 import type { KernelCloudBoardView, KernelCloudReviewAccess, KernelCloudReviewPlan, KernelCloudReviewSelection } from '../../../shared/kernel-execution'
 
 const refreshMs = 5000
+// A delayed refresh has one interval to finish before the previous permission expires.
+const reviewAccessMs = 2 * refreshMs
 
 function CloudReviewPlan({ projectId, taskId }: { projectId: string; taskId: string }) {
   const sequence = useRef(0)
+  const checkPending = useRef(false)
   const [plan, setPlan] = useState<KernelCloudReviewPlan>()
   const [shown, setShown] = useState(false)
   const [status, setStatus] = useState<'loading' | 'unavailable' | 'needs-update'>()
@@ -27,26 +30,53 @@ function CloudReviewPlan({ projectId, taskId }: { projectId: string; taskId: str
     const request = sequence.current
     let visible = false
     let active = false
-    let checking = false
     let stopped = false
     let focusVersion = 0
     let timer: number | undefined
+    let expiryTimer: number | undefined
+    let visibleUntil: number | undefined
+    const hide = () => {
+      visibleUntil = undefined
+      window.clearTimeout(expiryTimer)
+      setShown(false)
+    }
+    const withdraw = (status: 'needs-update' | 'unavailable') => {
+      if (stopped || sequence.current !== request) return
+      sequence.current++
+      window.clearTimeout(timer)
+      hide()
+      setPlan(undefined)
+      setStatus(status)
+    }
     const check = async () => {
-      if (!active || checking) return
-      checking = true
+      if (!active || stopped || sequence.current !== request) return
+      window.clearTimeout(timer)
+      if (checkPending.current) {
+        timer = window.setTimeout(() => { void check() }, refreshMs)
+        return
+      }
+      checkPending.current = true
       const focus = focusVersion
+      const started = performance.now()
       let result: KernelCloudReviewAccess | undefined
       try { result = await window.perkos.kernelExecution.checkCloudReviewPlan?.(projectId, taskId, { generation, revision }) }
       catch { /* The permission could not be verified. */ }
-      checking = false
+      finally { checkPending.current = false }
       if (stopped || !active || sequence.current !== request) return
       if (focus !== focusVersion) { void check(); return }
-      if (result !== 'allowed') {
-        setShown(false)
-        setPlan(undefined)
-        setStatus(result === 'needs-update' ? 'needs-update' : 'unavailable')
+      const now = performance.now()
+      const allowedUntil = started + reviewAccessMs
+      if ((visibleUntil !== undefined && now >= visibleUntil) || now >= allowedUntil) {
+        withdraw('unavailable')
         return
       }
+      if (result !== 'allowed') {
+        withdraw(result === 'needs-update' ? 'needs-update' : 'unavailable')
+        return
+      }
+      visibleUntil = allowedUntil
+      window.clearTimeout(expiryTimer)
+      expiryTimer = window.setTimeout(() => withdraw('unavailable'), allowedUntil - now)
       setShown(true)
       timer = window.setTimeout(() => { void check() }, refreshMs)
     }
@@ -58,7 +88,7 @@ function CloudReviewPlan({ projectId, taskId }: { projectId: string; taskId: str
       focusVersion++
       window.clearTimeout(timer)
       if (active) void check()
-      else setShown(false)
+      else hide()
     }
     const stopVisibility = watchVisiblePolling(() => {
       visible = true
@@ -70,6 +100,7 @@ function CloudReviewPlan({ projectId, taskId }: { projectId: string; taskId: str
     return () => {
       stopped = true
       window.clearTimeout(timer)
+      window.clearTimeout(expiryTimer)
       stopVisibility()
       window.removeEventListener('focus', update)
       window.removeEventListener('blur', update)
