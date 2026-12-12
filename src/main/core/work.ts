@@ -8,7 +8,9 @@ import { folderDeliveryApprovalRevision } from '../../shared/review'
 import { borrowedWorktreeTask } from './git'
 import { FOLDER_DELIVERY_HISTORY } from '../../shared/folder-delivery'
 import { setTimeout as delay } from 'node:timers/promises'
-import { BY_ITSELF } from '../../shared/initiator'
+import { AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
+import { readReviewCheckReceipt, REVIEW_CRITERION_CHECK } from '../../shared/review-criterion-evidence'
+import { isDeepStrictEqual } from 'node:util'
 import { sensitiveMergeApproval, DEFAULT_CHECK_MINUTES, MAX_CHECK_MINUTES, legacyPersonSendBack, taskReviewNotes } from '../../shared/review'
 import { buildSuiteMinutes, checkBudget, checkLoad, findCheckComputer, MAX_PROOF_PATCH_BYTES, peerMayCheck, recentSuiteTimes, typicalCheckTime, untilStopped, type MergeCheckComputer, type MergeCheckInput, type PeerCheckResult } from './merge-check-computer'
 import { MERGE_TRAIN_MAX, type MergeTrainCandidate, type MergeTrainCheck } from './merge-group'
@@ -201,7 +203,7 @@ function startedByPerson(task: Task): boolean {
   return /^(?:computer:[^/]+\/)?person:/.test(task.startedBy ?? '')
 }
 
-type StartInitiator = Initiator & { projectOnlyKnowledge?: true }
+type StartInitiator = Initiator & { projectOnlyKnowledge?: true; linkedDeskReview?: true }
 
 function buildKnowledgeChange(task: Task, by?: StartInitiator, resumed = false): Pick<WorkRecord, 'projectOnlyKnowledge'> {
   const projectOnly = by?.projectOnlyKnowledge === true
@@ -300,6 +302,7 @@ type RunWorkspace = ReturnType<typeof buildWorkspace> & {
   privacyNotice?: string
   browserEvidence?: BrowserEvidence
   media?: ReturnType<typeof projectMedia>
+  linkedDeskReview?: (signal: AbortSignal) => Promise<string | undefined>
 }
 type ProtectedKnowledge = { projectId: string; sanitizer: KnowledgeSanitizer }
 type BuildTimeout = 'build-silent' | 'build-deadline'
@@ -8997,6 +9000,34 @@ export class Work extends Service {
     })
   }
 
+  private linkedDeskReviewForRun(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, task: Task) {
+    if (run.by?.linkedDeskReview !== true) return undefined
+    const current = () => {
+      const card = this.ctx.projects.task(task.id, task.projectId)
+      const assigned = this.ctx.bots.get(agent.id)
+      if (this.runs.get(task.id) !== run || run.restart !== undefined || run.controller.signal.aborted
+        || card?.status !== 'In progress' || card.ownerNode !== this.ctx.nodes.self().id
+        || card.ownerCounter !== task.ownerCounter || card.agentId !== agent.id || !isDeepStrictEqual(card.attempt, attempt)
+        || card.prompt !== task.prompt || card.acceptance !== task.acceptance || !isDeepStrictEqual(card.files, task.files)
+        || !assigned || assigned.profileVersion !== agent.profileVersion || assigned.runtime !== agent.runtime
+        || assigned.model !== agent.model || assigned.effort !== agent.effort) return undefined
+      return this.ctx.get('desks')?.handoffs?.reviewCheckForFollowUp(card)
+    }
+    const accepted = current()
+    if (accepted === undefined) return undefined
+    return async (signal: AbortSignal) => {
+      if (signal.aborted || !isDeepStrictEqual(current(), accepted)) return undefined
+      const { computer, sourceTaskId, request } = accepted
+      const reply = await untilStopped(this.ctx.nodes.call(computer, REVIEW_CRITERION_CHECK,
+        [sourceTaskId, task.projectId, request], AT_THE_WINDOW), AbortSignal.any([signal, AbortSignal.timeout(3_000)]))
+        .catch(() => undefined)
+      const receipt = readReviewCheckReceipt(reply)
+      if (receipt === undefined || signal.aborted || !isDeepStrictEqual(current(), accepted)) return undefined
+      const duration = receipt.durationMs === undefined ? '' : ` · ${receipt.durationMs} ms`
+      return `Historical Review check: ${receipt.status} · ${new Date(receipt.finishedAt).toISOString()}${duration}.`
+    }
+  }
+
   private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, { path, worktree, mainCommit, commitSecretLocations }: BuildFolder, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void, linked?: LinkedInferenceRun): Promise<void> {
     const { taskId } = run.state
     const task = this.ctx.projects.task(taskId)
@@ -9088,7 +9119,12 @@ export class Work extends Service {
       const omissions = privacyOmissions(routeClass, folder)
       const canRead = privacyKey === undefined ? undefined : omissions.track(policy)
       const sessionScope = linked === undefined ? (privacyKey === undefined ? undefined : `${project.orgId}-${privacyKey}`) : `linked-${attempt.runId}`
-      run.chatId = workspace.chatId = buildChatId(taskId, projectOnlyKnowledge, sessionScope)
+      if (linked === undefined && !('error' in picked) && picked.runtime.id === agent.runtime && this.ctx.get('engine')?.serves(picked.runtime)) {
+        workspace.linkedDeskReview = this.linkedDeskReviewForRun(run, attempt, agent, promptTask)
+      }
+      const deskScope = workspace.linkedDeskReview === undefined ? sessionScope
+        : `${sessionScope ?? 'local'}-desk-${attempt.runId}-${agent.id}-${randomUUID()}`
+      run.chatId = workspace.chatId = buildChatId(taskId, projectOnlyKnowledge, deskScope)
       const sources: NonNullable<RunWorkspace['knowledgeSources']>['sections'] = { Knowledge: [], 'Project rules': [] }
       workspace.knowledgeSources = { runId: attempt.runId, sections: sources }
       const knowledge = vault?.relevant(`${task.name}\n${task.prompt}`, project.id, undefined, projectOnlyKnowledge, canRead, sanitizer, sources.Knowledge)
@@ -9966,7 +10002,13 @@ export class Work extends Service {
     }
     const engine = this.ctx.get('engine')
     if (workspace !== undefined && engine !== undefined && engine.serves(picked.runtime)) {
+      const deskReview = workspace.linkedDeskReview
+      const privateInput = deskReview === undefined ? undefined : async () => {
+        const extra = await deskReview(signal)
+        if (extra !== undefined && (window === undefined || contextSize([fitted[0], prompt, extra].join('\n\n')) <= Math.floor(window / 2))) return extra
+      }
       const result = await engine.turn({
+        privateInput,
         chatId: workspace.chatId ?? buildChatId(workspace.taskId, workspace.knowledgeProject !== undefined),
         folder: workspace.folder,
         runtime: picked.runtime,

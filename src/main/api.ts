@@ -484,6 +484,8 @@ interface PendingTaskStart {
   notice?: string
 }
 
+export const REGISTERED_WINDOW_START = Symbol('registered window Start')
+
 export type TaskStartResult = { status: 'queued' | 'working' | 'planning' }
   | { status: 'held' | 'refused'; reason: string }
 
@@ -869,13 +871,13 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     if (stillStarting?.() === false) return startRefused(cancelledStart)
     return ctx.nodes.call(node.id, method, [taskId, ...args], through())
   }
-  const startTask = async (id: unknown): Promise<unknown> => {
+  const startTask = async (id: unknown, origin?: unknown): Promise<unknown> => {
     const taskId = text(id, 'task')
     const task = ctx.projects.task(taskId)
     const from = startsBy()
     const here = async (id: string): Promise<TaskStartResult | void> => {
       try {
-        await ctx.work.assignAndStart(id, from)
+        await ctx.work.assignAndStart(id, windowCaller && origin === REGISTERED_WINDOW_START ? { ...from, linkedDeskReview: true } : from)
       } catch (error) {
         if (!coordinate || !(error instanceof Error)) throw error
         const current = ctx.projects.task(id)

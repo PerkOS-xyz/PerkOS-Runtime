@@ -11,7 +11,7 @@ import { app, type BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell
 import { agentClients, agentInvitationPrompt, type AgentClient, type AgentPermission } from '../shared/agent-setup'
 import type { CoreEvent } from '../shared/contract'
 import { REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF } from '../shared/review-criterion-evidence'
-import { createApi, NOT_FROM_A_DEVICE, type Handler } from './api'
+import { createApi, NOT_FROM_A_DEVICE, REGISTERED_WINDOW_START, type Handler } from './api'
 import { nativeWindowVisible, type AppWindows } from './app-windows'
 import { provisionCloudReservationKey } from './core/kernel-cloud-profile'
 import { PRIVATE_EXIT_WARNING } from './core/knowledge-keys'
@@ -337,15 +337,16 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   protectedWindowCalls.add(REVIEW_CRITERION_DIFF)
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
+      const ownsSender = () => windows === undefined
+        ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
+        : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)
       const forwardsReviewDiff = name === 'nodes.call' && args[1] === REVIEW_CRITERION_DIFF
       if (forwardsReviewDiff || name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || protectedWindowCalls.has(name) || (name === 'nodes.call' && (args[1] === REVIEW_CRITERION_CAPTURE || args[1] === REVIEW_CRITERION_CHECK))) {
-        const ownsSender = windows === undefined
-          ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
-          : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)
-        if (!ownsSender) throw new Error(NOT_FROM_A_DEVICE)
+        if (!ownsSender()) throw new Error(NOT_FROM_A_DEVICE)
       }
-      if (windows === undefined) return handler(...args)
-      return callerWindow.run(windows.of(event.sender) ?? window, () => handler(...args))
+      const values = name === 'tasks.start' ? [args[0], ownsSender() ? REGISTERED_WINDOW_START : undefined] : args
+      if (windows === undefined) return handler(...values)
+      return callerWindow.run(windows.of(event.sender) ?? window, () => handler(...values))
     }))
   }
   const stop = forwardEvents(ctx, send, { gatherForWindow: true })

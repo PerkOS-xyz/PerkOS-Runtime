@@ -376,6 +376,36 @@ describe('engine turns while this computer updates', () => {
     expect(observed).toHaveBeenLastCalledWith('echo-1', undefined)
   })
 
+  it.each([true, false])('allows fallback only if the local route did not receive the historical summary (%s)', async sendsSummary => {
+    const { engine: running } = await engine({ updating: false, applying: false })
+    const route = await toolRuntime.route!('echo-1')
+    const initial = { ...route, id: 'local-review', routeClass: 'local' as const }
+    const fallback = { ...route, id: 'fallback-review', routeClass: 'paid-api' as const }
+    const runtime = { ...toolRuntime, cool: vi.fn(), route: vi.fn(async () => fallback) }
+    const summary = sendsSummary ? 'Historical Review check: failed · 2026-12-12T01:00:00.000Z · 36 ms.' : undefined
+    const privateInput = vi.fn(async () => summary)
+    await running.turn({ ...turn('Warm up'), route: fallback })
+    const kernel: PerkOSAgentEngine = await vi.mocked(PerkOSAgentEngine.start).mock.results.at(-1)!.value
+    const capture = vi.spyOn(kernel, 'turn').mockImplementationOnce(async (_agent, request) => {
+      expect(await request.privateInput?.()).toBe(summary)
+      return { kind: 'error', message: 'Network unavailable' }
+    })
+
+    const result = await running.turn({ ...turn('Check the booking labels.'), route: initial, runtime, privateInput })
+
+    expect(privateInput).toHaveBeenCalledOnce()
+    if (sendsSummary) {
+      expect(result.outcome).toMatchObject({ kind: 'error' })
+      expect(capture).toHaveBeenCalledTimes(1)
+      expect(runtime.cool).not.toHaveBeenCalled()
+      expect(runtime.route).not.toHaveBeenCalled()
+    } else {
+      expect(result.outcome).toEqual({ kind: 'completed' })
+      expect(capture).toHaveBeenCalledTimes(2)
+      expect(capture.mock.calls[1]![1]).toMatchObject({ route: fallback, privateInput: undefined })
+    }
+  })
+
   it('scopes preview access to a local turn and keeps its history off another model route', async () => {
     const { engine: running } = await engine({ updating: false, applying: false })
     const close = vi.fn()

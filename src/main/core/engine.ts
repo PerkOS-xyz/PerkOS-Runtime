@@ -48,6 +48,8 @@ export interface EngineTurn {
   /** Session log copies of the prompt with knowledge titles in place of note text. */
   sessionPersona?: string
   sessionText?: string
+  /** Read optional local context just before the first model request. */
+  privateInput?: () => Promise<string | undefined>
   /** How far it may reach on this computer. */
   access: Access
   text: string
@@ -145,7 +147,8 @@ export class Engine extends Service {
     const browserFactory = route.routeClass === 'local' && turn.preview ? this.projectBrowser : undefined
     const knowledgePolicy = browserFactory === undefined ? turn.knowledgePolicy : JSON.stringify([turn.knowledgePolicy ?? null, 'local-preview'])
 
-    const stored = this.stored()[turn.chatId]
+    const isolated = turn.privateInput !== undefined
+    const stored = isolated ? undefined : this.stored()[turn.chatId]
     let current = this.live.get(turn.chatId)
     if (current !== undefined && (current.folder !== turn.folder || current.knowledgePolicy !== knowledgePolicy)) {
       this.live.delete(turn.chatId)
@@ -158,7 +161,7 @@ export class Engine extends Service {
     this.live.set(turn.chatId, { agent, ...continuation })
     const sessionId = String(agent.session.id)
     const fresh = sessionId !== known
-    if (fresh) writeJson(this.file, { ...this.stored(), [turn.chatId]: { sessionId, ...continuation } })
+    if (fresh && !isolated) writeJson(this.file, { ...this.stored(), [turn.chatId]: { sessionId, ...continuation } })
     const earlier = fresh && turn.earlier !== '' ? `${turn.earlier}\n\n` : ''
     let text = earlier + turn.text
     let sessionText = turn.sessionText === undefined ? undefined : earlier + turn.sessionText
@@ -167,85 +170,99 @@ export class Engine extends Service {
     let thinking = false
     let outcome: TurnOutcome = { kind: 'completed' }
     const avoid: string[] = []
-    for (let attempt = 0; ; attempt++) {
-      let produced = false
-      const answering = route
-      turn.onIdentity?.(answering.model, answering.effort)
-      const evidence = typeof turn.preview === 'object' ? turn.preview : undefined
-      const preview = evidence === undefined ? browserFactory?.(turn.folder) : browserFactory?.(turn.folder, evidence)
-      const closePreview = (): void => preview?.close()
-      if (preview !== undefined) turn.signal.addEventListener('abort', closePreview, { once: true })
-      outcome = await kernel.turn(agent, {
-        projectPreview: preview === undefined ? undefined : projectBrowserTool(preview, turn.signal, evidence),
-        projectMedia: turn.mediaTool,
-        route: answering,
-        commands: turn.seatTools?.commands,
-        access: turn.access,
-        persona: preview !== undefined && evidence !== undefined
-          ? turn.persona + '\n\nFor a visual fix, gather browser evidence before editing any project files. Then edit, reopen the page, and repeat the browser check.'
-          : turn.persona,
-        sessionPersona: turn.sessionPersona,
-        text,
-        sessionText,
-        signal: turn.signal,
-        onEvent: event => {
-          switch (event.type) {
-            case 'text':
-              produced = true
-              turn.onText(event.delta)
-              return
-            case 'thinking':
-              if (!thinking) turn.onStatus('Thinking…')
-              thinking = true
-              return
-            case 'command':
-              turn.onCommand?.(event.outcome)
-              return
-            case 'tool-start': {
-              produced = true
-              const tool: ToolView = { id: event.id, name: event.name, title: describeTool(event.name, event.args, turn.folder), state: 'running' }
-              tools.set(event.id, tool)
-              turn.onTool(tool)
-              return
+    try {
+      for (let attempt = 0; ; attempt++) {
+        let produced = false
+        const answering = route
+        let privateInputUsed = false
+        const privateInput = attempt === 0 && answering.routeClass === 'local' ? turn.privateInput : undefined
+        turn.onIdentity?.(answering.model, answering.effort)
+        const evidence = typeof turn.preview === 'object' ? turn.preview : undefined
+        const preview = evidence === undefined ? browserFactory?.(turn.folder) : browserFactory?.(turn.folder, evidence)
+        const closePreview = (): void => preview?.close()
+        if (preview !== undefined) turn.signal.addEventListener('abort', closePreview, { once: true })
+        outcome = await kernel.turn(agent, {
+          projectPreview: preview === undefined ? undefined : projectBrowserTool(preview, turn.signal, evidence),
+          projectMedia: turn.mediaTool,
+          route: answering,
+          commands: turn.seatTools?.commands,
+          access: turn.access,
+          persona: preview !== undefined && evidence !== undefined
+            ? turn.persona + '\n\nFor a visual fix, gather browser evidence before editing any project files. Then edit, reopen the page, and repeat the browser check.'
+            : turn.persona,
+          sessionPersona: turn.sessionPersona,
+          text,
+          sessionText,
+          privateInput: privateInput === undefined ? undefined : async () => {
+            const extra = await privateInput()
+            privateInputUsed = extra !== undefined
+            return extra
+          },
+          signal: turn.signal,
+          onEvent: event => {
+            switch (event.type) {
+              case 'text':
+                produced = true
+                turn.onText(event.delta)
+                return
+              case 'thinking':
+                if (!thinking) turn.onStatus('Thinking…')
+                thinking = true
+                return
+              case 'command':
+                turn.onCommand?.(event.outcome)
+                return
+              case 'tool-start': {
+                produced = true
+                const tool: ToolView = { id: event.id, name: event.name, title: describeTool(event.name, event.args, turn.folder), state: 'running' }
+                tools.set(event.id, tool)
+                turn.onTool(tool)
+                return
+              }
+              case 'tool-end': {
+                const started = tools.get(event.id)
+                const tool: ToolView = { ...(started ?? { id: event.id, name: 'tool', title: 'tool' }), state: toolFailed(event.ok, event.output) ? 'failed' : 'done', output: shortOutput(event.output) }
+                tools.set(event.id, tool)
+                turn.onTool(tool)
+                return
+              }
+              case 'usage':
+                turn.onUsage(answering, event.prompt, event.output, event.cached)
+                return
             }
-            case 'tool-end': {
-              const started = tools.get(event.id)
-              const tool: ToolView = { ...(started ?? { id: event.id, name: 'tool', title: 'tool' }), state: toolFailed(event.ok, event.output) ? 'failed' : 'done', output: shortOutput(event.output) }
-              tools.set(event.id, tool)
-              turn.onTool(tool)
-              return
-            }
-            case 'usage':
-              turn.onUsage(answering, event.prompt, event.output, event.cached)
-              return
-          }
-        },
-        ask: async request => this.ask(request, turn),
-      }).finally(() => {
-        turn.signal.removeEventListener('abort', closePreview)
-        closePreview()
-      })
-      // A provider that failed before answering rests, and the turn moves to the next one.
-      if (outcome.kind !== 'error' || produced || attempt >= 2 || turn.signal.aborted || runtime.cool === undefined || !retryable(outcome)) break
-      if (turn.retryConnectionDrops && connectionDrop(outcome.message) !== undefined) break
-      const busy = isBusy(outcome)
-      runtime.cool(answering.id, busy ? 'busy (rate limited)' : 'not answering')
-      avoid.push(answering.id)
-      let next: EngineRoute
-      try {
-        next = withEffort(await runtime.route(turn.model, avoid))
-      } catch {
-        // No other provider is connected: the error stands.
-        break
+          },
+          ask: async request => this.ask(request, turn),
+        }).finally(() => {
+          turn.signal.removeEventListener('abort', closePreview)
+          closePreview()
+        })
+        // A provider that failed before answering rests, and the turn moves to the next one.
+        if (outcome.kind !== 'error' || produced || privateInputUsed || attempt >= 2 || turn.signal.aborted || runtime.cool === undefined || !retryable(outcome)) break
+        if (turn.retryConnectionDrops && connectionDrop(outcome.message) !== undefined) break
+        const busy = isBusy(outcome)
+        runtime.cool(answering.id, busy ? 'busy (rate limited)' : 'not answering')
+        avoid.push(answering.id)
+        let next: EngineRoute
+        try {
+          next = withEffort(await runtime.route(turn.model, avoid))
+        } catch {
+          // No other provider is connected: the error stands.
+          break
+        }
+        if (next.id === answering.id || (browserFactory !== undefined && next.routeClass !== 'local')) break
+        turn.onStatus(`${answering.label} ${busy ? 'is busy' : 'did not answer'}. Trying ${next.label}…`)
+        route = next
+        // The person's message is already in the conversation.
+        text = 'Please answer my last message.'
+        sessionText = undefined
       }
-      if (next.id === answering.id || (browserFactory !== undefined && next.routeClass !== 'local')) break
-      turn.onStatus(`${answering.label} ${busy ? 'is busy' : 'did not answer'}. Trying ${next.label}…`)
-      route = next
-      // The person's message is already in the conversation.
-      text = 'Please answer my last message.'
-      sessionText = undefined
+      return { outcome, tools: [...tools.values()] }
+    } finally {
+      if (isolated) {
+        if (this.live.get(turn.chatId)?.agent === agent) this.live.delete(turn.chatId)
+        await kernel.close(agent).catch(() => undefined)
+      }
     }
-    return { outcome, tools: [...tools.values()] }
   }
 
   /** Accept steering only while this conversation has a running driver. */
