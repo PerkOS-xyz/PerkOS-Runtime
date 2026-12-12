@@ -15,7 +15,7 @@ import { activateKernelCloudTask, archiveMaterializationProofs, cloudActivationA
   readKernelCloudArchive, reserveKernelCloudTransfer, stageKernelCloudArchive, type ArchivedTaskExportGrant,
   type MaterializationProofs } from './kernel-cloud-reservation'
 import type { CloudArchiveExportRequest, createCloudActivationGrantClient, createCloudMaterializationGrantClient, createCloudStagingGrantClient } from './kernel-cloud-grant'
-import type { createCloudStagingBrowser } from './kernel-cloud-staging'
+import type { createCloudMaterializationBrowser, createCloudStagingBrowser } from './kernel-cloud-staging'
 import { cloudExecutionTargetDigest, type CloudBoardAccountCredentials } from './kernel-cloud-account-credentials'
 import type { CloudBoardEnrollment, CloudBoardEnrollmentLoader } from './kernel-cloud-profile'
 import { verifiedCloudReviewPlan, type CloudReviewArtifactRequest } from './kernel-cloud-review-artifact'
@@ -57,6 +57,7 @@ interface CloudReservationConnector {
   }
   requestActivationGrant?: ReturnType<typeof createCloudActivationGrantClient>
   requestMaterializationGrant?: ReturnType<typeof createCloudMaterializationGrantClient>
+  openMaterializationApproval?: ReturnType<typeof createCloudMaterializationBrowser>
   stagingApproval?: { open: ReturnType<typeof createCloudStagingBrowser>; requestGrant: ReturnType<typeof createCloudStagingGrantClient> }
 }
 type ReservationConfirmation = (details: KernelCloudReservationConfirmation) => Promise<boolean>
@@ -648,6 +649,9 @@ export class KernelExecution extends Service {
       ...(taskSelection && { taskSelection }), ...(archiveAvailable && { archiveAvailable: true }), ...(staging && { staging }),
       ...(archiveLoaded && { archiveLoaded: true }), ...(archiveApprovalAvailable && { archiveApprovalAvailable: true }),
       ...(staging?.state === 'staged' && this.cloudReservation?.requestMaterializationGrant && { materializationAvailable: true }),
+      ...(staging?.state === 'staged' && this.cloudReservation?.requestMaterializationGrant &&
+        this.cloudReservation.openMaterializationApproval && materialization?.state !== 'materialized' &&
+        materialization?.state !== 'needs-recovery' && { materializationApprovalAvailable: true }),
       ...(materialization && { materialization }), ...(materializationNeedsArchive && { materializationNeedsArchive }),
       ...(materialization?.state === 'materialized' && this.cloudReservation?.requestActivationGrant && { activationAvailable: true }),
       ...(activation && { activation }) }
@@ -869,16 +873,33 @@ export class KernelExecution extends Service {
     return join(this.reservationDirectory, intentKey + '.materialize.json')
   }
 
+  private materializationSelection(projectId: string, revision: string, stagedReceiptId: string, connector: CloudReservationConnector) {
+    const { key, plan } = this.stagingSelection(projectId, revision, connector, false)
+    const stage = readStageRecord(this.stageFile(plan.intent.intentKey), key)
+    if (stage?.result.state !== 'staged' || stage.result.receiptId !== stagedReceiptId) throw new Error('Refresh the exact staged task and receipt.')
+    return { key: digest([key, stagedReceiptId, stage.proof]), plan: { ...plan, subject: { ...plan.subject, stagedReceiptId } }, stage }
+  }
+
+  async openCloudMaterializationApproval(projectId: string, revision: string, stagedReceiptId: string): Promise<void> {
+    const connector = this.cloudReservation
+    const open = connector?.openMaterializationApproval
+    if (!connector?.requestMaterializationGrant || !open || this.stopped) throw new Error('Cloud materialization approval is unavailable.')
+    const signal = this.materializationAccess.signal
+    const current = this.materializationSelection(projectId, revision, stagedReceiptId, connector)
+    const file = this.materializationFile(current.plan.intent.intentKey)
+    const check = () => {
+      signal.throwIfAborted()
+      const latest = this.materializationSelection(projectId, revision, stagedReceiptId, connector)
+      if (latest.key !== current.key || readMaterializationRecord(file, current.key)?.state === 'materialized') throw new Error(cloudPreviewChanged)
+    }
+    await open(current.plan, current.key, check, signal)
+  }
+
   async materializeCloudTransferTask(projectId: string, revision: string, stagedReceiptId: string): Promise<MaterializationReceipt> {
     const connector = this.cloudReservation
     const issue = connector?.requestMaterializationGrant
     if (!connector || !issue || this.stopped) throw new Error('Cloud task materialization is unavailable.')
-    const read = () => {
-      const { key, plan } = this.stagingSelection(projectId, revision, connector, false)
-      const stage = readStageRecord(this.stageFile(plan.intent.intentKey), key)
-      if (stage?.result.state !== 'staged' || stage.result.receiptId !== stagedReceiptId) throw new Error('Refresh the exact staged task and receipt.')
-      return { key: digest([key, stagedReceiptId, stage.proof]), plan: { ...plan, subject: { ...plan.subject, stagedReceiptId } }, stage }
-    }
+    const read = () => this.materializationSelection(projectId, revision, stagedReceiptId, connector)
     const current = read()
     const file = this.materializationFile(current.plan.intent.intentKey)
     const stored = readMaterializationRecord(file, current.key)

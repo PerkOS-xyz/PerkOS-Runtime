@@ -2713,6 +2713,7 @@ export interface PerkosApi {
     loadCloudTransferArchive(projectId: string, revision: string): Promise<boolean>
     cloudStagingApproval(projectId: string, revision: string, action: 'open' | 'check'): Promise<import('./kernel-execution').KernelCloudStagingApproval>
     stageCloudTransferArchive(projectId: string, revision: string): Promise<{ state: 'staged'; receiptId: string }>
+    openCloudMaterializationApproval(projectId: string, revision: string, stagedReceiptId: string): Promise<void>
     activateCloudTransferTask(projectId: string, revision: string, materializedReceiptId: string): Promise<{ state: 'activated'; receiptId: string }>
     materializeCloudTransferTask(projectId: string, revision: string, stagedReceiptId: string): Promise<{ state: 'materialized'; receiptId: string }>
     cancelCloudTransferApproval(projectId: string, revision: string): Promise<boolean>
