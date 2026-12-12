@@ -11,7 +11,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { expect, it, vi } from 'vitest'
 import { WebSocketServer, type WebSocket } from 'ws'
 import { LINK_ACTIONS, type AccountView, type LinkPermission } from '../src/shared/contract'
-import type { KernelCloudTransferPreview } from '../src/shared/kernel-execution'
+import type { KernelCloudReviewPlan, KernelCloudTransferPreview } from '../src/shared/kernel-execution'
 import { readyToRoute } from '../src/shared/routing'
 import { businessScope } from '../src/shared/knowledge-privacy'
 import { createApi } from '../src/main/api'
@@ -1695,17 +1695,20 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
       expect(await verify()).toBe('needs-update')
       expect(await verify()).toBe('unavailable')
       await desktop.handlers[open]!(project.id, card.id, previous)
-      const checking = Promise.withResolvers<void>(), delayed = Promise.withResolvers<unknown>()
-      artifact.mockImplementationOnce(() => { checking.resolve(); return delayed.promise })
+      let signalCheck!: () => void
+      let reply!: (value: unknown) => void
+      const checking = new Promise<void>(resolve => { signalCheck = resolve })
+      const delayed = new Promise<unknown>(resolve => { reply = resolve })
+      artifact.mockImplementationOnce(() => { signalCheck(); return delayed })
       const oldCheck = verify()
-      await checking.promise
+      await checking
       publishReview(11, replacement.approvalId, replacement.reviewRevision)
       await vi.waitFor(() => expect(savedRun().cloudReviews).toContainEqual(replacement))
-      const updated = await desktop.handlers[open]!(project.id, card.id)
+      const updated = await desktop.handlers[open]!(project.id, card.id) as KernelCloudReviewPlan | undefined
       expect(updated).toMatchObject({ revision: 8, text: 'Fixture plan at revision 8' })
-      delayed.resolve({ kind: 'ExecutionReviewArtifact', text: 'Delayed output from the previous revision' })
+      reply({ kind: 'ExecutionReviewArtifact', text: 'Delayed output from the previous revision' })
       expect(await oldCheck).toBe('unavailable')
-      expect(await verify({ generation: updated.generation, revision: updated.revision })).toBe('allowed')
+      expect(await verify({ generation: updated!.generation, revision: updated!.revision })).toBe('allowed')
 
       const valid = artifact.getMockImplementation()!
       artifact.mockImplementationOnce(async (...args) => ({ ...await valid(...args) as object, digest: 'sha256:' + 'a'.repeat(64) }))
