@@ -350,22 +350,30 @@ it('keeps the cached activity without an extra render on hidden node updates', a
   expect(renders.mock.lastCall[0][studio.id].loads).toEqual([load])
 })
 
-it('refreshes after a pending read settles without reusing activity from before a reconnect', async () => {
-  let windowChanged = noop
+function watchNativeVisibility() {
+  const listeners = new Set()
   vi.stubGlobal('runtimeLifecycle', {
     windowVisible: async () => true,
-    onWindowVisible: listener => { windowChanged = listener },
+    onWindowVisible: listener => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
   })
+  return visible => act(async () => { for (const listener of listeners) listener(visible) })
+}
+
+it('refreshes after a pending read settles without reusing activity from before a reconnect', async () => {
+  const native = watchNativeVisibility()
   const initial = Promise.withResolvers()
   const current = Promise.withResolvers()
   call.mockImplementation(async (_id, method) => method === 'home.summary' ? initial.promise : method === 'tasks.work' ? work : [])
   await render('agents')
   expect(call).toHaveBeenCalledTimes(3)
 
-  await act(async () => windowChanged(false))
+  await native(false)
   await render('agents', false, [{ ...studio, state: 'offline' }, mini])
   await render('agents', false, [{ ...studio }, mini])
-  await act(async () => windowChanged(true))
+  await native(true)
   expect(call).toHaveBeenCalledTimes(3)
   expect(section(studio.name).textContent).toContain('Waiting for activity…')
 
@@ -379,11 +387,7 @@ it('refreshes after a pending read settles without reusing activity from before 
 })
 
 it('waits for all outstanding reads before refreshing after a partial failure', async () => {
-  let windowChanged = noop
-  vi.stubGlobal('runtimeLifecycle', {
-    windowVisible: async () => true,
-    onWindowVisible: listener => { windowChanged = listener },
-  })
+  const native = watchNativeVisibility()
   const pendingWork = Promise.withResolvers()
   call.mockImplementation(async (_id, method) => {
     if (method === 'home.summary') throw new Error('Summary was unavailable')
@@ -391,8 +395,8 @@ it('waits for all outstanding reads before refreshing after a partial failure', 
   })
   await render('agents')
   expect(call).toHaveBeenCalledTimes(3)
-  await act(async () => windowChanged(false))
-  await act(async () => windowChanged(true))
+  await native(false)
+  await native(true)
   expect(call).toHaveBeenCalledTimes(3)
   expect(section(studio.name).textContent).toContain('Waiting for activity…')
 
