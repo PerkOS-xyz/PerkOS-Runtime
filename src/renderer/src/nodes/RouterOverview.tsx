@@ -2,32 +2,17 @@ import { useEffect, useState } from 'react'
 import type { HomeWorkload } from '../../../shared/contract'
 import { BUILD_AGENT_EXCLUDED, PLAIN_FOLDER_ELSEWHERE, whyNotComputer, type DestinationReason, type RouterOverview } from '../../../shared/routing'
 import { builderAllowance } from '../builder-allowance'
+import { watchVisibleRead } from '../visible-polling'
 import { builderHoldLine } from '../../../shared/builderHoldLine'
 
 type ActiveOverview = RouterOverview & { computer: NonNullable<RouterOverview['computer']> }
 
 export function useRouterOverview(): ActiveOverview | undefined {
   const [overview, setOverview] = useState<ActiveOverview>()
-  useEffect(() => {
-    let active = true
-    let newestRead = 0
-    const read = async (): Promise<void> => {
-      const request = ++newestRead
-      try {
-        const value = await window.perkos.router?.overview?.()
-        if (active && request === newestRead) setOverview(value?.computer === undefined ? undefined : { ...value, computer: value.computer })
-      } catch {
-        // Older paired computers may not have this read.
-        if (active && request === newestRead) setOverview(undefined)
-      }
-    }
-    void read()
-    const timer = setInterval(() => void read(), 15_000)
-    return () => {
-      active = false
-      clearInterval(timer)
-    }
-  }, [])
+  useEffect(() => watchVisibleRead(
+    () => window.perkos.router?.overview?.(),
+    value => setOverview(value?.computer === undefined ? undefined : { ...value, computer: value.computer }),
+  ), [])
   return overview
 }
 
