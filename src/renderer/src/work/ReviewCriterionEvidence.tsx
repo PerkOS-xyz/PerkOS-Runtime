@@ -6,8 +6,8 @@ import { reviewCriteria } from '../../../shared/review-feedback'
 import { useOnDevice } from '../remote/device'
 import { REVIEW_CRITERION_DIFF, type ReviewDiffRef } from '../../../shared/review-criterion-evidence'
 
-function SavedDiff({ taskId, projectId, diff, computer, linked }: {
-  taskId: string; projectId: string; diff: ReviewDiffRef; computer: string; linked: boolean
+export function SavedDiff({ taskId, projectId, diff, computer, linked, load }: {
+  taskId: string; projectId: string; diff: ReviewDiffRef; computer: string; linked: boolean; load?: () => Promise<string>
 }) {
   const [open, setOpen] = useState(false)
   const [text, setText] = useState<string | null>()
@@ -23,12 +23,12 @@ function SavedDiff({ taskId, projectId, diff, computer, linked }: {
       active = false
       setText(null)
     })
-    const request = linked ? window.perkos.nodes.call<string>(computer, REVIEW_CRITERION_DIFF, [taskId, projectId, ref])
+    const request = load ? load() : linked ? window.perkos.nodes.call<string>(computer, REVIEW_CRITERION_DIFF, [taskId, projectId, ref])
       : window.perkos.tasks.reviewCriterionDiff(taskId, projectId, ref)
     void request.then(result => { if (active) setText(typeof result === 'string' && result !== '' ? result : null) })
       .catch(() => { if (active) setText(null) })
     return () => { active = false; stop() }
-  }, [open, taskId, projectId, runId, revision, line, criterionHash, path, sha256, contentSha256, size, computer, linked])
+  }, [open, taskId, projectId, runId, revision, line, criterionHash, path, sha256, contentSha256, size, computer, linked, load])
 
   return <div>
     <button type="button" className="ghost" aria-expanded={open} aria-controls={panel}
