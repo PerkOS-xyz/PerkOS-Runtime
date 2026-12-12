@@ -321,7 +321,9 @@ it('selects the exact archived task after a separate action and clears it when a
     ({ state: action === 'open' ? 'opened' : 'verified', expiresAt: Date.now() + 60_000 }))
   const openCloudArchiveApproval = vi.fn().mockResolvedValue(true)
   const listeners = new Set()
-  window.perkos.kernelExecution = { view, previewCloudTransfer, selectCloudTransferTask, loadCloudTransferArchive, openCloudArchiveApproval, cloudStagingApproval }
+  const stageCloudTransferArchive = vi.fn()
+  window.perkos.kernelExecution = { view, previewCloudTransfer, selectCloudTransferTask, loadCloudTransferArchive, openCloudArchiveApproval,
+    cloudStagingApproval, stageCloudTransferArchive }
   window.perkos.onEvent = listener => {
     listeners.add(listener)
     return () => listeners.delete(listener)
@@ -365,6 +367,22 @@ it('selects the exact archived task after a separate action and clears it when a
   await click('Check staging approval')
   expect(cloudStagingApproval).toHaveBeenLastCalledWith('p', taskSelection.revision, 'check')
   expect(container.textContent).toContain('Destination staging approval verified for this task revision.')
+  expect(container.textContent).not.toContain('Archive staged at the destination')
+  const loaded = { ...selected, archiveLoaded: true }
+  stageCloudTransferArchive.mockImplementationOnce(async () => {
+    previewCloudTransfer.mockResolvedValue({ ...loaded, staging: { state: 'request-started' } })
+    throw new Error('The reply was lost.')
+  }).mockImplementationOnce(async () => {
+    const staging = { state: 'staged', receiptId: 'kernel-receipt' }
+    previewCloudTransfer.mockResolvedValue({ ...loaded, staging })
+    return staging
+  })
+  await click('Stage approved archive')
+  expect(container.textContent).toContain('Kernel has yet to confirm staging.')
+  expect(container.textContent).not.toContain('Archive staged at the destination')
+  await click('Recover staging receipt')
+  expect(stageCloudTransferArchive).toHaveBeenLastCalledWith('p', taskSelection.revision)
+  expect(container.textContent).toContain('Archive staged at the destination. Receipt kernel-receipt')
 })
 
 it('discloses file and note access under the Full access selection', async () => {

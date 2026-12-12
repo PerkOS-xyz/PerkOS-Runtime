@@ -5,13 +5,13 @@ import { checkServerIdentity } from 'node:tls'
 import { isDeepStrictEqual } from 'node:util'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { type RawData, WebSocket } from 'ws'
-import type { KernelCloudStagingApproval, KernelAdmissionView, KernelCloudBoardView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudReservationStatus, KernelCloudReviewPlan, KernelCloudReviewSelection, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelCloudTransferTaskConfirmation, KernelCloudTransferTaskSelection, KernelExecutionView, KernelProjectTarget, KernelRetryDetails, KernelRunView } from '../../shared/kernel-execution'
+import type { KernelCloudStagingApproval, KernelCloudStagingState, KernelAdmissionView, KernelCloudBoardView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudReservationStatus, KernelCloudReviewPlan, KernelCloudReviewSelection, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelCloudTransferTaskConfirmation, KernelCloudTransferTaskSelection, KernelExecutionView, KernelProjectTarget, KernelRetryDetails, KernelRunView } from '../../shared/kernel-execution'
 import { kernelRunCanRetry } from '../../shared/kernel-execution'
 import { neverStarted } from '../../shared/routing'
 import { waitingForTask } from '../../shared/tasks'
 import { projectScope } from './board'
 import { field } from './json'
-import { kernelPayloadDigest, readKernelCloudArchive, reserveKernelCloudTransfer, type ArchivedTaskExportGrant } from './kernel-cloud-reservation'
+import { cloudStagingAttestationDigest, kernelPayloadDigest, readKernelCloudArchive, reserveKernelCloudTransfer, stageKernelCloudArchive, type ArchivedTaskExportGrant } from './kernel-cloud-reservation'
 import type { CloudArchiveExportRequest, createCloudStagingGrantClient } from './kernel-cloud-grant'
 import type { createCloudStagingBrowser } from './kernel-cloud-staging'
 import { cloudExecutionTargetDigest, type CloudBoardAccountCredentials } from './kernel-cloud-account-credentials'
@@ -236,6 +236,26 @@ function checkedReservation(journal: unknown, intentKey: string, binding: string
   throw new Error('The Cloud reservation record is invalid. Recover it before trying again.')
 }
 
+type StageReceipt = Extract<KernelCloudStagingState, { state: 'staged' }>
+type StageRecord = { proof: string; result: { state: 'request-started' } | StageReceipt }
+
+function stageKey(binding: string, reservation: KernelCloudReservationReceipt, selection: KernelCloudTransferTaskSelection) {
+  return digest([binding, reservation.intentKey, reservation.sourceReceiptId, reservation.receiptId, selection.taskId, selection.taskRevision])
+}
+
+function readStageRecord(file: string, key: string): StageRecord | undefined {
+  const value = reservationJournal(file)
+  if (value === undefined) return
+  const proof = field(value, 'proof')
+  const state = field(value, 'state')
+  const receiptId = field(value, 'receiptId')
+  if (field(value, 'key') === key && typeof proof === 'string' && /^sha256:[a-f0-9]{64}$/.test(proof)) {
+    if (state === 'request-started') return { proof, result: { state } }
+    if (state === 'staged' && id(receiptId)) return { proof, result: { state, receiptId } }
+  }
+  throw new Error('The local staging record belongs to a different archive or is unreadable.')
+}
+
 export class KernelExecution extends Service {
   static readonly inject = ['projects']
   private readonly profile: Profile | undefined
@@ -252,6 +272,7 @@ export class KernelExecution extends Service {
   private readonly reservations = new Map<string, ActiveReservation>()
   private archiveRead?: { revision: string; controller: AbortController; result: Promise<boolean> }
   private archiveApproval?: { revision: string; controller: AbortController; result: Promise<boolean> }
+  private readonly stageRequests = new Map<string, Promise<StageReceipt>>()
   private loadedArchive?: { revision: string; archive: Awaited<ReturnType<typeof readKernelCloudArchive>>; expiry: AbortSignal }
   private readonly cloudConfirmations = new Map<string, Promise<KernelCloudTransferReceipt | null>>()
   private readonly active = new Map<string, ActiveWatch>()
@@ -573,7 +594,7 @@ export class KernelExecution extends Service {
     // Re-read the binding so the operator can revoke it during a confirmation.
     const binding = profileAt(this.bindingFile)
     const preview = this.cloudTransferPreview(profile, binding)
-    const { reservation, taskSelection } = this.reservationStatus(preview, binding)
+    const { reservation, taskSelection, staging } = this.reservationStatus(preview, binding)
     const active = this.reservations.get(preview.key)
     const approvalPending = active?.revision === preview.revision &&
       active.approval.awaiting && !active.approval.controller.signal.aborted
@@ -582,12 +603,12 @@ export class KernelExecution extends Service {
     const archiveLoaded = archiveAvailable && this.loadedArchive?.revision === taskSelection?.revision && !this.loadedArchive?.expiry.aborted
     return { ...preview, ...(reservation && { reservation }), ...(approvalPending && { approvalPending: true }),
       ...(taskSelection?.selected && this.cloudReservation?.stagingApproval && { stagingApprovalAvailable: true }),
-      ...(taskSelection && { taskSelection }), ...(archiveAvailable && { archiveAvailable: true }),
+      ...(taskSelection && { taskSelection }), ...(archiveAvailable && { archiveAvailable: true }), ...(staging && { staging }),
       ...(archiveLoaded && { archiveLoaded: true }), ...(archiveApprovalAvailable && { archiveApprovalAvailable: true }) }
   }
 
   private reservationStatus(preview: KernelCloudTransferPreview, profile: Profile | undefined): {
-    reservation?: KernelCloudReservationStatus; taskSelection?: KernelCloudTransferTaskSelection
+    reservation?: KernelCloudReservationStatus; taskSelection?: KernelCloudTransferTaskSelection; staging?: KernelCloudStagingState
   } {
     try {
       const saved = reservationJournal(join(this.reservationDirectory, preview.key + '.json'))
@@ -598,7 +619,13 @@ export class KernelExecution extends Service {
       const task = reservation.state === 'pending-import' ? readCloudTransferTask(this.archivedTaskFile, reservation) : undefined
       if (!task || reservation.state !== 'pending-import') return { reservation }
       const revision = digest([preview.revision, binding, reservation.sourceReceiptId, reservation.receiptId, task.taskId, task.taskRevision])
-      return { reservation, taskSelection: { ...task, revision, ...(field(saved, 'selectedTask') === revision && { selected: true }) } }
+      const taskSelection = { ...task, revision, ...(field(saved, 'selectedTask') === revision && { selected: true as const }) }
+      let staging: KernelCloudStagingState | undefined
+      if (taskSelection.selected) {
+        try { staging = readStageRecord(this.stageFile(reservation.intentKey), stageKey(binding, reservation, taskSelection))?.result }
+        catch { staging = { state: 'needs-recovery' } }
+      }
+      return { reservation, taskSelection, staging }
     } catch { // Silent: Preserve the preview and ask the operator to restore a matching reservation record.
       return { reservation: { state: 'needs-recovery' } }
     }
@@ -712,16 +739,7 @@ export class KernelExecution extends Service {
     const connector = this.cloudReservation
     if (!connector?.stagingApproval || this.stopped) throw new Error('Cloud staging approval is unavailable.')
     const signal = this.reservationAbort.signal
-    const read = () => {
-      const preview = this.previewCloudTransfer(projectId)
-      const { reservation, taskSelection } = preview
-      if (reservation?.state !== 'pending-import' || taskSelection?.revision !== revision || !taskSelection.selected ||
-        (action === 'open' && !preview.archiveLoaded)) throw new Error('Refresh the archived task and destination in the Cloud preview.')
-      const { plan, binding } = this.reservationPlan(projectId, preview.revision, connector)
-      const { intent, accountId, principalId, source, destination } = plan
-      return { binding, plan: { intent, accountId, principalId, sourceOrigin: source.origin, destinationOrigin: destination.origin,
-        subject: { destinationReceiptId: reservation.receiptId, taskId: taskSelection.taskId, taskRevision: taskSelection.taskRevision } } }
-    }
+    const read = () => this.stagingSelection(projectId, revision, connector, action === 'open')
     const current = read()
     const check = () => {
       signal.throwIfAborted()
@@ -733,6 +751,56 @@ export class KernelExecution extends Service {
     const expiry = Date.parse(expiresAt)
     if (!(expiry > Date.now())) throw new Error('The staging approval expired. Check it again.')
     return { state: 'verified', expiresAt: expiry }
+  }
+
+  private stagingSelection(projectId: string, revision: string, connector: CloudReservationConnector, needsArchive: boolean) {
+    const preview = this.previewCloudTransfer(projectId)
+    const { reservation, taskSelection } = preview
+    if (reservation?.state !== 'pending-import' || taskSelection?.revision !== revision || !taskSelection.selected ||
+      (needsArchive && !preview.archiveLoaded)) throw new Error('Refresh the archived task and destination in the Cloud preview.')
+    const { plan, binding } = this.reservationPlan(projectId, preview.revision, connector)
+    const { intent, accountId, principalId, source, destination } = plan
+    return { key: stageKey(binding, reservation, taskSelection), plan: { intent, accountId, principalId,
+      sourceOrigin: source.origin, destinationOrigin: destination.origin,
+      subject: { destinationReceiptId: reservation.receiptId, taskId: taskSelection.taskId, taskRevision: taskSelection.taskRevision } } }
+  }
+
+  private stageFile(intentKey: string): string {
+    return join(this.reservationDirectory, intentKey + '.stage.json')
+  }
+
+  async stageCloudTransferArchive(projectId: string, revision: string): Promise<StageReceipt> {
+    const connector = this.cloudReservation
+    if (!connector?.stagingApproval || this.stopped) throw new Error('Cloud staging is unavailable.')
+    const issue = connector.stagingApproval.requestGrant
+    const { key, plan } = this.stagingSelection(projectId, revision, connector, false)
+    const file = this.stageFile(plan.intent.intentKey)
+    const stored = readStageRecord(file, key)
+    if (stored?.result.state === 'staged') return stored.result
+    const loaded = this.loadedArchive
+    if (!loaded || loaded.revision !== revision || loaded.expiry.aborted) throw new Error('Load the approved archive before staging it.')
+    const proof = cloudStagingAttestationDigest(loaded.archive)
+    if (stored && stored.proof !== proof) throw new Error('Retry staging with the original archived task.')
+    const active = this.stageRequests.get(key)
+    if (active) return active
+    const signal = AbortSignal.any([this.reservationAbort.signal, loaded.expiry])
+    const check = () => {
+      signal.throwIfAborted()
+      if (this.loadedArchive !== loaded || this.stagingSelection(projectId, revision, connector, true).key !== key) throw new Error(cloudPreviewChanged)
+    }
+    const run = (async () => {
+      check()
+      const grant = await issue(plan, signal)
+      check()
+      writeJson(file, { key, proof, state: 'request-started' })
+      const receipt = await stageKernelCloudArchive({ intent: plan.intent, destination: connector.destination, deviceIdentity: connector.deviceIdentity,
+        subject: plan.subject, archive: loaded.archive, grant }, signal)
+      check()
+      writeJson(file, { key, proof, ...receipt })
+      return receipt
+    })().finally(() => this.stageRequests.delete(key))
+    this.stageRequests.set(key, run)
+    return run
   }
 
   private cloudTransferPreview(profile: Profile, binding: Profile | undefined): KernelCloudTransferPreview {

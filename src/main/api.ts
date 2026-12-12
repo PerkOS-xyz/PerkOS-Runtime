@@ -209,7 +209,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan',
   'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
   'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.selectCloudTransferTask', 'kernelExecution.openCloudArchiveApproval',
-  'kernelExecution.loadCloudTransferArchive', 'kernelExecution.cloudStagingApproval',
+  'kernelExecution.loadCloudTransferArchive', 'kernelExecution.cloudStagingApproval', 'kernelExecution.stageCloudTransferArchive',
   'kernelExecution.provisionCloudReservationKey',
   'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck', 'tasks.linkedDeskOfferFile', 'tasks.linkedDeskOfferDiff', 'tasks.linkedDeskOfferCapture',
   'chats.knowledgeEvidence', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
@@ -1893,6 +1893,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (host.mcp || !ctx.get('kernelExecution')) throw new Error(NOT_FROM_A_DEVICE)
       if (action !== 'open' && action !== 'check') throw new Error('Choose whether to open or check staging approval.')
       return ctx.kernelExecution.cloudStagingApproval(text(id, 'project'), text(revision, 'task selection'), action)
+    },
+    'kernelExecution.stageCloudTransferArchive': (id, revision) => {
+      requireWindowSetting()
+      if (host.mcp || !ctx.get('kernelExecution')) throw new Error(NOT_FROM_A_DEVICE)
+      return ctx.kernelExecution.stageCloudTransferArchive(text(id, 'project'), text(revision, 'task selection'))
     },
     'kernelExecution.cancelCloudTransferApproval': (id, revision) => {
       requireWindowSetting()
