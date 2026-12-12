@@ -14,11 +14,12 @@ import { sparkyOf } from '../src/shared/setup'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
 import { COMMENT_ON_REVIEW, reviewCommentRevision } from '../src/shared/review-comments'
-import { canReviewAgain, DISCARD_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, REQUEST_REVIEW_AGAIN, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT, reviewAgainRevision, reviewDeliveryRevision, SEND_BACK_REVIEW, type PendingReviewAgain, type ReviewAgainReceipt } from '../src/shared/review'
+import { canReviewAgain, DISCARD_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, REQUEST_REVIEW_AGAIN, REVIEW_AGAIN_CLIENT_UPDATE, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT, reviewAgainRevision, reviewDeliveryRevision, SEND_BACK_REVIEW, type PendingReviewAgain, type ReviewAgainReceipt } from '../src/shared/review'
 import { reviewCriteria, SEND_BACK_REVIEW_ANCHOR } from '../src/shared/review-feedback'
 import { COORDINATOR_NO_LINK, createApi, NOT_FROM_A_DEVICE, ROUTER_FROM_OWN_COMPUTER } from '../src/main/api'
 import { linkGrants } from '../src/main/link-permission'
 import { LINK_ACTIONS } from '../src/shared/contract'
+import { reviewAgainScope, saveReviewAgain } from '../src/main/core/pending-review-again'
 import { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { callTool, tools } from '../src/coordinator/tools'
 import { Bots } from '../src/main/core/bots'
@@ -2062,15 +2063,18 @@ it('recovers an exact review request after both linked profiles restart without 
   const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Review the report', ownerNode: owner.id })
   studio.ctx.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewTree: 'first', reviewRounds: 4,
     reviewNotice: 'Needs another review.' })
+  const legacy = studio.ctx.projects.createTask({ projectId: project.id, name: 'A request from an older card', ownerNode: owner.id })
+  studio.ctx.projects.record(legacy.id, { status: 'Review', result: 'Legacy delivery', reviewRounds: 4,
+    reviewNotice: 'Needs another review.' })
   const unsent = studio.ctx.projects.createTask({ projectId: project.id, name: 'An unsent request', ownerNode: owner.id })
   studio.ctx.projects.record(unsent.id, { status: 'Review', reviewTree: 'unsent', reviewRounds: 4, reviewNotice: 'Needs another review.' })
   await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'))
   await laptop.ctx.oplogSync.sync(owner.id)
   expect(studio.remote!.status().devices.find(device => device.computer)?.encrypted).toBe(true)
   const seen = laptop.ctx.projects.task(task.id)!
-  const revision = reviewAgainRevision(seen)
+  const revision = await reviewAgainRevision(seen)
   const initialOwnerReview = studio.ctx.projects.task(task.id)!
-  expect(revision).toEqual(reviewAgainRevision(initialOwnerReview))
+  expect(revision).toEqual(await reviewAgainRevision(initialOwnerReview))
   expect(canReviewAgain(initialOwnerReview)).toBe(true)
   let window = createApi(laptop.ctx, { ...apiHost, local: true })
   const send = () => window.handlers[REQUEST_REVIEW_AGAIN]!(task.id, revision)
@@ -2086,11 +2090,26 @@ it('recovers an exact review request after both linked profiles restart without 
   } finally {
     unsupported.mockRestore()
   }
+  const legacyTask = laptop.ctx.projects.task(legacy.id)!
+  const legacyRevision = JSON.stringify([legacyTask.projectId, legacyTask.ownerCounter ?? 0, reviewDeliveryRevision(legacyTask),
+    legacyTask.updatedAt, legacyTask.reviewAttempt, legacyTask.reviewRounds, legacyTask.reviewRoundLimit, legacyTask.reviewedAt,
+    null, null, null])
+  const checkOldCard = () => window.handlers[REVIEW_AGAIN_EXACT]!(legacy.id, legacyRevision)
+  await expect(checkOldCard()).rejects.toThrow(REVIEW_AGAIN_CLIENT_UPDATE)
+  expect(studio.ctx.projects.task(legacy.id)?.reviewRounds).toBe(4)
+  // Synthetic rows written by the preceding selector format, before reopening either profile.
+  const legacyHash = createHash('sha256').update(legacyRevision).digest('hex')
+  const legacyAt = Date.now()
+  studio.ctx.db.database.prepare(`INSERT INTO review_again_receipts
+    (project_id, task_id, owner_node, owner_counter, revision_hash, caller, requested_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    .run(project.id, legacy.id, owner.id, legacyTask.ownerCounter ?? 0, legacyHash, `peer:${senderId}`, legacyAt)
+  saveReviewAgain(laptop.ctx.db.database, reviewAgainScope(laptop.ctx, legacy.id), legacyHash)
+  const legacyReceipt = { status: 'requested', at: legacyAt }
   const call = laptop.ctx.nodes.call.bind(laptop.ctx.nodes)
   const beforeSend = vi.spyOn(laptop.ctx.nodes, 'call').mockImplementation((peer, method, ...args) =>
     method === REVIEW_AGAIN_EXACT ? Promise.reject(new Error('Request lost before reaching the owner.')) : call(peer, method, ...args))
   try {
-    await expect(window.handlers[REQUEST_REVIEW_AGAIN]!(unsent.id, reviewAgainRevision(laptop.ctx.projects.task(unsent.id)!)))
+    await expect(window.handlers[REQUEST_REVIEW_AGAIN]!(unsent.id, await reviewAgainRevision(laptop.ctx.projects.task(unsent.id)!)))
       .rejects.toThrow('before reaching the owner')
   } finally {
     beforeSend.mockRestore()
@@ -2116,6 +2135,8 @@ it('recovers an exact review request after both linked profiles restart without 
     expect(lostReceipt).toEqual({ status: 'requested', at: expect.any(Number) })
     const saved = pending()!
     expect(saved).toEqual({ requestId: expect.any(String), openedAt: expect.any(Number), delivery: undefined })
+    expect(laptop.ctx.db.database.prepare('SELECT revision_hash FROM pending_review_again WHERE task_id=?').get(task.id))
+      .toEqual({ revision_hash: createHash('sha256').update(revision).digest('hex') })
     drop.mockRestore()
     expect(studio.ctx.projects.task(task.id)?.reviewRounds).toBeUndefined()
     await studio.remote!.dispose()
@@ -2127,6 +2148,7 @@ it('recovers an exact review request after both linked profiles restart without 
     await reopened.ctx.plugin(Repair, { everyMs: 0 })
     await reopened.ctx.plugin(Log, { dataDir: ownerDir })
     reopened.ctx.projects.record(task.id, { result: 'Replacement delivery', reviewTree: 'second', reviewRounds: 5 })
+    reopened.ctx.projects.record(legacy.id, { result: 'Replacement for the old card', reviewRounds: 5 })
     laptop = await machine(false, senderDir)
     window = createApi(laptop.ctx, { ...apiHost, local: true })
     expect(laptop.ctx.nodes.self().id).toBe(senderId)
@@ -2135,24 +2157,45 @@ it('recovers an exact review request after both linked profiles restart without 
     const replacement = laptop.ctx.projects.task(task.id)!
     expect(replacement.reviewTree).toBe('second')
     expect(pending()).toEqual(saved)
-    await expect(window.handlers[REQUEST_REVIEW_AGAIN]!(task.id, reviewAgainRevision(replacement))).rejects.toThrow('Check or discard')
+    await expect(window.handlers[REQUEST_REVIEW_AGAIN]!(task.id, await reviewAgainRevision(replacement))).rejects.toThrow('Check or discard')
     const peer = reopened.remote!.status().devices.find(device => device.computer)!
     reopened.remote!.setLinkPermission(peer.id, { projects: 'all', agents: 'all', may: ['see state'] })
     await expect(recover()).rejects.toThrow(/not allowed|may not|permission|own window|from this device/i)
+    await expect(checkOldCard()).rejects.toThrow(/not allowed|may not|permission|own window|from this device/i)
     reopened.remote!.setLinkPermission(peer.id, { projects: 'all', agents: 'all', may: ['approve and merge'] })
     await vi.waitFor(() => expect(laptop.ctx.nodes.sharingFrom(owner.id)?.projects).toEqual([]))
     await expect(recover()).rejects.toThrow(/not allowed|may not|permission|own window|from this device/i)
+    await expect(checkOldCard()).rejects.toThrow(/not allowed|may not|permission|own window|from this device/i)
     reopened.remote!.setLinkPermission(peer.id, { projects: 'all', agents: 'all', may: LINK_ACTIONS })
     await vi.waitFor(() => expect(laptop.ctx.nodes.sharingFrom(owner.id)?.projects).toBe('all'))
     await expect(recover()).resolves.toEqual(lostReceipt)
+    await expect(recover(legacy.id)).resolves.toEqual(legacyReceipt)
+    await expect(checkOldCard()).resolves.toEqual(legacyReceipt)
+    expect(reopened.ctx.projects.task(legacy.id)).toMatchObject({ result: 'Replacement for the old card', reviewRounds: 5 })
+    expect((await reopened.ctx.log.query({ taskId: legacy.id, eventPrefix: 'review.asked_again' })).entries).toHaveLength(0)
     await expect(window.handlers[REVIEW_AGAIN_EXACT]!(task.id, revision)).resolves.toEqual(lostReceipt)
-    const olderOwner = vi.spyOn(laptop.ctx.nodes, 'call').mockRejectedValueOnce(new Error(`Unknown call ${REVIEW_AGAIN_RECEIPT}.`))
+    const { sessions } = reopened.remote as unknown as {
+      sessions: Map<string, { said(asking: typeof AT_THE_WINDOW): ReturnType<typeof createApi>['handlers'] }>
+    }
+    const ownerHandlers = sessions.get(peer.id)!.said(AT_THE_WINDOW)
+    const receiptHandler = ownerHandlers[REVIEW_AGAIN_RECEIPT]!
+    const legacyRestart = vi.spyOn(ownerHandlers, REVIEW_AGAIN_EXACT)
+    delete ownerHandlers[REVIEW_AGAIN_RECEIPT]
     try {
       await expect(recover()).rejects.toThrow('Update Runtime')
-      expect(olderOwner).toHaveBeenCalledOnce()
-      expect(olderOwner.mock.calls[0]?.[1]).toBe(REVIEW_AGAIN_RECEIPT)
+      await expect(checkOldCard()).rejects.toThrow('Update Runtime')
+      expect(legacyRestart).not.toHaveBeenCalled()
     } finally {
-      olderOwner.mockRestore()
+      ownerHandlers[REVIEW_AGAIN_RECEIPT] = receiptHandler
+      legacyRestart.mockRestore()
+    }
+    const olderDenied = vi.spyOn(laptop.ctx.nodes, 'call')
+      .mockRejectedValueOnce(new Error(`This computer is not allowed to ${LINK_ACTIONS[5]} here.`))
+    try {
+      await expect(recover()).rejects.toThrow('Update Runtime')
+      expect(olderDenied).toHaveBeenCalledOnce()
+    } finally {
+      olderDenied.mockRestore()
     }
     const ownerWindow = createApi(reopened.ctx, { ...apiHost, local: true })
     const hash = createHash('sha256').update(revision).digest('hex')

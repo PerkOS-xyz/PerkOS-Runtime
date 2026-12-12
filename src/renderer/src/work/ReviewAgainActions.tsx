@@ -26,7 +26,7 @@ export function ReviewAgainActions({ task, eligible, empty }: { task: Task; elig
   }
 
   const request = () => void run(async () => {
-    try { setOutcome(await requestReviewAgain(task.id, reviewAgainRevision(task))) }
+    try { setOutcome(await requestReviewAgain(task.id, await reviewAgainRevision(task))) }
     finally { setPending(await pendingReviewAgain(task.id).catch(() => undefined) ?? null) }
   })
 
