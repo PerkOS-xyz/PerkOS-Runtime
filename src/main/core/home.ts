@@ -10,7 +10,7 @@
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { repositoryComponent } from '../../shared/desks'
-import { homeBuildingTasks, homeTaskTotals } from '../../shared/board-stats'
+import { homeBoardDetails, homeBuildingTasks, homeTaskTotals } from '../../shared/board-stats'
 import { needsYou } from '../../shared/needs-you'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { projectChatId } from '../../shared/chats'
@@ -52,29 +52,12 @@ function projectHome(tasks: readonly Task[], components: ProjectHome['components
   if (flow !== undefined) {
     for (const { id, name, status } of tasks) flow[status].push({ id, name })
   }
-  const open = tasks.filter(task => task.status !== 'Done')
-  const problems = { failed: 0, sentBack: 0, mergeBlocked: 0 }
-  for (const task of open) {
-    const latest = task.reviews?.at(-1)
-    if (repository && task.mergeRequest?.state === 'blocked') problems.mergeBlocked++
-    else if (task.dispatchState === 'failed' || latest?.state === 'failed') problems.failed++
-    else if (latest?.state === 'sent back') problems.sentBack++
-  }
-  const now = Date.now()
-  const midnight = new Date(now).setHours(0, 0, 0, 0)
-  const merged = tasks.filter(task => task.mergeRequest?.state === 'merged' || task.proof?.some(line => line.status === 'passed' && line.label === 'Merged'))
   return {
     components: components.filter(component => (component !== 'flow' || development) && (repository || !repositoryComponent(component))),
     ...(flow === undefined ? {} : { flow }),
     repository,
-    problems,
+    ...homeBoardDetails(tasks, repository),
     pullRequests,
-    merges: repository ? tasks.filter(task => task.mergeRequest?.state === 'merged').length : 0,
-    mergedToday: new Set(merged.flatMap(task => {
-      const proof = task.proof?.find(line => line.status === 'passed' && line.label === 'Merged')
-      const at = task.mergeRequest?.mergedAt ?? proof?.at ?? task.statusAt ?? task.updatedAt
-      return at >= midnight && at <= now ? [task.mergeRequest?.pr || task.pr || task.id] : []
-    })).size,
   }
 }
 
