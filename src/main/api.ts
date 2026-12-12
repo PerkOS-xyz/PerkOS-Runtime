@@ -104,7 +104,7 @@ import { handoverOperationId, validHandoverCounter, validPlacementGeneration, ty
 import { AT_THE_COMPUTER } from './plugins/desks'
 import { isDeskImport } from './plugins/desks/portable'
 import { isLinkedRequestId } from '../shared/linked-timeout'
-import { APPROVE_FOLDER_DELIVERY, folderDeliveryApprovalRevision, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryLabel, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewNoteReceipt, type ReviewSendBackReceipt } from '../shared/review'
+import { APPROVE_FOLDER_DELIVERY, canReviewAgain, folderDeliveryApprovalRevision, REVIEW_AGAIN_CHANGED, REVIEW_AGAIN_EXACT, reviewAgainRevision, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryLabel, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewNoteReceipt, type ReviewSendBackReceipt } from '../shared/review'
 import { isPrivacyLabel } from '../shared/knowledge-privacy'
 import { setKnowledgeScopePrivacy } from './core/knowledge-keys'
 
@@ -2344,6 +2344,35 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (task === undefined) throw new Error('That task no longer exists.')
       if (ctx.get('repair')?.reviewAgain(task, by) !== true) throw new Error('It cannot be reviewed again right now: it is being reviewed or merged, or everything is stopped.')
     }),
+    [REVIEW_AGAIN_EXACT]: (id, value) => {
+      if (!windowCaller && !desktopPeer) throw new Error(NOT_FROM_A_DEVICE)
+      const taskId = text(id, 'task')
+      const revision = text(value, 'review revision')
+      if (revision.length > 4_096) throw new Error(REVIEW_AGAIN_CHANGED)
+      return onOwner(taskId, REVIEW_AGAIN_EXACT, [revision], async currentId => {
+        const current = (): Task => {
+          const task = ctx.projects.task(currentId)
+          if (!task || !ctx.projects.owns(task) || !visibleToCaller(task.projectId)) throw new Error(REVIEW_AGAIN_CHANGED)
+          if (host.peer !== undefined) {
+            const grant = linkGrants.get(ctx.root)?.(host.peer)
+            if (grant === undefined || !linkCall(ctx, grant, REVIEW_AGAIN_EXACT, [currentId, revision]).allowed) throw new Error(NOT_FROM_A_DEVICE)
+          }
+          if (reviewAgainRevision(task) !== revision || !canReviewAgain(task) || hasPendingMergeSubmission(task)) {
+            throw new Error(REVIEW_AGAIN_CHANGED)
+          }
+          return task
+        }
+        current()
+        const editing = ctx.work.finishTaskEditing(currentId)
+        if (editing) await editing
+        if (ctx.get('repair')?.reviewAgain(current(), by) !== true) throw new Error(REVIEW_AGAIN_CHANGED)
+      }).catch((error: unknown) => {
+        if (error instanceof Error && error.message === `Unknown call ${REVIEW_AGAIN_EXACT}.`) {
+          throw new Error('Update Runtime on the computer that owns this review, then refresh the task.')
+        }
+        throw error
+      })
+    },
     'tasks.note': (id, note, restart) => {
       const from = startsBy()
       return onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), from, restart === true))

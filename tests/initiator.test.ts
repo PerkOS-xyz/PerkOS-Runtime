@@ -12,6 +12,7 @@ import { callTool } from '../src/coordinator/tools'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Coordinator } from '../src/main/core/coordinator'
+import { Repair } from '../src/main/core/repair'
 import { Roster } from '../src/main/core/roster'
 import { Health } from '../src/main/core/health'
 import { Log } from '../src/main/core/log'
@@ -27,7 +28,7 @@ import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../src/sha
 import { linkGrants } from '../src/main/link-permission'
 import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, REVIEW_CRITERION_CAPTURE, reviewChecksRevision, type ReviewArtifact } from '../src/shared/review-criterion-evidence'
 import { criterionEvidenceRevision, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../src/shared/review-feedback'
-import { REVIEW_SEND_BACK_RECEIPT, reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
+import { REVIEW_AGAIN_CHANGED, REVIEW_AGAIN_EXACT, REVIEW_SEND_BACK_RECEIPT, reviewAgainRevision, reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { reviewSource, Work } from '../src/main/core/work'
@@ -1144,4 +1145,70 @@ it('journals the applied high effort beside the runtime-reported model', async (
     .toMatchObject({ model: 'reported-model', effort: 'high' })
   expect(ctx.projects.task(task.id)?.observedRuntime).toMatchObject({ model: 'reported-model', effort: 'high' })
   expect(ctx.bots.get(cook.id)?.observedRuntime).toMatchObject({ model: 'reported-model', effort: 'high' })
+})
+
+
+it('starts another review only for the delivery and round confirmed at this window', async () => {
+  await ctx.plugin(Repair, { everyMs: 0 })
+  const builder = ctx.bots.create({ name: 'Writer', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Delivery', agentId: builder.id })
+  const first = ctx.projects.record(task.id, { status: 'Review', result: 'Delivery', reviewTree: 'snapshot',
+    reviewRounds: 4, reviewNotice: 'Needs another review.' })
+  const old = reviewAgainRevision(first)
+  const current = ctx.projects.record(task.id, { reviewRounds: 5 })
+  const revision = reviewAgainRevision(current)
+  await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, old)).rejects.toThrow(REVIEW_AGAIN_CHANGED)
+  expect(ctx.projects.task(task.id)?.reviewRounds).toBe(5)
+  await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, revision)).resolves.toBeUndefined()
+  expect(ctx.projects.task(task.id)?.reviewRounds).toBeUndefined()
+  await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, revision)).rejects.toThrow(REVIEW_AGAIN_CHANGED)
+  const waitingMerge = ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', reviewRounds: 6 })
+  await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, reviewAgainRevision(waitingMerge))).rejects.toThrow(REVIEW_AGAIN_CHANGED)
+  expect(ctx.projects.task(task.id)).toMatchObject({ dispatchState: 'awaiting_merge', reviewRounds: 6 })
+  expect((await ctx.log.query({ taskId: task.id, eventPrefix: 'review.asked_again' })).entries).toHaveLength(1)
+})
+
+it('keeps a replacement Review intact when a stale linked card or old owner cannot make the exact request', async () => {
+  await ctx.plugin(Repair, { everyMs: 0 })
+  const owner = ctx.nodes.self()
+  const laptop = { id: 'node-studio', name: 'Laptop' }
+  const builder = ctx.bots.create({ name: 'Writer', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Delivery', agentId: builder.id })
+  const first = ctx.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewTree: 'first',
+    reviewRounds: 4, reviewNotice: 'Needs another review.' })
+  const current = ctx.projects.record(task.id, { result: 'Replacement delivery', reviewTree: 'replacement', reviewRounds: 4 })
+  const self = vi.spyOn(ctx.nodes, 'self').mockReturnValue(laptop)
+  const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...owner, state: 'online', url: 'https://owner.invalid', linkedAt: 0, queued: [] }])
+  let legacy = false
+  const sent: string[] = []
+  const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args, asking) => {
+    expect(nodeId).toBe(owner.id)
+    sent.push(method)
+    if (legacy) throw new Error(`Unknown call ${method}.`)
+    self.mockReturnValue(owner)
+    try { return await call({ ...studio, asking }, method, ...args) }
+    finally { self.mockReturnValue(laptop) }
+  })
+  let permission: LinkPermission = {
+    projects: [project.id], agents: [builder.id], may: ['see state', 'approve and merge'], givenBy: owner.id, givenAt: 0, completed: 0,
+  }
+  linkGrants.set(ctx.root, () => permission)
+  const retry = (seen: Task) => call(windowHost, REVIEW_AGAIN_EXACT, task.id, reviewAgainRevision(seen))
+  try {
+    await expect(retry(first)).rejects.toThrow(REVIEW_AGAIN_CHANGED)
+    expect(ctx.projects.task(task.id)?.reviewRounds).toBe(4)
+    legacy = true
+    await expect(retry(current)).rejects.toThrow('Update Runtime on the computer that owns')
+    expect(ctx.projects.task(task.id)?.reviewRounds).toBe(4)
+    legacy = false
+    permission = { ...permission, may: ['see state'] }
+    await expect(retry(current)).rejects.toThrow()
+    expect(ctx.projects.task(task.id)?.reviewRounds).toBe(4)
+    permission = { ...permission, may: ['see state', 'approve and merge'] }
+    await expect(retry(current)).resolves.toBeUndefined()
+    expect(ctx.projects.task(task.id)?.reviewRounds).toBeUndefined()
+    expect(sent.every(method => method === REVIEW_AGAIN_EXACT)).toBe(true)
+  } finally { forward.mockRestore(); self.mockRestore(); list.mockRestore() }
 })

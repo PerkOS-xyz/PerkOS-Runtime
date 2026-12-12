@@ -7,7 +7,7 @@ import { useState } from 'react'
 import { Check, CircleAlert, ExternalLink, GitMerge, RotateCcw, Sparkles } from 'lucide-react'
 import type { ChatMessage, Task } from '../../../shared/contract'
 import { reviewExit } from '../../../shared/review-exits'
-import { savedFolderDelivery } from '../../../shared/review'
+import { reviewAgainRevision, savedFolderDelivery } from '../../../shared/review'
 import { ACTION_LABELS, actionsFor, canDo, type Decision, type DeskAction, forDesk, type NewsItem, type SparkyStatus, type StatusItem, statusLines } from '../../../shared/sparky-status'
 import { isBuilderWait } from '../../../shared/activity'
 import { pullLabel, taskLabel } from '../../../shared/tasks'
@@ -47,6 +47,7 @@ export async function runDecision(projectId: string, asked: Asked, taskIds: read
       } else if (asked.action === 'review-again') {
         const message = item.messages?.find(each => each.action === 'review-again')
         if (message !== undefined) await window.perkos.coordination.act(projectId, message.id)
+        else if (atTheWindow()) await window.perkos.tasks.reviewAgainExact(task.id, reviewAgainRevision(task))
         else await window.perkos.tasks.reviewAgain(task.id)
       } else if (asked.action === 'drop-wait') {
         const message = item.messages?.find(each => each.action === 'drop-wait')

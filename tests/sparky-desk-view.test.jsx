@@ -12,6 +12,7 @@ import { HomeView } from '../src/renderer/src/home/HomeView'
 import { SparkyUpdate } from '../src/renderer/src/nodes/LocalUpdate'
 import * as recap from '../src/shared/recap'
 import { sparkyAvailability } from '../src/shared/sparky-recovery'
+import { reviewAgainRevision } from '../src/shared/review'
 import { sparkyStatus } from '../src/shared/sparky-status'
 
 vi.mock('../src/renderer/src/avatars/AgentOrb', () => ({ AgentOrb: () => null }))
@@ -52,7 +53,7 @@ beforeEach(() => {
     projects: { sparky: { history: vi.fn().mockResolvedValue([card]), send: vi.fn().mockResolvedValue({ turnId: 'x' }), status: vi.fn().mockResolvedValue(), did: vi.fn().mockResolvedValue(), read: vi.fn().mockResolvedValue(), clear: vi.fn().mockResolvedValue(), stop: vi.fn().mockResolvedValue() } },
     coordination: { get: vi.fn().mockResolvedValue({ messages }), act: vi.fn().mockResolvedValue(), done: vi.fn().mockResolvedValue() },
     desks: { get: vi.fn().mockResolvedValue({ id: 'research' }) },
-    tasks: { approve: vi.fn().mockResolvedValue({}), sendBack: vi.fn().mockResolvedValue(), reviewAgain: vi.fn().mockResolvedValue(), update: vi.fn().mockResolvedValue({}), start: vi.fn().mockResolvedValue() },
+    tasks: { approve: vi.fn().mockResolvedValue({}), sendBack: vi.fn().mockResolvedValue(), reviewAgain: vi.fn().mockResolvedValue(), reviewAgainExact: vi.fn().mockResolvedValue(), update: vi.fn().mockResolvedValue({}), start: vi.fn().mockResolvedValue() },
     openExternal: vi.fn().mockResolvedValue(),
     onEvent: () => () => undefined,
   }
@@ -485,7 +486,8 @@ it('reviews again and drops a wait through Sparky\'s own actions when he asked, 
   await click(button('Review again 2', group('cancelled')))
   await click(button('Review again 2', dialog()))
   expect(api.coordination.act).toHaveBeenCalledWith('p', 'q5')
-  expect(api.tasks.reviewAgain.mock.calls).toEqual([['t6']])
+  expect(api.tasks.reviewAgainExact.mock.calls).toEqual([['t6', reviewAgainRevision(tasks.find(task => task.id === 't6'))]])
+  expect(api.tasks.reviewAgain).not.toHaveBeenCalled()
   expect(api.projects.sparky.did).toHaveBeenLastCalledWith('p', 'review-again', ['t5', 't6'], [], undefined)
 
   await click(button('Drop the wait', item('TASK-4')))

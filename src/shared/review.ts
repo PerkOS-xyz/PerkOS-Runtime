@@ -6,6 +6,8 @@ import { missingCaptureSummary } from './proof'
 
 export const SEND_BACK_REVIEW = 'tasks.sendBackReview'
 export const REVIEW_SEND_BACK_RECEIPT = 'tasks.reviewSendBackReceipt'
+export const REVIEW_AGAIN_EXACT = 'tasks.reviewAgainExact'
+export const REVIEW_AGAIN_CHANGED = 'This review changed. Refresh the task before requesting another review.'
 
 export interface ReviewNoteReceipt {
   status: 'recorded'
@@ -34,6 +36,14 @@ export function reviewDeliveryRevision(task: Task): string {
     task.mergeRequest?.id, task.mergeRequest?.head, task.mergeRequest?.state,
     task.notes?.findLast(note => note.kind === 'send-back')?.id,
   ])
+}
+
+/** The delivery and the review round that the person chose to restart. */
+export function reviewAgainRevision(task: Task): string {
+  const last = task.reviews?.at(-1)
+  return JSON.stringify([task.projectId, task.ownerCounter ?? 0, reviewDeliveryRevision(task), task.updatedAt,
+    task.reviewAttempt, task.reviewRounds, task.reviewRoundLimit, task.reviewedAt,
+    last?.id, last?.state, last?.finishedAt])
 }
 
 export function reviewDeliveryLabel(task: Task): string | undefined {
