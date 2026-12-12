@@ -1,9 +1,22 @@
+import { randomUUID } from 'node:crypto'
+
+export interface TaskWorkerRun {
+  projectId: string
+  taskId: string
+  runId: string
+  ownerNode: string
+  ownerCounter: number
+}
+
+type TaskWorkerAssignment = TaskWorkerRun & { deviceId: string }
+
 export interface WorkOrder {
   agentId: string
   folder: string
   prompt: string
   offeredAt: number
   takenAt?: number
+  assignment?: TaskWorkerAssignment & { id: string }
 }
 
 interface PendingOrder {
@@ -17,7 +30,7 @@ export class WorkOrders {
 
   async offer(
     order: { agentId: string; folder: string; prompt: string },
-    { signal, takeWithinMs = 10 * 60_000 }: { signal?: AbortSignal; takeWithinMs?: number } = {},
+    { signal, takeWithinMs = 10 * 60_000, assignment }: { signal?: AbortSignal; takeWithinMs?: number; assignment?: TaskWorkerAssignment } = {},
   ): Promise<string> {
     const { agentId } = order
     if (this.orders.has(agentId)) throw new Error('This agent already has an open work order.')
@@ -30,7 +43,7 @@ export class WorkOrders {
       }, takeWithinMs).unref()
       const stopTimer = () => clearTimeout(timer)
       this.orders.set(agentId, {
-        order: { ...order, offeredAt: Date.now() },
+        order: { ...order, offeredAt: Date.now(), ...(assignment === undefined ? {} : { assignment: { ...assignment, id: randomUUID() } }) },
         stopTimer,
         finish: result => {
           this.orders.delete(agentId)

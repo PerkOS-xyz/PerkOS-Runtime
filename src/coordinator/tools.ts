@@ -44,7 +44,7 @@ export const tools = [
   tool('work_handoff_respond', 'Acknowledge or decline an exact Desk handoff returned by work_next. Use its taskId, runId, requestId and followUpTaskId. Repeat the same decision to recover its receipt.', {
     task: string, run_id: string, request_id: string, follow_up_task: string, decision: { ...string, enum: ['acknowledged', 'declined'] },
   }, ['task', 'run_id', 'request_id', 'follow_up_task', 'decision']),
-  tool('work_hand_in', 'Hand in your finished task with one or two sentences on what changed. The app runs checks and handles review and merge. Call work_next again for the next task.', { summary: string }, ['summary']),
+  tool('work_hand_in', 'Hand in your finished task with one or two sentences on what changed. When work_next returns an assignmentId, pass it as assignment_id to submit only that assignment. Submitted means checks and Review are still separate. Call work_next again for the next task.', { summary: string, assignment_id: string }, ['summary']),
   tool('work_release', 'Give back the task if you cannot finish it. Say why, then call work_next for the next task.', { reason: string }, ['reason']),
   tool('list_projects', 'List project IDs and names.'),
   tool('routine_list', 'List the scheduled routines for a project.', { project: string }, ['project']),
@@ -210,6 +210,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     return 'No task is waiting.'
   }
   if (name === 'work_hand_in') {
+    if (input.assignment_id !== undefined) return client.call('work.handInExact', [s('assignment_id'), s('summary')])
     await client.call('work.handIn', [s('summary')])
     return 'Task handed in.'
   }

@@ -5,6 +5,7 @@
  */
 import type { AccessMode, ApprovalView, Bot, CommandOutcome, ChatMessage, Project, RouteClass, RuntimeIdentity, RuntimeStatus, ToolView } from '../../shared/contract'
 import type { Context } from '@deepseek-ai/cordis'
+import type { TaskWorkerRun } from './work-orders'
 import { buildAgentExclusion, BUILD_AGENT_EXCLUDED, type RouterStatus } from '../../shared/routing'
 import { answers, buildCandidates, buildersFor, NO_ACCESS_BUILDER, NO_BUILDER, runtimeAccess } from '../../shared/setup'
 import { buildAccessNotice } from '../../shared/command-status'
@@ -44,6 +45,8 @@ export interface RuntimeChatRequest {
   /** Earlier turns plus the new user message, oldest first. */
   messages: ChatMessage[]
   signal: AbortSignal
+  /** The owner-authenticated build identity, only sent to the outside session runtime. */
+  taskWorkerRun?: TaskWorkerRun
   seatTools?: import('../plugins/tool-plugins/seat').SeatTools
   /**
    * Work in this folder with the agent's own tools, as far as `access` lets it.
