@@ -327,6 +327,7 @@ export async function activateKernelCloudTask(options: Pick<Reservation, 'intent
     field(attestation, 'taskId') === subject.taskId && field(attestation, 'taskRevision') === subject.taskRevision &&
     Buffer.byteLength(JSON.stringify(body)) <= 24 * 1024, command)
   signal.throwIfAborted()
+  // Silent: A lost reply may follow a committed activation. Preserve aborts and recover the same materialized task.
   const answer = await post(endpoint(destination, deviceIdentity), command, grant.token, body, signal).catch(() => {
     signal.throwIfAborted()
     throw new Error('Kernel did not confirm activation. Recover the same materialized task.')
