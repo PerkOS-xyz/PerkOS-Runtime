@@ -71,7 +71,7 @@ function SavedScreenshot({ taskId, projectId, capture, origin, label }: {
   </div>
 }
 
-function SavedCheck({ taskId, projectId, check, origin, linked }: {
+export function SavedCheck({ taskId, projectId, check, origin, linked }: {
   taskId: string; projectId: string; check: ReviewCheckRef; origin: string | undefined; linked: boolean
 }) {
   const [open, setOpen] = useState(false)

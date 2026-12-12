@@ -10,6 +10,7 @@ import { buildAgentExclusion } from '../../../shared/routing'
 import { supportsReview } from '../../../shared/review'
 import { runtimeAccess } from '../../../shared/setup'
 import { hasUnseen } from '../../../shared/unseen'
+import { readReviewCheckRef, reviewCheckLink } from '../../../shared/review-criterion-evidence'
 import { field } from '../../core/json'
 import { readJson, writeJson } from '../../core/store'
 import { requireDeskHandoffQuota } from './handoff-quota'
@@ -37,9 +38,13 @@ function readDraft(value: unknown): DeskHandoffDraft {
   if (tokenBudget !== undefined && (typeof tokenBudget !== 'number' || !Number.isSafeInteger(tokenBudget)
     || tokenBudget < 1 || tokenBudget > DESK_HANDOFF_LIMITS.tokenBudget)) throw new Error('Enter a valid handoff token budget.')
   const outputFile = readHandoffOutputFile(field(value, 'outputFile'))
+  const check = field(value, 'reviewCheck')
+  const reviewCheck = readReviewCheckRef(check)
+  if (check !== undefined && reviewCheck === undefined) throw new Error('Choose a saved check from this task’s Review evidence.')
   return { requestId, runId: bounded('runId', 120), fromSeat: bounded('fromSeat', 40), toSeat: bounded('toSeat', 40),
     brief: bounded('brief', DESK_HANDOFF_LIMITS.brief), acceptance: bounded('acceptance', DESK_HANDOFF_LIMITS.acceptance),
-    ...(typeof tokenBudget === 'number' ? { tokenBudget } : {}), ...(outputFile === undefined ? {} : { outputFile }) }
+    ...(typeof tokenBudget === 'number' ? { tokenBudget } : {}), ...(outputFile === undefined ? {} : { outputFile }),
+    ...(reviewCheck === undefined ? {} : { reviewCheck }) }
 }
 
 type Scope = { task: Task; senders: DeskHandoffSeat[]; recipients: DeskHandoffSeat[]; permissionDigest?: string }
@@ -53,7 +58,8 @@ function receiptFor(record: DeskHandoff) {
     taskId: createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 32),
     fingerprint: createHash('sha256').update(JSON.stringify([...identity, record.attemptId, record.ownerCounter,
       record.from.agentId, record.from.id, record.to.agentId, record.to.id, record.permissionDigest,
-      record.brief, record.acceptance, record.tokenBudget, ...(record.outputFile === undefined ? [] : [record.outputFile])])).digest('hex'),
+      record.brief, record.acceptance, record.tokenBudget, ...(record.outputFile === undefined ? [] : [record.outputFile]),
+      ...(record.reviewCheck === undefined ? [] : [['review-check', record.reviewCheck]])])).digest('hex'),
   }
 }
 
@@ -207,9 +213,10 @@ export class DeskHandoffs {
     const records = this.records(scope)
     const saved = records.find(record => record.requestId === draft.requestId)
     if (saved !== undefined) {
-      const { requestId, runId, from, to, brief, acceptance, tokenBudget, outputFile } = saved
+      const { requestId, runId, from, to, brief, acceptance, tokenBudget, outputFile, reviewCheck } = saved
       const original = { requestId, runId, fromSeat: from.id, toSeat: to.id, brief, acceptance,
-        ...(tokenBudget === undefined ? {} : { tokenBudget }), ...(outputFile === undefined ? {} : { outputFile }) }
+        ...(tokenBudget === undefined ? {} : { tokenBudget }), ...(outputFile === undefined ? {} : { outputFile }),
+        ...(reviewCheck === undefined ? {} : { reviewCheck }) }
       if (JSON.stringify(original) !== JSON.stringify(draft)) throw new Error('This handoff request already has different details.')
       return saved
     }
@@ -223,14 +230,17 @@ export class DeskHandoffs {
       throw new Error('These seats already have a pending handoff for this attempt.')
     }
     if (records.length >= MAX_HANDOFFS) throw new Error('This task already has its full handoff history.')
-    const { requestId, runId, brief, acceptance, tokenBudget, outputFile } = draft
+    const { requestId, runId, brief, acceptance, tokenBudget, outputFile, reviewCheck } = draft
+    if (reviewCheck !== undefined && reviewCheckLink(task, reviewCheck) === undefined) {
+      throw new Error('Choose a saved check from this task’s Review evidence.')
+    }
     const createdAt = Date.now()
     const recipient = this.ctx.bots.get(to.agentId)
     const recipientSession = recipient?.runtime === 'session' ? recipient.model : undefined
     const handoff: DeskHandoff = { requestId, projectId, taskId, runId, attemptId: attempt.attemptId, runNumber: attempt.runNumber, from, to,
       brief, acceptance, permissionDigest: scope.permissionDigest, ...(task.ownerCounter === undefined ? {} : { ownerCounter: task.ownerCounter }),
       ...(tokenBudget === undefined ? {} : { tokenBudget }), ...(outputFile === undefined ? {} : { outputFile }),
-      ...(recipientSession ? { recipientSession } : {}),
+      ...(reviewCheck === undefined ? {} : { reviewCheck }), ...(recipientSession ? { recipientSession } : {}),
       state: 'pending', createdAt, expiresAt: createdAt + LIFETIME }
     writeJson(this.file(task), [...records, handoff])
     return handoff

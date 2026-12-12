@@ -9,6 +9,10 @@ import { DESK_COLUMNS_FORMAT, type Desk, deskCard, readDesk } from '../src/share
 import { buildApi, type Call } from '../src/shared/client'
 import { answersOf, firstTaskSeat, startState, withLook, type DeskSetupOutcome } from '../src/shared/desk-wizard'
 import { readAction } from '../src/shared/sparky-actions'
+import { reviewDeliveryRevision } from '../src/shared/review'
+import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CRITERION_CHECK } from '../src/shared/review-criterion-evidence'
+import { taskJournal } from '../src/main/core/attempt-journal'
+import { checkJournal } from '../src/main/core/proof'
 import type { Task } from '../src/shared/contract'
 import { type ApiHost, COMPUTER_ONLY, createApi, NOT_FROM_A_DEVICE, VIEW_CALLS, WORK_PERMISSION } from '../src/main/api'
 import { PERSON_APPROVED } from '../src/shared/review-exits'
@@ -491,6 +495,54 @@ describe('the desks this computer has', () => {
       ctx = await core(dataDir)
       expect(ctx.desks.handoffs?.view(project.id, task.id).handoffs).toEqual([{ ...accepted, followUp: { state: 'ready' } }])
     } finally { await ctx.fiber.dispose() }
+  })
+
+  it('attaches a prior Review check from this task without extending review access', async () => {
+    const dataDir = catalogueFolder()
+    const ctx = await core(dataDir)
+    await ctx.plugin(Usage, { dataDir })
+    const host = { pickFolder: async () => undefined, openExternal: async () => {} }
+    const local = createApi(ctx, { ...host, local: true })
+    const paired = createApi(ctx, { ...host, local: false, mcp: true, scope: 'coordinate' })
+    try {
+      const { project, task, draft } = await handedWork(ctx)
+      const criterion = { kind: 'criterion', line: 1, text: 'No duplicate bookings.' }
+      ctx.projects.updateTask(task.id, { acceptance: criterion.text })
+      const proof = { executionReceipt: randomUUID(), status: 'failed' as const, label: 'Booking check', at: Date.now(), command: 'npm run test:bookings' }
+      const prior = ctx.projects.recordBuild(task.id, { status: 'Review', attempt: task.attempt, proof: [proof] })
+      checkJournal(ctx.log, taskJournal(prior))(proof, 42, 'Synthetic private check output')
+      const reviewCheck = { runId: prior.attempt!.runId, revision: reviewDeliveryRevision(prior), line: criterion.line,
+        criterionHash: createHash('sha256').update(criterion.text).digest('hex'), receipt: proof.executionReceipt }
+      await local.handlers[LINK_REVIEW_CRITERION_EVIDENCE]!(task.id, reviewCheck.revision, criterion, { kind: 'check', receipt: reviewCheck.receipt })
+      const current = ctx.projects.recordBuild(task.id, { status: 'Review',
+        attempt: { ...prior.attempt!, runId: 'next-booking-run', runNumber: 2, attemptId: task.id + ':2' }, proof: [] })
+      const request = { ...draft, runId: current.attempt!.runId, reviewCheck }
+      const offer = (input = request, projectId = project.id) => local.handlers['tasks.offerDeskHandoff']!(projectId, task.id, input)
+      expect(() => offer({ ...request, reviewCheck: { ...reviewCheck, runId: current.attempt!.runId } })).toThrow('Choose a saved check')
+      expect(() => offer({ ...request, reviewCheck: { ...reviewCheck, line: 2 } })).toThrow('Choose a saved check')
+      const unrelated = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other Desk' })
+      expect(() => offer(request, unrelated.id)).toThrow('task in this project')
+      const offered = offer()
+      expect(offered).toMatchObject({ state: 'pending', runId: current.attempt!.runId, reviewCheck })
+      expect(offer()).toEqual(offered)
+      expect(() => offer({ ...request, reviewCheck: { ...reviewCheck, receipt: randomUUID() } })).toThrow('different details')
+      const args = [project.id, task.id, draft.requestId] as const
+      local.handlers['tasks.decideDeskHandoff']!(...args, 'accepted')
+      const held = local.handlers['tasks.createDeskHandoffFollowUp']!(...args)
+      expect(held).toMatchObject({ dispatchState: 'held', prompt: draft.brief })
+      expect(held).not.toHaveProperty('reviewCheck')
+      await expect(local.handlers[REVIEW_CRITERION_CHECK]!(task.id, project.id, reviewCheck))
+        .resolves.toEqual({ status: 'failed', finishedAt: expect.any(Number), durationMs: 42 })
+      await expect(paired.handlers[REVIEW_CRITERION_CHECK]!(task.id, project.id, reviewCheck)).rejects.toThrow('unavailable')
+      ctx.projects.record(task.id, { reviewCriterionEvidence: [] })
+      expect(offer()).toMatchObject({ state: 'accepted', reviewCheck })
+      await expect(local.handlers[REVIEW_CRITERION_CHECK]!(task.id, project.id, reviewCheck)).rejects.toThrow('unavailable')
+      expect(ctx.projects.board(project.id)).toHaveLength(2)
+    } finally {
+      local.dispose()
+      paired.dispose()
+      await ctx.fiber.dispose()
+    }
   })
 
   it('creates one held follow-up for the accepted Desk handoff even when the response is lost', async () => {

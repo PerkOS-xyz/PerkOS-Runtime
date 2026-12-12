@@ -62,7 +62,7 @@ import { LINK_ACTIONS, MAX_BUILDER_LIMIT } from '../shared/contract'
 import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import { artifactProof, CAPTURE_UNAVAILABLE, CHECK_RECEIPT_UNAVAILABLE, readVerifiedCapture, reviewCheckStates, savedReviewCheck, verifiedCaptureData, verifiedReviewArtifact } from './core/review-criterion-evidence'
-import { LINK_REVIEW_CRITERION_EVIDENCE, readReviewArtifact, readReviewCaptureRef, readReviewCheckReceipt, readReviewCheckRef, REVIEW_CHECKS, reviewChecksRevision, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT, type ReviewCaptureRef, type ReviewCheckRef } from '../shared/review-criterion-evidence'
+import { LINK_REVIEW_CRITERION_EVIDENCE, readReviewArtifact, readReviewCaptureRef, readReviewCheckReceipt, readReviewCheckRef, reviewCheckLink, REVIEW_CHECKS, reviewChecksRevision, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT, type ReviewCaptureRef, type ReviewCheckRef } from '../shared/review-criterion-evidence'
 import { isSavedReviewDiffText, readSavedReviewDiff, saveReviewDiff } from './core/review-diff-store'
 import { readReviewDiffRef, REVIEW_CRITERION_DIFF, type ReviewDiffRef } from '../shared/review-criterion-evidence'
 import { gitReviewLineMatches, gitReviewPatch } from './core/git-review-feedback'
@@ -2529,11 +2529,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
             throw new Error(CHECK_RECEIPT_UNAVAILABLE)
           }
         }
-        const entry = task.reviewCriterionEvidence?.find(group => group.runId === ref.runId && group.revision === ref.revision)
-        const link = entry?.links.find(item => item.line === ref.line && item.criterionHash === ref.criterionHash
-          && item.artifact.kind === 'check' && item.artifact.receipt === ref.receipt)
-        if (entry === undefined || link === undefined) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
-        return { link, attempt: entry.attempt }
+        const saved = reviewCheckLink(task, ref)
+        if (saved === undefined) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
+        return saved
       }
       const saved = lookup()
       const origin = saved.link.checkComputer

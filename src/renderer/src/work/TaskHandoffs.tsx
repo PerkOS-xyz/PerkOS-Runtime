@@ -1,5 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { Task } from '../../../shared/contract'
+import { reviewCheckLink, type ReviewCheckRef } from '../../../shared/review-criterion-evidence'
+import { SavedCheck } from './ReviewCriterionEvidence'
 import { DESK_HANDOFF_LIMITS, type DeskHandoffDecision, type DeskHandoffState, type DeskHandoffView, type LinkedDeskHandoffDestination, type LinkedDeskHandoffPreview, type LinkedDeskOfferDecisionReceipt, type LinkedDeskOfferResult } from '../../../shared/desk-handoff'
 
 const LABELS: Record<DeskHandoffState, string> = {
@@ -31,6 +33,12 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const [acceptance, setAcceptance] = useState('')
   const [budget, setBudget] = useState('')
   const [outputFile, setOutputFile] = useState('')
+  const [reviewCheckKey, setReviewCheckKey] = useState('')
+  const reviewChecks = useMemo(() => (task.reviewCriterionEvidence ?? []).flatMap(entry => entry.links.flatMap(link => {
+    if (link.artifact.kind !== 'check') return []
+    const ref = { runId: entry.runId, revision: entry.revision, line: link.line, criterionHash: link.criterionHash, receipt: link.artifact.receipt }
+    return [{ key: JSON.stringify(ref), ref, title: `Attempt ${entry.attempt} · ${link.criterion} · ${link.label}` }]
+  })), [task.reviewCriterionEvidence])
   const runId = attempt?.runId
 
   useEffect(() => {
@@ -82,6 +90,8 @@ export function TaskHandoffs({ task }: { task: Task }) {
     ...(expectedFile === '' ? {} : { outputFile: expectedFile }),
   }
   const budgetValid = tokenBudget === undefined || Number.isSafeInteger(tokenBudget) && tokenBudget > 0 && tokenBudget <= DESK_HANDOFF_LIMITS.tokenBudget
+  const reviewCheck = reviewChecks.find(item => item.key === reviewCheckKey)?.ref
+  const checkUnavailable = reviewCheckKey !== '' && reviewCheck === undefined
   const save = (action: () => Promise<unknown>, after?: () => void, followUpRequest?: string) => {
     if (saving.current) return
     saving.current = true
@@ -99,13 +109,23 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const offer = () => {
     const active = view.attempt
     if (!active || !fromSeat || !toSeat || !brief.trim() || !acceptance.trim() || !budgetValid) return
+    if (checkUnavailable) return
     const request = requestId.current ??= crypto.randomUUID()
     save(() => window.perkos.tasks.offerDeskHandoff(projectId, id, {
       requestId: request, runId: active.runId, fromSeat, toSeat, ...draft,
+      ...(reviewCheck === undefined ? {} : { reviewCheck }),
     }), () => {
       requestId.current = undefined
-      setRecipient(''); setBrief(''); setAcceptance(''); setBudget(''); setOutputFile('')
+      setRecipient(''); setBrief(''); setAcceptance(''); setBudget(''); setOutputFile(''); setReviewCheckKey('')
     })
+  }
+  const attachedCheck = (check: ReviewCheckRef) => {
+    const saved = reviewCheckLink(task, check)
+    if (saved === undefined) return <p>This saved check receipt is unavailable.</p>
+    return <div>
+      <p>Review evidence · Attempt {saved.attempt} · {saved.link.criterion} · {saved.link.label}</p>
+      <SavedCheck taskId={id} projectId={projectId} check={check} origin={saved.link.checkComputer} linked={false} />
+    </div>
   }
   const offerFields = <>
       <label className="field">Brief<textarea value={brief} disabled={busy} maxLength={DESK_HANDOFF_LIMITS.brief} onChange={event => setBrief(event.currentTarget.value)} /></label>
@@ -149,6 +169,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
       <p>Accept when {record.acceptance}</p>
       {record.outputFile !== undefined && <p>Expected file <code>{record.outputFile}</code></p>}
       {record.tokenBudget !== undefined && <p>Proposed token budget {record.tokenBudget.toLocaleString()}</p>}
+      {record.reviewCheck !== undefined && attachedCheck(record.reviewCheck)}
       {record.followUp?.state === 'ready' && <div className="dialog-actions">
         <button type="button" className="primary" disabled={busy}
           onClick={() => save(() => window.perkos.tasks.createDeskHandoffFollowUp(projectId, id, record.requestId), undefined, record.requestId)}>Create follow-up in Backlog</button>
@@ -232,8 +253,16 @@ export function TaskHandoffs({ task }: { task: Task }) {
         {view.recipients.map(seat => <option key={seat.id} value={seat.id}>{seat.name} · {seat.agentName}</option>)}
       </select></label>
       {offerFields}
+      {(reviewChecks.length > 0 || reviewCheckKey !== '') && <label className="field">Saved Review check
+        <select value={reviewCheckKey} disabled={busy} onChange={event => setReviewCheckKey(event.currentTarget.value)}>
+          <option value="">No Review evidence</option>
+          {checkUnavailable && <option value={reviewCheckKey}>Saved check unavailable</option>}
+          {reviewChecks.map(item => <option key={item.key} value={item.key}>{item.title}</option>)}
+        </select>
+      </label>}
       <p className="field-hint">The offer expires after 30 minutes. Accepting records your decision for this attempt.</p>
-      <button type="button" className="primary" disabled={busy || !fromSeat || !toSeat || !brief.trim() || !acceptance.trim() || !budgetValid} onClick={offer}>Offer handoff</button>
+      <button type="button" className="primary" disabled={busy || !fromSeat || !toSeat || !brief.trim() || !acceptance.trim() || !budgetValid
+        || checkUnavailable} onClick={offer}>Offer handoff</button>
     </details>}
   </section>
 }
