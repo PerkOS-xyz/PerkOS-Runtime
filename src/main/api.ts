@@ -104,7 +104,7 @@ import { handoverOperationId, validHandoverCounter, validPlacementGeneration, ty
 import { AT_THE_COMPUTER } from './plugins/desks'
 import { isDeskImport } from './plugins/desks/portable'
 import { isLinkedRequestId } from '../shared/linked-timeout'
-import { APPROVE_FOLDER_DELIVERY, canReviewAgain, folderDeliveryApprovalRevision, REVIEW_AGAIN_CHANGED, REVIEW_AGAIN_EXACT, reviewAgainRevision, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryLabel, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewNoteReceipt, type ReviewSendBackReceipt } from '../shared/review'
+import { APPROVE_FOLDER_DELIVERY, canReviewAgain, folderDeliveryApprovalRevision, REVIEW_AGAIN_CHANGED, REVIEW_AGAIN_CLIENT_UPDATE, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_REVISION_PREFIX, reviewAgainRevisionData, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryLabel, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewNoteReceipt, type ReviewSendBackReceipt } from '../shared/review'
 import { isPrivacyLabel } from '../shared/knowledge-privacy'
 import { setKnowledgeScopePrivacy } from './core/knowledge-keys'
 
@@ -2348,7 +2348,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (!windowCaller && !desktopPeer) throw new Error(NOT_FROM_A_DEVICE)
       const taskId = text(id, 'task')
       const revision = text(value, 'review revision')
-      if (revision.length > 4_096) throw new Error(REVIEW_AGAIN_CHANGED)
+      if (revision.length <= 4_096 && revision.startsWith('[')) throw new Error(REVIEW_AGAIN_CLIENT_UPDATE)
+      if (!revision.startsWith(REVIEW_AGAIN_REVISION_PREFIX) || !/^[a-f0-9]{64}$/.test(revision.slice(REVIEW_AGAIN_REVISION_PREFIX.length))) {
+        throw new Error(REVIEW_AGAIN_CHANGED)
+      }
       return onOwner(taskId, REVIEW_AGAIN_EXACT, [revision], async currentId => {
         const current = (): Task => {
           const task = ctx.projects.task(currentId)
@@ -2357,7 +2360,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
             const grant = linkGrants.get(ctx.root)?.(host.peer)
             if (grant === undefined || !linkCall(ctx, grant, REVIEW_AGAIN_EXACT, [currentId, revision]).allowed) throw new Error(NOT_FROM_A_DEVICE)
           }
-          if (reviewAgainRevision(task) !== revision || !canReviewAgain(task) || hasPendingMergeSubmission(task)) {
+          const exact = REVIEW_AGAIN_REVISION_PREFIX + createHash('sha256').update(reviewAgainRevisionData(task)).digest('hex')
+          if (exact !== revision || !canReviewAgain(task) || hasPendingMergeSubmission(task)) {
             throw new Error(REVIEW_AGAIN_CHANGED)
           }
           return task

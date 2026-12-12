@@ -28,7 +28,7 @@ import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../src/sha
 import { linkGrants } from '../src/main/link-permission'
 import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, REVIEW_CRITERION_CAPTURE, reviewChecksRevision, type ReviewArtifact } from '../src/shared/review-criterion-evidence'
 import { criterionEvidenceRevision, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../src/shared/review-feedback'
-import { REVIEW_AGAIN_CHANGED, REVIEW_AGAIN_EXACT, REVIEW_SEND_BACK_RECEIPT, reviewAgainRevision, reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
+import { REVIEW_AGAIN_CHANGED, REVIEW_AGAIN_CLIENT_UPDATE, REVIEW_AGAIN_EXACT, REVIEW_SEND_BACK_RECEIPT, reviewAgainRevision, reviewDeliveryRevision, SEND_BACK_REVIEW } from '../src/shared/review'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
 import { reviewSource, Work } from '../src/main/core/work'
@@ -1155,16 +1155,19 @@ it('starts another review only for the delivery and round confirmed at this wind
   const task = ctx.projects.createTask({ projectId: project.id, name: 'Delivery', agentId: builder.id })
   const first = ctx.projects.record(task.id, { status: 'Review', result: 'Delivery', reviewTree: 'snapshot',
     reviewRounds: 4, reviewNotice: 'Needs another review.' })
-  const old = reviewAgainRevision(first)
+  const old = await reviewAgainRevision(first)
   const current = ctx.projects.record(task.id, { reviewRounds: 5 })
-  const revision = reviewAgainRevision(current)
+  const revision = await reviewAgainRevision(current)
+  const legacy = JSON.stringify([project.id, current.ownerCounter ?? 0, reviewDeliveryRevision(current), current.updatedAt,
+    current.reviewAttempt, current.reviewRounds, current.reviewRoundLimit, current.reviewedAt, null, null, null])
+  await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, legacy)).rejects.toThrow(REVIEW_AGAIN_CLIENT_UPDATE)
   await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, old)).rejects.toThrow(REVIEW_AGAIN_CHANGED)
   expect(ctx.projects.task(task.id)?.reviewRounds).toBe(5)
   await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, revision)).resolves.toBeUndefined()
   expect(ctx.projects.task(task.id)?.reviewRounds).toBeUndefined()
   await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, revision)).rejects.toThrow(REVIEW_AGAIN_CHANGED)
   const waitingMerge = ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', reviewRounds: 6 })
-  await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, reviewAgainRevision(waitingMerge))).rejects.toThrow(REVIEW_AGAIN_CHANGED)
+  await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, await reviewAgainRevision(waitingMerge))).rejects.toThrow(REVIEW_AGAIN_CHANGED)
   expect(ctx.projects.task(task.id)).toMatchObject({ dispatchState: 'awaiting_merge', reviewRounds: 6 })
   expect((await ctx.log.query({ taskId: task.id, eventPrefix: 'review.asked_again' })).entries).toHaveLength(1)
 })
@@ -1195,7 +1198,7 @@ it('keeps a replacement Review intact when a stale linked card or old owner cann
     projects: [project.id], agents: [builder.id], may: ['see state', 'approve and merge'], givenBy: owner.id, givenAt: 0, completed: 0,
   }
   linkGrants.set(ctx.root, () => permission)
-  const retry = (seen: Task) => call(windowHost, REVIEW_AGAIN_EXACT, task.id, reviewAgainRevision(seen))
+  const retry = async (seen: Task) => call(windowHost, REVIEW_AGAIN_EXACT, task.id, await reviewAgainRevision(seen))
   try {
     await expect(retry(first)).rejects.toThrow(REVIEW_AGAIN_CHANGED)
     expect(ctx.projects.task(task.id)?.reviewRounds).toBe(4)
@@ -1211,4 +1214,32 @@ it('keeps a replacement Review intact when a stale linked card or old owner cann
     expect(ctx.projects.task(task.id)?.reviewRounds).toBeUndefined()
     expect(sent.every(method => method === REVIEW_AGAIN_EXACT)).toBe(true)
   } finally { forward.mockRestore(); self.mockRestore(); list.mockRestore() }
+})
+
+it.each(['result', 'folder'] as const)('rejects a changed %s when the two deliveries share a timestamp', async part => {
+  await ctx.plugin(Repair, { everyMs: 0 })
+  const builder = ctx.bots.create({ name: 'Writer', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Delivery check' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Delivery', agentId: builder.id })
+  const folder = { runId: 'build-run', attempt: 1, copiedOn: ctx.nodes.self().id, omitted: 0,
+    files: [{ path: 'deliverable.md', size: 35, sha256: 'a'.repeat(64), stored: true as const }] }
+  vi.useFakeTimers({ toFake: ['Date'] })
+  try {
+    const first = ctx.projects.record(task.id, { status: 'Review', result: 'Original Desk result', reviewRounds: 4,
+      reviewNotice: 'Needs another review.', folderDeliveries: [folder] })
+    const current = ctx.projects.record(task.id, part === 'result' ? { result: 'Replacement Desk result' }
+      : { folderDeliveries: [{ ...folder, files: [{ ...folder.files[0]!, sha256: 'b'.repeat(64) }] }] })
+    expect(current.updatedAt).toBe(first.updatedAt)
+    expect(reviewDeliveryRevision(current)).toBe(reviewDeliveryRevision(first))
+    const old = await reviewAgainRevision(first)
+    const selected = await reviewAgainRevision(current)
+    expect(selected).toMatch(/^review-again-v2:[a-f0-9]{64}$/)
+    expect(selected).not.toBe(old)
+    await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, old)).rejects.toThrow(REVIEW_AGAIN_CHANGED)
+    expect(ctx.projects.task(task.id)?.reviewRounds).toBe(4)
+    await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, selected)).resolves.toBeUndefined()
+    expect(ctx.projects.task(task.id)?.reviewRounds).toBeUndefined()
+  } finally {
+    vi.useRealTimers()
+  }
 })

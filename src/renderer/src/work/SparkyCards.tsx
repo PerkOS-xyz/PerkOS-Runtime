@@ -47,7 +47,7 @@ export async function runDecision(projectId: string, asked: Asked, taskIds: read
       } else if (asked.action === 'review-again') {
         const message = item.messages?.find(each => each.action === 'review-again')
         if (message !== undefined) await window.perkos.coordination.act(projectId, message.id)
-        else if (atTheWindow()) await window.perkos.tasks.reviewAgainExact(task.id, reviewAgainRevision(task))
+        else if (atTheWindow()) await window.perkos.tasks.reviewAgainExact(task.id, await reviewAgainRevision(task))
         else await window.perkos.tasks.reviewAgain(task.id)
       } else if (asked.action === 'drop-wait') {
         const message = item.messages?.find(each => each.action === 'drop-wait')

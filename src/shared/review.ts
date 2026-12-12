@@ -8,6 +8,8 @@ export const SEND_BACK_REVIEW = 'tasks.sendBackReview'
 export const REVIEW_SEND_BACK_RECEIPT = 'tasks.reviewSendBackReceipt'
 export const REVIEW_AGAIN_EXACT = 'tasks.reviewAgainExact'
 export const REVIEW_AGAIN_CHANGED = 'This review changed. Refresh the task before requesting another review.'
+export const REVIEW_AGAIN_CLIENT_UPDATE = 'Update Runtime on the computer where you opened this review, then refresh the task.'
+export const REVIEW_AGAIN_REVISION_PREFIX = 'review-again-v2:'
 
 export interface ReviewNoteReceipt {
   status: 'recorded'
@@ -38,12 +40,23 @@ export function reviewDeliveryRevision(task: Task): string {
   ])
 }
 
-/** The delivery and the review round that the person chose to restart. */
-export function reviewAgainRevision(task: Task): string {
+/** Shared board data for the delivery and round that the person chose to restart. */
+export function reviewAgainRevisionData(task: Task): string {
   const last = task.reviews?.at(-1)
-  return JSON.stringify([task.projectId, task.ownerCounter ?? 0, reviewDeliveryRevision(task), task.updatedAt,
+  const support = task.supportDeliveries?.at(-1)
+  const folder = task.folderDeliveries?.at(-1)
+  return JSON.stringify([task.projectId, task.ownerCounter ?? 0, reviewDeliveryRevision(task), task.updatedAt, task.result,
+    support && [support.revision, support.summary],
+    folder && [folder.runId, folder.attempt, folder.copiedOn, folder.omitted,
+      folder.files.map(file => [file.path, file.size, file.sha256, file.stored === true])],
     task.reviewAttempt, task.reviewRounds, task.reviewRoundLimit, task.reviewedAt,
     last?.id, last?.state, last?.finishedAt])
+}
+
+export async function reviewAgainRevision(task: Task): Promise<string> {
+  const bytes = new TextEncoder().encode(reviewAgainRevisionData(task))
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))
+  return REVIEW_AGAIN_REVISION_PREFIX + Array.from(digest, byte => byte.toString(16).padStart(2, '0')).join('')
 }
 
 export function reviewDeliveryLabel(task: Task): string | undefined {
