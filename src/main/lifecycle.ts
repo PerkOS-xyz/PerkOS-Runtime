@@ -67,7 +67,11 @@ export function keepRunning(window: BrowserWindow, options: {
       .catch(error => { options.failed?.(error); console.error('[quit]', error) })
       .then(options.dispose)
       .catch(error => { options.failed?.(error); console.error('[quit]', error) })
-      .finally(() => app.quit())
+      .finally(() => {
+        // Retry outside the close event if Electron leaves the process running.
+        app.once('window-all-closed', () => setImmediate(() => app.quit()))
+        app.quit()
+      })
   }
   app.on('before-quit', event => {
     if (quitting) return
