@@ -6,6 +6,7 @@ import { freemem, tmpdir, totalmem } from 'node:os'
 import { join } from 'node:path'
 import type { CpuInfo } from 'node:os'
 import { afterEach, expect, it, vi } from 'vitest'
+import { NODE_LOAD_INTERVAL_MS, type NodeLoadSample } from '../../../shared/contract'
 import { cpuBusy, NodeLoadSampler, pressureOf, swapUsedPercent } from './sampler'
 import { nodeLoadEvents } from './events'
 import { checkLine } from '../../core/check-line'
@@ -171,6 +172,77 @@ it('sends load batches only while Nodes is open and keeps slow links independent
   await ctx.fiber.dispose()
   await vi.advanceTimersByTimeAsync(6000)
   expect(send).toHaveBeenCalledTimes(2)
+})
+
+it('replays load history with an unchanged latest timestamp after an in-flight read settles', async () => {
+  vi.useFakeTimers()
+  const ctx = new Context()
+  ctx.provide('nodes', { onlineIds: () => ['studio'] })
+  const sample = (at: number): NodeLoadSample => ({
+    at, cpuBusy: 30, loadAverage: [0, 0, 0], cores: 1, memoryUsedBytes: 200, memoryFreePercent: 80,
+    work: { agents: 0, checks: 0, reviews: 0, merges: 0, queued: 0 },
+  })
+  const latestLocal = sample(220)
+  const local = { latest: latestLocal, series: [sample(20), latestLocal] }
+  const latestRemote = sample(100)
+  const initialRemote = { latest: latestRemote, series: [latestRemote] }
+  const restoredRemote = { latest: latestRemote, series: [sample(40), latestRemote] }
+  let reply!: (value: unknown) => void
+  const outstanding = new Promise(resolve => { reply = resolve })
+  const call = vi.fn().mockResolvedValue(restoredRemote)
+    .mockResolvedValueOnce(initialRemote).mockReturnValueOnce(outstanding)
+  const send = vi.fn()
+  const read = vi.fn(() => local)
+  const stream = nodeLoadEvents(ctx, { read }, call, send)
+
+  try {
+    stream.watch(true)
+    await vi.advanceTimersByTimeAsync(NODE_LOAD_INTERVAL_MS)
+    expect(send).toHaveBeenLastCalledWith({ type: 'nodes/load', local, linked: { studio: initialRemote } })
+    expect(call.mock.calls).toEqual([['studio', 'nodes.load', []], ['studio', 'nodes.load', [100]]])
+
+    stream.refreshHistory()
+    stream.refreshHistory()
+    await vi.advanceTimersByTimeAsync(2 * NODE_LOAD_INTERVAL_MS)
+    expect(read.mock.calls).toEqual([[undefined], [undefined], [220]])
+    expect(call).toHaveBeenCalledTimes(2)
+
+    reply({ latest: latestRemote, series: [] })
+    await vi.advanceTimersByTimeAsync(NODE_LOAD_INTERVAL_MS)
+    expect(call).toHaveBeenNthCalledWith(3, 'studio', 'nodes.load', [])
+    await vi.advanceTimersByTimeAsync(NODE_LOAD_INTERVAL_MS)
+    expect(send).toHaveBeenLastCalledWith({ type: 'nodes/load', local, linked: { studio: restoredRemote } })
+    expect(call).toHaveBeenNthCalledWith(4, 'studio', 'nodes.load', [100])
+
+    const sent = send.mock.calls.length
+    stream.dispose()
+    await vi.advanceTimersByTimeAsync(3 * NODE_LOAD_INTERVAL_MS)
+    expect(call).toHaveBeenCalledTimes(4)
+    expect(send).toHaveBeenCalledTimes(sent)
+  } finally {
+    await ctx.fiber.dispose()
+  }
+})
+
+it('reports an initially unavailable link once and refreshes that status on request', async () => {
+  vi.useFakeTimers()
+  const ctx = new Context()
+  ctx.provide('nodes', { onlineIds: () => ['studio'] })
+  const empty = { latest: null, series: [] }
+  const call = vi.fn().mockRejectedValue(new Error('Timed out'))
+  const send = vi.fn()
+  const stream = nodeLoadEvents(ctx, { read: () => empty }, call, send)
+  const linkNotices = () => send.mock.calls.map(([event]) => event.linked.studio).filter(value => value !== undefined)
+  try {
+    stream.watch(true)
+    await vi.advanceTimersByTimeAsync(3 * NODE_LOAD_INTERVAL_MS)
+    expect(linkNotices()).toEqual([empty])
+    stream.refreshHistory()
+    await vi.advanceTimersByTimeAsync(3 * NODE_LOAD_INTERVAL_MS)
+    expect(linkNotices()).toEqual([empty, empty])
+  } finally {
+    await ctx.fiber.dispose()
+  }
 })
 
 it('clears an unanswered link and requests full history when it recovers', async () => {

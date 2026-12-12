@@ -7,17 +7,19 @@ import type { NodeLoadSampler } from './sampler'
 /** One window's stream. Remote reads run independently so slow links cannot delay local samples. */
 export function nodeLoadEvents(ctx: Context, sampler: Pick<NodeLoadSampler, 'read'>, call: Handler, send: (event: CoreEvent) => void) {
   let stop: (() => void) | undefined
+  let refresh: (() => void) | undefined
   const watch: Handler = open => {
     if (open !== true) {
       stop?.()
       stop = undefined
+      refresh = undefined
       return
     }
     if (stop !== undefined) return
 
     let active = true
     let localAt: number | undefined
-    const links = new Map<string, { at?: number | undefined; pending?: NodeLoad; reading?: boolean }>()
+    const links = new Map<string, { at?: number | undefined; pending?: NodeLoad; reading?: boolean; history?: boolean; unavailable?: boolean }>()
     const readLinks = (ids: Iterable<string>): void => {
       for (const id of ids) {
         let link = links.get(id)
@@ -25,18 +27,22 @@ export function nodeLoadEvents(ctx: Context, sampler: Pick<NodeLoadSampler, 'rea
         if (link.reading) continue
         const reading = link
         reading.reading = true
+        const history = reading.history === true
+        reading.history = false
         const markUnavailable = (): void => {
-          if (!active || reading.at === undefined) return
+          if (!active || (reading.unavailable && !history)) return
           reading.pending = { latest: null, series: [] }
           reading.at = undefined
+          reading.unavailable = true
         }
         void Promise.resolve().then(async () => {
-          if (active) return call(id, 'nodes.load', reading.at === undefined ? [] : [reading.at])
+          if (active) return call(id, 'nodes.load', history || reading.at === undefined ? [] : [reading.at])
         }).then(result => {
           const load = result as NodeLoad | undefined
-          if (active && load?.latest && load.latest.at !== reading.at) {
+          if (active && load?.latest && (history || load.latest.at !== reading.at)) {
             reading.pending = load
             reading.at = load.latest.at
+            reading.unavailable = false
           } else if (active && !load?.latest) markUnavailable()
         }).catch(markUnavailable).finally(() => { reading.reading = false })
       }
@@ -57,7 +63,11 @@ export function nodeLoadEvents(ctx: Context, sampler: Pick<NodeLoadSampler, 'rea
       readLinks(connected)
     }, NODE_LOAD_INTERVAL_MS).unref()
     stop = ctx.effect(() => () => { active = false; clearInterval(timer) })
+    refresh = () => {
+      localAt = undefined
+      for (const link of links.values()) link.history = true
+    }
     readLinks(ctx.nodes.onlineIds())
   }
-  return { watch, dispose: () => watch(false) }
+  return { watch, refreshHistory: () => refresh?.(), dispose: () => watch(false) }
 }

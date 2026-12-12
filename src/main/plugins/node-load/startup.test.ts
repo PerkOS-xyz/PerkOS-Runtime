@@ -76,14 +76,14 @@ it('starts the core and serves the Nodes API without the load plugin', async () 
       expect(existsSync(leftover)).toBe(false)
       const { entries } = await ctx.log.query({ eventPrefix: 'merge.temp_removed' })
       expect(entries).toMatchObject([{ data: { path: leftover, bytes: 8 } }])
-      const window = { isDestroyed: () => false, webContents: { send: vi.fn() } } as unknown as BrowserWindow
+      const window = { isDestroyed: () => false, webContents: { send: vi.fn(), mainFrame: {} } } as unknown as BrowserWindow
       const disconnect = connectBridge(ctx, window)
       try {
         expect(ctx.get('nodeLoad')).toBeUndefined()
         await expect(handlers.get('perkos:nodes.self')!(null)).resolves.toMatchObject({ id: expect.any(String) })
         await expect(handlers.get('perkos:nodes.list')!(null)).resolves.toEqual([])
         await expect(handlers.get('perkos:nodes.load')!(null)).resolves.toEqual({ latest: null, series: [] })
-        await expect(handlers.get('perkos:nodes.watchLoad')!(null, true)).resolves.toBe(false)
+        await expect(handlers.get('perkos:nodes.watchLoad')!({ sender: window.webContents, senderFrame: window.webContents.mainFrame }, true)).resolves.toBe(false)
       } finally {
         disconnect()
       }
@@ -106,10 +106,10 @@ it('times window calls and counts only forwarded events, per type and minute', a
   const ctx = new Context()
   const send = vi.fn()
   const isDestroyed = vi.fn().mockReturnValue(false)
-  const window = { isDestroyed, webContents: { send } } as unknown as BrowserWindow
+  const window = { isDestroyed, webContents: { send, mainFrame: {} } } as unknown as BrowserWindow
   const disconnect = connectBridge(ctx, window)
   try {
-    await expect(handlers.get('perkos:nodes.watchLoad')!(null, true)).resolves.toBe(false)
+    await expect(handlers.get('perkos:nodes.watchLoad')!({ sender: window.webContents, senderFrame: window.webContents.mainFrame }, true)).resolves.toBe(false)
     ctx.emit('nodes/renamed', 'é')
     ctx.emit('nodes/renamed', '✦')
     ctx.emit('account/waiting', false)

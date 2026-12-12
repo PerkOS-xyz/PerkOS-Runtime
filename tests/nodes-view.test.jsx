@@ -778,6 +778,63 @@ it('subscribes only while Nodes is mounted and updates load panels in place', as
   expect(listeners.size).toBe(0)
 })
 
+it('requests computer load on native show and ignores samples while hidden', async () => {
+  const visibilityListeners = new Set()
+  let visible = false
+  const listeners = new Set()
+  window.runtimeLifecycle = {
+    windowVisible: async () => visible,
+    onWindowVisible: listener => {
+      visibilityListeners.add(listener)
+      return () => visibilityListeners.delete(listener)
+    },
+  }
+  window.perkos.onEvent = listener => {
+    listeners.add(listener)
+    return () => listeners.delete(listener)
+  }
+  const watchLoad = window.perkos.nodes.watchLoad = vi.fn().mockResolvedValue(undefined)
+  const setVisibility = value => act(async () => {
+    visible = value
+    for (const listener of visibilityListeners) listener(value)
+  })
+  const panel = () => container.querySelector('[aria-label="Studio Mac"] .node-load')
+  const receive = studio => act(async () => {
+    for (const listener of listeners) listener({
+      type: 'nodes/load', local: { latest: null, series: [] }, linked: { studio },
+    })
+  })
+
+  try {
+    expect(document.visibilityState).toBe('visible')
+    await renderAgents()
+    expect(watchLoad).not.toHaveBeenCalled()
+
+    await setVisibility(true)
+    expect(watchLoad.mock.calls).toEqual([[true]])
+    await receive(loadSample({ cpu: 32, at: 100 }))
+    expect(panel().textContent).toContain('32%')
+
+    await setVisibility(false)
+    expect(watchLoad.mock.calls).toEqual([[true], [false]])
+    await receive(loadSample({ cpu: 95, at: 2100 }))
+    expect(panel()?.textContent ?? '').not.toContain('95%')
+
+    await setVisibility(true)
+    expect(watchLoad.mock.calls).toEqual([[true], [false], [true]])
+    expect(panel()?.textContent ?? '').not.toContain('95%')
+    await receive(loadSample({ cpu: 57, at: 4100 }))
+    expect(panel().textContent).toContain('57%')
+
+    await act(async () => root.render(null))
+    expect(watchLoad.mock.calls).toEqual([[true], [false], [true], [false]])
+    expect(visibilityListeners.size).toBe(0)
+    expect(listeners.size).toBe(0)
+  } finally {
+    delete window.runtimeLifecycle
+  }
+})
+
 it('renders Nodes without a load panel or error when the load monitor is unavailable', async () => {
   window.perkos.nodes.watchLoad = vi.fn().mockResolvedValue(false)
   await renderAgents()

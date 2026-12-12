@@ -10,7 +10,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE, REGISTERED_WINDOW_START } from '../src/main/api'
 import { Db } from '../src/main/core/db'
 import { Runtimes } from '../src/main/core/runtimes'
-import type { LocalInferenceReceiptExport } from '../src/shared/contract'
+import type { CoreEvent, LocalInferenceReceiptExport } from '../src/shared/contract'
 import { AppWindows, trackWindowVisibility } from '../src/main/app-windows'
 import { PortableDesks } from '../src/main/plugins/desks/portable'
 import { LendingGrants } from '../src/main/core/lending-grant'
@@ -46,7 +46,7 @@ vi.mock('electron', () => ({
 
 function makeWindow() {
   const state = { visible: true, minimized: false }
-  const sender = { send: vi.fn(), mainFrame: {}, isDestroyed: () => false }
+  const sender = Object.assign(new EventEmitter(), { send: vi.fn(), mainFrame: {}, isDestroyed: () => false })
   const window = Object.assign(new EventEmitter(), { webContents: sender, isDestroyed: () => false,
     isFocused: () => false, isVisible: () => state.visible, isMinimized: () => state.minimized })
   return { window: window as unknown as BrowserWindow, event: { sender, senderFrame: sender.mainFrame }, state }
@@ -103,6 +103,47 @@ it('reads and publishes visibility for the owning desktop window', async () => {
   second.state.visible = false
   second.window.emit('hide')
   expect(second.event.sender.send).toHaveBeenLastCalledWith('perkos:window-visible', false)
+})
+
+it('shares one load stream across registered IPC callers and only sends to their visible windows', async () => {
+  const ctx = new Context()
+  const watch = vi.fn()
+  const dispose = vi.fn()
+  const refreshHistory = vi.fn()
+  let publish!: (event: CoreEvent) => void
+  const stream = vi.fn((_call, send: (event: CoreEvent) => void) => {
+    publish = send
+    return { watch, dispose, refreshHistory }
+  })
+  ctx.provide('nodeLoad', { stream })
+  const { first, second } = setup(true, undefined, ctx)
+  const requestLoad = handlers.get('perkos:nodes.watchLoad')!
+  const event: CoreEvent = { type: 'nodes/load', local: { latest: null, series: [] }, linked: {} }
+
+  await expect(requestLoad(makeWindow().event, true)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(requestLoad({ ...first.event, senderFrame: {} }, true)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  expect(watch).not.toHaveBeenCalled()
+  await requestLoad(first.event, true)
+  expect(watch).toHaveBeenCalledExactlyOnceWith(true)
+  publish(event)
+  expect(first.event.sender.send).toHaveBeenCalledExactlyOnceWith(EVENT_CHANNEL, event)
+  expect(second.event.sender.send).not.toHaveBeenCalled()
+
+  await requestLoad(second.event, true)
+  expect(stream).toHaveBeenCalledOnce()
+  expect(watch).toHaveBeenCalledExactlyOnceWith(true)
+  expect(refreshHistory).toHaveBeenCalledOnce()
+  first.state.visible = false
+  first.window.emit('hide')
+  publish(event)
+  expect(first.event.sender.send).toHaveBeenCalledExactlyOnceWith(EVENT_CHANNEL, event)
+  expect(second.event.sender.send).toHaveBeenCalledExactlyOnceWith(EVENT_CHANNEL, event)
+  expect(dispose).not.toHaveBeenCalled()
+
+  second.window.emit('closed')
+  expect(dispose).toHaveBeenCalledOnce()
+  publish(event)
+  expect(second.event.sender.send).toHaveBeenCalledExactlyOnceWith(EVENT_CHANNEL, event)
 })
 
 it('gathers local and linked state notices once a second while forwarding board deltas immediately', () => {
