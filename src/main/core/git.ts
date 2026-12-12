@@ -134,11 +134,11 @@ async function retryNetwork(op: string, attempt: () => Promise<Run>, signal?: Ab
   return error && !signal?.aborted ? { ...result, stderr: `Network retries exhausted: ${error}` } : result
 }
 
-async function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv, signal?: AbortSignal, maxBuffer = 8 * 1024 * 1024, network?: boolean): Promise<Run> {
+async function run(binary: string, args: readonly string[], cwd: string, timeoutMs = LOCAL_MS, env?: NodeJS.ProcessEnv, signal?: AbortSignal, maxBuffer = 8 * 1024 * 1024, network?: boolean, input?: string): Promise<Run> {
   const op = operation(binary, args)
   const remote = network ?? (op.startsWith('gh.') || op === 'git.push')
   if (remote) signal ??= gitFields.getStore()?.signal
-  const attempt = () => runOnce(op, binary, args, cwd, timeoutMs, env, signal, maxBuffer, network)
+  const attempt = () => runOnce(op, binary, args, cwd, timeoutMs, env, signal, maxBuffer, network, input)
   const runCommand = () => remote ? retryNetwork(op, attempt, signal) : attempt()
   let result = await runCommand()
   if (op === 'git.fetch' || op === 'git.push') {
@@ -152,11 +152,11 @@ async function run(binary: string, args: readonly string[], cwd: string, timeout
   return result
 }
 
-function runOnce(op: string, binary: string, args: readonly string[], cwd: string, timeoutMs: number, env: NodeJS.ProcessEnv | undefined, signal: AbortSignal | undefined, maxBuffer: number, network: boolean | undefined): Promise<Run> {
+function runOnce(op: string, binary: string, args: readonly string[], cwd: string, timeoutMs: number, env: NodeJS.ProcessEnv | undefined, signal: AbortSignal | undefined, maxBuffer: number, network: boolean | undefined, input?: string): Promise<Run> {
   const overNetwork = network ?? (op.startsWith('gh.') || op === 'git.push')
   let timeout = false
   return timed(op, () => new Promise<Run>(resolve => {
-    execFile(binary, args, {
+    const child = execFile(binary, args, {
       cwd,
       signal,
       timeout: timeoutMs,
@@ -169,6 +169,11 @@ function runOnce(op: string, binary: string, args: readonly string[], cwd: strin
       timeout = error?.killed === true && error.code === null && error.signal != null && !signal?.aborted
       resolve({ code, stdout: String(stdout), stderr: String(stderr) || (timeout ? 'The command timed out.' : error !== null && code === null ? error.message : ''), ...(timeout ? { timedOut: true } : {}) })
     })
+    if (input !== undefined) {
+      // A Git which rejects the command can close its pipe before reading the input.
+      child.stdin?.once('error', () => {})
+      child.stdin?.end(input)
+    }
   }), {
     ...gitFields.getStore(), thresholdMs: overNetwork ? 15_000 : 2_000,
     // A config pattern with no matches exits 1.
@@ -193,6 +198,9 @@ interface GitRun {
   /** The most output read, for a run that may print more than a usual one. */
   maxBuffer?: number
   fresh?: boolean
+  /** Set only for the hook owned by Runtime while preparing an exact Review commit. */
+  reviewHooksPath?: string
+  input?: string
 }
 
 /** Read the current answer immediately before acting on it. */
@@ -208,7 +216,7 @@ export function trackGitMutation<T>(folder: string, args: readonly string[], run
   }, args, run)
 }
 
-async function gitWith(folder: string, args: readonly string[], { timeoutMs, signal, config: own = {}, maxBuffer, fresh }: GitRun): Promise<Run> {
+async function gitWith(folder: string, args: readonly string[], { timeoutMs, signal, config: own = {}, maxBuffer, fresh, reviewHooksPath, input }: GitRun): Promise<Run> {
   // Bringing from the project's origin is the host's to do, with the host's sign-in: see `fromOrigin`.
   if (['fetch', 'pull', 'ls-remote'].includes(args[0] ?? '')) {
     return trackGitMutation(folder, args, () => fromOrigin(folder, args, timeoutMs, signal))
@@ -289,11 +297,11 @@ async function gitWith(folder: string, args: readonly string[], { timeoutMs, sig
     const answer = key === undefined ? undefined : cached?.reads.get(key)
     if (answer && !signal?.aborted && cached && cached.expires > performance.now()) return { ...answer }
     const execute = () => run(binary, [
-      '-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false',
+      '-c', 'safe.bareRepository=explicit', '-c', 'core.fsmonitor=false', '-c', 'core.hooksPath=' + (reviewHooksPath ?? '/dev/null'), '-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false',
       // A merge that checks signatures runs the program the config names for it.
       '-c', 'merge.verifySignatures=false', '-c', 'log.showSignature=false',
       ...(args[0] === 'diff' ? ['diff', '--no-ext-diff', '--no-textconv', ...args.slice(1)] : args),
-    ], folder, timeoutMs, isolated.env, signal, maxBuffer)
+    ], folder, timeoutMs, isolated.env, signal, maxBuffer, undefined, input)
     const result = !fresh && !moved && args[0] === 'rev-parse' && configIdentity && names.cacheable
       ? await readRevision(configIdentity.common, JSON.stringify([resolve(folder), configIdentity.stamp]), args, { timeoutMs, signal, maxBuffer }, execute)
       : await trackGitMutation(folder, args, execute)
@@ -913,6 +921,83 @@ export class CommitSecretError extends Error {
   }
 }
 
+interface ReviewCommit {
+  tree: string
+  parent: string
+  commit: (args: readonly string[]) => Promise<Run>
+  diff: (args: readonly string[]) => Promise<Run>
+}
+
+const REVIEW_REFUSED = 'PerkOS refused the exact Review ref update.'
+
+// Git runs this host-owned hook before advancing a ref. It still owns the index lock and normal
+// commit cleanup. Other hooks (including config-defined hooks) remain disabled.
+const REVIEW_REFERENCE_TRANSACTION = '#!/bin/sh\n' + [
+  'set -eu',
+  'test "$1" = prepared || exit 0',
+  'deny() { printf "%s\\n" "$PERKOS_REVIEW_REFUSED" >&2; exit 1; }',
+  'new_head=""',
+  'new_branch=""',
+  'while IFS=" " read -r old new ref; do',
+  '  case "$ref" in',
+  '    "$PERKOS_REVIEW_REF") new_branch="$new" ;;',
+  '    HEAD) new_head="$new" ;;',
+  '    refs/heads/*) deny ;;',
+  '    *) continue ;;',
+  '  esac',
+  '  test "$old" = "$PERKOS_REVIEW_PARENT" || deny',
+  '  if test -n "$PERKOS_REVIEW_PROBE"; then',
+  '    if test "$ref" = "$PERKOS_REVIEW_REF"; then printf "%s\\n" "$PERKOS_REVIEW_PROBE" >&2; fi',
+  '    exit 1',
+  '  fi',
+  '  case "$new" in *[!0-9a-f]*|"") deny ;; esac',
+  '  actual=$("$PERKOS_REVIEW_GIT" --no-replace-objects -c core.hooksPath=/dev/null rev-parse --verify "$new^{tree}") || deny',
+  '  test "$actual" = "$PERKOS_REVIEW_TREE" || deny',
+  '  first_parent=$("$PERKOS_REVIEW_GIT" --no-replace-objects -c core.hooksPath=/dev/null rev-parse --verify "$new^1") || deny',
+  '  test "$first_parent" = "$PERKOS_REVIEW_PARENT" || deny',
+  'done',
+  // Git can clean up internal refs such as AUTO_MERGE in a separate transaction.
+  'test -z "$new_head" || test "$new_head" = "$new_branch" || deny',
+].join('\n') + '\n'
+
+const COMMIT_OBJECT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
+const REVIEW_CHANGED = 'The staged files changed after Review.'
+
+async function prepareReviewCommit(folder: string, tree: string, expectedBranch: string | undefined, use: (review: ReviewCommit) => Promise<GitStatus>): Promise<GitStatus> {
+  const branch = await gitFresh(folder, ['symbolic-ref', '--quiet', 'HEAD'])
+  const ref = branch.stdout.trim()
+  if (branch.code !== 0 || !/^refs\/heads\/\S+$/.test(ref) || (expectedBranch !== undefined && ref !== `refs/heads/${expectedBranch}`)) {
+    throw new Error('The task branch changed.')
+  }
+  const resolved = await gitFresh(folder, ['rev-parse', '--verify', `${ref}^{commit}`])
+  const parent = resolved.stdout.trim()
+  if (resolved.code !== 0 || !COMMIT_OBJECT.test(parent) || !COMMIT_OBJECT.test(tree)) throw new Error('Could not read the exact Review tree.')
+  const directory = await hostTemp('perkos-review-commit-')
+  try {
+    await writeFile(join(directory, 'reference-transaction'), REVIEW_REFERENCE_TRANSACTION, { mode: 0o700, flag: 'wx' })
+    const hook = { reviewHooksPath: directory }
+    const config = {
+      PERKOS_REVIEW_REF: ref, PERKOS_REVIEW_PARENT: parent, PERKOS_REVIEW_TREE: tree,
+      PERKOS_REVIEW_GIT: gitBinary(), PERKOS_REVIEW_REFUSED: REVIEW_REFUSED,
+    }
+    // Verify that this Git and its refs backend actually enter the hook, without changing any ref.
+    // Older Gits can ignore a hook they do not recognize, so a successful transaction is not sufficient.
+    const probe = `perkos-review-probe-${randomUUID()}`
+    const tested = await gitWith(folder, ['update-ref', '--stdin'], {
+      ...hook, config: { ...config, PERKOS_REVIEW_PROBE: probe }, input: `start\nverify ${ref} ${parent}\nprepare\nabort\n`,
+    })
+    if (tested.code === 0 || !tested.stderr.split(/\r?\n/).includes(probe)) {
+      if (refLockFailure(tested)) throw new Error('The task branch changed.')
+      throw new Error('This Git could not protect an exact local Review commit. Update Git and try again.')
+    }
+    return await use({
+      tree, parent,
+      commit: args => gitWith(folder, args, { ...hook, config: { ...config, PERKOS_REVIEW_PROBE: '' } }),
+      diff: args => gitWith(folder, ['diff', ...args], { config: { GIT_NO_REPLACE_OBJECTS: '1' } }),
+    })
+  } finally { await removeRunTemp(directory) }
+}
+
 /**
  * Commit selected changes, or every change by default, with the person's message.
  * The author comes from Git's configuration on this computer.
@@ -920,10 +1005,16 @@ export class CommitSecretError extends Error {
  * @param message - the commit message.
  * @param paths - changed paths to commit, when provided.
  */
-export async function gitCommit(folder: string, message: string, paths?: readonly string[], expectedTree?: string): Promise<GitStatus> {
+export async function gitCommit(folder: string, message: string, paths?: readonly string[], expectedTree?: string, expectedBranch?: string): Promise<GitStatus> {
   ensureFolder(folder)
   const text = message.trim()
   if (text === '') throw new Error('Write what the change does, as the commit message.')
+  return expectedTree === undefined
+    ? commitFiles(folder, text, paths)
+    : prepareReviewCommit(folder, expectedTree, expectedBranch, review => commitFiles(folder, text, paths, review))
+}
+
+async function commitFiles(folder: string, text: string, paths: readonly string[] | undefined, review?: ReviewCommit): Promise<GitStatus> {
   const before = await gitStatus(folder)
   if (!before.repo) throw new Error('This folder is not a git repository.')
   if (before.files.length === 0) throw new Error('There is nothing to commit: no file changed.')
@@ -953,7 +1044,14 @@ export async function gitCommit(folder: string, message: string, paths?: readonl
     const added = await git(folder, ['add', '-A', ...toStage])
     if (added.code !== 0) throw failure(added, 'Git could not stage the changes.')
   }
-  const stagedFiles = await git(folder, ['diff', '--cached', '--name-only', '--no-renames', '-z', ...scope])
+  if (review !== undefined) {
+    const staged = await gitFresh(folder, ['write-tree'])
+    if (staged.code !== 0 || staged.stdout.trim() !== review.tree) throw new Error(REVIEW_CHANGED)
+  }
+  // Scan the immutable approved bytes even if another Git process stages changes during the scan.
+  const comparison = review === undefined ? ['--cached'] : [review.parent, review.tree]
+  const diff = (args: readonly string[]) => review === undefined ? git(folder, ['diff', ...args]) : review.diff(args)
+  const stagedFiles = await diff(['--name-only', '--no-renames', '-z', ...comparison, ...scope])
   if (stagedFiles.code !== 0) throw failure(stagedFiles, 'Git could not read the staged changes.')
   const stagedPaths = stagedFiles.stdout.split('\0').filter(path => path !== '' && (paths === undefined || committedPaths.has(path)))
   if (stagedPaths.length === 0) throw new Error('There is nothing to commit: no selected file changed.')
@@ -961,7 +1059,7 @@ export async function gitCommit(folder: string, message: string, paths?: readonl
   const matches: Array<{ path: string; lines: number[] }> = []
   let complete = true
   for (const path of stagedPaths) {
-    const staged = await git(folder, ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', '--cached', '--', literal(path)])
+    const staged = await diff(['--no-color', '--no-ext-diff', '--no-textconv', '--no-renames', ...comparison, '--', literal(path)])
     if (staged.code !== 0) {
       if (matches.length === 0) throw failure(staged, 'Git could not read the staged changes.')
       complete = false
@@ -983,15 +1081,13 @@ export async function gitCommit(folder: string, message: string, paths?: readonl
     matches.push({ path, lines: lines.length > 0 ? lines : [0] })
   }
   if (matches.length > 0) {
-    await git(folder, ['reset', '-q', '--', ...stagedSpecs])
+    if (review === undefined) await git(folder, ['reset', '-q', '--', ...stagedSpecs])
     throw new CommitSecretError(matches, complete)
   }
-  if (expectedTree !== undefined) {
-    const staged = await gitFresh(folder, ['write-tree'])
-    if (staged.code !== 0 || staged.stdout.trim() !== expectedTree) throw new Error('The staged files changed after Review.')
-  }
   // A path-limited commit preserves the index entries for other files.
-  const result = await git(folder, ['commit', '-q', '-m', text, ...(paths === undefined ? [] : ['--only', '--', ...stagedSpecs])])
+  const args = ['commit', '-q', '-m', text, ...(paths === undefined ? [] : ['--only', '--', ...stagedSpecs])]
+  const result = await (review === undefined ? git(folder, args) : review.commit(args))
+  if (review !== undefined && result.code !== 0 && result.stderr.split(/\r?\n/).includes(REVIEW_REFUSED)) throw new Error(REVIEW_CHANGED)
   if (result.code !== 0) throw failure(result, 'Git could not commit.')
   return gitStatus(folder)
 }

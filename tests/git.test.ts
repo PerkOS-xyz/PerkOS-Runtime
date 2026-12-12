@@ -311,6 +311,111 @@ if (args.includes(${JSON.stringify(command)})) {
     expect(sh(repo, 'rev-parse', 'main').trim()).toBe(start)
   })
 
+  it.each(['index', 'branch', 'detached HEAD', 'parent', 'first parent', 'missing hook'] as const)(
+    'protects the local exact Review commit against a change in %s', async changed => {
+      const worktree = join(dir, 'review-copy')
+      sh(repo, 'worktree', 'add', '-qb', 'review', worktree)
+      const parent = sh(worktree, 'rev-parse', 'HEAD').trim()
+      const parentTree = sh(worktree, 'rev-parse', 'HEAD^{tree}').trim()
+      const file = join(worktree, 'menu.md')
+      writeFileSync(file, 'Reviewed delivery\n')
+      sh(worktree, 'add', '-A')
+      const selected = sh(worktree, 'write-tree').trim()
+      const index = sh(worktree, 'rev-parse', '--path-format=absolute', '--git-path', 'index').trim()
+      const bin = join(dir, 'git-intercept')
+      mkdirSync(bin)
+      const gitBin = execFileSync('/usr/bin/which', ['git'], { encoding: 'utf8' }).trim()
+      const fixture = join(dir, 'intercepted-index')
+      const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'"
+      const chosenGit = quote(gitBin)
+      const capture = [
+        'printf "Concurrent staged delivery\\n" > menu.md',
+        chosenGit + ' add -A',
+        chosenGit + ' write-tree >/dev/null',
+        'cp ' + quote(index) + ' ' + quote(fixture),
+      ]
+      const change = {
+        index: capture.join('\n'),
+        branch: chosenGit + ' switch -qc other',
+        'detached HEAD': chosenGit + ' switch --quiet --detach HEAD',
+        parent: [
+          'other=$(' + chosenGit + ' commit-tree ' + parentTree + ' -p ' + parent + ' -m "Other commit")',
+          chosenGit + ' update-ref refs/heads/review "$other" ' + parent,
+        ].join('\n'),
+        'first parent': [
+          'for option in "$@"; do case "$option" in core.hooksPath=*) hook="$option";; esac; done',
+          'other=$(' + chosenGit + ' commit-tree ' + selected + ' -m "Candidate without the approved parent")',
+          'exec ' + chosenGit + ' -c "$hook" update-ref refs/heads/review "$other" ' + parent,
+        ].join('\n'),
+        'missing hook': 'exit 9',
+      }
+      const script = ['#!/bin/sh', 'set -eu', 'for arg in "$@"; do',
+        '  if test "$arg" = update-ref && test ' + quote(changed) + ' = "missing hook"; then',
+        '    exec ' + chosenGit + ' -c core.hooksPath=/dev/null update-ref --stdin', '  fi',
+        '  if test "$arg" = commit; then', change[changed], '    break', '  fi', 'done', 'exec ' + chosenGit + ' "$@"',
+      ]
+      writeFileSync(join(bin, 'git'), script.join('\n') + '\n', { mode: 0o755 })
+      vi.stubEnv('PATH', bin + ':' + process.env.PATH)
+      const before = readFileSync(index)
+      const refused = gitCommit(worktree, 'Approve delivery', undefined, selected, 'review')
+      await expect(refused).rejects.toThrow(changed === 'missing hook' ? 'This Git could not protect an exact local Review commit.' : 'The staged files changed after Review.')
+      if (changed === 'parent') {
+        expect(sh(worktree, 'log', '-1', '--format=%s').trim()).toBe('Other commit')
+      } else {
+        expect(sh(worktree, 'rev-parse', 'refs/heads/review').trim()).toBe(parent)
+      }
+      if (changed === 'branch') expect(sh(worktree, 'rev-parse', 'refs/heads/other').trim()).toBe(parent)
+      if (changed === 'detached HEAD') expect(sh(worktree, 'rev-parse', 'HEAD').trim()).toBe(parent)
+      if (changed === 'index') {
+        expect(readFileSync(index)).toEqual(readFileSync(fixture))
+        expect(readFileSync(file, 'utf8')).toBe('Concurrent staged delivery\n')
+      }
+      if (changed === 'missing hook') expect(readFileSync(index)).toEqual(before)
+      expect(sh(repo, 'rev-parse', 'HEAD').trim()).toBe(parent)
+    },
+  )
+
+  it('rejects key-like additions in an exact review without unstaging the work', async () => {
+    sh(repo, 'switch', '-qc', 'review-secret')
+    const parent = sh(repo, 'rev-parse', 'HEAD').trim()
+    const fixture = ['-----BEGIN ', 'PRIVATE KEY-----'].join('')
+    writeFileSync(join(repo, 'fixture.txt'), fixture + '\n')
+    sh(repo, 'add', '-A')
+    const selected = sh(repo, 'write-tree').trim()
+    await expect(gitCommit(repo, 'Approve delivery', undefined, selected, 'review-secret')).rejects.toBeInstanceOf(CommitSecretError)
+    expect(sh(repo, 'rev-parse', 'HEAD').trim()).toBe(parent)
+    expect(sh(repo, 'write-tree').trim()).toBe(selected)
+    expect(readFileSync(join(repo, 'fixture.txt'), 'utf8')).toBe(fixture + '\n')
+  })
+
+  it('retains normal merge parents and cleanup while project hooks remain disabled for exact Review', async () => {
+    const base = sh(repo, 'rev-parse', 'HEAD').trim()
+    sh(repo, 'switch', '-qc', 'release')
+    writeFileSync(join(repo, 'notes.md'), 'Review A\n')
+    sh(repo, 'add', '-A')
+    sh(repo, 'commit', '-qm', 'Review A')
+    const branchParent = sh(repo, 'rev-parse', 'HEAD').trim()
+    sh(repo, 'switch', '-qc', 'other', base)
+    writeFileSync(join(repo, 'menu.md'), 'Agreed content\n')
+    sh(repo, 'add', '-A')
+    sh(repo, 'commit', '-qm', 'Merge parent')
+    const mergeParent = sh(repo, 'rev-parse', 'HEAD').trim()
+    sh(repo, 'switch', '-q', 'release')
+    sh(repo, 'merge', '--no-commit', '--no-ff', 'other')
+    const selected = sh(repo, 'write-tree').trim()
+    const hooks = join(dir, 'project-hooks')
+    mkdirSync(hooks)
+    for (const name of ['pre-commit', 'reference-transaction']) {
+      writeFileSync(join(hooks, name), '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+    }
+    sh(repo, 'config', 'core.hooksPath', hooks)
+    const committed = await gitCommit(repo, 'Approve reviewed merge', undefined, selected, 'release')
+    expect(committed.files).toEqual([])
+    expect(sh(repo, 'rev-parse', 'HEAD^{tree}').trim()).toBe(selected)
+    expect(sh(repo, 'log', '-1', '--format=%P').trim()).toBe(branchParent + ' ' + mergeParent)
+    expect(existsSync(join(repo, '.git', 'MERGE_HEAD'))).toBe(false)
+  })
+
   it('publishes the selected commit and refuses to send a replacement HEAD', async () => {
     sh(repo, 'switch', '-qc', 'topic')
     const main = sh(repo, 'rev-parse', 'main').trim()
