@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { Context } from '@deepseek-ai/cordis'
 import { expect, it, vi } from 'vitest'
-import { WebSocketServer } from 'ws'
+import { WebSocketServer, type WebSocket } from 'ws'
 import { LINK_ACTIONS, type AccountView, type LinkPermission } from '../src/shared/contract'
 import type { KernelCloudTransferPreview } from '../src/shared/kernel-execution'
 import { readyToRoute } from '../src/shared/routing'
@@ -613,6 +613,114 @@ it.skipIf(kernelModule === undefined)('admits once in real TLS Kernel, retakes a
   }
 }, 25_000)
 
+it.each([
+  'exact checkpoint', 'legacy acknowledgement', 'wrong request', 'wrong stream', 'wrong protocol version', 'terminal before checkpoint',
+])('handles a reconnect with %s without admitting another Run', async (outcome) => {
+  const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-kernel-checkpoint-'))
+  const { certificate, keyFile } = disposableCertificate(dir)
+  const ctx = await boot(dir)
+  const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Checkpoint test project' })
+  const version = 'perkos.execution/v1alpha1'
+  const runId = 'checkpoint-run'
+  const attemptId = 'checkpoint-attempt'
+  const streamId = 'checkpoint-stream'
+  const start = vi.fn()
+  const server = createServer({ cert: certificate, key: readFileSync(keyFile), minVersion: 'TLSv1.3' }, (request, response) => {
+    start(request.url)
+    response.writeHead(500).end()
+  })
+  const ws = new WebSocketServer({ server, path: '/v1alpha1/events' })
+  const visits: { socket: WebSocket; requestId: string; after: unknown; requestedCheckpoint: unknown; closed: boolean }[] = []
+  ws.on('connection', socket => {
+    socket.once('message', raw => {
+      const payload = JSON.parse(raw.toString())
+      const visit = { socket, requestId: payload.requestId, after: payload.afterCursor,
+        requestedCheckpoint: payload.replayCheckpoint, closed: false }
+      visits.push(visit)
+      socket.once('close', () => { visit.closed = true })
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const ack = (visit: typeof visits[number], negotiated = false) => ({
+    apiVersion: version, type: 'subscribed', requestId: visit.requestId, streamId, cursor: visit.after,
+    ...(negotiated ? { replayCheckpoint: true } : {}),
+  })
+  const event = (sequence: number, state: string, tracked = runId) => ({
+    type: 'event', event: { ...target, apiVersion: version, type: 'run.state_changed', streamId, runId: tracked, attemptId,
+      taskId: 'checkpoint-task', sequence: String(sequence), cursor: 'cursor-' + sequence, payload: { state } },
+  })
+  const send = (visit: typeof visits[number], frame: object) => visit.socket.send(JSON.stringify(frame))
+  const view = () => ctx.kernelExecution.view(project.id)
+  const run = () => view().runs[0]
+  try {
+    const address = server.address()
+    if (!address || typeof address === 'string') throw new Error('Missing loopback address')
+    writeJson(join(dir, 'kernel-execution.json'), { ...target, runtimeProjectId: project.id, runtimeOrgId: project.orgId,
+      principalId: actor.principalId, configurationRef: 'fixture', origin: 'https://127.0.0.1:' + address.port, token, certificate })
+    await ctx.plugin(KernelExecution, { dataDir: dir })
+    ctx.kernelExecution.follow(project.id, runId)
+    await vi.waitFor(() => expect(visits).toHaveLength(1))
+    const first = visits[0]!
+    expect(first.after).toBeNull()
+    send(first, ack(first))
+    send(first, event(1, 'running'))
+    await vi.waitFor(() => expect(run()).toEqual({ runId, attemptId, state: 'running', problem: undefined }))
+    first.socket.terminate()
+    await vi.waitFor(() => expect(run()).toEqual({ runId, attemptId, state: 'running', problem: 'connection' }))
+
+    await vi.waitFor(() => expect(visits).toHaveLength(2), { timeout: 5_000 })
+    const next = visits[1]!
+    expect(next).toMatchObject({ after: 'cursor-1', requestedCheckpoint: true })
+    if (outcome === 'legacy acknowledgement') {
+      send(next, ack(next))
+      await vi.waitFor(() => expect(run()).toEqual({ runId, attemptId, state: 'running', problem: undefined }))
+    } else {
+      const directory = join(dir, 'kernel-executions')
+      const journal = join(directory, readdirSync(directory)[0]!)
+      const durableRun = () => JSON.parse(readFileSync(journal, 'utf8')).runs[runId]
+      const notices: (string | undefined)[] = []
+      ctx.on('kernel-execution/view-changed', (id) => {
+        if (id === project.id) notices.push(run()?.problem)
+      })
+      send(next, ack(next, true))
+      send(next, event(2, 'succeeded', 'unrelated-run'))
+      await vi.waitFor(() => expect(durableRun().cursor).toBe('cursor-2'))
+      expect(run()).toEqual({ runId, attemptId, state: 'running', problem: 'connection' })
+      send(next, event(3, 'reconciling'))
+      await vi.waitFor(() => expect(durableRun().cursor).toBe('cursor-3'))
+      expect(run()).toEqual({ runId, attemptId, state: 'reconciling', problem: 'connection' })
+      expect(notices).not.toContain(undefined)
+
+      const checkpoint = { apiVersion: version, type: 'caught-up', requestId: next.requestId, streamId }
+      if (outcome === 'exact checkpoint') {
+        send(next, checkpoint)
+        await vi.waitFor(() => expect(run()).toEqual({ runId, attemptId, state: 'reconciling', problem: undefined }))
+        expect(durableRun().cursor).toBe('cursor-3')
+      } else if (outcome === 'terminal before checkpoint') {
+        send(next, event(4, 'succeeded'))
+        await vi.waitFor(() => expect(run()).toEqual({ runId, attemptId, state: 'succeeded', problem: undefined }))
+        await vi.waitFor(() => expect(next.closed).toBe(true))
+      } else {
+        const invalid = outcome === 'wrong request' ? { requestId: first.requestId }
+          : outcome === 'wrong stream' ? { streamId: 'another-stream' }
+            : { apiVersion: 'perkos.execution/unknown' }
+        send(next, { ...checkpoint, ...invalid })
+        await vi.waitFor(() => expect(next.closed).toBe(true))
+        expect(run()).toEqual({ runId, attemptId, state: 'reconciling', problem: 'cursor' })
+        expect(durableRun().cursor).toBe('cursor-3')
+      }
+    }
+    expect(view().admissions).toEqual([])
+    expect(start).not.toHaveBeenCalled()
+  } finally {
+    await ctx.fiber.dispose()
+    for (const socket of ws.clients) socket.terminate()
+    await new Promise<void>(resolve => ws.close(() => resolve()))
+    await new Promise<void>(resolve => server.close(() => resolve()))
+    rmSync(dir, { recursive: true, force: true })
+  }
+}, 15_000)
+
 it.skipIf(!kernelModule || (process.platform !== 'darwin' && process.platform !== 'linux'))(
   'follows a worker across lost observation and recovery over real Kernel TLS without starting it', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-kernel-reobserve-'))
@@ -1014,6 +1122,9 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
   const posts: Array<{ bearer?: string; clientRequestId: string }> = []
   const subscriptions: Array<{ token: string; afterCursor: string | null }> = []
   let lastSocket: import('ws').WebSocket | undefined
+  let lastRequest: string
+  const catchUp = () => lastSocket!.send(JSON.stringify({ apiVersion: version, type: 'caught-up', requestId: lastRequest,
+    streamId: 'scoped-stream' }))
   const publish = (sequence: number, runId = ids.runId) => lastSocket!.send(JSON.stringify({ type: 'event', event: {
     ...cloud, ...ids, apiVersion: version, streamId: 'scoped-stream', type: 'run.state_changed', runId,
     cursor: 'follow-' + sequence, sequence: String(sequence), payload: { state: 'running' },
@@ -1039,14 +1150,19 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
   ws.on('connection', socket => socket.on('message', input => {
     const subscribe = JSON.parse(input.toString())
     lastSocket = socket
+    lastRequest = subscribe.requestId
     subscriptions.push({ token: subscribe.token, afterCursor: subscribe.afterCursor })
     if (subscribe.token === denyFollow) {
       socket.send(JSON.stringify({ kind: 'ExecutionProtocolError', requestId: subscribe.requestId, error: { code: 'FORBIDDEN' } }))
       return
     }
+    const checkpoint = mode === 'account' && subscribe.replayCheckpoint === true
     socket.send(JSON.stringify({ apiVersion: version, type: 'subscribed', requestId: subscribe.requestId,
-      cursor: subscribe.afterCursor, streamId: 'scoped-stream' }))
-    if (subscribe.afterCursor === null) publish(5)
+      cursor: subscribe.afterCursor, streamId: 'scoped-stream', ...(checkpoint ? { replayCheckpoint: true } : {}) }))
+    if (subscribe.afterCursor === null) {
+      publish(5)
+      if (checkpoint) catchUp()
+    }
   }))
   await new Promise<void>(resolve => secured.listen(0, '127.0.0.1', resolve))
   const address = secured.address()
@@ -1143,6 +1259,14 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
         { token: issuedFollow, afterCursor: 'follow-5' },
       ]))
       publish(6)
+      await vi.waitFor(() => {
+        const journal = JSON.parse(readFileSync(journalPath, 'utf8'))
+        expect(journal.runs[ids.runId].cursor).toBe('follow-6')
+      })
+      expect(await view()).toMatchObject({ receiptId: 'scoped-receipt',
+        run: { runId: ids.runId, attemptId: ids.attemptId, state: 'running', problem: 'connection' } })
+      expect(ctx.projects.task(card.id)).toMatchObject({ status: 'Backlog', dispatchState: 'held', cloudRunIntent: enrollment.intent })
+      catchUp()
       await vi.waitFor(async () => expect(await view()).toMatchObject({ run: { runId: ids.runId, problem: undefined } }))
     }
     publish(7, 'another-run')
