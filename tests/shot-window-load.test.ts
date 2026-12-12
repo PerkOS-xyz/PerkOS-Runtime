@@ -7,8 +7,8 @@ import { runShot } from './shot-fixture'
 const require = createRequire(import.meta.url)
 const { summarizeSample } = require('../scripts/shot-window-load.cjs')
 const metric = (pid: number, type: string, seconds: number) => ({ pid, type, cpu: { cumulativeCPUUsage: seconds } })
-const visible = { visible: true, minimized: false, focused: true, visibility: 'visible', changes: 0, frames: 0 }
-const hidden = { ...visible, visible: false, focused: false, visibility: 'hidden' }
+const visible = { visible: true, minimized: false, nativeFocused: true, focused: true, visibility: 'visible', changes: 0, frames: 0 }
+const hidden = { ...visible, visible: false, nativeFocused: false, focused: false, visibility: 'hidden' }
 const minimized = { ...hidden, visible: true, minimized: true }
 const snapshot = (visibility = visible, end = false) => ({
   visibility, rendererPid: 2,
@@ -37,6 +37,29 @@ describe('window load samples', () => {
     const result = summarizeSample({ expected: 'minimized', activity: 'synthetic', begin: snapshot(start),
       end: snapshot({ ...start, frames: 60 }, true), nativeChanges: [], elapsedMs: 10_000 })
     expect(result).toMatchObject({ cpuComparable: true, documentVisibilityMatchedState: false, syntheticFrames: 60 })
+  })
+
+  it.each([
+    { nativeFocused: false, focused: false, visibility: 'visible' },
+    { nativeFocused: false, focused: true, visibility: 'visible' },
+    { nativeFocused: true, focused: false, visibility: 'visible' },
+    { nativeFocused: true, focused: true, visibility: 'hidden' },
+  ])('rejects a stable foreground sample without both focus signals and visible content (%j)', focus => {
+    const state = { ...visible, ...focus }
+    const result = summarizeSample({ expected: 'visible', activity: 'synthetic', begin: snapshot(state),
+      end: snapshot({ ...state, frames: 600 }, true), nativeChanges: [], elapsedMs: 10_000 })
+    expect(result).toMatchObject({
+      cpuComparable: false, documentVisibilityMatchedState: focus.visibility === 'visible',
+      invalid: ['Visible window and document focus could not be confirmed.'],
+    })
+  })
+
+  it('checks focus at the end of a visible sample even with no native event', () => {
+    const result = summarizeSample({ expected: 'visible', activity: 'idle', begin: snapshot(),
+      end: snapshot({ ...visible, nativeFocused: false }, true), nativeChanges: [], elapsedMs: 10_000 })
+    expect(result).toMatchObject({
+      cpuComparable: false, invalid: ['Visible window and document focus could not be confirmed.'],
+    })
   })
 
   it('rejects unattended samples when the host shows excessive other CPU use', () => {
@@ -106,9 +129,9 @@ describe('window load samples', () => {
     })
     const window = {
       webContents: { getOSProcessId: () => 2, executeJavaScript: async () => ({
-        frames: now, changes: 0, visibility: state === 'visible' ? 'visible' : 'hidden',
+        frames: now, changes: 0, visibility: state === 'visible' ? 'visible' : 'hidden', focused: state === 'visible',
       }) },
-      isVisible: () => state === 'visible', isMinimized: () => state === 'minimized',
+      isVisible: () => state === 'visible', isMinimized: () => state === 'minimized', isFocused: () => state === 'visible',
       show: () => { state = 'visible' }, restore: () => { state = 'visible' },
       minimize: () => { state = 'minimized' }, hide: () => { state = 'hidden' },
       focus: () => {}, on: () => {}, removeListener: () => {},
@@ -116,6 +139,14 @@ describe('window load samples', () => {
     const app = { focus: () => {}, getAppMetrics: () => [metric(2, 'Tab', now / 100_000), metric(3, 'GPU', now / 200_000)] }
     const options = { window, app, seconds: 10, fixture: {} }
     const original = await module.exports.compareWindowLoad(options)
+    expect(original).toMatchObject({ samples: [
+      { start: { nativeFocused: true }, end: { nativeFocused: true } },
+      { start: { nativeFocused: false }, end: { nativeFocused: false } },
+      { start: { nativeFocused: false }, end: { nativeFocused: false } },
+      { start: { nativeFocused: true }, end: { nativeFocused: true } },
+      { start: { nativeFocused: false }, end: { nativeFocused: false } },
+      { start: { nativeFocused: false }, end: { nativeFocused: false } },
+    ] })
     expect(startMacosGpuSampling).not.toHaveBeenCalled()
     expect(original).toMatchObject({ cpuComparable: true, gpuHardwareMetric: 'unavailable',
       samples: Array(6).fill(expect.objectContaining({ gpuHardwareUtilizationPercent: null, gpuProcessCpuPercentOfOneCore: 0.5 })),
