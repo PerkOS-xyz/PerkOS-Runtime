@@ -137,7 +137,7 @@ export class LocalInference {
   private latestUsage?: LocalInferenceReservationUsage
 
   constructor(private readonly selected: () => Promise<Selected>, private readonly receiptFile?: string,
-    private readonly receiptError?: (error: unknown) => void) {
+    private readonly receiptError?: (error: unknown) => void, private readonly reservationChanged?: () => void) {
     if (receiptFile !== undefined) this.latestUsage = readInferenceReceipt(receiptFile)
   }
 
@@ -342,6 +342,7 @@ export class LocalInference {
       end()
       linked.signal.throwIfAborted()
     }
+    this.reservationChanged?.()
     return { origin, reservation }
   }
 
@@ -376,6 +377,7 @@ export class LocalInference {
     this.recordUsage(reservation.usage)
     reservation.controller.abort()
     reservation.engine?.slot.release()
+    this.reservationChanged?.()
   }
 
   async test(protocol: LocalInferenceProtocol): Promise<string> {

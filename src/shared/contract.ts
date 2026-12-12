@@ -1609,12 +1609,15 @@ export interface LinkedInferenceDeskView {
   reservation?: { nodeId: string; seatId: string; model: string; expiresAt: number; requestsLeft: number; contextWindow: number; releasePending?: true; inUse?: true }
 }
 
+export const LOCAL_INFERENCE_RESERVATION_CHANGED = 'perkos:inference-reservation-changed'
+
 export interface LocalInferenceApi {
   status(): Promise<LocalInferenceConnection | null>
   start(): Promise<LocalInferenceConnection>
   stop(): Promise<null>
   test(protocol: LocalInferenceProtocol): Promise<string>
   reservation(): Promise<LocalInferenceReservation | null>
+  onReservationChanged?(listener: () => void): () => void
   reservationUsage(): Promise<LocalInferenceReceiptExport | null>
   exportReservationUsage(sha256: string): Promise<boolean>
   reserve(): Promise<LocalInferenceReservedConnection>

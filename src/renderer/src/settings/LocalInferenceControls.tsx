@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { LOCAL_INFERENCE_RESERVATION, type LocalInferenceConnection, type LocalInferenceProtocol, type LocalInferenceReservation, type LocalInferenceReceiptExport, type LocalInferenceReservationUsage } from '../../../shared/contract'
 
 import { estimateInferenceCost, inferenceEstimateBasis, MAX_RATE_LENGTH } from './inference-estimate'
@@ -38,22 +38,44 @@ export function LocalInferenceControls({ model }: { model?: string }) {
   const [busy, setBusy] = useState(false)
   const [feedback, setFeedback] = useState('')
   const [failed, setFailed] = useState(false)
+  const reservationRead = useRef(0)
+  const refreshReservation = useCallback(async () => {
+    if (api === undefined) return
+    const read = ++reservationRead.current
+    const value = await api.reservation().catch((error: unknown) => {
+      if (read === reservationRead.current) throw error
+    })
+    if (value === undefined || read !== reservationRead.current) return
+    const current = value !== null && value.expiresAt > Date.now() ? value : null
+    setReservation(current)
+    setReservedKey(previous => previous?.id === current?.id ? previous : undefined)
+    return current
+  }, [api])
+  const observeReservation = useCallback(() => {
+    // Silent: a failed background read leaves the last observed reservation available for checking again.
+    void refreshReservation().catch(() => {})
+  }, [refreshReservation])
 
   useEffect(() => {
     let present = true
     void api?.status().then(value => { if (present) setConnection(value) }, () => {})
-    void api?.reservation().then(value => { if (present) setReservation(value) }, () => {})
+    const stopWatching = api?.onReservationChanged?.(observeReservation)
+    observeReservation()
     if (typeof api?.reservationUsage === 'function') {
       void api.reservationUsage().then(value => { if (present) setObserved(value) }, () => {})
     }
-    return () => { present = false }
-  }, [api])
+    return () => {
+      present = false
+      reservationRead.current++
+      stopWatching?.()
+    }
+  }, [api, observeReservation])
 
   useEffect(() => {
     if (reservation === null) return
     const timeout = setTimeout(() => {
-      setReservation(null)
-      setReservedKey(undefined)
+      setReservation(previous => previous?.id === reservation.id ? null : previous)
+      setReservedKey(previous => previous?.id === reservation.id ? undefined : previous)
     }, Math.max(0, reservation.expiresAt - Date.now()))
     return () => clearTimeout(timeout)
   }, [reservation])
@@ -108,18 +130,24 @@ export function LocalInferenceControls({ model }: { model?: string }) {
           <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () => {
             await api.stop()
             setConnection(null)
+            reservationRead.current++
             setReservation(null)
             setReservedKey(undefined)
             await refreshUsage().catch(() => {})
             return 'Local API stopped.'
           })}>Stop API</button>
-          <details>
-            <summary>Reserve capacity for a local client</summary>
+          <details onToggle={event => { if (event.currentTarget.open) observeReservation() }}>
+            <summary>Inference reservations{reservation !== null && ' · Active'}</summary>
             <p className="hint">Give one client the local API slot for up to {LOCAL_INFERENCE_RESERVATION.durationMs / 60_000} minutes, with {LOCAL_INFERENCE_RESERVATION.requests} requests and {LOCAL_INFERENCE_RESERVATION.maxOutputTokens} output tokens per request. Other local API clients resume when it ends or uses its requests. A busy model can ask the reserved client to retry without using a request.</p>
             {reservation === null ? <button type="button" className="ghost" disabled={busy || model === undefined} onClick={() => void run(async () => {
-              const { key, origin: _origin, ...current } = await api.reserve()
-              setReservation(current)
+              const read = reservationRead.current
+              const { key, origin: _origin, ...current } = await api.reserve().catch(error => {
+                observeReservation()
+                throw error
+              })
+              if (read === reservationRead.current) setReservation(current)
               setReservedKey({ id: current.id, key })
+              observeReservation()
               setObserved(null)
               await refreshUsage().catch(() => {})
               return 'Reservation created.'
@@ -128,20 +156,19 @@ export function LocalInferenceControls({ model }: { model?: string }) {
               {reservedKey !== undefined && reservedKey.id === reservation.id &&
                 <button type="button" className="ghost" disabled={busy} onClick={() => copy(reservedKey.key, 'Reservation key copied.')}>Copy reservation key</button>}
               <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () => {
-                const current = await api.reservation()
-                setReservation(current)
-                if (current?.id !== reservedKey?.id) setReservedKey(undefined)
-                return current === null ? 'Reservation ended.' : 'Reservation checked.'
-              })}>Check reservation</button>
-              <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () => {
                 const revoked = await api.revokeReservation(reservation.id)
-                const current = await api.reservation()
-                setReservation(current)
-                if (current?.id !== reservedKey?.id) setReservedKey(undefined)
+                setReservation(previous => previous?.id === reservation.id ? null : previous)
+                setReservedKey(previous => previous?.id === reservation.id ? undefined : previous)
+                observeReservation()
                 await refreshUsage().catch(() => {})
                 return revoked ? 'Reservation revoked.' : 'That reservation has ended.'
               })}>Revoke reservation</button>
             </>}
+            <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () => {
+              const current = await refreshReservation()
+              if (current === undefined) return 'A newer reservation check superseded this one.'
+              return current === null ? 'No active reservation.' : 'Reservation checked.'
+            })}>Check reservation</button>
           </details>
         </>}
         {canReadUsage && <details>
