@@ -5,10 +5,15 @@ Run this against an already running local OpenAI-compatible endpoint. Use the ac
 ```sh
 node scripts/measure-local-inference.mjs \
   --endpoint http://127.0.0.1:8080/v1 --model MODEL --engine BUILD \
-  --pid ENGINE_PID --desk-suite --context 32768 --quantization Q4_K_M
+  --pid ENGINE_PID --desk-suite --context 32768 --quantization Q4_K_M \
+  --require-model-identity
 ```
 
 The Desk suite warms up once and then runs a fixed Development edit, Support triage and Operations ordering. Each result includes exact-answer success, time to first visible content, total request time and token counts when the endpoint provides them. The reported completion tokens per second use total request time and the endpoint’s own token accounting.
+
+Use `--require-model-identity` for comparable runs. The JSON `model` is the requested model. Each warmup and sample lists the distinct `reportedModels` from its stream. The run has `modelIdentity.status` of `matched` when every request reports the same ID and that ID matches the expected ID. The expected ID defaults to `--model`. If the endpoint maps a request alias to a different canonical ID, set `--expected-reported-model ID` to that known ID.
+
+A run with `unreported` identity received no model IDs. `partial` means only some requests reported the matching ID. Both statuses exit with code 1 in strict mode. `mismatch`, `inconsistent` and `invalid` always exit with code 1 after emitting JSON. Model IDs describe what the endpoint reported. Verify the model weights or their checksum separately when comparing runs.
 
 With an engine PID, macOS and Linux report the engine process’s resident memory before and during the suite. The script also reports total user and system CPU time for that process in milliseconds under `processCpuTimeMs`. Both measures cover the interval from after warmup through the last response. CPU time includes all threads in the selected process and can exceed elapsed time. It excludes child processes. For GPU memory, power, concurrent workloads and desktop overhead, collect separate measurements on the test computer.
 
