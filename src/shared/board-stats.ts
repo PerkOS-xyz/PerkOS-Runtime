@@ -3,7 +3,7 @@
  * it is added until it is Done, and how its reviews went. Counted from the board itself, so every computer of the
  * project shows the same.
  */
-import type { Task } from './contract'
+import type { ProjectProgress, Task } from './contract'
 
 export interface BoardStats {
   tasks: number
@@ -78,4 +78,35 @@ export function statLines(stats: BoardStats): string[] {
 export function doneToday(tasks: readonly Pick<Task, 'status' | 'statusAt'>[], now = Date.now()): number {
   const midnight = new Date(now).setHours(0, 0, 0, 0)
   return tasks.filter(task => task.status === 'Done' && task.statusAt !== undefined && task.statusAt >= midnight && task.statusAt <= now).length
+}
+
+export function homeTaskTotals(tasks: readonly Task[], repository: boolean, now = Date.now()) {
+  let done = 0
+  let review = 0
+  const pullRequests = new Set<string>()
+  for (const task of tasks) {
+    if (task.status === 'Done') {
+      done++
+      continue
+    }
+    if (task.status === 'Review') review++
+    const pr = task.pr ?? task.mergeRequest?.pr
+    if (repository && pr) pullRequests.add(pr)
+  }
+  return { total: tasks.length, done, review, doneToday: doneToday(tasks, now), pullRequests: pullRequests.size }
+}
+
+export function homeBuildingTasks(tasks: readonly Task[], running: ReadonlySet<string>, agents: ReadonlyMap<string, string>,
+  localNode: string | undefined): NonNullable<ProjectProgress['building']> {
+  return tasks.filter(task => running.has(task.id) || task.dispatchState === 'working' || task.dispatchState === 'queued').map(task => {
+    const ownerNode = task.ownerNode ?? task.createdOn ?? localNode
+    const agentName = task.agentName ?? agents.get(task.agentId ?? '')
+    return {
+      id: task.id, name: task.name,
+      ...(task.code === undefined ? {} : { code: task.code }),
+      ...(ownerNode === undefined ? {} : { ownerNode }),
+      ...(task.ownerName === undefined ? {} : { ownerName: task.ownerName }),
+      ...(agentName === undefined ? {} : { agentName }),
+    }
+  })
 }

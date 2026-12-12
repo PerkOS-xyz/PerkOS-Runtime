@@ -3,6 +3,9 @@ import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { HomeDataPanel } from '../src/renderer/src/home/HomeDataPanel'
+import { useHomeProjects } from '../src/renderer/src/home/useHomeProjects'
+import { BoardStore } from '../src/renderer/src/work/activity-store'
+import { BOARD_VERSION } from '../src/shared/board-events'
 
 const project = {
   projectId: 'cafe', orgId: 'org-a', name: 'Cafe', total: 6,
@@ -34,6 +37,55 @@ const request = {
   projectId: 'cafe', orgId: 'org-a', taskId: 'task-a', code: 'CAFE-1',
   name: 'Build menu', since: 300_000, reason: 'Needs a decision', action: 'open',
 }
+
+it('updates Home from the local board on approval without another snapshot read', async () => {
+  const now = Date.now()
+  const task = { id: 'task-a', name: 'Build menu', status: 'Review', pr: 'https://example.test/pull/1', createdAt: now }
+  const frame = { type: 'tasks', projectId: 'cafe', epoch: 'test', version: BOARD_VERSION, revision: 1 }
+  const read = vi.fn(async () => ({ ...frame, tasks: [task] }))
+  const boards = new BoardStore(read)
+  const summary = [{ ...project, total: 1, done: 0, doneToday: 0, review: 1, working: 0,
+    home: { repository: true, pullRequests: 1, problems: { failed: 0, sentBack: 0, mergeBlocked: 0 } } }]
+  const empty = []
+  const renderProgress = vi.fn()
+  const open = vi.fn()
+  function LiveProgress() {
+    const projects = useHomeProjects(boards, summary, empty, empty, 'local')
+    renderProgress(projects)
+    return <HomeDataPanel projects={projects} waiting={[]} now={now} onOpenItem={open} onOpenProject={open} />
+  }
+  await act(async () => {
+    await boards.ensure('cafe')
+    await boards.ensure('cafe', 'linked')
+    root.render(<LiveProgress />)
+  })
+  const headline = label => [...container.querySelectorAll('.home-headlines > div')]
+    .find(item => item.querySelector('dt').textContent === label)
+  const headlineCount = label => headline(label).querySelector('b').textContent
+  expect(headlineCount('In review')).toBe('1')
+  expect(headline('In review').querySelector('small').textContent).toBe('1 pull request open')
+  const delta = (baseRevision, fields) => ({
+    type: 'tasks/delta', projectId: 'cafe', epoch: frame.epoch, version: BOARD_VERSION,
+    revision: baseRevision + 1, added: [], removed: [], changed: [{ id: task.id, fields, unset: [] }],
+  })
+  act(() => boards.handle({ type: 'node/event', nodeId: 'linked', event: delta(1, { status: 'Done' }) }))
+  act(() => boards.handle(delta(1, { name: 'Edited in Review' })))
+  expect(headlineCount('In review')).toBe('1')
+  expect(renderProgress).toHaveBeenCalledTimes(1)
+
+  act(() => boards.handle(delta(2, { status: 'Done', statusAt: now })))
+  expect(headlineCount('In review')).toBe('0')
+  expect(headline('In review').querySelector('small').textContent).toBe('0 pull requests open')
+  expect(paragraphs(container.querySelector('[aria-label="Project focus"]'))).toEqual([
+    'No work in progress.', '1 task finished today', '1 of 1 finished overall',
+  ])
+  act(() => boards.handle(delta(3, { status: 'In progress', dispatchState: 'working' })))
+  expect(headlineCount('Building')).toBe('1')
+  act(() => boards.handle(delta(4, { status: 'Review', dispatchState: 'finished' })))
+  expect(headlineCount('Building')).toBe('0')
+  expect(headlineCount('In review')).toBe('1')
+  expect(read.mock.calls).toEqual([['cafe', undefined], ['cafe', 'linked']])
+})
 
 it('shows work and completion summaries and opens only the first building task', () => {
   const onOpenItem = vi.fn()

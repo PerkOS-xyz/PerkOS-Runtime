@@ -48,6 +48,7 @@ import { SetupWizard } from './welcome/SetupWizard'
 import { Welcome } from './welcome/Welcome'
 import { TopBar } from './nav/TopBar'
 import { HomeView } from './home/HomeView'
+import { useHomeProjects } from './home/useHomeProjects'
 import type { HomeDecision } from './home/HomeDecisions'
 import { BusinessDialog, ProjectDialog } from './work/Dialogs'
 import { DeskPicker, DeskWizard } from './desks/DeskWizard'
@@ -1075,6 +1076,9 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
         ? (
           <LiveHome
             key={homeVisit}
+            boards={boardStore}
+            localId={localId}
+            work={work}
             profile={profile}
             sparky={sparky}
             summary={homeSummary}
@@ -1653,12 +1657,13 @@ function homeDecision(row: InboxRow, agentName: (nodeId: string | undefined, id:
   return { ...base, title: row.label ?? 'Sparky proposal', action: 'Review proposal', reason: row.proposal?.intro }
 }
 
-function LiveHome({ updateDecisions, teams, ...props }: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed' | 'approvalCount' | 'approvalStatus' | 'approvalItems'>
-  & { updateDecisions: UpdateDecision[]; teams: Readonly<Record<string, NodeTeam>> }) {
+function LiveHome({ boards, localId, work, updateDecisions, teams, ...props }: Omit<ComponentProps<typeof HomeView>, 'live' | 'completed' | 'approvalCount' | 'approvalStatus' | 'approvalItems'>
+  & { boards: BoardStore; localId: string; work: RunAssignment[]; updateDecisions: UpdateDecision[]; teams: Readonly<Record<string, NodeTeam>> }) {
   const live = useLiveTurn(props.sparky?.id)
   const completed = useCompletedTurn(props.sparky?.id)
   const inbox = useInboxSelection(useContext(InboxContext)!, selectInboxHome)
   const onDevice = useOnDevice()
+  const projects = useHomeProjects(boards, onDevice ? undefined : props.summary?.projects, work, props.bots, localId)
   const urlsKey = inbox.manual.join('\n')
   const checkPullRequest = onDevice ? undefined : window.perkos.inbox?.pullRequestState
   const pullStates = usePullRequestStates(urlsKey, checkPullRequest)
@@ -1669,6 +1674,7 @@ function LiveHome({ updateDecisions, teams, ...props }: Omit<ComponentProps<type
   const approvalStatus = checking ? 'Checking Inbox…' : incomplete ? 'Confirmed so far' : undefined
   const summary = useMemo(() => props.summary && ({
     ...props.summary,
+    projects: projects ?? props.summary.projects,
     review: [...inbox.review.flatMap(item => {
       const repository = props.summary?.projects.find(project => project.projectId === item.projectId)?.home?.repository
       if (repository && item.action === 'open-pull-request') return []
@@ -1676,7 +1682,7 @@ function LiveHome({ updateDecisions, teams, ...props }: Omit<ComponentProps<type
       const reason = item.action === 'open-pull-request' || /merge|pull request/i.test(item.reason) ? 'Needs a decision' : item.reason
       return [{ ...item, action: 'open' as const, reason }]
     }), ...props.summary.review],
-  }), [inbox.review, props.summary])
+  }), [inbox.review, props.summary, projects])
   const agentName = (nodeId: string | undefined, id: string | undefined): string | undefined => {
     if (nodeId === undefined || id === undefined) return undefined
     const roster = nodeId === inbox.localId ? props.bots : teams[nodeId]?.bots
