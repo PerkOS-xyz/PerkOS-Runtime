@@ -318,6 +318,9 @@ it.each(['human session', 'provided browser approval', 'account browser approval
       expect(simulateReservation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
         destination: { origin: destinationOrigin, certificate }, grant: expect.objectContaining({ token }),
       }), expect.any(AbortSignal))
+      const [{ deviceIdentity }] = simulateReservation.mock.calls[0]!
+      expect(new X509Certificate(deviceIdentity.cert).fingerprint256).toBe(new X509Certificate(identity.cert).fingerprint256)
+      expect(Buffer.from(deviceIdentity.key).equals(identity.key)).toBe(true)
     } finally { api.dispose() }
   } finally {
     if (fromProfile) vi.unstubAllEnvs()

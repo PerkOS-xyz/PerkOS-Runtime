@@ -212,6 +212,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
       }
       cloudReservation = {
         destination: { origin: issuer.enrollment.destinationOrigin, certificate: new X509Certificate(destinationCertificate).toString() },
+        deviceIdentity: { cert: issuer.cert, key: issuer.key },
         requestGrant: createCloudReservationGrantClient(issuer),
       }
     }

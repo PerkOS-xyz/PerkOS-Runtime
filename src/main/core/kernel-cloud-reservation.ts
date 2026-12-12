@@ -26,16 +26,22 @@ interface Endpoint {
   certificate: string
 }
 
+interface DeviceIdentity {
+  cert: string | Buffer
+  key: string | Buffer
+}
+
 interface Reservation {
   intent: Intent
   accountId: string
   principalId: string
   source: Endpoint
   destination: Endpoint
+  deviceIdentity: DeviceIdentity
   grant: { token: string; expiresAt: string; intent: Intent }
 }
 
-function endpoint({ origin, certificate }: Endpoint) {
+function endpoint({ origin, certificate }: Endpoint, { cert, key }: DeviceIdentity) {
   const url = new URL(origin)
   if (url.protocol !== 'https:' || url.username || url.password || url.pathname !== '/' || url.search || url.hash) {
     throw new Error('The Kernel transfer endpoint is invalid.')
@@ -43,7 +49,8 @@ function endpoint({ origin, certificate }: Endpoint) {
   const fingerprint = new X509Certificate(certificate).fingerprint256
   return {
     origin: url.origin,
-    ca: certificate,
+    tls: { ca: certificate, cert, key, allowPartialTrustChain: true, rejectUnauthorized: true,
+      minVersion: 'TLSv1.3' as const },
     checkServerIdentity: (host: string, peer: Parameters<typeof checkServerIdentity>[1]) =>
       checkServerIdentity(host, peer) ?? (peer.fingerprint256 === fingerprint ? undefined :
         new Error('The Kernel transfer certificate changed.')),
@@ -79,7 +86,7 @@ function post(target: ReturnType<typeof endpoint>, command: Command, token: stri
   return new Promise<unknown>((resolve, reject) => {
     const timeout = AbortSignal.timeout(8_000)
     const outgoing = request(new URL('/v1alpha1/' + command, target.origin), {
-      ca: target.ca, checkServerIdentity: target.checkServerIdentity, agent: false, minVersion: 'TLSv1.3',
+      ...target.tls, checkServerIdentity: target.checkServerIdentity, agent: false,
       method: 'POST', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
     }, response => {
@@ -112,8 +119,8 @@ function requireReceipt(matches: boolean, command: Command): asserts matches {
 export async function reserveKernelCloudTransfer(options: Reservation, signal?: AbortSignal) {
   const { accountId, principalId, grant: { token, expiresAt, intent: grantedIntent } } = options
   const intent = structuredClone(options.intent)
-  const source = endpoint(options.source)
-  const destination = endpoint(options.destination)
+  const source = endpoint(options.source, options.deviceIdentity)
+  const destination = endpoint(options.destination, options.deviceIdentity)
   const expires = Date.parse(expiresAt)
   if (!identifier(intent.intentKey) || !validTarget(intent.source) || !validTarget(intent.destination) ||
     !isDeepStrictEqual(intent.source.scope, intent.destination.scope) ||

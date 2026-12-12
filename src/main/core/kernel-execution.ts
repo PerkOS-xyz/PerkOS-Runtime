@@ -39,9 +39,10 @@ interface CloudTransferTarget extends KernelProjectTarget {
   account: KernelCloudTransferPreview['account']
 }
 type ReservationRequest = Parameters<typeof reserveKernelCloudTransfer>[0]
-type ReservationPlan = Omit<ReservationRequest, 'grant'>
+type ReservationPlan = Omit<ReservationRequest, 'grant' | 'deviceIdentity'>
 interface CloudReservationConnector {
   destination: ReservationPlan['destination']
+  deviceIdentity: ReservationRequest['deviceIdentity']
   requestGrant(plan: Pick<ReservationPlan, 'intent' | 'accountId' | 'principalId'> &
     { sourceOrigin: string; destinationOrigin: string }, signal: AbortSignal): Promise<ReservationRequest['grant']>
 }
@@ -679,7 +680,7 @@ export class KernelExecution extends Service {
       // Finish the cancellable approval before Kernel can fence the source.
       approval.awaiting = false
       writeJson(file, { state: 'request-started', intentKey: preview.key, binding })
-      const result = await reserveKernelCloudTransfer({ ...plan, grant }, shutdown)
+      const result = await reserveKernelCloudTransfer({ ...plan, grant, deviceIdentity: connector.deviceIdentity }, shutdown)
       writeJson(file, { ...result, binding })
       return result
     })().finally(() => this.reservations.delete(preview.key))
