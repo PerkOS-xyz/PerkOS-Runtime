@@ -197,9 +197,9 @@ export function ColumnProgress(props: Props) {
   const style = { '--progress-cell': `${fitted.cell}px`, '--progress-gap': `${fitted.gap}px`, '--progress-divider': `${divider}px` } as CSSProperties
 
   function drawMark(mark: Mark, index: number) {
-    if (typeof mark === 'string') return <span key={index} className={`column-progress-${mark}`} />
-    if (!isCell(mark)) return <span key={mark.task.id + mark.kind} className="column-progress-dot" data-state={mark.state} />
-    return <span key={mark.task.id} className="column-progress-cell" data-state={mark.state}
+    if (typeof mark === 'string') return <span key={`spacer:${index}`} className={`column-progress-${mark}`} />
+    if (!isCell(mark)) return <span key={`dot:${mark.kind}:${mark.task.id}`} className="column-progress-dot" data-state={mark.state} />
+    return <span key={`cell:${mark.task.id}`} className="column-progress-cell" data-state={mark.state}
       title={cellTitle(mark, now)} onPointerEnter={() => onPoint?.(mark.task.id)} onPointerLeave={() => onPoint?.(undefined)} />
   }
 

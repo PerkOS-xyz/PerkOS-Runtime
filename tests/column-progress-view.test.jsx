@@ -121,6 +121,22 @@ it('draws cells in crews order with this computer first and agrees with both Com
   }
 })
 
+it('keeps a numbered Review card distinct from the room markers as the limit changes', async () => {
+  const errors = vi.spyOn(console, 'error')
+  const numbered = { ...task(4, 'Review'), id: '4' }
+  await render({ reviewLimit: 5 }, [numbered])
+  const cell = review().querySelector('.column-progress-cell')
+  expect(cell.title).toContain(numbered.name)
+  expect(review().querySelectorAll('.column-progress-room')).toHaveLength(4)
+  await render({ reviewLimit: 4 }, [numbered])
+  expect(review().querySelector('.column-progress-cell')).toBe(cell)
+  expect(review().querySelectorAll('.column-progress-room')).toHaveLength(3)
+  await render({ reviewLimit: 5 }, [numbered])
+  expect(review().querySelector('.column-progress-cell')).toBe(cell)
+  expect(review().querySelectorAll('.column-progress-room')).toHaveLength(4)
+  expect(errors.mock.calls.filter(([message]) => String(message).includes('children with the same key'))).toEqual([])
+})
+
 it('updates the Review hairline immediately and waits 20 seconds before showing state words', async () => {
   const nine = [...tasks, ...Array.from({ length: 4 }, (_, i) => task(200 + i, 'Review'))]
   const ten = [...nine, task(204, 'Review')]
