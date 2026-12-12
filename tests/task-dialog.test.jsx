@@ -1595,3 +1595,50 @@ it('sends the displayed review revision with Review again and does not fall back
   expect(node.textContent).toContain('This review changed.')
   expect(reviewAgain).not.toHaveBeenCalled()
 })
+
+it('checks the saved review of A after reopening with B and asks for B only after a new click', async () => {
+  vi.stubGlobal('crypto', webcrypto)
+  const first = { ...reviewTask, ownerNode: 'studio', ownerCounter: 2, reviewAttempt: attempt.id, reviews: [attempt] }
+  const current = { ...first, reviewTree: 'replacement', updatedAt: 8 }
+  const firstRevision = await reviewAgainRevision(first)
+  const currentRevision = await reviewAgainRevision(current)
+  const receipt = { status: 'requested', at: 1_800_000_000_000 }
+  let saved
+  const pendingReviewAgain = vi.fn(async () => saved)
+  const requestReviewAgain = vi.fn(async (_id, revision) => {
+    saved = { requestId: revision === firstRevision ? 'request-a' : 'request-b', delivery: 'Attempt 1', openedAt: 10 }
+    if (saved.requestId === 'request-a') throw new Error('Link lost its reply.')
+    return receipt
+  })
+  const recoverReviewAgain = vi.fn().mockRejectedValueOnce(new Error('This computer is not allowed to approve and merge here.'))
+    .mockResolvedValueOnce({ status: 'not-recorded' }).mockResolvedValueOnce(receipt)
+  const discardReviewAgain = vi.fn(async () => { saved = undefined })
+  const reviewAgainExact = vi.fn()
+  const api = { pendingReviewAgain, requestReviewAgain, recoverReviewAgain, discardReviewAgain, reviewAgainExact }
+  const click = (node, label) => act(async () => [...node.querySelectorAll('button')].find(button => button.textContent === label).click())
+
+  const { node } = await mount(first, [first], [], api)
+  await click(node, 'Review again')
+  await act(async () => vi.waitFor(() => expect(requestReviewAgain).toHaveBeenCalledWith(first.id, firstRevision)))
+  expect(node.textContent).toContain('Link lost its reply.')
+  expect(node.textContent).toContain('Earlier review request · Attempt 1')
+  await act(async () => root.unmount())
+
+  const { node: reopened } = await mount(current, [current], [], api)
+  expect(recoverReviewAgain).not.toHaveBeenCalled()
+  expect(reviewAgainButton(reopened)).toBeUndefined()
+  await click(reopened, 'Check earlier review request')
+  expect(reopened.querySelector('[role=alert]').textContent).toContain('not allowed to approve and merge')
+  await click(reopened, 'Check earlier review request')
+  expect(reopened.textContent).toContain('has no receipt for this request yet.')
+  await click(reopened, 'Check earlier review request')
+  expect(reopened.textContent).toContain('Review requested')
+  expect(recoverReviewAgain.mock.calls).toEqual(Array(3).fill([first.id, 'request-a']))
+  expect(requestReviewAgain.mock.calls).toEqual([[first.id, firstRevision]])
+  await click(reopened, 'Dismiss review request')
+  expect(discardReviewAgain).toHaveBeenCalledWith(first.id, 'request-a')
+  await click(reopened, 'Review again')
+  await act(async () => vi.waitFor(() => expect(requestReviewAgain).toHaveBeenLastCalledWith(current.id, currentRevision)))
+  expect(requestReviewAgain).toHaveBeenCalledTimes(2)
+  expect(reviewAgainExact).not.toHaveBeenCalled()
+})

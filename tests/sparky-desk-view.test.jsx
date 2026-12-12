@@ -54,7 +54,7 @@ beforeEach(() => {
     projects: { sparky: { history: vi.fn().mockResolvedValue([card]), send: vi.fn().mockResolvedValue({ turnId: 'x' }), status: vi.fn().mockResolvedValue(), did: vi.fn().mockResolvedValue(), read: vi.fn().mockResolvedValue(), clear: vi.fn().mockResolvedValue(), stop: vi.fn().mockResolvedValue() } },
     coordination: { get: vi.fn().mockResolvedValue({ messages }), act: vi.fn().mockResolvedValue(), done: vi.fn().mockResolvedValue() },
     desks: { get: vi.fn().mockResolvedValue({ id: 'research' }) },
-    tasks: { approve: vi.fn().mockResolvedValue({}), sendBack: vi.fn().mockResolvedValue(), reviewAgain: vi.fn().mockResolvedValue(), reviewAgainExact: vi.fn().mockResolvedValue(), update: vi.fn().mockResolvedValue({}), start: vi.fn().mockResolvedValue() },
+    tasks: { approve: vi.fn().mockResolvedValue({}), sendBack: vi.fn().mockResolvedValue(), reviewAgain: vi.fn().mockResolvedValue(), reviewAgainExact: vi.fn().mockResolvedValue(), requestReviewAgain: vi.fn().mockResolvedValue({ status: 'requested', at: 1 }), update: vi.fn().mockResolvedValue({}), start: vi.fn().mockResolvedValue() },
     openExternal: vi.fn().mockResolvedValue(),
     onEvent: () => () => undefined,
   }
@@ -489,9 +489,10 @@ it('reviews again and drops a wait through Sparky\'s own actions when he asked, 
   const revision = await reviewAgainRevision(tasks.find(task => task.id === 't6'))
   await act(async () => {
     button('Review again 2', dialog()).click()
-    await vi.waitFor(() => expect(api.tasks.reviewAgainExact.mock.calls).toEqual([['t6', revision]]))
+    await vi.waitFor(() => expect(api.tasks.requestReviewAgain.mock.calls).toEqual([['t6', revision]]))
   })
   expect(api.coordination.act).toHaveBeenCalledWith('p', 'q5')
+  expect(api.tasks.reviewAgainExact).not.toHaveBeenCalled()
   expect(api.tasks.reviewAgain).not.toHaveBeenCalled()
   expect(api.projects.sparky.did).toHaveBeenLastCalledWith('p', 'review-again', ['t5', 't6'], [], undefined)
 
@@ -502,6 +503,37 @@ it('reviews again and drops a wait through Sparky\'s own actions when he asked, 
   await click(button('Drop the wait', item('TASK-10')))
   await click(button('Drop the wait 1', dialog()))
   expect(api.tasks.update).toHaveBeenCalledWith('t10', { parents: ['t11'] })
+})
+
+it('points to the saved review request when Sparky loses the owner response', async () => {
+  vi.stubGlobal('crypto', webcrypto)
+  api.tasks.requestReviewAgain.mockRejectedValueOnce(new Error('Link lost its reply.'))
+  api.tasks.pendingReviewAgain = vi.fn().mockResolvedValue({ requestId: 'saved' })
+  await mount()
+  await click(button('Review again 2', group('cancelled')))
+  const revision = await reviewAgainRevision(tasks.find(task => task.id === 't6'))
+  await act(async () => {
+    button('Review again 2', dialog()).click()
+    await vi.waitFor(() => expect(api.projects.sparky.did).toHaveBeenCalled())
+  })
+  expect(api.tasks.requestReviewAgain.mock.calls).toEqual([['t6', revision]])
+  expect(api.tasks.reviewAgainExact).not.toHaveBeenCalled()
+  expect(api.projects.sparky.did).toHaveBeenLastCalledWith('p', 'review-again', ['t5'],
+    [{ taskId: 't6', reason: 'Link lost its reply. Open the task to check the earlier review request.' }], undefined)
+})
+
+it('keeps the exact desktop fallback in Sparky when saved requests are unavailable', async () => {
+  vi.stubGlobal('crypto', webcrypto)
+  delete api.tasks.requestReviewAgain
+  await mount()
+  await click(button('Review again 2', group('cancelled')))
+  const revision = await reviewAgainRevision(tasks.find(task => task.id === 't6'))
+  await act(async () => {
+    button('Review again 2', dialog()).click()
+    await vi.waitFor(() => expect(api.projects.sparky.did).toHaveBeenCalled())
+  })
+  expect(api.tasks.reviewAgainExact.mock.calls).toEqual([['t6', revision]])
+  expect(api.tasks.reviewAgain).not.toHaveBeenCalled()
 })
 
 it('shows only the groups of the project\'s desk, and its greeting', async () => {
