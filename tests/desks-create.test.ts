@@ -1906,14 +1906,18 @@ describe('the desks this computer has', () => {
           await expect(submit()).rejects.toThrow('Open the current Desk handoff attempt')
           expect(calls.mock.calls).toHaveLength(requestCount)
 
-          await remote.disable()
-          await vi.waitFor(() => expect(owner.nodes.list().find(node => node.id === target.id)?.state).toBe('offline'))
-          expect(history().sentLinkedDecisions).toEqual([decisionReceipt])
-          await expect(lookup()).resolves.toEqual(exact)
-          expect(calls.mock.calls).toHaveLength(requestCount)
-          await remote.enable()
-          remote.setLinkPermission(device.id, { ...limited, projects: [] })
-          await vi.waitFor(() => expect(owner.nodes.sharingFrom(target.id)?.projects).toEqual([]))
+          // Exercise the long end of the first reconnect delay before waiting for the new share.
+          const jitter = vi.spyOn(Math, 'random').mockReturnValue(0.99)
+          try {
+            await remote.disable()
+            await vi.waitFor(() => expect(owner.nodes.list().find(node => node.id === target.id)?.state).toBe('offline'))
+            expect(history().sentLinkedDecisions).toEqual([decisionReceipt])
+            await expect(lookup()).resolves.toEqual(exact)
+            expect(calls.mock.calls).toHaveLength(requestCount)
+            await remote.enable()
+            remote.setLinkPermission(device.id, { ...limited, projects: [] })
+            await vi.waitFor(() => expect(owner.nodes.sharingFrom(target.id)?.projects).toEqual([]), { timeout: 5_000 })
+          } finally { jitter.mockRestore() }
           expect(history().sentLinkedDecisions).toBeUndefined()
           await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'unavailable' })
           remote.setLinkPermission(device.id, limited)
