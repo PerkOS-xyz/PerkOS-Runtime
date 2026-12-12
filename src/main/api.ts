@@ -2,8 +2,8 @@ import { COMMENT_ON_REVIEW, REVIEW_COMMENT_CHARS, REVIEW_COMMENT_LIMIT, reviewCo
 import { criterionEvidenceRevision, folderEvidenceFor, readReviewFeedbackAnchor, reviewFeedbackAnchorMatches, reviewFeedbackText, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../shared/review-feedback'
 import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
 import { LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT, LINKED_DESK_HANDOFF_RESULT } from '../shared/desk-handoff'
-import { confirmsLinkedCheckAuthority, verifyLinkedHandoff } from './plugins/desks/linked-handoff'
-import { decideLinkedOffer, holdLinkedOffer, linkedOfferProof, linkedOfferResult, linkedOfferCheck } from './plugins/desks/linked-offer'
+import { confirmsLinkedEvidenceAuthority, verifyLinkedHandoff } from './plugins/desks/linked-handoff'
+import { decideLinkedOffer, holdLinkedOffer, linkedOfferProof, linkedOfferResult, linkedOfferCheck, linkedOfferReviewFile } from './plugins/desks/linked-offer'
 import { sparkyChatId } from '../shared/chats'
 import { REVIEW_LIMIT } from '../shared/review-limit'
 import { MAX_PROOF_PATCH_BYTES } from './core/merge-check-computer'
@@ -19,7 +19,7 @@ import type { UpdateRelease } from '../shared/contract'
 import type { KernelCloudReservationConfirmation, KernelCloudTransferPreview } from '../shared/kernel-execution'
 import { readUpdateRelease } from '../shared/update-release'
 import { projectFile, projectFolder, taskFolder, taskFile, readDeliveryCopy, verifiedDeliveryCopy, protectedPath } from './core/task-files'
-import { FOLDER_CRITERION_EVIDENCE_LIMIT, FOLDER_CRITERION_LABEL_LIMIT, FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../shared/folder-delivery'
+import { FOLDER_CRITERION_EVIDENCE_LIMIT, FOLDER_CRITERION_LABEL_LIMIT, FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE, readReviewFileRef, savedReviewFile } from '../shared/folder-delivery'
 import { mediaSettings, readTaskMedia, saveMediaSettings } from './core/project-media'
 import { scopePath } from './core/task-scope'
 import type { DeskAction } from '../shared/sparky-status'
@@ -206,7 +206,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
   'kernelExecution.cancelCloudTransferApproval',
   'kernelExecution.provisionCloudReservationKey',
-  'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck',
+  'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck', 'tasks.linkedDeskOfferFile',
   'chats.knowledgeEvidence', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'desks.importFile', 'desks.updateFromFile', 'projects.previewDeskExport', 'projects.saveDeskExport',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
@@ -2290,6 +2290,23 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (!isDeepStrictEqual(lookup(), saved)) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
       return receipt
     },
+    'tasks.linkedDeskOfferFile': async (project, task, offer) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      const projectId = text(project, 'project'), taskId = text(task, 'task'), offerId = text(offer, 'proposal')
+      const unavailable = 'The saved file from this Desk proposal is unavailable.'
+      const lookup = () => {
+        const file = linkedOfferReviewFile(ctx, projectId, taskId, offerId)
+        if (file === undefined) throw new Error(unavailable)
+        return file
+      }
+      const file = lookup()
+      const { ref } = file.request
+      try {
+        const result = await ctx.nodes.call(file.computer, FOLDER_DELIVERY_FILE, [taskId, ref.runId, file.request], through())
+        if (!isDeepStrictEqual(lookup(), file)) throw new Error(unavailable)
+        return verifiedDeliveryCopy(result, ref)
+      } catch { throw new Error(unavailable) }
+    },
     'tasks.decideLinkedDeskOffer': (projectId, taskId, offerId, decision) => {
       if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
       if (decision !== 'accepted' && decision !== 'declined') throw new Error('Choose a decision for the linked Desk proposal.')
@@ -2306,7 +2323,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         throw new Error(NOT_FROM_A_DEVICE)
       }
       const { key, nodeId } = verifyLinkedHandoff(ctx, text(project, 'project'), peer, claim)
-      return { key, nodeId, proof: linkedOfferProof(key, grant), decisionResults: true, supportsOutputFile: true, supportsReviewCheck: true }
+      return { key, nodeId, proof: linkedOfferProof(key, grant), decisionResults: true,
+        supportsOutputFile: true, supportsReviewCheck: true, supportsReviewFile: true }
     },
     [LINKED_DESK_HANDOFF_OFFER]: (project, claim, proof, draft) => {
       const peer = host.peer
@@ -2550,7 +2568,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         const saved = reviewCheckLink(task, ref)
         if (saved === undefined) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
         if (authority !== undefined && (host.peer === undefined || saved.link.checkComputer !== ctx.nodes.self().id
-          || !confirmsLinkedCheckAuthority(ctx, task, host.peer, authority))) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
+          || !confirmsLinkedEvidenceAuthority(ctx, task, host.peer, authority))) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
         return saved
       }
       const saved = lookup()
@@ -2705,8 +2723,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     [FOLDER_DELIVERY_FILE]: async (id, run, value) => {
       const taskId = text(id, 'task')
       const runId = text(run, 'attempt')
-      const path = text(value, 'file')
       const unavailable = 'The saved copy of this delivery file is unavailable.'
+      const authority = field(value, 'deskHandoff')
+      const ref = authority === undefined ? undefined : readReviewFileRef(field(value, 'ref'))
+      if (authority !== undefined && (!desktopPeer || ref?.runId !== runId || protectedPath(ref.path))) throw new Error(unavailable)
+      const path = ref?.path ?? text(value, 'file')
       const lookup = () => {
         const task = ctx.projects.task(taskId)
         const delivery = task?.folderDeliveries?.find(each => each.runId === runId)
@@ -2716,6 +2737,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
           const grant = linkGrants.get(ctx.root)?.(host.peer)
           if (grant === undefined || !linkCall(ctx, grant, FOLDER_DELIVERY_FILE, [taskId, runId, path]).allowed) throw new Error(unavailable)
         }
+        if (ref !== undefined && (host.peer === undefined || delivery.copiedOn !== ctx.nodes.self().id
+          || !savedReviewFile(task, ref, delivery.copiedOn)
+          || !confirmsLinkedEvidenceAuthority(ctx, task, host.peer, authority))) throw new Error(unavailable)
         return { task, computer: delivery.copiedOn, file }
       }
       const snapshot = lookup()

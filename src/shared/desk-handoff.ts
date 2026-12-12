@@ -1,4 +1,5 @@
 import type { ReviewCheckReceipt, ReviewCheckRef } from './review-criterion-evidence'
+import type { ReviewFileRef } from './folder-delivery'
 
 /** A desktop person's offer between two seats in the same Desk and task attempt. */
 export type DeskHandoffState = 'pending' | 'accepted' | 'refused' | 'cancelled' | 'expired'
@@ -85,17 +86,21 @@ export interface LinkedDeskHandoffPreview {
   offerId: string
   supportsOutputFile?: true
   supportsReviewCheck?: true
+  supportsReviewFile?: true
 }
 
-export type LinkedDeskOfferDraft = Pick<DeskHandoffDraft, 'brief' | 'acceptance' | 'tokenBudget' | 'outputFile' | 'reviewCheck'>
+export type LinkedDeskOfferDraft = Pick<DeskHandoffDraft, 'brief' | 'acceptance' | 'tokenBudget' | 'outputFile' | 'reviewCheck'> & {
+  reviewFile?: ReviewFileRef
+}
 export interface LinkedDeskOfferReceipt {
   id: string
   receivedAt: number
   expiresAt: number
 }
-export interface LinkedDeskOffer extends Omit<LinkedDeskOfferDraft, 'reviewCheck'>, LinkedDeskOfferReceipt {
+type LinkedDeskOfferEvidence = { reviewCheckComputer?: string; reviewFile?: ReviewFileRef }
+
+export interface LinkedDeskOffer extends Omit<LinkedDeskOfferDraft, 'reviewCheck' | 'reviewFile'>, LinkedDeskOfferReceipt, LinkedDeskOfferEvidence {
   seatId: string
-  reviewCheckComputer?: string
 }
 
 export type LinkedDeskOfferDecision = 'accepted' | 'declined'
@@ -117,7 +122,7 @@ export interface DeskHandoffView {
   recipients: DeskHandoffSeat[]
   linkedRecipients?: LinkedDeskHandoffDestination[]
   linkedOffers?: LinkedDeskOffer[]
-  linkedDecisions?: Array<LinkedDeskOfferDecisionReceipt & { reviewCheckComputer?: string }>
+  linkedDecisions?: Array<LinkedDeskOfferDecisionReceipt & LinkedDeskOfferEvidence>
   sentLinkedDecisions?: (Omit<LinkedDeskOfferDecisionReceipt, 'followUp'> & { authorityExpiresAt?: number })[]
   handoffs: Array<DeskHandoff & { followUp?: DeskHandoffFollowUp }>
 }

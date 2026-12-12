@@ -23,6 +23,7 @@ import { writeJson } from '../src/main/core/store'
 import { forwardEvents } from '../src/main/events'
 import type { RemoteAccess } from '../src/main/remote'
 import { BOARD_VERSION, type BoardDelta } from '../src/shared/board-events'
+import { FOLDER_DELIVERY_FILE } from '../src/shared/folder-delivery'
 
 import { buildApi } from '../src/shared/client'
 import { LENDING_ACTIONS } from '../src/shared/contract'
@@ -488,6 +489,19 @@ it('limits linking Review evidence through IPC to registered desktop main frames
   await expect(link(makeWindow().event, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
   await expect(link({ ...second.event, senderFrame: {} }, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
   await expect(link(second.event, ...args)).rejects.toThrow('Choose an acceptance criterion')
+})
+
+it('opens saved Desk proposal files only from registered desktop main frames', async () => {
+  const { second } = setup(true)
+  const read = handlers.get('perkos:tasks.linkedDeskOfferFile')!
+  const forward = handlers.get('perkos:nodes.call')!
+  const args = ['project', 'task', 'unknown-offer']
+  const forwarded = ['linked', FOLDER_DELIVERY_FILE, ['task', 'attempt', { deskHandoff: {} }]]
+  for (const event of [makeWindow().event, { ...second.event, senderFrame: {} }]) {
+    await expect(read(event, ...args)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    await expect(forward(event, ...forwarded)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  }
+  await expect(read(second.event, ...args)).rejects.toThrow('saved file from this Desk proposal is unavailable')
 })
 
 it('limits saved Review check receipts through IPC to registered desktop main frames', async () => {

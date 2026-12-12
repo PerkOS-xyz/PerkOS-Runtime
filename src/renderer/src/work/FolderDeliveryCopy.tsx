@@ -9,8 +9,9 @@ function previewText(bytes: Uint8Array): string | undefined {
   } catch { return undefined }
 }
 
-export function FolderDeliveryCopy({ taskId, runId, file, origin, onRequestChanges, onComment }: {
-  taskId: string; runId: string; file: FolderDeliveryFile; origin?: string; onRequestChanges?: () => void; onComment?: () => void
+export function FolderDeliveryCopy({ taskId, runId, file, origin, load, onRequestChanges, onComment }: {
+  taskId: string; runId: string; file: FolderDeliveryFile; origin?: string; load?: () => Promise<string>;
+  onRequestChanges?: () => void; onComment?: () => void
 }) {
   const [open, setOpen] = useState(false)
   const [copy, setCopy] = useState<{ text?: string; url: string }>()
@@ -22,7 +23,7 @@ export function FolderDeliveryCopy({ taskId, runId, file, origin, onRequestChang
     setError(undefined)
     let active = true
     let url: string | undefined
-    const request = origin === undefined ? window.perkos.tasks.folderDeliveryFile(taskId, runId, path)
+    const request = load ? load() : origin === undefined ? window.perkos.tasks.folderDeliveryFile(taskId, runId, path)
       : window.perkos.nodes.call<string>(origin, FOLDER_DELIVERY_FILE, [taskId, runId, path])
     void request.then(base64 => {
       if (!active) return
@@ -36,7 +37,7 @@ export function FolderDeliveryCopy({ taskId, runId, file, origin, onRequestChang
       active = false
       if (url !== undefined) URL.revokeObjectURL(url)
     }
-  }, [open, taskId, runId, path, sha256, origin])
+  }, [open, taskId, runId, path, sha256, origin, load])
   const name = path.split('/').at(-1)
   if (!open) return <button type="button" className="ghost" onClick={() => setOpen(true)}>Open saved copy of {name}</button>
   return <div>

@@ -5,11 +5,12 @@ import type { LinkPermission, Task } from '../../../shared/contract'
 import { DESK_HANDOFF_LIMITS, LINKED_DESK_HANDOFF_OFFER } from '../../../shared/desk-handoff'
 import type { DeskHandoffView, LinkedDeskHandoffClaim, LinkedDeskOffer, LinkedDeskOfferDecision, LinkedDeskOfferDecisionReceipt, LinkedDeskOfferDraft, LinkedDeskOfferReceipt, LinkedDeskOfferResult } from '../../../shared/desk-handoff'
 import { readReviewCheckRef, type ReviewCheckRef } from '../../../shared/review-criterion-evidence'
+import { readReviewFileRef, savedReviewFile, type ReviewFileRef } from '../../../shared/folder-delivery'
 import { nextOwnerCounter } from '../../../shared/routing'
 import { hasUnseen } from '../../../shared/unseen'
 import { field } from '../../core/json'
 import { readJson, writeJson } from '../../core/store'
-import { linkCall, linkGrants } from '../../link-permission'
+import { linkCall, linkGrants, taskInPermission } from '../../link-permission'
 import { requireDeskHandoffQuota } from './handoff-quota'
 import { handoffOutputFiles, readHandoffOutputFile } from './handoff-output'
 import { verifyLinkedHandoff } from './linked-handoff'
@@ -42,20 +43,26 @@ export function readLinkedOfferDraft(input: unknown): LinkedDeskOfferDraft {
   const check = field(input, 'reviewCheck')
   const reviewCheck = readReviewCheckRef(check)
   if (check !== undefined && reviewCheck === undefined) throw new Error('Choose a saved check from this task’s Review evidence.')
+  const file = field(input, 'reviewFile')
+  const reviewFile = readReviewFileRef(file)
+  if (file !== undefined && reviewFile === undefined) throw new Error('Choose a saved delivery file from this task.')
   return { brief: read('brief'), acceptance: read('acceptance'), ...(typeof tokenBudget === 'number' ? { tokenBudget } : {}),
-    ...(outputFile === undefined ? {} : { outputFile }), ...(reviewCheck === undefined ? {} : { reviewCheck }) }
+    ...(outputFile === undefined ? {} : { outputFile }), ...(reviewCheck === undefined ? {} : { reviewCheck }),
+    ...(reviewFile === undefined ? {} : { reviewFile }) }
 }
 
 export function linkedOfferId(projectId: string, owner: string, receiver: string, claim: LinkedDeskHandoffClaim): string {
   return sha(['linked-desk-offer-v1', projectId, owner, receiver, claim.taskId, claim.runId, claim.attemptId, claim.ownerCounter, claim.seatId, claim.agentId])
 }
 
-type AttachedCheck = { computer: string; claim: LinkedDeskHandoffClaim; ref: ReviewCheckRef }
+type Attachment<Ref> = { computer: string; claim: LinkedDeskHandoffClaim; ref: Ref }
+type AttachedCheck = Attachment<ReviewCheckRef>
 type HeldOffer = LinkedDeskOfferReceipt & {
   digest: string
   body?: LinkedDeskOfferDraft & { nodeId: string; claim: LinkedDeskHandoffClaim }
   decisionReceipt?: LinkedDeskOfferDecisionReceipt
   acceptedCheck?: AttachedCheck
+  acceptedFile?: Attachment<ReviewFileRef>
   preparation?: Pick<LinkedDeskOfferDecisionReceipt, 'runId' | 'seatId' | 'decidedAt'>
 }
 const offerFile = (ctx: Context, projectId: string, taskId: string) => join(ctx.db.dataDir, 'desk-linked-offers', sha([projectId, taskId]) + '.json')
@@ -73,8 +80,10 @@ function settle(record: HeldOffer, decisionReceipt: LinkedDeskOfferDecisionRecei
   const body = record.body
   const acceptedCheck = decisionReceipt.decision === 'accepted' && body?.reviewCheck !== undefined
     ? { computer: body.nodeId, claim: body.claim, ref: body.reviewCheck } : undefined
+  const acceptedFile = decisionReceipt.decision === 'accepted' && body?.reviewFile !== undefined
+    ? { computer: body.nodeId, claim: body.claim, ref: body.reviewFile } : undefined
   return { ...record, body: undefined, preparation: undefined, decisionReceipt,
-    ...(acceptedCheck === undefined ? {} : { acceptedCheck }) }
+    ...(acceptedCheck === undefined ? {} : { acceptedCheck }), ...(acceptedFile === undefined ? {} : { acceptedFile }) }
 }
 
 export function readLinkedOffers(ctx: Context, projectId: string, taskId: string): HeldOffer[] {
@@ -105,19 +114,18 @@ function currentBody(ctx: Context, projectId: string, taskId: string, record: He
   catch { return undefined }
 }
 
-function currentAcceptedCheck(ctx: Context, projectId: string, taskId: string, record: HeldOffer) {
-  const check = record.acceptedCheck
-  if (check === undefined || record.decisionReceipt?.decision !== 'accepted' || check.claim.taskId !== taskId) return undefined
-  const { computer, claim } = check
+function currentAcceptedAttachment<Ref>(ctx: Context, projectId: string, taskId: string, record: HeldOffer, attachment: Attachment<Ref> | undefined) {
+  if (attachment === undefined || record.decisionReceipt?.decision !== 'accepted' || attachment.claim.taskId !== taskId) return undefined
+  const { computer, claim } = attachment
   const grant = linkGrants.get(ctx.root)?.(computer)
   if (!grant || !linkCall(ctx, grant, LINKED_DESK_HANDOFF_OFFER, [projectId, claim]).allowed) return undefined
   try {
     const target = verifyLinkedHandoff(ctx, projectId, computer, claim, 'accepted')
-    if (linkedOfferId(projectId, computer, target.nodeId, target.claim) === record.id) return check
-  } catch { /* The recorded decision remains visible without its restricted check. */ }
+    if (linkedOfferId(projectId, computer, target.nodeId, target.claim) === record.id) return attachment
+  } catch { /* The recorded decision remains visible when evidence cannot be opened. */ }
 }
 
-function acceptedCheckRequest({ computer, ref, claim }: AttachedCheck) {
+function attachmentRequest<Ref>({ computer, ref, claim }: Attachment<Ref>) {
   const { ownerCounter, policy, seatId, agentId } = claim
   return { computer, request: { ref, deskHandoff: { ownerCounter: ownerCounter ?? null, policy, seatId, agentId } } }
 }
@@ -126,10 +134,31 @@ export function linkedOfferCheck(ctx: Context, projectId: string, taskId: string
   if (!/^[a-f0-9]{64}$/.test(id) || ctx.get('projects')?.task(taskId, projectId)?.projectId !== projectId) return undefined
   const record = readLinkedOffers(ctx, projectId, taskId).find(offer => offer.id === id)
   if (!record) return undefined
-  const accepted = currentAcceptedCheck(ctx, projectId, taskId, record)
-  if (accepted !== undefined) return acceptedCheckRequest(accepted)
+  const accepted = currentAcceptedAttachment(ctx, projectId, taskId, record, record.acceptedCheck)
+  if (accepted !== undefined) return attachmentRequest(accepted)
   const body = currentBody(ctx, projectId, taskId, record)
   if (body?.reviewCheck !== undefined) return { computer: body.nodeId, request: body.reviewCheck }
+}
+
+function offerFileAttachment(ctx: Context, projectId: string, taskId: string, record: HeldOffer, body: HeldOffer['body']) {
+  const accepted = currentAcceptedAttachment(ctx, projectId, taskId, record, record.acceptedFile)
+  const computer = accepted?.computer ?? body?.nodeId
+  const claim = accepted?.claim ?? body?.claim
+  const ref = readReviewFileRef(accepted?.ref ?? body?.reviewFile)
+  if (!computer || !claim || ref === undefined) return undefined
+  const task = ctx.projects.task(taskId, projectId)
+  const share = ctx.nodes.sharingFrom(computer)
+  const node = ctx.nodes.list().find(node => node.id === computer)
+  if (!task || !share || node?.encrypted !== true || node.permissionEnded != null
+    || !taskInPermission(share, task) || !savedReviewFile(task, ref, computer)) return undefined
+  return { computer, claim, ref }
+}
+
+export function linkedOfferReviewFile(ctx: Context, projectId: string, taskId: string, id: string) {
+  if (!/^[a-f0-9]{64}$/.test(id) || ctx.get('projects')?.task(taskId, projectId)?.projectId !== projectId) return undefined
+  const record = readLinkedOffers(ctx, projectId, taskId).find(offer => offer.id === id)
+  const file = record && offerFileAttachment(ctx, projectId, taskId, record, currentBody(ctx, projectId, taskId, record))
+  if (file !== undefined) return attachmentRequest(file)
 }
 
 function matchesFollowUp(projectId: string, sourceTaskId: string, record: HeldOffer, taskId: string, fingerprint: unknown): boolean {
@@ -177,10 +206,10 @@ export function linkedFollowUpCheck(ctx: Context, task: Task) {
     if (source?.projectId !== projectId) return
     const record = readLinkedOffers(ctx, projectId, sourceTaskId)
       .find(offer => offer.id === offerId && matchesFollowUp(projectId, sourceTaskId, offer, id, fingerprint))
-    const accepted = record && currentAcceptedCheck(ctx, projectId, sourceTaskId, record)
+    const accepted = record && currentAcceptedAttachment(ctx, projectId, sourceTaskId, record, record.acceptedCheck)
     const ref = readReviewCheckRef(accepted?.ref)
     if (accepted?.claim.agentId === agentId && ref !== undefined) {
-      return { sourceTaskId, ...acceptedCheckRequest({ ...accepted, ref }) }
+      return { sourceTaskId, ...attachmentRequest({ ...accepted, ref }) }
     }
   } catch { /* The saved check is optional when local evidence cannot be verified. */ }
 }
@@ -193,15 +222,18 @@ export function linkedOffersView(ctx: Context, projectId: string, taskId: string
   const remaining = held.map(record => {
     const { body, decisionReceipt, id, receivedAt, expiresAt } = record
     if (decisionReceipt) {
-      const check = currentAcceptedCheck(ctx, projectId, taskId, record)
-      decisions.push(check === undefined ? decisionReceipt : { ...decisionReceipt, reviewCheckComputer: check.computer })
+      const check = currentAcceptedAttachment(ctx, projectId, taskId, record, record.acceptedCheck)
+      const file = offerFileAttachment(ctx, projectId, taskId, record, undefined)
+      decisions.push({ ...decisionReceipt, ...(check === undefined ? {} : { reviewCheckComputer: check.computer }),
+        ...(file === undefined ? {} : { reviewFile: file.ref }) })
     }
     if (!body) return record
     const allowed = currentBody(ctx, projectId, taskId, record)
     if (!allowed) return { ...record, body: undefined, preparation: undefined }
-    const { nodeId, claim, reviewCheck, ...draft } = allowed
+    const { nodeId, claim, reviewCheck, reviewFile: _reviewFile, ...draft } = allowed
+    const file = offerFileAttachment(ctx, projectId, taskId, record, allowed)
     pending.push({ id, receivedAt, expiresAt, ...draft, seatId: claim.seatId,
-      ...(reviewCheck === undefined ? {} : { reviewCheckComputer: nodeId }) })
+      ...(reviewCheck === undefined ? {} : { reviewCheckComputer: nodeId }), ...(file === undefined ? {} : { reviewFile: file.ref }) })
     return record
   })
   if (remaining.some((record, index) => record !== held[index])) writeJson(file, remaining)

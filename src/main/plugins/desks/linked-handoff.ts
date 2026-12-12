@@ -37,7 +37,7 @@ export function linkedHandoffPolicy(project: Project): string {
     [...(project.excludedBuildNodes ?? [])].sort(), [...(project.excludedBuildAgents ?? [])].sort()])
 }
 
-export function confirmsLinkedCheckAuthority(ctx: Context, task: Task, recipient: string, authority: unknown): boolean {
+export function confirmsLinkedEvidenceAuthority(ctx: Context, task: Task, recipient: string, authority: unknown): boolean {
   const project = ctx.projects.project(task.projectId)
   const owner = ctx.nodes.self().id
   return !!project?.desk?.descriptor && task.ownerNode === owner

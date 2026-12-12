@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Task } from '../../../shared/contract'
+import { savedReviewFile, type ReviewFileRef } from '../../../shared/folder-delivery'
 import { reviewCheckLink, type ReviewCheckRef } from '../../../shared/review-criterion-evidence'
 import { CheckReceipt, SavedCheck } from './ReviewCriterionEvidence'
+import { FolderDeliveryCopy } from './FolderDeliveryCopy'
 import { DESK_HANDOFF_LIMITS, type DeskHandoffDecision, type DeskHandoffState, type DeskHandoffView, type LinkedDeskHandoffDestination, type LinkedDeskHandoffPreview, type LinkedDeskOfferDecisionReceipt, type LinkedDeskOfferResult } from '../../../shared/desk-handoff'
 
 const LABELS: Record<DeskHandoffState, string> = {
@@ -17,6 +19,11 @@ const destinationKey = ({ id, nodeId, agentId }: LinkedDeskHandoffDestination) =
 function LinkedOfferCheck({ projectId, taskId, offerId, computer }: { projectId: string; taskId: string; offerId: string; computer: string }) {
   const load = useCallback(() => window.perkos.tasks.linkedDeskOfferCheck(projectId, taskId, offerId), [projectId, taskId, offerId])
   return <CheckReceipt origin={computer} load={load} />
+}
+
+function LinkedOfferFile({ projectId, taskId, offerId, file }: { projectId: string; taskId: string; offerId: string; file: ReviewFileRef }) {
+  const load = useCallback(() => window.perkos.tasks.linkedDeskOfferFile(projectId, taskId, offerId), [projectId, taskId, offerId])
+  return <FolderDeliveryCopy taskId={taskId} runId={file.runId} file={file} load={load} />
 }
 
 export function TaskHandoffs({ task }: { task: Task }) {
@@ -42,37 +49,55 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const [outputFile, setOutputFile] = useState('')
   const [reviewCheckKey, setReviewCheckKey] = useState('')
   const [linkedCheckKey, setLinkedCheckKey] = useState('')
+  const [linkedFileKey, setLinkedFileKey] = useState('')
   const reviewChecks = useMemo(() => (task.reviewCriterionEvidence ?? []).flatMap(entry => entry.links.flatMap(link => {
     if (link.artifact.kind !== 'check') return []
     const ref = { runId: entry.runId, revision: entry.revision, line: link.line, criterionHash: link.criterionHash, receipt: link.artifact.receipt }
     return [{ key: JSON.stringify(ref), ref, computer: link.checkComputer, title: `Attempt ${entry.attempt} · ${link.criterion} · ${link.label}` }]
   })), [task.reviewCriterionEvidence])
+  const reviewFiles = useMemo(() => (task.folderDeliveries ?? []).flatMap(delivery => {
+    if (ownerNode === undefined || delivery.copiedOn !== ownerNode) return []
+    const evidence = task.folderCriterionEvidence?.find(entry => entry.runId === delivery.runId)
+    return (evidence?.links ?? []).flatMap(link => {
+      const file = delivery.files.find(file => file.stored && file.path === link.path && file.sha256 === link.sha256)
+      if (file === undefined) return []
+      const { path, size, sha256 } = file
+      const ref = { runId: delivery.runId, path, size, sha256, line: link.line, criterionHash: link.criterionHash }
+      return [{ key: JSON.stringify(ref), ref, title: `Attempt ${delivery.attempt} · ${path} · ${link.criterion}` }]
+    })
+  }), [ownerNode, task.folderDeliveries, task.folderCriterionEvidence])
   const runId = attempt?.runId
 
   useEffect(() => {
     let alive = true
     let expiry: ReturnType<typeof setTimeout> | undefined
     let checkingOffers = true
+    let checkingFile = false
     const refreshSafely = () => {
       alive = false
       decisionView.current += 1
       setView(current => {
         if (current?.key !== viewKey || current.value === undefined) return current
         return { key: viewKey, value: { ...current.value, linkedOffers: [], sentLinkedDecisions: [],
-          linkedDecisions: current.value.linkedDecisions?.map(decision => ({ ...decision, reviewCheckComputer: undefined })) } }
+          linkedDecisions: current.value.linkedDecisions?.map(decision => ({
+            ...decision, reviewCheckComputer: undefined, reviewFile: undefined,
+          })) } }
       })
       setLinkedResult(undefined)
       setRefresh(count => count + 1)
     }
     if (window.perkos.tasks?.deskHandoffs === undefined) return
     const stop = window.perkos.onEvent?.(event => {
-      if (checkingOffers && (event.type === 'nodes' || event.type === 'remote' || event.type === 'projects'
+      if (event.type === 'node/reset' && checkingFile && event.nodeId === ownerNode) refreshSafely()
+      else if (checkingOffers && (event.type === 'nodes' || event.type === 'remote' || event.type === 'projects'
         || event.type === 'bots' || event.type === 'runtimes')) refreshSafely()
     })
     void window.perkos.tasks.deskHandoffs(projectId, id).then(found => {
       if (!alive) return
       checkingOffers = Boolean(found?.linkedOffers?.length || found?.linkedDecisions?.length
         || found?.sentLinkedDecisions?.length || found?.linkedRecipients?.length)
+      checkingFile = Boolean(found?.linkedOffers?.some(offer => offer.reviewFile !== undefined)
+        || found?.linkedDecisions?.some(decision => decision.reviewFile !== undefined))
       setView({ key: viewKey, value: found })
       setError(previous => previous?.followUpRequest !== undefined && found?.handoffs.some(item =>
         item.requestId === previous.followUpRequest && item.followUp?.state === 'created') ? undefined : previous)
@@ -108,6 +133,8 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const linkableChecks = reviewChecks.filter(item => ownerNode !== undefined && item.computer === ownerNode)
   const linkedCheck = linkableChecks.find(item => item.key === linkedCheckKey)?.ref
   const linkedCheckUnavailable = linkedCheckKey !== '' && linkedCheck === undefined
+  const linkedFile = reviewFiles.find(item => item.key === linkedFileKey)?.ref
+  const linkedFileUnavailable = linkedFileKey !== '' && linkedFile === undefined
   const save = (action: () => Promise<unknown>, after?: () => void, followUpRequest?: string) => {
     if (saving.current) return
     saving.current = true
@@ -146,6 +173,11 @@ export function TaskHandoffs({ task }: { task: Task }) {
       <SavedCheck taskId={id} projectId={projectId} check={check} origin={saved.link.checkComputer} linked={false} />
     </div>
   }
+  const attachedFile = (record: { id: string; reviewFile?: ReviewFileRef }) => {
+    const file = record.reviewFile
+    if (file === undefined || ownerNode === undefined || !savedReviewFile(task, file, ownerNode)) return null
+    return <LinkedOfferFile key={JSON.stringify(file)} projectId={projectId} taskId={id} offerId={record.id} file={file} />
+  }
   const offerFields = <>
       <label className="field">Brief<textarea value={brief} disabled={busy} maxLength={DESK_HANDOFF_LIMITS.brief} onChange={event => setBrief(event.currentTarget.value)} /></label>
       <label className="field">Acceptance criteria<textarea value={acceptance} disabled={busy} maxLength={DESK_HANDOFF_LIMITS.acceptance} onChange={event => setAcceptance(event.currentTarget.value)} /></label>
@@ -167,6 +199,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
       {record.tokenBudget !== undefined && <p>Proposed token budget {record.tokenBudget.toLocaleString()}</p>}
       {record.reviewCheckComputer !== undefined && <LinkedOfferCheck projectId={projectId} taskId={id}
         offerId={record.id} computer={record.reviewCheckComputer} />}
+      {attachedFile(record)}
       <p>Expires {new Date(record.expiresAt).toLocaleString()}</p>
       <p className="field-hint">Preparing leaves a held task in Backlog. This computer needs an authorized project folder to prepare and start it.</p>
       <div className="dialog-actions">
@@ -185,6 +218,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
       {record.decision === 'accepted' && record.reviewCheckComputer !== undefined &&
         <LinkedOfferCheck key={JSON.stringify([record.seatId, record.reviewCheckComputer, refresh])}
           projectId={projectId} taskId={id} offerId={record.id} computer={record.reviewCheckComputer} />}
+      {record.decision === 'accepted' && attachedFile(record)}
     </div>)}
     {sent.filter(record => linkedResult?.status !== 'decided' || linkedResult.id !== record.id).map(record =>
       <p key={record.id}>Recipient {record.decision === 'accepted' ? 'accepted' : 'declined'} the linked proposal for {record.seatId}.
@@ -264,15 +298,26 @@ export function TaskHandoffs({ task }: { task: Task }) {
             </label>}
             {linkedCheck !== undefined && verified.supportsReviewCheck !== true &&
               <p className="field-hint">Update Runtime on the linked computer to include a saved Review check.</p>}
+            {(reviewFiles.length > 0 || linkedFileKey !== '') && <label className="field">Saved delivery file
+              <select value={linkedFileKey} disabled={busy} onChange={event => setLinkedFileKey(event.currentTarget.value)}>
+                <option value="">No saved delivery file</option>
+                {linkedFileUnavailable && <option value={linkedFileKey}>Saved delivery file unavailable</option>}
+                {reviewFiles.map(item => <option key={item.key} value={item.key}>{item.title}</option>)}
+              </select>
+            </label>}
+            {linkedFile !== undefined && verified.supportsReviewFile !== true &&
+              <p className="field-hint">Update Runtime on the linked computer to include a saved delivery file.</p>}
             {expectedFile !== '' && verified.supportsOutputFile !== true &&
               <p className="field-hint">Update Runtime on the linked computer to include an expected file.</p>}
             <button type="button" className="primary" disabled={busy || !brief.trim() || !acceptance.trim() || !budgetValid
               || linkedCheckUnavailable || (linkedCheck !== undefined && verified.supportsReviewCheck !== true)
+              || linkedFileUnavailable || (linkedFile !== undefined && verified.supportsReviewFile !== true)
               || (expectedFile !== '' && verified.supportsOutputFile !== true)}
               onClick={() => save(async () => {
                 const target = verified.destination
                 await window.perkos.tasks.sendLinkedDeskOffer(projectId, id, verified.runId, target.nodeId, target.id, target.agentId,
-                  verified.key, { ...draft, ...(linkedCheck === undefined ? {} : { reviewCheck: linkedCheck }) })
+                  verified.key, { ...draft, ...(linkedCheck === undefined ? {} : { reviewCheck: linkedCheck }),
+                    ...(linkedFile === undefined ? {} : { reviewFile: linkedFile }) })
                 setSentKey(verified.key)
                 setLinkedResult(undefined)
               })}>Send held proposal</button>
