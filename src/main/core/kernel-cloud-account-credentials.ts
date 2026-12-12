@@ -91,7 +91,8 @@ export class CloudBoardAccountCredentials {
         if (cached && cached.token !== replace) return cached
         if (!await this.authorized(profile, session)) return
         const action = run ? 'follow' : 'start'
-        const grant = parseGrant(await this.account.cloudExecutionGrant(action, profile.accountId, approval, signal),
+        const selection = { ...approval, targetDigest: cloudExecutionTargetDigest(profile) }
+        const grant = parseGrant(await this.account.cloudExecutionGrant(action, profile.accountId, selection, signal),
           profile, action, expected)
         if (!grant || grant.token === replace || signal.aborted || !await this.authorized(profile, session)) return
         await this.secrets.set(ref, JSON.stringify({ ...grant, session }))

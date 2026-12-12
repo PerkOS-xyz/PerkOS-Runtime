@@ -1184,7 +1184,7 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
   let issuedTarget: string
   let issuedFollow = followToken
   let denyFollow: string | undefined
-  const mint = vi.fn(async (action: CloudExecutionGrantAction) => ({
+  const mint = vi.fn<Account['cloudExecutionGrant']>(async (action: CloudExecutionGrantAction) => ({
     startRequestId: issuedStartId, targetDigest: issuedTarget, token: action === 'start' ? startToken : issuedFollow, expiresAt: Date.now() + 90_000,
   }))
   const accountPort = { get: () => activeAccount, device: () => ({ deviceId: 'desktop-device' }), cloudExecutionGrant: mint }
@@ -1311,7 +1311,9 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
       await Promise.all([start(), start()])
       expect(posts).toEqual(Array.from({ length: 2 }, () => ({ bearer: 'Bearer ' + startToken, clientRequestId: startRequestId })))
       expect(mint.mock.calls.map(([action]) => action)).toEqual(['start', 'start', 'start', 'start', 'follow'])
-      expect(mint).toHaveBeenLastCalledWith('follow', account.wallet, approval, expect.any(AbortSignal))
+      const selection = { ...approval, targetDigest: cloudExecutionTargetDigest(enrollment) }
+      expect(mint).toHaveBeenLastCalledWith('follow', account.wallet, selection, expect.any(AbortSignal))
+      expect(mint.mock.calls.map(([, , selected]) => selected)).toEqual(Array(5).fill(selection))
       expect(stored.has(followRef)).toBe(true)
     }
     await vi.waitFor(async () => expect(await view()).toMatchObject({

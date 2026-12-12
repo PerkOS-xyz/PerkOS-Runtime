@@ -322,6 +322,7 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
   const grantRequestId = 's'.repeat(43)
   const grantTarget = 'sha256:' + 'e'.repeat(64)
   let wrongGrant = false
+  let wrongTarget = false
   let mode: 'ok' | 'redirect' | 'oversize' | 'secret-error' | 'wait' = 'ok'
   const tls = createHttpsServer({ cert, key: readFileSync(keyFile), minVersion: 'TLSv1.3' }, (request, response) => {
     let raw = ''
@@ -336,7 +337,7 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
       if (mode === 'secret-error') return response.end(JSON.stringify({ rejected: handle }))
       if (request.url?.startsWith(grantPrefix)) {
         const kind = request.url.endsWith('/start') && !wrongGrant ? 'start' : 'follow'
-        return response.end(JSON.stringify({ startRequestId: grantRequestId, targetDigest: grantTarget,
+        return response.end(JSON.stringify({ startRequestId: grantRequestId, targetDigest: wrongTarget ? 'sha256:' + 'f'.repeat(64) : grantTarget,
           token: 'pks_' + kind + '_' + 'T'.repeat(43), expiresAt: Date.now() + 10_000 }))
       }
       return response.end(JSON.stringify(request.url?.endsWith('/start') ? { expiresAt } : { status: 'approved', handle, expiresAt }))
@@ -415,13 +416,15 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
     claimsOverride = { sid: undefined }
     await expect(service.renew()).resolves.toBe('renewed')
     await expect(service.cloudBrowserReservation('collect', EVM, collect, signal)).rejects.toThrow('matching PerkOS wallet')
-    const approval = { bindingId: 'binding', approvalId: 'approval' }
+    const approval = { bindingId: 'binding', approvalId: 'approval', targetDigest: grantTarget }
     await expect(service.cloudExecutionGrant('start', EVM, approval, signal)).rejects.toThrow('matching PerkOS wallet')
     expect(calls).toHaveLength(6)
     claimsOverride = {}
     mode = 'ok'
     await expect(service.renew()).resolves.toBe('renewed')
     await expect(service.cloudExecutionGrant('start', EVM, { ...approval, approvalId: 'broken/id' }, signal)).rejects.toThrow('could not issue')
+    await expect(service.cloudExecutionGrant('start', EVM, { ...approval, targetDigest: 'bad' }, signal)).rejects.toThrow('could not issue')
+    expect(calls).toHaveLength(6)
     for (const action of ['start', 'follow'] as const) {
       await expect(service.cloudExecutionGrant(action, EVM, approval, signal)).resolves.toMatchObject({
         startRequestId: grantRequestId, targetDigest: grantTarget, token: 'pks_' + action + '_' + 'T'.repeat(43), expiresAt: expect.any(Number),
@@ -434,12 +437,15 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
       expect(signedBy(call.dpop, proofKey(call.dpop)!, 'dpop+jwt')).toMatchObject({ htm: 'POST', htu: PERKOS_API + call.url, ath })
     }
     expect(calls.at(-2)?.dpop).not.toBe(calls.at(-1)?.dpop)
+    wrongTarget = true
+    await expect(service.cloudExecutionGrant('start', EVM, approval, signal)).rejects.toThrow('could not issue')
+    wrongTarget = false
     wrongGrant = true
     await expect(service.cloudExecutionGrant('start', EVM, approval, signal)).rejects.toThrow('could not issue')
     await service.signOut()
     await expect(service.cloudBrowserReservation('collect', EVM, collect, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudExecutionGrant('follow', EVM, approval, signal)).rejects.toThrow('matching PerkOS wallet')
-    expect(calls).toHaveLength(9)
+    expect(calls).toHaveLength(10)
   } finally {
     wire.mockImplementation(actualHttps.request)
     fetch.mockRestore()

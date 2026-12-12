@@ -1045,7 +1045,7 @@ export class Account extends Service {
 
   /** Obtain an exact Cloud execution grant using a fresh proof from this desktop's account. */
   async cloudExecutionGrant(action: CloudExecutionGrantAction, expectedWallet: string,
-    selection: { bindingId: string; approvalId: string }, signal: AbortSignal): Promise<CloudExecutionGrant> {
+    selection: { bindingId: string; approvalId: string; targetDigest: string }, signal: AbortSignal): Promise<CloudExecutionGrant> {
     signal = AbortSignal.any([signal, this.closing.signal])
     signal.throwIfAborted()
     const denied = new Error('Sign in to the matching PerkOS wallet on this Runtime computer to use the Cloud task.')
@@ -1053,9 +1053,10 @@ export class Account extends Service {
     const accountId = expectedWallet.toLowerCase()
     const deviceId = this.device()?.deviceId
     if (mine?.chain !== 'evm' || mine.wallet.toLowerCase() !== accountId || !/^0x[a-f0-9]{40}$/.test(accountId) || !deviceId) throw denied
-    const { bindingId, approvalId } = selection
+    const { bindingId, approvalId, targetDigest } = selection
     if ((action !== 'start' && action !== 'follow') || typeof bindingId !== 'string' || !cloudApprovalId.test(bindingId) ||
-      typeof approvalId !== 'string' || !cloudApprovalId.test(approvalId)) throw cloudExecutionUnavailable()
+      typeof approvalId !== 'string' || !cloudApprovalId.test(approvalId) ||
+      typeof targetDigest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(targetDigest)) throw cloudExecutionUnavailable()
 
     const url = new URL('/kernel-execution/v1alpha1/grants/' + action, PERKOS_API)
     const sameAccount = () => this.current === mine && this.device()?.deviceId === deviceId
@@ -1063,7 +1064,7 @@ export class Account extends Service {
     signal.throwIfAborted()
     if (!sameAccount()) throw denied
     // Silent: Keep remote errors and malformed responses outside the account UI and log.
-    const reply = await sendCloudBrowserRequest(url, headers, JSON.stringify({ bindingId, approvalId }),
+    const reply = await sendCloudBrowserRequest(url, headers, JSON.stringify({ bindingId, approvalId, targetDigest }),
       AbortSignal.any([signal, AbortSignal.timeout(8_000)])).catch(() => {
       signal.throwIfAborted()
       throw cloudExecutionUnavailable()
@@ -1072,12 +1073,11 @@ export class Account extends Service {
     if (!sameAccount()) throw denied
 
     const startRequestId = field(reply, 'startRequestId')
-    const targetDigest = field(reply, 'targetDigest')
     const token = field(reply, 'token')
     const expiresAt = field(reply, 'expiresAt')
     const expected = action === 'start' ? /^pks_start_[A-Za-z0-9_-]{43}$/ : /^pks_follow_[A-Za-z0-9_-]{43}$/
     if (!cloudBrowserFields(reply, ['startRequestId', 'targetDigest', 'token', 'expiresAt']) ||
-      typeof targetDigest !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(targetDigest) ||
+      field(reply, 'targetDigest') !== targetDigest ||
       typeof startRequestId !== 'string' || !cloudStartRequestId.test(startRequestId) ||
       typeof token !== 'string' || !expected.test(token) || typeof expiresAt !== 'number' ||
       !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) throw cloudExecutionUnavailable()
