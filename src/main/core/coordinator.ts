@@ -1,3 +1,5 @@
+import { EXACT_REVIEW_QUESTION, REVIEW_QUESTION_CHANGED, reviewQuestionRevision } from './review-question'
+import { hasPendingMergeSubmission } from '../../shared/merges'
 import { scopeWithAdditions, taskScope, validateScopePaths } from './task-scope'
 import { cannotRunCommands } from '../../shared/command-status'
 import { canAnswer, sparkyOf, supportsRemoteAccess } from '../../shared/setup'
@@ -90,7 +92,7 @@ function leadDeadline(message: CoordinationMessage, lead: ProjectLead | undefine
 }
 
 function readMessage(id: string, fields: Record<string, unknown>): CoordinationMessage | undefined {
-  const kind = fields['kind']
+  const kind = fields['kind'] === EXACT_REVIEW_QUESTION ? 'question' : fields['kind']
   const to = fields['to']
   if ((kind !== 'escalation' && kind !== 'question') || (to !== 'lead' && to !== 'person') || typeof fields['text'] !== 'string') return undefined
   return {
@@ -117,7 +119,7 @@ function readAction(value: unknown): CoordinationAction | undefined {
   const label = field(value, 'label')
   if (typeof label !== 'string') return undefined
   if (kind === 'accept-rule' && typeof field(value, 'rule') === 'string') return { kind, label, rule: field(value, 'rule') as string }
-  if (kind === 'review-again') return { kind, label }
+  if (kind === 'review-again' || kind === EXACT_REVIEW_QUESTION) return { kind: 'review-again', label }
   if (kind === 'add-builder-files') {
     const files = field(value, 'files')
     const revision = field(value, 'revision')
@@ -219,7 +221,12 @@ export function readDecision(reply: string): Decision | undefined {
   return undefined
 }
 
-type NewMessage = Omit<CoordinationMessage, 'id' | 'from' | 'fromName' | 'ts'> & { attempts?: number; ruleBrief?: string }
+type NewMessage = Omit<CoordinationMessage, 'id' | 'from' | 'fromName' | 'ts' | 'action' | 'kind'> & {
+  kind: CoordinationMessage['kind'] | typeof EXACT_REVIEW_QUESTION
+  action?: CoordinationAction | { kind: typeof EXACT_REVIEW_QUESTION; label: string; revision: string }
+  attempts?: number
+  ruleBrief?: string
+}
 
 function messageFields(ctx: Context, projectId: string, message: NewMessage) {
   const self = ctx.nodes.self()
@@ -235,7 +242,8 @@ function sendMessage(ctx: Context, projectId: string, message: NewMessage, id: s
 
 export function postReviewEscalation(ctx: Context, task: Task, detail: string, question?: string): void {
   const scope = projectScope(task.projectId)
-  const open = ctx.oplog.list(scope, MESSAGE).find(({ fields }) => fields.taskId === task.id && fields.kind === 'question'
+  const open = ctx.oplog.list(scope, MESSAGE).find(({ fields }) => fields.taskId === task.id
+    && (fields.kind === 'question' || fields.kind === EXACT_REVIEW_QUESTION)
     && fields.to === 'person' && fields.ok !== true && readAction(fields.action)?.kind !== 'accept-rule')
   const rounds = task.reviewRounds ?? 3
   const text = question ?? `Stopped after ${rounds} reviewer rounds`
@@ -507,7 +515,11 @@ export class Coordinator extends Service {
    * @returns the message id.
    */
   ask(task: Task, text: string, action?: CoordinationAction, detail?: string): string {
-    return this.send(task.projectId, { kind: 'question', to: 'person', taskId: task.id, text, ...(action === undefined ? {} : { action }), ...(detail === undefined ? {} : { detail: detail.slice(0, 8_000) }), ...(task.status === 'Review' ? { review: true } : {}) })
+    const shown = action?.kind === 'review-again'
+      ? { kind: EXACT_REVIEW_QUESTION, label: action.label, revision: reviewQuestionRevision(task) } as const
+      : action
+    const kind = shown?.kind === EXACT_REVIEW_QUESTION ? EXACT_REVIEW_QUESTION : 'question'
+    return this.send(task.projectId, { kind, to: 'person', taskId: task.id, text, ...(shown === undefined ? {} : { action: shown }), ...(detail === undefined ? {} : { detail: detail.slice(0, 8_000) }), ...(task.status === 'Review' ? { review: true } : {}) })
   }
 
   /**
@@ -529,6 +541,8 @@ export class Coordinator extends Service {
       let waiters: ReturnType<typeof stoppedTaskWaiters> | undefined
       const taskFor = (id: string) => board?.byId.get(id)
       for (const message of this.messages(projectId)) {
+        const task = message.taskId === undefined ? undefined : taskFor(message.taskId)
+        if (message.action?.kind === 'review-again' && (!task || !this.ctx.projects.owns(task))) continue
         let answer = settledBy(message, taskFor)
         if (answer === undefined && message.ok !== true && message.action?.kind === 'drop-wait' && message.action.blockerId !== undefined) {
           const { parentId, blockerId } = message.action
@@ -547,7 +561,6 @@ export class Coordinator extends Service {
             && (!waitingForReviewer(task.reviewNotice) || this.ctx.work.hasReviewer(project, task))) answer = 'The wait for a reviewer ended.'
         }
         if (answer === undefined) continue
-        const task = message.taskId === undefined ? undefined : taskFor(message.taskId)
         const saved = message.taskId === undefined ? undefined : this.ctx.oplog.get(projectScope(projectId), MESSAGE, message.id)
         const attempt = message.taskId === undefined ? undefined : readTaskAttempt(message.taskId, saved?.taskAttempt)
         changes.push({ id: message.id, answer, log: {
@@ -656,9 +669,18 @@ export class Coordinator extends Service {
       else this.acceptRule(projectId, messageId, message.action.rule, by, group)
       return
     }
+    const scope = projectScope(projectId)
+    if (message.action?.kind === 'review-again') {
+      const from = by ?? { kind: 'person' }
+      const review = this.applyReviewQuestion(projectId, messageId, from)
+      if (review === 'stale') throw new Error(REVIEW_QUESTION_CHANGED)
+      if (review === 'waiting') this.ctx.oplog.write(scope, MESSAGE, messageId, {
+        ok: true, settledBy: initiatorText(from), reviewAgainCarry: true, answer: 'Waiting for the computer that owns this review.',
+      })
+      return
+    }
     const task = message.taskId === undefined ? undefined : this.ctx.projects.task(message.taskId, projectId)
     if (message.action === undefined || task === undefined) throw new Error('There is nothing for Sparky to do here.')
-    const scope = projectScope(projectId)
     if (message.action.kind === 'add-builder-files') {
       if (by?.kind !== 'person' && !(by?.kind === 'computer' && by.for?.kind === 'person')) {
         throw new Error('Only the person can confirm these files.')
@@ -697,9 +719,32 @@ export class Coordinator extends Service {
       this.ctx.oplog.write(scope, MESSAGE, messageId, { ok: true, settledBy: initiatorText(by ?? { kind: 'person' }), answer: `${task.name} no longer waits for ${parent?.name ?? 'the stuck task'}.` })
       return
     }
-    // Only the owner computer reviews its task; another one carries the request to it.
-    const started = this.ctx.get('repair')?.reviewAgain(task, by) === true
-    this.ctx.oplog.write(scope, MESSAGE, messageId, { ok: true, settledBy: initiatorText(by ?? { kind: 'person' }), answer: `Sparky is reviewing ${task.name} again.`, ...(started ? {} : { carry: true }) })
+  }
+
+  /** Consume an exact saved question once on its owner, with its acknowledgment in the same transaction. */
+  applyReviewQuestion(projectId: string, messageId: string, by?: Initiator): 'started' | 'waiting' | 'stale' {
+    const scope = projectScope(projectId)
+    const fields = this.ctx.oplog.get(scope, MESSAGE, messageId)
+    if (fields === undefined) return 'stale'
+    if (fields.carried === true) return fields.answer === REVIEW_QUESTION_CHANGED ? 'stale' : 'started'
+    const task = typeof fields.taskId === 'string' ? this.ctx.projects.task(fields.taskId, projectId) : undefined
+    // A replica can receive the question before the board that the question refers to.
+    if (!task || !this.ctx.projects.owns(task)) return 'waiting'
+    const action = fields.action
+    const settle = (answer: string) => this.ctx.oplog.write(scope, MESSAGE, messageId, {
+      ok: true, carried: true, answer, ...(by === undefined ? {} : { settledBy: initiatorText(by) }),
+    })
+    if (task.status !== 'Review' || task.dispatchState === 'awaiting_merge' || hasPendingMergeSubmission(task)
+      || fields.kind !== EXACT_REVIEW_QUESTION || field(action, 'kind') !== EXACT_REVIEW_QUESTION
+      || field(action, 'revision') !== reviewQuestionRevision(task)) {
+      settle(REVIEW_QUESTION_CHANGED)
+      return 'stale'
+    }
+    return this.ctx.oplog.transaction(() => {
+      if (this.ctx.get('repair')?.reviewAgain(task, by) !== true) return 'waiting'
+      settle(`Sparky is reviewing ${task.name} again.`)
+      return 'started'
+    })
   }
 
   private acceptRule(projectId: string, messageId: string, rule: string, by: Initiator | undefined, group: { id: string }[]): void {
