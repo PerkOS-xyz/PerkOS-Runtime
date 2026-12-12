@@ -279,6 +279,7 @@ export async function materializeKernelCloudTask(options: Pick<Reservation, 'int
   if (!validMaterializationSubject(subject) || !/^pt_[a-f0-9]{32}_[A-Za-z0-9_-]{43}$/.test(grant.token) ||
     !(expiry > Date.now())) throw new Error('The materialization approval is invalid or expired.')
   signal.throwIfAborted()
+  // Silent: A lost reply may follow a committed materialization. Preserve aborts and recover the same staged task.
   const answer = await post(endpoint(destination, deviceIdentity), command, grant.token,
     { apiVersion, requestId, command, intent, subject, ...proofs }, signal).catch(() => {
     signal.throwIfAborted()
