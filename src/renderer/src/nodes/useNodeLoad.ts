@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { NODE_LOAD_HISTORY_MS, type CoreEvent, type NodeLoad } from '../../../shared/contract'
+import { watchVisiblePolling } from '../visible-polling'
 
 export interface NodeLoads {
   local?: NodeLoad
@@ -40,7 +41,11 @@ function createLoadStore() {
         for (const [id, update] of Object.entries(event.linked)) loads.set(id, append(loads.get(id), update))
       } else if (event.type === 'nodes') {
         const ids = new Set(event.nodes.filter(node => node.state === 'online').map(node => node.id))
-        for (const id of loads.keys()) if (id !== undefined && !ids.has(id)) loads.delete(id)
+        let changed = false
+        for (const id of loads.keys()) {
+          if (id !== undefined && !ids.has(id)) changed = loads.delete(id) || changed
+        }
+        if (!changed) return
       } else return
       for (const listener of listeners) listener()
     },
@@ -52,16 +57,27 @@ export type NodeLoadStore = ReturnType<typeof createLoadStore>
 export function useNodeLoad(enabled: boolean): NodeLoadStore {
   const [store] = useState(createLoadStore)
   useEffect(() => {
-    if (!enabled || !window.perkos.nodes.watchLoad) return
-    let active = true
-    const stop = window.perkos.onEvent(store.receive)
-    void window.perkos.nodes.watchLoad(true).then(available => {
-      if (active) store.setAvailable(available !== false)
-    }).catch(() => { if (active) store.setAvailable(true) })
+    const api = window.perkos
+    if (!enabled || !api.nodes.watchLoad) return
+    let visible = false
+    const stopEvents = api.onEvent(event => {
+      if (visible || event.type === 'nodes') store.receive(event)
+    })
+    const stopVisibility = watchVisiblePolling(() => {
+      let active = true
+      visible = true
+      void api.nodes.watchLoad(true).then(available => {
+        if (active) store.setAvailable(available !== false)
+      }).catch(() => { if (active) store.setAvailable(true) })
+      return () => {
+        active = false
+        visible = false
+        void api.nodes.watchLoad(false).catch(() => undefined)
+      }
+    })
     return () => {
-      active = false
-      stop()
-      void window.perkos.nodes.watchLoad?.(false).catch(() => undefined)
+      stopVisibility()
+      stopEvents()
     }
   }, [enabled, store])
   return store

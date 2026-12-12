@@ -14,6 +14,7 @@ import { FOLDER_DELIVERY_FILE } from '../shared/folder-delivery'
 import { REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF } from '../shared/review-criterion-evidence'
 import { createApi, NOT_FROM_A_DEVICE, REGISTERED_WINDOW_START, type Handler } from './api'
 import { nativeWindowVisible, type AppWindows } from './app-windows'
+import { desktopNodeLoad } from './desktop-node-load'
 import { provisionCloudReservationKey } from './core/kernel-cloud-profile'
 import { PRIVATE_EXIT_WARNING } from './core/knowledge-keys'
 import { countWindowEvent, timed } from './core/perf'
@@ -234,10 +235,17 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     }
     countWindowEvent(event)
   }
-  const load = ctx.get('nodeLoad')?.stream(api.handlers['nodes.call']!, send)
+  const sampler = ctx.get('nodeLoad')
+  const load = sampler === undefined ? undefined : desktopNodeLoad(
+    receive => sampler.stream(api.handlers['nodes.call']!, receive),
+    (target, event) => {
+      target.webContents.send(EVENT_CHANNEL, event)
+      countWindowEvent(event)
+    },
+  )
   const handlers: Record<string, Handler> = {
     ...api.handlers,
-    'nodes.watchLoad': load?.watch ?? (() => false),
+    'nodes.watchLoad': open => load === undefined ? false : load.watch(dialogWindow(), open),
     'inference.status': () => inference.status(),
     'inference.start': () => inference.start(),
     'inference.stop': () => inference.stop(),
@@ -337,6 +345,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow', 'tasks.linkReviewCriterionEvidence', 'tasks.commentOnReview', REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK,
     'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer', 'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.provisionCloudReservationKey', 'windows.visible'])
   protectedWindowCalls.add(REVIEW_CRITERION_DIFF)
+  protectedWindowCalls.add('nodes.watchLoad')
   for (const [name, handler] of Object.entries(handlers)) {
     ipcMain.handle(`perkos:${name}`, async (event, ...args: unknown[]) => timed(`window.call.${name}`, () => {
       const ownsSender = () => windows === undefined
@@ -363,11 +372,6 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     }
     countWindowEvent(notice)
   })
-  if (load !== undefined) {
-    window.webContents.on('did-start-loading', load.dispose)
-    window.webContents.on('render-process-gone', load.dispose)
-    window.once('closed', load.dispose)
-  }
   return () => {
     preview?.close()
     browsers.dispose()
