@@ -253,8 +253,11 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     .mockRejectedValueOnce(new Error('The Kernel did not confirm transfers.destination.receive.'))
     .mockImplementation(async ({ intent }) => ({ state: 'pending-import', intentKey: intent.intentKey,
       sourceReceiptId: 'source_receipt', receiptId: 'destination_receipt', recordedAt: new Date().toISOString() }))
-  const loadArchive = vi.spyOn(CloudReservation, 'readKernelCloudArchive')
-    .mockResolvedValue({ contentBase64Url: 'YWJj', proofs: {}, coverageProof: {} })
+  const content = { contentBase64Url: 'YWJj', proofs: { content: { attestation: { taskId: 'archived_task', taskRevision: 1,
+    payloadDigest: 'sha256:' + 'a'.repeat(64) } } }, coverageProof: {} }
+  const loadArchive = vi.spyOn(CloudReservation, 'readKernelCloudArchive').mockResolvedValue(content)
+  const staged = { state: 'staged' as const, receiptId: 'kernel-stage-receipt' }
+  const stageSend = vi.spyOn(CloudReservation, 'stageKernelCloudArchive').mockResolvedValue(staged)
   const confirm = vi.fn(async (_details: import('../src/shared/kernel-execution').KernelCloudReservationConfirmation) => true)
   const confirmTask = vi.fn<(details: import('../src/shared/kernel-execution').KernelCloudTransferTaskConfirmation) => Promise<boolean>>(async () => true)
   const host = { pickFolder: async () => undefined, openExternal: async () => undefined, confirmCloudTransferReservation: confirm,
@@ -328,6 +331,7 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     const selectMethod = 'kernelExecution.selectCloudTransferTask'
     const loadMethod = 'kernelExecution.loadCloudTransferArchive'
     const stageMethod = 'kernelExecution.cloudStagingApproval'
+    const submitStage = (selection: string) => desktop!.handlers['kernelExecution.stageCloudTransferArchive']!(project.id, selection)
     const staging = (selection: string, action: 'open' | 'check') => desktop!.handlers[stageMethod]!(project.id, selection, action)
     const approveExport = (selection: string) => desktop!.handlers['kernelExecution.openCloudArchiveApproval']!(project.id, selection)
     const select = (selection: string) => desktop!.handlers[selectMethod]!(project.id, selection)
@@ -353,6 +357,7 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
       expect(() => mcp.handlers[loadMethod]!(project.id, eligible.revision)).toThrow()
       expect(() => mcp.handlers[stageMethod]!(project.id, eligible.revision, 'open')).toThrow()
       expect(() => mcp.handlers['kernelExecution.openCloudArchiveApproval']!(project.id, eligible.revision)).toThrow()
+      expect(() => mcp.handlers['kernelExecution.stageCloudTransferArchive']!(project.id, eligible.revision)).toThrow()
       expect(() => mcp.handlers['kernelExecution.previewCloudTransfer']!(project.id)).toThrow()
     } finally { mcp.dispose() }
     expect(confirmTask).not.toHaveBeenCalled()
@@ -455,6 +460,32 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     expect(display().archiveLoaded).toBeUndefined()
     await expect(staging(eligible.revision, 'open')).rejects.toThrow('Refresh the archived task')
     await expect(staging(eligible.revision, 'check')).resolves.toEqual({ state: 'verified', expiresAt: Date.parse(expiresAt) })
+    await expect(submitStage(eligible.revision)).rejects.toThrow('Load the approved archive')
+    requestArchiveGrant.mockResolvedValueOnce(grant)
+    await expect(readArchive(eligible.revision)).resolves.toBe(true)
+    stageSend.mockRejectedValueOnce(new Error('Lost staging response'))
+    await expect(submitStage(eligible.revision)).rejects.toThrow('Lost staging response')
+    const stageFile = join(dir, 'kernel-cloud-reservations', preview.key + '.stage.json')
+    expect(display().staging).toEqual({ state: 'request-started' })
+    expect(readFileSync(stageFile, 'utf8')).not.toContain(permit)
+    expect(readFileSync(stageFile, 'utf8')).not.toContain(content.contentBase64Url)
+    desktop?.dispose()
+    await ctx.fiber.dispose()
+    ctx = await boot(dir)
+    await load()
+    expect(display()).toMatchObject({ staging: { state: 'request-started' } })
+    expect(display().archiveLoaded).toBeUndefined()
+    requestArchiveGrant.mockResolvedValueOnce(grant)
+    loadArchive.mockResolvedValueOnce({ ...content, proofs: { content: { attestation: { taskId, taskRevision, payloadDigest: 'different' } } } })
+    await expect(readArchive(eligible.revision)).resolves.toBe(true)
+    await expect(submitStage(eligible.revision)).rejects.toThrow('original archived task')
+    requestArchiveGrant.mockResolvedValueOnce(grant)
+    await expect(readArchive(eligible.revision)).resolves.toBe(true)
+    await expect(Promise.all([submitStage(eligible.revision), submitStage(eligible.revision)])).resolves.toEqual([staged, staged])
+    expect(display().staging).toEqual(staged)
+    expect(stageSend).toHaveBeenCalledTimes(2)
+    await expect(submitStage(eligible.revision)).resolves.toEqual(staged)
+    expect(stageSend).toHaveBeenCalledTimes(2)
     requestArchiveGrant.mockResolvedValueOnce(grant)
     loadArchive.mockImplementationOnce(async () => {
       ctx.emit('account/changed', undefined)
@@ -478,6 +509,7 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     desktop?.dispose()
     reserve.mockRestore()
     loadArchive.mockRestore()
+    stageSend.mockRestore()
     await ctx.fiber.dispose()
     rmSync(dir, { recursive: true, force: true })
   }

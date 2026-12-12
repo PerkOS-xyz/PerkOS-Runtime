@@ -22,8 +22,10 @@ export interface KernelCloudTransferPreview {
   archiveApprovalAvailable?: true
   archiveLoaded?: true
   stagingApprovalAvailable?: true
+  staging?: KernelCloudStagingState
 }
 
+export type KernelCloudStagingState = { state: 'request-started' | 'needs-recovery' } | { state: 'staged'; receiptId: string }
 export interface KernelCloudStagingApproval { state: 'opened' | 'verified'; expiresAt: number }
 
 export interface KernelCloudTransferTaskSelection {

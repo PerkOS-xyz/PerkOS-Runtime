@@ -2712,6 +2712,7 @@ export interface PerkosApi {
     openCloudArchiveApproval(projectId: string, revision: string): Promise<boolean>
     loadCloudTransferArchive(projectId: string, revision: string): Promise<boolean>
     cloudStagingApproval(projectId: string, revision: string, action: 'open' | 'check'): Promise<import('./kernel-execution').KernelCloudStagingApproval>
+    stageCloudTransferArchive(projectId: string, revision: string): Promise<{ state: 'staged'; receiptId: string }>
     cancelCloudTransferApproval(projectId: string, revision: string): Promise<boolean>
     provisionCloudReservationKey(projectId: string): Promise<boolean>
   }

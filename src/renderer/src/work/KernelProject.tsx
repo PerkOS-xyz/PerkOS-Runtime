@@ -313,6 +313,19 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
     finally { setBusy(false) }
   }
 
+  async function stage(revision: string): Promise<void> {
+    setBusy(true)
+    setError('')
+    try {
+      await kernel.stageCloudTransferArchive(projectId, revision)
+      setPreview(await kernel.previewCloudTransfer(projectId))
+    } catch (error) {
+      setError(error instanceof Error ? error.message : String(error))
+      const current = await kernel.previewCloudTransfer(projectId).catch(() => undefined)
+      setPreview(current?.taskSelection?.revision === revision ? current : undefined)
+    } finally { setBusy(false) }
+  }
+
   const reservation = preview?.reservation
   const taskSelection = preview?.taskSelection
   const recovering = reservation?.state === 'request-started'
@@ -335,18 +348,28 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
         {taskSelection ? <>
           <p>Archived task <code>{taskSelection.taskId}</code> · Revision {taskSelection.taskRevision}</p>
           {taskSelection.selected ? <>
-            <p role="status">{preview.archiveLoaded
+            {preview.staging?.state !== 'staged' && <p role="status">{preview.archiveLoaded
               ? 'The source confirmed the export. Staging requires separate approval.'
-              : 'Task selected on this computer. Export requires separate approval.'}</p>
-            {preview.archiveApprovalAvailable && !preview.archiveLoaded &&
+              : 'Task selected on this computer. Export requires separate approval.'}</p>}
+            {preview.staging?.state !== 'staged' && preview.archiveApprovalAvailable && !preview.archiveLoaded &&
               <button type="button" className="ghost" disabled={busy} onClick={() => void openArchiveApproval(taskSelection.revision)}>
                 Approve export in browser
               </button>}
-            {archiveApprovalOpened && !preview.archiveLoaded && <p role="status">Finish signing in the browser, then load the approved archive.</p>}
-            {preview.archiveAvailable && !preview.archiveLoaded && <button type="button" className="ghost" disabled={busy}
+            {preview.staging?.state !== 'staged' && archiveApprovalOpened && !preview.archiveLoaded && <p role="status">Finish signing in the browser, then load the approved archive.</p>}
+            {preview.staging?.state !== 'staged' && preview.archiveAvailable && !preview.archiveLoaded && <button type="button" className="ghost" disabled={busy}
               onClick={() => void loadArchive(taskSelection.revision)}>Load approved archive</button>}
-            {preview.stagingApprovalAvailable && <CloudStagingApproval key={taskSelection.revision} projectId={projectId}
-              revision={taskSelection.revision} archiveLoaded={preview.archiveLoaded === true} disabled={busy} />}
+            {preview.staging?.state === 'staged'
+              ? <p role="status">Archive staged at the destination. Receipt <code>{preview.staging.receiptId}</code></p>
+              : preview.stagingApprovalAvailable && <>
+                <CloudStagingApproval key={taskSelection.revision} projectId={projectId}
+                  revision={taskSelection.revision} archiveLoaded={preview.archiveLoaded === true} disabled={busy} />
+                {preview.staging?.state === 'request-started' && <p role="status">Kernel has yet to confirm staging.</p>}
+                {preview.staging?.state === 'needs-recovery'
+                  ? <p role="status">Restore the original archive and local staging record.</p>
+                  : preview.archiveLoaded && <button type="button" className="ghost" disabled={busy}
+                    onClick={() => void stage(taskSelection.revision)}>{preview.staging?.state === 'request-started'
+                      ? 'Recover staging receipt' : 'Stage approved archive'}</button>}
+              </>}
           </>
             : <button type="button" className="ghost" disabled={busy} onClick={() => void selectTask(taskSelection.revision)}>
               Select archived task

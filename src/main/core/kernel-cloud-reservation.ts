@@ -10,6 +10,7 @@ const proofType = 'perkos.source-transfer-proof/v1'
 const maxReplySize = 32 * 1024
 const maxArchiveBytes = 128 * 1024
 export const archivedTaskExportCommand = 'transfers.source.exportTaskContent'
+const stageCommand = 'transfers.destination.stageTaskContent'
 export interface ArchivedTaskSubject { sourceReceiptId: string; taskId: string; taskRevision: number }
 export interface ArchivedTaskExportGrant {
   token: string; expiresAt: string; intent: Intent; command: typeof archivedTaskExportCommand; subject: ArchivedTaskSubject
@@ -88,7 +89,7 @@ export function kernelPayloadDigest(value: unknown) {
   return 'sha256:' + createHash('sha256').update(canonical(value)).digest('hex')
 }
 
-function post(target: ReturnType<typeof endpoint>, command: Command | typeof archivedTaskExportCommand, token: string,
+function post(target: ReturnType<typeof endpoint>, command: Command | typeof archivedTaskExportCommand | typeof stageCommand, token: string,
   body: object, signal?: AbortSignal, limit = maxReplySize) {
   return new Promise<unknown>((resolve, reject) => {
     const timeout = AbortSignal.timeout(8_000)
@@ -118,7 +119,7 @@ function post(target: ReturnType<typeof endpoint>, command: Command | typeof arc
   })
 }
 
-function requireReceipt(matches: boolean, command: Command | typeof archivedTaskExportCommand): asserts matches {
+function requireReceipt(matches: boolean, command: Command | typeof archivedTaskExportCommand | typeof stageCommand): asserts matches {
   if (!matches) throw new Error('Kernel returned an unexpected transfer receipt for ' + command + '.')
 }
 
@@ -176,6 +177,47 @@ export async function readKernelCloudArchive(options: Omit<Reservation, 'grant' 
   requireReceipt(bytes.length <= maxArchiveBytes && bytes.toString('base64url') === contentBase64Url &&
     'sha256:' + createHash('sha256').update(bytes).digest('hex') === field(attestation, 'payloadDigest'), command)
   return { contentBase64Url: contentBase64Url as string, proofs, coverageProof }
+}
+
+type CloudArchive = Awaited<ReturnType<typeof readKernelCloudArchive>>
+type StagingSubject = { destinationReceiptId: string; taskId: string; taskRevision: number }
+
+export function cloudStagingAttestationDigest(archive: CloudArchive) {
+  const attestation = field(field(archive.proofs, 'content'), 'attestation')
+  if (!attestation || typeof attestation !== 'object' || Array.isArray(attestation)) throw new Error('Load the approved archive again.')
+  return kernelPayloadDigest(attestation)
+}
+
+/** Stage the attested bytes at the enrolled destination, using its independent current permission. */
+export async function stageKernelCloudArchive(options: Pick<Reservation, 'intent' | 'destination' | 'deviceIdentity'> & {
+  archive: CloudArchive; subject: StagingSubject; grant: { token: string; expiresAt: string }
+}, signal: AbortSignal) {
+  const { intent, destination, deviceIdentity, subject, grant, archive } = options
+  const requestId = randomUUID()
+  const expiry = Date.parse(grant.expiresAt)
+  if (!/^pt_[a-f0-9]{32}_[A-Za-z0-9_-]{43}$/.test(grant.token) || !(expiry > Date.now())) throw new Error('The staging grant expired.')
+  const { contentBase64Url, proofs } = archive
+  const sourceProof = field(proofs, 'source')
+  const contentProof = field(proofs, 'content')
+  const attestation = field(contentProof, 'attestation')
+  const body = { apiVersion, requestId, command: stageCommand, intent, subject, sourceProof, contentProof, contentBase64Url }
+  requireReceipt(signed(sourceProof) && signed(contentProof) && field(attestation, 'taskId') === subject.taskId &&
+    field(attestation, 'taskRevision') === subject.taskRevision && Buffer.byteLength(JSON.stringify(body)) <= 192 * 1024, stageCommand)
+  signal.throwIfAborted()
+  const answer = await post(endpoint(destination, deviceIdentity), stageCommand, grant.token, body, signal).catch(() => {
+    signal.throwIfAborted()
+    throw new Error('Kernel did not confirm staging. Retry with the same archive.')
+  })
+  signal.throwIfAborted()
+  const receipt = field(answer, 'receipt')
+  const receiptId = field(receipt, 'receiptId')
+  requireReceipt(field(answer, 'apiVersion') === apiVersion && field(answer, 'requestId') === requestId &&
+    field(answer, 'kind') === 'StagedTaskContentReceipt' && field(receipt, 'status') === 'staged' && identifier(receiptId) &&
+    field(receipt, 'destinationReceiptId') === subject.destinationReceiptId && field(receipt, 'sourceTaskId') === subject.taskId &&
+    field(receipt, 'sourceTaskRevision') === subject.taskRevision && identifier(field(receipt, 'destinationContentRef')) &&
+    identifier(field(receipt, 'sourceContentRef')) && field(receipt, 'sourceContentRef') === field(attestation, 'contentRef') &&
+    sha256(field(receipt, 'payloadDigest')) && field(receipt, 'payloadDigest') === field(attestation, 'payloadDigest'), stageCommand)
+  return { state: 'staged' as const, receiptId }
 }
 
 /** Executes an already approved transfer reservation, leaving the destination pending import. */
