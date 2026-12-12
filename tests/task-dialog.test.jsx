@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { buildStopRevision } from '../src/shared/build-stop'
 import { reviewCommentRevision } from '../src/shared/review-comments'
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -1625,4 +1626,18 @@ it('checks the saved review of A after reopening with B and asks for B only afte
   expect(requestReviewAgain).toHaveBeenLastCalledWith(current.id, reviewAgainRevision(current))
   expect(requestReviewAgain).toHaveBeenCalledTimes(2)
   expect(reviewAgainExact).not.toHaveBeenCalled()
+})
+
+it('binds Stop to the linked build shown in the task dialog', async () => {
+  const task = { id: 'task', name: 'Build on Studio', projectId: 'project', status: 'In progress',
+    dispatchState: 'working', ownerNode: 'studio', ownerCounter: 2, agentId: 'builder',
+    attempt: { runId: 'active-run', attemptId: 'visible-attempt', runNumber: 3, agentId: 'builder' } }
+  const stop = vi.fn()
+  const stopExactBuild = vi.fn().mockRejectedValue(new Error('Update Runtime on the computer running this build.'))
+  const { node } = await mount(task, [task], [], { stop, stopExactBuild })
+  const button = [...node.querySelectorAll('button')].find(each => each.textContent === 'Stop')
+  await act(async () => button.click())
+  expect(stopExactBuild).toHaveBeenCalledWith(task.id, buildStopRevision(task))
+  expect(node.textContent).toContain('Update Runtime on the computer running this build.')
+  expect(stop).not.toHaveBeenCalled()
 })

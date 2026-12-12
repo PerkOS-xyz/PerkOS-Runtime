@@ -1,3 +1,4 @@
+import { BUILD_STOP_CHANGED, STOP_EXACT_BUILD } from '../shared/build-stop'
 import { DISCARD_TASK_NOTE, EXACT_TASK_NOTE, PENDING_TASK_NOTE, SEND_TASK_NOTE_DRAFT, taskNoteRevision, type PendingTaskNote, type TaskNoteReceipt } from '../shared/task-note'
 import { forgetReviewAgain, readPendingReviewAgain, requirePendingReviewAgain, REVIEW_AGAIN_PENDING, reviewAgainScope, saveReviewAgain } from './core/pending-review-again'
 import { discardTaskNote, keepTaskNote, pendingTaskNote, taskNoteSlot } from './core/pending-task-note'
@@ -2350,6 +2351,27 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return ctx.projects.task(taskId)?.reviewAttempt !== undefined
         ? ctx.work.stop(taskId, by)
         : onOwner(taskId, 'tasks.stop', [], taskId => ctx.work.stop(taskId, by))
+    },
+    [STOP_EXACT_BUILD]: (id, value) => {
+      if (!windowCaller && !desktopPeer) throw new Error(NOT_FROM_A_DEVICE)
+      const taskId = text(id, 'task')
+      const revision = text(value, 'build revision')
+      if (revision.length > 4_096) throw new Error(BUILD_STOP_CHANGED)
+      const caller = desktopCaller()
+      return onOwner(taskId, STOP_EXACT_BUILD, [revision], currentId => {
+        const task = ctx.projects.task(currentId)
+        if (task === undefined || !visibleToCaller(task.projectId)) throw new Error(BUILD_STOP_CHANGED)
+        if (host.peer !== undefined) {
+          const grant = linkGrants.get(ctx.root)?.(host.peer)
+          if (grant === undefined || !linkCall(ctx, grant, STOP_EXACT_BUILD, [currentId, revision]).allowed) throw new Error(NOT_FROM_A_DEVICE)
+        }
+        return ctx.work.stopExactBuild(currentId, revision, caller, by)
+      }).catch((error: unknown) => {
+        if (error instanceof Error && error.message === `Unknown call ${STOP_EXACT_BUILD}.`) {
+          throw new Error('Update Runtime on the computer running this build, then refresh the task before stopping it.')
+        }
+        throw error
+      })
     },
     // The person asks for another review of a task stuck in Review; its owner starts it.
     'tasks.reviewAgain': id => onOwner(id, 'tasks.reviewAgain', [], async taskId => {

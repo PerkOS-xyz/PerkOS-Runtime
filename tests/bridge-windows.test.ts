@@ -1,3 +1,4 @@
+import { STOP_EXACT_BUILD } from '../src/shared/build-stop'
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -547,7 +548,7 @@ it('opens saved Desk proposal files only from registered desktop main frames', a
   await expect(read(second.event, ...args)).rejects.toThrow('saved file from this Desk proposal is unavailable')
 })
 
-it('keeps exact Review requests and their receipts in registered desktop main frames', async () => {
+it('keeps exact Build stops and Review requests in registered desktop main frames', async () => {
   const ctx = new Context()
   const task = vi.fn(() => undefined)
   const call = vi.fn(async () => ({ status: 'not-recorded' }))
@@ -555,7 +556,7 @@ it('keeps exact Review requests and their receipts in registered desktop main fr
   const { second } = setup(true, undefined, ctx)
   const differentFrame = { ...second.event, senderFrame: {} }
   const unregistered = makeWindow().event
-  const methods = [REQUEST_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, DISCARD_REVIEW_AGAIN, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT]
+  const methods = [STOP_EXACT_BUILD, REQUEST_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, DISCARD_REVIEW_AGAIN, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT]
   const forward = handlers.get('perkos:nodes.call')!
   for (const method of methods) {
     const direct = handlers.get('perkos:' + method)!

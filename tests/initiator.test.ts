@@ -1,3 +1,4 @@
+import { BUILD_STOP_CHANGED, STOP_EXACT_BUILD, buildStopRevision } from '../src/shared/build-stop'
 import { COMMENT_ON_REVIEW, reviewCommentRevision } from '../src/shared/review-comments'
 import { legacyComputer } from './link-fixture'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -1239,4 +1240,98 @@ it('keeps a replacement Review intact when a stale linked card or old owner cann
     } finally { self.mockReturnValue(laptop) }
     expect(sent.every(method => method === REVIEW_AGAIN_EXACT)).toBe(true)
   } finally { forward.mockRestore(); self.mockRestore(); list.mockRestore() }
+})
+
+it('recovers a linked Stop after reopening and never stops the replacement from a stale replica', async () => {
+  const owner = ctx.nodes.self()
+  const laptop = { id: 'node-studio', name: 'Laptop' }
+  const builder = ctx.bots.create({ name: 'Writer', role: '', runtime: 'fake', model: '', instructions: '' })
+  const project = projectWithCheckout(ctx, dataDir, { orgId: ctx.orgs.active(), name: 'Cafe' })
+  const task = ctx.projects.createTask({ projectId: project.id, name: 'Build menu', agentId: builder.id })
+  let permission: LinkPermission = {
+    projects: [project.id], agents: [builder.id], may: ['see state', 'assign tasks'], givenBy: owner.id, givenAt: 0, completed: 0,
+  }
+  let loseReply = false
+  let legacy = false
+  const sent: string[] = []
+  const start = async () => {
+    hold = new Promise(resolve => { release = resolve })
+    ctx.work.start(task.id)
+    await expect.poll(() => ctx.projects.task(task.id)?.dispatchState).toBe('working')
+    return ctx.projects.task(task.id)!
+  }
+  const first = await start()
+  const revision = buildStopRevision(first)!
+  const exact = () => call(windowHost, STOP_EXACT_BUILD, task.id, revision)
+  const link = () => {
+    const current = ctx.projects.task.bind(ctx.projects)
+    const self = vi.spyOn(ctx.nodes, 'self').mockReturnValue(laptop)
+    const list = vi.spyOn(ctx.nodes, 'list').mockReturnValue([{ ...owner, state: 'online', url: 'https://owner.invalid', linkedAt: 0, queued: [] }])
+    const replica = vi.spyOn(ctx.projects, 'task').mockImplementation((id, scope) =>
+      id === task.id && self() === laptop ? first : current(id, scope))
+    const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args, asking) => {
+      expect(nodeId).toBe(owner.id)
+      sent.push(method)
+      if (legacy) throw new Error(`Unknown call ${method}.`)
+      self.mockReturnValue(owner)
+      try {
+        const reply = await call({ ...studio, asking }, method, ...args)
+        if (loseReply) {
+          await expect.poll(() => current(task.id)?.status).toBe('Backlog')
+          throw new Error('Reply lost after Stop.')
+        }
+        return reply
+      } finally { self.mockReturnValue(laptop) }
+    })
+    linkGrants.set(ctx.root, () => permission)
+    return () => { forward.mockRestore(); replica.mockRestore(); self.mockRestore(); list.mockRestore() }
+  }
+  let unlink = link()
+  try {
+    legacy = true
+    await expect(exact()).rejects.toThrow('Update Runtime on the computer')
+    expect(sent).toEqual([STOP_EXACT_BUILD])
+    legacy = false
+
+    ctx.db.database.exec(`
+      CREATE TEMP TRIGGER block_stop_receipt BEFORE INSERT ON local_build_stops
+      BEGIN SELECT RAISE(ABORT, 'Receipt write interrupted'); END;
+    `)
+    await expect(exact()).rejects.toThrow('Receipt write interrupted')
+    expect(ctx.work.states().find(run => run.taskId === task.id)?.runId).toBe(first.attempt?.runId)
+    ctx.db.database.exec('DROP TRIGGER block_stop_receipt')
+    loseReply = true
+    await expect(exact()).rejects.toThrow('Reply lost after Stop.')
+    await expect.poll(() => ctx.work.states()).toHaveLength(0)
+    unlink()
+    expect(ctx.projects.task(task.id)?.status).toBe('Backlog')
+    expect((await steps(task)).filter(step => step.startsWith('task.stopped'))).toHaveLength(1)
+
+    await ctx.fiber.dispose()
+    await startRuntime()
+    loseReply = false
+    unlink = link()
+    permission = { ...permission, may: ['see state'] }
+    await expect(exact()).rejects.toThrow()
+    permission = { ...permission, may: ['see state', 'assign tasks'], projects: ['another-project'] }
+    await expect(exact()).rejects.toThrow()
+    permission = { ...permission, projects: [project.id] }
+    await expect(exact()).resolves.toEqual({ status: 'requested', runId: first.attempt?.runId })
+    await expect(call(tablet, STOP_EXACT_BUILD, task.id, revision)).rejects.toThrow()
+    unlink()
+    const otherDesktop = { ...studio, peer: 'another-desktop', asking: { for: { kind: 'person' } } } as const
+    await expect(call(otherDesktop, STOP_EXACT_BUILD, task.id, revision)).rejects.toThrow(BUILD_STOP_CHANGED)
+    expect((await steps(task)).filter(step => step.startsWith('task.stopped'))).toHaveLength(1)
+
+    const next = await start()
+    expect(next.attempt?.runId).not.toBe(first.attempt?.runId)
+    unlink = link()
+    await expect(exact()).rejects.toThrow(BUILD_STOP_CHANGED)
+    unlink()
+    expect(ctx.projects.task(task.id)?.attempt?.runId).toBe(next.attempt?.runId)
+    expect(ctx.work.states().find(run => run.taskId === task.id)?.runId).toBe(next.attempt?.runId)
+    expect(sent.every(method => method === STOP_EXACT_BUILD)).toBe(true)
+    await call(windowHost, 'tasks.stop', task.id)
+    await expect.poll(() => ctx.work.states()).toHaveLength(0)
+  } finally { unlink() }
 })
