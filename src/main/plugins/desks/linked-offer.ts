@@ -185,11 +185,10 @@ export function linkedOfferReviewFile(ctx: Context, projectId: string, taskId: s
 }
 
 function matchesFollowUp(projectId: string, sourceTaskId: string, record: HeldOffer, targetProjectId: string, taskId: string, fingerprint: unknown): boolean {
-  const { decisionReceipt, acceptedCheck } = record
+  const { decisionReceipt } = record
   if (decisionReceipt?.decision !== 'accepted' || decisionReceipt.followUp?.taskId !== taskId
-    || decisionReceipt.id !== record.id || !acceptedCheck || acceptedCheck.claim.taskId !== sourceTaskId
-    || (record.acceptedDestination?.projectId ?? projectId) !== targetProjectId
-    || decisionReceipt.runId !== acceptedCheck.claim.runId || decisionReceipt.seatId !== acceptedCheck.claim.seatId) return false
+    || (record.acceptedCheck === undefined && record.acceptedFile === undefined)
+    || decisionReceipt.id !== record.id || (record.acceptedDestination?.projectId ?? projectId) !== targetProjectId) return false
   const identity = followUpIdentity(projectId, sourceTaskId, record)
   return identity.taskId === taskId && identity.fingerprint === fingerprint
 }
@@ -210,7 +209,7 @@ function recoverFollowUpLocator(ctx: Context, projectId: string, taskId: string,
 }
 
 /** Find the authorized historical request for this exact locally created follow-up. No evidence is read here. */
-export function linkedFollowUpCheck(ctx: Context, task: Task) {
+export function linkedFollowUpEvidence(ctx: Context, task: Task) {
   const { id, projectId, agentId } = task
   const self = ctx.nodes.self().id
   if (!/^[a-f0-9]{32}$/.test(id) || !agentId || task.ownerNode !== self || task.pin?.nodeId !== self || task.pin.agentId !== agentId) return
@@ -230,15 +229,26 @@ export function linkedFollowUpCheck(ctx: Context, task: Task) {
     if (typeof sourceProjectId !== 'string' || ctx.projects.task(sourceTaskId, sourceProjectId)?.projectId !== sourceProjectId) return
     const record = readLinkedOffers(ctx, sourceProjectId, sourceTaskId)
       .find(offer => offer.id === offerId && matchesFollowUp(sourceProjectId, sourceTaskId, offer, projectId, id, fingerprint))
-    const accepted = record && currentAcceptedAttachment(ctx, sourceProjectId, sourceTaskId, record, record.acceptedCheck)
-    const ref = readReviewCheckRef(accepted?.ref)
-    if (accepted?.claim.agentId === agentId && ref !== undefined) {
-      const destination = record?.acceptedDestination
+    if (record === undefined) return
+    const forAgent = <Ref>(attachment: Attachment<Ref> | undefined) => {
+      const claim = attachment?.claim
+      const decision = record.decisionReceipt
+      if (!attachment || !decision || claim?.agentId !== agentId || claim.taskId !== sourceTaskId
+        || claim.runId !== decision.runId || claim.seatId !== decision.seatId) return undefined
+      const destination = record.acceptedDestination
       const source = destination && ctx.projects.project(sourceProjectId)
-      if (destination && (!source || !eligibleTarget(ctx, source, accepted.claim, destination))) return
-      return { sourceTaskId, sourceProjectId, ...attachmentRequest({ ...accepted, ref }) }
+      if (destination && (!source || !eligibleTarget(ctx, source, claim, destination))) return undefined
+      return { sourceTaskId, sourceProjectId, ...attachmentRequest(attachment) }
     }
-  } catch { /* The saved check is optional when local evidence cannot be verified. */ }
+    const check = currentAcceptedAttachment(ctx, sourceProjectId, sourceTaskId, record, record.acceptedCheck)
+    const ref = readReviewCheckRef(check?.ref)
+    const file = offerFileAttachment(ctx, sourceProjectId, sourceTaskId, record, undefined)
+    return { check: check && ref && forAgent({ ...check, ref }), file: forAgent(file) }
+  } catch { /* Saved evidence is optional when the attachment or permission cannot be verified. */ }
+}
+
+export function linkedFollowUpCheck(ctx: Context, task: Task) {
+  return linkedFollowUpEvidence(ctx, task)?.check
 }
 
 export function linkedOffersView(ctx: Context, projectId: string, taskId: string): Pick<DeskHandoffView, 'linkedOffers' | 'linkedDecisions'> {

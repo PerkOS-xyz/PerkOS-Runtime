@@ -6,6 +6,7 @@
  * Approvals go to the window and wait for the person.
  */
 import { randomUUID } from 'node:crypto'
+import { isIP } from 'node:net'
 import { join } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
@@ -14,6 +15,7 @@ import type { ApprovalView, CommandOutcome, ToolView } from '../../shared/contra
 import { connectionDrop } from '../../shared/runtime-exits'
 import { type Access, PerkOSAgentEngine, type TurnOutcome } from '../engine/agent-engine'
 import { describeTool, shortOutput, toolFailed } from '../engine/tools'
+import type { HandoffFileAccess } from '../engine/linked-handoff-file-tool'
 import type { BotRuntime, EngineRoute } from './runtime'
 import { projectBrowserTool, type BrowserEvidence, type ProjectBrowserFactory } from './project-browser'
 import { readJson, writeJson } from './store'
@@ -50,6 +52,7 @@ export interface EngineTurn {
   sessionText?: string
   /** Read optional local context just before the first model request. */
   privateInput?: () => Promise<string | undefined>
+  handoffFile?: HandoffFileAccess
   /** How far it may reach on this computer. */
   access: Access
   text: string
@@ -74,6 +77,14 @@ export function retryable(outcome: { message: string; code?: string }): boolean 
 
 export function isBusy(outcome: { message: string; code?: string }): boolean {
   return outcome.code === 'RATE_LIMIT' || outcome.code === 'QUOTA' || /429|rate.?limit|too many requests|quota/i.test(outcome.message)
+}
+
+function localHandoffFileRoute(route: EngineRoute): boolean {
+  if (route.routeClass !== 'local') return false
+  const endpoint = URL.parse(route.baseURL)
+  return (endpoint?.protocol === 'http:' || endpoint?.protocol === 'https:')
+    && (endpoint.hostname === 'localhost' || endpoint.hostname === '[::1]'
+      || (isIP(endpoint.hostname) === 4 && endpoint.hostname.startsWith('127.')))
 }
 
 interface Stored {
@@ -147,7 +158,7 @@ export class Engine extends Service {
     const browserFactory = route.routeClass === 'local' && turn.preview ? this.projectBrowser : undefined
     const knowledgePolicy = browserFactory === undefined ? turn.knowledgePolicy : JSON.stringify([turn.knowledgePolicy ?? null, 'local-preview'])
 
-    const isolated = turn.privateInput !== undefined
+    const isolated = turn.privateInput !== undefined || turn.handoffFile !== undefined
     const stored = isolated ? undefined : this.stored()[turn.chatId]
     let current = this.live.get(turn.chatId)
     if (current !== undefined && (current.folder !== turn.folder || current.knowledgePolicy !== knowledgePolicy)) {
@@ -198,6 +209,7 @@ export class Engine extends Service {
             privateInputUsed = extra !== undefined
             return extra
           },
+          handoffFile: attempt === 0 && localHandoffFileRoute(answering) ? turn.handoffFile : undefined,
           signal: turn.signal,
           onEvent: event => {
             switch (event.type) {

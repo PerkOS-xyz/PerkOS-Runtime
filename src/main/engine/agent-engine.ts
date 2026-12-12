@@ -13,7 +13,7 @@ import { join } from 'node:path'
 import { Context, type Events } from '@deepseek-ai/cordis'
 import type { Agent, AgentOptions } from '@deepseek-ai/dsh-agent'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
-import { ReasoningEffortId, createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { ReasoningEffortId, createUserMessage, type StreamChunk, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl'
@@ -28,6 +28,7 @@ import type { EngineRoute } from '../core/runtime'
 import { inlineToolLimit } from '../../shared/inline-tool-limit'
 import { EngineCredentials } from './credentials'
 import { heldSubprocess } from './held-subprocess'
+import { LINKED_HANDOFF_FILE_TOOL, type HandoffFileAccess } from './linked-handoff-file-tool'
 import { sessionBash } from './session-bash'
 
 export type { EngineRoute }
@@ -70,6 +71,7 @@ export interface TurnRequest {
   sessionPersona?: string
   sessionText?: string
   privateInput?: () => Promise<string | undefined>
+  handoffFile?: HandoffFileAccess
   signal: AbortSignal
   onEvent: (event: KernelEvent) => void
   ask: ApprovalAsker
@@ -143,9 +145,23 @@ function profileOf(route: EngineRoute): Record<string, unknown> {
 
 type Fiber = ReturnType<Context['plugin']>
 
+type PrivateHandoff = {
+  calls: Set<SessionEvent<'tool/call'>['data']['callId']>
+  read: boolean
+  route: Pick<EngineRoute, 'id' | 'model'>
+  access: HandoffFileAccess
+}
+
+async function* stoppedHandoffFile(): AsyncGenerator<StreamChunk> {
+  yield { type: 'finish', reason: { kind: 'error', failure: {
+    code: 'HANDOFF_FILE_ACCESS_CHANGED', message: 'Access to the saved delivery file changed during this run.',
+  } } }
+}
+
 class SessionLog {
   readonly personas = new WeakMap<Session, { live: string; stored: string }>()
   readonly messages = new Map<UserMessage['id'], string>()
+  readonly handoffs = new Map<string, PrivateHandoff>()
 
   // JSONL buffers a copy of each event as it is published. Give only that
   // listener the title-only copies, before its background writer can run.
@@ -171,6 +187,21 @@ class SessionLog {
     return text === undefined ? message : { ...message, content: [{ type: 'text', text }] }
   }
 
+  /** Keep file bytes in the local model turn and omit them from both session logs and activity. */
+  handoffToolEvent(session: Session, event: SessionEvent): SessionEvent {
+    const handoff = this.handoffs.get(String(session.id))
+    if (handoff === undefined) return event
+    if (event.type === 'tool/call' && event.data.name === LINKED_HANDOFF_FILE_TOOL) handoff.calls.add(event.data.callId)
+    if (event.type === 'tool/result' && handoff.calls.has(event.data.message.toolCallId)) {
+      const { turn, step, message, error } = event.data
+      if (message.isError !== true) handoff.read = true
+      const text = message.isError === true ? 'This saved delivery file is unavailable.' : 'Saved delivery file read.'
+      return { ...event, data: { turn, step, message: { ...message, content: [{ type: 'text' as const, text }] },
+        ...(error === undefined ? {} : { error: { name: error.name, code: error.code } }) } }
+    }
+    return event
+  }
+
   private event(session: Session, event: SessionEvent): SessionEvent {
     if (event.type === 'agent/inbox/spliced' && event.data.inserted.some(message => this.messages.has(message.id))) {
       return { ...event, data: { ...event.data, inserted: event.data.inserted.map(message => this.user(message)) } }
@@ -186,7 +217,7 @@ class SessionLog {
         return { ...event, data: { ...event.data, message: stored } }
       }
     }
-    return event
+    return this.handoffToolEvent(session, event)
   }
 }
 
@@ -204,6 +235,12 @@ export class PerkOSAgentEngine {
     private readonly spill: Fiber,
     private readonly sessionLog: SessionLog,
   ) {
+    ctx.on('llm/stream', (request, next) => {
+      const file = sessionLog.handoffs.get(String(request.sessionId))
+      // Later model requests can contain earlier pages, so check at the adapter boundary as well.
+      return file?.read && (request.provider !== file.route.id || request.model !== file.route.model || !file.access.hasAccess())
+        ? stoppedHandoffFile() : next()
+    })
     ctx.on('approval/request', async req => {
       const ask = this.askers.get(req.agent)
       if (ask === undefined) return 'unavailable'
@@ -345,8 +382,9 @@ export class PerkOSAgentEngine {
       // The sandbox denial flag can be inferred from stderr. Only report the process exit.
       if (typeof field(result.value, 'exitCode') === 'number') onEvent({ type: 'command', outcome: 'ran' })
     })
-    const offEvents = this.ctx.on('session/event', (session, event) => {
+    const offEvents = this.ctx.on('session/event', (session, live) => {
       if (session !== agent.session) return
+      const event = this.sessionLog.handoffToolEvent(session, live)
       if (event.type === 'tool/call') {
         onEvent({ type: 'tool-start', id: event.data.callId, name: event.data.name, args: event.data.arguments })
       } else if (event.type === 'tool/result') {
@@ -369,10 +407,19 @@ export class PerkOSAgentEngine {
       if (request.projectPreview !== undefined) unregister.push(agent.ctx.tools.register(request.projectPreview))
       if (request.projectMedia !== undefined) unregister.push(agent.ctx.tools.register(request.projectMedia))
       for (const [name, execute] of Object.entries(request.commands ?? {})) {
+        if (name === LINKED_HANDOFF_FILE_TOOL && request.handoffFile !== undefined) continue
         unregister.push(agent.ctx.tools.register({
           name, description: `Run desk plugin command ${name}.`, parameters: {},
           output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
           execute: (_args, call) => execute(call.signal),
+        }))
+      }
+      if (request.handoffFile !== undefined) {
+        const access = request.handoffFile
+        this.sessionLog.handoffs.set(String(agent.session.id), { calls: new Set(), read: false, route: request.route, access })
+        unregister.push(agent.ctx.tools.register(access.tool, {
+          when: ({ modelSelection }) => modelSelection.provider === request.route.id
+            && modelSelection.model === request.route.model && access.hasAccess(),
         }))
       }
       if (request.signal.aborted) return { kind: 'stopped' }
@@ -387,6 +434,7 @@ export class PerkOSAgentEngine {
       await this.ctx.get('sessions')?.flush(agent.session)
     } finally {
       if (message !== undefined) this.sessionLog.messages.delete(message.id)
+      this.sessionLog.handoffs.delete(String(agent.session.id))
       unregister.forEach(dispose => dispose())
       request.signal.removeEventListener('abort', stop)
       offStream()
