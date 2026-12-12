@@ -9017,9 +9017,9 @@ export class Work extends Service {
     if (accepted === undefined) return undefined
     return async (signal: AbortSignal) => {
       if (signal.aborted || !isDeepStrictEqual(current(), accepted)) return undefined
-      const { computer, sourceTaskId, request } = accepted
+      const { computer, sourceTaskId, sourceProjectId, request } = accepted
       const reply = await untilStopped(this.ctx.nodes.call(computer, REVIEW_CRITERION_CHECK,
-        [sourceTaskId, task.projectId, request], AT_THE_WINDOW), AbortSignal.any([signal, AbortSignal.timeout(3_000)]))
+        [sourceTaskId, sourceProjectId, request], AT_THE_WINDOW), AbortSignal.any([signal, AbortSignal.timeout(3_000)]))
         .catch(() => undefined)
       const receipt = readReviewCheckReceipt(reply)
       if (receipt === undefined || signal.aborted || !isDeepStrictEqual(current(), accepted)) return undefined
