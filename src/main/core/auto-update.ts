@@ -1049,6 +1049,7 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       const ready = JSON.parse(text);
       if (!target || ready?.dataDir !== dataDir || ready.root !== root || ready.target !== target || ready.temporary !== temporary
         || !Number.isSafeInteger(ready.pid) || ready.pid <= 0 || ready.pid === parent) return false;
+      // Silent: A missing or unreadable Quit marker leaves the live profile lock as the startup check.
       if (await fs.readFile(quitFile, 'utf8').catch(() => undefined) === text) return true;
       if (await fs.readFile(lockFile, 'utf8') !== String(ready.pid)) return false;
       process.kill(ready.pid, 0);
