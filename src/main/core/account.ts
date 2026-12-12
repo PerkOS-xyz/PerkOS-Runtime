@@ -37,7 +37,7 @@
  * `<dataDir>/account-device.json` for another computer of the same person to
  * read later. A computer with no keychain signs in as before, tied to nothing.
  */
-import type { CloudStagingLinkInput } from './kernel-cloud-staging'
+import type { CloudMaterializationLinkInput, CloudStagingLinkInput } from './kernel-cloud-staging'
 import { ES256, P256, LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
 import { archivedExportApprovalUrl, type ArchivedExportApprovalSelection } from './kernel-cloud-browser-approval'
 import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:crypto'
@@ -1138,18 +1138,27 @@ export class Account extends Service {
   }
 
   /** Request a link using the live device proof for the separate staging decision. */
-  async cloudStagingLink(expectedWallet: string, body: CloudStagingLinkInput, caller: AbortSignal): Promise<unknown> {
+  cloudStagingLink(expectedWallet: string, body: CloudStagingLinkInput, caller: AbortSignal): Promise<unknown> {
+    return this.cloudDestinationLink('staging', expectedWallet, body, caller)
+  }
+
+  cloudMaterializationLink(expectedWallet: string, body: CloudMaterializationLinkInput, caller: AbortSignal): Promise<unknown> {
+    return this.cloudDestinationLink('materialization', expectedWallet, body, caller)
+  }
+
+  private async cloudDestinationLink(purpose: 'staging' | 'materialization', expectedWallet: string,
+    body: CloudStagingLinkInput | CloudMaterializationLinkInput, caller: AbortSignal): Promise<unknown> {
     const signal = AbortSignal.any([caller, this.closing.signal, AbortSignal.timeout(8_000)])
     signal.throwIfAborted()
     const mine = this.current
     const accountId = expectedWallet.toLowerCase()
     const deviceId = this.device()?.deviceId
-    const denied = new Error('Sign in to the matching PerkOS wallet in Runtime to approve Cloud staging.')
+    const denied = new Error(`Sign in to the matching PerkOS wallet in Runtime to approve Cloud ${purpose}.`)
     if (mine?.chain !== 'evm' || mine.wallet.toLowerCase() !== accountId || !deviceId) throw denied
     const issuer = URL.parse(this.issuer)
-    const unavailable = () => new Error('PerkOS could not open the destination staging approval.')
+    const unavailable = () => new Error(`PerkOS could not open the destination ${purpose} approval.`)
     if (issuer?.protocol !== 'https:' || issuer.origin !== this.issuer) throw unavailable()
-    const url = new URL('/oauth2/runtime-transfer/destination/staging/start', issuer)
+    const url = new URL(`/oauth2/runtime-transfer/destination/${purpose}/start`, issuer)
     const sameAccount = () => this.current === mine && this.device()?.deviceId === deviceId
     const headers = await this.cloudRequestProof(url, accountId, sameAccount, denied, signal)
     signal.throwIfAborted()

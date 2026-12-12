@@ -1,22 +1,36 @@
 import { randomBytes } from 'node:crypto'
 import type { CloudStagingRequest } from './kernel-cloud-grant'
+import type { MaterializationSubject } from './kernel-cloud-reservation'
 import { field } from './json'
 
-export type CloudStagingLinkInput = CloudStagingRequest['subject'] & { bindingId: string; intentKey: string; code: string }
-type Request = (expectedWallet: string, body: CloudStagingLinkInput, signal: AbortSignal) => Promise<unknown>
+type LinkInput<Subject> = Subject & { bindingId: string; intentKey: string; code: string }
+export type CloudStagingLinkInput = LinkInput<CloudStagingRequest['subject']>
+export type CloudMaterializationLinkInput = LinkInput<MaterializationSubject>
+type Request<Subject> = (expectedWallet: string, body: LinkInput<Subject>, signal: AbortSignal) => Promise<unknown>
+type OpenUrl = (url: string) => void
 const lifetime = 5 * 60_000
-const unavailable = () => new Error('The destination staging approval link is unavailable. Try again from Runtime.')
 
 /** A link may be requested again for the same selected task after an interrupted reply. */
-export function createCloudStagingBrowser(origin: string, bindingId: string, request: Request, openUrl: (url: string) => void) {
+export function createCloudStagingBrowser(origin: string, bindingId: string, request: Request<CloudStagingRequest['subject']>, openUrl: OpenUrl) {
+  return createDestinationApprovalBrowser('staging', 'stb_', origin, bindingId, request, openUrl)
+}
+
+export function createCloudMaterializationBrowser(origin: string, bindingId: string, request: Request<MaterializationSubject>, openUrl: OpenUrl) {
+  return createDestinationApprovalBrowser('materialization', 'mtb_', origin, bindingId, request, openUrl)
+}
+
+function createDestinationApprovalBrowser<Subject extends CloudStagingRequest['subject']>(purpose: 'staging' | 'materialization',
+  prefix: string, origin: string, bindingId: string, request: Request<Subject>, openUrl: OpenUrl) {
+  const unavailable = () => new Error(`The destination ${purpose} approval link is unavailable. Try again from Runtime.`)
   const parsed = URL.parse(origin)
   if (parsed?.protocol !== 'https:' || parsed.origin !== origin) throw unavailable()
-  const page = new URL('/cloud-destination-staging', parsed)
-  let pending: { revision: string; code: string; expiry: number } | undefined
-  return async (plan: CloudStagingRequest, revision: string, check: () => void, signal: AbortSignal) => {
+  const page = new URL('/cloud-destination-' + purpose, parsed)
+  let pending: { revision: string; code: string; expiry: number; signal: AbortSignal } | undefined
+  return async (plan: Pick<CloudStagingRequest, 'intent' | 'accountId'> & { subject: Subject }, revision: string, check: () => void, signal: AbortSignal) => {
     check()
-    if (pending?.revision !== revision || pending.expiry <= Date.now()) {
-      pending = { revision, code: 'stb_' + randomBytes(32).toString('base64url'), expiry: Date.now() + lifetime }
+    if (pending?.revision !== revision || pending.expiry <= Date.now() ||
+        (purpose === 'materialization' && pending.signal !== signal)) {
+      pending = { revision, code: prefix + randomBytes(32).toString('base64url'), expiry: Date.now() + lifetime, signal }
     }
     const turn = pending
     const { code } = turn
@@ -32,6 +46,7 @@ export function createCloudStagingBrowser(origin: string, bindingId: string, req
       expiry <= Date.now() || expiry > Date.now() + lifetime) throw unavailable()
     turn.expiry = expiry
     openUrl(expected.href)
+    if (purpose === 'materialization') pending = undefined
     return expiry
   }
 }

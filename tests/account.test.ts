@@ -321,6 +321,7 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
   const grantPrefix = '/kernel-execution/v1alpha1/grants/'
   const reviewPath = '/kernel-reviews/v1alpha1/runtime/artifact'
   const stagingPath = '/oauth2/runtime-transfer/destination/staging/start'
+  const materializationPath = '/oauth2/runtime-transfer/destination/materialization/start'
   const grantRequestId = 's'.repeat(43)
   const grantTarget = 'sha256:' + 'e'.repeat(64)
   let wrongGrant = false
@@ -469,6 +470,14 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
     expect(signedBy(staged.dpop, proofKey(staged.dpop)!, 'dpop+jwt')).toMatchObject({
       htm: 'POST', htu: issuer + stagingPath, ath: createHash('sha256').update(staged.authorization.slice(5)).digest('base64url'),
     })
+    const materialization = { ...staging, stagedReceiptId: 'sealed', code: 'mtb_' + 'b'.repeat(43) }
+    await expect(service.cloudMaterializationLink(EVM, materialization, signal)).resolves.toHaveProperty('expiresAt')
+    const sealed = calls.at(-1)!
+    expect(sealed).toMatchObject({ url: materializationPath, method: 'POST', protocol: 'TLSv1.3', body: materialization })
+    expect(signedBy(sealed.dpop, proofKey(sealed.dpop)!, 'dpop+jwt')).toMatchObject({
+      htm: 'POST', htu: issuer + materializationPath, ath: createHash('sha256').update(sealed.authorization.slice(5)).digest('base64url'),
+    })
+    await expect(service.cloudMaterializationLink('0x' + '1'.repeat(40), materialization, signal)).rejects.toThrow('matching PerkOS wallet')
     const archive = { bindingId: 'binding', intentKey: 'intent', sourceReceiptId: 'source-receipt', taskId: 'task', taskRevision: 1 }
     const approvalUrl = await service.cloudArchivedExportApproval(archive, EVM, signal)
     const archiveCall = calls.at(-1)!
@@ -484,10 +493,11 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
     await service.signOut()
     await expect(service.cloudArchivedExportApproval(archive, EVM, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudStagingLink(EVM, staging, signal)).rejects.toThrow('matching PerkOS wallet')
+    await expect(service.cloudMaterializationLink(EVM, materialization, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudBrowserReservation('collect', EVM, collect, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudExecutionGrant('follow', EVM, approval, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudReviewArtifact(EVM, review, signal)).resolves.toBeUndefined()
-    expect(calls).toHaveLength(14)
+    expect(calls).toHaveLength(15)
   } finally {
     wire.mockImplementation(actualHttps.request)
     fetch.mockRestore()

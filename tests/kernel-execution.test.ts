@@ -19,7 +19,7 @@ import { linkCall, linkEvent } from '../src/main/link-permission'
 import type { Account, CloudExecutionGrantAction } from '../src/main/core/account'
 import { Bots } from '../src/main/core/bots'
 import * as CloudReservation from '../src/main/core/kernel-cloud-reservation'
-import { createCloudStagingBrowser } from '../src/main/core/kernel-cloud-staging'
+import { createCloudMaterializationBrowser, createCloudStagingBrowser } from '../src/main/core/kernel-cloud-staging'
 import { cloudExecutionTargetDigest, CloudBoardAccountCredentials } from '../src/main/core/kernel-cloud-account-credentials'
 import { readCloudBoardEnrollment, type CloudBoardEnrollmentLoader } from '../src/main/core/kernel-cloud-profile'
 import type { Secrets } from '../src/main/core/secrets'
@@ -247,9 +247,15 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     requestGrant: requestStaging }
   const archiveApproval = { request: vi.fn<NonNullable<NonNullable<ConstructorParameters<typeof KernelExecution>[1]['cloudReservation']>['archiveApproval']>['request']>(),
     open: vi.fn() }
+  const materializationPage = 'https://signin.fixture.invalid/cloud-destination-materialization'
+  const requestMaterializationLink = vi.fn<Parameters<typeof createCloudMaterializationBrowser>[2]>(async (_wallet, body) =>
+    ({ approvalUrl: materializationPage + '#' + body.code, expiresAt }))
+  const openMaterializationUrl = vi.fn()
+  const openMaterializationApproval = createCloudMaterializationBrowser('https://signin.fixture.invalid', 'binding',
+    requestMaterializationLink, openMaterializationUrl)
   const requestMaterializationGrant = vi.fn(async () => ({ token: permit, expiresAt }))
   const requestActivationGrant = vi.fn(async () => ({ token: permit, expiresAt }))
-  const connector = { destination: endpoint, deviceIdentity: { cert: certificate, key: readFileSync(keyFile) }, requestArchiveGrant, archiveApproval, stagingApproval, requestMaterializationGrant, requestActivationGrant, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
+  const connector = { destination: endpoint, deviceIdentity: { cert: certificate, key: readFileSync(keyFile) }, requestArchiveGrant, archiveApproval, stagingApproval, requestMaterializationGrant, openMaterializationApproval, requestActivationGrant, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
     ({ intent, token: permit, expiresAt: new Date(Date.now() + 60_000).toISOString() })) }
   const reserve = vi.spyOn(CloudReservation, 'reserveKernelCloudTransfer')
     .mockRejectedValueOnce(new Error('The Kernel did not confirm transfers.destination.receive.'))
@@ -348,6 +354,9 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     const loadMethod = 'kernelExecution.loadCloudTransferArchive'
     const stageMethod = 'kernelExecution.cloudStagingApproval'
     const submitStage = (selection: string) => desktop!.handlers['kernelExecution.stageCloudTransferArchive']!(project.id, selection)
+    const materializationApprovalMethod = 'kernelExecution.openCloudMaterializationApproval'
+    const approveMaterialization = (selection: string, stagedId: string) =>
+      desktop!.handlers[materializationApprovalMethod]!(project.id, selection, stagedId)
     const submitMaterialization = (selection: string, stagedId: string) => desktop!.handlers['kernelExecution.materializeCloudTransferTask']!(project.id, selection, stagedId)
     const submitActivation = (selection: string, materializedId: string) =>
       desktop!.handlers['kernelExecution.activateCloudTransferTask']!(project.id, selection, materializedId)
@@ -377,6 +386,7 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
       expect(() => mcp.handlers[stageMethod]!(project.id, eligible.revision, 'open')).toThrow()
       expect(() => mcp.handlers['kernelExecution.openCloudArchiveApproval']!(project.id, eligible.revision)).toThrow()
       expect(() => mcp.handlers['kernelExecution.stageCloudTransferArchive']!(project.id, eligible.revision)).toThrow()
+      expect(() => mcp.handlers[materializationApprovalMethod]!(project.id, eligible.revision, staged.receiptId)).toThrow()
       expect(() => mcp.handlers['kernelExecution.materializeCloudTransferTask']!(project.id, eligible.revision, staged.receiptId)).toThrow()
       expect(() => mcp.handlers['kernelExecution.activateCloudTransferTask']!(project.id, eligible.revision, materialized.receiptId)).toThrow()
       expect(() => mcp.handlers['kernelExecution.previewCloudTransfer']!(project.id)).toThrow()
@@ -518,9 +528,42 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     await ctx.fiber.dispose()
     ctx = await boot(dir)
     await load()
-    expect(display()).toMatchObject({ staging: staged, materializationAvailable: true })
+    expect(display()).toMatchObject({ staging: staged, materializationAvailable: true, materializationApprovalAvailable: true })
     expect(display().archiveLoaded).toBeUndefined()
     const materializationFile = join(dir, 'kernel-cloud-reservations', preview.key + '.materialize.json')
+    await expect(approveMaterialization('stale', staged.receiptId)).rejects.toThrow('Refresh the archived task')
+    await expect(approveMaterialization(eligible.revision, 'another_staged_receipt')).rejects.toThrow('exact staged task')
+    expect(requestMaterializationLink).not.toHaveBeenCalled()
+    requestMaterializationLink.mockRejectedValueOnce(new Error('Browser link response lost'))
+    await expect(approveMaterialization(eligible.revision, staged.receiptId)).rejects.toThrow('response lost')
+    const exactLink = requestMaterializationLink.mock.lastCall![1]
+    requestMaterializationLink.mockResolvedValueOnce({ approvalUrl: 'https://wrong.fixture.invalid#' + exactLink.code, expiresAt })
+    await expect(approveMaterialization(eligible.revision, staged.receiptId)).rejects.toThrow('approval link is unavailable')
+    expect(requestMaterializationLink.mock.lastCall![1].code).toBe(exactLink.code)
+    requestMaterializationLink.mockImplementationOnce(async (_wallet, { code }) => {
+      writeJson(stageFile, { ...savedStage, receiptId: 'other_staged_receipt' })
+      return { approvalUrl: materializationPage + '#' + code, expiresAt }
+    })
+    await expect(approveMaterialization(eligible.revision, staged.receiptId)).rejects.toThrow('exact staged task')
+    writeJson(stageFile, savedStage)
+    requestMaterializationLink.mockImplementationOnce(async (_wallet, { code }) => {
+      ctx.emit('account/changed', undefined)
+      return { approvalUrl: materializationPage + '#' + code, expiresAt }
+    })
+    await expect(approveMaterialization(eligible.revision, staged.receiptId)).rejects.toThrow(/aborted/i)
+    expect(openMaterializationUrl).not.toHaveBeenCalled()
+    await expect(approveMaterialization(eligible.revision, staged.receiptId)).resolves.toBeUndefined()
+    const freshCode = requestMaterializationLink.mock.lastCall![1].code
+    expect(freshCode).not.toBe(exactLink.code)
+    expect(requestMaterializationLink.mock.lastCall).toEqual([account.wallet, { bindingId: 'binding', intentKey: preview.key,
+      destinationReceiptId: archive.destinationReceiptId, taskId, taskRevision, stagedReceiptId: staged.receiptId, code: freshCode },
+    expect.any(AbortSignal)])
+    expect(exactLink.code).toMatch(/^mtb_[A-Za-z0-9_-]{43}$/)
+    expect(openMaterializationUrl).toHaveBeenCalledExactlyOnceWith(materializationPage + '#' + freshCode)
+    expect(readFileSync(stageFile, 'utf8')).not.toContain(freshCode)
+    expect(materializeSend).not.toHaveBeenCalled()
+    expect(requestMaterializationGrant).not.toHaveBeenCalled()
+    expect(existsSync(materializationFile)).toBe(false)
     const { proofs: _proofs, proofsDigest: _digest, ...legacyStage } = savedStage
     writeJson(stageFile, legacyStage)
     expect(display()).toMatchObject({ staging: staged, materializationNeedsArchive: true })
@@ -551,6 +594,8 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     } }), expect.any(AbortSignal))
     expect(materializeSend).toHaveBeenCalledTimes(2)
     expect(display()).toMatchObject({ reservation: recovered, staging: staged, materialization: materialized })
+    expect(display().materializationApprovalAvailable).toBeUndefined()
+    await expect(approveMaterialization(eligible.revision, staged.receiptId)).rejects.toThrow('preview')
     expect(JSON.stringify(display())).not.toContain(signature)
     expect(readFileSync(materializationFile, 'utf8')).not.toContain(permit)
     await expect(retry()).resolves.toEqual(materialized)

@@ -218,6 +218,7 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
   const [busy, setBusy] = useState(false)
   const [reserving, setReserving] = useState<string>()
   const [archiveApprovalOpened, setArchiveApprovalOpened] = useState(false)
+  const [materializationApprovalOpened, setMaterializationApprovalOpened] = useState<{ revision: string; stagedReceiptId: string }>()
   const [cancelling, setCancelling] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
@@ -228,6 +229,7 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
     setError('')
     setNotice('')
     setArchiveApprovalOpened(false)
+    setMaterializationApprovalOpened(undefined)
     setPreview(undefined)
     try { setPreview(await kernel.previewCloudTransfer(projectId)) }
     catch (error) { setError(error instanceof Error ? error.message : String(error)) }
@@ -326,9 +328,21 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
     } finally { setBusy(false) }
   }
 
+  async function openMaterializationApproval(revision: string, stagedReceiptId: string): Promise<void> {
+    setBusy(true)
+    setError('')
+    setMaterializationApprovalOpened(undefined)
+    try {
+      await kernel.openCloudMaterializationApproval(projectId, revision, stagedReceiptId)
+      setMaterializationApprovalOpened({ revision, stagedReceiptId })
+    } catch (error) { setError(error instanceof Error ? error.message : String(error)) }
+    finally { setBusy(false) }
+  }
+
   async function submitDestination(revision: string, submit: () => Promise<unknown>): Promise<void> {
     setBusy(true)
     setError('')
+    setMaterializationApprovalOpened(undefined)
     try { await submit() }
     catch (error) { setError(error instanceof Error ? error.message : String(error)) }
     finally {
@@ -378,6 +392,13 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
             {staging?.state === 'staged'
               ? <>
                 <p role="status">Archive staged at the destination. Receipt <code>{staging.receiptId}</code></p>
+                {preview.materializationApprovalAvailable && <button type="button" className="ghost" disabled={busy}
+                  onClick={() => void openMaterializationApproval(taskSelection.revision, staging.receiptId)}>
+                  Approve materialization in browser
+                </button>}
+                {preview.materializationApprovalAvailable && materializationApprovalOpened?.revision === taskSelection.revision &&
+                  materializationApprovalOpened.stagedReceiptId === staging.receiptId &&
+                  <p role="status">Finish signing in the browser, then materialize the staged task.</p>}
                 {preview.materializationAvailable && <>
                   {materialization?.state === 'materialized'
                     ? <>

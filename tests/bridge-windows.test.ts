@@ -582,6 +582,7 @@ it('limits Kernel execution commands to registered desktop main frames', async (
     reserveCloudTransfer: ['project', 'revision'], selectCloudTransferTask: ['project', 'selection'],
     openCloudArchiveApproval: ['project', 'selection'], loadCloudTransferArchive: ['project', 'selection'],
     cloudStagingApproval: ['project', 'selection', 'open'], stageCloudTransferArchive: ['project', 'selection'],
+    openCloudMaterializationApproval: ['project', 'selection', 'stage-receipt'],
     materializeCloudTransferTask: ['project', 'selection', 'stage-receipt'],
     activateCloudTransferTask: ['project', 'selection', 'materialized-receipt'],
   }
