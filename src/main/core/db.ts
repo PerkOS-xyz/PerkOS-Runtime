@@ -300,6 +300,22 @@ export const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 15,
+    sql: `
+      ALTER TABLE local_build_stops RENAME TO local_build_stops_v14;
+      CREATE TABLE local_build_stops (
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        caller TEXT NOT NULL,
+        revision_hash TEXT NOT NULL,
+        PRIMARY KEY (project_id, task_id, revision_hash)
+      );
+      INSERT INTO local_build_stops (project_id, task_id, caller, revision_hash)
+        SELECT project_id, task_id, caller, revision_hash FROM local_build_stops_v14;
+      DROP TABLE local_build_stops_v14;
+    `,
+  },
 ]
 
 const subjects = new Set([

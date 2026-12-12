@@ -1,4 +1,4 @@
-import { BUILD_STOP_CHANGED, STOP_EXACT_BUILD } from '../shared/build-stop'
+import { BUILD_STOP_CHANGED, BUILD_STOP_RECEIPT_UNAVAILABLE, EXACT_BUILD_STOP_RECEIPT, readBuildStopRevision, STOP_EXACT_BUILD, type BuildStopLookup } from '../shared/build-stop'
 import { DISCARD_TASK_NOTE, EXACT_TASK_NOTE, PENDING_TASK_NOTE, SEND_TASK_NOTE_DRAFT, taskNoteRevision, type PendingTaskNote, type TaskNoteReceipt } from '../shared/task-note'
 import { forgetReviewAgain, readPendingReviewAgain, requirePendingReviewAgain, REVIEW_AGAIN_PENDING, reviewAgainScope, saveReviewAgain } from './core/pending-review-again'
 import { discardTaskNote, keepTaskNote, pendingTaskNote, taskNoteSlot } from './core/pending-task-note'
@@ -2372,6 +2372,45 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         }
         throw error
       })
+    },
+    [EXACT_BUILD_STOP_RECEIPT]: async (id, value): Promise<BuildStopLookup> => {
+      if (!windowCaller && !desktopPeer) throw new Error(NOT_FROM_A_DEVICE)
+      const taskId = text(id, 'task')
+      const target = readBuildStopRevision(value)
+      if (!target || target.taskId !== taskId) throw new Error(BUILD_STOP_RECEIPT_UNAVAILABLE)
+      const current = (): Task => {
+        const task = ctx.projects.task(taskId)
+        if (!task || task.projectId !== target.projectId || task.ownerNode !== target.ownerNode
+          || (task.ownerCounter ?? 0) !== target.ownerCounter || !visibleToCaller(task.projectId)
+          || (windowCaller && ctx.projects.project(task.projectId)?.orgId !== ctx.orgs.active())) {
+          throw new Error(BUILD_STOP_RECEIPT_UNAVAILABLE)
+        }
+        return task
+      }
+      const task = current()
+      const args = [taskId, target.revision]
+      if (!ctx.projects.owns(task)) {
+        if (!windowCaller) throw new Error(BUILD_STOP_RECEIPT_UNAVAILABLE)
+        try {
+          const receipt = await ctx.nodes.call(target.ownerNode, EXACT_BUILD_STOP_RECEIPT, args, through(), { projectId: task.projectId }) as BuildStopLookup
+          current()
+          if (receipt?.status === 'requested' && receipt.runId === target.runId) return { status: 'requested', runId: receipt.runId }
+          if (receipt?.status === 'not-recorded') return { status: 'not-recorded' }
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== `Unknown call ${EXACT_BUILD_STOP_RECEIPT}.`) throw error
+          throw new Error('Update Runtime on the computer running this build, then check the saved stop again.')
+        }
+        throw new Error(BUILD_STOP_RECEIPT_UNAVAILABLE)
+      }
+      if (host.peer !== undefined) {
+        const grant = linkGrants.get(ctx.root)?.(host.peer)
+        if (grant === undefined || !linkCall(ctx, grant, EXACT_BUILD_STOP_RECEIPT, args).allowed) throw new Error(NOT_FROM_A_DEVICE)
+      }
+      const hash = createHash('sha256').update(target.revision).digest('hex')
+      const row = ctx.db.database.prepare(`
+        SELECT 1 FROM local_build_stops WHERE project_id=? AND task_id=? AND revision_hash=? AND caller=?
+      `).get(task.projectId, taskId, hash, desktopCaller())
+      return row ? { status: 'requested', runId: target.runId } : { status: 'not-recorded' }
     },
     // The person asks for another review of a task stuck in Review; its owner starts it.
     'tasks.reviewAgain': id => onOwner(id, 'tasks.reviewAgain', [], async taskId => {

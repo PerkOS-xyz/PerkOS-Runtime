@@ -3805,8 +3805,9 @@ export class Work extends Service {
     const receipt = { status: 'requested', runId } as const
     const hash = createHash('sha256').update(revision).digest('hex')
     const db = this.ctx.db.database
-    const saved = db.prepare('SELECT caller, revision_hash FROM local_build_stops WHERE project_id=? AND task_id=?').get(task.projectId, task.id)
-    if (saved?.revision_hash === hash) {
+    const saved = db.prepare('SELECT caller FROM local_build_stops WHERE project_id=? AND task_id=? AND revision_hash=?')
+      .get(task.projectId, task.id, hash)
+    if (saved !== undefined) {
       if (saved.caller !== caller) throw new Error(BUILD_STOP_CHANGED)
       return receipt
     }
@@ -3817,7 +3818,6 @@ export class Work extends Service {
     this.ctx.oplog.transaction(() => {
       db.prepare(`
         INSERT INTO local_build_stops (project_id, task_id, caller, revision_hash) VALUES (?, ?, ?, ?)
-        ON CONFLICT (project_id, task_id) DO UPDATE SET caller=excluded.caller, revision_hash=excluded.revision_hash
       `).run(task.projectId, task.id, caller, hash)
       // A crash before the abort leaves an interrupted run, not a reconnect retry.
       this.ctx.projects.record(task.id, { reviewNotice: PERSON_STOPPED, journalDecision: 'stopped', connectionRetry: null }, by)
