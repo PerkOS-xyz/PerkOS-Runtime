@@ -46,10 +46,10 @@ vi.mock('electron', () => ({
 }))
 
 function makeWindow() {
-  const state = { visible: true, minimized: false }
+  const state = { visible: true, minimized: false, focused: false }
   const sender = Object.assign(new EventEmitter(), { send: vi.fn(), mainFrame: {}, isDestroyed: () => false })
   const window = Object.assign(new EventEmitter(), { webContents: sender, isDestroyed: () => false,
-    isFocused: () => false, isVisible: () => state.visible, isMinimized: () => state.minimized })
+    isFocused: () => state.focused, isVisible: () => state.visible, isMinimized: () => state.minimized })
   return { window: window as unknown as BrowserWindow, event: { sender, senderFrame: sender.mainFrame }, state }
 }
 
@@ -104,6 +104,25 @@ it('reads and publishes visibility for the owning desktop window', async () => {
   second.state.visible = false
   second.window.emit('hide')
   expect(second.event.sender.send).toHaveBeenLastCalledWith('perkos:window-visible', false)
+})
+
+it('checks Cloud Review access only from the focused registered top frame', async () => {
+  const { ctx, first, second } = setup(true)
+  const check = vi.fn(async () => 'allowed')
+  ctx.provide('kernelExecution')
+  ctx.set('kernelExecution', { checkCloudReviewPlan: check } as unknown as KernelExecution)
+  const read = handlers.get('perkos:kernelExecution.checkCloudReviewPlan')!
+  const choice = { generation: 2, revision: 1 }
+  await expect(read({ ...first.event, senderFrame: {} }, 'project', 'task', choice)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(read(makeWindow().event, 'project', 'task', choice)).rejects.toThrow(NOT_FROM_A_DEVICE)
+  await expect(read(first.event, 'project', 'task', choice)).resolves.toBe('unavailable')
+  second.state.focused = true
+  second.state.minimized = true
+  await expect(read(second.event, 'project', 'task', choice)).resolves.toBe('unavailable')
+  expect(check).not.toHaveBeenCalled()
+  second.state.minimized = false
+  await expect(read(second.event, 'project', 'task', choice)).resolves.toBe('allowed')
+  expect(check).toHaveBeenCalledExactlyOnceWith('project', 'task', choice)
 })
 
 it('shares one load stream across registered IPC callers and only sends to their visible windows', async () => {

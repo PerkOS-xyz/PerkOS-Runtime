@@ -9,6 +9,7 @@ import type { KernelCloudStagingApproval, KernelAdmissionView, KernelCloudBoardV
 import { kernelRunCanRetry } from '../../shared/kernel-execution'
 import { neverStarted } from '../../shared/routing'
 import { waitingForTask } from '../../shared/tasks'
+import type { KernelCloudReviewAccess } from '../../shared/kernel-execution'
 import { projectScope } from './board'
 import { field } from './json'
 import { kernelPayloadDigest, readKernelCloudArchive, reserveKernelCloudTransfer, type ArchivedTaskExportGrant } from './kernel-cloud-reservation'
@@ -16,7 +17,7 @@ import type { CloudArchiveExportRequest, createCloudStagingGrantClient } from '.
 import type { createCloudStagingBrowser } from './kernel-cloud-staging'
 import { cloudExecutionTargetDigest, type CloudBoardAccountCredentials } from './kernel-cloud-account-credentials'
 import type { CloudBoardEnrollment, CloudBoardEnrollmentLoader } from './kernel-cloud-profile'
-import { verifiedCloudReviewPlan, type CloudReviewArtifactRequest } from './kernel-cloud-review-artifact'
+import { verifiedCloudReviewAccess, verifiedCloudReviewPlan, type CloudReviewArtifactRequest } from './kernel-cloud-review-artifact'
 import { readCloudTransferTask } from './kernel-cloud-transfer-selection'
 import { readJson, writeJson } from './store'
 
@@ -260,6 +261,8 @@ export class KernelExecution extends Service {
   private cloudReviewGeneration = 1
   private cloudReviewAccessed = false
   private cloudReviewHistory?: { anchor: string; session: string }
+  private cloudReviewRead = 0
+  private cloudReviewDisplay?: { request: CloudReviewArtifactRequest; digest: string; runId: string; attemptId: string; reviewId: string }
   private stopped = false
 
   constructor(ctx: Context, { dataDir, cloudReservation, cloudBoard, loadCloudBoard, cloudCredentials }: {
@@ -458,6 +461,8 @@ export class KernelExecution extends Service {
     this.cloudReviewAbort = new AbortController()
     this.cloudReviewGeneration++
     this.cloudReviewHistory = undefined
+    this.cloudReviewDisplay = undefined
+    this.cloudReviewRead++
     this.ctx.emit('kernel-execution/view-changed', this.cloudBoard.runtimeProjectId, true)
   }
 
@@ -495,10 +500,12 @@ export class KernelExecution extends Service {
     const chosen = selection ? sameStep.find(ref => ref.reviewRevision === selection.revision) : anchor
     if (!chosen) return
     this.cloudReviewAccessed = true
+    this.cloudReviewDisplay = undefined
+    const read = ++this.cloudReviewRead
     const signal = this.cloudReviewAbort.signal
     const stillCurrent = () => {
       const live = this.cloudPlanContext(projectId, taskId)
-      return !signal.aborted && live?.session === session && live.receiptId === receiptId &&
+      return read === this.cloudReviewRead && !signal.aborted && live?.session === session && live.receiptId === receiptId &&
         live.runId === runId && live.attemptId === attemptId && live.anchor.approvalId === anchor.approvalId
     }
     if (!await credentials.available(profile) || !stillCurrent()) return
@@ -510,10 +517,39 @@ export class KernelExecution extends Service {
     const reply = await account.cloudReviewArtifact(profile.accountId, request, signal)
     if (!stillCurrent() || !await credentials.available(profile) || !stillCurrent()) return
     const text = verifiedCloudReviewPlan(reply, request, { runId, attemptId })
-    if (text === undefined) { this.invalidateCloudReview(); return }
+    const reviewId = field(reply, 'reviewId')
+    const digest = field(reply, 'digest')
+    if (text === undefined || !id(reviewId) || typeof digest !== 'string') { this.invalidateCloudReview(); return }
+    this.cloudReviewDisplay = { request, digest, runId, attemptId, reviewId }
     this.cloudReviewHistory = { anchor: anchor.approvalId, session }
     const previousRevision = Math.max(0, ...sameStep.filter(ref => ref.reviewRevision < chosen.reviewRevision).map(ref => ref.reviewRevision))
     return { text, generation, revision: chosen.reviewRevision, ...(previousRevision > 0 && { previousRevision }) }
+  }
+
+  async checkCloudReviewPlan(projectId: string, taskId: string, selection: KernelCloudReviewSelection): Promise<KernelCloudReviewAccess> {
+    const opened = this.cloudReviewDisplay
+    const account = this.ctx.get('account')
+    const credentials = this.cloudCredentials
+    const expected = this.cloudPlanContext(projectId, taskId)
+    if (!opened || !account || !credentials || !expected || selection.generation !== this.cloudReviewGeneration ||
+      selection.revision !== opened.request.reviewRevision || opened.request.receiptId !== expected.receiptId ||
+      opened.runId !== expected.runId || opened.attemptId !== expected.attemptId ||
+      this.cloudReviewHistory?.anchor !== expected.anchor.approvalId) return 'unavailable'
+    const { profile, session, receiptId, runId, attemptId, anchor } = expected
+    const signal = this.cloudReviewAbort.signal
+    const current = () => {
+      const live = this.cloudPlanContext(projectId, taskId)
+      return !signal.aborted && this.cloudReviewDisplay === opened && live?.session === session && live.receiptId === receiptId &&
+        live.runId === runId && live.attemptId === attemptId && live.anchor.approvalId === anchor.approvalId
+    }
+    if (!await credentials.available(profile) || !current()) return 'unavailable'
+    const request: CloudReviewArtifactRequest = { ...opened.request, requestId: randomUUID(), accessOnly: true, expectedDigest: opened.digest }
+    const reply = await account.cloudReviewArtifact(profile.accountId, request, signal)
+    if (!current() || !await credentials.available(profile) || !current()) return 'unavailable'
+    if (verifiedCloudReviewAccess(reply, request, opened)) return 'allowed'
+    this.cloudReviewDisplay = undefined
+    const kind = field(reply, 'kind')
+    return kind === 'ReviewArtifactAccessUnsupported' || kind === 'ExecutionReviewArtifact' ? 'needs-update' : 'unavailable'
   }
 
   async startCloudBoard(projectId: string, taskId: string, revision: string): Promise<KernelCloudBoardView> {

@@ -11,7 +11,7 @@ import { reviewDeliveryRevision } from '../src/shared/review'
 import { criterionEvidenceRevision } from '../src/shared/review-feedback'
 
 let root
-afterEach(() => { act(() => root?.unmount()); vi.unstubAllGlobals() })
+afterEach(() => { act(() => root?.unmount()); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals() })
 
 it.each(['In progress', 'Done'])('saves a new task with a %s wait and starts only when Done', async status => {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
@@ -85,13 +85,15 @@ it('opens the exact Cloud plan in the task dialog and drops stale bytes when its
   const task = { id: 'cloud', code: 'TASK-52', name: 'Cloud card', projectId: 'project', status: 'Backlog', cloudRunIntent: 'intent' }
   const listeners = new Set()
   const first = '<img src="evil.invalid" onerror="alert(1)">'
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+  const check = vi.fn(async () => 'allowed')
   const late = Promise.withResolvers()
   const read = vi.fn().mockResolvedValueOnce({ generation: 5, revision: 7, previousRevision: 1, text: first })
     .mockResolvedValueOnce({ generation: 5, revision: 1, text: 'Earlier plan' }).mockReturnValueOnce(late.promise)
   window.perkos = {
     tasks: {}, onEvent(listener) { listeners.add(listener); return () => listeners.delete(listener) },
     kernelExecution: { cloudBoard: async () => ({ state: 'committed', run: { runId: 'run', attemptId: 'attempt', state: 'waiting' } }),
-      openCloudReviewPlan: read },
+      openCloudReviewPlan: read, checkCloudReviewPlan: check },
   }
   const node = document.createElement('div')
   root = createRoot(node)
@@ -122,6 +124,89 @@ it('opens the exact Cloud plan in the task dialog and drops stale bytes when its
   expect(node.textContent).toContain('Current private plan')
   await show({ ...task, id: 'another-task' })
   expect(node.textContent).not.toContain('Current private plan')
+})
+
+it('revalidates an open plan only while focused and hides it before resuming a saved view', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.useFakeTimers()
+  const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+  const selected = { generation: 1, revision: 2 }
+  const pending = Promise.withResolvers()
+  const check = vi.fn().mockResolvedValueOnce('allowed').mockReturnValueOnce(pending.promise)
+    .mockResolvedValueOnce('unavailable').mockResolvedValueOnce('needs-update')
+  const { node } = await mount({
+    id: 'cloud', code: 'TASK-53', name: 'Cloud plan', projectId: 'project', status: 'Backlog', cloudRunIntent: 'intent',
+  })
+  window.perkos.kernelExecution = {
+    cloudBoard: async () => ({ state: 'committed', run: { runId: 'run', attemptId: 'attempt', state: 'waiting' } }),
+    openCloudReviewPlan: async () => ({ ...selected, text: 'Private exact plan' }), checkCloudReviewPlan: check,
+  }
+  const card = { id: 'cloud', code: 'TASK-53', name: 'Cloud plan', projectId: 'project', status: 'Backlog', cloudRunIntent: 'intent' }
+  await act(async () => root.render(<TaskDialog key="cloud" task={card} tasks={[card]} projectId="project" crews={[]} onClose={() => {}} />))
+  const click = () => act(async () => [...node.querySelectorAll('button')].find(each => each.textContent === 'Open latest plan').click())
+  const display = () => node.querySelector('[aria-label="Cloud Review plan"] pre')?.textContent
+  await click()
+  expect(display()).toBe('Private exact plan')
+  await act(async () => vi.advanceTimersByTimeAsync(5_000))
+  expect(check).toHaveBeenCalledTimes(2)
+  focus.mockReturnValue(false)
+  await act(async () => window.dispatchEvent(new Event('blur')))
+  expect(display()).toBeUndefined()
+  await act(async () => vi.advanceTimersByTimeAsync(15_000))
+  expect(check).toHaveBeenCalledTimes(2)
+  focus.mockReturnValue(true)
+  await act(async () => window.dispatchEvent(new Event('focus')))
+  expect(display()).toBeUndefined()
+  await act(async () => pending.resolve('allowed'))
+  expect(check).toHaveBeenCalledTimes(3)
+  expect(check).toHaveBeenLastCalledWith('project', 'cloud', selected)
+  expect(display()).toBeUndefined()
+  expect(node.textContent).toContain('The Cloud Review plan is unavailable.')
+  await click()
+  expect(display()).toBeUndefined()
+  expect(node.textContent).toContain('Update the Cloud Review service to verify access.')
+})
+
+
+it('removes a previously verified Review plan when periodic authority verification never returns', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  vi.useFakeTimers()
+  vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+  const selected = { generation: 1, revision: 2, text: 'Private exact plan' }
+  const newer = { generation: 2, revision: 3, text: 'Verified replacement' }
+  const read = vi.fn().mockResolvedValueOnce(selected).mockResolvedValueOnce(newer)
+  const pending = Promise.withResolvers()
+  const check = vi.fn().mockResolvedValueOnce('allowed').mockReturnValueOnce(pending.promise).mockResolvedValueOnce('allowed')
+  const { node } = await mount({
+    id: 'cloud', code: 'TASK-53', name: 'Cloud plan', projectId: 'project', status: 'Backlog', cloudRunIntent: 'intent',
+  })
+  window.perkos.kernelExecution = {
+    cloudBoard: async () => ({ state: 'committed', run: { runId: 'run', attemptId: 'attempt', state: 'waiting' } }),
+    openCloudReviewPlan: read, checkCloudReviewPlan: check,
+  }
+  const card = { id: 'cloud', code: 'TASK-53', name: 'Cloud plan', projectId: 'project', status: 'Backlog', cloudRunIntent: 'intent' }
+  await act(async () => root.render(<TaskDialog key="cloud" task={card} tasks={[card]} projectId="project" crews={[]} onClose={() => {}} />))
+  const click = () => act(async () => [...node.querySelectorAll('button')].find(each => each.textContent === 'Open latest plan').click())
+  const display = () => node.querySelector('[aria-label="Cloud Review plan"] pre')?.textContent
+  await click()
+  expect(display()).toBe('Private exact plan')
+  await act(async () => vi.advanceTimersByTimeAsync(5_000))
+  expect(check).toHaveBeenCalledTimes(2)
+  await act(async () => vi.advanceTimersByTimeAsync(4_999))
+  expect(display()).toBe(selected.text)
+  await act(async () => vi.advanceTimersByTimeAsync(1))
+  expect(display()).toBeUndefined()
+  expect(node.textContent).toContain('The Cloud Review plan is unavailable.')
+  await click()
+  await act(async () => vi.advanceTimersByTimeAsync(30_000))
+  expect(check).toHaveBeenCalledTimes(2)
+  expect(display()).toBeUndefined()
+  await act(async () => pending.resolve('allowed'))
+  expect(display()).toBeUndefined()
+  await act(async () => vi.advanceTimersByTimeAsync(5_000))
+  expect(check).toHaveBeenCalledTimes(3)
+  expect(check).toHaveBeenLastCalledWith('project', 'cloud', { generation: newer.generation, revision: newer.revision })
+  expect(display()).toBe(newer.text)
 })
 
 async function mount(task, tasks = board, crews = [], taskApi = {}) {

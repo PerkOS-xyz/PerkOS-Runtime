@@ -360,7 +360,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'tasks.deskHandoffs', 'tasks.offerDeskHandoff', 'tasks.decideDeskHandoff', 'tasks.createDeskHandoffFollowUp', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck', 'tasks.linkedDeskOfferFile', 'tasks.linkedDeskOfferDiff', 'tasks.linkedDeskOfferCapture',
     'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile', 'tasks.knowledgeEvidence', 'chats.knowledgeEvidence', 'desks.activationSummary', 'desks.updateFromFile',
     'projects.previewDeskExport', 'projects.saveDeskExport',
-    'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan',
+    'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan', 'kernelExecution.checkCloudReviewPlan',
     'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow', 'tasks.linkReviewCriterionEvidence', 'tasks.commentOnReview', REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK,
     'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer', 'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.selectCloudTransferTask', 'kernelExecution.openCloudArchiveApproval', 'kernelExecution.loadCloudTransferArchive', 'kernelExecution.cloudStagingApproval', 'kernelExecution.provisionCloudReservationKey', 'windows.visible'])
   protectedWindowCalls.add(REVIEW_CRITERION_DIFF)
@@ -375,6 +375,10 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
         || (args[1] === FOLDER_DELIVERY_FILE && Array.isArray(args[2]) && field(args[2][2], 'deskHandoff') !== undefined))
       if (forwardsReview || name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || protectedWindowCalls.has(name)) {
         if (!ownsSender()) throw new Error(NOT_FROM_A_DEVICE)
+      }
+      if (name === 'kernelExecution.checkCloudReviewPlan') {
+        const caller = windows?.of(event.sender) ?? window
+        if (!nativeWindowVisible(caller) || !caller.isFocused()) return 'unavailable'
       }
       const values = name === 'tasks.start' ? [args[0], ownsSender() ? REGISTERED_WINDOW_START : undefined] : args
       if (windows === undefined) return handler(...values)

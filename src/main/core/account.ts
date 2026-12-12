@@ -316,13 +316,14 @@ function cloudBrowserFields(value: unknown, fields: readonly string[]): boolean 
 }
 
 function sendCloudBrowserRequest(url: URL, headers: Record<string, string>, body: string, signal: AbortSignal,
-  maxReplyBytes = maxCloudBrowserBytes): Promise<unknown> {
+  maxReplyBytes = maxCloudBrowserBytes, onStatus?: (status?: number) => void): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const outgoing = httpsRequest(url, {
       agent: false, rejectUnauthorized: true, minVersion: 'TLSv1.3', method: 'POST', signal,
       headers: { ...headers, 'content-type': 'application/json', accept: 'application/json', 'content-length': Buffer.byteLength(body) },
     }, response => {
       void (async () => {
+        onStatus?.(response.statusCode)
         if (response.statusCode !== 200 || Number(response.headers['content-length']) > maxReplyBytes ||
           !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(response.headers['content-type'] ?? '')) {
           response.destroy()
@@ -1128,13 +1129,19 @@ export class Account extends Service {
     const url = new URL('/kernel-reviews/v1alpha1/runtime/artifact', PERKOS_API)
     const sameAccount = () => this.current === mine && this.device()?.deviceId === deviceId
     const denied = new Error('The Cloud Review plan is unavailable.')
+    let status: number | undefined
     try {
       const headers = await this.cloudRequestProof(url, accountId, sameAccount, denied, signal)
       signal.throwIfAborted()
       if (!sameAccount()) return
-      const reply = await sendCloudBrowserRequest(url, headers, JSON.stringify(body), signal, 2 * 1024 * 1024)
+      const reply = await sendCloudBrowserRequest(url, headers, JSON.stringify(body), signal, body.accessOnly ? 4_096 : 2 * 1024 * 1024,
+        code => { status = code })
       if (!signal.aborted && sameAccount()) return reply
-    } catch { /* Remote failures cannot expose account credentials or artifact data. */ }
+    } catch {
+      if (body.accessOnly && !signal.aborted && sameAccount() && (status === 200 || status === 400 || status === 501)) {
+        return { kind: 'ReviewArtifactAccessUnsupported' }
+      }
+    }
   }
 
   /** Request a link using the live device proof for the separate staging decision. */
