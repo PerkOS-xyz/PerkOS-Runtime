@@ -54,6 +54,7 @@ function advanceBoard(board: BoardSnapshot, event: BoardEvent): BoardSnapshot | 
 /** One store per window. Revisions are independent for each computer's copy of a project. */
 export class BoardStore {
   private readonly snapshots = new KeyedStore<BoardSnapshot>()
+  private readonly currentLocalTasks = new KeyedStore<Task[]>()
   private readonly taskIndexes = new WeakMap<Task[], Map<string, Task>>()
   private readonly taskListeners = new Map<string, Map<string, Set<() => void>>>()
   private readonly sources = new Map<string | undefined, BoardSource>()
@@ -63,6 +64,15 @@ export class BoardStore {
 
   get(projectId: string, nodeId?: string): BoardSnapshot | undefined {
     return this.snapshots.get(boardKey(projectId, nodeId))
+  }
+
+  /** Home can fall back to its summary while the local stream has a gap. */
+  getCurrentLocalTasks(projectId: string): Task[] | undefined {
+    return this.currentLocalTasks.get(projectId)
+  }
+
+  subscribeCurrentLocalTasks(projectId: string, listener: () => void): () => void {
+    return this.currentLocalTasks.subscribe(projectId, listener)
   }
 
   subscribe(projectId: string, listener: () => void, nodeId?: string): () => void {
@@ -152,6 +162,7 @@ export class BoardStore {
       }
     }
     entry.pending.push(update)
+    if (nodeId === undefined) this.currentLocalTasks.set(update.projectId, undefined)
     if (source.online) void this.load(source, entry, update.projectId, nodeId)
   }
 
@@ -192,6 +203,7 @@ export class BoardStore {
     const before = this.snapshots.get(key)
     if (before === undefined) return
     this.snapshots.set(key, undefined)
+    if (nodeId === undefined) this.currentLocalTasks.set(projectId, undefined)
     this.notifyTasks(key, before.tasks, undefined)
     for (const listener of this.listeners) listener(projectId, nodeId)
   }
@@ -226,7 +238,7 @@ export class BoardStore {
         applied++
       }
       entry.pending = entry.pending.slice(applied)
-      this.publish(board, nodeId)
+      this.publish(board, nodeId, entry.pending.length === 0)
     } finally {
       entry.loading = undefined
       const newest = entry.pending.at(-1)
@@ -237,15 +249,14 @@ export class BoardStore {
     }
   }
 
-  private publish(board: BoardSnapshot, nodeId?: string): void {
+  private publish(board: BoardSnapshot, nodeId?: string, current = true): void {
     const key = boardKey(board.projectId, nodeId)
-    const before = this.snapshots.get(key)
-    if (before === board) return
-    const tasks = before?.tasks
-    if (tasks?.length === board.tasks.length && tasks.every((task, index) => task === board.tasks[index])) {
+    const tasks = this.snapshots.get(key)?.tasks
+    if (tasks !== board.tasks && tasks?.length === board.tasks.length && tasks.every((task, index) => task === board.tasks[index])) {
       board = { ...board, tasks }
     }
     this.snapshots.set(key, board)
+    if (nodeId === undefined) this.currentLocalTasks.set(board.projectId, current ? board.tasks : undefined)
     if (tasks === board.tasks) return
     this.notifyTasks(key, tasks, board.tasks)
     for (const listener of this.listeners) listener(board.projectId, nodeId)

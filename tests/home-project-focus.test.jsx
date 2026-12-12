@@ -45,12 +45,12 @@ it('updates Home from the local board on approval without another snapshot read'
   const read = vi.fn(async () => ({ ...frame, tasks: [task] }))
   const boards = new BoardStore(read)
   const summary = [{ ...project, total: 1, done: 0, doneToday: 0, review: 1, working: 0,
-    home: { repository: true, pullRequests: 1, problems: { failed: 0, sentBack: 0, mergeBlocked: 0 } } }]
+    home: { repository: true, pullRequests: 1, merges: 0, mergedToday: 0, problems: { failed: 0, sentBack: 0, mergeBlocked: 0 } } }]
   const empty = []
   const renderProgress = vi.fn()
   const open = vi.fn()
-  function LiveProgress() {
-    const projects = useHomeProjects(boards, summary, empty, empty, 'local')
+  function LiveProgress({ base = summary, work = empty }) {
+    const projects = useHomeProjects(boards, base, work, empty, 'local')
     renderProgress(projects)
     return <HomeDataPanel projects={projects} waiting={[]} now={now} onOpenItem={open} onOpenProject={open} />
   }
@@ -73,18 +73,41 @@ it('updates Home from the local board on approval without another snapshot read'
   expect(headlineCount('In review')).toBe('1')
   expect(renderProgress).toHaveBeenCalledTimes(1)
 
-  act(() => boards.handle(delta(2, { status: 'Done', statusAt: now })))
+  act(() => boards.handle(delta(2, {
+    status: 'Done', statusAt: now, mergeRequest: { state: 'merged', mergedAt: now, pr: task.pr },
+  })))
   expect(headlineCount('In review')).toBe('0')
+  expect(headlineCount('Merged today')).toBe('1')
   expect(headline('In review').querySelector('small').textContent).toBe('0 pull requests open')
   expect(paragraphs(container.querySelector('[aria-label="Project focus"]'))).toEqual([
     'No work in progress.', '1 task finished today', '1 of 1 finished overall',
   ])
+  act(() => root.render(<LiveProgress work={[{ taskId: task.id }]} />))
+  expect(headlineCount('Building')).toBe('0')
   act(() => boards.handle(delta(3, { status: 'In progress', dispatchState: 'working' })))
   expect(headlineCount('Building')).toBe('1')
-  act(() => boards.handle(delta(4, { status: 'Review', dispatchState: 'finished' })))
+  act(() => boards.handle(delta(4, { status: 'Review' })))
   expect(headlineCount('Building')).toBe('0')
   expect(headlineCount('In review')).toBe('1')
   expect(read.mock.calls).toEqual([['cafe', undefined], ['cafe', 'linked']])
+
+  const fresh = [{ ...summary[0], done: 1, doneToday: 1, review: 0, home: { ...summary[0].home, pullRequests: 0 } }]
+  act(() => root.render(<LiveProgress base={fresh} />))
+  expect(headlineCount('In review')).toBe('1')
+  const lastBoard = boards.get('cafe')
+  read.mockRejectedValueOnce(new Error('Snapshot unavailable'))
+  await act(async () => boards.handle(delta(6, { status: 'Done', statusAt: now })))
+  expect(boards.get('cafe')).toBe(lastBoard)
+  expect(boards.getCurrentLocalTasks('cafe')).toBeUndefined()
+  expect(headlineCount('In review')).toBe('0')
+
+  const recovery = { ...lastBoard, revision: 8 }
+  read.mockResolvedValueOnce(recovery)
+  await act(async () => boards.handle(recovery))
+  expect(boards.get('cafe').revision).toBe(8)
+  expect(boards.getCurrentLocalTasks('cafe')).toBe(lastBoard.tasks)
+  expect(headlineCount('In review')).toBe('1')
+  expect(read.mock.calls).toEqual([['cafe', undefined], ['cafe', 'linked'], ['cafe', undefined], ['cafe', undefined]])
 })
 
 it('shows work and completion summaries and opens only the first building task', () => {

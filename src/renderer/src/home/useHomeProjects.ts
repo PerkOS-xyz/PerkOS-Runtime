@@ -1,5 +1,5 @@
 import { useMemo, useSyncExternalStore } from 'react'
-import { homeBuildingTasks, homeTaskTotals } from '../../../shared/board-stats'
+import { homeBoardDetails, homeBuildingTasks, homeTaskTotals } from '../../../shared/board-stats'
 import type { Bot, ProjectProgress, Task, WorkState } from '../../../shared/contract'
 import { sameSnapshot } from '../snapshots'
 import type { BoardStore } from '../work/activity-store'
@@ -12,16 +12,17 @@ function homeProjects(boards: BoardStore, projects: ProjectProgress[] | undefine
   const cached = new Map<string, { tasks: Task[]; day: number; row: ProjectProgress }>()
   let current = projects
 
-  const subscribe = (notify: () => void) => ids.size === 0 ? () => {} : boards.subscribeBoards((id, nodeId) => {
-    if (nodeId === undefined && ids.has(id)) notify()
-  })
+  const subscribe = (notify: () => void) => {
+    const dispose = [...ids].map(id => boards.subscribeCurrentLocalTasks(id, notify))
+    return () => { for (const off of dispose) off() }
+  }
   const read = () => {
     if (projects === undefined || current === undefined) return
     const now = Date.now()
     const day = new Date(now).setHours(0, 0, 0, 0)
     const next = projects.map(project => {
       const id = project.projectId
-      const tasks = boards.get(id)?.tasks
+      const tasks = boards.getCurrentLocalTasks(id)
       if (tasks === undefined) {
         cached.delete(id)
         return project
@@ -30,10 +31,10 @@ function homeProjects(boards: BoardStore, projects: ProjectProgress[] | undefine
       if (previous?.tasks === tasks && previous.day === day) return previous.row
       const row = previous?.row ?? project
       const { pullRequests, ...counts } = homeTaskTotals(tasks, project.home?.repository === true, now)
-      const home = row.home && (row.home.pullRequests === pullRequests ? row.home : { ...row.home, pullRequests })
+      const home = row.home && { ...row.home, ...homeBoardDetails(tasks, row.home.repository, now), pullRequests }
       const building = homeBuildingTasks(tasks, running, agents, localId)
       const unchanged = row.total === counts.total && row.done === counts.done
-        && row.review === counts.review && row.doneToday === counts.doneToday && home === row.home
+        && row.review === counts.review && row.doneToday === counts.doneToday && sameSnapshot(home, row.home)
         && row.working === building.length && sameSnapshot(building, row.building ?? [])
       const updated = unchanged ? row : { ...row, ...counts, home, building, working: building.length }
       cached.set(id, { tasks, day, row: updated })
