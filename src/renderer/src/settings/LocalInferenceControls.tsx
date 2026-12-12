@@ -153,6 +153,8 @@ export function LocalInferenceControls({ model }: { model?: string }) {
               return 'Reservation created.'
             })}>Reserve local capacity</button> : <>
               <p>Model <code>{reservation.model}</code> · Ends at {new Date(reservation.expiresAt).toLocaleTimeString()} · {reservation.requestsLeft} requests left at last check</p>
+              {reservation.linkedClient && <p>Linked computer {reservation.linkedClient.name} · <code>{reservation.linkedClient.fingerprint}</code>
+                {' · '}{reservation.linkedClient.requestLimit} {reservation.linkedClient.requestLimit === 1 ? 'request' : 'requests'} approved</p>}
               {reservedKey !== undefined && reservedKey.id === reservation.id &&
                 <button type="button" className="ghost" disabled={busy} onClick={() => copy(reservedKey.key, 'Reservation key copied.')}>Copy reservation key</button>}
               <button type="button" className="ghost" disabled={busy} onClick={() => void run(async () => {

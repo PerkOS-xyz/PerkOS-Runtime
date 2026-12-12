@@ -88,7 +88,8 @@ export class LinkedInferenceClient {
   }
 
   private canSelect(task: Task, reservation: Reservation): boolean {
-    return task.cloudRunIntent === undefined && task.status === 'Backlog' && this.matchesSeat(task, reservation.binding)
+    return reservation.models.requestsLeft > 0 && task.cloudRunIntent === undefined && task.status === 'Backlog'
+      && this.matchesSeat(task, reservation.binding)
       && (task.linkedInference === true || (task.attempt === undefined && task.result === undefined))
       && (reservation.task === undefined || reservation.task.id === task.id)
   }
@@ -109,7 +110,7 @@ export class LinkedInferenceClient {
 
   canRun(task: Task): boolean {
     const reservation = this.reservations.get(task.projectId)
-    return reservation !== undefined && this.available(reservation) && this.matchesTask(task, reservation)
+    return reservation !== undefined && reservation.models.requestsLeft > 0 && this.available(reservation) && this.matchesTask(task, reservation)
   }
 
   async openForTask(task: Task, agentId: string, signal: AbortSignal): Promise<LinkedInferenceRun> {
@@ -259,7 +260,7 @@ export class LinkedInferenceClient {
       const models = await this.ctx.nodes.linkedInferenceModels(current.nodeId, current.grant.id, current.binding, current.identity)
       if (this.reservations.get(projectId) !== current) return this.view(projectId)
       if (!this.current(current.binding) || current.grant.expiresAt <= Date.now()
-        || models.model !== current.grant.model || models.requestsLeft === 0) return this.release(projectId)
+        || models.model !== current.grant.model) return this.release(projectId)
       current.models = models
     } catch (error) {
       if (this.reservations.get(projectId) !== current) return this.view(projectId)

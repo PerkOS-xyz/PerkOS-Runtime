@@ -97,7 +97,7 @@ async function fixture(replyToChat?: (req: IncomingMessage, res: ServerResponse)
   const local = inference = new LocalInference(async () => ({ model, route, reservationRoute: route }))
   await local.start()
   const consent = vi.fn(async (_holder: LinkedInferencePeer, _binding: LinkedInferenceBinding, _offer: LinkedInferenceOffer,
-    _signal: AbortSignal) => true)
+    _signal: AbortSignal): Promise<boolean | number> => true)
   remote.configureLinkedInference(local, consent)
   const binding = { projectId: randomUUID(), seatId: 'builder', agentId: randomUUID(), revision: 'a'.repeat(64) }
   const linkedDevice = () => {
@@ -257,6 +257,34 @@ it('streams the exact approved Desk model over TLS without forwarding an engine 
   await expect.poll(() => local.reservationUsage()).toMatchObject({ admitted: 1, completed: 1, upstreamRequests: 1,
     tokenUsage: { counted: 1, input: 12, output: 2 } })
   await expect(holderNodes.releaseLinkedInference(providerId, grant.id, binding)).resolves.toBe(true)
+}, 15_000)
+
+it('enforces the provider-selected request budget for its one authenticated client', async () => {
+  const { binding, holderNodes, providerId, consent, local, slot, chat, wrongPeer } = await fixture()
+  consent.mockResolvedValueOnce(limits.requests + 1).mockResolvedValueOnce(1)
+  await expect(holderNodes.requestLinkedInference(providerId, binding)).rejects.toThrow()
+  expect(local.reservation()).toBeNull()
+  expect(slot.signal.aborted).toBe(false)
+  const grant = await holderNodes.requestLinkedInference(providerId, binding)
+  const [peer] = consent.mock.lastCall!
+  expect(grant).toEqual({ id: expect.any(String), model, expiresAt: expect.any(Number), requestsLeft: 1 })
+  expect(local.reservation()).toMatchObject({ ...grant, linkedClient: { name: peer.name, fingerprint: peer.fingerprint, requestLimit: 1 } })
+  await expect(wrongPeer(LINKED_INFERENCE_START, [grant.id, binding, randomUUID(), chatInput], BY_ITSELF)).rejects.toThrow()
+  expect(chat).not.toHaveBeenCalled()
+  const turn = () => holderNodes.linkedInferenceChat(providerId, grant.id, binding, chatInput, new AbortController().signal)
+  const first = await turn()
+  expect(first.status).toBe(200)
+  await first.text()
+  expect(slot.signal.aborted).toBe(true)
+  expect(local.reservation()).toMatchObject({ id: grant.id, requestsLeft: 0 })
+  expect((await turn()).status).toBe(429)
+  expect(chat).toHaveBeenCalledExactlyOnceWith('Bearer fixture-slot-key')
+  await expect(wrongPeer(LINKED_INFERENCE_MODELS, [grant.id, binding], BY_ITSELF)).rejects.toThrow()
+  await expect(holderNodes.linkedInferenceModels(providerId, grant.id, binding)).resolves.toMatchObject({ model, contextWindow, requestsLeft: 0 })
+  await expect(holderNodes.linkedInferenceActive(providerId, grant.id, binding, holderNodes.linkedInferenceIdentity(providerId)!)).resolves.toBe(true)
+  await expect(wrongPeer(LINKED_INFERENCE_RELEASE, [grant.id, binding], BY_ITSELF)).resolves.toBe(false)
+  await expect(holderNodes.releaseLinkedInference(providerId, grant.id, binding)).resolves.toBe(true)
+  expect(local.reservation()).toBeNull()
 }, 15_000)
 
 it.each(['cancel', 'revoke', 'expiry'] as const)('closes the pending provider stream after %s', async action => {

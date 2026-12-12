@@ -84,12 +84,13 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
         `Computer ${peer.name} · ${peer.fingerprint}`,
         `Model ${JSON.stringify(offer.model)}`,
         `Desk ${binding.projectId} · Build seat ${binding.seatId} · Agent ${binding.agentId}`,
-        `${offer.requestsLeft} requests, up to ${offer.maxOutputTokens} output tokens per request.`,
+        `Up to ${offer.maxOutputTokens} output tokens per request.`,
         `Ends by ${new Date(offer.expiresAt).toLocaleTimeString()}.`,
       ].join('\n'),
-      buttons: ['Cancel', 'Reserve capacity'], defaultId: 0, cancelId: 0, signal,
+      buttons: ['Cancel', 'Reserve 1 request', `Reserve ${offer.requestsLeft} requests`], defaultId: 0, cancelId: 0, signal,
     })
-    return response === 1 && !signal.aborted && !owner.isDestroyed()
+    if (signal.aborted || owner.isDestroyed()) return false
+    return response === 1 ? 1 : response === 2 ? offer.requestsLeft : false
   })
   const refreshLinkedInference = () => linkedInference.revalidate()
   const stopLinkedWatch = [

@@ -123,12 +123,15 @@ it('keeps a late local key off the controls for a newer linked reservation', asy
     await act(async () => root.render(<LocalInferenceControls model="fixture-model" />))
     await act(async () => button('Reserve local capacity').click())
     const expiresAt = Date.now() + 60_000
-    current = { id: 'linked-reservation', model: 'linked-model', requestsLeft: 5, expiresAt }
+    current = { id: 'linked-reservation', model: 'linked-model', requestsLeft: 0, expiresAt,
+      linkedClient: { name: 'Verified holder', fingerprint: 'aa-bb-cc', requestLimit: 1 } }
     await act(async () => changed())
     await act(async () => pending.resolve({ id: 'old-reservation', model: 'old-model', requestsLeft: 5, expiresAt, key: 'old-key' }))
     expect(button('Copy reservation key')).toBeUndefined()
     expect(button('Revoke reservation')).toBeDefined()
     expect(container.textContent).toContain('linked-model')
+    expect(container.textContent).toContain('Verified holder · aa-bb-cc · 1 request approved')
+    expect(container.textContent).toContain('0 requests left')
     expect(container.textContent).not.toContain('old-model')
   } finally {
     act(() => root.unmount())
