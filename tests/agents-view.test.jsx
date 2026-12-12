@@ -280,6 +280,128 @@ it('refreshes no more than every ten seconds and makes no activity calls while A
   expect(call).toHaveBeenCalledTimes(6)
 })
 
+it.each(['agents', 'nodes'])('pauses linked activity in hidden %s even when Chromium remains visible', async page => {
+  const initial = Promise.withResolvers()
+  const unsubscribe = vi.fn()
+  let windowChanged = noop
+  vi.stubGlobal('runtimeLifecycle', {
+    windowVisible: () => initial.promise,
+    onWindowVisible: listener => {
+      windowChanged = listener
+      return unsubscribe
+    },
+  })
+  const native = visible => act(async () => windowChanged(visible))
+  const advance = ms => act(async () => vi.advanceTimersByTimeAsync(ms))
+  const activityCalls = () => call.mock.calls.filter(([, method]) => ['home.summary', 'tasks.work', 'chats.live'].includes(method))
+  const doing = () => section(studio.name).querySelector('.agent-card-doing').textContent
+  localStorage.setItem('perkos.nodes.mode', 'list')
+
+  expect(document.visibilityState).toBe('visible')
+  await render(page)
+  const beforeVisibility = activityCalls().length
+  await native(false)
+  await act(async () => initial.resolve(true))
+  await advance(20_000)
+  await render(page, false, [{ ...studio, queued: [] }, mini])
+  expect({ beforeVisibility, whileHidden: activityCalls().length - beforeVisibility }).toEqual({ beforeVisibility: 0, whileHidden: 0 })
+
+  await native(true)
+  expect(activityCalls()).toEqual([[studio.id, 'home.summary'], [studio.id, 'tasks.work'], [studio.id, 'chats.live']])
+  expect(doing()).toBe('Working on Fix the board')
+  await native(false)
+  await render(page, false, [{ ...studio, queued: [] }, mini])
+  expect(doing()).toBe('Working on Fix the board')
+  expect(activityCalls()).toHaveLength(3)
+
+  const refreshed = { ...load, current: 'Refreshed on reopen' }
+  call.mockImplementation(async (_id, method) => method === 'home.summary' ? { agents: [refreshed] } : method === 'tasks.work' ? work : [])
+  await native(true)
+  expect(activityCalls()).toHaveLength(6)
+  expect(doing()).toBe('Working on Refreshed on reopen')
+  await render('home')
+  await advance(20_000)
+  expect(activityCalls()).toHaveLength(6)
+  expect(unsubscribe).toHaveBeenCalledOnce()
+})
+
+it('keeps the cached activity without an extra render on hidden node updates', async () => {
+  let windowChanged = noop
+  vi.stubGlobal('runtimeLifecycle', {
+    windowVisible: async () => true,
+    onWindowVisible: listener => { windowChanged = listener },
+  })
+  const renders = vi.fn()
+  function Activity({ computers }) {
+    renders(useNodeAgentActivity(computers, true))
+    return null
+  }
+  const show = computers => act(async () => root.render(<Activity computers={computers} />))
+  await show(nodes)
+  expect(renders.mock.lastCall[0][studio.id].loads).toEqual([load])
+  await act(async () => windowChanged(false))
+  renders.mockClear()
+  await show([{ ...studio, queued: [] }, mini])
+  await act(async () => vi.advanceTimersByTimeAsync(20_000))
+  expect(renders).toHaveBeenCalledOnce()
+  expect(renders.mock.lastCall[0][studio.id].loads).toEqual([load])
+})
+
+it('refreshes after a pending read settles without reusing activity from before a reconnect', async () => {
+  let windowChanged = noop
+  vi.stubGlobal('runtimeLifecycle', {
+    windowVisible: async () => true,
+    onWindowVisible: listener => { windowChanged = listener },
+  })
+  const initial = Promise.withResolvers()
+  const current = Promise.withResolvers()
+  call.mockImplementation(async (_id, method) => method === 'home.summary' ? initial.promise : method === 'tasks.work' ? work : [])
+  await render('agents')
+  expect(call).toHaveBeenCalledTimes(3)
+
+  await act(async () => windowChanged(false))
+  await render('agents', false, [{ ...studio, state: 'offline' }, mini])
+  await render('agents', false, [{ ...studio }, mini])
+  await act(async () => windowChanged(true))
+  expect(call).toHaveBeenCalledTimes(3)
+  expect(section(studio.name).textContent).toContain('Waiting for activity…')
+
+  call.mockImplementation(async (_id, method) => method === 'home.summary' ? current.promise : method === 'tasks.work' ? work : [])
+  await act(async () => initial.resolve({ agents: [{ ...load, current: 'Old activity' }] }))
+  expect(call).toHaveBeenCalledTimes(6)
+  expect(section(studio.name).textContent).not.toContain('Old activity')
+  expect(section(studio.name).textContent).toContain('Waiting for activity…')
+  await act(async () => current.resolve({ agents: [{ ...load, current: 'New activity' }] }))
+  expect(section(studio.name).textContent).toContain('Working on New activity')
+})
+
+it('waits for all outstanding reads before refreshing after a partial failure', async () => {
+  let windowChanged = noop
+  vi.stubGlobal('runtimeLifecycle', {
+    windowVisible: async () => true,
+    onWindowVisible: listener => { windowChanged = listener },
+  })
+  const pendingWork = Promise.withResolvers()
+  call.mockImplementation(async (_id, method) => {
+    if (method === 'home.summary') throw new Error('Summary was unavailable')
+    return method === 'tasks.work' ? pendingWork.promise : []
+  })
+  await render('agents')
+  expect(call).toHaveBeenCalledTimes(3)
+  await act(async () => windowChanged(false))
+  await act(async () => windowChanged(true))
+  expect(call).toHaveBeenCalledTimes(3)
+  expect(section(studio.name).textContent).toContain('Waiting for activity…')
+
+  call.mockImplementation(async (_id, method) => {
+    if (method === 'chats.live') throw new Error('Older node has no live chat listing')
+    return method === 'home.summary' ? { agents: [load] } : work
+  })
+  await act(async () => pendingWork.resolve(work))
+  expect(call).toHaveBeenCalledTimes(6)
+  expect(section(studio.name).textContent).toContain('Working on Fix the board')
+})
+
 it('polls connected agents at ten-second intervals only while the settings are mounted', async () => {
   const connection = { list: vi.fn(async () => []) }
   const advance = ms => act(async () => vi.advanceTimersByTimeAsync(ms))
@@ -349,16 +471,18 @@ it('shows matching local and linked task counts when Nodes is opened first', asy
   expect(counts('Studio Codex')).toEqual(linkedCounts)
 })
 
-it('waits for the reconnected computer’s answer before showing work again', async () => {
+it('asks immediately on reconnect and waits for the new answer before showing work again', async () => {
   await render('agents')
   await render('agents', false, [{ ...studio, state: 'offline', lastSeenAt: 1 }, mini])
   expect(section('Mac Studio').querySelector('.agent-card-load')).toBeNull()
+  const reconnect = Promise.withResolvers()
+  call.mockImplementation(async (_id, method) => method === 'home.summary' ? reconnect.promise : method === 'tasks.work' ? work : [])
   await render('agents', false, [{ ...studio, lastSeenAt: 2 }, mini])
   expect(section('Mac Studio').textContent).toContain('Waiting for activity…')
   expect(container.querySelector('.source').textContent).toContain('0 working now')
-  expect(call).toHaveBeenCalledTimes(3)
-  await act(async () => vi.advanceTimersByTimeAsync(10000))
-  expect(section('Mac Studio').textContent).toContain('Working on Fix the board')
+  expect(call).toHaveBeenCalledTimes(6)
+  await act(async () => reconnect.resolve({ agents: [{ ...load, current: 'New connection' }] }))
+  expect(section('Mac Studio').textContent).toContain('Working on New connection')
 })
 
 it.each([
