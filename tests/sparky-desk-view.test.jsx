@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { webcrypto } from 'node:crypto'
 import React, { act, Profiler } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
@@ -482,11 +483,15 @@ it('sends back only with a note, and says what could not be done', async () => {
 })
 
 it('reviews again and drops a wait through Sparky\'s own actions when he asked, and the board\'s calls otherwise', async () => {
+  vi.stubGlobal('crypto', webcrypto)
   await mount()
   await click(button('Review again 2', group('cancelled')))
-  await click(button('Review again 2', dialog()))
+  const revision = await reviewAgainRevision(tasks.find(task => task.id === 't6'))
+  await act(async () => {
+    button('Review again 2', dialog()).click()
+    await vi.waitFor(() => expect(api.tasks.reviewAgainExact.mock.calls).toEqual([['t6', revision]]))
+  })
   expect(api.coordination.act).toHaveBeenCalledWith('p', 'q5')
-  expect(api.tasks.reviewAgainExact.mock.calls).toEqual([['t6', reviewAgainRevision(tasks.find(task => task.id === 't6'))]])
   expect(api.tasks.reviewAgain).not.toHaveBeenCalled()
   expect(api.projects.sparky.did).toHaveBeenLastCalledWith('p', 'review-again', ['t5', 't6'], [], undefined)
 
