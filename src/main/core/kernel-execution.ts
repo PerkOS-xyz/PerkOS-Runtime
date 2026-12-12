@@ -49,6 +49,10 @@ interface CloudReservationConnector {
   requestGrant(plan: Pick<ReservationPlan, 'intent' | 'accountId' | 'principalId'> &
     { sourceOrigin: string; destinationOrigin: string }, signal: AbortSignal): Promise<ReservationRequest['grant']>
   requestArchiveGrant?(plan: CloudArchiveExportRequest, signal: AbortSignal): Promise<ArchivedTaskExportGrant>
+  archiveApproval?: {
+    request(plan: CloudArchiveExportRequest, signal: AbortSignal): Promise<string>
+    open(url: string): void
+  }
   stagingApproval?: { open: ReturnType<typeof createCloudStagingBrowser>; requestGrant: ReturnType<typeof createCloudStagingGrantClient> }
 }
 type ReservationConfirmation = (details: KernelCloudReservationConfirmation) => Promise<boolean>
@@ -247,6 +251,7 @@ export class KernelExecution extends Service {
   private readonly reservationAbort = new AbortController()
   private readonly reservations = new Map<string, ActiveReservation>()
   private archiveRead?: { revision: string; controller: AbortController; result: Promise<boolean> }
+  private archiveApproval?: { revision: string; controller: AbortController; result: Promise<boolean> }
   private loadedArchive?: { revision: string; archive: Awaited<ReturnType<typeof readKernelCloudArchive>>; expiry: AbortSignal }
   private readonly cloudConfirmations = new Map<string, Promise<KernelCloudTransferReceipt | null>>()
   private readonly active = new Map<string, ActiveWatch>()
@@ -573,11 +578,12 @@ export class KernelExecution extends Service {
     const approvalPending = active?.revision === preview.revision &&
       active.approval.awaiting && !active.approval.controller.signal.aborted
     const archiveAvailable = taskSelection?.selected && Boolean(this.cloudReservation?.requestArchiveGrant)
+    const archiveApprovalAvailable = archiveAvailable && Boolean(this.cloudReservation?.archiveApproval)
     const archiveLoaded = archiveAvailable && this.loadedArchive?.revision === taskSelection?.revision && !this.loadedArchive?.expiry.aborted
     return { ...preview, ...(reservation && { reservation }), ...(approvalPending && { approvalPending: true }),
       ...(taskSelection?.selected && this.cloudReservation?.stagingApproval && { stagingApprovalAvailable: true }),
       ...(taskSelection && { taskSelection }), ...(archiveAvailable && { archiveAvailable: true }),
-      ...(archiveLoaded && { archiveLoaded: true }) }
+      ...(archiveLoaded && { archiveLoaded: true }), ...(archiveApprovalAvailable && { archiveApprovalAvailable: true }) }
   }
 
   private reservationStatus(preview: KernelCloudTransferPreview, profile: Profile | undefined): {
@@ -626,22 +632,51 @@ export class KernelExecution extends Service {
 
   private clearCloudArchive(): void {
     this.archiveRead?.controller.abort()
+    this.archiveApproval?.controller.abort()
     this.archiveRead = undefined
+    this.archiveApproval = undefined
     this.loadedArchive = undefined
+  }
+
+  private cloudArchiveSelection(projectId: string, revision: string) {
+    const preview = this.previewCloudTransfer(projectId)
+    const { reservation, taskSelection } = preview
+    if (reservation?.state !== 'pending-import' || taskSelection?.revision !== revision || !taskSelection.selected) {
+      throw new Error('Select the archived task for the current Cloud reservation.')
+    }
+    return { preview, subject: { sourceReceiptId: reservation.sourceReceiptId,
+      taskId: taskSelection.taskId, taskRevision: taskSelection.taskRevision } }
+  }
+
+  async openCloudArchiveApproval(projectId: string, revision: string): Promise<boolean> {
+    const connector = this.cloudReservation
+    if (!connector?.archiveApproval || this.stopped) throw new Error('This desktop is not enrolled to approve an archived export.')
+    const { archiveApproval } = connector
+    const { preview, subject } = this.cloudArchiveSelection(projectId, revision)
+    if (this.archiveApproval?.revision === revision) return this.archiveApproval.result
+    this.archiveApproval?.controller.abort()
+    const { plan } = this.reservationPlan(projectId, preview.revision, connector)
+    const controller = new AbortController()
+    const { signal } = controller
+    const { intent, source, destination, accountId, principalId } = plan
+    const result = archiveApproval.request({ intent, accountId, principalId, sourceOrigin: source.origin,
+      destinationOrigin: destination.origin, subject }, signal).then(url => {
+      signal.throwIfAborted()
+      this.cloudArchiveSelection(projectId, revision)
+      archiveApproval.open(url)
+      return true
+    }).finally(() => {
+      if (this.archiveApproval?.controller === controller) this.archiveApproval = undefined
+    })
+    this.archiveApproval = { revision, controller, result }
+    return result
   }
 
   async loadCloudTransferArchive(projectId: string, revision: string): Promise<boolean> {
     const connector = this.cloudReservation
     if (!connector?.requestArchiveGrant || this.stopped) throw new Error('This desktop is not enrolled to read an approved archive.')
     const requestGrant = connector.requestArchiveGrant
-    const read = () => {
-      const preview = this.previewCloudTransfer(projectId)
-      const { reservation, taskSelection } = preview
-      if (reservation?.state !== 'pending-import' || taskSelection?.revision !== revision || !taskSelection.selected) {
-        throw new Error('Select the archived task for the current Cloud reservation before loading it.')
-      }
-      return { preview, subject: { sourceReceiptId: reservation.sourceReceiptId, taskId: taskSelection.taskId, taskRevision: taskSelection.taskRevision } }
-    }
+    const read = () => this.cloudArchiveSelection(projectId, revision)
     const { preview, subject } = read()
     if (this.archiveRead?.revision === revision) return this.archiveRead.result
     this.clearCloudArchive()

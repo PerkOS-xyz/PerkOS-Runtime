@@ -217,6 +217,7 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
   const [preview, setPreview] = useState<KernelCloudTransferPreview>()
   const [busy, setBusy] = useState(false)
   const [reserving, setReserving] = useState<string>()
+  const [archiveApprovalOpened, setArchiveApprovalOpened] = useState(false)
   const [cancelling, setCancelling] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
@@ -226,6 +227,7 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
     setBusy(true)
     setError('')
     setNotice('')
+    setArchiveApprovalOpened(false)
     setPreview(undefined)
     try { setPreview(await kernel.previewCloudTransfer(projectId)) }
     catch (error) { setError(error instanceof Error ? error.message : String(error)) }
@@ -293,6 +295,14 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
     } finally { setBusy(false) }
   }
 
+  async function openArchiveApproval(revision: string): Promise<void> {
+    setBusy(true)
+    setError('')
+    try { setArchiveApprovalOpened(await kernel.openCloudArchiveApproval(projectId, revision)) }
+    catch (error) { setError(error instanceof Error ? error.message : String(error)) }
+    finally { setBusy(false) }
+  }
+
   async function loadArchive(revision: string): Promise<void> {
     setBusy(true)
     setError('')
@@ -328,6 +338,11 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
             <p role="status">{preview.archiveLoaded
               ? 'The source confirmed the export. Staging requires separate approval.'
               : 'Task selected on this computer. Export requires separate approval.'}</p>
+            {preview.archiveApprovalAvailable && !preview.archiveLoaded &&
+              <button type="button" className="ghost" disabled={busy} onClick={() => void openArchiveApproval(taskSelection.revision)}>
+                Approve export in browser
+              </button>}
+            {archiveApprovalOpened && !preview.archiveLoaded && <p role="status">Finish signing in the browser, then load the approved archive.</p>}
             {preview.archiveAvailable && !preview.archiveLoaded && <button type="button" className="ghost" disabled={busy}
               onClick={() => void loadArchive(taskSelection.revision)}>Load approved archive</button>}
             {preview.stagingApprovalAvailable && <CloudStagingApproval key={taskSelection.revision} projectId={projectId}

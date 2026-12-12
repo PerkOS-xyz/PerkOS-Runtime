@@ -319,8 +319,9 @@ it('selects the exact archived task after a separate action and clears it when a
   const loadCloudTransferArchive = vi.fn()
   const cloudStagingApproval = vi.fn(async (_project, _revision, action) =>
     ({ state: action === 'open' ? 'opened' : 'verified', expiresAt: Date.now() + 60_000 }))
+  const openCloudArchiveApproval = vi.fn().mockResolvedValue(true)
   const listeners = new Set()
-  window.perkos.kernelExecution = { view, previewCloudTransfer, selectCloudTransferTask, loadCloudTransferArchive, cloudStagingApproval }
+  window.perkos.kernelExecution = { view, previewCloudTransfer, selectCloudTransferTask, loadCloudTransferArchive, openCloudArchiveApproval, cloudStagingApproval }
   window.perkos.onEvent = listener => {
     listeners.add(listener)
     return () => listeners.delete(listener)
@@ -339,11 +340,15 @@ it('selects the exact archived task after a separate action and clears it when a
   await act(async () => pending.resolve({ ...taskSelection, selected: true }))
   expect(container.textContent).not.toContain('archive-task')
   expect(buttons('Select archived task')).toHaveLength(0)
-  const selected = { ...preview, taskSelection: { ...taskSelection, selected: true }, archiveAvailable: true, stagingApprovalAvailable: true }
+  const selected = { ...preview, taskSelection: { ...taskSelection, selected: true }, archiveAvailable: true, archiveApprovalAvailable: true, stagingApprovalAvailable: true }
   previewCloudTransfer.mockResolvedValue(selected)
   await click('Preview Cloud transfer')
   expect(container.textContent).toContain('Task selected on this computer. Export requires separate approval.')
   expect(buttons('Select archived task')).toHaveLength(0)
+  expect(openCloudArchiveApproval).not.toHaveBeenCalled()
+  await click('Approve export in browser')
+  expect(openCloudArchiveApproval).toHaveBeenCalledExactlyOnceWith('p', taskSelection.revision)
+  expect(container.textContent).toContain('Finish signing in the browser, then load the approved archive.')
   expect(loadCloudTransferArchive).not.toHaveBeenCalled()
   expect(buttons('Approve staging in browser')).toHaveLength(0)
   expect(buttons('Check staging approval')).toHaveLength(1)

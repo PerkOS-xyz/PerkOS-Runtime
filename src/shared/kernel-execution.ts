@@ -19,6 +19,7 @@ export interface KernelCloudTransferPreview {
   approvalPending?: true
   taskSelection?: KernelCloudTransferTaskSelection
   archiveAvailable?: true
+  archiveApprovalAvailable?: true
   archiveLoaded?: true
   stagingApprovalAvailable?: true
 }

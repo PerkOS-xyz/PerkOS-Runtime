@@ -39,6 +39,7 @@
  */
 import type { CloudStagingLinkInput } from './kernel-cloud-staging'
 import { ES256, P256, LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
+import { archivedExportApprovalUrl, type ArchivedExportApprovalSelection } from './kernel-cloud-browser-approval'
 import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:crypto'
 import { existsSync, rmSync } from 'node:fs'
 import { createServer, type Server } from 'node:http'
@@ -1044,6 +1045,35 @@ export class Account extends Service {
     signal.throwIfAborted()
     if (!sameAccount()) throw denied
     return checkedCloudBrowserReply(action, reply)
+  }
+
+  async cloudArchivedExportApproval(selection: ArchivedExportApprovalSelection, expectedWallet: string, signal: AbortSignal): Promise<string> {
+    signal = AbortSignal.any([signal, this.closing.signal])
+    signal.throwIfAborted()
+    const denied = new Error('Sign in to the matching PerkOS wallet to approve this archived export.')
+    const mine = this.current
+    const deviceId = this.device()?.deviceId
+    const accountId = expectedWallet.toLowerCase()
+    if (mine?.chain !== 'evm' || !/^0x[a-f0-9]{40}$/.test(accountId) || mine.wallet.toLowerCase() !== accountId || !deviceId) throw denied
+    const { bindingId, intentKey, sourceReceiptId, taskId, taskRevision } = selection
+    if (![bindingId, intentKey, sourceReceiptId, taskId].every(id => typeof id === 'string' && cloudApprovalId.test(id)) ||
+      !Number.isSafeInteger(taskRevision) || taskRevision <= 0) throw new Error('The archived export selection is invalid.')
+    const unavailable = () => new Error('PerkOS could not open approval for this archived export.')
+    const issuer = URL.parse(this.issuer)
+    if (issuer?.protocol !== 'https:' || issuer.origin !== this.issuer) throw unavailable()
+    const browserOrigin = this.cloudBrowserOrigin()
+    const source = new URL('/oauth2/runtime-transfer/archive/export/start', issuer)
+    const code = 'exb_' + randomBytes(32).toString('base64url')
+    const current = () => this.current === mine && this.device()?.deviceId === deviceId
+    const headers = await this.cloudRequestProof(source, accountId, current, denied, signal)
+    signal.throwIfAborted()
+    if (!current()) throw denied
+    const body = { bindingId, intentKey, sourceReceiptId, taskId, taskRevision, code }
+    const reply = await sendCloudBrowserRequest(source, headers, JSON.stringify(body), AbortSignal.any([signal, AbortSignal.timeout(8_000)]))
+      .catch(() => { signal.throwIfAborted(); throw unavailable() })
+    signal.throwIfAborted()
+    if (!current()) throw denied
+    return archivedExportApprovalUrl(reply, browserOrigin, code)
   }
 
   /** Obtain an exact Cloud execution grant using a fresh proof from this desktop's account. */

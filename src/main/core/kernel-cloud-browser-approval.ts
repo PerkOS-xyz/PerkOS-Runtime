@@ -77,3 +77,20 @@ export function createCloudBrowserApproval({ browserOrigin, deviceId, deviceEpoc
     }
   }
 }
+
+export type ArchivedExportApprovalSelection = {
+  bindingId: string; intentKey: string; sourceReceiptId: string; taskId: string; taskRevision: number
+}
+
+/** Accept exactly the browser page constructed for this request and the configured sign-in origin. */
+export function archivedExportApprovalUrl(reply: unknown, browserOrigin: string, code: string): string {
+  const denied = () => new Error('PerkOS could not open approval for this archived export.')
+  const origin = URL.parse(browserOrigin)
+  if (origin?.protocol !== 'https:' || origin.origin !== browserOrigin || !/^exb_[A-Za-z0-9_-]{43}$/.test(code)) throw denied()
+  const url = new URL('/cloud-archive-export', origin)
+  url.hash = code
+  if (!exact(reply, ['approvalUrl', 'expiresAt']) || reply.approvalUrl !== url.href) throw denied()
+  const now = Date.now()
+  try { expiresAt(reply.expiresAt, now, now + SESSION_MS) } catch { throw denied() }
+  return url.href
+}
