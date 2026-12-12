@@ -362,7 +362,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'projects.previewDeskExport', 'projects.saveDeskExport',
     'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan',
     'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow', 'tasks.linkReviewCriterionEvidence', 'tasks.commentOnReview', REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK,
-    'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer', 'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.selectCloudTransferTask', 'kernelExecution.loadCloudTransferArchive', 'kernelExecution.cloudStagingApproval', 'kernelExecution.provisionCloudReservationKey', 'windows.visible'])
+    'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer', 'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.selectCloudTransferTask', 'kernelExecution.openCloudArchiveApproval', 'kernelExecution.loadCloudTransferArchive', 'kernelExecution.cloudStagingApproval', 'kernelExecution.provisionCloudReservationKey', 'windows.visible'])
   protectedWindowCalls.add(REVIEW_CRITERION_DIFF)
   protectedWindowCalls.add('nodes.watchLoad')
   for (const [name, handler] of Object.entries(handlers)) {

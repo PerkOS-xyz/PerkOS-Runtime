@@ -325,6 +325,8 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
   const grantTarget = 'sha256:' + 'e'.repeat(64)
   let wrongGrant = false
   let wrongTarget = false
+  let wrongArchiveOrigin = false
+  const archivePath = '/oauth2/runtime-transfer/archive/export/start'
   let mode: 'ok' | 'redirect' | 'oversize' | 'secret-error' | 'wait' = 'ok'
   const tls = createHttpsServer({ cert, key: readFileSync(keyFile), minVersion: 'TLSv1.3' }, (request, response) => {
     let raw = ''
@@ -343,6 +345,11 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
           token: 'pks_' + kind + '_' + 'T'.repeat(43), expiresAt: Date.now() + 10_000 }))
       }
       if (request.url === reviewPath) return response.end(JSON.stringify({ text: 'Plan '.repeat(2_000) }))
+      if (request.url === archivePath) {
+        const code = JSON.parse(raw).code
+        const page = wrongArchiveOrigin ? 'https://untrusted.fixture.invalid' : issuer
+        return response.end(JSON.stringify({ approvalUrl: page + '/cloud-archive-export#' + code, expiresAt }))
+      }
       return response.end(JSON.stringify(request.url?.endsWith('/start') ? { expiresAt } : { status: 'approved', handle, expiresAt }))
     })
   })
@@ -462,12 +469,25 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
     expect(signedBy(staged.dpop, proofKey(staged.dpop)!, 'dpop+jwt')).toMatchObject({
       htm: 'POST', htu: issuer + stagingPath, ath: createHash('sha256').update(staged.authorization.slice(5)).digest('base64url'),
     })
+    const archive = { bindingId: 'binding', intentKey: 'intent', sourceReceiptId: 'source-receipt', taskId: 'task', taskRevision: 1 }
+    const approvalUrl = await service.cloudArchivedExportApproval(archive, EVM, signal)
+    const archiveCall = calls.at(-1)!
+    expect(archiveCall).toMatchObject({ url: archivePath, method: 'POST', protocol: 'TLSv1.3',
+      body: { ...archive, code: expect.stringMatching(/^exb_[A-Za-z0-9_-]{43}$/) } })
+    const { code } = archiveCall.body as { code: string }
+    expect(approvalUrl).toBe(issuer + '/cloud-archive-export#' + code)
+    expect(signedBy(archiveCall.dpop, proofKey(archiveCall.dpop)!, 'dpop+jwt')).toMatchObject({
+      htm: 'POST', htu: issuer + archivePath, ath: createHash('sha256').update(archiveCall.authorization.slice(5)).digest('base64url'),
+    })
+    wrongArchiveOrigin = true
+    await expect(service.cloudArchivedExportApproval(archive, EVM, signal)).rejects.toThrow('could not open approval')
     await service.signOut()
+    await expect(service.cloudArchivedExportApproval(archive, EVM, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudStagingLink(EVM, staging, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudBrowserReservation('collect', EVM, collect, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudExecutionGrant('follow', EVM, approval, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudReviewArtifact(EVM, review, signal)).resolves.toBeUndefined()
-    expect(calls).toHaveLength(12)
+    expect(calls).toHaveLength(14)
   } finally {
     wire.mockImplementation(actualHttps.request)
     fetch.mockRestore()

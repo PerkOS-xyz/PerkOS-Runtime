@@ -216,6 +216,11 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
         deviceIdentity: { cert: issuer.cert, key: issuer.key },
         requestGrant: createCloudReservationGrantClient(issuer),
         ...(issuer.mode === 'approval-handle' && { requestArchiveGrant: createCloudArchiveExportGrantClient(issuer) }),
+        ...(enrollment.browserApproval && options.openUrl && { archiveApproval: {
+          open: options.openUrl,
+          request: ({ intent, accountId, subject }, signal) => ctx.account.cloudArchivedExportApproval(
+            { bindingId: issuer.enrollment.bindingId, intentKey: intent.intentKey, ...subject }, accountId, signal),
+        } }),
         ...(issuer.mode === 'approval-handle' && options.openUrl && { stagingApproval: {
           open: createCloudStagingBrowser(ctx.account.cloudBrowserOrigin(), issuer.enrollment.bindingId,
             (wallet, body, signal) => ctx.account.cloudStagingLink(wallet, body, signal), options.openUrl),
