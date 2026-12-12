@@ -3,6 +3,7 @@ import type { CoreEvent, NodeView } from '../../../shared/contract'
 import type { BoardSnapshot } from '../../../shared/board-events'
 import { BOARD_POLL_MS, BoardStore } from '../work/activity-store'
 import { sameSnapshot } from '../snapshots'
+import { watchWindowVisibility } from '../visible-polling'
 import { readInbox, type InboxReadApi, type InboxSnapshot } from './readInbox'
 
 const REFRESH_EVENTS = new Set<CoreEvent['type']>([
@@ -66,6 +67,8 @@ export function useInboxSource(api: InboxReadApi = window.perkos, boardStore?: B
 
   useEffect(() => {
     let disposed = false
+    let visible = false
+    let wasVisible = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let proposalTimer: ReturnType<typeof setTimeout> | undefined
     let active: AbortController | undefined
@@ -83,7 +86,7 @@ export function useInboxSource(api: InboxReadApi = window.perkos, boardStore?: B
     }
     const start = () => {
       timer = undefined
-      if (disposed || active || !queued) return
+      if (disposed || !visible || active || !queued) return
       clearTimeout(proposalTimer)
       proposalTimer = undefined
       queued = false
@@ -108,7 +111,7 @@ export function useInboxSource(api: InboxReadApi = window.perkos, boardStore?: B
       })
     }
     const arm = () => {
-      if (active || timer !== undefined) return
+      if (!visible || active || timer !== undefined) return
       // Let the roster and permission events settle before reading after a scope change.
       const delay = urgent ? REFRESH_DELAY_MS : Math.max(REFRESH_DELAY_MS, lastRead + BOARD_POLL_MS - Date.now())
       timer = setTimeout(start, delay)
@@ -130,13 +133,19 @@ export function useInboxSource(api: InboxReadApi = window.perkos, boardStore?: B
       // Routine events queue a follow-up instead of discarding every read while agents are active.
       arm()
     }
-    requestRefresh.current = () => new Promise(resolve => {
-      waiters.push(resolve)
-      schedule(false, true)
-    })
+    requestRefresh.current = () => {
+      if (!visible) {
+        schedule(false, true)
+        return Promise.resolve()
+      }
+      return new Promise(resolve => {
+        waiters.push(resolve)
+        schedule(false, true)
+      })
+    }
 
     const offBoards = boards.subscribeBoards((id, nodeId) => {
-      if (project === undefined) return
+      if (!visible || project === undefined) return
       const next = project()
       setSnapshot({ ...next, loading: false })
       // A proposal can expire when its target changes, without a new chat event.
@@ -165,8 +174,26 @@ export function useInboxSource(api: InboxReadApi = window.perkos, boardStore?: B
     })
     const focus = () => schedule(false, true)
     window.addEventListener('focus', focus)
-    queued = true
-    start()
+    const stopVisibility = watchWindowVisibility(window, isVisible => {
+      visible = isVisible
+      if (visible) {
+        if (wasVisible) schedule(false, true)
+        else {
+          wasVisible = true
+          queued = true
+          start()
+        }
+        return
+      }
+      clearTimeout(timer)
+      timer = undefined
+      clearTimeout(proposalTimer)
+      proposalTimer = undefined
+      active?.abort()
+      queued = true
+      // Deferred reads pick up on restore. Release controls waiting on a refresh.
+      finish()
+    })
     return () => {
       disposed = true
       queued = false
@@ -175,6 +202,7 @@ export function useInboxSource(api: InboxReadApi = window.perkos, boardStore?: B
       active?.abort()
       off()
       offBoards()
+      stopVisibility()
       window.removeEventListener('focus', focus)
       requestRefresh.current = async () => {}
       finish()
