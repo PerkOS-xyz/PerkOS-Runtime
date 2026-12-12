@@ -346,7 +346,7 @@ interface Session {
 
 interface LinkedInferenceProvider {
   source: LocalInference
-  confirm(peer: LinkedInferencePeer, binding: LinkedInferenceBinding, offer: LinkedInferenceOffer, signal: AbortSignal): Promise<boolean>
+  confirm(peer: LinkedInferencePeer, binding: LinkedInferenceBinding, offer: LinkedInferenceOffer, signal: AbortSignal): Promise<boolean | number>
 }
 
 interface LinkedInferenceHold {
@@ -927,13 +927,14 @@ export class RemoteAccess {
         const expiresAt = Math.min(Date.now() + durationMs, current.until ?? Infinity)
         const offer = { model, expiresAt, requestsLeft: requests, maxBodyBytes, maxOutputTokens }
         const consentSignal = AbortSignal.any([signal, sessionSignal])
-        if (!await provider.confirm(current.peer, binding, offer, consentSignal)) {
-          throw new LinkedInferenceRefused('The provider did not approve this reservation.')
-        }
+        const approved = await provider.confirm(current.peer, binding, offer, consentSignal)
+        if (approved === false) throw new LinkedInferenceRefused('The provider did not approve this reservation.')
+        const requestLimit = approved === true ? requests : approved
         consentSignal.throwIfAborted()
         checkOpening()
+        const { name, fingerprint } = current.peer
         const reservation = await provider.source.reserveForLink({
-          model, sessionSignal, expiresAt, signal: connection, check: checkOpening,
+          model, sessionSignal, expiresAt, signal: connection, check: checkOpening, client: { name, fingerprint, requestLimit },
           ended: id => {
             const hold = this.linkedInferenceHold
             if (hold?.id === id) {

@@ -27,6 +27,7 @@ interface Session {
 
 interface Reservation extends LocalInferenceReservation {
   engine?: { route: EngineRoute; slot: LocalEngineSlot }
+  linkedContextWindow?: number
   digest?: Buffer
   usage: LocalInferenceReservationUsage
   controller: AbortController
@@ -36,6 +37,7 @@ interface Reservation extends LocalInferenceReservation {
 
 interface LinkedReservation {
   model: string
+  client?: NonNullable<LocalInferenceReservation['linkedClient']>
   sessionSignal: AbortSignal
   expiresAt: number
   signal: AbortSignal
@@ -185,7 +187,9 @@ export class LocalInference {
 
   reservation(): LocalInferenceReservation | null {
     const reservation = this.session && this.activeReservation(this.session)
-    return reservation === undefined ? null : reservationView(reservation)
+    if (reservation === undefined) return null
+    const { linkedClient } = reservation
+    return { ...reservationView(reservation), ...(linkedClient && { linkedClient: { ...linkedClient } }) }
   }
 
   reservationUsage(): LocalInferenceReservationUsage | null {
@@ -219,7 +223,7 @@ export class LocalInference {
   linkedModels(id: string): LinkedInferenceModels | undefined {
     const reservation = this.session && this.activeReservation(this.session)
     if (reservation?.id !== id || reservation.digest !== undefined) return undefined
-    const contextWindow = reservation.engine?.route.contextWindow
+    const contextWindow = reservation.linkedContextWindow
     if (contextWindow === undefined || !Number.isSafeInteger(contextWindow) || contextWindow <= LOCAL_INFERENCE_RESERVATION.maxOutputTokens) {
       return undefined
     }
@@ -276,6 +280,12 @@ export class LocalInference {
   private async openReservation(key: string | undefined, linked?: LinkedReservation): Promise<{ origin: string; reservation: Reservation }> {
     const session = this.session
     if (session === undefined) throw new Error('Start the local API first.')
+    const { durationMs, requests } = LOCAL_INFERENCE_RESERVATION
+    const linkedClient = linked?.client === undefined ? undefined : { ...linked.client }
+    const requestLimit = linkedClient === undefined ? requests : linkedClient.requestLimit
+    if (!Number.isSafeInteger(requestLimit) || requestLimit < 1 || requestLimit > requests) {
+      throw new Error('The linked inference request limit is invalid.')
+    }
     const check = () => {
       linked?.sessionSignal.throwIfAborted()
       linked?.signal.throwIfAborted()
@@ -307,7 +317,6 @@ export class LocalInference {
       check()
       if (current.model !== model) throw new Error('The selected model changed. Try again.')
     }
-    const { durationMs, requests } = LOCAL_INFERENCE_RESERVATION
     const now = Date.now()
     const expiresAt = Math.min(now + durationMs, linked?.expiresAt ?? Infinity)
     if (expiresAt <= now) throw new Error('The inference reservation has expired.')
@@ -324,7 +333,8 @@ export class LocalInference {
     const end = () => this.endReservation(session, id)
     const reservation = {
       // A linked reservation is usable only by its authorized link. It has no loopback bearer.
-      id, model, usage, engine, digest: key === undefined ? undefined : credentialDigest(key), requestsLeft: requests, expiresAt,
+      id, model, usage, engine, digest: key === undefined ? undefined : credentialDigest(key), requestsLeft: requestLimit, expiresAt,
+      linkedClient, linkedContextWindow: linked === undefined ? undefined : route?.contextWindow,
       controller, timer: setTimeout(end, expiresAt - now).unref(),
       detachLink: linked === undefined ? undefined : () => {
         linked.signal.removeEventListener('abort', end)
@@ -577,6 +587,7 @@ export class LocalInference {
         slot.release()
       }
       session.busy = false
+      if (charged && reserved?.linkedClient !== undefined && session.reservation === reserved) this.reservationChanged?.()
     }
   }
 }

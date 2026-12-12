@@ -649,15 +649,21 @@ it('asks for an exact linked inference reservation in a registered desktop', asy
   const offer = { model: 'local-model', expiresAt: Date.now() + 60_000, requestsLeft: 8, maxBodyBytes: 32768, maxOutputTokens: 512 }
   const controller = new AbortController()
   message.mockResolvedValueOnce({ response: 1 })
-  await expect(confirm(peer, binding, offer, controller.signal)).resolves.toBe(true)
+  await expect(confirm(peer, binding, offer, controller.signal)).resolves.toBe(1)
   expect(message).toHaveBeenCalledExactlyOnceWith(first.window, expect.objectContaining({
     message: 'Reserve this model for a linked Desk?',
     detail: expect.stringContaining('Desk desk · Build seat builder · Agent agent'),
+    buttons: ['Cancel', 'Reserve 1 request', 'Reserve 8 requests'],
     defaultId: 0, cancelId: 0, signal: controller.signal,
   }))
+  expect(message).toHaveBeenCalledWith(first.window, expect.objectContaining({ detail: expect.stringContaining('Computer Linked Mac · ABCD') }))
+  message.mockResolvedValueOnce({ response: 2 })
+  await expect(confirm(peer, binding, offer, controller.signal)).resolves.toBe(8)
+  message.mockResolvedValueOnce({ response: 0 })
+  await expect(confirm(peer, binding, offer, controller.signal)).resolves.toBe(false)
   controller.abort()
   await expect(confirm(peer, binding, offer, controller.signal)).rejects.toThrow('aborted')
-  expect(message).toHaveBeenCalledOnce()
+  expect(message).toHaveBeenCalledTimes(3)
 })
 
 it('passes the historical Review marker only from a registered desktop main frame', async () => {

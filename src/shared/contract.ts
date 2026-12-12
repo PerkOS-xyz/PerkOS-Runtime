@@ -1574,6 +1574,7 @@ export interface LocalInferenceReservation {
   model: string
   expiresAt: number
   requestsLeft: number
+  linkedClient?: { name: string; fingerprint: string; requestLimit: number }
 }
 
 export type LocalInferenceReservedConnection = LocalInferenceReservation & LocalInferenceConnection

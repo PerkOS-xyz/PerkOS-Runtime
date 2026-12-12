@@ -55,7 +55,7 @@ For image questions, select the supported model under **Settings → Models** an
 
 On the desktop, choose an installed model under **Settings → Models**, then open **Local inference API** and press **Start API**. Select **Chat Completions**, **Responses**, or **Messages**. Copy the address and key into the client, enter the model ID shown in PerkOS, and choose **Test connection**. Clients using Chat Completions or Responses send the key as a bearer token. Clients using Messages can send it as `x-api-key`.
 
-**Inference reservations** shows when this computer has reserved a slot for a local client or approved a linked Desk. Use **Check reservation** to refresh the current state. Choose **Revoke reservation** to release that slot and keep the local API running.
+**Inference reservations** shows when this computer has reserved a slot for a local client or approved a linked Desk. For a linked Desk, check the computer fingerprint and choose one request or the standard eight when approving. Models shows the approved computer and its allowance. When the allowance is used, the provider frees the slot and the linked Desk can still check or release its reservation. Use **Revoke reservation** to end the reservation and keep the local API running.
 
 The API serves text, streaming and function calls handled by the client. Send conversation history with each request. To cancel a stream, close the request in the client. **Stop API** closes the connection and invalidates its key. The endpoint is available to clients on the same computer.
 

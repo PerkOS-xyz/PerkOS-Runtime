@@ -74,6 +74,22 @@ it('requests the exact local Desk builder seat and exposes only the confirmed mo
   } finally { await dispose() }
 })
 
+it('keeps exhausted capacity visible and allows the client to release it explicitly', async () => {
+  const { ctx, bot, client, project, provider, models, release, dispose } = await fixture()
+  try {
+    const task = ctx.projects.createTask({ projectId: project.id, name: 'Waiting work', agentId: bot.id })
+    const view = await client.request(project.id, 'triage', provider.id)
+    expect(view.tasks).toMatchObject([{ id: task.id }])
+    models.mockResolvedValueOnce({ model: 'provider-model', contextWindow: 32_768,
+      requestsLeft: 0, maxBodyBytes: LOCAL_INFERENCE_RESERVATION.maxBodyBytes, maxOutputTokens: LOCAL_INFERENCE_RESERVATION.maxOutputTokens })
+    expect(await client.check(project.id)).toMatchObject({ reservation: { requestsLeft: 0 }, tasks: [] })
+    expect(() => client.selectTask(task, view.tasks![0]!.selection)).toThrow('approving a linked inference reservation')
+    expect(release).not.toHaveBeenCalled()
+    expect((await client.release(project.id)).reservation).toBeUndefined()
+    expect(release).toHaveBeenCalledOnce()
+  } finally { await dispose() }
+})
+
 it('returns the approved capacity when the project changes before consent finishes', async () => {
   const { ctx, client, project, provider, open, grant, models, release, dispose } = await fixture()
   let approve!: (grant: LinkedInferenceGrant) => void
