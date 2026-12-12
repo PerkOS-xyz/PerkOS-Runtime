@@ -411,6 +411,7 @@ export class DeskHandoffs {
   private async reviewCheckSummary(task: Task, ref: ReviewCheckRef): Promise<DeskHandoffCheckSummary> {
     const linked = this.localReviewCheck(task, ref)
     if (linked === undefined) return { state: 'unavailable' }
+    // Silent: A failed historical read is reported as unavailable in the summary.
     const receipt = await savedReviewCheck(this.ctx, task.id, task.projectId, linked.attempt, ref).catch(() => undefined)
     const current = this.ctx.projects.task(task.id, task.projectId)
     if (receipt === undefined || current === undefined || !isDeepStrictEqual(this.localReviewCheck(current, ref), linked)) {

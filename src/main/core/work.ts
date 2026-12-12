@@ -9024,6 +9024,7 @@ export class Work extends Service {
       const { computer, sourceTaskId, sourceProjectId, request } = check
       const reply = await untilStopped(this.ctx.nodes.call(computer, REVIEW_CRITERION_CHECK,
         [sourceTaskId, sourceProjectId, request], AT_THE_WINDOW), AbortSignal.any([signal, AbortSignal.timeout(3_000)]))
+      // Silent: A timeout or failed link leaves the optional historical check unavailable.
         .catch(() => undefined)
       const receipt = readReviewCheckReceipt(reply)
       if (receipt === undefined || signal.aborted || !isDeepStrictEqual(current()?.check, check)) return undefined
