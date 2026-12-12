@@ -90,6 +90,15 @@ const reason = (value: unknown): string => (value instanceof Error ? value.messa
 /** How long the welcome's loading line takes; the startup checks run meanwhile. */
 const WELCOME_MS = 10000
 
+function ConfirmDesktopStartup({ interactive }: { interactive: boolean }) {
+  useEffect(() => {
+    // A startup effect in this view can still throw and send it to the fallback.
+    const confirmation = setTimeout(() => window.runtimeLifecycle?.confirmStartup?.(interactive), 0)
+    return () => clearTimeout(confirmation)
+  }, [interactive])
+  return null
+}
+
 export function App() {
   const [liveStore] = useState(() => new LiveStore())
   const [boardStore] = useState(() => new BoardStore(async (id, nodeId) => nodeId === undefined
@@ -878,6 +887,8 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
     return (
       <div className="first-run">
         <Embers />
+        {/* The welcome waits for visibility, even after a hidden desktop has initialized. */}
+        {(screen !== 'welcome' || loaded) && <ConfirmDesktopStartup interactive={screen !== 'welcome'} />}
         {screen === 'welcome'
           ? <Welcome phase={loaded && welcomed && configured ? 'ready' : 'checking'} duration={WELCOME_MS} running={showing} checks={checks} version={welcomeVersion} onSplashActive={setSplashActive} />
           : screen === 'names'
@@ -1072,6 +1083,7 @@ function WindowContent({ liveStore, inboxApi, boardStore }: { liveStore: LiveSto
 
       {/* One boundary for the main view shown, new for each view: a view that fails offers a reload, the rest of the window stays. */}
       <ViewBoundary key={view} view={view}>
+      <ConfirmDesktopStartup interactive />
       {view === 'home'
         ? (
           <LiveHome

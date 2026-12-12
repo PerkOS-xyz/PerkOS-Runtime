@@ -3,7 +3,7 @@
  * The window is sandboxed with context isolation; it only reaches the core
  * through the preload bridge.
  */
-import { AutoUpdate, recordUpdateLaunch, runUpdateCommand, updateEnabled, verifiedMergeTree, verifyUpdateTag, type PendingUpdateWait } from './core/auto-update'
+import { AutoUpdate, recordUpdateLaunch, recordUpdateReady, runUpdateCommand, updateEnabled, verifiedMergeTree, verifyUpdateTag, type PendingUpdateWait } from './core/auto-update'
 import { scheduledMainChecks } from './core/update-evidence'
 import { githubRepo } from './core/git'
 import { checkLine } from './core/check-line'
@@ -76,11 +76,17 @@ async function main(): Promise<void> {
   guardProcess(crashes, process, app)
   if (!app.requestSingleInstanceLock({ dataDir })) { app.exit(0); return }
   const root = resolve(import.meta.dirname, '../..')
-  try { recordUpdateLaunch(dataDir, root, __PERKOS_COMMIT__) }
-  catch (error) { crashes.record('warn', 'watchdog.failed', 'Could not record the update launch', { message: String(error) }) }
   const release = acquireInstanceLock(dataDir)
   if (!release) { app.exit(0); return }
-  process.once('exit', release)
+  let acknowledgeUpdateQuit: (() => void) | undefined
+  let stoppedCleanly = false
+  process.once('exit', code => {
+    try { if (code === 0 && stoppedCleanly) acknowledgeUpdateQuit?.() }
+    catch (error) { crashes.record('warn', 'watchdog.failed', 'Could not confirm the updated app quit', { message: String(error) }) }
+    finally { release() }
+  })
+  try { recordUpdateLaunch(dataDir, root, __PERKOS_COMMIT__) }
+  catch (error) { crashes.record('warn', 'watchdog.failed', 'Could not record the update launch', { message: String(error) }) }
   let primaryWindow: BrowserWindow | undefined
   let openRequested = false
   let windowPainted = false
@@ -346,6 +352,19 @@ async function main(): Promise<void> {
     stopWatching()
   }
   const rendererUrl = process.env['ELECTRON_RENDERER_URL']
+  if (!app.isPackaged && rendererUrl === undefined) {
+    // Loading the HTML can succeed even when the app cannot draw its first view.
+    const confirmStartup = (event: Electron.IpcMainEvent, interactive: unknown): void => {
+      if (event.sender !== window.webContents || !fromAppWindow(event)) return
+      if (typeof interactive !== 'boolean') return
+      if (!interactive && (!startHidden || openRequested || window.isVisible())) return
+      ipcMain.removeListener('perkos:startup-rendered', confirmStartup)
+      try { acknowledgeUpdateQuit = recordUpdateReady(dataDir, root, __PERKOS_COMMIT__) }
+      catch (error) { crashes.record('warn', 'watchdog.failed', 'Could not confirm the updated app started', { message: String(error) }) }
+    }
+    ipcMain.on('perkos:startup-rendered', confirmStartup)
+    window.once('closed', () => ipcMain.removeListener('perkos:startup-rendered', confirmStartup))
+  }
   if (rendererUrl !== undefined) await window.loadURL(rendererUrl)
   else await window.loadFile(join(import.meta.dirname, '../renderer/index.html'))
 
@@ -537,6 +556,7 @@ async function main(): Promise<void> {
     failed: error => ctx.get('log')?.error('app.lifecycle', 'lifecycle.ts finish', error),
     stopping: () => { watchdog.stop(); ctx.nodes.updater?.beginQuit() },
     stopServer: shutdownBuiltinEngines,
+    stopped: () => { stoppedCleanly = true },
     dispose: async () => {
       noteStopping(ctx, 'quit')
       if (ctx.brakes.stopped !== true) await ctx.nodes.updater?.applyOnQuit()

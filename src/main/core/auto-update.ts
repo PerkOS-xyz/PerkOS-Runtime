@@ -2,9 +2,9 @@ import { type JournalEvent } from '../../shared/journal-events'
 import type { Context } from '@deepseek-ai/cordis'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { writeFileSync } from 'node:fs'
+import { readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { access, rm, symlink, rename, writeFile } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
+import { dirname, isAbsolute, join } from 'node:path'
 import { promisify, stripVTControlCharacters } from 'node:util'
 import { agentEnvironment } from './agent-env'
 import { projectEnvironment } from './project-env'
@@ -16,6 +16,7 @@ import { readJson, writeJson } from './store'
 import type { DatabaseBackup } from './update-backup'
 import { parseBuildNumber } from '../../shared/build-version'
 import type { ComputerVersion, IdleUpdateAnswer, Project, UpdateAnswer, UpdateRelease } from '../../shared/contract'
+import { instanceLockPath } from '../instance-lock'
 import { matchesUpdateRelease, readUpdateRelease, updateCommitPattern as fullOid } from '../../shared/update-release'
 
 type UpdateDecision = Exclude<UpdateAnswer, 'unsupported' | 'no-answer'>
@@ -142,18 +143,73 @@ type UpdateResult = { outcome: 'succeeded'; target: string } | { outcome: 'faile
 const UPDATE_RESULT_FILE = 'update-result.json'
 const UPDATE_RECOVERY_FILE = 'update-recovery.json'
 const UPDATE_LAUNCH_MARKER = 'launch-attempt'
+const UPDATE_READY_MARKER = 'startup-confirmed.json'
+const UPDATE_QUIT_MARKER = 'quit-confirmed.json'
 type PreparedUpdate = { before: string; target: string; temporary: string; folders: string[] }
 export type PendingUpdateWait = { before: string; target: string; since: number }
 
-export function recordUpdateLaunch(dataDir: string, root: string, commit: string): void {
+function updateRecoveryDirectory(dataDir: string, root: string, commit: string): string | undefined {
   const recovery = readJson(join(dataDir, UPDATE_RECOVERY_FILE), undefined) as { root?: unknown; target?: unknown; temporary?: unknown } | undefined
-  if (recovery?.root !== root || recovery.target !== commit || typeof recovery.temporary !== 'string') return
+  if (recovery?.root === root && recovery.target === commit && typeof recovery.temporary === 'string' && isAbsolute(recovery.temporary)) return recovery.temporary
+}
+
+export function recordUpdateLaunch(dataDir: string, root: string, commit: string): void {
+  const temporary = updateRecoveryDirectory(dataDir, root, commit)
+  if (temporary === undefined) return
   try {
-    // The backup directory identifies this activation, even when retrying the same commit.
-    writeFileSync(join(recovery.temporary, UPDATE_LAUNCH_MARKER), '', { flag: 'wx', mode: 0o600 })
+    // Existing watchdogs also wait for this empty file when an update is installed on Quit.
+    writeFileSync(join(temporary, UPDATE_LAUNCH_MARKER), '', { flag: 'wx', mode: 0o600 })
   } catch (error) {
     // The backup may already have been removed, or an earlier launch marked it.
     if (!['ENOENT', 'EEXIST'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error
+  }
+}
+
+/** Confirm the updated desktop after core and the built renderer have started under this profile's lock. */
+export function recordUpdateReady(dataDir: string, root: string, commit: string): (() => void) | undefined {
+  const temporary = updateRecoveryDirectory(dataDir, root, commit)
+  if (temporary === undefined) return
+  const pid = process.pid
+  const file = join(temporary, UPDATE_READY_MARKER)
+  const quit = join(temporary, UPDATE_QUIT_MARKER)
+  const lock = instanceLockPath(dataDir)
+  const confirmation = JSON.stringify({ dataDir, root, target: commit, temporary, pid })
+  const ownsProfile = () => readFileSync(lock, 'utf8') === String(pid)
+  const write = (marker: string) => {
+    // Write in the original backup folder. A stale descriptor must not recreate a removed backup.
+    const staged = marker + '.' + pid + '.tmp'
+    writeFileSync(staged, confirmation, { mode: 0o600, flush: true })
+    renameSync(staged, marker)
+  }
+  try {
+    if (!ownsProfile()) return
+    // A later launch must preserve a confirmed Quit until the watchdog can read it.
+    if (hasConfirmedUpdateQuit(file, quit, { dataDir, root, target: commit, temporary })) return
+    write(file)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    return
+  }
+  return () => {
+    try {
+      if (ownsProfile() && readFileSync(file, 'utf8') === confirmation) write(quit)
+    } catch (error) {
+      // The watchdog can retire the backup while the app is closing.
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    }
+  }
+}
+
+function hasConfirmedUpdateQuit(readyFile: string, quitFile: string, scope: { dataDir: string; root: string; target: string; temporary: string }): boolean {
+  try {
+    const text = readFileSync(readyFile, 'utf8')
+    if (readFileSync(quitFile, 'utf8') !== text) return false
+    const proof = JSON.parse(text) as Partial<typeof scope & { pid: number }> | null
+    return proof?.dataDir === scope.dataDir && proof.root === scope.root && proof.target === scope.target && proof.temporary === scope.temporary
+      && typeof proof.pid === 'number' && Number.isSafeInteger(proof.pid) && proof.pid > 0
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return false
+    throw error
   }
 }
 
@@ -963,7 +1019,7 @@ export class AutoUpdate {
 /** Runs outside Electron so quitting or a broken new binary cannot stop recovery. */
 export function recoveryScript(config: { root: string; temporary: string; before: string; target?: string; port: number; parent: number; folders: string[]; logFile: string; database?: DatabaseBackup; waitForLaunch?: boolean }): string {
   return `
-const { root, temporary, before, target, port, parent, folders, logFile, database, waitForLaunch } = ${JSON.stringify(config)};
+const { root, temporary, before, target, parent, folders, logFile, database, waitForLaunch } = ${JSON.stringify(config)};
 const fs = require('node:fs/promises');
 const { dirname, join } = require('node:path');
 const { execFileSync, spawn } = require('node:child_process');
@@ -985,15 +1041,29 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
       await sleep(1000);
     }
   }
+  const readyFile = join(temporary, ${JSON.stringify(UPDATE_READY_MARKER)});
+  const quitFile = join(temporary, ${JSON.stringify(UPDATE_QUIT_MARKER)});
+  const confirmed = async () => {
+    try {
+      const text = await fs.readFile(readyFile, 'utf8');
+      const ready = JSON.parse(text);
+      if (!target || ready?.dataDir !== dataDir || ready.root !== root || ready.target !== target || ready.temporary !== temporary
+        || !Number.isSafeInteger(ready.pid) || ready.pid <= 0 || ready.pid === parent) return false;
+      // Silent: A missing or unreadable Quit marker leaves the live profile lock as the startup check.
+      if (await fs.readFile(quitFile, 'utf8').catch(() => undefined) === text) return true;
+      if (await fs.readFile(lockFile, 'utf8') !== String(ready.pid)) return false;
+      process.kill(ready.pid, 0);
+      return await fs.readFile(lockFile, 'utf8') === String(ready.pid);
+    } catch { return false; }
+  };
+  const retire = () => fs.rm(temporary, { recursive: true, force: true });
   const deadline = Date.now() + 90000;
   while (Date.now() < deadline) {
-    try {
-      await fetch('http://127.0.0.1:' + port, { signal: AbortSignal.timeout(1000) });
-      await fs.rm(temporary, { recursive: true, force: true });
-      return;
-    } catch {}
+    try { await fs.access(temporary); } catch { return; }
+    if (await confirmed()) { await retire(); return; }
     await sleep(1000);
   }
+  if (await confirmed()) { await retire(); return; }
   // Hold the same lock as the app while changing its checkout and database.
   try {
     const pid = Number(await fs.readFile(lockFile, 'utf8'));
@@ -1008,15 +1078,18 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
     throw error;
   }
   try {
+    try { await fs.access(temporary); } catch { return; }
+    // Quit can finish between the last probe and acquiring the now-free lock.
+    if (await confirmed()) { await retire(); return; }
     if (target) {
       const resultFile = join(dataDir, ${JSON.stringify(UPDATE_RESULT_FILE)});
-      const error = 'Update to ' + target.slice(0, 7) + ' failed at relaunch\\nApp did not answer within 90 seconds';
+      const error = 'Update to ' + target.slice(0, 7) + ' failed at relaunch\\nApp did not confirm desktop startup within 90 seconds';
       try {
         await fs.writeFile(resultFile + '.tmp', JSON.stringify({ outcome: 'failed', target, error }), { mode: 0o600 });
         await fs.rename(resultFile + '.tmp', resultFile);
       } catch { /* Silent: a failed result write must not stop rollback, which logs its own result below. */ }
     }
-    await fs.appendFile(logFile, JSON.stringify({ event: 'update.step_failed', step: 'relaunch', reason: 'App did not answer within 90 seconds' }) + '\\n');
+    await fs.appendFile(logFile, JSON.stringify({ event: 'update.step_failed', step: 'relaunch', reason: 'App did not confirm desktop startup within 90 seconds' }) + '\\n');
     if (database) {
       const { file, snapshot, marker } = database;
       const discarded = join(dirname(snapshot), 'rolled-back-' + require('node:crypto').randomUUID() + '.db');

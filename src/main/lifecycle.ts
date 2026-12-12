@@ -10,6 +10,8 @@ export function keepRunning(window: BrowserWindow, options: {
   stopping?: () => void
   stopServer: () => Promise<void>
   dispose: () => Promise<void>
+  /** Both parts of an accepted Quit completed. */
+  stopped?: () => void
   /** Told when the stop failed, so it reaches the journal: the console is lost in the packaged app. */
   failed?: (error: unknown) => void
   /** More entries for the icon's menu, between Open and Quit. */
@@ -63,10 +65,13 @@ export function keepRunning(window: BrowserWindow, options: {
     quitting = true
     unsubscribe()
     tray.destroy()
+    let clean = true
+    const failed = (error: unknown) => { clean = false; options.failed?.(error); console.error('[quit]', error) }
     void options.stopServer()
-      .catch(error => { options.failed?.(error); console.error('[quit]', error) })
+      .catch(failed)
       .then(options.dispose)
-      .catch(error => { options.failed?.(error); console.error('[quit]', error) })
+      .then(() => { if (clean) options.stopped?.() })
+      .catch(failed)
       .finally(() => {
         // Retry outside the close event if Electron leaves the process running.
         app.once('window-all-closed', () => setImmediate(() => app.quit()))
