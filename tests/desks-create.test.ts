@@ -2511,6 +2511,60 @@ describe('custom board creation', () => {
   })
 })
 
+it('prepares one held first task from the single required builder of a local Desk import', async () => {
+  const profile = catalogueFolder()
+  const file = join(profile, 'inbox-response.desk.json')
+  writeFileSync(file, JSON.stringify({
+    ...supportTriage, id: 'inbox-response', name: 'Inbox Response',
+    steps: [...supportTriage.steps, { id: 'access', title: 'Access', questions: [{ id: 'choose-access', kind: 'power', asks: 'project.access' }] }],
+  }))
+  const ctx = await core(profile)
+  const api = createApi(ctx, { local: true, pickFolder: async () => undefined, openExternal: async () => {}, pickDesk: async () => file })
+  try {
+    ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'imported-tools', worksInFolders: true, accessLevels: ['ask', 'full'] }))
+    const previewId = await api.handlers['desks.importFile']!()
+    const wrongRole = ctx.bots.create({ name: 'Researcher', role: 'researcher', runtime: 'imported-tools', model: '', instructions: '' })
+    const firstTask = { requestId: randomUUID(), name: 'Write the intake note', prompt: 'Write the next action.', acceptance: 'Cite the triage summary.' }
+    const folder = plainFolder()
+    const input = {
+      deskId: previewId, version: 1, orgId: ctx.orgs.active(), firstTask,
+      answers: { values: { name: 'Receiving Inbox', folder }, seats: { triage: { create: { name: 'Intake builder', runtime: 'imported-tools' } } }, power: {} },
+    }
+    const create = api.handlers['desks.create']!
+    await expect(create({ ...input, answers: { ...input.answers, seats: { triage: { agentId: wrongRole.id } } } }))
+      .rejects.toThrow(/choose a builder/i)
+    await expect(create({ ...input, answers: { ...input.answers, seats: { triage: { create: { name: 'Text only', runtime: 'fake' } } } } }))
+      .rejects.toThrow(/work in the imported Desk/i)
+    expect(ctx.projects.list()).toEqual([])
+    const made = await create(input) as Awaited<ReturnType<Context['desks']['create']>>
+    expect(made.project).toMatchObject({ folder, desk: { id: 'inbox-response' } })
+    expect(made.project.access ?? 'ask').toBe('ask')
+    expect(made.project.review).toBe('person')
+    expect(made.firstTask).toMatchObject({ status: 'Backlog', dispatchState: 'held', agentId: made.agents[0]!.id })
+    expect(made.firstTask?.attempt).toBeUndefined()
+    const replay = await create(input) as Awaited<ReturnType<Context['desks']['create']>>
+    expect(replay.firstTask?.id).toBe(made.firstTask?.id)
+    expect(ctx.projects.board(made.project.id)).toHaveLength(1)
+    await expect(create({ ...input, firstTask: { ...firstTask, acceptance: 'Changed.' } })).rejects.toThrow(/answers changed/i)
+    expect(ctx.projects.list()).toHaveLength(1)
+
+    const git = repository()
+    const explicit = await create({
+      ...input, firstTask: { ...firstTask, requestId: randomUUID() },
+      answers: {
+        ...input.answers, values: { name: 'Repository Inbox', folder: git }, power: { 'project.access': 'full' },
+      },
+    }) as Awaited<ReturnType<Context['desks']['create']>>
+    expect(explicit.project).toMatchObject({ folder: git, access: 'full', review: 'person' })
+    expect(explicit.firstTask).toMatchObject({ status: 'Backlog', dispatchState: 'held' })
+    expect(explicit.firstTask?.attempt).toBeUndefined()
+    expect(ctx.projects.board(explicit.project.id)).toHaveLength(1)
+  } finally {
+    api.dispose()
+    await ctx.fiber.dispose()
+  }
+})
+
 it('previews a portable Support Desk privately and preserves its no-Git guard on creation', async () => {
   const dir = catalogueFolder()
   const file = join(dir, 'support.desk.json')

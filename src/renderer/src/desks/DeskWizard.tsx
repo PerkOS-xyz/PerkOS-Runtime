@@ -237,10 +237,10 @@ export function DeskWizard({ deskId, getDesk = loadDesk, org, bots, runtimes, se
   const folderNeedsLookup = desk?.steps[step]?.questions.some(each => each.kind === 'folder') === true
     && folderPath !== (state?.look?.folder ?? '')
   const blocked = desk === undefined || state === undefined ? undefined : firstProblem(desk, state, bots, org.id)
-  const offerTask = desk !== undefined && !onDevice && firstTaskSeat(desk) !== undefined
+  const offerTask = desk !== undefined && !onDevice && firstTaskSeat(desk, deskId) !== undefined
   const wantsFirstTask = offerTask && addFirstTask
   const confirmInChat = wantsFirstTask && onStageConfirmation !== undefined
-  const preview = wantsFirstTask && state !== undefined ? firstTaskPreview(desk, state, bots, runtimes) : undefined
+  const preview = wantsFirstTask && state !== undefined ? firstTaskPreview(desk, state, bots, runtimes, deskId) : undefined
   const firstTaskProblem = !wantsFirstTask ? undefined : preview?.problem
     ?? (Object.values(firstTask).some(value => value.trim() === '') ? 'Enter the first task’s name, objective and acceptance criteria.' : undefined)
   const lines = useMemo(() => (desk === undefined || state === undefined ? undefined : summary(desk, state, bots, runtimes, org.name)), [desk, state, bots, runtimes, org.name])

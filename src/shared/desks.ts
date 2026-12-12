@@ -467,6 +467,10 @@ export function serializeDeskForPublish(value: unknown): string {
   return JSON.stringify(readDesk(value))
 }
 
+export function isDeskImport(id: string): boolean {
+  return /^local-import-[0-9a-f]{24}$/.test(id)
+}
+
 export function isPortableDesk(desk: Desk): boolean {
   return desk.tier === 'public' && !desk.repository && !desk.release && !desk.pluginsLock && !desk.seats.some(seat => seat.uses?.length)
 }
