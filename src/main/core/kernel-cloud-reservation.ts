@@ -308,6 +308,35 @@ export function cloudActivationArchiveDigest(archive: CloudArchive) {
   return digest
 }
 
+/** Match the destination's request digest for the coverage of this exact materialized task. */
+export function cloudActivationRequestDigest(archive: CloudArchive, subject: ActivationSubject): string {
+  const command = activateTaskCommand
+  const { destinationReceiptId, materializedReceiptId, sourceReceiptId, archiveDigest, taskId, taskRevision } = subject
+  const { coverageProof } = archive
+  const coverage = field(coverageProof, 'coverage')
+  const materialization = archiveMaterializationProofs(archive, cloudStagingAttestationDigest(archive))
+  const receipt = field(materialization?.sourceProof, 'receipt')
+  const attestation = field(materialization?.contentProof, 'attestation')
+  const provenance = field(materialization?.provenanceProof, 'provenance')
+  const manifestProof = field(archive.proofs, 'manifest')
+  const manifest = field(manifestProof, 'manifest')
+  requireReceipt(validActivationSubject(subject) && Boolean(materialization) && signed(manifestProof) && signed(coverageProof) &&
+    hasProofFields(coverageProof, 'coverage', 'signature') && field(receipt, 'receiptId') === sourceReceiptId &&
+    field(attestation, 'sourceReceiptId') === sourceReceiptId && field(attestation, 'taskId') === taskId &&
+    field(attestation, 'taskRevision') === taskRevision && sha256(field(attestation, 'payloadDigest')) &&
+    field(manifest, 'sourceReceiptId') === sourceReceiptId, command)
+  const sourceReceiptDigest = kernelPayloadDigest(receipt)
+  requireReceipt(field(attestation, 'sourceReceiptDigest') === sourceReceiptDigest &&
+    field(manifest, 'sourceReceiptDigest') === sourceReceiptDigest, command)
+  const materializationDigest = kernelPayloadDigest({ taskId, taskRevision,
+    createdMs: field(provenance, 'createdMs'), updatedMs: field(provenance, 'updatedMs'),
+    payloadDigest: field(attestation, 'payloadDigest'), provenance })
+  const expectedCoverage = { format: 'perkos.single-task-source-coverage/v1', sourceReceiptId, sourceReceiptDigest,
+    archiveDigest, taskId, manifestDigest: kernelPayloadDigest(manifest), materializationDigest, principalContinuity: 'unverified' }
+  requireReceipt(isDeepStrictEqual(coverage, expectedCoverage), command)
+  return kernelPayloadDigest({ destinationReceiptId, materializedReceiptId, coverage })
+}
+
 /** Open admission only for the approved materialized task. The signed proofs exclude archive bytes. */
 export async function activateKernelCloudTask(options: Pick<Reservation, 'intent' | 'destination' | 'deviceIdentity'> & {
   subject: ActivationSubject; archive: CloudArchive; grant: { token: string; expiresAt: string }
