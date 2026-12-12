@@ -4,6 +4,7 @@ import { kernelRunCanRetry, type KernelAdmissionView, type KernelCloudTransferPr
 export function KernelProject({ projectId }: { projectId: string }) {
   const id = useId()
   const [projectView, setProjectView] = useState<{ projectId: string; view: KernelExecutionView }>()
+  const [cloudPreviewSession, setCloudPreviewSession] = useState(0)
   const readView = useRef<() => Promise<void>>(undefined)
   const [task, setTask] = useState('')
   const [revision, setRevision] = useState('1')
@@ -34,6 +35,7 @@ export function KernelProject({ projectId }: { projectId: string }) {
     readView.current = read
     const stop = window.perkos.onEvent?.(event => {
       if (event.type === 'kernel-execution/view-changed' && event.projectId === projectId) void read().catch(() => undefined)
+      if (event.type === 'account' || event.type === 'knowledge/privacy') setCloudPreviewSession(value => value + 1)
     })
     void read().catch(() => undefined)
     return () => {
@@ -141,7 +143,7 @@ export function KernelProject({ projectId }: { projectId: string }) {
         if (await kernel.provisionCloudReservationKey(projectId)) setMessage('Cloud reservation key saved. Restart Runtime to load it.')
       })}>Install Cloud reservation key</button>}
     {message && <p role="status">{message}</p>}
-    {view.cloudTransferPreview && <CloudTransferPreview key={projectId} projectId={projectId}
+    {view.cloudTransferPreview && <CloudTransferPreview key={JSON.stringify([projectId, cloudPreviewSession])} projectId={projectId}
       reservationAvailable={view.cloudTransferReservation === true} />}
   </section>
 }
@@ -246,7 +248,20 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
     } finally { setBusy(false) }
   }
 
+  async function selectTask(revision: string): Promise<void> {
+    setBusy(true)
+    setError('')
+    try {
+      const result = await kernel.selectCloudTransferTask(projectId, revision)
+      if (result) setPreview(current => current?.taskSelection?.revision === revision ? { ...current, taskSelection: result } : current)
+    } catch (error) {
+      setPreview(undefined)
+      setError(error instanceof Error ? error.message : String(error))
+    } finally { setBusy(false) }
+  }
+
   const reservation = preview?.reservation
+  const taskSelection = preview?.taskSelection
   const recovering = reservation?.state === 'request-started'
   const approval = reserving ?? (preview?.approvalPending ? preview.revision : undefined)
   return <section aria-label="Cloud transfer preview">
@@ -262,9 +277,16 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
           Cloud transfer requires a separate flow.</p>
         : <button type="button" className="ghost" disabled={busy}
           onClick={() => void confirm(preview.revision)}>Record transfer intent</button>}
-      {reservation?.state === 'pending-import' && <p role="status">
-        Cloud destination reserved. Import pending in the last receipt. Receipt <code>{reservation.receiptId}</code>
-      </p>}
+      {reservation?.state === 'pending-import' && <>
+        <p role="status">Cloud destination reserved. Import pending in the last receipt. Receipt <code>{reservation.receiptId}</code></p>
+        {taskSelection ? <>
+          <p>Archived task <code>{taskSelection.taskId}</code> · Revision {taskSelection.taskRevision}</p>
+          {taskSelection.selected ? <p role="status">Task selected on this computer. Export requires separate approval.</p>
+            : <button type="button" className="ghost" disabled={busy} onClick={() => void selectTask(taskSelection.revision)}>
+              Select archived task
+            </button>}
+        </> : <p>Waiting for an archived task registered for this reservation.</p>}
+      </>}
       {reservation?.state === 'needs-recovery' && <p role="status">
         Restore the enrolled connection and matching reservation record to recover this transfer.
       </p>}

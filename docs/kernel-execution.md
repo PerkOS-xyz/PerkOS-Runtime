@@ -49,6 +49,10 @@ The record contains public transport certificates only. In the enrolled project'
 
 After recording the intent, choose **Reserve Cloud destination** and confirm on the desktop before approving in the browser. Runtime uses the account sign-in host for the browser approval and the separate enrolled issuer for the grant. Loading the profile makes no reservation requests. Headless Runtime keeps the reservation connector disabled.
 
+For a reservation with import pending, the archive operator can install a public `kernel-cloud-archived-task.json` record beside the enrollment. Use a regular JSON file of at most 2 KiB with exactly five fields. Copy `intentKey`, `sourceReceiptId`, `taskId` and `taskRevision` from the source Kernel's current, verified retained single-task archive registration (`RetainedTaskArchiveRegistration.intentKey` and `.subject`). Copy `destinationReceiptId` from the matching Kernel destination reservation receipt. The archive registration must be the one used by the source Kernel's operator-authorized archive reader for the enrolled principal.
+
+Open the Cloud preview and choose **Select archived task**. The native confirmation shows the exact task revision and both receipts. Runtime saves that selection once confirmed and recovers it after restarting with the matching account, archive registration and reservation. Remove the operator record to hide the selection. Export requires separate approval.
+
 For a trial with a separate sign-in host, launch Runtime with `PERKOS_ACCOUNT_ISSUER` set to the trial HTTPS issuer origin and `PERKOS_ACCOUNT_AUTHORIZE_URL` set to the trusted HTTPS sign-in page. Runtime opens Cloud approval on that page's origin. Use a fresh desktop data directory for the trial account.
 
 ## Follow an enrolled Cloud run

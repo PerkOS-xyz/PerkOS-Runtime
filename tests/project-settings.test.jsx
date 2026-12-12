@@ -304,6 +304,44 @@ it('recovers an uncertain Cloud reservation and restores the last receipt when r
   expect(reserveCloudTransfer.mock.calls).toEqual([['p', 'current'], ['p', 'current']])
 })
 
+it('selects the exact archived task after a separate action and clears it when access changes', async () => {
+  const recordedAt = '2026-12-10T12:00:00.000Z'
+  const key = 'cloud-intent'
+  const taskSelection = { taskId: 'archive-task', taskRevision: 1, revision: 'bound-task-version' }
+  const preview = { metadata: {}, projectName: 'Support', account: { chain: 'evm', wallet: 'fixture' }, key, revision: 'preview',
+    receipt: { state: 'recorded-locally', intentKey: key, recordedAt },
+    reservation: { state: 'pending-import', intentKey: key, receiptId: 'cloud-receipt', sourceReceiptId: 'source-receipt', recordedAt },
+    taskSelection }
+  const pending = Promise.withResolvers()
+  const view = async () => ({ available: true, cloudTransferPreview: true, cloudTransferReservation: true, admissions: [], runs: [] })
+  const previewCloudTransfer = vi.fn().mockResolvedValue(preview)
+  const selectCloudTransferTask = vi.fn().mockResolvedValueOnce(null).mockReturnValueOnce(pending.promise)
+  const listeners = new Set()
+  window.perkos.kernelExecution = { view, previewCloudTransfer, selectCloudTransferTask }
+  window.perkos.onEvent = listener => {
+    listeners.add(listener)
+    return () => listeners.delete(listener)
+  }
+  await render()
+  await click('Preview Cloud transfer')
+  expect(container.textContent).toContain('Archived task archive-task · Revision 1')
+  expect(selectCloudTransferTask).not.toHaveBeenCalled()
+  await click('Select archived task')
+  expect(selectCloudTransferTask).toHaveBeenCalledExactlyOnceWith('p', 'bound-task-version')
+  expect(container.textContent).not.toContain('Task selected on this computer')
+  await click('Select archived task')
+  await act(async () => {
+    for (const listener of listeners) listener({ type: 'account' })
+  })
+  await act(async () => pending.resolve({ ...taskSelection, selected: true }))
+  expect(container.textContent).not.toContain('archive-task')
+  expect(buttons('Select archived task')).toHaveLength(0)
+  previewCloudTransfer.mockResolvedValue({ ...preview, taskSelection: { ...taskSelection, selected: true } })
+  await click('Preview Cloud transfer')
+  expect(container.textContent).toContain('Task selected on this computer. Export requires separate approval.')
+  expect(buttons('Select archived task')).toHaveLength(0)
+})
+
 it('discloses file and note access under the Full access selection', async () => {
   await render()
   const access = field('Access')
