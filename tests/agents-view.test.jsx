@@ -282,16 +282,17 @@ it('refreshes no more than every ten seconds and makes no activity calls while A
 
 it.each(['agents', 'nodes'])('pauses linked activity in hidden %s even when Chromium remains visible', async page => {
   const initial = Promise.withResolvers()
-  const unsubscribe = vi.fn()
-  let windowChanged = noop
+  const listeners = new Set()
   vi.stubGlobal('runtimeLifecycle', {
     windowVisible: () => initial.promise,
     onWindowVisible: listener => {
-      windowChanged = listener
-      return unsubscribe
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
     },
   })
-  const native = visible => act(async () => windowChanged(visible))
+  const native = visible => act(async () => {
+    for (const listener of listeners) listener(visible)
+  })
   const advance = ms => act(async () => vi.advanceTimersByTimeAsync(ms))
   const activityCalls = () => call.mock.calls.filter(([, method]) => ['home.summary', 'tasks.work', 'chats.live'].includes(method))
   const doing = () => section(studio.name).querySelector('.agent-card-doing').textContent
@@ -299,6 +300,7 @@ it.each(['agents', 'nodes'])('pauses linked activity in hidden %s even when Chro
 
   expect(document.visibilityState).toBe('visible')
   await render(page)
+  expect(listeners.size).toBeGreaterThan(0)
   const beforeVisibility = activityCalls().length
   await native(false)
   await act(async () => initial.resolve(true))
@@ -320,9 +322,10 @@ it.each(['agents', 'nodes'])('pauses linked activity in hidden %s even when Chro
   expect(activityCalls()).toHaveLength(6)
   expect(doing()).toBe('Working on Refreshed on reopen')
   await render('home')
+  expect(listeners.size).toBe(0)
+  await native(true)
   await advance(20_000)
   expect(activityCalls()).toHaveLength(6)
-  expect(unsubscribe).toHaveBeenCalledOnce()
 })
 
 it('keeps the cached activity without an extra render on hidden node updates', async () => {
