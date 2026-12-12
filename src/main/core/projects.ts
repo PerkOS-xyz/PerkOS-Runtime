@@ -2051,10 +2051,13 @@ export class Projects extends Service {
     const routine = readRoutine(projectId, id, {
       ...draft, createdAt: current?.createdAt ?? Date.now(),
       lastRunAt: draft.lastRunAt ?? current?.lastRunAt, lastTaskId: draft.lastTaskId ?? current?.lastTaskId,
+      files: draft.files === undefined ? current?.files : draft.files,
     })
     if (!routine) throw new Error('Invalid routine.')
-    const { id: _id, projectId: _projectId, ...fields } = routine
-    this.ctx.oplog.write(scope, ROUTINE, id, { ...fields, acceptance: routine.acceptance ?? null })
+    const { id: _id, projectId: _projectId, files, ...fields } = routine
+    this.ctx.oplog.write(scope, ROUTINE, id, { ...fields, acceptance: routine.acceptance ?? null,
+      ...(draft.files === undefined ? {} : { files }),
+    })
     return routine
   }
 

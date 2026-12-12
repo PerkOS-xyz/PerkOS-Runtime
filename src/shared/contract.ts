@@ -575,6 +575,7 @@ export interface Routine {
   name: string
   prompt: string
   acceptance?: string
+  files?: string[]
   agentId: string
   ownerNode: string
   every: { kind: 'hours'; hours: number } | { kind: 'daily'; hour: number; minute: number }

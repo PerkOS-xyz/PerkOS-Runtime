@@ -123,11 +123,24 @@ describe('project routines', () => {
     const input = { project, name: 'Check status', prompt: 'Read the report', computer: 'node-studio', agent: agent.id }
     await expect(callTool(client, 'routine_save', { ...input, hours: 2, daily: '09:30' })).rejects.toThrow('Provide either hours or a daily time in HH:MM.')
     await expect(callTool(client, 'routine_save', { ...input, agent: 'missing', hours: 2 })).rejects.toThrow('That agent does not exist on the selected computer.')
-    const saved = await callTool(client, 'routine_save', { ...input, daily: '09:30' }) as Routine
-    expect(saved).toMatchObject({ agentId: agent.id, enabled: true, every: { kind: 'daily', hour: 9, minute: 30 } })
+    const files = ['reports/status.md']
+    const linked = vi.mocked(here.nodes.call)
+    linked.mockResolvedValueOnce([agent]).mockRejectedValueOnce(new Error('Unknown call'))
+    await expect(callTool(client, 'routine_save', { ...input, daily: '09:30', files }))
+      .rejects.toThrow('The selected computer could not confirm support for routine delivery files.')
+    expect(await callTool(client, 'routine_list', { project })).toEqual([])
+    await expect(callTool(client, 'routine_save', { ...input, daily: '09:30', files: ['../status.md'] }))
+      .rejects.toThrow('Invalid routine.')
+    const saved = await callTool(client, 'routine_save', { ...input, daily: '09:30', files }) as Routine
+    expect(saved).toMatchObject({ files, agentId: agent.id, enabled: true, every: { kind: 'daily', hour: 9, minute: 30 } })
+    const probes = () => linked.mock.calls.filter(([, method]) => method === 'routines.supportsDeliveryFiles').length
+    const previousProbes = probes()
     const edited = await callTool(client, 'routine_save', { ...input, routine: saved.id, hours: 2, enabled: false })
     expect(edited).toEqual({ ...saved, enabled: false, every: { kind: 'hours', hours: 2 } })
+    expect(probes()).toBe(previousProbes)
     expect(await callTool(client, 'routine_list', { project })).toEqual([edited])
+    const cleared = await callTool(client, 'routine_save', { ...input, routine: saved.id, hours: 2, enabled: false, files: [] })
+    expect(cleared).toEqual({ ...saved, enabled: false, every: { kind: 'hours', hours: 2 }, files: [] })
     await callTool(client, 'routine_remove', { project, routine: saved.id })
     expect(await callTool(client, 'routine_list', { project })).toEqual([])
   })

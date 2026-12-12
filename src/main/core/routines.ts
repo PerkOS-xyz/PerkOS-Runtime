@@ -37,7 +37,7 @@ function fire(ctx: Context, observed: Routine, scheduledAt: number, now: number)
   const scope = projectScope(projectId)
   const routine = readRoutine(projectId, id, ctx.oplog.get(scope, ROUTINE, id) ?? {})
   if (!routine?.enabled || routine.ownerNode !== ctx.nodes.self().id || nextRun(routine, now) !== scheduledAt) return
-  const { agentId, ownerNode, lastTaskId, name, prompt, acceptance } = routine
+  const { agentId, ownerNode, lastTaskId, name, prompt, acceptance, files } = routine
 
   // The slot stays the same when the owner changes or a late poll retries it.
   const taskId = createHash('sha256').update(JSON.stringify(['routine-occurrence', projectId, id, scheduledAt])).digest('hex').slice(0, 32)
@@ -70,7 +70,7 @@ function fire(ctx: Context, observed: Routine, scheduledAt: number, now: number)
   const suffix = ` (${dateTime.format(now)})`
   const task = ctx.projects.createTask({
     projectId, agentId, ownerNode, pin: true, name: name.slice(0, 120 - suffix.length) + suffix,
-    prompt, ...(acceptance === undefined ? {} : { acceptance }),
+    prompt, ...(acceptance === undefined ? {} : { acceptance }), ...(files === undefined ? {} : { files }),
   }, { kind: 'computer', nodeId: ownerNode, ...BY_ITSELF }, {
     taskId, occurrence: { routineId: id, scheduledAt, firedAt: now },
   })

@@ -12,6 +12,7 @@ import { sparkyChatId } from '../src/shared/chats'
 import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW, homeProposalBrief, parseProposal, proposalBrief, splitProposal, proposalDecision, taskNameRule, taskScopeRules } from '../src/shared/sparky-proposal'
 import { LINK_ACTIONS, type ChatMessage, type CoreEvent, type ReviewRecord, type RuntimeStatus, type Task } from '../src/shared/contract'
 import { reviewDeliveryRevision } from '../src/shared/review'
+import { FOLDER_DELIVERY_FILES } from '../src/shared/folder-delivery'
 import { buildApi } from '../src/shared/client'
 import { waitingForSparky } from '../src/shared/sparky-recovery'
 import { sparkyOf } from '../src/shared/setup'
@@ -2267,6 +2268,18 @@ describe('Sparky proposals', () => {
   it('parses a daily routine schedule', () => {
     expect(parseProposal('[{"kind":"routine","name":"Inventory","prompt":"Check stock.","agent":"a","computer":"c","daily":"08:05"}]'))
       .toMatchObject([{ every: { kind: 'daily', hour: 8, minute: 5 } }])
+  })
+
+  it('parses only explicit valid delivery paths in routine proposals', () => {
+    const routine = { kind: 'routine', name: 'Inventory', prompt: 'Write inferred.md.', agent: 'a', computer: 'c', hours: 1 }
+    const parse = (fields: object = {}) => parseProposal(JSON.stringify([{ ...routine, ...fields }]))[0]
+    expect(parse()).not.toHaveProperty('files')
+    expect(parse({ files: [] })).toHaveProperty('files', [])
+    expect(parse({ files: ['reports/Stock check.md'] })).toHaveProperty('files', ['reports/Stock check.md'])
+    const tooMany = Array.from({ length: FOLDER_DELIVERY_FILES + 1 }, (_, index) => `report-${index}.md`)
+    for (const files of [null, 'report.md', ['/report.md'], ['reports/../report.md'], ['report.md', 'report.md'], tooMany]) {
+      expect(() => parse({ files })).toThrow('Routine deliverables')
+    }
   })
 
   function recalled(request: RuntimeChatRequest): { actions: { action: unknown; outcome: string }[]; details?: string }[] {

@@ -477,7 +477,8 @@ export function checkActions(
           if (agent === undefined) throw new Error('The routine agent is unavailable on ' + computer.name + '.')
           return {
             label: `Create routine ${draft.name}, ${routineSchedule(draft.every)}, for ${agent.name}`,
-            details: ['Computer: ' + computer.name, draft.prompt, ...(draft.acceptance ? [draft.acceptance] : [])],
+            details: ['Computer: ' + computer.name, draft.prompt, ...(draft.acceptance ? [draft.acceptance] : []),
+              ...(draft.files ?? []).map(path => 'Deliver ' + path)],
             call: ['routines.save', project.id, { ...draft, enabled: true }],
           }
         }
