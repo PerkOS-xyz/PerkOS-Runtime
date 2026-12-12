@@ -36,7 +36,7 @@ import { watchRequests } from './sparky-requests'
 import { Projects } from './projects'
 import { KernelExecution } from './kernel-execution'
 import { CloudBoardAccountCredentials } from './kernel-cloud-account-credentials'
-import { createCloudReservationGrantClient } from './kernel-cloud-grant'
+import { createCloudArchiveExportGrantClient, createCloudReservationGrantClient } from './kernel-cloud-grant'
 import { readCloudBoardEnrollment, readCloudReservationEnrollment, type CloudBoardEnrollmentLoader } from './kernel-cloud-profile'
 import { Work } from './work'
 import { Runtimes } from './runtimes'
@@ -214,6 +214,7 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
         destination: { origin: issuer.enrollment.destinationOrigin, certificate: new X509Certificate(destinationCertificate).toString() },
         deviceIdentity: { cert: issuer.cert, key: issuer.key },
         requestGrant: createCloudReservationGrantClient(issuer),
+        ...(issuer.mode === 'approval-handle' && { requestArchiveGrant: createCloudArchiveExportGrantClient(issuer) }),
       }
     }
   } catch { // Silent: Invalid enrollment must not stop the local app or disclose its keys in the log.

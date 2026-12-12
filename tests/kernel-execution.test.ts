@@ -236,12 +236,15 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
   type Plan = Parameters<typeof CloudReservation.reserveKernelCloudTransfer>[0]
   const permit = 'pt_' + randomBytes(16).toString('hex') + '_' + randomBytes(32).toString('base64url')
   const endpoint = { origin: 'https://127.0.0.1:2', certificate }
-  const connector = { destination: endpoint, deviceIdentity: { cert: certificate, key: readFileSync(keyFile) }, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
+  const requestArchiveGrant = vi.fn<NonNullable<NonNullable<ConstructorParameters<typeof KernelExecution>[1]['cloudReservation']>['requestArchiveGrant']>>()
+  const connector = { destination: endpoint, deviceIdentity: { cert: certificate, key: readFileSync(keyFile) }, requestArchiveGrant, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
     ({ intent, token: permit, expiresAt: new Date(Date.now() + 60_000).toISOString() })) }
   const reserve = vi.spyOn(CloudReservation, 'reserveKernelCloudTransfer')
     .mockRejectedValueOnce(new Error('The Kernel did not confirm transfers.destination.receive.'))
     .mockImplementation(async ({ intent }) => ({ state: 'pending-import', intentKey: intent.intentKey,
       sourceReceiptId: 'source_receipt', receiptId: 'destination_receipt', recordedAt: new Date().toISOString() }))
+  const loadArchive = vi.spyOn(CloudReservation, 'readKernelCloudArchive')
+    .mockResolvedValue({ contentBase64Url: 'YWJj', proofs: {}, coverageProof: {} })
   const confirm = vi.fn(async (_details: import('../src/shared/kernel-execution').KernelCloudReservationConfirmation) => true)
   const confirmTask = vi.fn<(details: import('../src/shared/kernel-execution').KernelCloudTransferTaskConfirmation) => Promise<boolean>>(async () => true)
   const host = { pickFolder: async () => undefined, openExternal: async () => undefined, confirmCloudTransferReservation: confirm,
@@ -313,7 +316,9 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     expect(JSON.stringify(showed)).not.toContain(permit)
     await expect(start()).resolves.toEqual(recovered)
     const selectMethod = 'kernelExecution.selectCloudTransferTask'
+    const loadMethod = 'kernelExecution.loadCloudTransferArchive'
     const select = (selection: string) => desktop!.handlers[selectMethod]!(project.id, selection)
+    const readArchive = (selection: string) => desktop!.handlers[loadMethod]!(project.id, selection)
     const archivePath = join(dir, 'kernel-cloud-archived-task.json')
     const archive = { intentKey: preview.key, sourceReceiptId: 'source_receipt', destinationReceiptId: 'destination_receipt',
       taskId: 'archived_task', taskRevision: 1 }
@@ -332,9 +337,12 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     const mcp = createApi(ctx, { ...host, local: false, scope: 'coordinate', mcp: true })
     try {
       expect(() => mcp.handlers[selectMethod]!(project.id, eligible.revision)).toThrow()
+      expect(() => mcp.handlers[loadMethod]!(project.id, eligible.revision)).toThrow()
       expect(() => mcp.handlers['kernelExecution.previewCloudTransfer']!(project.id)).toThrow()
     } finally { mcp.dispose() }
     expect(confirmTask).not.toHaveBeenCalled()
+    await expect(readArchive(eligible.revision)).rejects.toThrow('Select the archived task')
+    expect(requestArchiveGrant).not.toHaveBeenCalled()
     expect(readJson(path, null)).not.toHaveProperty('selectedTask')
     await expect(select('stale')).rejects.toThrow('archived task or Cloud reservation changed')
     confirmTask.mockResolvedValueOnce(false)
@@ -365,6 +373,32 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     expect(display()).toMatchObject({ reservation: recovered, taskSelection: { ...eligible, selected: true } })
     await expect(select(eligible.revision)).resolves.toEqual({ ...eligible, selected: true })
     expect(confirmTask).toHaveBeenCalledTimes(4)
+    expect(display()).toMatchObject({ archiveAvailable: true })
+    const { intent } = connector.requestGrant.mock.lastCall![0]
+    const { sourceReceiptId, taskId, taskRevision } = archive
+    const subject = { sourceReceiptId, taskId, taskRevision }
+    const grant: CloudReservation.ArchivedTaskExportGrant = { token: permit, intent, subject, command: CloudReservation.archivedTaskExportCommand, expiresAt: new Date(Date.now() + 60_000).toISOString() }
+    requestArchiveGrant.mockRejectedValueOnce(new Error('The required export approval is unavailable.'))
+    await expect(readArchive(eligible.revision)).rejects.toThrow('export approval is unavailable')
+    expect(loadArchive).not.toHaveBeenCalled()
+    expect(display().archiveLoaded).toBeUndefined()
+    let issueArchive!: (value: typeof grant) => void
+    requestArchiveGrant.mockReturnValueOnce(new Promise(resolve => { issueArchive = resolve }))
+    const one = readArchive(eligible.revision)
+    const sameArchive = readArchive(eligible.revision)
+    issueArchive(grant)
+    await expect(Promise.all([one, sameArchive])).resolves.toEqual([true, true])
+    expect(requestArchiveGrant).toHaveBeenCalledTimes(2)
+    expect(loadArchive).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ subject, grant }), expect.any(AbortSignal))
+    expect(display().archiveLoaded).toBe(true)
+    expect(JSON.stringify(display())).not.toContain('YWJj')
+    requestArchiveGrant.mockResolvedValueOnce(grant)
+    loadArchive.mockImplementationOnce(async () => {
+      ctx.emit('account/changed', undefined)
+      return { contentBase64Url: 'YWJj', proofs: {}, coverageProof: {} }
+    })
+    await expect(readArchive(eligible.revision)).rejects.toThrow()
+    expect(display().archiveLoaded).toBeUndefined()
     rmSync(archivePath)
     expect(display().taskSelection).toBeUndefined()
     await expect(select(eligible.revision)).rejects.toThrow('archived task or Cloud reservation changed')
@@ -380,6 +414,7 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
   } finally {
     desktop?.dispose()
     reserve.mockRestore()
+    loadArchive.mockRestore()
     await ctx.fiber.dispose()
     rmSync(dir, { recursive: true, force: true })
   }

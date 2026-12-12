@@ -8,6 +8,12 @@ import { field } from './json'
 const apiVersion = 'perkos.execution/v1alpha1'
 const proofType = 'perkos.source-transfer-proof/v1'
 const maxReplySize = 32 * 1024
+const maxArchiveBytes = 128 * 1024
+export const archivedTaskExportCommand = 'transfers.source.exportTaskContent'
+export interface ArchivedTaskSubject { sourceReceiptId: string; taskId: string; taskRevision: number }
+export interface ArchivedTaskExportGrant {
+  token: string; expiresAt: string; intent: Intent; command: typeof archivedTaskExportCommand; subject: ArchivedTaskSubject
+}
 const replyKinds = {
   'transfers.source.fence': 'SourceTransferFenceReceipt',
   'transfers.source.prove': 'SourceTransferProof',
@@ -82,7 +88,8 @@ export function kernelPayloadDigest(value: unknown) {
   return 'sha256:' + createHash('sha256').update(canonical(value)).digest('hex')
 }
 
-function post(target: ReturnType<typeof endpoint>, command: Command, token: string, body: object, signal?: AbortSignal) {
+function post(target: ReturnType<typeof endpoint>, command: Command | typeof archivedTaskExportCommand, token: string,
+  body: object, signal?: AbortSignal, limit = maxReplySize) {
   return new Promise<unknown>((resolve, reject) => {
     const timeout = AbortSignal.timeout(8_000)
     const outgoing = request(new URL('/v1alpha1/' + command, target.origin), {
@@ -91,7 +98,7 @@ function post(target: ReturnType<typeof endpoint>, command: Command, token: stri
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
     }, response => {
       void (async () => {
-        if (response.statusCode !== 200) {
+        if (response.statusCode !== 200 || Number(response.headers['content-length']) > limit) {
           response.destroy()
           throw new Error('The Kernel did not accept the request.')
         }
@@ -100,7 +107,7 @@ function post(target: ReturnType<typeof endpoint>, command: Command, token: stri
         for await (const chunk of response) {
           const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
           size += bytes.length
-          if (size > maxReplySize) throw new Error('The Kernel transfer reply exceeded the limit.')
+          if (size > limit) throw new Error('The Kernel transfer reply exceeded the limit.')
           chunks.push(bytes)
         }
         return JSON.parse(Buffer.concat(chunks, size).toString('utf8')) as unknown
@@ -111,8 +118,64 @@ function post(target: ReturnType<typeof endpoint>, command: Command, token: stri
   })
 }
 
-function requireReceipt(matches: boolean, command: Command): asserts matches {
+function requireReceipt(matches: boolean, command: Command | typeof archivedTaskExportCommand): asserts matches {
   if (!matches) throw new Error('Kernel returned an unexpected transfer receipt for ' + command + '.')
+}
+
+export function validArchivedTaskSubject(subject: ArchivedTaskSubject): boolean {
+  return Object.keys(subject).length === 3 && identifier(subject.sourceReceiptId) && identifier(subject.taskId) &&
+    Number.isSafeInteger(subject.taskRevision) && subject.taskRevision > 0
+}
+
+const sha256 = (value: unknown): value is string => typeof value === 'string' && /^sha256:[a-f0-9]{64}$/.test(value)
+const signed = (proof: unknown) => {
+  const signature = field(proof, 'signature')
+  return typeof signature === 'string' && /^[A-Za-z0-9_-]{86}$/.test(signature)
+}
+
+/** Read only the selected revision from the enrolled source. The destination verifies every signature again. */
+export async function readKernelCloudArchive(options: Omit<Reservation, 'grant' | 'destination'> &
+  { subject: ArchivedTaskSubject; grant: ArchivedTaskExportGrant }, signal: AbortSignal) {
+  const { source, deviceIdentity, accountId, principalId, intent, subject, grant } = options
+  const command = archivedTaskExportCommand
+  const expiry = Date.parse(grant.expiresAt)
+  signal.throwIfAborted()
+  if (!validArchivedTaskSubject(subject) || grant.command !== command || !isDeepStrictEqual(grant.intent, intent) ||
+    !isDeepStrictEqual(grant.subject, subject) || !/^pt_[a-f0-9]{32}_[A-Za-z0-9_-]{43}$/.test(grant.token) ||
+    !(expiry > Date.now() && expiry <= Date.now() + 120_000)) throw new Error('The archived task export grant is invalid.')
+  const requestId = randomUUID()
+  const reply = await post(endpoint(source, deviceIdentity), command, grant.token, { apiVersion, requestId, command, intent, subject },
+    signal, 256 * 1024).catch(() => { throw new Error('The Kernel source did not confirm archive export.') })
+  signal.throwIfAborted()
+  const contentBase64Url = field(reply, 'contentBase64Url')
+  const proofs = field(reply, 'proofs')
+  const coverageProof = field(reply, 'coverageProof')
+  const sourceProof = field(proofs, 'source')
+  const fence = field(sourceProof, 'receipt')
+  const content = field(proofs, 'content')
+  const attestation = field(content, 'attestation')
+  const coverage = field(coverageProof, 'coverage')
+  requireReceipt(typeof fence === 'object' && fence !== null && !Array.isArray(fence), command)
+  const sourceReceiptDigest = kernelPayloadDigest(fence)
+  requireReceipt(field(reply, 'apiVersion') === apiVersion && field(reply, 'requestId') === requestId &&
+    field(reply, 'kind') === 'ArchivedTaskContent' && expiry > Date.now() &&
+    field(sourceProof, 'type') === proofType && field(sourceProof, 'accountId') === accountId &&
+    field(fence, 'actorPrincipalId') === principalId && field(fence, 'receiptId') === subject.sourceReceiptId &&
+    field(fence, 'intentKey') === intent.intentKey && isDeepStrictEqual(field(fence, 'source'), intent.source) &&
+    isDeepStrictEqual(field(fence, 'destination'), intent.destination) &&
+    field(fence, 'payloadDigest') === kernelPayloadDigest({ intent, actorPrincipalId: principalId }) &&
+    field(attestation, 'format') === 'perkos.source-task-content/v1' && field(attestation, 'sourceReceiptId') === subject.sourceReceiptId &&
+    field(attestation, 'sourceReceiptDigest') === sourceReceiptDigest && field(attestation, 'taskId') === subject.taskId &&
+    field(attestation, 'taskRevision') === subject.taskRevision &&
+    field(coverage, 'format') === 'perkos.single-task-source-coverage/v1' && field(coverage, 'sourceReceiptId') === subject.sourceReceiptId &&
+    field(coverage, 'sourceReceiptDigest') === sourceReceiptDigest && field(coverage, 'taskId') === subject.taskId &&
+    sha256(field(coverage, 'archiveDigest')) && [sourceProof, content, field(proofs, 'manifest'),
+      field(proofs, 'provenance'), coverageProof].every(signed) &&
+    typeof contentBase64Url === 'string' && /^[A-Za-z0-9_-]+$/.test(contentBase64Url), command)
+  const bytes = Buffer.from(contentBase64Url as string, 'base64url')
+  requireReceipt(bytes.length <= maxArchiveBytes && bytes.toString('base64url') === contentBase64Url &&
+    'sha256:' + createHash('sha256').update(bytes).digest('hex') === field(attestation, 'payloadDigest'), command)
+  return { contentBase64Url: contentBase64Url as string, proofs, coverageProof }
 }
 
 /** Executes an already approved transfer reservation, leaving the destination pending import. */
