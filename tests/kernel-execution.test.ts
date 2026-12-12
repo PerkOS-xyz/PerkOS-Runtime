@@ -1187,7 +1187,17 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
   const mint = vi.fn<Account['cloudExecutionGrant']>(async (action: CloudExecutionGrantAction) => ({
     startRequestId: issuedStartId, targetDigest: issuedTarget, token: action === 'start' ? startToken : issuedFollow, expiresAt: Date.now() + 90_000,
   }))
-  const accountPort = { get: () => activeAccount, device: () => ({ deviceId: 'desktop-device' }), cloudExecutionGrant: mint }
+  const artifact = vi.fn<Account['cloudReviewArtifact']>(async (_account, request) => {
+    const text = 'Fixture plan at revision ' + request.reviewRevision
+    return {
+      apiVersion: version, kind: 'ExecutionReviewArtifact', requestId: request.requestId,
+      runId: ids.runId, attemptId: ids.attemptId, stepId: request.stepId, reviewId: 'review',
+      reviewApprovalId: request.reviewApprovalId, reviewRevision: request.reviewRevision, part: request.part,
+      digest: 'sha256:' + createHash('sha256').update(text).digest('hex'), mediaType: 'text/markdown; charset=utf-8', text,
+    }
+  })
+  const accountPort = { get: () => activeAccount, device: () => ({ deviceId: 'desktop-device' }), cloudExecutionGrant: mint,
+    cloudReviewArtifact: artifact }
   let loseReceipt = mode === 'account'
   const posts: Array<{ bearer?: string; clientRequestId: string }> = []
   const subscriptions: Array<{ token: string; afterCursor: string | null }> = []
@@ -1362,6 +1372,43 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
     await vi.waitFor(() => expect(savedRun()).toMatchObject({ cursor: 'follow-10', sequence: '10' }))
     expect(savedRun().cloudReviews).toEqual([firstReview, seventhReview])
     expect((await view())?.run).not.toHaveProperty('cloudReviews')
+    if (mode === 'account') {
+      const open = 'kernelExecution.openCloudReviewPlan'
+      const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
+      const desktop = createApi(ctx, { ...host, local: true })
+      const agent = createApi(ctx, { ...host, local: false, scope: 'coordinate', mcp: true })
+      expect(() => agent.handlers[open]!(project.id, card.id)).toThrow()
+      expect(await desktop.handlers[open]!(project.id, card.id, { generation: 1, revision: 1 })).toBeUndefined()
+      const latest = await ctx.kernelExecution.openCloudReviewPlan(project.id, card.id)
+      expect(latest).toEqual({ generation: expect.any(Number), revision: 7, previousRevision: 1, text: 'Fixture plan at revision 7' })
+      expect(artifact).toHaveBeenCalledWith(account.wallet, {
+        requestId: expect.any(String), bindingId: approval.bindingId, executionApprovalId: approval.approvalId,
+        targetDigest: cloudExecutionTargetDigest(enrollment), receiptId: 'scoped-receipt', stepId: 'verify',
+        reviewApprovalId: seventhReview.approvalId, reviewRevision: 7, part: 'plan',
+      }, expect.any(AbortSignal))
+      expect(await ctx.kernelExecution.openCloudReviewPlan(project.id, card.id, { generation: latest!.generation, revision: 1 }))
+        .toEqual({ generation: latest!.generation, revision: 1, text: 'Fixture plan at revision 1' })
+
+      const valid = artifact.getMockImplementation()!
+      artifact.mockImplementationOnce(async (...args) => ({ ...await valid(...args) as object, digest: 'sha256:' + 'a'.repeat(64) }))
+      expect(await ctx.kernelExecution.openCloudReviewPlan(project.id, card.id)).toBeUndefined()
+      let releaseRead!: () => void
+      let signalRead!: () => void
+      const pending = new Promise<void>(resolve => { releaseRead = resolve })
+      const started = new Promise<void>(resolve => { signalRead = resolve })
+      artifact.mockImplementationOnce(async (...args) => {
+        signalRead()
+        await pending
+        return valid(...args)
+      })
+      const read = ctx.kernelExecution.openCloudReviewPlan(project.id, card.id)
+      await started
+      activeAccount = undefined
+      ctx.emit('account/changed', undefined)
+      releaseRead()
+      expect(await read).toBeUndefined()
+      activeAccount = account
+    }
     if (mode === 'account') publishReview(11, 'another-attempt-approval', 8, 'another-attempt')
     else publish(11, 'another-run')
     await vi.waitFor(async () => expect(await view()).toMatchObject({ receiptId: 'scoped-receipt',

@@ -77,6 +77,16 @@ export interface KernelCloudBoardView {
   run?: KernelRunView
 }
 
+export interface KernelCloudReviewSelection {
+  generation: number
+  revision: number
+}
+
+export interface KernelCloudReviewPlan extends KernelCloudReviewSelection {
+  text: string
+  previousRevision?: number
+}
+
 export interface KernelExecutionView {
   available: boolean
   cloudTransferPreview?: true

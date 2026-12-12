@@ -49,6 +49,7 @@ import type { AccountCode, AccountComputer, AccountStatus, AccountView, WalletCh
 import { PERKOS_API } from '../../shared/perkos-addresses'
 import { computerName } from './computer'
 import { field } from './json'
+import type { CloudReviewArtifactRequest } from './kernel-cloud-review-artifact'
 import { nodeKey, publicJwk, thumbprintOf, type NodeKey, type ProofFor, type PublicJwk } from './node-key'
 import type {} from './nodes'
 import type {} from './secrets'
@@ -312,14 +313,15 @@ function cloudBrowserFields(value: unknown, fields: readonly string[]): boolean 
     Object.keys(value).length === fields.length && fields.every(name => Object.hasOwn(value, name))
 }
 
-function sendCloudBrowserRequest(url: URL, headers: Record<string, string>, body: string, signal: AbortSignal): Promise<unknown> {
+function sendCloudBrowserRequest(url: URL, headers: Record<string, string>, body: string, signal: AbortSignal,
+  maxReplyBytes = maxCloudBrowserBytes): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const outgoing = httpsRequest(url, {
       agent: false, rejectUnauthorized: true, minVersion: 'TLSv1.3', method: 'POST', signal,
       headers: { ...headers, 'content-type': 'application/json', accept: 'application/json', 'content-length': Buffer.byteLength(body) },
     }, response => {
       void (async () => {
-        if (response.statusCode !== 200 || Number(response.headers['content-length']) > maxCloudBrowserBytes ||
+        if (response.statusCode !== 200 || Number(response.headers['content-length']) > maxReplyBytes ||
           !/^application\/json(?:\s*;\s*charset=utf-8)?$/i.test(response.headers['content-type'] ?? '')) {
           response.destroy()
           throw cloudBrowserUnavailable()
@@ -328,7 +330,7 @@ function sendCloudBrowserRequest(url: URL, headers: Record<string, string>, body
         let bytes = 0
         for await (const chunk of response as AsyncIterable<Buffer>) {
           bytes += chunk.length
-          if (bytes > maxCloudBrowserBytes) throw cloudBrowserUnavailable()
+          if (bytes > maxReplyBytes) throw cloudBrowserUnavailable()
           chunks.push(chunk)
         }
         return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks, bytes))) as unknown
@@ -1082,6 +1084,26 @@ export class Account extends Service {
       typeof token !== 'string' || !expected.test(token) || typeof expiresAt !== 'number' ||
       !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) throw cloudExecutionUnavailable()
     return { startRequestId, targetDigest, token, expiresAt }
+  }
+
+  /** Read one server-authorized plan with the live desktop account and key. */
+  async cloudReviewArtifact(expectedWallet: string, body: CloudReviewArtifactRequest, cancel: AbortSignal): Promise<unknown> {
+    const signal = AbortSignal.any([cancel, this.closing.signal, AbortSignal.timeout(8_000)])
+    signal.throwIfAborted()
+    const mine = this.current
+    const accountId = expectedWallet.toLowerCase()
+    const deviceId = this.device()?.deviceId
+    if (mine?.chain !== 'evm' || mine.wallet.toLowerCase() !== accountId || !deviceId) return
+    const url = new URL('/kernel-reviews/v1alpha1/runtime/artifact', PERKOS_API)
+    const sameAccount = () => this.current === mine && this.device()?.deviceId === deviceId
+    const denied = new Error('The Cloud Review plan is unavailable.')
+    try {
+      const headers = await this.cloudRequestProof(url, accountId, sameAccount, denied, signal)
+      signal.throwIfAborted()
+      if (!sameAccount()) return
+      const reply = await sendCloudBrowserRequest(url, headers, JSON.stringify(body), signal, 2 * 1024 * 1024)
+      if (!signal.aborted && sameAccount()) return reply
+    } catch { /* Remote failures cannot expose account credentials or artifact data. */ }
   }
 
   private async cloudRequestProof(url: URL, accountId: string, sameAccount: () => boolean, denied: Error,
