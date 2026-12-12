@@ -419,10 +419,26 @@ it('says the free disk is unknown when it could not be read', async () => {
 it('issues, copies and revokes a separate local inference reservation from Models', async () => {
   const connection = { origin: 'http://127.0.0.1:3171', key: 'ordinary-key' }
   const lease = { id: 'reservation', model: small().id, expiresAt: Date.now() + 60_000, requestsLeft: 8 }
+  let active = null
+  let reservationChanged
   const api = {
-    status: vi.fn(async () => connection), reservation: vi.fn(async () => null),
-    reserve: vi.fn(async () => ({ ...lease, origin: connection.origin, key: 'reservation-key' })),
-    revokeReservation: vi.fn(async () => true),
+    status: vi.fn(async () => connection),
+    reservation: vi.fn(async () => active),
+    onReservationChanged: listener => {
+      reservationChanged = listener
+      return () => { reservationChanged = undefined }
+    },
+    reserve: vi.fn(async () => {
+      active = lease
+      reservationChanged?.()
+      return { ...lease, origin: connection.origin, key: 'reservation-key' }
+    }),
+    revokeReservation: vi.fn(async id => {
+      if (active?.id !== id) return false
+      active = null
+      reservationChanged?.()
+      return true
+    }),
   }
   const writeText = vi.fn(async () => {})
   vi.stubGlobal('runtimeInference', api)
@@ -434,12 +450,14 @@ it('issues, copies and revokes a separate local inference reservation from Model
     const button = label => [...control.querySelectorAll('button')].find(button => button.textContent === label)
     await act(async () => control.querySelector('summary').click())
     await press(button('Reserve local capacity'))
+    expect(control.querySelector('summary').textContent).toBe('Inference reservations · Active')
     expect(control.textContent).toContain('8 requests left')
     expect(control.textContent).not.toContain('reservation-key')
     await press(button('Copy reservation key'))
     expect(writeText).toHaveBeenCalledWith('reservation-key')
     await press(button('Revoke reservation'))
-    expect(api.revokeReservation).toHaveBeenCalledWith(lease.id)
+    expect(api.revokeReservation).toHaveBeenCalledExactlyOnceWith(lease.id)
+    expect(control.querySelector('summary').textContent).toBe('Inference reservations')
     expect(button('Copy reservation key')).toBeUndefined()
     expect(button('Test connection').disabled).toBe(false)
   } finally {
