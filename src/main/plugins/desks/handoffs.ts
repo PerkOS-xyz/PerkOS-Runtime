@@ -51,6 +51,7 @@ function readDraft(value: unknown): DeskHandoffDraft {
 }
 
 type Scope = { task: Task; senders: DeskHandoffSeat[]; recipients: DeskHandoffSeat[]; permissionDigest?: string }
+type ScopeUse = 'active' | 'closed-history'
 
 const sameSeat = (actual: DeskHandoffSeat, expected: DeskHandoffSeat) => actual.id === expected.id
   && actual.agentId === expected.agentId && actual.role === expected.role
@@ -77,8 +78,10 @@ export class DeskHandoffs {
     const { task, senders, recipients } = scope
     const handoffs = this.records(scope).map(record => this.withFollowUp(scope, record))
     const project = this.ctx.projects.project(projectId)
-    const linked = project && senders.length > 0 ? linkedHandoffDestinations(this.ctx, project) : []
-    const sent = project ? this.sentLinkedDecisions(task, project, linked) : []
+    const historical = task.status === 'Done' && this.scope(projectId, taskId, 'closed-history').senders.length > 0
+    const destinations = project && (senders.length > 0 || historical) ? linkedHandoffDestinations(this.ctx, project) : []
+    const linked = senders.length > 0 ? destinations : []
+    const sent = project ? this.sentLinkedDecisions(task, project, destinations) : []
     return { ...(task.attempt === undefined ? {} : { attempt: { runId: task.attempt.runId, runNumber: task.attempt.runNumber } }),
       ...linkedOffersView(this.ctx, projectId, taskId), ...(linked.length === 0 ? {} : { linkedRecipients: linked }),
       ...(sent.length ? { sentLinkedDecisions: sent } : {}), senders, recipients, handoffs }
@@ -133,6 +136,15 @@ export class DeskHandoffs {
   async getLinkedOfferResult(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,
     previewKey: string, id: string): Promise<LinkedDeskOfferResult> {
     const owner = this.ctx.nodes.self().id
+    if (this.ctx.projects.task(taskId, projectId)?.status === 'Done') {
+      // The live protocol can only verify an active source. Closed tasks may replay an already observed decision.
+      const { claim } = this.linkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId, 'closed-history')
+      const key = linkedHandoffKey(projectId, owner, nodeId, claim)
+      if (key !== previewKey || linkedOfferId(projectId, owner, nodeId, claim) !== id) throw new Error('Open the current linked Desk proposal.')
+      const authority = this.linkedDecisionAuthority(projectId, nodeId, agentId)
+      const cached = authority && this.readCachedDecision(this.storedLinkedDecisions(projectId, taskId), id, key, claim)
+      return cached ?? { id, status: 'unavailable' }
+    }
     const startedWithProjection = this.ctx.nodes.sharingFrom(nodeId)?.deskDecisionReadUntil !== undefined
     const { key, claim, proof, decisionResults } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
     if (key !== previewKey || linkedOfferId(projectId, owner, nodeId, claim) !== id) throw new Error('Open the current linked Desk proposal.')
@@ -158,6 +170,13 @@ export class DeskHandoffs {
     const records = readJson(this.linkedDecisionFile(projectId, taskId), [])
     if (!Array.isArray(records) || records.length > MAX_HANDOFFS) throw new Error('Could not read the sent Desk decisions.')
     return records
+  }
+
+  private readCachedDecision(records: unknown[], id: string, key: string, claim: LinkedDeskHandoffClaim): LinkedDecision | undefined {
+    const saved = records.find(record => field(field(record, 'result'), 'id') === id && field(record, 'key') === key)
+    if (saved === undefined) return
+    const result = readLinkedOfferResult(field(saved, 'result'), id, claim)
+    if (result.status === 'decided') return result
   }
 
   private recordLinkedDecision(projectId: string, taskId: string, key: string,
@@ -195,15 +214,14 @@ export class DeskHandoffs {
       const claim = linkedHandoffClaim(project, { ...task, attempt }, destination)
       const id = linkedOfferId(project.id, owner, destination.nodeId, claim)
       const key = linkedHandoffKey(project.id, owner, destination.nodeId, claim)
-      const saved = records.find(record => field(field(record, 'result'), 'id') === id && field(record, 'key') === key)
-      if (saved === undefined) return []
-      const result = readLinkedOfferResult(field(saved, 'result'), id, claim)
-      return result.status === 'decided' ? [{ ...result.receipt, ...authority }] : []
+      const cached = this.readCachedDecision(records, id, key, claim)
+      return cached === undefined ? [] : [{ ...cached.receipt, ...authority }]
     })
   }
 
-  private linkedRecipient(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string) {
-    const { task, senders } = this.scope(projectId, taskId)
+  private linkedRecipient(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,
+    use: ScopeUse = 'active') {
+    const { task, senders } = this.scope(projectId, taskId, use)
     this.requireOwner(task)
     const attempt = task.attempt
     const project = this.ctx.projects.project(projectId)
@@ -504,13 +522,13 @@ export class DeskHandoffs {
     }
   }
 
-  private scope(projectId: string, taskId: string): Scope {
+  private scope(projectId: string, taskId: string, use: ScopeUse = 'active'): Scope {
     const task = this.ctx.projects.task(taskId, projectId)
     if (!task || task.projectId !== projectId) throw new Error('Choose a task in this project.')
     const project = this.ctx.projects.project(projectId)
     const desk = project?.desk?.descriptor
-    const active = task.status === 'In progress' || task.status === 'Review'
-    if (!project || !desk || !task.attempt || !active
+    const allowed = use === 'closed-history' ? task.status === 'Done' : task.status === 'In progress' || task.status === 'Review'
+    if (!project || !desk || !task.attempt || !allowed
       || task.ownerNode !== this.ctx.nodes.self().id || task.agentId !== task.attempt.agentId) return { task, senders: [], recipients: [] }
     const team = project.team ?? []
     const seats = desk.seats.flatMap(seat => {
