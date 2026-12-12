@@ -217,12 +217,13 @@ it('asks the internal Desk recipient in chat from its held follow-up', async () 
   expect(node.textContent).toContain('Target agent declined this handoff')
 })
 
-it('verifies only the explicitly selected linked Desk seat in the current attempt', async () => {
+it.each([true, false])('verifies the selected linked Desk seat with expected-file support %s', async supportsOutputFile => {
   const task = { ...board[0], status: 'Review', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 } }
   const destination = { id: 'builder', name: 'Builder', role: 'builder', nodeId: 'there', nodeName: 'Linked computer',
     agentId: 'agent', agentName: 'Writer' }
   const deskHandoffs = vi.fn(async () => ({ attempt: task.attempt, handoffs: [], senders: [], recipients: [], linkedRecipients: [destination] }))
-  const previewLinkedDeskHandoff = vi.fn(async () => ({ runId: task.attempt.runId, destination, key: 'preview', offerId: 'held' }))
+  const previewLinkedDeskHandoff = vi.fn(async () => ({ runId: task.attempt.runId, destination, key: 'preview', offerId: 'held',
+    ...(supportsOutputFile ? { supportsOutputFile: true } : {}) }))
   const sendLinkedDeskOffer = vi.fn(async () => ({ id: 'held', receivedAt: 0, expiresAt: 1000 }))
   const getLinkedDeskOfferResult = vi.fn().mockResolvedValueOnce({ id: 'held', status: 'pending' })
     .mockResolvedValueOnce({ id: 'held', status: 'decided', receipt: { decision: 'declined' } })
@@ -254,10 +255,25 @@ it('verifies only the explicitly selected linked Desk seat in the current attemp
       element.dispatchEvent(new Event('input', { bubbles: true }))
     }
   })
+  const file = [...handoff.querySelectorAll('label')].find(label => label.textContent.startsWith('Expected file')).querySelector('input')
+  const enterFile = value => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(file, value)
+    file.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await enterFile('report.md')
+  if (!supportsOutputFile) {
+    expect(send.disabled).toBe(true)
+    expect(handoff.textContent).toContain('Update Runtime on the linked computer to include an expected file.')
+    expect(sendLinkedDeskOffer).not.toHaveBeenCalled()
+    await enterFile('')
+  }
   expect(send.disabled).toBe(false)
   await act(async () => send.click())
   expect(sendLinkedDeskOffer).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, task.attempt.runId,
-    destination.nodeId, destination.id, destination.agentId, 'preview', { brief: 'Check the reservation.', acceptance: 'Name the duplicate.' })
+    destination.nodeId, destination.id, destination.agentId, 'preview', {
+      brief: 'Check the reservation.', acceptance: 'Name the duplicate.',
+      ...(supportsOutputFile ? { outputFile: 'report.md' } : {}),
+    })
   expect(handoff.textContent).toContain('Held proposal received.')
   expect(getLinkedDeskOfferResult).not.toHaveBeenCalled()
   const result = [...handoff.querySelectorAll('button')].find(button => button.textContent === 'Check linked decision')
@@ -308,7 +324,8 @@ it.each(['accepted', 'declined', 'prepared'])('records %s on a linked proposal w
   const prepare = action === 'prepared'
   const decision = prepare ? 'accepted' : action
   const task = { ...board[0], status: 'Review', ownerNode: 'linked', attempt: { runId: 'reservation-run', runNumber: 1 } }
-  const held = { id: 'held-id', seatId: 'bookings', expiresAt: Date.now() + 60_000, brief: 'Synthetic booking', acceptance: 'Find the duplicate.' }
+  const held = { id: 'held-id', seatId: 'bookings', expiresAt: Date.now() + 60_000,
+    brief: 'Synthetic booking', acceptance: 'Find the duplicate.', outputFile: 'booking-report.md' }
   const receipt = { id: held.id, runId: task.attempt.runId, seatId: held.seatId, decision, decidedAt: Date.now(),
     ...(prepare && { followUp: { taskId: 'local-follow-up', taskCode: 'TASK-2' } }) }
   const deskHandoffs = vi.fn(async () => ({ handoffs: [], senders: [], recipients: [], linkedOffers: [held] }))
@@ -323,9 +340,11 @@ it.each(['accepted', 'declined', 'prepared'])('records %s on a linked proposal w
   await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
   const label = prepare ? 'Accept and prepare' : decision === 'accepted' ? 'Accept proposal' : 'Decline proposal'
   expect(node.textContent).toContain(held.brief)
+  expect(node.textContent).toContain(held.outputFile)
   await act(async () => [...node.querySelectorAll('button')].find(button => button.textContent === label).click())
   expect(settle).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, held.id, ...(prepare ? [] : [decision]))
   expect(node.textContent).not.toContain(held.brief)
+  expect(node.textContent).not.toContain(held.outputFile)
   if (prepare) expect(node.textContent).toContain('Follow-up TASK-2 prepared in Backlog')
   expect(node.textContent).toContain((decision === 'accepted' ? 'Accepted' : 'Declined') + ' linked proposal')
 })

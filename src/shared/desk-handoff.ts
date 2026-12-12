@@ -18,6 +18,7 @@ export interface DeskHandoffDraft {
   brief: string
   acceptance: string
   tokenBudget?: number
+  outputFile?: string
 }
 
 export interface DeskHandoff extends Omit<DeskHandoffDraft, 'fromSeat' | 'toSeat'> {
@@ -41,7 +42,7 @@ export interface DeskHandoff extends Omit<DeskHandoffDraft, 'fromSeat' | 'toSeat
 
 export type DeskHandoffResponse = 'acknowledged' | 'declined'
 
-export type DeskHandoffAssignment = Pick<DeskHandoff, 'projectId' | 'taskId' | 'runId' | 'requestId' | 'brief' | 'acceptance' | 'expiresAt' | 'tokenBudget'> & {
+export type DeskHandoffAssignment = Pick<DeskHandoff, 'projectId' | 'taskId' | 'runId' | 'requestId' | 'brief' | 'acceptance' | 'expiresAt' | 'tokenBudget' | 'outputFile'> & {
   kind: 'desk-handoff'; followUpTaskId: string
 }
 
@@ -76,9 +77,10 @@ export interface LinkedDeskHandoffPreview {
   runId: string
   key: string
   offerId: string
+  supportsOutputFile?: true
 }
 
-export type LinkedDeskOfferDraft = Pick<DeskHandoffDraft, 'brief' | 'acceptance' | 'tokenBudget'>
+export type LinkedDeskOfferDraft = Pick<DeskHandoffDraft, 'brief' | 'acceptance' | 'tokenBudget' | 'outputFile'>
 export interface LinkedDeskOfferReceipt {
   id: string
   receivedAt: number
@@ -112,4 +114,4 @@ export interface DeskHandoffView {
   handoffs: Array<DeskHandoff & { followUp?: DeskHandoffFollowUp }>
 }
 
-export const DESK_HANDOFF_LIMITS = { brief: 2000, acceptance: 1000, tokenBudget: 2_000_000 } as const
+export const DESK_HANDOFF_LIMITS = { brief: 2000, acceptance: 1000, tokenBudget: 2_000_000, outputFile: 240 } as const

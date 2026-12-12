@@ -30,6 +30,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const [brief, setBrief] = useState('')
   const [acceptance, setAcceptance] = useState('')
   const [budget, setBudget] = useState('')
+  const [outputFile, setOutputFile] = useState('')
   const runId = attempt?.runId
 
   useEffect(() => {
@@ -75,6 +76,11 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const fromSeat = view.senders.find(seat => seat.id === sender)?.id ?? view.senders[0]?.id ?? ''
   const toSeat = view.recipients.find(seat => seat.id === recipient)?.id ?? ''
   const tokenBudget = budget === '' ? undefined : Number(budget)
+  const expectedFile = outputFile.trim()
+  const draft = {
+    brief, acceptance, ...(tokenBudget === undefined ? {} : { tokenBudget }),
+    ...(expectedFile === '' ? {} : { outputFile: expectedFile }),
+  }
   const budgetValid = tokenBudget === undefined || Number.isSafeInteger(tokenBudget) && tokenBudget > 0 && tokenBudget <= DESK_HANDOFF_LIMITS.tokenBudget
   const save = (action: () => Promise<unknown>, after?: () => void, followUpRequest?: string) => {
     if (saving.current) return
@@ -95,16 +101,18 @@ export function TaskHandoffs({ task }: { task: Task }) {
     if (!active || !fromSeat || !toSeat || !brief.trim() || !acceptance.trim() || !budgetValid) return
     const request = requestId.current ??= crypto.randomUUID()
     save(() => window.perkos.tasks.offerDeskHandoff(projectId, id, {
-      requestId: request, runId: active.runId, fromSeat, toSeat, brief, acceptance,
-      ...(tokenBudget === undefined ? {} : { tokenBudget }),
+      requestId: request, runId: active.runId, fromSeat, toSeat, ...draft,
     }), () => {
       requestId.current = undefined
-      setRecipient(''); setBrief(''); setAcceptance(''); setBudget('')
+      setRecipient(''); setBrief(''); setAcceptance(''); setBudget(''); setOutputFile('')
     })
   }
   const offerFields = <>
       <label className="field">Brief<textarea value={brief} disabled={busy} maxLength={DESK_HANDOFF_LIMITS.brief} onChange={event => setBrief(event.currentTarget.value)} /></label>
       <label className="field">Acceptance criteria<textarea value={acceptance} disabled={busy} maxLength={DESK_HANDOFF_LIMITS.acceptance} onChange={event => setAcceptance(event.currentTarget.value)} /></label>
+      <label className="field">Expected file <span className="field-hint">(optional, relative to the recipient’s project folder)</span>
+        <input value={outputFile} disabled={busy} maxLength={DESK_HANDOFF_LIMITS.outputFile}
+          onChange={event => setOutputFile(event.currentTarget.value)} /></label>
       <label className="field">Proposed token budget <span className="field-hint">(optional)</span>
         <input type="number" min="1" max={DESK_HANDOFF_LIMITS.tokenBudget} value={budget} disabled={busy} onChange={event => setBudget(event.currentTarget.value)}
           onKeyDown={event => { if (event.key === 'Enter') event.preventDefault() }} /></label>
@@ -116,6 +124,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
       <summary>Held Desk proposal · {record.seatId}</summary>
       <p>{record.brief}</p>
       <p>Accept when {record.acceptance}</p>
+      {record.outputFile !== undefined && <p>Expected file <code>{record.outputFile}</code></p>}
       {record.tokenBudget !== undefined && <p>Proposed token budget {record.tokenBudget.toLocaleString()}</p>}
       <p>Expires {new Date(record.expiresAt).toLocaleString()}</p>
       <p className="field-hint">Preparing leaves a held task in Backlog. This computer needs an authorized project folder to prepare and start it.</p>
@@ -138,6 +147,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
       <summary>{record.from.name} to {record.to.name} · Attempt {record.runNumber} · {LABELS[record.state]}</summary>
       <p>{record.brief}</p>
       <p>Accept when {record.acceptance}</p>
+      {record.outputFile !== undefined && <p>Expected file <code>{record.outputFile}</code></p>}
       {record.tokenBudget !== undefined && <p>Proposed token budget {record.tokenBudget.toLocaleString()}</p>}
       {record.followUp?.state === 'ready' && <div className="dialog-actions">
         <button type="button" className="primary" disabled={busy}
@@ -198,11 +208,14 @@ export function TaskHandoffs({ task }: { task: Task }) {
             : linkedResult.status === 'pending' ? 'Waiting for the recipient’s decision.' : 'No proposal is available for this attempt and seat.'}</p>}
           {sentKey === verified.key && sentKey !== undefined ? <p role="status">Held proposal received.</p> : <>
             {offerFields}
-            <button type="button" className="primary" disabled={busy || !brief.trim() || !acceptance.trim() || !budgetValid}
+            {expectedFile !== '' && verified.supportsOutputFile !== true &&
+              <p className="field-hint">Update Runtime on the linked computer to include an expected file.</p>}
+            <button type="button" className="primary" disabled={busy || !brief.trim() || !acceptance.trim() || !budgetValid
+              || (expectedFile !== '' && verified.supportsOutputFile !== true)}
               onClick={() => save(async () => {
                 const target = verified.destination
                 await window.perkos.tasks.sendLinkedDeskOffer(projectId, id, verified.runId, target.nodeId, target.id, target.agentId,
-                  verified.key, { brief, acceptance, ...(tokenBudget === undefined ? {} : { tokenBudget }) })
+                  verified.key, draft)
                 setSentKey(verified.key)
                 setLinkedResult(undefined)
               })}>Send held proposal</button>

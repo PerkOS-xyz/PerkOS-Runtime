@@ -2290,7 +2290,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         throw new Error(NOT_FROM_A_DEVICE)
       }
       const { key, nodeId } = verifyLinkedHandoff(ctx, text(project, 'project'), peer, claim)
-      return { key, nodeId, proof: linkedOfferProof(key, grant), decisionResults: true }
+      return { key, nodeId, proof: linkedOfferProof(key, grant), decisionResults: true, supportsOutputFile: true }
     },
     [LINKED_DESK_HANDOFF_OFFER]: (project, claim, proof, draft) => {
       const peer = host.peer
