@@ -584,6 +584,7 @@ it('limits Kernel execution commands to registered desktop main frames', async (
     cloudStagingApproval: ['project', 'selection', 'open'], stageCloudTransferArchive: ['project', 'selection'],
     openCloudMaterializationApproval: ['project', 'selection', 'stage-receipt'],
     materializeCloudTransferTask: ['project', 'selection', 'stage-receipt'],
+    openCloudActivationApproval: ['project', 'selection', 'materialized-receipt'],
     activateCloudTransferTask: ['project', 'selection', 'materialized-receipt'],
   }
   for (const [method, args] of Object.entries(calls)) {

@@ -37,7 +37,7 @@ import { Projects } from './projects'
 import { KernelExecution } from './kernel-execution'
 import { CloudBoardAccountCredentials } from './kernel-cloud-account-credentials'
 import { createCloudActivationGrantClient, createCloudArchiveExportGrantClient, createCloudMaterializationGrantClient, createCloudReservationGrantClient, createCloudStagingGrantClient } from './kernel-cloud-grant'
-import { createCloudMaterializationBrowser, createCloudStagingBrowser } from './kernel-cloud-staging'
+import { createCloudActivationBrowser, createCloudMaterializationBrowser, createCloudStagingBrowser } from './kernel-cloud-staging'
 import { readCloudBoardEnrollment, readCloudReservationEnrollment, type CloudBoardEnrollmentLoader } from './kernel-cloud-profile'
 import { Work } from './work'
 import { Runtimes } from './runtimes'
@@ -223,6 +223,8 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
         } }),
         ...(issuer.mode === 'approval-handle' && options.openUrl && {
           requestActivationGrant: createCloudActivationGrantClient(issuer),
+          openActivationApproval: createCloudActivationBrowser(ctx.account.cloudBrowserOrigin(), issuer.enrollment.bindingId,
+            (wallet, body, signal) => ctx.account.cloudActivationLink(wallet, body, signal), options.openUrl),
           requestMaterializationGrant: createCloudMaterializationGrantClient(issuer),
           openMaterializationApproval: createCloudMaterializationBrowser(ctx.account.cloudBrowserOrigin(), issuer.enrollment.bindingId,
             (wallet, body, signal) => ctx.account.cloudMaterializationLink(wallet, body, signal), options.openUrl),

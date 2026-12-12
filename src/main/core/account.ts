@@ -37,7 +37,7 @@
  * `<dataDir>/account-device.json` for another computer of the same person to
  * read later. A computer with no keychain signs in as before, tied to nothing.
  */
-import type { CloudMaterializationLinkInput, CloudStagingLinkInput } from './kernel-cloud-staging'
+import type { CloudActivationLinkInput, CloudMaterializationLinkInput, CloudStagingLinkInput } from './kernel-cloud-staging'
 import { ES256, P256, LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
 import { archivedExportApprovalUrl, type ArchivedExportApprovalSelection } from './kernel-cloud-browser-approval'
 import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:crypto'
@@ -1146,8 +1146,12 @@ export class Account extends Service {
     return this.cloudDestinationLink('materialization', expectedWallet, body, caller)
   }
 
-  private async cloudDestinationLink(purpose: 'staging' | 'materialization', expectedWallet: string,
-    body: CloudStagingLinkInput | CloudMaterializationLinkInput, caller: AbortSignal): Promise<unknown> {
+  cloudActivationLink(expectedWallet: string, body: CloudActivationLinkInput, caller: AbortSignal): Promise<unknown> {
+    return this.cloudDestinationLink('activation', expectedWallet, body, caller)
+  }
+
+  private async cloudDestinationLink(purpose: 'staging' | 'materialization' | 'activation', expectedWallet: string,
+    body: CloudStagingLinkInput | CloudMaterializationLinkInput | CloudActivationLinkInput, caller: AbortSignal): Promise<unknown> {
     const signal = AbortSignal.any([caller, this.closing.signal, AbortSignal.timeout(8_000)])
     signal.throwIfAborted()
     const mine = this.current
@@ -1163,6 +1167,7 @@ export class Account extends Service {
     const headers = await this.cloudRequestProof(url, accountId, sameAccount, denied, signal)
     signal.throwIfAborted()
     if (!sameAccount()) throw denied
+    // Silent: Return a generic approval error without forwarding issuer replies or credentials.
     const reply = await sendCloudBrowserRequest(url, headers, JSON.stringify(body), signal).catch(() => {
       signal.throwIfAborted()
       throw unavailable()

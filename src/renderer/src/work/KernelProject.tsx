@@ -219,6 +219,7 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
   const [reserving, setReserving] = useState<string>()
   const [archiveApprovalOpened, setArchiveApprovalOpened] = useState(false)
   const [materializationApprovalOpened, setMaterializationApprovalOpened] = useState<{ revision: string; stagedReceiptId: string }>()
+  const [activationApprovalOpened, setActivationApprovalOpened] = useState<{ revision: string; receiptId: string }>()
   const [cancelling, setCancelling] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
@@ -230,6 +231,7 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
     setNotice('')
     setArchiveApprovalOpened(false)
     setMaterializationApprovalOpened(undefined)
+    setActivationApprovalOpened(undefined)
     setPreview(undefined)
     try { setPreview(await kernel.previewCloudTransfer(projectId)) }
     catch (error) { setError(error instanceof Error ? error.message : String(error)) }
@@ -339,10 +341,22 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
     finally { setBusy(false) }
   }
 
+  async function openActivationApproval(revision: string, receiptId: string): Promise<void> {
+    setBusy(true)
+    setError('')
+    setActivationApprovalOpened(undefined)
+    try {
+      await kernel.openCloudActivationApproval(projectId, revision, receiptId)
+      setActivationApprovalOpened({ revision, receiptId })
+    } catch (error) { setError(error instanceof Error ? error.message : String(error)) }
+    finally { setBusy(false) }
+  }
+
   async function submitDestination(revision: string, submit: () => Promise<unknown>): Promise<void> {
     setBusy(true)
     setError('')
     setMaterializationApprovalOpened(undefined)
+    setActivationApprovalOpened(undefined)
     try { await submit() }
     catch (error) { setError(error instanceof Error ? error.message : String(error)) }
     finally {
@@ -405,6 +419,16 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
                         <p role="status">Task materialized at the destination. Receipt <code>{materialization.receiptId}</code>.
                           {activation?.state !== 'activated' && ' Activation requires separate approval.'}
                         </p>
+                        {preview.activationApprovalAvailable && preview.archiveLoaded &&
+                          activation?.state !== 'activated' && activation?.state !== 'needs-recovery' && <>
+                          <button type="button" className="ghost" disabled={busy}
+                            onClick={() => void openActivationApproval(taskSelection.revision, materialization.receiptId)}>
+                            Approve activation in browser
+                          </button>
+                          {activationApprovalOpened?.revision === taskSelection.revision &&
+                            activationApprovalOpened.receiptId === materialization.receiptId &&
+                            <p role="status">Finish signing in the browser, then activate the task at the destination.</p>}
+                        </>}
                         {activation?.state === 'activated'
                           ? <p role="status">Task activated at the destination. Receipt <code>{activation.receiptId}</code>.</p>
                           : activation?.state === 'needs-recovery'

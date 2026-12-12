@@ -28,6 +28,7 @@ export interface KernelCloudTransferPreview {
   materializationNeedsArchive?: true
   materialization?: KernelCloudMaterializationState
   activationAvailable?: true
+  activationApprovalAvailable?: true
   activation?: KernelCloudActivationState
 }
 
