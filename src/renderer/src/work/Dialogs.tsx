@@ -1,6 +1,7 @@
 import { taskNoteRevision, type PendingTaskNote } from '../../../shared/task-note'
 import { useMemo } from 'react'
 import { ReviewMedia } from './ReviewMedia'
+import { ReviewAgainActions } from './ReviewAgainActions'
 import { KernelCloudTaskAction } from './KernelCloudTaskAction'
 import { resolveBoardColumn, type BoardColumn } from '../../../shared/board-columns'
 import { reviewPace, reviewRoundLine } from '../../../shared/board-pace'
@@ -721,6 +722,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const planningRunning = stage?.kind === 'plan' && planning?.state === 'running'
   const hasButton = canRunStage || planningRunning || (stage?.kind === 'plan' && planning?.state === 'split' && !onDevice) || (canApprove || merging !== undefined) && note === undefined
     || canStart || (!onDevice && task !== undefined && !terminalAway && terminalFolder !== undefined) || offerReviewAgain || (task?.pr !== undefined && merging === undefined) || run !== undefined || (away !== undefined && task !== undefined)
+  const canRecoverReview = !onDevice && task !== undefined && window.perkos?.tasks?.pendingReviewAgain !== undefined
+  const emptyActions = !hasButton && !task?.cloudRunIntent && note === undefined
+    ? <p className="task-dialog-actions-empty">{!columns && agentName === undefined && !sparkyPicks && column !== 'Done' ? 'Choose an agent below to start this task.' : 'Nothing waits for you on this task.'}</p>
+    : null
   return (
     <div className="scrim task-dialog-scrim" role="presentation" style={{ '--task-dialog-top': `${top}px` } as CSSProperties}
       onMouseDown={event => { if (event.target === event.currentTarget) onClose() }}
@@ -780,7 +785,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 </button>
               )}
               {task !== undefined && editedSinceReview(task) && <span title="Edited after the review">Edited</span>}
-              {task !== undefined && offerReviewAgain && (
+              {!canRecoverReview && task !== undefined && offerReviewAgain && (
                 <button type="button" className="ghost"
                   onClick={() => act(onDevice ? window.perkos.tasks.reviewAgain(task.id)
                     : window.perkos.tasks.reviewAgainExact(task.id, reviewAgainRevision(task)))}
@@ -796,9 +801,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               )}
               {run !== undefined && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(run.taskId))}>Stop</button>}
               {away !== undefined && task !== undefined && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop</button>}
-              {!hasButton && !task?.cloudRunIntent && note === undefined && (
-                <p className="task-dialog-actions-empty">{!columns && agentName === undefined && !sparkyPicks && column !== 'Done' ? 'Choose an agent below to start this task.' : 'Nothing waits for you on this task.'}</p>
-              )}
+              {canRecoverReview && task !== undefined ? (
+                <ReviewAgainActions key={JSON.stringify([task.projectId, task.id, task.ownerNode, task.ownerCounter])}
+                  task={task} eligible={offerReviewAgain} empty={emptyActions} />
+              ) : emptyActions}
             </section>
             <div className="task-dialog-main">
               {terminal && proofTerminal && task?.blockedProof?.filter(issue => issue.path === 'person').map(issue => (
