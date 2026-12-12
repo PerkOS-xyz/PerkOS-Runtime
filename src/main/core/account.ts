@@ -1069,6 +1069,7 @@ export class Account extends Service {
     signal.throwIfAborted()
     if (!current()) throw denied
     const body = { bindingId, intentKey, sourceReceiptId, taskId, taskRevision, code }
+    // Silent: Keep transport and decoding details private while preserving caller cancellation.
     const reply = await sendCloudBrowserRequest(source, headers, JSON.stringify(body), AbortSignal.any([signal, AbortSignal.timeout(8_000)]))
       .catch(() => { signal.throwIfAborted(); throw unavailable() })
     signal.throwIfAborted()
@@ -1154,6 +1155,7 @@ export class Account extends Service {
     const headers = await this.cloudRequestProof(url, accountId, sameAccount, denied, signal)
     signal.throwIfAborted()
     if (!sameAccount()) throw denied
+    // Silent: Keep transport and decoding details private while preserving caller cancellation.
     const reply = await sendCloudBrowserRequest(url, headers, JSON.stringify(body), signal).catch(() => {
       signal.throwIfAborted()
       throw unavailable()

@@ -144,6 +144,7 @@ export async function readKernelCloudArchive(options: Omit<Reservation, 'grant' 
     !isDeepStrictEqual(grant.subject, subject) || !/^pt_[a-f0-9]{32}_[A-Za-z0-9_-]{43}$/.test(grant.token) ||
     !(expiry > Date.now() && expiry <= Date.now() + 120_000)) throw new Error('The archived task export grant is invalid.')
   const requestId = randomUUID()
+  // Silent: The desktop only needs to know that the source did not confirm export. Transport errors can contain private details.
   const reply = await post(endpoint(source, deviceIdentity), command, grant.token, { apiVersion, requestId, command, intent, subject },
     signal, 256 * 1024).catch(() => { throw new Error('The Kernel source did not confirm archive export.') })
   signal.throwIfAborted()
