@@ -247,17 +247,29 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     requestGrant: requestStaging }
   const archiveApproval = { request: vi.fn<NonNullable<NonNullable<ConstructorParameters<typeof KernelExecution>[1]['cloudReservation']>['archiveApproval']>['request']>(),
     open: vi.fn() }
-  const connector = { destination: endpoint, deviceIdentity: { cert: certificate, key: readFileSync(keyFile) }, requestArchiveGrant, archiveApproval, stagingApproval, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
+  const requestMaterializationGrant = vi.fn(async () => ({ token: permit, expiresAt }))
+  const connector = { destination: endpoint, deviceIdentity: { cert: certificate, key: readFileSync(keyFile) }, requestArchiveGrant, archiveApproval, stagingApproval, requestMaterializationGrant, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
     ({ intent, token: permit, expiresAt: new Date(Date.now() + 60_000).toISOString() })) }
   const reserve = vi.spyOn(CloudReservation, 'reserveKernelCloudTransfer')
     .mockRejectedValueOnce(new Error('The Kernel did not confirm transfers.destination.receive.'))
     .mockImplementation(async ({ intent }) => ({ state: 'pending-import', intentKey: intent.intentKey,
       sourceReceiptId: 'source_receipt', receiptId: 'destination_receipt', recordedAt: new Date().toISOString() }))
-  const content = { contentBase64Url: 'YWJj', proofs: { content: { attestation: { taskId: 'archived_task', taskRevision: 1,
-    payloadDigest: 'sha256:' + 'a'.repeat(64) } } }, coverageProof: {} }
+  const attestation = { taskId: 'archived_task', taskRevision: 1, sourceReceiptId: 'source_receipt',
+    sourceReceiptDigest: 'sha256:' + 'b'.repeat(64), payloadDigest: 'sha256:' + 'a'.repeat(64) }
+  const signature = 'p'.repeat(86)
+  const proofs = { source: { type: 'perkos.source-transfer-proof/v1', accountId: account.wallet, receipt: {}, signature }, content: { attestation, signature }, provenance: { signature, provenance: {
+    format: 'perkos.source-task-provenance/v1', sourceReceiptId: attestation.sourceReceiptId, sourceReceiptDigest: attestation.sourceReceiptDigest,
+    contentAttestationDigest: CloudReservation.kernelPayloadDigest(attestation),
+    createdMs: 0, updatedMs: 0, sourceCommitId: 'commit', creationEventId: 'creation_event', creationEventAt: new Date(0).toISOString(),
+    creationReceipt: { receiptId: 'creation_receipt', commandKeyDigest: 'sha256:' + 'c'.repeat(64),
+      payloadDigest: attestation.payloadDigest, body: { status: 'retired' } },
+  } } }
+  const content = { contentBase64Url: 'YWJj', proofs, coverageProof: {} }
   const loadArchive = vi.spyOn(CloudReservation, 'readKernelCloudArchive').mockResolvedValue(content)
   const staged = { state: 'staged' as const, receiptId: 'kernel-stage-receipt' }
   const stageSend = vi.spyOn(CloudReservation, 'stageKernelCloudArchive').mockResolvedValue(staged)
+  const materialized = { state: 'materialized' as const, receiptId: 'materialized-exact-task' }
+  const materializeSend = vi.spyOn(CloudReservation, 'materializeKernelCloudTask').mockResolvedValue(materialized)
   const confirm = vi.fn(async (_details: import('../src/shared/kernel-execution').KernelCloudReservationConfirmation) => true)
   const confirmTask = vi.fn<(details: import('../src/shared/kernel-execution').KernelCloudTransferTaskConfirmation) => Promise<boolean>>(async () => true)
   const host = { pickFolder: async () => undefined, openExternal: async () => undefined, confirmCloudTransferReservation: confirm,
@@ -332,6 +344,7 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     const loadMethod = 'kernelExecution.loadCloudTransferArchive'
     const stageMethod = 'kernelExecution.cloudStagingApproval'
     const submitStage = (selection: string) => desktop!.handlers['kernelExecution.stageCloudTransferArchive']!(project.id, selection)
+    const submitMaterialization = (selection: string, stagedId: string) => desktop!.handlers['kernelExecution.materializeCloudTransferTask']!(project.id, selection, stagedId)
     const staging = (selection: string, action: 'open' | 'check') => desktop!.handlers[stageMethod]!(project.id, selection, action)
     const approveExport = (selection: string) => desktop!.handlers['kernelExecution.openCloudArchiveApproval']!(project.id, selection)
     const select = (selection: string) => desktop!.handlers[selectMethod]!(project.id, selection)
@@ -358,6 +371,7 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
       expect(() => mcp.handlers[stageMethod]!(project.id, eligible.revision, 'open')).toThrow()
       expect(() => mcp.handlers['kernelExecution.openCloudArchiveApproval']!(project.id, eligible.revision)).toThrow()
       expect(() => mcp.handlers['kernelExecution.stageCloudTransferArchive']!(project.id, eligible.revision)).toThrow()
+      expect(() => mcp.handlers['kernelExecution.materializeCloudTransferTask']!(project.id, eligible.revision, staged.receiptId)).toThrow()
       expect(() => mcp.handlers['kernelExecution.previewCloudTransfer']!(project.id)).toThrow()
     } finally { mcp.dispose() }
     expect(confirmTask).not.toHaveBeenCalled()
@@ -486,6 +500,54 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     expect(stageSend).toHaveBeenCalledTimes(2)
     await expect(submitStage(eligible.revision)).resolves.toEqual(staged)
     expect(stageSend).toHaveBeenCalledTimes(2)
+    const savedStage = readJson(stageFile, undefined) as Record<string, unknown>
+    expect(savedStage.proofs).toEqual({ sourceProof: proofs.source, contentProof: proofs.content, provenanceProof: proofs.provenance })
+    expect(readFileSync(stageFile, 'utf8')).not.toContain(permit)
+    expect(readFileSync(stageFile, 'utf8')).not.toContain(content.contentBase64Url)
+    expect(JSON.stringify(display())).not.toContain(signature)
+    await expect(submitMaterialization(eligible.revision, 'another_staged_receipt')).rejects.toThrow('exact staged task')
+    expect(requestMaterializationGrant).not.toHaveBeenCalled()
+    desktop?.dispose()
+    await ctx.fiber.dispose()
+    ctx = await boot(dir)
+    await load()
+    expect(display()).toMatchObject({ staging: staged, materializationAvailable: true })
+    expect(display().archiveLoaded).toBeUndefined()
+    const materializationFile = join(dir, 'kernel-cloud-reservations', preview.key + '.materialize.json')
+    const { proofs: _proofs, proofsDigest: _digest, ...legacyStage } = savedStage
+    writeJson(stageFile, legacyStage)
+    expect(display()).toMatchObject({ staging: staged, materializationNeedsArchive: true })
+    await expect(submitMaterialization(eligible.revision, staged.receiptId)).rejects.toThrow('Load the exact approved archive')
+    expect(requestMaterializationGrant).not.toHaveBeenCalled()
+    writeJson(stageFile, savedStage)
+    requestMaterializationGrant.mockRejectedValueOnce(new Error('Separate approval is required.'))
+    await expect(submitMaterialization(eligible.revision, staged.receiptId)).rejects.toThrow('Separate approval')
+    expect(materializeSend).not.toHaveBeenCalled()
+    expect(existsSync(materializationFile)).toBe(false)
+    requestMaterializationGrant.mockImplementationOnce(async () => {
+      ctx.emit('account/changed', undefined)
+      return { token: permit, expiresAt }
+    })
+    await expect(submitMaterialization(eligible.revision, staged.receiptId)).rejects.toThrow(/aborted/i)
+    expect(materializeSend).not.toHaveBeenCalled()
+    materializeSend.mockRejectedValueOnce(new Error('Lost materialization response.'))
+    await expect(submitMaterialization(eligible.revision, staged.receiptId)).rejects.toThrow('Lost materialization')
+    expect(display().materialization).toEqual({ state: 'request-started' })
+    desktop?.dispose()
+    await ctx.fiber.dispose()
+    ctx = await boot(dir)
+    await load()
+    const retry = () => submitMaterialization(eligible.revision, staged.receiptId)
+    await expect(Promise.all([retry(), retry()])).resolves.toEqual([materialized, materialized])
+    expect(requestMaterializationGrant).toHaveBeenLastCalledWith(expect.objectContaining({ subject: {
+      destinationReceiptId: archive.destinationReceiptId, taskId, taskRevision, stagedReceiptId: staged.receiptId,
+    } }), expect.any(AbortSignal))
+    expect(materializeSend).toHaveBeenCalledTimes(2)
+    expect(display()).toMatchObject({ reservation: recovered, staging: staged, materialization: materialized })
+    expect(JSON.stringify(display())).not.toContain(signature)
+    expect(readFileSync(materializationFile, 'utf8')).not.toContain(permit)
+    await expect(retry()).resolves.toEqual(materialized)
+    expect(materializeSend).toHaveBeenCalledTimes(2)
     requestArchiveGrant.mockResolvedValueOnce(grant)
     loadArchive.mockImplementationOnce(async () => {
       ctx.emit('account/changed', undefined)

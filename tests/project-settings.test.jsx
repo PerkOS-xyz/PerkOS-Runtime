@@ -322,8 +322,9 @@ it('selects the exact archived task after a separate action and clears it when a
   const openCloudArchiveApproval = vi.fn().mockResolvedValue(true)
   const listeners = new Set()
   const stageCloudTransferArchive = vi.fn()
+  const materializeCloudTransferTask = vi.fn()
   window.perkos.kernelExecution = { view, previewCloudTransfer, selectCloudTransferTask, loadCloudTransferArchive, openCloudArchiveApproval,
-    cloudStagingApproval, stageCloudTransferArchive }
+    cloudStagingApproval, stageCloudTransferArchive, materializeCloudTransferTask }
   window.perkos.onEvent = listener => {
     listeners.add(listener)
     return () => listeners.delete(listener)
@@ -374,7 +375,7 @@ it('selects the exact archived task after a separate action and clears it when a
     throw new Error('The reply was lost.')
   }).mockImplementationOnce(async () => {
     const staging = { state: 'staged', receiptId: 'kernel-receipt' }
-    previewCloudTransfer.mockResolvedValue({ ...loaded, staging })
+    previewCloudTransfer.mockResolvedValue({ ...loaded, staging, materializationAvailable: true })
     return staging
   })
   await click('Stage approved archive')
@@ -383,6 +384,23 @@ it('selects the exact archived task after a separate action and clears it when a
   await click('Recover staging receipt')
   expect(stageCloudTransferArchive).toHaveBeenLastCalledWith('p', taskSelection.revision)
   expect(container.textContent).toContain('Archive staged at the destination. Receipt kernel-receipt')
+  expect(materializeCloudTransferTask).not.toHaveBeenCalled()
+  materializeCloudTransferTask.mockImplementationOnce(async () => {
+    previewCloudTransfer.mockResolvedValue({ ...loaded, staging: { state: 'staged', receiptId: 'kernel-receipt' },
+      materializationAvailable: true, materialization: { state: 'request-started' } })
+    throw new Error('Materialization reply was lost.')
+  }).mockImplementationOnce(async () => {
+    const materialization = { state: 'materialized', receiptId: 'import-receipt' }
+    previewCloudTransfer.mockResolvedValue({ ...loaded, staging: { state: 'staged', receiptId: 'kernel-receipt' },
+      materializationAvailable: true, materialization })
+    return materialization
+  })
+  await click('Materialize staged task')
+  expect(buttons('Recover materialization receipt')).toHaveLength(1)
+  await click('Recover materialization receipt')
+  expect(materializeCloudTransferTask.mock.calls).toEqual(Array(2).fill(['p', taskSelection.revision, 'kernel-receipt']))
+  expect(container.textContent).toContain('Task materialized at the destination. Receipt import-receipt. Activation requires separate approval.')
+  expect(buttons('Materialize staged task')).toHaveLength(0)
 })
 
 it('discloses file and note access under the Full access selection', async () => {

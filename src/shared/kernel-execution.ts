@@ -23,8 +23,12 @@ export interface KernelCloudTransferPreview {
   archiveLoaded?: true
   stagingApprovalAvailable?: true
   staging?: KernelCloudStagingState
+  materializationAvailable?: true
+  materializationNeedsArchive?: true
+  materialization?: KernelCloudMaterializationState
 }
 
+export type KernelCloudMaterializationState = { state: 'request-started' | 'needs-recovery' } | { state: 'materialized'; receiptId: string }
 export type KernelCloudStagingState = { state: 'request-started' | 'needs-recovery' } | { state: 'staged'; receiptId: string }
 export interface KernelCloudStagingApproval { state: 'opened' | 'verified'; expiresAt: number }
 

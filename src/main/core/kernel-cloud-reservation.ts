@@ -11,6 +11,8 @@ const maxReplySize = 32 * 1024
 const maxArchiveBytes = 128 * 1024
 export const archivedTaskExportCommand = 'transfers.source.exportTaskContent'
 const stageCommand = 'transfers.destination.stageTaskContent'
+export const materializeTaskCommand = 'transfers.destination.materializeTask'
+type TransferCommand = Command | typeof archivedTaskExportCommand | typeof stageCommand | typeof materializeTaskCommand
 export interface ArchivedTaskSubject { sourceReceiptId: string; taskId: string; taskRevision: number }
 export interface ArchivedTaskExportGrant {
   token: string; expiresAt: string; intent: Intent; command: typeof archivedTaskExportCommand; subject: ArchivedTaskSubject
@@ -89,7 +91,7 @@ export function kernelPayloadDigest(value: unknown) {
   return 'sha256:' + createHash('sha256').update(canonical(value)).digest('hex')
 }
 
-function post(target: ReturnType<typeof endpoint>, command: Command | typeof archivedTaskExportCommand | typeof stageCommand, token: string,
+function post(target: ReturnType<typeof endpoint>, command: TransferCommand, token: string,
   body: object, signal?: AbortSignal, limit = maxReplySize) {
   return new Promise<unknown>((resolve, reject) => {
     const timeout = AbortSignal.timeout(8_000)
@@ -119,7 +121,7 @@ function post(target: ReturnType<typeof endpoint>, command: Command | typeof arc
   })
 }
 
-function requireReceipt(matches: boolean, command: Command | typeof archivedTaskExportCommand | typeof stageCommand): asserts matches {
+function requireReceipt(matches: boolean, command: TransferCommand): asserts matches {
   if (!matches) throw new Error('Kernel returned an unexpected transfer receipt for ' + command + '.')
 }
 
@@ -181,6 +183,52 @@ export async function readKernelCloudArchive(options: Omit<Reservation, 'grant' 
 
 type CloudArchive = Awaited<ReturnType<typeof readKernelCloudArchive>>
 type StagingSubject = { destinationReceiptId: string; taskId: string; taskRevision: number }
+export type MaterializationSubject = StagingSubject & { stagedReceiptId: string }
+export type MaterializationProofs = { sourceProof: unknown; contentProof: unknown; provenanceProof: unknown }
+
+export function validMaterializationSubject(subject: MaterializationSubject) {
+  return Object.keys(subject).length === 4 && identifier(subject.destinationReceiptId) && identifier(subject.stagedReceiptId) &&
+    identifier(subject.taskId) && Number.isSafeInteger(subject.taskRevision) && subject.taskRevision > 0
+}
+
+function hasProofFields(value: unknown, ...keys: string[]) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) &&
+    Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key))
+}
+
+export function materializationProofs(value: unknown, attestationDigest: string): MaterializationProofs | undefined {
+  const sourceProof = field(value, 'sourceProof')
+  const contentProof = field(value, 'contentProof')
+  const provenanceProof = field(value, 'provenanceProof')
+  const attestation = field(contentProof, 'attestation')
+  const provenance = field(provenanceProof, 'provenance')
+  const recordedAt = field(provenance, 'creationEventAt')
+  const createdMs = field(provenance, 'createdMs')
+  const creation = field(provenance, 'creationReceipt')
+  const body = field(creation, 'body')
+  const hasReceiptDigest = field(body, 'status') === 'retained' && hasProofFields(body, 'status', 'digest') && sha256(field(body, 'digest'))
+  const retiredReceipt = field(body, 'status') === 'retired' && hasProofFields(body, 'status')
+  if (!hasProofFields(sourceProof, 'type', 'accountId', 'receipt', 'signature') || !hasProofFields(contentProof, 'attestation', 'signature') ||
+    !hasProofFields(provenanceProof, 'provenance', 'signature') || !hasProofFields(provenance, 'format', 'sourceReceiptId',
+      'sourceReceiptDigest', 'contentAttestationDigest', 'createdMs', 'updatedMs', 'sourceCommitId', 'creationEventId', 'creationEventAt', 'creationReceipt') ||
+    !hasProofFields(creation, 'receiptId', 'commandKeyDigest', 'payloadDigest', 'body') || (!hasReceiptDigest && !retiredReceipt) ||
+    !identifier(field(creation, 'receiptId')) || !sha256(field(creation, 'commandKeyDigest')) || !sha256(field(creation, 'payloadDigest')) ||
+    !identifier(field(provenance, 'sourceCommitId')) || !identifier(field(provenance, 'creationEventId')) ||
+    !timestamp(recordedAt) || Date.parse(recordedAt) !== createdMs || field(provenance, 'updatedMs') !== createdMs ||
+    ![sourceProof, contentProof, provenanceProof].every(signed) || !attestation ||
+    kernelPayloadDigest(attestation) !== attestationDigest || field(provenance, 'contentAttestationDigest') !== attestationDigest ||
+    field(provenance, 'format') !== 'perkos.source-task-provenance/v1' ||
+    field(provenance, 'sourceReceiptId') !== field(attestation, 'sourceReceiptId') ||
+    field(provenance, 'sourceReceiptDigest') !== field(attestation, 'sourceReceiptDigest')) return
+  // Only the bounded signed transport proofs, separate from the archive bytes and broker grant.
+  const proofs = { sourceProof, contentProof, provenanceProof }
+  if (Buffer.byteLength(JSON.stringify(proofs)) <= 8 * 1024) return proofs
+}
+
+export function archiveMaterializationProofs(archive: CloudArchive, attestationDigest: string) {
+  return materializationProofs({ sourceProof: field(archive.proofs, 'source'), contentProof: field(archive.proofs, 'content'),
+    provenanceProof: field(archive.proofs, 'provenance') }, attestationDigest)
+}
 
 export function cloudStagingAttestationDigest(archive: CloudArchive) {
   const attestation = field(field(archive.proofs, 'content'), 'attestation')
@@ -218,6 +266,32 @@ export async function stageKernelCloudArchive(options: Pick<Reservation, 'intent
     identifier(field(receipt, 'sourceContentRef')) && field(receipt, 'sourceContentRef') === field(attestation, 'contentRef') &&
     sha256(field(receipt, 'payloadDigest')) && field(receipt, 'payloadDigest') === field(attestation, 'payloadDigest'), stageCommand)
   return { state: 'staged' as const, receiptId }
+}
+
+/** Import one authorized staged task while Kernel keeps admission fenced. */
+export async function materializeKernelCloudTask(options: Pick<Reservation, 'intent' | 'destination' | 'deviceIdentity'> & {
+  subject: MaterializationSubject; proofs: MaterializationProofs; grant: { token: string; expiresAt: string }
+}, signal: AbortSignal) {
+  const { intent, destination, deviceIdentity, subject, proofs, grant } = options
+  const requestId = randomUUID()
+  const expiry = Date.parse(grant.expiresAt)
+  const command = materializeTaskCommand
+  if (!validMaterializationSubject(subject) || !/^pt_[a-f0-9]{32}_[A-Za-z0-9_-]{43}$/.test(grant.token) ||
+    !(expiry > Date.now())) throw new Error('The materialization approval is invalid or expired.')
+  signal.throwIfAborted()
+  const answer = await post(endpoint(destination, deviceIdentity), command, grant.token,
+    { apiVersion, requestId, command, intent, subject, ...proofs }, signal).catch(() => {
+    signal.throwIfAborted()
+    throw new Error('Kernel did not confirm materialization. Recover the same staged task.')
+  })
+  signal.throwIfAborted()
+  const receipt = field(answer, 'receipt')
+  const receiptId = field(receipt, 'receiptId')
+  const importCommitId = field(receipt, 'importCommitId')
+  requireReceipt(field(answer, 'apiVersion') === apiVersion && field(answer, 'requestId') === requestId &&
+    field(answer, 'kind') === 'MaterializedTaskReceipt' && field(receipt, 'status') === 'materialized' && identifier(receiptId) &&
+    identifier(importCommitId) && Object.entries(subject).every(([key, expected]) => field(receipt, key) === expected), command)
+  return { state: 'materialized' as const, receiptId }
 }
 
 /** Executes an already approved transfer reservation, leaving the destination pending import. */
