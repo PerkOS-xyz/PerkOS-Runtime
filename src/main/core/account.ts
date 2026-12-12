@@ -37,6 +37,7 @@
  * `<dataDir>/account-device.json` for another computer of the same person to
  * read later. A computer with no keychain signs in as before, tied to nothing.
  */
+import type { CloudStagingLinkInput } from './kernel-cloud-staging'
 import { ES256, P256, LEGACY_PROOF_MAX_CHARS } from './crypto-policy'
 import { createHash, createPublicKey, randomBytes, timingSafeEqual, verify } from 'node:crypto'
 import { existsSync, rmSync } from 'node:fs'
@@ -1104,6 +1105,32 @@ export class Account extends Service {
       const reply = await sendCloudBrowserRequest(url, headers, JSON.stringify(body), signal, 2 * 1024 * 1024)
       if (!signal.aborted && sameAccount()) return reply
     } catch { /* Remote failures cannot expose account credentials or artifact data. */ }
+  }
+
+  /** Request a link using the live device proof for the separate staging decision. */
+  async cloudStagingLink(expectedWallet: string, body: CloudStagingLinkInput, caller: AbortSignal): Promise<unknown> {
+    const signal = AbortSignal.any([caller, this.closing.signal, AbortSignal.timeout(8_000)])
+    signal.throwIfAborted()
+    const mine = this.current
+    const accountId = expectedWallet.toLowerCase()
+    const deviceId = this.device()?.deviceId
+    const denied = new Error('Sign in to the matching PerkOS wallet in Runtime to approve Cloud staging.')
+    if (mine?.chain !== 'evm' || mine.wallet.toLowerCase() !== accountId || !deviceId) throw denied
+    const issuer = URL.parse(this.issuer)
+    const unavailable = () => new Error('PerkOS could not open the destination staging approval.')
+    if (issuer?.protocol !== 'https:' || issuer.origin !== this.issuer) throw unavailable()
+    const url = new URL('/oauth2/runtime-transfer/destination/staging/start', issuer)
+    const sameAccount = () => this.current === mine && this.device()?.deviceId === deviceId
+    const headers = await this.cloudRequestProof(url, accountId, sameAccount, denied, signal)
+    signal.throwIfAborted()
+    if (!sameAccount()) throw denied
+    const reply = await sendCloudBrowserRequest(url, headers, JSON.stringify(body), signal).catch(() => {
+      signal.throwIfAborted()
+      throw unavailable()
+    })
+    signal.throwIfAborted()
+    if (!sameAccount()) throw denied
+    return reply
   }
 
   private async cloudRequestProof(url: URL, accountId: string, sameAccount: () => boolean, denied: Error,

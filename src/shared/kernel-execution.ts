@@ -20,7 +20,10 @@ export interface KernelCloudTransferPreview {
   taskSelection?: KernelCloudTransferTaskSelection
   archiveAvailable?: true
   archiveLoaded?: true
+  stagingApprovalAvailable?: true
 }
+
+export interface KernelCloudStagingApproval { state: 'opened' | 'verified'; expiresAt: number }
 
 export interface KernelCloudTransferTaskSelection {
   taskId: string

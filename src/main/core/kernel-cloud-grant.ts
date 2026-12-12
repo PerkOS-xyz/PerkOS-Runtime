@@ -10,6 +10,9 @@ type Grant = Reservation['grant']
 export type CloudReservationRequest = Pick<Reservation, 'accountId' | 'principalId' | 'intent'> &
   { sourceOrigin: string; destinationOrigin: string }
 export type CloudArchiveExportRequest = CloudReservationRequest & { subject: ArchivedTaskSubject }
+export type CloudStagingRequest = CloudReservationRequest & {
+  subject: { destinationReceiptId: string; taskId: string; taskRevision: number }
+}
 
 interface Enrollment extends Omit<CloudReservationRequest, 'intent'> {
   bindingId: string
@@ -195,6 +198,29 @@ export function createCloudArchiveExportGrantClient(issuer: IssuerTransport) {
     } catch {
       signal.throwIfAborted()
       throw new Error('The private issuer did not confirm approval to export this archived task.')
+    }
+  }
+}
+
+/** The broker verifies independent consent against the current enrollment and pending receipt. */
+export function createCloudStagingGrantClient(issuer: IssuerTransport) {
+  const { bindingId, origin, tls, verify } = enrolledIssuer(issuer)
+  const endpoint = new URL('/v1alpha1/grants/stage-task-content', origin)
+  return async (plan: CloudStagingRequest, signal: AbortSignal) => {
+    const approved = structuredClone(plan)
+    verify(approved)
+    const { intent, subject } = approved
+    if (Object.keys(subject).length !== 3 || !identifier(subject.destinationReceiptId) || !identifier(subject.taskId) ||
+      !Number.isSafeInteger(subject.taskRevision) || subject.taskRevision <= 0) throw new Error('The staging selection is invalid.')
+    const command = 'transfers.destination.stageTaskContent'
+    try {
+      signal.throwIfAborted()
+      const reply = await issue(endpoint, tls, undefined, { bindingId, intent, command, subject }, signal)
+      signal.throwIfAborted()
+      return confirmedGrant(reply, { intent, command, subject })
+    } catch {
+      signal.throwIfAborted()
+      throw new Error('PerkOS could not confirm staging approval. Complete the browser approval and check again.')
     }
   }
 }

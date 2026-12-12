@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { kernelRunCanRetry, type KernelAdmissionView, type KernelCloudTransferPreview, type KernelExecutionView, type KernelRetryDetails } from '../../../shared/kernel-execution'
+import { kernelRunCanRetry, type KernelAdmissionView, type KernelCloudStagingApproval, type KernelCloudTransferPreview, type KernelExecutionView, type KernelRetryDetails } from '../../../shared/kernel-execution'
 
 export function KernelProject({ projectId }: { projectId: string }) {
   const id = useId()
@@ -180,6 +180,39 @@ function KernelRetryForm({ knownTask, knownRevision, busy, cancel, submit }: {
   </form>
 }
 
+function CloudStagingApproval({ projectId, revision, archiveLoaded, disabled }: {
+  projectId: string; revision: string; archiveLoaded: boolean; disabled: boolean
+}) {
+  const [result, setResult] = useState<KernelCloudStagingApproval>()
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState('')
+
+  useEffect(() => {
+    if (!result) return
+    const timer = setTimeout(() => setResult(undefined), Math.max(0, result.expiresAt - Date.now()))
+    return () => clearTimeout(timer)
+  }, [result])
+
+  async function act(action: 'open' | 'check') {
+    setBusy(true)
+    setError('')
+    setResult(undefined)
+    try { setResult(await window.perkos.kernelExecution.cloudStagingApproval(projectId, revision, action)) }
+    catch (error) { setError(error instanceof Error ? error.message : String(error)) }
+    finally { setBusy(false) }
+  }
+
+  return <div>
+    {archiveLoaded && <button type="button" className="ghost" disabled={disabled || busy}
+      onClick={() => void act('open')}>Approve staging in browser</button>}
+    <button type="button" className="ghost" disabled={disabled || busy}
+      onClick={() => void act('check')}>Check staging approval</button>
+    {result?.state === 'opened' && <p role="status">Approve staging in the browser, then return here to check.</p>}
+    {result?.state === 'verified' && <p role="status">Destination staging approval verified for this task revision.</p>}
+    {error && <p role="alert">{error}</p>}
+  </div>
+}
+
 function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: string; reservationAvailable: boolean }) {
   const [preview, setPreview] = useState<KernelCloudTransferPreview>()
   const [busy, setBusy] = useState(false)
@@ -297,6 +330,8 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
               : 'Task selected on this computer. Export requires separate approval.'}</p>
             {preview.archiveAvailable && !preview.archiveLoaded && <button type="button" className="ghost" disabled={busy}
               onClick={() => void loadArchive(taskSelection.revision)}>Load approved archive</button>}
+            {preview.stagingApprovalAvailable && <CloudStagingApproval key={taskSelection.revision} projectId={projectId}
+              revision={taskSelection.revision} archiveLoaded={preview.archiveLoaded === true} disabled={busy} />}
           </>
             : <button type="button" className="ghost" disabled={busy} onClick={() => void selectTask(taskSelection.revision)}>
               Select archived task
