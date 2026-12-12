@@ -1,10 +1,10 @@
 import { compareInboxApprovals, inboxApprovals, isInboxApproval, type InboxRow } from '../../shared/inbox'
 import { waitingTasksLine } from '../../shared/needs-you'
-import { savedFolderDelivery, sensitiveMergeApproval } from '../../shared/review'
+import { sensitiveMergeApproval } from '../../shared/review'
 import { InboxTaskDetails } from './inbox/InboxTaskDetails'
 import { InboxView, type InboxViewRow } from './inbox/InboxView'
 import { collectUpdateDecisions, type UpdateDecision } from './inbox/UpdateDecisionCard'
-import { createInboxActionHandler, messageDecisionRevision, planDecisionRevision, taskDecisionRevision, type InboxViewAction } from './inbox/inboxActions'
+import { createInboxActionHandler, inboxRequiresReview, messageDecisionRevision, planDecisionRevision, taskDecisionRevision, type InboxViewAction } from './inbox/inboxActions'
 import { type InboxReadApi } from './inbox/readInbox'
 import { useInboxSelection, useInboxSource } from './inbox/useInbox'
 import { usePullRequestStates } from './inbox/usePullRequestStates'
@@ -1483,8 +1483,8 @@ function inboxViewRow(row: InboxRow, localId: string | undefined, onDevice: bool
     ...(row.project === undefined ? {} : { project: row.project.name }),
     ...(task === undefined ? {} : { task: { code: task.code ?? 'Task', name: task.name } }),
   }
-  const savedDelivery = savedFolderDelivery(task) !== undefined
-  const openTask = task === undefined ? [] : [{ id: 'task', label: savedDelivery ? 'Open review' : 'Open task' }]
+  const requiresReview = inboxRequiresReview(task)
+  const openTask = task === undefined ? [] : [{ id: 'task', label: requiresReview ? 'Open review' : 'Open task' }]
   const openConversation = [{ id: 'conversation', label: 'Open conversation' }]
   const source = { nodeId: row.sourceNode }
   if (row.kind === 'task') {
@@ -1495,7 +1495,7 @@ function inboxViewRow(row: InboxRow, localId: string | undefined, onDevice: bool
       if (action.kind === 'open-pull-request') {
         destinations.push({ id: action.pr, label: 'Open pull request' })
       } else if (action.kind === 'approve' || action.kind === 'send-back') {
-        if (action.kind === 'approve' && savedDelivery) continue
+        if (action.kind === 'approve' && requiresReview) continue
         actions.push({
           id: action.kind, label: action.kind === 'approve' ? action.label : 'Send back',
           decision: { ...source, ...target, kind: 'task', choice: action.kind, reminders: row.reminders },
@@ -1639,7 +1639,8 @@ function homeDecision(row: InboxRow, agentName: (nodeId: string | undefined, id:
   if (row.kind === 'task') {
     const action = row.actions.find(action => action.kind === 'approve' || action.kind === 'merge')
     const title = [row.task.code, row.task.name].filter(Boolean).join(' · ')
-    const label = action?.kind === 'approve' ? action.label : action?.kind === 'merge' ? action.label ?? 'Merge pull request'
+    const label = action?.kind === 'approve' ? (inboxRequiresReview(row.task) ? 'Open review' : action.label)
+      : action?.kind === 'merge' ? action.label ?? 'Merge pull request'
       : row.manualMergePr !== undefined ? 'Review pull request' : 'Review decision'
     const impact = row.waitingTasks === undefined ? '' : ' · ' + waitingTasksLine(row.waitingTasks)
     const reason = impact && row.reason.endsWith(impact) ? row.reason.slice(0, -impact.length) : row.reason

@@ -22,7 +22,7 @@ import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitP
 import type { Project, Task, TaskDiff, TaskConflict, TaskDraft, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { reviewChecksRevision, reviewCheckState, type ReviewCheckState } from '../../../shared/review-criterion-evidence'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
-import { folderDeliveryApprovalRevision, reviewDeliveryLabel, reviewDeliveryRevision, editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
+import { folderDeliveryApprovalRevision, reviewDeliveryLabel, reviewApprovalRevision, reviewDeliveryRevision, editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
 import { BLOCKED_PROOF_NOTICE, isMergeTurnWaiting, MERGE_RUNNING, MERGE_TURN_WAITING, repairsToday } from '../../../shared/review-exits'
 import { CLOSED_WITHOUT_MERGE, resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -753,7 +753,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 <button type="button" className="primary" disabled={shipping} onClick={() => {
                   if (columns || task!.worktree !== undefined) setShipping(true)
                   const approval = folderApproval !== undefined ? window.perkos.tasks.approveFolderDelivery(task!.id, folderApproval)
-                    : window.perkos.tasks.approve(task!.id, supportDelivery?.revision)
+                    : reviewApprovalRevision(task!).then(revision => window.perkos.tasks.approveExactReview(task!.id, revision, supportDelivery?.revision))
                   act(approval.finally(() => setShipping(false)))
                 }}>{supportDelivery || folderApproval !== undefined ? 'Accept delivery' : task!.worktree === undefined ? 'Approve' : 'Approve and open a pull request'}</button>
               )}

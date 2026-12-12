@@ -158,19 +158,20 @@ export async function closeEmptyPullRequest(
  * @param consult - calls a model for the PR body; falls back to the task name when absent or when it fails.
  * @returns what was shipped.
  */
-export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt' | 'proof' | 'branch' | 'pushRepo' | 'pr'>, pullRequests: PullRequests, consult?: (prompt: string) => Promise<string>, diffLimit?: number, reviewerCurrent?: () => boolean, onRepair?: Parameters<typeof gitPush>[2], beforePublish?: () => void): Promise<Shipped> {
+export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt' | 'proof' | 'branch' | 'pushRepo' | 'pr'>, pullRequests: PullRequests, consult?: (prompt: string) => Promise<string>, diffLimit?: number, reviewerCurrent?: () => boolean, onRepair?: Parameters<typeof gitPush>[2], beforePublish?: () => void, verifyReview?: () => void): Promise<Shipped> {
+  const verify = () => { beforePublish?.(); verifyReview?.() }
   const { pushRepo, branch } = task
   const destination = pushRepo && branch ? { github: pushRepo, branch } : undefined
   const existing = destination ? await publish(() => pullRequests.find(folder, destination)) : undefined
-  beforePublish?.()
+  verify()
   task = { ...task, pr: existing?.url }
   // The app's own notes in the worktree (its setup's log) and the agents' proof files never go into the work.
   await gitExclude(folder, '.perkos/')
   await gitExclude(folder, 'proof/')
   let status = await gitStatus(folder)
   if (!status.repo) throw new Error('The task\'s working copy is not a git repository any more.')
-  if (beforePublish && status.branch !== branch) throw new Error('The task branch changed.')
-  beforePublish?.()
+  if ((beforePublish || (verifyReview && branch !== undefined)) && status.branch !== branch) throw new Error('The task branch changed.')
+  verify()
   if (status.files.length > 0) status = await gitCommit(folder, commitMessage(task))
   const headResult = await gitFresh(folder, ['rev-parse', 'HEAD'])
   if (headResult.code !== 0) throw new Error('Could not read the approved commit')
@@ -189,14 +190,15 @@ export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt
   if (destination === undefined) throw new Error('The task has no recorded branch.')
   // Collect the diff and write the description within one deadline while the push runs.
   let pushedHead = head
-  beforePublish?.()
+  verify()
   const [{ title, body, summary }] = await Promise.all([
     pullRequestText(task, { diff: expired => gitWorkDiffContext(folder, expired, diffLimit), consult }),
     gitPush(folder, destination, beforePublish ? undefined : repair => {
+      verifyReview?.()
       if (repair.from === head) pushedHead = repair.to
       onRepair?.(repair)
     }),
   ])
-  beforePublish?.()
+  verify()
   return { kind: 'pr', head: pushedHead, pr: existing ?? await publish(() => pullRequests.open(folder, title, body, destination)), ...(summary === undefined ? {} : { summary }) }
 }

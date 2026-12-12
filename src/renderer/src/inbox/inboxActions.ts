@@ -3,9 +3,10 @@ import type { CoordinationMessage, PerkosApi, Project, ProjectPlan, Task } from 
 import { wasMerged } from '../../../shared/leftover'
 import { canRetryMergeCard, canRetryOwnerMerge, mergeCardState } from '../../../shared/merges'
 import { needsYou } from '../../../shared/needs-you'
-import { manualMergeLine, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, sensitiveMergeApproval } from '../../../shared/review'
+import { APPROVE_EXACT_REVIEW, manualMergeLine, reviewApprovalError, reviewApprovalRevision, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, sensitiveMergeApproval } from '../../../shared/review'
 import { personApprovalLine } from '../../../shared/review-exits'
 import { sparkyOf } from '../../../shared/setup'
+import { taskHasMergeTarget } from '../../../shared/tasks'
 import { isSparkyAnswer } from '../../../shared/sparky-status'
 import type { BoardStore } from '../work/activity-store'
 
@@ -37,6 +38,9 @@ export const taskDecisionRevision = (task: Task): string => JSON.stringify([
   task.result, task.reviewAttempt, task.reviewTree, task.editedAt, task.approvalBy, task.approvedHead,
   task.mergeRequest?.id, task.mergeRequest?.head, task.mergeRequest?.state,
 ])
+export function inboxRequiresReview(task: Task | undefined): boolean {
+  return task !== undefined && (savedFolderDelivery(task) !== undefined || task.worktree !== undefined || taskHasMergeTarget(task))
+}
 export const planDecisionRevision = (plan: ProjectPlan): string => JSON.stringify([plan.createdAt, plan.tasks])
 export const messageDecisionRevision = (message: CoordinationMessage): string => JSON.stringify([
   message.ts, message.from, message.taskId, message.text, message.detail, message.action,
@@ -139,8 +143,12 @@ export function createInboxActionHandler({
           const send = <T>(method: string, args: unknown[], local: () => Promise<T>): Promise<T> =>
             localProject ? local() : atSource(method, args, local)
           if (choice === 'approve') {
-            if (savedFolderDelivery(task) !== undefined) throw new Error('Open Review to inspect and approve the saved delivery.')
-            await send('tasks.approve', [taskId], () => api.tasks.approve(taskId))
+            if (inboxRequiresReview(task)) throw new Error('Open Review to inspect and approve this delivery.')
+            const revision = await reviewApprovalRevision(task)
+            const supportRevision = task.supportDeliveries?.at(-1)?.revision
+            const args = supportRevision === undefined ? [taskId, revision] : [taskId, revision, supportRevision]
+            try { await send(APPROVE_EXACT_REVIEW, args, () => api.tasks.approveExactReview(taskId, revision, supportRevision)) }
+            catch (error) { throw reviewApprovalError(error) }
           } else if (choice === 'send-back') {
             const revision = reviewDeliveryRevision(task)
             await send(SEND_BACK_REVIEW, [taskId, feedback, revision], () => api.tasks.sendBackReview(taskId, feedback!, revision))

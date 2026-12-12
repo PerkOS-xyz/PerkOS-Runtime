@@ -3889,7 +3889,7 @@ export class Work extends Service {
    * @returns the task.
    */
   async approve(taskId: string, reviewer = false, by: ApprovalInitiator | undefined = reviewer ? { kind: 'reviewer' } : undefined,
-    expectedDelivery?: string, folderApprovalCaller?: string): Promise<Task> {
+    expectedDelivery?: string | (() => void), folderApprovalCaller?: string): Promise<Task> {
     if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     if (this.gone()) throw new Error('Work stopped.')
     this.available()
@@ -3907,7 +3907,10 @@ export class Work extends Service {
       const editing = this.finishTaskEditing(taskId)
       if (editing) await editing
       previousNotice = this.ctx.projects.task(taskId)?.reviewNotice
-      const shipped = await this.ship(taskId, reviewer, by, expectedDelivery, folderApprovalCaller)
+      const verify = typeof expectedDelivery === 'function' ? expectedDelivery : undefined
+      const folderRevision = typeof expectedDelivery === 'string' ? expectedDelivery : undefined
+      verify?.()
+      const shipped = await this.ship(taskId, reviewer, by, folderRevision, folderApprovalCaller, verify)
       if (task?.status === 'Review' && (shipped.dispatchState === 'awaiting_merge' || shipped.status === 'Done')) {
         this.recordBorrowedOutcome(task, shipped.completion?.kind === 'closed-without-merge' ? 'rejected' : 'accepted')
       }
@@ -4011,7 +4014,8 @@ export class Work extends Service {
     }
   }
 
-  private async ship(taskId: string, reviewer: boolean, by?: Initiator, expectedDelivery?: string, folderApprovalCaller?: string): Promise<Task> {
+  private async ship(taskId: string, reviewer: boolean, by?: Initiator, expectedDelivery?: string, folderApprovalCaller?: string,
+    verifyReview?: () => void): Promise<Task> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (task.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
@@ -4024,7 +4028,11 @@ export class Work extends Service {
         throw new Error('The reviewed work changed or work stopped.')
       }
     } : undefined
-    checkWorkflow?.()
+    const checkApproval = verifyReview === undefined ? checkWorkflow : () => {
+      checkWorkflow?.()
+      verifyReview()
+    }
+    checkApproval?.()
     if (expectedDelivery !== undefined && folderDeliveryApprovalRevision(this.ctx.projects.task(taskId)) !== expectedDelivery) {
       throw new Error('This delivery changed. Open the current review before approving.')
     }
@@ -4056,6 +4064,10 @@ export class Work extends Service {
         : this.ctx.projects.decide(taskId, { status: 'Done', feedback: null, approval: true }, by, folderApproval))
     }
     if (this.runs.has(taskId)) throw new Error('Its agent is still working on it. Wait for it to finish, or stop it.')
+    if (verifyReview !== undefined && !workflow && task.reviewTree !== undefined) {
+      if (await reviewedTree(worktree) !== task.reviewTree) throw new Error('This delivery changed. Open the current review before approving.')
+      verifyReview()
+    }
     if (!reviewer) {
       if (!workflow) this.ctx.projects.decide(taskId, { approval: true }, by)
       this.say(task, OPENING_APPROVED_PR)
@@ -4075,6 +4087,7 @@ export class Work extends Service {
     if (this.gone()) throw new Error('Work stopped.')
     const consult = (prompt: string): Promise<string> => this.consult(prompt, AbortSignal.timeout(30_000), task.id).catch(this.caught('work.pull_request', 'work.ts ship consult', '', { taskId: task.id }))
     if (workflow) await this.requireWorkflowReview(task)
+    checkApproval?.()
     const checkPublishedTree = async (ref: string): Promise<void> => {
       await this.requireWorkflowReview(task)
       const result = await gitFresh(worktree, ['rev-parse', '--verify', `${ref}^{tree}`])
@@ -4098,8 +4111,8 @@ export class Work extends Service {
     } : this.pullRequests
     const shipped = await withGitTiming({ projectId: task.projectId, taskId, taskCode: task.code },
       () => shipTask(worktree, task, pullRequests, consult, window === undefined ? undefined : diffBudget(window), current,
-        repair => this.journalPushRepair(task, repair), checkWorkflow))
-    checkWorkflow?.()
+        repair => this.journalPushRepair(task, repair), checkWorkflow, verifyReview))
+    checkApproval?.()
     if (this.gone()) throw new Error('Work stopped.')
     if (shipped.kind === 'stale' || (current && !current())) return this.ctx.projects.task(taskId)!
     const checks = checksOf(task.proof)
@@ -4107,6 +4120,7 @@ export class Work extends Service {
     if (shipped.kind === 'pr') {
       // Approval hashes the submitted proof and comparison changes invalidate it. Keep both until the merge.
       const comparison = workflow ? undefined : await gitTaskComparisonPoints({ ...task, approvedHead: shipped.head, diffBase: undefined }, worktree)
+      checkApproval?.()
       if (this.gone()) throw new Error('Work stopped.')
       if (current && !current()) return this.ctx.projects.task(taskId)!
       const approved = this.ctx.projects.record(taskId, {
@@ -4121,7 +4135,7 @@ export class Work extends Service {
     const completion = await this.taskCompletion(task)
     const checked = reviewer && shipped.kind === 'nothing' && completion?.kind === 'closed-without-merge'
       ? await this.reviewerChangeInMain(task, worktree) : undefined
-    checkWorkflow?.()
+    checkApproval?.()
     if (this.gone()) throw new Error('Work stopped.')
     if (current && !current()) return this.ctx.projects.task(taskId)!
     const latest = this.ctx.projects.task(taskId)

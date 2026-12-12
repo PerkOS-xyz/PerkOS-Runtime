@@ -13,7 +13,7 @@ import { MAIN_TEST_CALL } from './core/main-test-call'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW } from '../shared/sparky-proposal'
 import { TASK_RUN_EVIDENCE } from './core/task-run-evidence'
-import { APPROVE_FOLDER_DELIVERY, REVIEW_SEND_BACK_RECEIPT, SEND_BACK_REVIEW } from '../shared/review'
+import { APPROVE_EXACT_REVIEW, APPROVE_FOLDER_DELIVERY, REVIEW_SEND_BACK_RECEIPT, SEND_BACK_REVIEW } from '../shared/review'
 import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF } from '../shared/review-criterion-evidence'
 import { COMMENT_ON_REVIEW } from '../shared/review-comments'
 
@@ -271,7 +271,7 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
   if (method === 'oplog.apply') return allow(ended === undefined && allowsOplogPush(ctx, permission, args[0]))
   if (ended !== undefined || !may(action)) return allow(false)
   // A receipt replay returns the existing task, which may include work added since creation.
-  if (method === 'tasks.createOnce' && !may(see)) return { action: see, allowed: false }
+  if ((method === 'tasks.createOnce' || method === APPROVE_EXACT_REVIEW) && !may(see)) return { action: see, allowed: false }
   if (localOnly(ctx, callProject(ctx, method, args))) return allow(false)
   if (method.startsWith('chats.') && typeof args[0] === 'string' && localChat(ctx, args[0])) return allow(false)
   if (method === 'chats.answer') {
@@ -493,7 +493,7 @@ function filterLocalResult(ctx: Context, method: string, result: unknown): unkno
 
 const TASK_CALLS = new Set([
   'tasks.remove', 'tasks.start', 'tasks.stop', 'tasks.note', EXACT_TASK_NOTE, 'tasks.moveWaitingBuild', 'tasks.resolve',
-  'tasks.reviewAgain', 'tasks.sendBack', SEND_BACK_REVIEW, SEND_BACK_REVIEW_ANCHOR, REVIEW_SEND_BACK_RECEIPT, 'tasks.approve', APPROVE_FOLDER_DELIVERY, LINK_FOLDER_CRITERION_EVIDENCE, LINK_REVIEW_CRITERION_EVIDENCE, COMMENT_ON_REVIEW, 'tasks.mergeDecision', 'tasks.windowMergeDecision',
+  'tasks.reviewAgain', 'tasks.sendBack', SEND_BACK_REVIEW, SEND_BACK_REVIEW_ANCHOR, REVIEW_SEND_BACK_RECEIPT, 'tasks.approve', APPROVE_FOLDER_DELIVERY, APPROVE_EXACT_REVIEW, LINK_FOLDER_CRITERION_EVIDENCE, LINK_REVIEW_CRITERION_EVIDENCE, COMMENT_ON_REVIEW, 'tasks.mergeDecision', 'tasks.windowMergeDecision',
   'tasks.writeFile', 'tasks.finishEditing', 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'tasks.diff', 'tasks.reviewEvidence', REVIEW_CHECKS,
   'proof.image', TASK_RUN_EVIDENCE, 'router.handover', FINISH_LINKED_REPLACEMENT,
 ])

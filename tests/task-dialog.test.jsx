@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { webcrypto } from 'node:crypto'
 import { reviewCommentRevision } from '../src/shared/review-comments'
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -7,7 +8,7 @@ import { TaskDialog } from '../src/renderer/src/work/Dialogs'
 import { ReviewCriterionEvidence } from '../src/renderer/src/work/ReviewCriterionEvidence'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { OnDevice } from '../src/renderer/src/remote/device'
-import { reviewDeliveryRevision } from '../src/shared/review'
+import { reviewApprovalRevision, reviewDeliveryRevision } from '../src/shared/review'
 import { criterionEvidenceRevision } from '../src/shared/review-feedback'
 
 let root
@@ -1190,18 +1191,40 @@ const reviewTask = { ...board[0], status: 'Review', result: 'Work done' }
 const attempt = { id: 'r1', round: 1, agentName: 'Reviewer', nodeName: 'Here', state: 'failed', createdAt: 1, note: 'Review stopped.' }
 const reviewAgainButton = node => [...node.querySelectorAll('button')].find(button => button.textContent === 'Review again')
 
+it('uses the delivery displayed in the open Review dialog even if the owner moved on', async () => {
+  vi.stubGlobal('crypto', webcrypto)
+  const first = { ...reviewTask, reviewTree: 'first', ownerNode: 'studio', ownerCounter: 1 }
+  const replacementRevision = await reviewApprovalRevision({ ...first, result: 'Replacement', reviewTree: 'replacement' })
+  const approve = vi.fn()
+  const approveExactReview = vi.fn(async (_id, revision) => {
+    if (revision !== replacementRevision) throw new Error('This delivery changed.')
+  })
+  const { node } = await mount(first, [first], [], { approve, approveExactReview })
+  await act(async () => {
+    [...node.querySelectorAll('button')].find(each => each.textContent === 'Approve').click()
+    await vi.waitFor(() => expect(approveExactReview).toHaveBeenCalled())
+  })
+  expect(node.textContent).toContain('This delivery changed.')
+  expect(approveExactReview).toHaveBeenCalledExactlyOnceWith(first.id, await reviewApprovalRevision(first), undefined)
+  expect(approve).not.toHaveBeenCalled()
+})
+
 it('shows support versions and accepts the displayed delivery', async () => {
-  const { node } = await mount({ ...reviewTask, supportDeliveries: [
+  vi.stubGlobal('crypto', webcrypto)
+  const task = { ...reviewTask, result: 'Current diagnosis', supportDeliveries: [
     { revision: 1, summary: 'Earlier diagnosis' }, { revision: 2, summary: 'Current diagnosis' },
-  ] })
-  const approve = vi.fn(async () => {})
-  window.perkos.tasks.approve = approve
+  ] }
+  const approveExactReview = vi.fn(async () => {})
+  const { node } = await mount(task, [task], [], { approveExactReview })
   const accept = [...node.querySelectorAll('button')].find(button => button.textContent === 'Accept delivery')
   expect(node.querySelector('.work-box > .work-text')?.textContent).toBe('Current diagnosis')
   expect(node.querySelector('.work-box summary')?.textContent).toBe('Delivery 1')
   expect(node.querySelector('[aria-label="Task changes"]')).toBeNull()
-  await act(async () => accept.click())
-  expect(approve).toHaveBeenCalledWith(reviewTask.id, 2)
+  await act(async () => {
+    accept.click()
+    await vi.waitFor(() => expect(approveExactReview).toHaveBeenCalled())
+  })
+  expect(approveExactReview).toHaveBeenCalledExactlyOnceWith(task.id, await reviewApprovalRevision(task), 2)
 })
 
 it('shows the declared file metadata under its hand-in attempt', async () => {

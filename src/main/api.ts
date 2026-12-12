@@ -104,7 +104,7 @@ import { handoverOperationId, validHandoverCounter, validPlacementGeneration, ty
 import { AT_THE_COMPUTER } from './plugins/desks'
 import { isDeskImport } from './plugins/desks/portable'
 import { isLinkedRequestId } from '../shared/linked-timeout'
-import { APPROVE_FOLDER_DELIVERY, folderDeliveryApprovalRevision, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryLabel, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewNoteReceipt, type ReviewSendBackReceipt } from '../shared/review'
+import { APPROVE_FOLDER_DELIVERY, APPROVE_EXACT_REVIEW, folderDeliveryApprovalRevision, REVIEW_APPROVAL_CHANGED, reviewApprovalError, reviewApprovalRevisionData, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryLabel, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewNoteReceipt, type ReviewSendBackReceipt } from '../shared/review'
 import { isPrivacyLabel } from '../shared/knowledge-privacy'
 import { setKnowledgeScopePrivacy } from './core/knowledge-keys'
 
@@ -228,7 +228,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
  * Any future coordination method that approves or merges belongs in this list.
  */
 export const PERSON_APPROVALS: ReadonlySet<string> = new Set([
-  'tasks.approve', APPROVE_FOLDER_DELIVERY, LINK_FOLDER_CRITERION_EVIDENCE, LINK_REVIEW_CRITERION_EVIDENCE, COMMENT_ON_REVIEW, 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
+  'tasks.approve', APPROVE_FOLDER_DELIVERY, APPROVE_EXACT_REVIEW, LINK_FOLDER_CRITERION_EVIDENCE, LINK_REVIEW_CRITERION_EVIDENCE, COMMENT_ON_REVIEW, 'tasks.mergeDecision', 'tasks.windowMergeDecision', 'plans.approve',
   'chats.answer', 'nodes.acceptUpdateRelease', 'projects.setReview', 'projects.setMergePolicy', FINISH_LINKED_REPLACEMENT,
 ])
 export const COORDINATOR_CANNOT_APPROVE = 'A coordinator cannot approve: the person approves.'
@@ -868,7 +868,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   // A linked person's Knowledge view gets only the effective labels on the rows its grant lets it read.
   const includeKnowledgePrivacy = (asked: unknown): boolean => asked === true && host.peer !== undefined && behind?.for.kind === 'person'
   // The caller's statement restricts a linked call. Only a grant stored here gives it approval authority.
-  const approvalBy = (method: 'tasks.approve' | typeof APPROVE_FOLDER_DELIVERY | typeof LINK_FOLDER_CRITERION_EVIDENCE | typeof LINK_REVIEW_CRITERION_EVIDENCE | typeof COMMENT_ON_REVIEW | 'tasks.windowMergeDecision', args: unknown[]): ApprovalInitiator => {
+  const approvalBy = (method: 'tasks.approve' | typeof APPROVE_FOLDER_DELIVERY | typeof APPROVE_EXACT_REVIEW | typeof LINK_FOLDER_CRITERION_EVIDENCE | typeof LINK_REVIEW_CRITERION_EVIDENCE | typeof COMMENT_ON_REVIEW | 'tasks.windowMergeDecision', args: unknown[]): ApprovalInitiator => {
     if (!desktopPeer || host.peer === undefined) return by
     const grant = linkGrants.get(ctx.root)?.(host.peer)
     return grant !== undefined && linkCall(ctx, grant, method, args).allowed ? { ...by, approvalGranted: true } : by
@@ -2659,6 +2659,34 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (task?.worktree !== undefined) throw new Error('Open the current review before approving.')
       if (!(paired && host.scope === 'act' && task && ctx.projects.boardColumns(task.projectId) !== undefined)) requireWindowApproval()
       return onOwner(taskId, APPROVE_FOLDER_DELIVERY, [revision], approve)
+    },
+    [APPROVE_EXACT_REVIEW]: (id, value, supportRevision) => {
+      const taskId = text(id, 'task')
+      const revision = text(value, 'review revision')
+      if (!/^[a-f0-9]{64}$/.test(revision)) throw new Error(REVIEW_APPROVAL_CHANGED)
+      const current = ctx.projects.task(taskId)
+      const pairedWorkflow = paired && host.scope === 'act' && current !== undefined
+        && ctx.projects.boardColumns(current.projectId) !== undefined
+      if (!pairedWorkflow) requireWindowApproval()
+      const selector = supportRevision === undefined ? [revision] : [revision, supportRevision]
+      return onOwner(taskId, APPROVE_EXACT_REVIEW, selector, currentId => {
+        const from: ApprovalInitiator = pairedWorkflow ? { ...by, approvalGranted: true } : approvalBy(APPROVE_EXACT_REVIEW, [currentId, ...selector])
+        const verify = () => {
+          if (desktopPeer && approvalBy(APPROVE_EXACT_REVIEW, [currentId, ...selector]).approvalGranted !== true) {
+            throw new Error('This linked computer is not allowed to approve this task.')
+          }
+          const task = ctx.projects.task(currentId)
+          const support = task?.supportDeliveries?.at(-1)
+          if (!task || !ctx.projects.owns(task) || !visibleToCaller(task.projectId) || task.status !== 'Review'
+            || support?.revision !== supportRevision || (support !== undefined && support.summary !== task.result)
+            || folderDeliveryApprovalRevision(task) !== undefined
+            || createHash('sha256').update(reviewApprovalRevisionData(task)).digest('hex') !== revision) {
+            throw new Error(REVIEW_APPROVAL_CHANGED)
+          }
+        }
+        verify()
+        return ctx.oplog.approveAtWindow(currentId, () => ctx.work.approve(currentId, false, from, verify))
+      }).catch((error: unknown) => { throw reviewApprovalError(error) })
     },
     'tasks.approve': (id, supportRevision) => {
       const taskId = text(id, 'task')

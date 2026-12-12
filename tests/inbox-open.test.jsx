@@ -150,6 +150,21 @@ it('shows five preview decisions and opens the selected action without mixing al
   expect(host.querySelector('.inbox-view h1').textContent).toBe('Inbox')
 })
 
+it('opens the repository delivery in Review from Home without a shortcut approval', async () => {
+  await act(async () => emit({ type: 'tasks/delta', projectId: local.id, version: 1, revision: 2,
+    added: [], removed: [], changed: [{ id: localTask.id, fields: { branch: 'delivery' }, unset: [] }],
+  }))
+  await click(host.querySelector('.rail-tab[title^="Home ("]'))
+  const preview = [...host.querySelectorAll('.home-decision-row')].find(button => button.textContent.includes('Local review'))
+  expect(preview.textContent).toContain('Open review')
+  await click(preview)
+  const decision = row('Local review')
+  expect(button('Approve', decision)).toBeUndefined()
+  expect(button('Approve and open a pull request', decision)).toBeUndefined()
+  await click(button('Open review', decision))
+  expect(host.querySelector('[role="dialog"]')?.dataset.task).toBe(localTask.id)
+})
+
 it('explains a decision on Home and opens its exact task across businesses', async () => {
   await click(host.querySelector('.rail-tab[title^="Home ("]'))
   const preview = [...host.querySelectorAll('.home-decisions li')].find(item => item.textContent.includes('Local review'))
