@@ -256,6 +256,21 @@ export const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 12,
+    sql: `
+      CREATE TABLE review_again_receipts (
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        owner_node TEXT NOT NULL,
+        owner_counter INTEGER NOT NULL,
+        revision_hash TEXT NOT NULL,
+        caller TEXT NOT NULL,
+        requested_at INTEGER NOT NULL,
+        PRIMARY KEY (project_id, task_id, owner_node, owner_counter, revision_hash)
+      );
+    `,
+  },
 ]
 
 const subjects = new Set([

@@ -1160,9 +1160,26 @@ it('starts another review only for the delivery and round confirmed at this wind
   const revision = reviewAgainRevision(current)
   await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, old)).rejects.toThrow(REVIEW_AGAIN_CHANGED)
   expect(ctx.projects.task(task.id)?.reviewRounds).toBe(5)
-  await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, revision)).resolves.toBeUndefined()
+  ctx.db.database.exec(`
+    CREATE TEMP TRIGGER refuse_review_receipt BEFORE INSERT ON review_again_receipts
+    BEGIN SELECT RAISE(ABORT, 'Review receipt write interrupted'); END;
+  `)
+  await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, revision)).rejects.toThrow('Review receipt write interrupted')
+  expect(ctx.projects.task(task.id)?.reviewRounds).toBe(5)
+  ctx.db.database.exec('DROP TRIGGER refuse_review_receipt')
+  ctx.db.database.exec(`
+    CREATE TEMP TRIGGER refuse_review_reset BEFORE INSERT ON ops
+    WHEN NEW.entity = 'task' AND NEW.field = 'reviewRounds'
+    BEGIN SELECT RAISE(ABORT, 'Review reset interrupted'); END;
+  `)
+  await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, revision)).rejects.toThrow('Review reset interrupted')
+  expect(ctx.projects.task(task.id)?.reviewRounds).toBe(5)
+  expect(ctx.db.database.prepare('SELECT COUNT(*) AS count FROM review_again_receipts').get()).toEqual({ count: 0 })
+  ctx.db.database.exec('DROP TRIGGER refuse_review_reset')
+  const receipt = await call(windowHost, REVIEW_AGAIN_EXACT, task.id, revision)
+  expect(receipt).toEqual({ status: 'requested', at: expect.any(Number) })
   expect(ctx.projects.task(task.id)?.reviewRounds).toBeUndefined()
-  await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, revision)).rejects.toThrow(REVIEW_AGAIN_CHANGED)
+  await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, revision)).resolves.toEqual(receipt)
   const waitingMerge = ctx.projects.record(task.id, { dispatchState: 'awaiting_merge', reviewRounds: 6 })
   await expect(call(windowHost, REVIEW_AGAIN_EXACT, task.id, reviewAgainRevision(waitingMerge))).rejects.toThrow(REVIEW_AGAIN_CHANGED)
   expect(ctx.projects.task(task.id)).toMatchObject({ dispatchState: 'awaiting_merge', reviewRounds: 6 })
@@ -1207,8 +1224,19 @@ it('keeps a replacement Review intact when a stale linked card or old owner cann
     await expect(retry(current)).rejects.toThrow()
     expect(ctx.projects.task(task.id)?.reviewRounds).toBe(4)
     permission = { ...permission, may: ['see state', 'approve and merge'] }
-    await expect(retry(current)).resolves.toBeUndefined()
+    const receipt = await retry(current)
+    expect(receipt).toEqual({ status: 'requested', at: expect.any(Number) })
     expect(ctx.projects.task(task.id)?.reviewRounds).toBeUndefined()
+    permission = { ...permission, may: ['see state'] }
+    await expect(retry(current)).rejects.toThrow()
+    permission = { ...permission, may: ['see state', 'approve and merge'] }
+    await expect(retry(current)).resolves.toEqual(receipt)
+    self.mockReturnValue(owner)
+    try {
+      await expect(call({ ...studio, peer: 'another-computer', asking: { for: { kind: 'person' } } }, REVIEW_AGAIN_EXACT,
+        task.id, reviewAgainRevision(current)))
+        .rejects.toThrow(REVIEW_AGAIN_CHANGED)
+    } finally { self.mockReturnValue(laptop) }
     expect(sent.every(method => method === REVIEW_AGAIN_EXACT)).toBe(true)
   } finally { forward.mockRestore(); self.mockRestore(); list.mockRestore() }
 })

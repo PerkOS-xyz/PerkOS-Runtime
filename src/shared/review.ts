@@ -9,6 +9,11 @@ export const REVIEW_SEND_BACK_RECEIPT = 'tasks.reviewSendBackReceipt'
 export const REVIEW_AGAIN_EXACT = 'tasks.reviewAgainExact'
 export const REVIEW_AGAIN_CHANGED = 'This review changed. Refresh the task before requesting another review.'
 
+export interface ReviewAgainReceipt {
+  status: 'requested'
+  at: number
+}
+
 export interface ReviewNoteReceipt {
   status: 'recorded'
   noteId: string

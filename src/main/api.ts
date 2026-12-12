@@ -104,7 +104,7 @@ import { handoverOperationId, validHandoverCounter, validPlacementGeneration, ty
 import { AT_THE_COMPUTER } from './plugins/desks'
 import { isDeskImport } from './plugins/desks/portable'
 import { isLinkedRequestId } from '../shared/linked-timeout'
-import { APPROVE_FOLDER_DELIVERY, canReviewAgain, folderDeliveryApprovalRevision, REVIEW_AGAIN_CHANGED, REVIEW_AGAIN_EXACT, reviewAgainRevision, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryLabel, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewNoteReceipt, type ReviewSendBackReceipt } from '../shared/review'
+import { APPROVE_FOLDER_DELIVERY, canReviewAgain, folderDeliveryApprovalRevision, REVIEW_AGAIN_CHANGED, REVIEW_AGAIN_EXACT, reviewAgainRevision, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryLabel, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewAgainReceipt, type ReviewNoteReceipt, type ReviewSendBackReceipt } from '../shared/review'
 import { isPrivacyLabel } from '../shared/knowledge-privacy'
 import { setKnowledgeScopePrivacy } from './core/knowledge-keys'
 
@@ -2349,6 +2349,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const taskId = text(id, 'task')
       const revision = text(value, 'review revision')
       if (revision.length > 4_096) throw new Error(REVIEW_AGAIN_CHANGED)
+      const revisionHash = createHash('sha256').update(revision).digest('hex')
+      const caller = desktopCaller()
       return onOwner(taskId, REVIEW_AGAIN_EXACT, [revision], async currentId => {
         const current = (): Task => {
           const task = ctx.projects.task(currentId)
@@ -2357,15 +2359,44 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
             const grant = linkGrants.get(ctx.root)?.(host.peer)
             if (grant === undefined || !linkCall(ctx, grant, REVIEW_AGAIN_EXACT, [currentId, revision]).allowed) throw new Error(NOT_FROM_A_DEVICE)
           }
+          return task
+        }
+        const key = (task: Task) => [
+          task.projectId, task.id, task.ownerNode ?? ctx.nodes.self().id, task.ownerCounter ?? 0, revisionHash,
+        ] as const
+        const saved = (task: Task): ReviewAgainReceipt | undefined => {
+          const row = ctx.db.database.prepare(`
+            SELECT caller, requested_at FROM review_again_receipts
+            WHERE project_id=? AND task_id=? AND owner_node=? AND owner_counter=? AND revision_hash=?
+          `).get(...key(task))
+          if (row === undefined) return
+          if (row.caller !== caller || typeof row.requested_at !== 'number') throw new Error(REVIEW_AGAIN_CHANGED)
+          return { status: 'requested', at: row.requested_at }
+        }
+        const requireCurrentReview = (task: Task) => {
           if (reviewAgainRevision(task) !== revision || !canReviewAgain(task) || hasPendingMergeSubmission(task)) {
             throw new Error(REVIEW_AGAIN_CHANGED)
           }
-          return task
         }
-        current()
+        const first = current()
+        const previouslyRequested = saved(first)
+        if (previouslyRequested) return previouslyRequested
+        requireCurrentReview(first)
         const editing = ctx.work.finishTaskEditing(currentId)
         if (editing) await editing
-        if (ctx.get('repair')?.reviewAgain(current(), by) !== true) throw new Error(REVIEW_AGAIN_CHANGED)
+        return ctx.oplog.transaction(() => {
+          const task = current()
+          const receipt = saved(task)
+          if (receipt) return receipt
+          requireCurrentReview(task)
+          const at = Date.now()
+          ctx.db.database.prepare(`
+            INSERT INTO review_again_receipts (project_id, task_id, owner_node, owner_counter, revision_hash, caller, requested_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+          `).run(...key(task), caller, at)
+          if (ctx.get('repair')?.reviewAgain(task, by) !== true) throw new Error(REVIEW_AGAIN_CHANGED)
+          return { status: 'requested', at } satisfies ReviewAgainReceipt
+        })
       }).catch((error: unknown) => {
         if (error instanceof Error && error.message === `Unknown call ${REVIEW_AGAIN_EXACT}.`) {
           throw new Error('Update Runtime on the computer that owns this review, then refresh the task.')
