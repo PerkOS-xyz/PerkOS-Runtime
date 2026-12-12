@@ -61,6 +61,7 @@ import { agentOf, ComputerChip, type Crew, crewOf, ownerShort } from './crews'
 import { projectHeaderLayout, type ProjectHeaderControl } from './project-header'
 import { useOnDevice } from '../remote/device'
 import { useBuilderIdle } from '../nodes/useBuilderIdle'
+import { watchVisibleRead } from '../visible-polling'
 import { STATUSES, TaskDialog } from './Dialogs'
 import { GitPanel } from './GitPanel'
 import { PlanDialog } from './PlanDialog'
@@ -264,23 +265,12 @@ function useBuilderRouting(projectId: string, routerNode: string | undefined, lo
   const [snapshot, setSnapshot] = useState<{ projectId: string; overview: RouterOverview }>()
   useEffect(() => {
     if (routerNode === undefined) { setSnapshot(undefined); return }
-    let active = true
-    let reading = false
-    const refresh = async () => {
-      if (reading) return
-      reading = true
-      try {
-        const overview = localNode === undefined || routerNode === localNode
-          ? await window.perkos?.router?.overview?.()
-          : await window.perkos?.nodes?.call?.<RouterOverview>(routerNode, 'router.overview')
-        if (active) setSnapshot(overview?.computer?.id === routerNode ? { projectId, overview } : undefined)
-      } catch {
-        if (active) setSnapshot(undefined)
-      } finally { reading = false }
-    }
-    void refresh()
-    const timer = setInterval(() => void refresh(), 15_000)
-    return () => { active = false; clearInterval(timer) }
+    return watchVisibleRead(
+      () => localNode === undefined || routerNode === localNode
+        ? window.perkos?.router?.overview?.()
+        : window.perkos?.nodes?.call?.<RouterOverview>(routerNode, 'router.overview'),
+      overview => setSnapshot(overview?.computer?.id === routerNode ? { projectId, overview } : undefined),
+    )
   }, [projectId, routerNode, localNode])
   return snapshot?.projectId === projectId && snapshot.overview.computer?.id === routerNode ? snapshot.overview : undefined
 }
@@ -367,26 +357,6 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   hasWaitingBuilds.current = tasks.some(task => task.ownerNode !== undefined
     && (task.status === 'Backlog' || task.dispatchState === 'queued' || task.dispatchState === 'after_update'))
   const [buildWaits, setBuildWaits] = useState<{ projectId: string; waits: Record<string, BuildWait> }>()
-  useEffect(() => {
-    const read = window.perkos?.tasks?.buildWaits
-    if (read === undefined) return
-    let active = true
-    let reading = false
-    const refresh = async () => {
-      if (reading || !hasWaitingBuilds.current) return
-      reading = true
-      try {
-        const waits = await read(project.id)
-        if (active) setBuildWaits(current => current?.projectId === project.id && sameSnapshot(current.waits, waits)
-          ? current : { projectId: project.id, waits })
-      } catch { // Silent: a wait that could not be confirmed should not offer a move.
-        if (active) setBuildWaits(undefined)
-      } finally { reading = false }
-    }
-    void refresh()
-    const timer = setInterval(() => void refresh(), BOARD_POLL_MS)
-    return () => { active = false; clearInterval(timer) }
-  }, [project.id])
   const runs = new Map(work.map(run => [run.taskId, run]))
   const suppliedRun = (taskId: string): WorkState | undefined => {
     const run = runs.get(taskId)
@@ -618,6 +588,16 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const editing = desk !== undefined && layout.center === 'editor' && !knowledge && !gitOpen && activeDeskTab === undefined && !maximized && !onDevice
   const showGit = !editing && activeDeskTab === undefined && gitOpen && project.folder !== undefined
   const drawColumns = !editing && activeDeskTab === undefined && !showGit && (!knowledge || maximized)
+  useEffect(() => {
+    const read = window.perkos?.tasks?.buildWaits
+    if (!drawColumns || read === undefined) return
+    return watchVisibleRead(
+      () => hasWaitingBuilds.current ? read(project.id) : undefined,
+      waits => setBuildWaits(current => waits === undefined ? undefined
+        : current?.projectId === project.id && sameSnapshot(current.waits, waits) ? current : { projectId: project.id, waits }),
+      BOARD_POLL_MS,
+    )
+  }, [project.id, drawColumns])
   const showSparkyPanel = desk !== undefined && !maximized && layout.sparky
   const onScreen = (drawColumns && !knowledge) || showSparkyPanel ? project.id : undefined
   useLayoutEffect(() => {
@@ -734,7 +714,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
   const routing = useBuilderRouting(project.id, routerNode, localId || crews.find(crew => crew.local)?.nodeId)
   const builderAssignment = showBuilderAssignments ? builderAssignmentLine(project, routing, now) : undefined
   const projectTasks = tasks.filter(task => task.projectId === project.id)
-  const workload = useBuilderIdle(project.id)
+  const workload = useBuilderIdle(project.id, undefined, drawColumns)
   const [waitingFilter, setWaitingFilter] = useState<{ projectId: string; taskId: string }>()
   const idleNotice = workload?.idleNotice
   const waitingGroups = workload?.waitingGroups
@@ -942,7 +922,7 @@ export function ProjectBoard({ project, open, onOpened, focusSetting, onFocused,
             onOpenTask={task => { showBoard(); openTask(task) }} />}
           {activeDeskTab === 'listeners' && !onDevice && <ProjectListeners key={project.id} projectId={project.id} crews={crews} tasks={tasks}
             onOpenTask={task => { showBoard(); openTask(task) }} />}
-          {activeDeskTab === undefined && !editing && !gitOpen && (!knowledge || maximized) &&
+          {drawColumns &&
             <p className="board-builder-idle" title={idleNotice ?? (selectedGroup !== undefined && idleGroups !== undefined ? `${statusLine} ${resetFilterLabel}` : statusLine)}>
               {idleGroups === undefined ? statusLine : <>{idleReason}{idleGroups.map(({ group, label }, index) => <span key={group.taskIds[0]}>
                 {index === 0 ? ' ' : ', '}<button type="button" className="link-button" aria-pressed={selectedGroup === group}

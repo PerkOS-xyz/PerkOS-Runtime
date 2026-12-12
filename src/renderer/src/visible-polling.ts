@@ -65,6 +65,7 @@ const SUMMARY_READ_MS = 15_000
 export function watchVisibleRead<T>(
   read: () => Promise<T | undefined> | undefined,
   update: (value: T | undefined) => void,
+  intervalMs = SUMMARY_READ_MS,
 ): () => void {
   let visible = false
   let reading = false
@@ -88,7 +89,7 @@ export function watchVisibleRead<T>(
   return watchVisiblePolling(() => {
     visible = true
     void refresh()
-    const timer = window.setInterval(() => void refresh(), SUMMARY_READ_MS)
+    const timer = window.setInterval(() => void refresh(), intervalMs)
     return () => {
       visible = false
       generation += 1
