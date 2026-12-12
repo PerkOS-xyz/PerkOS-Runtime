@@ -9,7 +9,7 @@ import { dirname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import { app, type BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
 import { agentClients, agentInvitationPrompt, type AgentClient, type AgentPermission } from '../shared/agent-setup'
-import type { CoreEvent } from '../shared/contract'
+import { LOCAL_INFERENCE_RESERVATION_CHANGED, type CoreEvent } from '../shared/contract'
 import { FOLDER_DELIVERY_FILE } from '../shared/folder-delivery'
 import { REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF } from '../shared/review-criterion-evidence'
 import { createApi, NOT_FROM_A_DEVICE, REGISTERED_WINDOW_START, type Handler } from './api'
@@ -57,13 +57,20 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const browsers = agentPreviewBrowsers()
   const dataDir = ctx.get('db')?.dataDir
   const inferenceReceipt = dataDir === undefined ? undefined : join(dataDir, 'inference-receipt.json')
+  const notifyInferenceReservation = () => {
+    for (const target of windows?.all() ?? [window]) {
+      try {
+        if (!target.isDestroyed() && !target.webContents.isDestroyed()) target.webContents.send(LOCAL_INFERENCE_RESERVATION_CHANGED)
+      } catch { /* A window can close before receiving the reservation change. */ }
+    }
+  }
   const inference = new LocalInference(async () => {
     const runtime = ctx.runtimes.get('builtin')
     const model = (await runtime?.status())?.defaultModel
     if (runtime?.route === undefined || !model) throw new Error('Choose an installed local model in Settings.')
     return { model, route: () => runtime.route!(model),
       reservationRoute: runtime.reservationRoute === undefined ? undefined : () => runtime.reservationRoute!(model) }
-  }, inferenceReceipt, error => ctx.get('log')?.error('io.step', 'Could not save local inference usage', error, { expected: true }))
+  }, inferenceReceipt, error => ctx.get('log')?.error('io.step', 'Could not save local inference usage', error, { expected: true }), notifyInferenceReservation)
   const linkedInference = new LinkedInferenceClient(ctx)
   const stopLinkedWork = ctx.get('work')?.bindLinkedInference?.(linkedInference)
   const stopLinkedProvider = remote?.configureLinkedInference(inference, async (peer, binding, offer, signal) => {

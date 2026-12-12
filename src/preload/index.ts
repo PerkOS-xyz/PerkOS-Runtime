@@ -4,7 +4,7 @@
  */
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron'
 import { buildApi } from '../shared/client'
-import type { CoreEvent, LocalInferenceApi, RuntimeThemeCatalogue } from '../shared/contract'
+import { LOCAL_INFERENCE_RESERVATION_CHANGED, type CoreEvent, type LocalInferenceApi, type RuntimeThemeCatalogue } from '../shared/contract'
 import type { AgentConnection } from '../shared/agent-setup'
 
 /** Electron prefixes an error that crosses IPC with the channel name; the window only needs the core's sentence. */
@@ -32,6 +32,11 @@ contextBridge.exposeInMainWorld('runtimeInference', {
   stop: () => call('inference.stop'),
   test: protocol => call('inference.test', protocol),
   reservation: () => call('inference.reservation'),
+  onReservationChanged: listener => {
+    const handler = () => listener()
+    ipcRenderer.on(LOCAL_INFERENCE_RESERVATION_CHANGED, handler)
+    return () => ipcRenderer.removeListener(LOCAL_INFERENCE_RESERVATION_CHANGED, handler)
+  },
   reservationUsage: () => call('inference.reservationUsage'),
   exportReservationUsage: sha256 => call('inference.exportReservationUsage', sha256),
   reserve: () => call('inference.reserve'),

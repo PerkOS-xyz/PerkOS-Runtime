@@ -10,7 +10,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { createApi, NOT_FROM_A_DEVICE, REGISTERED_WINDOW_START } from '../src/main/api'
 import { Db } from '../src/main/core/db'
 import { Runtimes } from '../src/main/core/runtimes'
-import type { CoreEvent, LocalInferenceReceiptExport } from '../src/shared/contract'
+import { LOCAL_INFERENCE_RESERVATION_CHANGED, type CoreEvent, type LocalInferenceReceiptExport } from '../src/shared/contract'
 import { AppWindows, trackWindowVisibility } from '../src/main/app-windows'
 import { PortableDesks } from '../src/main/plugins/desks/portable'
 import { LendingGrants } from '../src/main/core/lending-grant'
@@ -22,6 +22,7 @@ import { Secrets } from '../src/main/core/secrets'
 import { writeJson } from '../src/main/core/store'
 import { forwardEvents } from '../src/main/events'
 import type { RemoteAccess } from '../src/main/remote'
+import type { LocalInference } from '../src/main/local-inference'
 import { BOARD_VERSION, type BoardDelta } from '../src/shared/board-events'
 import { FOLDER_DELIVERY_FILE } from '../src/shared/folder-delivery'
 
@@ -845,4 +846,43 @@ it('refuses a receipt that changed while the native save dialog was open', async
   } finally {
     await rm(dir, { recursive: true, force: true })
   }
+})
+
+it('notifies registered windows when a linked inference reservation starts and is revoked', async () => {
+  let provider: LocalInference | undefined
+  const remote = {
+    configureLinkedInference: (inference: LocalInference) => { provider = inference; return () => {} },
+  } as unknown as RemoteAccess
+  const { ctx, first, second } = setup(true, remote)
+  await ctx.plugin(Runtimes)
+  const slot = new AbortController()
+  const route = async () => ({ id: 'fixture', label: 'Fixture', model: 'fixture', routeClass: 'local' as const,
+    baseURL: 'http://127.0.0.1:12345/v1', apiKey: 'engine-key', contextWindow: 8192, maxTokens: 8192,
+    reserveSlot: () => ({ apiKey: 'slot-key', signal: slot.signal, release: () => slot.abort() }) })
+  ctx.effect(() => ctx.runtimes.add({
+    id: 'builtin', status: async () => ({ id: 'builtin', label: 'Fixture', where: 'This computer', local: true,
+      state: 'ready', detail: '', models: ['fixture'], defaultModel: 'fixture', actions: [] }),
+    chat: async function* () {}, route, reservationRoute: route,
+  }))
+  const notify = (sender: typeof first.event.sender) => sender.send.mock.calls.filter(([channel]) => channel === LOCAL_INFERENCE_RESERVATION_CHANGED)
+  const status = handlers.get('perkos:inference.status')!
+  const connection = await handlers.get('perkos:inference.start')!(first.event)
+  expect(notify(second.event.sender)).toEqual([])
+  const fetchSlots = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(new Response(null, { status: 200 }))
+  try {
+    const selection = await provider!.linkedModel()
+    const grant = await provider!.reserveForLink({ ...selection, expiresAt: Date.now() + 60_000,
+      signal: new AbortController().signal, check() {}, ended() {} })
+    expect(grant).not.toHaveProperty('key')
+    expect(notify(first.event.sender)).toEqual([[LOCAL_INFERENCE_RESERVATION_CHANGED]])
+    expect(notify(second.event.sender)).toEqual([[LOCAL_INFERENCE_RESERVATION_CHANGED]])
+    const revoke = handlers.get('perkos:inference.revokeReservation')!
+    await expect(revoke(makeWindow().event, grant.id)).rejects.toThrow(NOT_FROM_A_DEVICE)
+    expect(slot.signal.aborted).toBe(false)
+    expect(await revoke(second.event, grant.id)).toBe(true)
+    expect(notify(second.event.sender)).toEqual([[LOCAL_INFERENCE_RESERVATION_CHANGED], [LOCAL_INFERENCE_RESERVATION_CHANGED]])
+    expect(slot.signal.aborted).toBe(true)
+    expect(await handlers.get('perkos:inference.reservation')!(second.event)).toBeNull()
+    expect(await status(second.event)).toEqual(connection)
+  } finally { fetchSlots.mockRestore() }
 })
