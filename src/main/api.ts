@@ -2,8 +2,8 @@ import { COMMENT_ON_REVIEW, REVIEW_COMMENT_CHARS, REVIEW_COMMENT_LIMIT, reviewCo
 import { criterionEvidenceRevision, folderEvidenceFor, readReviewFeedbackAnchor, reviewFeedbackAnchorMatches, reviewFeedbackText, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../shared/review-feedback'
 import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
 import { LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT, LINKED_DESK_HANDOFF_RESULT } from '../shared/desk-handoff'
-import { verifyLinkedHandoff } from './plugins/desks/linked-handoff'
-import { decideLinkedOffer, holdLinkedOffer, linkedOfferProof, linkedOfferResult, pendingLinkedOfferCheck } from './plugins/desks/linked-offer'
+import { confirmsLinkedCheckAuthority, verifyLinkedHandoff } from './plugins/desks/linked-handoff'
+import { decideLinkedOffer, holdLinkedOffer, linkedOfferProof, linkedOfferResult, linkedOfferCheck } from './plugins/desks/linked-offer'
 import { sparkyChatId } from '../shared/chats'
 import { REVIEW_LIMIT } from '../shared/review-limit'
 import { MAX_PROOF_PATCH_BYTES } from './core/merge-check-computer'
@@ -708,9 +708,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return verifiedCaptureData(data, ref.sha256)
     } catch { throw new Error(CAPTURE_UNAVAILABLE) }
   }
-  const linkedReviewCheck = async (computer: string, id: string, projectId: string, ref: ReviewCheckRef) => {
+  const linkedReviewCheck = async (computer: string, id: string, projectId: string, request: ReviewCheckRef
+    | { ref: ReviewCheckRef; deskHandoff: { ownerCounter: number | null; policy: string; seatId: string; agentId: string } }) => {
     try {
-      const receipt = readReviewCheckReceipt(await ctx.nodes.call(computer, REVIEW_CRITERION_CHECK, [id, projectId, ref], through()))
+      const receipt = readReviewCheckReceipt(await ctx.nodes.call(computer, REVIEW_CRITERION_CHECK, [id, projectId, request], through()))
       if (receipt === undefined) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
       return receipt
     } catch { throw new Error(CHECK_RECEIPT_UNAVAILABLE) }
@@ -2277,10 +2278,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'tasks.linkedDeskOfferCheck': async (project, task, offer) => {
       if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
       const projectId = text(project, 'project'), taskId = text(task, 'task'), offerId = text(offer, 'proposal')
-      const lookup = () => pendingLinkedOfferCheck(ctx, projectId, taskId, offerId)
+      const lookup = () => linkedOfferCheck(ctx, projectId, taskId, offerId)
       const saved = lookup()
       if (saved === undefined) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
-      const receipt = await linkedReviewCheck(saved.computer, taskId, projectId, saved.ref)
+      const receipt = await linkedReviewCheck(saved.computer, taskId, projectId, saved.request)
       if (!isDeepStrictEqual(lookup(), saved)) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
       return receipt
     },
@@ -2527,8 +2528,10 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       } catch { throw new Error(CAPTURE_UNAVAILABLE) }
     },
     [REVIEW_CRITERION_CHECK]: async (taskId, projectId, value) => {
-      const ref = readReviewCheckRef(value)
-      if ((!windowCaller && !desktopPeer) || ref === undefined || typeof taskId !== 'string' || !taskId
+      const authority = field(value, 'deskHandoff')
+      const ref = readReviewCheckRef(authority === undefined ? value : field(value, 'ref'))
+      if ((!windowCaller && !desktopPeer) || (authority !== undefined && !desktopPeer) || ref === undefined
+        || typeof taskId !== 'string' || !taskId
         || typeof projectId !== 'string' || !projectId) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
       const lookup = () => {
         const task = ctx.projects.task(taskId, projectId)
@@ -2541,6 +2544,8 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         }
         const saved = reviewCheckLink(task, ref)
         if (saved === undefined) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
+        if (authority !== undefined && (host.peer === undefined || saved.link.checkComputer !== ctx.nodes.self().id
+          || !confirmsLinkedCheckAuthority(ctx, task, host.peer, authority))) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
         return saved
       }
       const saved = lookup()
