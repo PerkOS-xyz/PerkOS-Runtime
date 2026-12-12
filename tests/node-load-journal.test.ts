@@ -2,6 +2,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import type { ProcessMetric } from 'electron'
 import { expect, it, vi } from 'vitest'
 import { Db } from '../src/main/core/db'
 import { OpLog } from '../src/main/core/oplog'
@@ -32,8 +33,10 @@ it('journals one load sample each minute and attaches indexed database counts on
   const ctx = new Context()
   const write = vi.fn()
   const options = electronLoad(() => [
-    { pid: 1, type: 'Tab', creationTime: 0, cpu: { percentCPUUsage: 7.08, idleWakeupsPerSecond: 0 }, memory: { workingSetSize: 4096, peakWorkingSetSize: 4096 } },
-    { pid: 2, type: 'GPU', creationTime: 0, cpu: { percentCPUUsage: 2.5, idleWakeupsPerSecond: 0 }, memory: { workingSetSize: 6144, peakWorkingSetSize: 6144 } },
+    { pid: 1, type: 'Tab', creationTime: 10, cpu: { percentCPUUsage: 7.08, idleWakeupsPerSecond: 0,
+      cumulativeCPUUsage: performance.now() / 5000 }, memory: { workingSetSize: 4096, peakWorkingSetSize: 4096 } },
+    { pid: 2, type: 'GPU', creationTime: 10, cpu: { percentCPUUsage: 2.5, idleWakeupsPerSecond: 0,
+      cumulativeCPUUsage: performance.now() / 20_000 }, memory: { workingSetSize: 6144, peakWorkingSetSize: 6144 } },
   ])
   try {
     ctx.provide('nodes')
@@ -71,6 +74,7 @@ it('journals one load sample each minute and attaches indexed database counts on
       windowState: 'visible',
       window: { cpuPct: expect.closeTo(85, 1), memoryMb: 4 },
       gpu: { cpuPct: 30, memoryMb: 6 },
+      electronProcessCpu: { method: 'cumulative', intervalMs: null, windowCpuPct: null, gpuCpuPct: null },
       eventLoopLagMs: null, runningAgents: 3, cliProcs: {}, checkLineDepth: 0,
       reviewsQueued: 1, readyHeld: 1, awaitingMerge: 1,
     }])
@@ -81,6 +85,7 @@ it('journals one load sample each minute and attaches indexed database counts on
     vi.advanceTimersByTime(59 * MINUTE_MS - 1)
     expect(samples()).toHaveLength(59)
     expect(samples().slice(1).every(sample => sample.windowState === 'minimized')).toBe(true)
+    expect(samples().at(-1)?.electronProcessCpu).toEqual({ method: 'cumulative', intervalMs: MINUTE_MS, windowCpuPct: 20, gpuCpuPct: 5 })
     expect(samples().every(sample => sample.db === undefined)).toBe(true)
     vi.advanceTimersByTime(1)
     expect(samples()).toHaveLength(60)
@@ -93,6 +98,59 @@ it('journals one load sample each minute and attaches indexed database counts on
     vi.useRealTimers()
     platform.mockRestore()
   }
+})
+
+const processMetric = (type: ProcessMetric['type'], pid: number, creationTime: number, cumulativeCPUUsage: number | undefined,
+  percentCPUUsage = 0): ProcessMetric => ({ pid, type, creationTime, cpu: { idleWakeupsPerSecond: 0, cumulativeCPUUsage, percentCPUUsage },
+  memory: { workingSetSize: 1024, peakWorkingSetSize: 1024 } })
+
+it('uses cumulative CPU over the measured interval without resetting the realtime metric reader', () => {
+  let now = 0
+  let processes = [processMetric('Tab', 1, 10, 2), processMetric('GPU', 2, 10, 0)]
+  const readMetrics = vi.fn(() => processes)
+  const load = electronLoad(readMetrics, () => now)
+  expect(load.electronMetrics!().processCpu).toEqual({ method: 'cumulative', intervalMs: null, windowCpuPct: null, gpuCpuPct: null })
+  load.appLoad!(8)
+  expect(load.electronMetrics!().processCpu.intervalMs).toBeNull()
+  now = 15_000
+  processes = [processMetric('Tab', 1, 10, 8, 99), processMetric('GPU', 2, 10, 0, 7)]
+  expect(load.appLoad!(8)?.cpuPercent).toBe(848)
+  now = 30_000
+  processes = [processMetric('Tab', 1, 10, 17), processMetric('GPU', 2, 10, 0)]
+  expect(load.appLoad!(8)?.cpuPercent).toBe(0)
+  now = 60_000
+  processes = [processMetric('Tab', 1, 10, 32), processMetric('GPU', 2, 10, 0, 22)]
+  load.appLoad!(8)
+  expect(load.electronMetrics!()).toEqual({
+    window: { cpuPct: 0, memoryMb: 1 }, gpu: { cpuPct: 176, memoryMb: 1 },
+    processCpu: { method: 'cumulative', intervalMs: 60_000, windowCpuPct: 50, gpuCpuPct: 0 },
+  })
+  expect(readMetrics).toHaveBeenCalledTimes(4)
+})
+
+it.each([
+  ['an intervening renderer', [processMetric('Tab', 3, 2, 2)]],
+  ['a reused PID', [processMetric('Tab', 1, 11, 6)]],
+  ['a missing cumulative counter', [processMetric('Tab', 1, 10, undefined)]],
+  ['a regressed counter', [processMetric('Tab', 1, 10, 1)]],
+  ['a changed process type', [processMetric('Utility', 1, 10, 6)]],
+] as const)('does not report an interval containing %s', (_reason, middle) => {
+  let now = 0
+  let processes = [processMetric('Tab', 1, 10, 5), processMetric('GPU', 2, 10, 0)]
+  const load = electronLoad(() => processes, () => now)
+  load.appLoad!(4)
+  load.electronMetrics!()
+  now = 30_000
+  processes = [...middle, processMetric('GPU', 2, 10, 5)]
+  load.appLoad!(4)
+  now = 60_000
+  processes = [processMetric('Tab', 1, 10, 20), processMetric('GPU', 2, 10, 12)]
+  load.appLoad!(4)
+  expect(load.electronMetrics!().processCpu).toEqual({ method: 'cumulative', intervalMs: 60_000, windowCpuPct: null, gpuCpuPct: 20 })
+  now = 120_000
+  processes = [processMetric('Tab', 1, 10, 23), processMetric('GPU', 2, 10, 18)]
+  load.appLoad!(4)
+  expect(load.electronMetrics!().processCpu).toEqual({ method: 'cumulative', intervalMs: 60_000, windowCpuPct: 5, gpuCpuPct: 10 })
 })
 
 async function writeSensor(root: string, files: Record<string, string>): Promise<void> {
