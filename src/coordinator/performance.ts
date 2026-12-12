@@ -88,6 +88,18 @@ async function readComputer(client: Coordinator, self: Computer, node: Computer,
   const topOperations = [...operations].sort(([first, a], [second, b]) => b.mainThreadMs - a.mainThreadMs || first.localeCompare(second))
     .slice(0, 3).map(([operation, stats]) => ({ operation, ...stats, callsPerMinute: minutes > 0 ? stats.calls / minutes : null }))
   const processCpu = (name: 'main' | 'window' | 'gpu') => distribution(load.map(sample => numeric(record(sample[name]).cpuPct)))
+  const electronProcessCpu = load.flatMap(sample => {
+    const interval = record(sample.electronProcessCpu)
+    const intervalMs = numeric(interval.intervalMs)
+    if (interval.method !== 'cumulative' || !intervalMs) return []
+    const window = numeric(interval.windowCpuPct)
+    const gpu = numeric(interval.gpuCpuPct)
+    return window === undefined && gpu === undefined ? [] : [{ intervalMs, window, gpu }]
+  })
+  const desktopCpu = (kind: 'window' | 'gpu') => {
+    const values = electronProcessCpu.map(sample => sample[kind]).filter(value => value !== undefined)
+    return { samples: values.length, ...distribution(values) }
+  }
   return {
     loadSamples: load.length,
     cpuBusyPercent: distribution(load.map(sample => {
@@ -106,6 +118,12 @@ async function readComputer(client: Coordinator, self: Computer, node: Computer,
       window: processCpu('window'),
       gpu: processCpu('gpu'),
     },
+    ...(electronProcessCpu.length === 0 ? {} : { electronProcessCpu: {
+      samples: electronProcessCpu.length,
+      intervalMs: distribution(electronProcessCpu.map(sample => sample.intervalMs)),
+      windowCpuPercentOfOneCore: desktopCpu('window'),
+      gpuCpuPercentOfOneCore: desktopCpu('gpu'),
+    } }),
     eventLoopLagMs: {
       medianP99: distribution(load.map(sample => numeric(record(sample.eventLoopLagMs).p99))).median,
       worst: distribution(load.map(sample => numeric(record(sample.eventLoopLagMs).max))).max,

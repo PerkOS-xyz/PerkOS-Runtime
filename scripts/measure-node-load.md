@@ -12,4 +12,6 @@ Results and raw timing logs go to `.perkos/proof/node-load-cost/`, outside the c
 
 The desktop journal’s `node.load` entry includes `windowState` with `visible`, `minimized`, `hidden` or `no-window`. Compare intervals that remain in the same state for a full journal window. Use `runningAgents` and the task’s run history to distinguish visible idle from active work. The `main`, `window` and `gpu` fields report CPU and resident memory for those processes. The GPU process’s CPU time is a process measurement. Record GPU utilization or power separately with a hardware counter when available.
 
+`electronProcessCpu` records renderer and GPU process CPU over the actual elapsed time between the process snapshots used by consecutive journal entries. Each CPU value remains unknown on the first interval, when the counter is unavailable, or when its process set changes. Performance reports these measurements separately from the latest short CPU readings and includes the valid sample counts and interval duration.
+
 Capture the app-closed host baseline with an external sampler on the same machine. `no-window` means Runtime is still running. Record the model, context, engine and node load for active runs, and sample the engine separately for its process RSS. Keep all configurations and sample counts with the comparisons.

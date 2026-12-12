@@ -106,7 +106,7 @@ export const journalEvents = {
   'node.key_created': ['fingerprint'],
   'node.key_learned': ['fingerprint'],
   'node.key_mismatch': ['fingerprint'],
-  'node.load': ['load1', 'cores', 'cpuIdlePct', 'memFreePct', 'tempC', 'tempCriticalC', 'main', 'processCpuUnit', 'windowState', 'window', 'gpu', 'eventLoopLagMs', 'runningAgents', 'cliProcs', 'checkLineDepth', 'reviewsQueued', 'readyHeld', 'awaitingMerge', 'db'],
+  'node.load': ['load1', 'cores', 'cpuIdlePct', 'memFreePct', 'tempC', 'tempCriticalC', 'main', 'processCpuUnit', 'windowState', 'window', 'gpu', 'electronProcessCpu', 'eventLoopLagMs', 'runningAgents', 'cliProcs', 'checkLineDepth', 'reviewsQueued', 'readyHeld', 'awaitingMerge', 'db'],
   'node.load_db_failed': [],
   'node.offline': ['peerNodeId', 'direction', 'reason', 'durationMs'],
   'link.invited': ['id', 'fingerprint'],

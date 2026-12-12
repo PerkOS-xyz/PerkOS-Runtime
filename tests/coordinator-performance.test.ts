@@ -17,7 +17,7 @@ afterEach(async () => {
   dir = undefined
 })
 
-async function fixture() {
+async function fixture(additionalSamples: unknown[] = []) {
   const root = dir = await mkdtemp(join(tmpdir(), 'perkos-performance-'))
   const journals = {
     local: [
@@ -49,6 +49,7 @@ async function fixture() {
       line(30, 'node.load', { cores: 12, processCpuUnit: 'percentOfOneCore', load1: 12, cpuIdlePct: 10, memFreePct: 20, runningAgents: 3,
         main: { cpuPct: 105 }, window: { cpuPct: 85 }, gpu: { cpuPct: 30 }, eventLoopLagMs: { p99: 30, max: 90 } }),
       line(31, 'run.finished'),
+      ...additionalSamples,
     ],
     remote: [
       line(10, 'node.load', { cores: 4, load1: 6, cpuIdlePct: 50 }),
@@ -129,4 +130,23 @@ it('uses explicit bounds for each computer and rejects invalid windows before re
       { answered: false },
     ],
   })
+})
+
+it('keeps cumulative desktop intervals separate from previous CPU samples', async () => {
+  const { client } = await fixture([
+    line(25, 'node.load', { electronProcessCpu: { method: 'cumulative', intervalMs: 58_000, windowCpuPct: 10, gpuCpuPct: 0 } }),
+    line(26, 'node.load', { electronProcessCpu: { method: 'cumulative', intervalMs: 62_000, windowCpuPct: 30, gpuCpuPct: null } }),
+    line(27, 'node.load', { electronProcessCpu: { method: 'cumulative', intervalMs: null, windowCpuPct: 200, gpuCpuPct: null } }),
+    line(28, 'node.load', { electronProcessCpu: { method: 'cumulative', intervalMs: 60_000, windowCpuPct: -1, gpuCpuPct: null } }),
+    line(29, 'node.load', { electronProcessCpu: { method: 'instant', intervalMs: 65_000, windowCpuPct: 200, gpuCpuPct: 200 } }),
+  ])
+  const result = await callTool(client, 'performance', { from: time(15), to: time(30) }) as { computers: unknown[] }
+  expect(result.computers[0]).toMatchObject({
+    electronProcessCpu: {
+      samples: 2, intervalMs: { median: 60_000, max: 62_000 },
+      windowCpuPercentOfOneCore: { samples: 2, median: 20, max: 30 }, gpuCpuPercentOfOneCore: { samples: 1, median: 0, max: 0 },
+    },
+    processCpuPercentOfOneCore: { window: { median: 62.5, max: 85 }, gpu: { median: 15, max: 30 } },
+  })
+  expect(result.computers[1]).not.toHaveProperty('electronProcessCpu')
 })

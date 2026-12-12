@@ -31,7 +31,9 @@ const DISK_USAGE_INTERVAL = 5 * MINUTE_MS
 
 export type AppLoad = NonNullable<NodeLoadSample['app']>
 /** Electron process metrics, with CPU expressed as a percentage of one core. */
-export type ElectronMetrics = Record<'window' | 'gpu', { cpuPct: number; memoryMb: number }>
+export type ElectronMetrics = Record<'window' | 'gpu', { cpuPct: number; memoryMb: number }> & {
+  processCpu: { method: 'cumulative'; intervalMs: number | null; windowCpuPct: number | null; gpuCpuPct: number | null }
+}
 export type RuntimeWindowState = 'visible' | 'minimized' | 'hidden' | 'no-window'
 export interface SamplerOptions {
   dataDir?: string
@@ -361,6 +363,7 @@ export class NodeLoadSampler extends Service {
         ...(windowMode === undefined ? {} : { windowState: windowMode }),
         window: metrics?.window ?? null,
         gpu: metrics?.gpu ?? null,
+        ...(metrics === undefined ? {} : { electronProcessCpu: metrics.processCpu }),
         eventLoopLagMs,
         runningAgents: (work?.agents ?? 0) + (work?.reviews ?? 0),
         cliProcs: cliProcessCounts(), checkLineDepth: checkLine.depth,
