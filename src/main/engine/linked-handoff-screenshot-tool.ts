@@ -17,7 +17,7 @@ export function linkedHandoffScreenshotTool(
       if (input === null || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).length !== 0) throw new Error(unavailable)
       const signal = AbortSignal.any([run, call.signal])
       if (signal.aborted) throw new Error(unavailable)
-      // The local vision or linked transport may be unavailable without revealing private errors to the agent.
+      // Silent: Report the screenshot as unavailable without exposing local vision or linked transport errors to the agent.
       const result = await inspect(signal).catch(() => undefined)
       if (signal.aborted || typeof result !== 'string' || result.trim() === '') throw new Error(unavailable)
       return result.trim().slice(0, 3000)
