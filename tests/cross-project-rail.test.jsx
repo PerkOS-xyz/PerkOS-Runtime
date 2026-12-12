@@ -171,8 +171,9 @@ const pollFolderJob = () => act(async () => vi.advanceTimersByTimeAsync(10_000))
 
 it('previews and confirms a checkout on the target, then shows progress, cancellation and offline status', async () => {
   let status
+  const initialRead = Promise.withResolvers()
   api.nodes.call = vi.fn(async (_node, method) => {
-    if (method === 'projects.folderJob') return status
+    if (method === 'projects.folderJob') return status ?? initialRead.promise
     if (method === 'projects.folderPreview') return {
       status: 'confirm', consent: 'target-consent',
       proposal: { action: 'clone', destination, repository: { owner: 'owner', name: 'repo' } },
@@ -189,6 +190,8 @@ it('previews and confirms a checkout on the target, then shows progress, cancell
   expect(api.nodes.call).not.toHaveBeenCalledWith('studio', 'projects.folderStart', expect.anything())
   await click(button('Clone on Studio'))
   expect(api.nodes.call).toHaveBeenCalledWith('studio', 'projects.folderStart', ['north-project', 'target-consent'])
+  await act(async () => initialRead.resolve({ ...folderJob, state: 'failed', error: 'An older checkout failed.' }))
+  expect(host.textContent).not.toContain('An older checkout failed.')
   expect(host.querySelector('progress').value).toBe(40)
   await click(button('Cancel setup'))
   expect(api.nodes.call).toHaveBeenCalledWith('studio', 'projects.folderCancel', ['north-project', 'folder-job'])
@@ -202,6 +205,64 @@ it('previews and confirms a checkout on the target, then shows progress, cancell
   await render(true)
   expect(host.textContent).toContain('Offline · Last reported canceled')
   expect(button('Preview checkout')).toBeUndefined()
+})
+
+it.each(['local', 'linked'])('pauses %s checkout reads while the window is hidden', async location => {
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  const visibility = new Set()
+  vi.stubGlobal('runtimeLifecycle', {
+    windowVisible: async () => true,
+    onWindowVisible(listener) {
+      visibility.add(listener)
+      return () => visibility.delete(listener)
+    },
+  })
+  const show = visible => act(async () => { for (const notify of visibility) notify(visible) })
+  const read = vi.fn().mockResolvedValue(folderJob)
+  if (location === 'local') api.projects.folderJob = read
+  else api.nodes.call = vi.fn((nodeId, method, args) => {
+    expect([nodeId, method]).toEqual(['studio', 'projects.folderJob'])
+    return read(...args)
+  })
+  const chip = location === 'local' ? { ...studio, nodeId: undefined } : studio
+  await act(async () => root.render(folderRail(chip)))
+  expect(read).toHaveBeenCalledExactlyOnceWith('north-project')
+  expect(host.querySelector('progress').value).toBe(40)
+
+  await show(false)
+  read.mockResolvedValue({ ...folderJob, state: 'failed', error: 'Checkout ended while hidden.' })
+  await act(async () => vi.advanceTimersByTimeAsync(30_000))
+  expect(read).toHaveBeenCalledTimes(1)
+  expect(host.querySelector('progress').value).toBe(40)
+
+  await show(true)
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(host.textContent).toContain('Checkout ended while hidden.')
+  expect(button('Retry setup')).toBeDefined()
+
+  const stale = Promise.withResolvers()
+  read.mockReturnValueOnce(stale.promise)
+  await pollFolderJob()
+  expect(read).toHaveBeenCalledTimes(3)
+  await show(false)
+  await show(true)
+  expect(read).toHaveBeenCalledTimes(3)
+  const fresh = Promise.withResolvers()
+  read.mockReturnValueOnce(fresh.promise)
+  await act(async () => stale.resolve({ ...folderJob, phase: 'Stale hidden read' }))
+  expect(read).toHaveBeenCalledTimes(4)
+  expect(host.textContent).not.toContain('Stale hidden read')
+  expect(host.textContent).toContain('Checkout ended while hidden.')
+  await act(async () => fresh.resolve({ ...folderJob, state: 'canceled' }))
+  expect(host.textContent).toContain('Canceled')
+
+  await act(async () => root.render(null))
+  expect(visibility.size).toBe(0)
+  await show(false)
+  await show(true)
+  await pollFolderJob()
+  expect(read).toHaveBeenCalledTimes(4)
 })
 
 it('restores progress when the rail reopens and requires fresh consent to reuse a checkout after GitHub sign-in', async () => {

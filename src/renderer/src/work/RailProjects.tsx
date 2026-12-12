@@ -5,6 +5,7 @@ import type { FolderInfo, NodeView, Org, ProjectFolderJob, ProjectFolderPreview 
 import { adoptableNodes, FOLDER_WAIT_SUFFIX, homeRelative, type JoinedProject, type NodeChip, shortNodeName } from '../../../shared/projects-across-nodes'
 import { folderInfo, FolderPathField } from '../chat/FolderPath'
 import { useOnDevice } from '../remote/device'
+import { watchVisibleRead } from '../visible-polling'
 
 import type { Task } from '../../../shared/contract'
 import type { Crew } from './crews'
@@ -377,28 +378,21 @@ function CheckoutSetup({ projectId, chip: { nodeId, name, offline, folderReady, 
     revision.current += 1
     setPreview(undefined)
     if (offline || !canSetUp) return
-    let current = true
-    let polling = false
-    const read = async () => {
-      if (polling || pending.current) return
-      polling = true
+    return watchVisibleRead(async () => {
+      if (pending.current) return
       const before = revision.current
       try {
         const state = nodeId === undefined ? await window.perkos.projects.folderJob(projectId)
           : await window.perkos.nodes.call<ProjectFolderJob | undefined>(nodeId, 'projects.folderJob', [projectId])
-        if (current && before === revision.current) {
-          setJob(state)
-          setReadProblem(false)
-        }
+        return { before, state, failed: false } as const
       } catch {
-        if (current && before === revision.current) setReadProblem(true)
-      } finally {
-        polling = false
+        return { before, failed: true } as const
       }
-    }
-    void read()
-    const timer = setInterval(() => void read(), BOARD_POLL_MS)
-    return () => { current = false; clearInterval(timer) }
+    }, result => {
+      if (result === undefined || result.before !== revision.current) return
+      if (!result.failed) setJob(result.state)
+      setReadProblem(result.failed)
+    }, BOARD_POLL_MS)
   }, [canSetUp, nodeId, offline, projectId])
 
   const run = async (work: () => Promise<void>) => {
