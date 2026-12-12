@@ -22,7 +22,7 @@ import { CircleCheck, CircleMinus, CircleX, ExternalLink, GitCompareArrows, GitP
 import type { Project, Task, TaskDiff, TaskConflict, TaskDraft, TaskPriority, TaskProof, TaskStatus, WorkState } from '../../../shared/contract'
 import { reviewChecksRevision, reviewCheckState, type ReviewCheckState } from '../../../shared/review-criterion-evidence'
 import { isShipping, pullNumber, screenshotsOf } from '../../../shared/proof'
-import { folderDeliveryApprovalRevision, reviewDeliveryLabel, reviewDeliveryRevision, editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, taskReviewNotes, taskSummary } from '../../../shared/review'
+import { folderDeliveryApprovalRevision, reviewDeliveryLabel, reviewDeliveryRevision, editedSinceReview, isPersonTaskNote, manualMergeLine, reviewAgainAt, reviewAgainRevision, taskReviewNotes, taskSummary } from '../../../shared/review'
 import { BLOCKED_PROOF_NOTICE, isMergeTurnWaiting, MERGE_RUNNING, MERGE_TURN_WAITING, repairsToday } from '../../../shared/review-exits'
 import { CLOSED_WITHOUT_MERGE, resolveTaskParents, waitingFor } from '../../../shared/tasks'
 import { AgentOrb } from '../avatars/AgentOrb'
@@ -781,7 +781,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               )}
               {task !== undefined && editedSinceReview(task) && <span title="Edited after the review">Edited</span>}
               {task !== undefined && offerReviewAgain && (
-                <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.reviewAgain(task.id))} title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>
+                <button type="button" className="ghost"
+                  onClick={() => act(onDevice ? window.perkos.tasks.reviewAgain(task.id)
+                    : reviewAgainRevision(task).then(revision => window.perkos.tasks.reviewAgainExact(task.id, revision)))}
+                  title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>
               )}
               {inReview && !onDevice && note === undefined && <button type="button" className="ghost" disabled={shipping} onClick={() => openReviewNote(task!, undefined, 'comment')}>Add review comment</button>}
               {inReview && note === undefined && <button type="button" className="ghost" disabled={shipping} onClick={() => openReviewNote(task!)}>Send back</button>}

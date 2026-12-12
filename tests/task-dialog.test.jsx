@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { webcrypto } from 'node:crypto'
 import { reviewCommentRevision } from '../src/shared/review-comments'
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -7,7 +8,7 @@ import { TaskDialog } from '../src/renderer/src/work/Dialogs'
 import { ReviewCriterionEvidence } from '../src/renderer/src/work/ReviewCriterionEvidence'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
 import { OnDevice } from '../src/renderer/src/remote/device'
-import { reviewDeliveryRevision } from '../src/shared/review'
+import { reviewAgainRevision, reviewDeliveryRevision } from '../src/shared/review'
 import { criterionEvidenceRevision } from '../src/shared/review-feedback'
 
 let root
@@ -1347,13 +1348,17 @@ it('links a criterion to the selected saved file and preserves links from earlie
 })
 
 it('asks for another review when the attached attempt has ended', async () => {
-  const { node } = await mount({ ...reviewTask, reviewAttempt: attempt.id, reviews: [attempt] })
-  const reviewAgain = vi.fn(async () => {})
-  window.perkos.tasks.reviewAgain = reviewAgain
+  vi.stubGlobal('crypto', webcrypto)
+  const task = { ...reviewTask, reviewAttempt: attempt.id, reviews: [attempt] }
+  const reviewAgainExact = vi.fn(async () => {})
+  const { node } = await mount(task, [task], [], { reviewAgainExact })
   const button = reviewAgainButton(node)
   expect(button).toBeDefined()
-  await act(async () => button.click())
-  expect(reviewAgain).toHaveBeenCalledWith(reviewTask.id)
+  const revision = await reviewAgainRevision(task)
+  await act(async () => {
+    button.click()
+    await vi.waitFor(() => expect(reviewAgainExact).toHaveBeenCalledWith(task.id, revision))
+  })
 })
 
 it('shows Edited and offers another review when files changed since the last review', async () => {
@@ -1572,4 +1577,21 @@ it('keeps historical, reused and current checks readable and offers only the ver
   expect(checks.textContent).toContain('Verified for this attempt')
   const [, evidence] = node.querySelectorAll('[aria-label="Checks and artifact evidence"] select')
   expect([...evidence.options].map(option => option.textContent)).toEqual(['Choose evidence', 'Owner check (passed)'])
+})
+
+
+it('sends the displayed review revision with Review again and does not fall back on a stale reply', async () => {
+  vi.stubGlobal('crypto', webcrypto)
+  const task = { id: 'task', name: 'Build on Studio', projectId: 'project', status: 'Review', statusAt: 1, updatedAt: 2,
+    ownerNode: 'studio', ownerCounter: 2, reviewTree: 'second-delivery', reviewRounds: 3, reviewNotice: 'Needs another review.' }
+  const reviewAgain = vi.fn()
+  const reviewAgainExact = vi.fn().mockRejectedValue(new Error('This review changed. Refresh the task.'))
+  const { node } = await mount(task, [task], [], { reviewAgain, reviewAgainExact })
+  const revision = await reviewAgainRevision(task)
+  await act(async () => {
+    reviewAgainButton(node).click()
+    await vi.waitFor(() => expect(reviewAgainExact).toHaveBeenCalledWith(task.id, revision))
+  })
+  expect(node.textContent).toContain('This review changed.')
+  expect(reviewAgain).not.toHaveBeenCalled()
 })

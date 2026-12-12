@@ -2939,6 +2939,7 @@ export interface PerkosApi {
     sendBackReviewAnchor(id: string, note: string, revision: string, anchor: import('./review-feedback').ReviewFeedbackAnchor): Promise<import('./review').ReviewSendBackReceipt | QueuedLinkedCall | void>
     /** Have a task stuck in Review reviewed again, with fresh rounds. */
     reviewAgain(id: string): Promise<void>
+    reviewAgainExact(id: string, revision: string): Promise<void>
     /** Settle a field changed on two computers at once: `kept` for the value shown, `other` for the one it was chosen over. */
     resolve(id: string, conflictId: string, choice: 'kept' | 'other'): Promise<Task>
   }
