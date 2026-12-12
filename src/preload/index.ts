@@ -59,6 +59,7 @@ contextBridge.exposeInMainWorld('runtimeAgentConnection', {
 
 // Desktop lifecycle stays separate from the API exposed to linked computers.
 contextBridge.exposeInMainWorld('runtimeLifecycle', {
+  confirmStartup: (interactive: boolean) => ipcRenderer.send('perkos:startup-rendered', interactive),
   windowVisible: () => call<boolean>('windows.visible'),
   onWindowVisible: (listener: (visible: boolean) => void) => {
     const handler = (_event: IpcRendererEvent, visible: unknown): void => {

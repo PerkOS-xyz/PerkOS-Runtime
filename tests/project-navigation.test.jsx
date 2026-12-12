@@ -130,6 +130,16 @@ async function start(saved, unknown = false, { readBoard, ...overrides } = {}, w
   if (welcomeVersion === undefined) await act(async () => { vi.advanceTimersByTime(10001) })
 }
 afterEach(() => { if (root) act(() => root.unmount()); root = undefined; liveOf = async () => []; profileSays = { name: 'Person' }; team = []; ownProjects = [{ id: 'p', orgId: 'perkos', name: 'Runtime' }]; homeSummary = { projects: [] }; thinksWith = [{ id: 'test', models: [{ id: 'model' }], state: 'ready' }]; historyOf = async () => []; linked.nodes = []; linked.teams = {}; vi.useRealTimers(); vi.unstubAllGlobals() })
+it('reports initialization before the first interactive desktop view', async () => {
+  const confirmStartup = vi.fn(interactive => {
+    if (interactive) expect(container.querySelector('[data-home-agent]')).not.toBeNull()
+  })
+  vi.stubGlobal('runtimeLifecycle', { confirmStartup, onQuit: () => () => {}, answer: () => {} })
+  await start()
+  await act(async () => { vi.advanceTimersByTime(1) })
+  expect(confirmStartup.mock.calls).toEqual([[false], [true]])
+})
+
 it('replaces a revised Home card in its original transcript position', async () => {
   team = [{ id: 'sparky', name: 'Sparky', avatar: 'sparky', runtime: 'test', model: 'model' }]
   const original = { id: 'proposal', role: 'assistant', at: 1, content: 'Gift shop did not reply.' }

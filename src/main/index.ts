@@ -352,12 +352,21 @@ async function main(): Promise<void> {
     stopWatching()
   }
   const rendererUrl = process.env['ELECTRON_RENDERER_URL']
+  if (!app.isPackaged && rendererUrl === undefined) {
+    // Loading the HTML can succeed even when the app cannot draw its first view.
+    const confirmStartup = (event: Electron.IpcMainEvent, interactive: unknown): void => {
+      if (event.sender !== window.webContents || !fromAppWindow(event)) return
+      if (typeof interactive !== 'boolean') return
+      if (!interactive && (!startHidden || openRequested || window.isVisible())) return
+      ipcMain.removeListener('perkos:startup-rendered', confirmStartup)
+      try { acknowledgeUpdateQuit = recordUpdateReady(dataDir, root, __PERKOS_COMMIT__) }
+      catch (error) { crashes.record('warn', 'watchdog.failed', 'Could not confirm the updated app started', { message: String(error) }) }
+    }
+    ipcMain.on('perkos:startup-rendered', confirmStartup)
+    window.once('closed', () => ipcMain.removeListener('perkos:startup-rendered', confirmStartup))
+  }
   if (rendererUrl !== undefined) await window.loadURL(rendererUrl)
   else await window.loadFile(join(import.meta.dirname, '../renderer/index.html'))
-  if (!app.isPackaged && rendererUrl === undefined) {
-    try { acknowledgeUpdateQuit = recordUpdateReady(dataDir, root, __PERKOS_COMMIT__) }
-    catch (error) { crashes.record('warn', 'watchdog.failed', 'Could not confirm the updated app started', { message: String(error) }) }
-  }
 
   if (!app.isPackaged) {
     try {
