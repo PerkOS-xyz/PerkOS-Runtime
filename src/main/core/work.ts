@@ -3883,7 +3883,7 @@ export class Work extends Service {
    * @returns the task.
    */
   async approve(taskId: string, reviewer = false, by: ApprovalInitiator | undefined = reviewer ? { kind: 'reviewer' } : undefined,
-    expectedDelivery?: string): Promise<Task> {
+    expectedDelivery?: string, folderApprovalCaller?: string): Promise<Task> {
     if (this.braked()) throw new Error('Everything is stopped. Press Resume first.')
     if (this.gone()) throw new Error('Work stopped.')
     this.available()
@@ -3901,7 +3901,7 @@ export class Work extends Service {
       const editing = this.finishTaskEditing(taskId)
       if (editing) await editing
       previousNotice = this.ctx.projects.task(taskId)?.reviewNotice
-      const shipped = await this.ship(taskId, reviewer, by, expectedDelivery)
+      const shipped = await this.ship(taskId, reviewer, by, expectedDelivery, folderApprovalCaller)
       if (task?.status === 'Review' && (shipped.dispatchState === 'awaiting_merge' || shipped.status === 'Done')) {
         this.recordBorrowedOutcome(task, shipped.completion?.kind === 'closed-without-merge' ? 'rejected' : 'accepted')
       }
@@ -4005,7 +4005,7 @@ export class Work extends Service {
     }
   }
 
-  private async ship(taskId: string, reviewer: boolean, by?: Initiator, expectedDelivery?: string): Promise<Task> {
+  private async ship(taskId: string, reviewer: boolean, by?: Initiator, expectedDelivery?: string, folderApprovalCaller?: string): Promise<Task> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
     if (task.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
@@ -4042,10 +4042,12 @@ export class Work extends Service {
     }
     if (worktree === undefined) {
       if (reviewer) return task
-      this.ctx.projects.recordApproval(task, by)
+      const folderApproval = !workflow && expectedDelivery !== undefined && folderApprovalCaller !== undefined
+        ? { caller: folderApprovalCaller, revision: expectedDelivery } : undefined
+      if (folderApproval === undefined) this.ctx.projects.recordApproval(task, by)
       return this.done(workflow
         ? this.ctx.projects.recordWorkflowDecision(taskId, { status: 'Done', feedback: null, approvalBy: 'person', journalDecision: 'approved' }, by)
-        : this.ctx.projects.decide(taskId, { status: 'Done', feedback: null, approval: true }, by))
+        : this.ctx.projects.decide(taskId, { status: 'Done', feedback: null, approval: true }, by, folderApproval))
     }
     if (this.runs.has(taskId)) throw new Error('Its agent is still working on it. Wait for it to finish, or stop it.')
     if (!reviewer) {

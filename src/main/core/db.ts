@@ -224,6 +224,19 @@ export const MIGRATIONS: readonly Migration[] = [
       CREATE INDEX desk_first_task_project ON desk_first_task_requests(project_id);
     `,
   },
+  {
+    version: 10,
+    sql: `
+      CREATE TABLE folder_delivery_approvals (
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        caller TEXT NOT NULL,
+        revision_hash TEXT NOT NULL,
+        outcome_hash TEXT NOT NULL,
+        PRIMARY KEY (project_id, task_id)
+      );
+    `,
+  },
 ]
 
 const subjects = new Set([
