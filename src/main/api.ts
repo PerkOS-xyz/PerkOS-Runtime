@@ -106,9 +106,13 @@ import { handoverOperationId, validHandoverCounter, validPlacementGeneration, ty
 import { AT_THE_COMPUTER } from './plugins/desks'
 import { isDeskImport } from './plugins/desks/portable'
 import { isLinkedRequestId } from '../shared/linked-timeout'
-import { APPROVE_FOLDER_DELIVERY, canReviewAgain, DISCARD_REVIEW_AGAIN, folderDeliveryApprovalRevision, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, REQUEST_REVIEW_AGAIN, REVIEW_AGAIN_CHANGED, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT, reviewAgainRevision, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryLabel, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewAgainLookup, type ReviewAgainReceipt, type ReviewNoteReceipt, type ReviewSendBackReceipt } from '../shared/review'
+import { APPROVE_FOLDER_DELIVERY, canReviewAgain, DISCARD_REVIEW_AGAIN, folderDeliveryApprovalRevision, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, REQUEST_REVIEW_AGAIN, REVIEW_AGAIN_CHANGED, REVIEW_AGAIN_CLIENT_UPDATE, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT, REVIEW_AGAIN_REVISION_PREFIX, reviewAgainRevisionData, REVIEW_SEND_BACK_RECEIPT, reviewDeliveryLabel, reviewDeliveryRevision, savedFolderDelivery, SEND_BACK_REVIEW, type ReviewAgainLookup, type ReviewAgainReceipt, type ReviewNoteReceipt, type ReviewSendBackReceipt } from '../shared/review'
 import { isPrivacyLabel } from '../shared/knowledge-privacy'
 import { setKnowledgeScopePrivacy } from './core/knowledge-keys'
+
+function currentReviewAgainRevision(task: Task): string {
+  return REVIEW_AGAIN_REVISION_PREFIX + createHash('sha256').update(reviewAgainRevisionData(task)).digest('hex')
+}
 
 /** Only the linked transport can attach an authenticated delivery ID to a send-back. */
 export const LINKED_SEND_BACK = Symbol('linked send-back')
@@ -890,7 +894,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     if (revision.length > 4_096 || !isLinkedRequestId(requestId)) throw new Error('Open the active run before sending a note.')
     return { note: message, revision, requestId }
   }
-  const lookupReviewAgain = async (scope: ReturnType<typeof reviewAgainScope>, revisionHash: string): Promise<ReviewAgainLookup> => {
+  const lookupReviewAgain = async (scope: Omit<ReturnType<typeof reviewAgainScope>, 'orgId'>, revisionHash: string): Promise<ReviewAgainLookup> => {
     const { task, ownerNode, ownerCounter } = scope
     const args = [task.id, task.projectId, ownerNode, ownerCounter, revisionHash]
     try {
@@ -899,7 +903,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (receipt?.status === 'requested' && Number.isSafeInteger(receipt.at)) return { status: 'requested', at: receipt.at }
       if (receipt?.status === 'not-recorded') return { status: 'not-recorded' }
     } catch (error) {
-      if (!(error instanceof Error) || error.message !== `Unknown call ${REVIEW_AGAIN_RECEIPT}.`) throw error
+      // Older links authorize an unknown method as a settings call before finding no handler.
+      if (!(error instanceof Error) || (error.message !== `Unknown call ${REVIEW_AGAIN_RECEIPT}.`
+        && error.message !== `This computer is not allowed to ${LINK_ACTIONS[5]} here.`)) throw error
     }
     throw new Error('Update Runtime on the computer that owns this review to check saved review requests.')
   }
@@ -2386,7 +2392,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const revision = text(value, 'review revision')
       const current = () => {
         const scope = reviewAgainScope(ctx, taskId)
-        if (revision.length > 4_096 || reviewAgainRevision(scope.task) !== revision || !canReviewAgain(scope.task)
+        if (revision.length > 4_096 || currentReviewAgainRevision(scope.task) !== revision || !canReviewAgain(scope.task)
           || hasPendingMergeSubmission(scope.task)) throw new Error(REVIEW_AGAIN_CHANGED)
         return scope
       }
@@ -2447,8 +2453,27 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (!windowCaller && !desktopPeer) throw new Error(NOT_FROM_A_DEVICE)
       const taskId = text(id, 'task')
       const revision = text(value, 'review revision')
-      if (revision.length > 4_096) throw new Error(REVIEW_AGAIN_CHANGED)
+      const legacy = revision.length <= 4_096 && revision.startsWith('[')
+      if (!legacy && (!revision.startsWith(REVIEW_AGAIN_REVISION_PREFIX) || !/^[a-f0-9]{64}$/.test(revision.slice(REVIEW_AGAIN_REVISION_PREFIX.length)))) {
+        throw new Error(REVIEW_AGAIN_CHANGED)
+      }
       const revisionHash = createHash('sha256').update(revision).digest('hex')
+      // An older card can check a recorded receipt. A linked owner must never receive a legacy restart request.
+      if (legacy) {
+        const task = ctx.projects.task(taskId)
+        if (!task || !visibleToCaller(task.projectId)
+          || (windowCaller && ctx.projects.project(task.projectId)?.orgId !== ctx.orgs.active())) throw new Error(REVIEW_AGAIN_CHANGED)
+        const scope = { task, ownerNode: task.ownerNode ?? ctx.nodes.self().id, ownerCounter: task.ownerCounter ?? 0 }
+        return lookupReviewAgain(scope, revisionHash).then(receipt => {
+          if (windowCaller) {
+            const current = reviewAgainScope(ctx, taskId)
+            if (current.task.projectId !== task.projectId || current.ownerNode !== scope.ownerNode
+              || current.ownerCounter !== scope.ownerCounter) throw new Error(REVIEW_AGAIN_CHANGED)
+          }
+          if (receipt.status !== 'requested') throw new Error(REVIEW_AGAIN_CLIENT_UPDATE)
+          return receipt
+        })
+      }
       const caller = desktopCaller()
       return onOwner(taskId, REVIEW_AGAIN_EXACT, [revision], async currentId => {
         const current = (): Task => {
@@ -2473,7 +2498,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
           return { status: 'requested', at: row.requested_at }
         }
         const requireCurrentReview = (task: Task) => {
-          if (reviewAgainRevision(task) !== revision || !canReviewAgain(task) || hasPendingMergeSubmission(task)) {
+          if (currentReviewAgainRevision(task) !== revision || !canReviewAgain(task) || hasPendingMergeSubmission(task)) {
             throw new Error(REVIEW_AGAIN_CHANGED)
           }
         }
