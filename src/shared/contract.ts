@@ -2071,6 +2071,8 @@ export type LendingReconciliation =
       matchedReceipts: number
       /** Revoked attempts authenticated by both supplied journals. Never counts as an accepted task. */
       matchedRevocations?: number
+      /** Explicit grant revocation recorded in both copies’ signed journals. */
+      agreedGrantEndAt?: number
       pendingClaims: number
       divergentClaims: number
       observedUsage: LendingUsage
@@ -2081,6 +2083,8 @@ export type LendingReconciliation =
 export type LendingAudit = {
   grant: LendingGrant; issuerKey: PublicJwk; journal: LendingJournal; receiptHashes: string[]; summary: LendingAuditSummary
   meteringProof?: string
+  /** The author’s signed confirmation of explicit revocation for this journal head. */
+  grantEndProof?: string
   revokedUsage?: LendingRevokedUsage
 }
 

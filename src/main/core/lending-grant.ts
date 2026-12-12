@@ -14,6 +14,7 @@ export type { LendingReconciliation } from '../../shared/contract'
 
 const PROOF = 'perkos-lending-grant+jwt'
 const METER_PROOF = 'perkos-lending-audit-meter+jwt'
+const GRANT_END_PROOF = 'perkos-lending-audit-grant-end-v1+jwt'
 export const LENDING_GRANTS_HEADER = 'perkos-lending-grants'
 const EMPTY_USAGE: LendingUsage = { tasks: 0, tokens: 0, minutes: 0 }
 type GrantBody = Omit<LendingGrant, 'signature'>
@@ -211,8 +212,23 @@ function auditMeter(proof: unknown, grant: LendingGrant, head: LendingJournal['h
   return usageOf(claims.usage)
 }
 
+function recordedGrantEnd(grant: LendingGrant, journal: LendingJournal, endedAt: unknown) {
+  if (typeof endedAt !== 'number' || !Number.isSafeInteger(endedAt)
+    || endedAt < grant.issuedAt || endedAt >= grant.limits.until) return undefined
+  return journal.entries.find(({ event }) => event.kind === 'ended' && event.endedAt === endedAt)
+}
+
+function auditGrantEnd(proof: unknown, grant: LendingGrant, journal: LendingJournal, author: string): number | undefined {
+  const key = proofKey(proof)
+  if (key === undefined || thumbprintOf(key) !== author) return undefined
+  const claims = signedBy(proof, key, GRANT_END_PROOF)
+  if (claims?.grantId !== grant.id || claims.head !== journal.head || claims.grantDigest !== digest(grant)) return undefined
+  const end = recordedGrantEnd(grant, journal, claims.endedAt)
+  return end?.event.kind === 'ended' ? end.event.endedAt : undefined
+}
+
 function readAuditCopy(value: unknown, direction: LendingGrantView['direction']) {
-  const { grant, issuerKey, journal, meteringProof, revokedUsage } = fields(value)
+  const { grant, issuerKey, journal, meteringProof, revokedUsage, grantEndProof } = fields(value)
   const chain = journal as LendingJournal | undefined
   try {
     if (!chain || !Array.isArray(chain.entries) || !verifiesLendingGrant(grant, issuerKey as PublicJwk)) return undefined
@@ -247,7 +263,8 @@ function readAuditCopy(value: unknown, direction: LendingGrantView['direction'])
     if (activity !== undefined) activity.revoked = revokedUsage
   }
   const author = direction === 'lent' ? grant.issuer : grant.holder
-  return { grant, claims, signed: chain.entries.length > 0, meter: auditMeter(meteringProof, grant, chain.head, author) }
+  return { grant, claims, signed: chain.entries.length > 0, meter: auditMeter(meteringProof, grant, chain.head, author),
+    grantEndAt: auditGrantEnd(grantEndProof, grant, chain, author) }
 }
 
 /** Compare two audit exports against the caller's locally verified grant. Agreement covers the supplied copies. */
@@ -311,6 +328,7 @@ export function reconcileLendingAudits(expectedGrant: LendingGrant, lenderCopy: 
   const comparison: Exclude<LendingReconciliation, { state: 'invalid' }> = {
     state, matchedReceipts, pendingClaims, divergentClaims, observedUsage,
     ...(matchedRevocations === 0 ? {} : { matchedRevocations }),
+    ...(lender.grantEndAt === undefined || lender.grantEndAt !== borrower.grantEndAt ? {} : { agreedGrantEndAt: lender.grantEndAt }),
   }
   if (state !== 'matched') return comparison
   if (lender.meter === undefined || borrower.meter === undefined) return { ...comparison, metering: 'unverified' }
@@ -424,8 +442,16 @@ export class LendingGrants {
     const author = this.localAuthor(record)
     const meteringProof = author === undefined || summary.meteredUsage === undefined ? undefined
       : author.sign(METER_PROOF, { grantId, head: journal.head, usage: summary.meteredUsage }, true)
+    const endedAt = record.endedAt
+    const end = recordedGrantEnd(record.grant, journal, endedAt)
+    // The signed journal observation keeps this evidence usable after the delivery notice expires.
+    // A link disconnect can write the same journal event, so only attest an explicit grant end.
+    const grantEndProof = author === undefined || endedAt === undefined || end === undefined
+      || (record.direction === 'borrowed' && !verifiesEnd(record.endProof, record.issuerKey, endClaims(record.grant, endedAt), end.at))
+      ? undefined : author.sign(GRANT_END_PROOF, { grantId, head: journal.head, endedAt, grantDigest: digest(record.grant) }, true)
     return { grant: record.grant, issuerKey: record.issuerKey, journal, receiptHashes: receipts.map(lendingReceiptHash),
       summary, ...(meteringProof === undefined ? {} : { meteringProof }),
+      ...(grantEndProof === undefined ? {} : { grantEndProof }),
       ...(supportsLendingRevokedUsage(record.revokedUsage, record.grant, journal) ? { revokedUsage: record.revokedUsage } : {}) }
   }
 

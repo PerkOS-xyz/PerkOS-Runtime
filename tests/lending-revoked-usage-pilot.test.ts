@@ -7,6 +7,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { expect, it, onTestFinished, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
+import { LINK_END_MS, verifiesEnd } from '../src/main/core/link-ended'
 import { Brakes } from '../src/main/core/brakes'
 import { Chats } from '../src/main/core/chats'
 import { Log } from '../src/main/core/log'
@@ -93,21 +94,7 @@ async function localModel(reported: boolean) {
   return { origin: 'http://127.0.0.1:' + port, paused: () => paused, stopped: () => stopped }
 }
 
-it.each([true, false])('reopens both TLS peers with revoked use and counts only exact model usage (reported: %s)', async reported => {
-  const model = await localModel(reported)
-  const grantsRunning = new Map<string, AbortController>()
-  const run = vi.spyOn(LendingSandbox.prototype, 'run').mockImplementation(async function (grant, folder, _deadline, work) {
-    if (!/[/]perkos-lending-checkout-[^/]+[/]checkout$/.test(folder)) throw new Error('Unexpected synthetic checkout.')
-    const stop = new AbortController()
-    grantsRunning.set(grant.id, stop)
-    try { return await work({ signal: stop.signal, run: async () => 'Synthetic fixture.' }) as never }
-    finally { grantsRunning.delete(grant.id) }
-  })
-  const cancel = vi.spyOn(LendingSandbox.prototype, 'cancel').mockImplementation(id => {
-    grantsRunning.get(id)?.abort(new Error('Synthetic guest stopped by grant revoke.'))
-  })
-  onTestFinished(() => { run.mockRestore(); cancel.mockRestore() })
-
+async function linkedGrant(modelOrigin: string) {
   const lenderDir = mkdtempSync(join(tmpdir(), 'perkos-revoked-usage-lender-'))
   const borrowerDir = mkdtempSync(join(tmpdir(), 'perkos-revoked-usage-borrower-'))
   let lender = await profile(lenderDir, await freePort(), 'Lender')
@@ -123,7 +110,7 @@ it.each([true, false])('reopens both TLS peers with revoked use and counts only 
         state: 'ready', detail: 'Ready', models: ['fixture'], defaultModel: 'fixture', actions: [] }
     },
     async route(modelName) {
-      return { id: 'builtin', label: 'Fixture', routeClass: 'local', baseURL: model.origin, apiKey: 'synthetic-local-model',
+      return { id: 'builtin', label: 'Fixture', routeClass: 'local', baseURL: modelOrigin, apiKey: 'synthetic-local-model',
         model: modelName, contextWindow: 256, maxTokens: 20 }
     },
     async *chat() { throw new Error('No ordinary chat in this fixture.') },
@@ -151,7 +138,84 @@ it.each([true, false])('reopens both TLS peers with revoked use and counts only 
   await lender.invoke('remote.issueLendingGrant')(device.id, grantDraft)
   const { grant } = lender.remote.lending.list()[0]!
   await vi.waitFor(() => expect(borrower.remote.lending.list()[0]?.grant).toEqual(grant))
-  const repo = testCheckout(borrowerDir)
+  return { lender, borrower, grant, node,
+    async restart() {
+      await Promise.all([lender.close(), borrower.close()])
+      lender = await profile(lenderDir, lender.port, 'Lender')
+      borrower = await profile(borrowerDir, borrower.port, 'Borrower')
+      return { lender, borrower }
+    },
+  }
+}
+
+it('compares a confirmed grant revocation through desktop audit exports before any work was assigned', async () => {
+  const linked = await linkedGrant('http://127.0.0.1:9')
+  const { grant, node } = linked
+  let { lender, borrower } = linked
+  expect(await borrower.invoke('remote.exportLendingAudit')(grant.id)).toBe(true)
+  await borrower.close()
+
+  lender.invoke('remote.endLendingGrant')(grant.id)
+  const endedAt = lender.remote.lending.list()[0]?.endedAt
+  if (endedAt === undefined) throw new Error('Expected the lender to record revocation.')
+  lender.importFrom(borrower.audit)
+  expect(await lender.invoke('remote.reconcileLendingAudit')(grant.id)).toEqual({
+    state: 'no-activity', matchedReceipts: 0, pendingClaims: 0, divergentClaims: 0,
+    observedUsage: { tasks: 0, tokens: 0, minutes: 0 },
+  })
+
+  ;({ lender, borrower } = await linked.restart())
+  await vi.waitFor(() => expect(borrower.remote.lending.list()[0]?.endedAt).toBe(endedAt))
+  ;({ lender, borrower } = await linked.restart())
+  for (const peer of [lender, borrower]) {
+    expect(await peer.invoke('remote.exportLendingAudit')(grant.id)).toBe(true)
+    const copy = JSON.parse(readFileSync(peer.audit, 'utf8')) as LendingAudit
+    expect(copy.grantEndProof).toEqual(expect.any(String))
+    expect(copy.journal.entries.map(({ event }) => event.kind)).toEqual(['issued', 'ended'])
+    expect(copy.receiptHashes).toEqual([])
+    expect(copy.revokedUsage).toBeUndefined()
+  }
+  lender.importFrom(borrower.audit)
+  borrower.importFrom(lender.audit)
+  const comparison = await lender.invoke('remote.reconcileLendingAudit')(grant.id)
+  expect(comparison).toMatchObject({ state: 'no-activity', matchedReceipts: 0, agreedGrantEndAt: endedAt,
+    observedUsage: { tasks: 0, tokens: 0, minutes: 0 } })
+  expect(await borrower.invoke('remote.reconcileLendingAudit')(grant.id)).toEqual(comparison)
+
+  // Historical export uses the signed observation time after the transport notice would expire.
+  const key = lender.ctx.nodes.key!
+  const { endProof } = lender.remote.lending.updates(key, grant.holder, grant.id)[0]!
+  const late = Date.now() + LINK_END_MS + 1_000
+  expect(verifiesEnd(endProof, key.jwk, { from: grant.issuer, to: grant.holder, grant: `lending:${grant.id}`, at: endedAt }, late)).toBe(false)
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(late)
+  try {
+    expect(await borrower.invoke('remote.reconcileLendingAudit')(grant.id)).toEqual(comparison)
+  } finally { clock.mockRestore() }
+
+  await vi.waitFor(() => expect(borrower.ctx.nodes.list().find(link => link.id === node.id)).toMatchObject({ state: 'online', encrypted: true }))
+  await expect(borrower.ctx.nodes.borrowTask(node.id, grant, 'lend.status', { grantId: grant.id, taskId: 'unused', counter: 0 }))
+    .rejects.toThrow('does not allow')
+}, 20_000)
+
+it.each([true, false])('reopens both TLS peers with revoked use and counts only exact model usage (reported: %s)', async reported => {
+  const model = await localModel(reported)
+  const grantsRunning = new Map<string, AbortController>()
+  const run = vi.spyOn(LendingSandbox.prototype, 'run').mockImplementation(async function (grant, folder, _deadline, work) {
+    if (!/[/]perkos-lending-checkout-[^/]+[/]checkout$/.test(folder)) throw new Error('Unexpected synthetic checkout.')
+    const stop = new AbortController()
+    grantsRunning.set(grant.id, stop)
+    try { return await work({ signal: stop.signal, run: async () => 'Synthetic fixture.' }) as never }
+    finally { grantsRunning.delete(grant.id) }
+  })
+  const cancel = vi.spyOn(LendingSandbox.prototype, 'cancel').mockImplementation(id => {
+    grantsRunning.get(id)?.abort(new Error('Synthetic guest stopped by grant revoke.'))
+  })
+  onTestFinished(() => { run.mockRestore(); cancel.mockRestore() })
+
+  const linked = await linkedGrant(model.origin)
+  const { grant, node } = linked
+  let { lender, borrower } = linked
+  const repo = testCheckout(borrower.dataDir)
   git(repo, 'remote', 'remove', 'origin')
   writeFileSync(join(repo, 'feature.txt'), 'baseline\n')
   git(repo, 'add', 'feature.txt')
@@ -185,9 +249,7 @@ it.each([true, false])('reopens both TLS peers with revoked use and counts only 
   } else expect(original.revokedUsage).toBeUndefined()
   expect(lender.remote.lending.reconcileAudit(grant.id, stale)).toMatchObject({ state: 'pending', pendingClaims: 1 })
   expect(original.summary.acceptedTasks).toBe(0)
-  await lender.close()
-  lender = await profile(lenderDir, lender.port, 'Lender')
-  borrower = await profile(borrowerDir, borrower.port, 'Borrower')
+  ;({ lender, borrower } = await linked.restart())
   await vi.waitFor(() => expect(borrower.remote.lending.auditTrail(grant.id).revokedUsage).toEqual(original.revokedUsage))
   await vi.waitFor(() => expect(borrower.remote.lending.list()[0]?.endedAt).toEqual(original.summary.access.at))
 

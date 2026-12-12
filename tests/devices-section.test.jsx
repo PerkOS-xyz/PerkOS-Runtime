@@ -70,8 +70,12 @@ it('shows receipt-backed and metered usage and verifies the local grant end in t
   } }
   const comparison = { state: 'pending', matchedReceipts: 1, pendingClaims: 1, divergentClaims: 0,
     observedUsage: { tasks: 1, tokens: 9, minutes: 1.5 } }
+  const reconcile = vi.fn().mockResolvedValueOnce(comparison).mockResolvedValueOnce({
+    state: 'no-activity', matchedReceipts: 0, pendingClaims: 0, divergentClaims: 0,
+    observedUsage: { tasks: 0, tokens: 0, minutes: 0 }, agreedGrantEndAt: endedAt,
+  })
   const call = vi.fn(async method => method === 'remote.status' ? status : method === 'remote.lendingAudit' ? audit
-    : method === 'remote.reconcileLendingAudit' ? comparison : method === 'remote.linkRequests' ? [] : undefined)
+    : method === 'remote.reconcileLendingAudit' ? reconcile() : method === 'remote.linkRequests' ? [] : undefined)
   window.perkos = buildApi(call, () => () => {})
   const container = document.body.appendChild(document.createElement('div'))
   const root = createRoot(container)
@@ -97,6 +101,11 @@ it('shows receipt-backed and metered usage and verifies the local grant end in t
     expect(compared.textContent).toContain('More signed evidence is needed.')
     expect(compared.textContent).toContain('Pending claims1')
     expect(compared.textContent).toContain('Agreed usage1 accepted tasks · 9 tokens')
+    expect(compared.textContent).toContain('These copies do not verify that both computers recorded revocation.')
+    await act(async () => compare.click())
+    const confirmed = trail.querySelector('[aria-label="Lending audit comparison"]')
+    expect(confirmed.textContent).toContain('Neither copy has receipt activity.')
+    expect(confirmed.textContent).toContain('Both copies verify the grant revocation effective')
   } finally {
     act(() => root.unmount())
     container.remove()
