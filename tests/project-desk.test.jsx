@@ -398,6 +398,49 @@ it.each([{ kind: 'hours', hours: 6 }, { kind: 'daily', hour: 8, minute: 0 }])('c
   expect(host.querySelector('[role="tabpanel"]').textContent).toContain(every.kind === 'daily' ? 'Every day at 08:00' : 'Every 6 hours')
 })
 
+it('declares and edits routine delivery paths while preserving them when paused', async () => {
+  mockRoutines()
+  await render()
+  await click(tab('Routines'))
+  await click(button('New routine'))
+  const newRoutine = host.querySelector('form[aria-label="New routine"]')
+  newRoutine.elements.name.value = 'Stock check'
+  newRoutine.elements.prompt.value = 'Count beans'
+  const enterPaths = (form, paths) => act(async () => {
+    const input = form.elements.files
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(input, paths)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await enterPaths(newRoutine, '../private.txt')
+  expect(newRoutine.elements.files.getAttribute('aria-invalid')).toBe('true')
+  expect(newRoutine.querySelector('[role="alert"]').textContent).toBe('Enter paths relative to the project folder.')
+  expect(button('Save').disabled).toBe(true)
+  await enterPaths(newRoutine, Array.from({ length: 11 }, (_, index) => `output-${index}.md`).join('\n'))
+  expect(newRoutine.querySelector('[role="alert"]').textContent).toBe('Enter up to 10 files.')
+  expect(button('Save').disabled).toBe(true)
+  expect(api.routines.save).not.toHaveBeenCalled()
+
+  await enterPaths(newRoutine, 'reports/memo.md\nmanifest.txt')
+  await click(button('Save'))
+  expect(api.routines.save).toHaveBeenLastCalledWith('shop', expect.objectContaining({ files: ['reports/memo.md', 'manifest.txt'] }))
+  expect(host.textContent).toContain('Delivery files · reports/memo.md, manifest.txt')
+
+  await click(host.querySelector('[role="switch"]'))
+  const pauseDraft = api.routines.save.mock.lastCall[1]
+  expect(pauseDraft.enabled).toBe(false)
+  expect(pauseDraft).not.toHaveProperty('files')
+  expect(host.textContent).toContain('Delivery files · reports/memo.md, manifest.txt')
+
+  await click(button('Edit Stock check'))
+  const editRoutine = host.querySelector('form[aria-label="Edit Stock check"]')
+  expect(editRoutine.elements.name.value).toBe('Stock check')
+  expect(editRoutine.elements.files.value).toBe('reports/memo.md\nmanifest.txt')
+  await enterPaths(editRoutine, '')
+  await click(button('Save'))
+  expect(api.routines.save).toHaveBeenLastCalledWith('shop', expect.objectContaining({ id: 'new', enabled: false, files: [] }))
+  expect(host.textContent).not.toContain('reports/memo.md')
+})
+
 it('folds each side away and remembers it per project; Sparky folded shows what is new', async () => {
   await render({ unread: 3 })
   await click(button('Hide the chat panel'))

@@ -86,7 +86,7 @@ import { CHECKPOINT_SYNC, cleanVector, MAX_VALUE, type MarkerSource } from './co
 import { checkpointOps, isSharedScope, lentBy, sharedOps } from './core/oplog-sync'
 import { ownComputerLink, ownedListeners } from './core/nodes'
 import { RECAP_ENTITY, RECAP_FIELD, RECAP_ID } from '../shared/recap'
-import { projectScope } from './core/board'
+import { projectScope, ROUTINE } from './core/board'
 import { windowErrors } from './core/window-errors'
 import { isFolderWait, TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
@@ -307,7 +307,7 @@ export const VIEW_CALLS: ReadonlySet<string> = new Set([
   'reports.digest', 'reports.dailyHour', 'recap.seen', 'recap.markSeen',
   'logs.query', 'logs.queryAll', 'notices.prefs', 'bots.list', 'bots.creationOptions', 'runtimes.list', 'orgs.list', 'connections.list', 'profile.get', 'account.status', 'home.summary', 'home.workload', 'usage.report', 'health.report', 'health.disk', 'stats.get',
   'desks.list', 'desks.picker', 'desks.get',
-  'routines.list',
+  'routines.list', 'routines.supportsDeliveryFiles',
   'projects.list', 'projects.getSettings', 'projects.overview', 'projects.plan', 'projects.folderReady', 'projects.folderReadiness', 'projects.git.status', 'projects.git.diff', 'projects.git.pullRequest',
   'projects.chat.history', 'projects.sparky.history', 'projects.sparky.workload', 'projects.sparky.unread', PROJECT_DECISIONS, 'plans.get', 'coordination.get', 'brakes.get',
   'tasks.list', 'tasks.snapshot', 'tasks.buildWaits', 'tasks.work', 'tasks.diff', 'tasks.reviewEvidence', REVIEW_CHECKS, TASK_RUN_EVIDENCE, 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'proof.image', REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF, 'checks.list', 'checks.slots',
@@ -1594,21 +1594,27 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'listeners.rotateKey': (projectId, id) => ctx.listenerWebhook.rotateKey(text(projectId, 'project'), text(id, 'listener')),
     'listeners.remove': (projectId, id) => ctx.listeners.remove(text(projectId, 'project'), text(id, 'listener')),
     'routines.list': id => ctx.projects.routines(text(id, 'project')),
+    'routines.supportsDeliveryFiles': () => true,
     'routines.save': async (id, value) => {
       const projectId = text(id, 'project')
       const routineId = optionalText(field(value, 'id'), 'routine')
       const routine = readRoutine(projectId, routineId ?? '', {
-        name: field(value, 'name'), prompt: field(value, 'prompt'), acceptance: field(value, 'acceptance'),
+        name: field(value, 'name'), prompt: field(value, 'prompt'), acceptance: field(value, 'acceptance'), files: field(value, 'files'),
         agentId: field(value, 'agentId'), ownerNode: field(value, 'ownerNode'), every: field(value, 'every'),
         enabled: field(value, 'enabled'), createdAt: 0,
       })
       if (!routine) throw new Error('Invalid routine.')
       const { id: _id, createdAt: _createdAt, ...draft } = routine
       const { agentId, ownerNode } = draft
-      const exists = ownerNode === ctx.nodes.self().id
-        ? ctx.bots.get(agentId) !== undefined
+      const localOwner = ownerNode === ctx.nodes.self().id
+      const exists = localOwner ? ctx.bots.get(agentId) !== undefined
         : (await ctx.nodes.call(ownerNode, 'bots.list', [], through()) as Bot[]).some(bot => bot.id === agentId)
       if (!exists) throw new Error('That agent does not exist on the selected computer.')
+      const files = draft.files ?? (routineId === undefined ? undefined : ctx.oplog.get(projectScope(projectId), ROUTINE, routineId)?.files)
+      if (draft.enabled && !localOwner && Array.isArray(files) && files.length > 0) {
+        const supported = await ctx.nodes.call(ownerNode, 'routines.supportsDeliveryFiles', [], through()).catch(() => false)
+        if (supported !== true) throw new Error('The selected computer could not confirm support for routine delivery files.')
+      }
       return ctx.projects.saveRoutine({ ...draft, ...(routineId === undefined ? {} : { id: routineId }) })
     },
     'routines.remove': (id, routineId) => ctx.projects.removeRoutine(text(id, 'project'), text(routineId, 'routine')),

@@ -63,3 +63,7 @@ export function isDeliveryPath(path: unknown): path is string {
   return typeof path === 'string' && path.length <= 240 && !/[\\:\x00-\x1f\x7f]/.test(path)
     && path.split('/').every(part => part.trim() !== '' && part !== '.' && part !== '..')
 }
+
+export const protectedPath = (path: string): boolean => path.split(/[\\/]/).some(name =>
+  /^(?:\.git|\.perkos|\.env.*|\.npmrc|\.pypirc|\.netrc|secrets\..*|credentials.*|id_.*)$/i.test(name)
+  || /\.(pem|key|p12|pfx|p8|der|crt|cer)$/i.test(name))

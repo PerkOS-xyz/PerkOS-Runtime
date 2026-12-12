@@ -4,6 +4,7 @@ import { sparkyAdminSentence } from './sparky-roles'
 import { hasUnseen } from './unseen'
 import { parseSetting, personOnlySettings, type SettingAction, settingsBrief } from './sparky-settings'
 import { statedWait, waitReasons } from './file-waits'
+import { readRoutineFiles } from './routines'
 
 export { splitProposal, proposalDecision } from './sparky-proposal-text'
 const MAX_ACTIONS = 50
@@ -88,7 +89,7 @@ export const proposalBrief = [
   '- {"kind":"drop-wait","task":"TASK-2","parent":"TASK-1"}',
   '- {"kind":"close-cycle","cycle":2}. Closing the current cycle starts the next one.',
   '- {"kind":"goal","goal":"..."}',
-  '- {"kind":"routine","name":"...","prompt":"...","acceptance":"...","agent":"agent-id","computer":"computer-id","hours":6}. Use "daily":"08:00" instead of "hours" for a daily routine.',
+  '- {"kind":"routine","name":"...","prompt":"...","acceptance":"...","agent":"agent-id","computer":"computer-id","hours":6,"files":["reports/check.md"]}. Use "daily":"08:00" instead of "hours" for a daily routine. Include "files" only for exact deliverable paths named by the person, relative to the project folder.',
   '- {"kind":"routine-set","routine":"routine-id","enabled":false}. Use true to resume it.',
   '- {"kind":"routine-remove","routine":"routine-id"}',
   'Propose a routine when the person asks for something to happen on a schedule.',
@@ -303,13 +304,19 @@ function parseAction(raw: unknown, index: number, home = false): ProposedAction 
       return { kind, computer: string(value.computer, 'computer', 200), source: string(value.source, 'source agent', 200),
         copies, ...(value.addToTeam === true ? { addToTeam: true } : {}) }
     }
-    case 'routine':
-      only(value, ['name', 'prompt', 'acceptance', 'agent', 'computer', 'hours', 'daily'])
+    case 'routine': {
+      only(value, ['name', 'prompt', 'acceptance', 'agent', 'computer', 'hours', 'daily', 'files'])
+      const files = readRoutineFiles(value.files)
+      if (Object.hasOwn(value, 'files') && files === undefined) {
+        throw new Error('Routine deliverables must be a list of distinct paths relative to the project folder.')
+      }
       return {
         kind, name: taskName(value.name, index), prompt: string(value.prompt, 'prompt', 8000),
         ...(Object.hasOwn(value, 'acceptance') ? { acceptance: string(value.acceptance, 'acceptance', 4000, true) } : {}),
+        ...(files === undefined ? {} : { files }),
         agentId: string(value.agent, 'agent', 200), ownerNode: string(value.computer, 'computer', 200), every: parseSchedule(value),
       }
+    }
     case 'routine-set':
       only(value, ['routine', 'enabled'])
       if (typeof value.enabled !== 'boolean') throw new Error('Routine enabled must be true or false.')

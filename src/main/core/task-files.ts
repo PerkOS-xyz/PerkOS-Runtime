@@ -3,14 +3,12 @@ import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, open
 import { link, lstat, open, readdir, realpath, rm, unlink, writeFile } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
 import type { TaskFileRead, TaskFolderEntry } from '../../shared/contract'
-import { FOLDER_DELIVERY_BYTES, FOLDER_DELIVERY_FILES, isDeliveryPath, type FolderDelivery, type FolderDeliveryFile } from '../../shared/folder-delivery'
+import { FOLDER_DELIVERY_BYTES, FOLDER_DELIVERY_FILES, isDeliveryPath, protectedPath, type FolderDelivery, type FolderDeliveryFile } from '../../shared/folder-delivery'
 import { changedLinesOf } from '../../shared/diff-lines'
 import { gitListed, gitTaskDiff } from './git'
 
 export const TASK_FILE_LIMIT = 200_000
-export const protectedPath = (path: string): boolean => path.split(/[\\/]/).some(name =>
-  /^(?:\.git|\.perkos|\.env.*|\.npmrc|\.pypirc|\.netrc|secrets\..*|credentials.*|id_.*)$/i.test(name)
-  || /\.(pem|key|p12|pfx|p8|der|crt|cer)$/i.test(name))
+export { protectedPath } from '../../shared/folder-delivery'
 
 /** Which folder a read is kept inside, as its refusals name it. */
 type Where = 'task' | 'project'

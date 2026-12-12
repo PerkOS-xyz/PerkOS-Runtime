@@ -4,6 +4,7 @@ import type { Bot, Task, Project, CoordinationMessage, RuntimeStatus, ComputerVe
 import { learningEffect } from '../shared/learning-effect'
 import { buildStatus, formatBuildVersion, latestKnownBuild } from '../shared/build-version'
 import { DIGEST_MAX_RANGE_MS } from '../shared/reports'
+import { FOLDER_DELIVERY_FILES } from '../shared/folder-delivery'
 import { Coordinator } from './client'
 import { normalizeNodeLoadCpu, type LogPage, type LogQuery } from '../shared/logs'
 import { selfRepairScore } from '../shared/self-repair'
@@ -47,8 +48,9 @@ export const tools = [
   tool('work_release', 'Give back the task if you cannot finish it. Say why, then call work_next for the next task.', { reason: string }, ['reason']),
   tool('list_projects', 'List project IDs and names.'),
   tool('routine_list', 'List the scheduled routines for a project.', { project: string }, ['project']),
-  tool('routine_save', 'Save a routine using hours or a daily HH:MM time. Supply a routine ID to edit it.', {
+  tool('routine_save', 'Save a routine using hours or a daily HH:MM time. Supply a routine ID to edit it. Use files for project-relative delivery paths and an empty list to clear them.', {
     project: string, routine: string, name: string, prompt: string, acceptance: string, agent: string, computer: string,
+    files: { ...strings, maxItems: FOLDER_DELIVERY_FILES, uniqueItems: true },
     hours: { type: 'integer', minimum: 1, maximum: 168 }, daily: { ...string, pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$' },
     enabled: { type: 'boolean' },
   }, ['project', 'name', 'prompt', 'agent', 'computer']),
@@ -123,6 +125,7 @@ export async function callTool(client: Coordinator, name: string, input: Record<
     if (input.hours === undefined ? !daily : input.daily !== undefined) throw new Error('Provide either hours or a daily time in HH:MM.')
     const routine: RoutineDraft = {
       ...(input.routine === undefined ? {} : { id: s('routine') }),
+      ...(input.files === undefined ? {} : { files: input.files as string[] }),
       name: s('name'), prompt: s('prompt'), agentId: s('agent'), ownerNode: s('computer'),
       acceptance: input.acceptance as string | undefined, enabled: (input.enabled as boolean | undefined) ?? true,
       every: daily ? { kind: 'daily', hour: Number(daily[1]), minute: Number(daily[2]) } : { kind: 'hours', hours: input.hours as number },

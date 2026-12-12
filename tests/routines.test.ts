@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest'
 import type { Routine } from '../src/shared/contract'
 import { nextRun, readRoutine } from '../src/shared/routines'
+import { FOLDER_DELIVERY_FILES } from '../src/shared/folder-delivery'
 
 const local = (day: number, hour: number, minute = 0) => new Date(2026, 10, day, hour, minute).getTime()
 const routine: Routine = {
@@ -17,6 +18,18 @@ it('reads valid schedules and rejects invalid records', () => {
     ...[0, 169, 1.5, '2'].map(hours => ({ every: { kind: 'hours', hours } })),
     ...[[-1, 0], [24, 0], [0, -1], [0, 60]].map(([hour, minute]) => ({ every: { kind: 'daily', hour, minute } })),
   ]) expect(readRoutine('p', 'r', { ...routine, ...fields })).toBeUndefined()
+})
+
+it('reads declared relative deliveries without broadening or silently dropping them', () => {
+  const files = ['report.md', 'metrics/Monthly report.csv']
+  expect(readRoutine('p', 'r', { ...routine, files })).toEqual({ ...routine, files })
+  expect(readRoutine('p', 'r', { ...routine, files: [] })).toEqual({ ...routine, files: [] })
+  const invalid = [
+    null, 'report.md', [123], ['/absolute.md'], ['../outside.md'], ['sub/../outside.md'],
+    ['C:\\results.md'], ['reports//last.md'], ['report.md', 'report.md'], ['notes/.env.local'], ['.git/config'],
+    Array.from({ length: FOLDER_DELIVERY_FILES + 1 }, (_, index) => `report-${index}.md`),
+  ]
+  for (const files of invalid) expect(readRoutine('p', 'r', { ...routine, files })).toBeUndefined()
 })
 
 it('counts elapsed hours from creation or the last run', () => {
