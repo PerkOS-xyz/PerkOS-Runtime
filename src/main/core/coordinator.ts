@@ -533,7 +533,7 @@ export class Coordinator extends Service {
     // Settling one changes the project, which asks to settle again: once is enough.
     if (this.settling || this.ctx.get('brakes')?.stopped === true) return 0
     this.settling = true
-    const changes: Array<{ id: string; answer: string; log?: LogFields; deletedReview?: true }> = []
+    const changes: Array<{ id: string; answer: string; log?: LogFields; obsoleteReview?: true }> = []
     const scope = projectScope(projectId)
     try {
       for (const proposal of this.ruleProposals(projectId)) {
@@ -545,16 +545,18 @@ export class Coordinator extends Service {
       for (const message of this.messages(projectId)) {
         const task = message.taskId === undefined ? undefined : taskFor(message.taskId)
         if (message.action?.kind === 'review-again') {
-          if (task === undefined) {
-            const question = this.ctx.oplog.get(scope, MESSAGE, message.id)
-            if (question !== undefined && question.carried !== true
-              && (question.ok !== true || question.reviewAgainCarry === true || question.carry === true)
-              && this.ownsDeletedReviewTask(scope, message.taskId)) {
-              changes.push({ id: message.id, answer: REVIEW_QUESTION_CHANGED, deletedReview: true })
-            }
+          if (task !== undefined && !this.ctx.projects.owns(task)) continue
+          const question = this.ctx.oplog.get(scope, MESSAGE, message.id)
+          if (question !== undefined && question.carried !== true
+            && (question.ok !== true || question.reviewAgainCarry === true || question.carry === true)
+            && (task === undefined
+              ? this.ownsDeletedReviewTask(scope, message.taskId)
+              : task.status === 'Review' && question.kind === EXACT_REVIEW_QUESTION
+                && field(question.action, 'revision') !== reviewQuestionRevision(task))) {
+            changes.push({ id: message.id, answer: REVIEW_QUESTION_CHANGED, obsoleteReview: true })
             continue
           }
-          if (!this.ctx.projects.owns(task)) continue
+          if (task === undefined) continue
         }
         let answer = settledBy(message, taskFor)
         if (answer === undefined && message.ok !== true && message.action?.kind === 'drop-wait' && message.action.blockerId !== undefined) {
@@ -582,8 +584,8 @@ export class Coordinator extends Service {
         } })
       }
       if (changes.length > 0) this.ctx.oplog.transaction(() => {
-        for (const { id, answer, deletedReview } of changes) {
-          if (deletedReview) this.applyReviewQuestion(projectId, id)
+        for (const { id, answer, obsoleteReview } of changes) {
+          if (obsoleteReview) this.ctx.oplog.write(scope, MESSAGE, id, { ok: true, carried: true, answer })
           else this.close(projectId, id, answer)
         }
       })
