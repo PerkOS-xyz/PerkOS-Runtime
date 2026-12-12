@@ -71,7 +71,7 @@ function canonical(value: unknown): string {
   return '{' + Object.keys(record).sort().map(key => JSON.stringify(key) + ':' + canonical(record[key])).join(',') + '}'
 }
 
-function digest(value: unknown) {
+export function kernelPayloadDigest(value: unknown) {
   return 'sha256:' + createHash('sha256').update(canonical(value)).digest('hex')
 }
 
@@ -147,7 +147,7 @@ export async function reserveKernelCloudTransfer(options: Reservation, signal?: 
   const binding = field(fenced, 'authorityBindingDigest')
   requireReceipt(matchesIntent(fenced) && identifier(sourceReceiptId) && field(fenced, 'actorPrincipalId') === principalId &&
     timestamp(field(fenced, 'recordedAt')) && typeof binding === 'string' && /^sha256:[a-f0-9]{64}$/.test(binding) &&
-    field(fenced, 'payloadDigest') === digest({ intent, actorPrincipalId: principalId }), fence)
+    field(fenced, 'payloadDigest') === kernelPayloadDigest({ intent, actorPrincipalId: principalId }), fence)
 
   // The destination independently verifies the source's signature against its enrolled public key.
   const proof = field(await send(source, prove), 'proof')
@@ -161,6 +161,6 @@ export async function reserveKernelCloudTransfer(options: Reservation, signal?: 
   const recordedAt = field(received, 'recordedAt')
   requireReceipt(matchesIntent(received) && field(received, 'accountId') === accountId &&
     field(received, 'status') === 'pending-import' && field(received, 'sourceReceiptId') === sourceReceiptId &&
-    field(received, 'sourceReceiptDigest') === digest(fenced) && identifier(receiptId) && timestamp(recordedAt), receive)
+    field(received, 'sourceReceiptDigest') === kernelPayloadDigest(fenced) && identifier(receiptId) && timestamp(recordedAt), receive)
   return { state: 'pending-import' as const, intentKey: intent.intentKey, receiptId, sourceReceiptId, recordedAt }
 }

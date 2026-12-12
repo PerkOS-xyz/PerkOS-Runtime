@@ -126,6 +126,83 @@ it('marks interrupted Kernel states as historical and restores the same run afte
   expect(buttons('Replay Kernel history')).toHaveLength(0)
 })
 
+it('recovers a retry receipt for the exact failed Kernel run after reopening Workspace', async ({ onTestFinished }) => {
+  document.body.append(container)
+  onTestFinished(() => container.remove())
+  const runs = [
+    { runId: 'original', taskId: 'task-1', state: 'failed' },
+    { runId: 'interrupted', state: 'interrupted' },
+    { runId: 'stale', state: 'failed', problem: 'connection' },
+    { runId: 'active', state: 'reconciling' },
+  ]
+  const pending = { taskId: 'task-1', taskRevision: 3, retryOfRunId: 'original', state: 'pending' }
+  const settled = { ...pending, state: 'committed', runId: 'new-run' }
+  const view = vi.fn().mockResolvedValue({ available: true, admissions: [], runs })
+  const retry = vi.fn().mockImplementationOnce(async () => {
+    view.mockResolvedValue({ available: true, admissions: [pending], runs })
+    return pending
+  }).mockImplementationOnce(async () => {
+    view.mockResolvedValue({ available: true, admissions: [settled], runs: [...runs, { runId: 'new-run', state: 'queued' }] })
+    return settled
+  })
+  const retryDetails = vi.fn().mockResolvedValue(null)
+  window.perkos.kernelExecution = { view, retry, retryDetails }
+  await render()
+  expect(buttons('Retry run')).toHaveLength(2)
+  await click('Retry run')
+  expect(retryDetails).toHaveBeenCalledExactlyOnceWith('p', 'original')
+  expect(retry).not.toHaveBeenCalled()
+  expect(field('Retry task ID').value).toBe('task-1')
+  expect(field('Retry task ID').readOnly).toBe(true)
+  expect(buttons('Start retry')[0].disabled).toBe(true)
+  await change(field('Current task revision'), '3')
+  expect(buttons('Start retry')[0].disabled).toBe(false)
+  await click('Start retry')
+  expect(retry).toHaveBeenCalledExactlyOnceWith('p', 'original', 'task-1', 3)
+  expect(buttons('Retry run')).toHaveLength(1)
+  expect(container.querySelector('[aria-label="Pending Kernel admissions"]').textContent)
+    .toContain('task-1 · Revision 3 · Receipt pending · Retry of original')
+
+  await act(async () => root.render(null))
+  await render()
+  expect(container.querySelector('[aria-label="Retry Kernel run"]')).toBeNull()
+  await click('Recover retry receipt')
+  expect(retry.mock.calls).toEqual([['p', 'original', 'task-1', 3], ['p', 'original', 'task-1', 3]])
+  expect(buttons('Recover retry receipt')).toHaveLength(0)
+  expect(buttons('Retry run')).toHaveLength(1)
+  expect(container.textContent).toContain('original · failed · Retried as new-run')
+  expect(container.textContent).toContain('new-run · queued · Retry of original')
+
+  await click('Retry run')
+  expect(retryDetails).toHaveBeenLastCalledWith('p', 'interrupted')
+  expect(field('Retry task ID').value).toBe('')
+  expect(field('Retry task ID').readOnly).toBe(false)
+  expect(buttons('Start retry')[0].disabled).toBe(true)
+})
+
+it('uses the task revision confirmed by Kernel before offering to start a retry', async ({ onTestFinished }) => {
+  document.body.append(container)
+  onTestFinished(() => container.remove())
+  const view = vi.fn().mockResolvedValue({ available: true, admissions: [], runs: [{ runId: 'failed', state: 'failed' }] })
+  const retryDetails = vi.fn().mockRejectedValueOnce(new Error('Access to this run was refused.'))
+    .mockResolvedValueOnce({ taskId: 'current-task', taskRevision: 7 })
+  const retry = vi.fn().mockResolvedValue({ state: 'rejected' })
+  window.perkos.kernelExecution = { view, retry, retryDetails }
+  await render()
+  await click('Retry run')
+  expect(container.querySelector('[role="status"]').textContent).toBe('Access to this run was refused.')
+  expect(buttons('Start retry')).toHaveLength(0)
+  await click('Retry run')
+  expect(retry).not.toHaveBeenCalled()
+  expect(field('Retry task ID').value).toBe('current-task')
+  expect(field('Retry task ID').readOnly).toBe(true)
+  expect(field('Current task revision').value).toBe('7')
+  expect(field('Current task revision').readOnly).toBe(true)
+  await click('Start retry')
+  expect(retry).toHaveBeenCalledExactlyOnceWith('p', 'failed', 'current-task', 7)
+  expect(buttons('Retry run')).toHaveLength(1)
+})
+
 it('records a Cloud transfer intent from Workspace and displays the recovered local receipt', async () => {
   const metadata = { intent: 'transfer-project', source: { organizationId: 'local', projectId: 'p' },
     scope: { organizationId: 'cloud', projectId: 'destination' }, authority: { authorityId: 'cloud-authority', authorityEpoch: 1 } }

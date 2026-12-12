@@ -201,7 +201,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
-  'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow',
+  'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.retryDetails', 'kernelExecution.retry', 'kernelExecution.follow',
   'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard',
   'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
   'kernelExecution.cancelCloudTransferApproval',
@@ -1808,6 +1808,16 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       requireWindowSetting()
       if (typeof revision !== 'number' || !ctx.get('kernelExecution')) throw new Error('Configure Kernel before starting a run.')
       return ctx.kernelExecution.start(text(id, 'project'), text(taskId, 'Kernel task'), revision)
+    },
+    'kernelExecution.retryDetails': (id, runId) => {
+      requireWindowSetting()
+      if (!ctx.get('kernelExecution')) throw new Error('Configure Kernel before preparing a retry.')
+      return ctx.kernelExecution.retryDetails(text(id, 'project'), text(runId, 'Kernel run'))
+    },
+    'kernelExecution.retry': (id, runId, taskId, revision) => {
+      requireWindowSetting()
+      if (typeof revision !== 'number' || !ctx.get('kernelExecution')) throw new Error('Configure Kernel and enter the current task revision.')
+      return ctx.kernelExecution.retry(text(id, 'project'), text(runId, 'Kernel run'), text(taskId, 'Kernel task'), revision)
     },
     'kernelExecution.cloudBoard': (id, taskId) => {
       requireWindowSetting()

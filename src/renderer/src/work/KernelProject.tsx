@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import type { KernelCloudTransferPreview, KernelExecutionView } from '../../../shared/kernel-execution'
+import { kernelRunCanRetry, type KernelAdmissionView, type KernelCloudTransferPreview, type KernelExecutionView, type KernelRetryDetails } from '../../../shared/kernel-execution'
 
 export function KernelProject({ projectId }: { projectId: string }) {
   const id = useId()
@@ -8,6 +8,11 @@ export function KernelProject({ projectId }: { projectId: string }) {
   const [task, setTask] = useState('')
   const [revision, setRevision] = useState('1')
   const [runId, setRunId] = useState('')
+  const [retrying, setRetrying] = useState<{
+    projectId: string
+    runId: string
+    details?: KernelRetryDetails
+  }>()
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
   const kernel = window.perkos.kernelExecution
@@ -40,13 +45,42 @@ export function KernelProject({ projectId }: { projectId: string }) {
 
   const view = projectView?.projectId === projectId ? projectView.view : undefined
   if (!view?.available) return null
+  const canRetry = typeof kernel.retry === 'function'
+  const pending = view.admissions.filter(admission => admission.state === 'pending')
+  const retries = new Map<string, KernelAdmissionView>()
+  const retrySources = new Map<string, string>()
+  for (const admission of view.admissions) {
+    if (!admission.retryOfRunId || admission.state === 'rejected') continue
+    retries.set(admission.retryOfRunId, admission)
+    if (admission.state === 'committed' && admission.runId) retrySources.set(admission.runId, admission.retryOfRunId)
+  }
+
   function run(action: () => Promise<void>): void {
     setBusy(true)
     setMessage('')
     const read = readView.current
     void action().then(() => read?.()).catch((error: unknown) => {
-      setMessage(error instanceof Error ? error.message : String(error))
+      if (readView.current === read) setMessage(error instanceof Error ? error.message : String(error))
     }).finally(() => setBusy(false))
+  }
+
+  function openRetry(originalRunId: string): void {
+    setRetrying(undefined)
+    const read = readView.current
+    run(async () => {
+      const details = await kernel.retryDetails?.(projectId, originalRunId)
+      if (readView.current === read) setRetrying({ projectId, runId: originalRunId, details: details ?? undefined })
+    })
+  }
+
+  function retry(originalRunId: string, taskId: string, taskRevision: number): void {
+    const read = readView.current
+    run(async () => {
+      const result = await kernel.retry(projectId, originalRunId, taskId, taskRevision)
+      if (readView.current !== read) return
+      setRetrying(undefined)
+      if (result.state === 'rejected') setMessage('Kernel rejected the retry. Open it again to check the current task revision.')
+    })
   }
 
   return <section aria-label="Kernel execution">
@@ -69,17 +103,37 @@ export function KernelProject({ projectId }: { projectId: string }) {
       <button type="button" className="ghost" disabled={busy || !runId.trim()}
         onClick={() => run(() => kernel.follow(projectId, runId.trim()))}>Follow run</button>
     </div>
-    {view.admissions.some(admission => admission.state === 'pending') && <ul aria-label="Pending Kernel admissions">
-      {view.admissions.filter(admission => admission.state === 'pending').map(admission =>
-        <li key={admission.taskId + ':' + admission.taskRevision}>{admission.taskId} · Revision {admission.taskRevision} · Receipt pending</li>)}
+    {pending.length > 0 && <ul aria-label="Pending Kernel admissions">
+      {pending.map(({ taskId, taskRevision, retryOfRunId }) =>
+        <li key={JSON.stringify([taskId, taskRevision, retryOfRunId])}>{taskId} · Revision {taskRevision} · Receipt pending
+          {retryOfRunId && <> · Retry of <code>{retryOfRunId}</code>
+            {canRetry && <button type="button" className="ghost" disabled={busy}
+              onClick={() => retry(retryOfRunId, taskId, taskRevision)}>Recover retry receipt</button>}
+          </>}
+        </li>)}
     </ul>}
     {view.runs.length > 0 && <ul aria-label="Tracked Kernel runs">
-      {view.runs.map(item => <li key={item.runId}>{item.runId} · {item.problem && item.state && 'Last confirmed state '}{item.state ?? 'Waiting for Kernel history'}
-        {item.attemptId && <> · Attempt <code>{item.attemptId}</code></>}
-        {item.problem === 'access' && ' · Access refused'}
-        {item.problem === 'cursor' && <> · Event cursor requires reconciliation <button type="button" className="ghost" disabled={busy}
-          onClick={() => run(() => kernel.follow(projectId, item.runId, true))}>Replay Kernel history</button></>}
-        {item.problem === 'connection' && ' · Reconnecting'}</li>)}
+      {view.runs.map(item => {
+        const source = retrySources.get(item.runId)
+        const next = retries.get(item.runId)
+        const offerRetry = canRetry && next === undefined && kernelRunCanRetry(item)
+        const editing = retrying?.projectId === projectId && retrying.runId === item.runId
+        return <li key={item.runId}>{item.runId} · {item.problem && item.state && 'Last confirmed state '}{item.state ?? 'Waiting for Kernel history'}
+          {item.attemptId && <> · Attempt <code>{item.attemptId}</code></>}
+          {item.problem === 'access' && ' · Access refused'}
+          {item.problem === 'cursor' && <> · Event cursor requires reconciliation <button type="button" className="ghost" disabled={busy}
+            onClick={() => run(() => kernel.follow(projectId, item.runId, true))}>Replay Kernel history</button></>}
+          {item.problem === 'connection' && ' · Reconnecting'}
+          {source && <> · Retry of <code>{source}</code></>}
+          {next?.state === 'committed' && next.runId && <> · Retried as <code>{next.runId}</code></>}
+          {offerRetry && (editing
+            ? <KernelRetryForm knownTask={retrying.details?.taskId ?? item.taskId} knownRevision={retrying.details?.taskRevision}
+              busy={busy} cancel={() => setRetrying(undefined)}
+              submit={(taskId, taskRevision) => retry(item.runId, taskId, taskRevision)} />
+            : <button type="button" className="ghost" disabled={busy}
+              onClick={() => openRetry(item.runId)}>Retry run</button>)}
+        </li>
+      })}
     </ul>}
     <button type="button" className="ghost" disabled={busy} onClick={() => run(async () => {})}>Refresh Kernel status</button>
     {view.cloudTransferPreview && window.runtimeLifecycle && <button type="button" className="ghost" disabled={busy}
@@ -90,6 +144,38 @@ export function KernelProject({ projectId }: { projectId: string }) {
     {view.cloudTransferPreview && <CloudTransferPreview key={projectId} projectId={projectId}
       reservationAvailable={view.cloudTransferReservation === true} />}
   </section>
+}
+
+function KernelRetryForm({ knownTask, knownRevision, busy, cancel, submit }: {
+  knownTask?: string
+  knownRevision?: number
+  busy: boolean
+  cancel: () => void
+  submit: (taskId: string, revision: number) => void
+}) {
+  const id = useId()
+  const [task, setTask] = useState('')
+  const [revision, setRevision] = useState('')
+  const taskId = knownTask ?? task.trim()
+  const taskRevision = knownRevision ?? Number(revision)
+  const ready = !busy && taskId !== '' && Number.isSafeInteger(taskRevision) && taskRevision > 0
+  return <form className="field" aria-label="Retry Kernel run" onSubmit={event => {
+    event.preventDefault()
+    if (ready) submit(taskId, taskRevision)
+  }}>
+    <p>The retry starts a new run using this project’s Kernel configuration.</p>
+    <label htmlFor={id + '-task'}>Retry task ID</label>
+    <input id={id + '-task'} value={knownTask ?? task} readOnly={knownTask !== undefined} autoFocus={knownTask === undefined} required
+      onChange={event => setTask(event.target.value)} />
+    <label htmlFor={id + '-revision'}>Current task revision</label>
+    <input id={id + '-revision'} type="number" min={1} value={knownRevision ?? revision} readOnly={knownRevision !== undefined}
+      autoFocus={knownTask !== undefined && knownRevision === undefined} required
+      onChange={event => setRevision(event.target.value)} />
+    <div>
+      <button type="submit" className="ghost" autoFocus={knownRevision !== undefined} disabled={!ready}>Start retry</button>
+      <button type="button" className="ghost" disabled={busy} onClick={cancel}>Cancel retry</button>
+    </div>
+  </form>
 }
 
 function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: string; reservationAvailable: boolean }) {

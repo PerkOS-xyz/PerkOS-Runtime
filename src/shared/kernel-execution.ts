@@ -46,15 +46,26 @@ export type KernelCloudReservationStatus = KernelCloudReservationReceipt | { sta
 /** The desktop receives only the identifiers needed to follow a Kernel execution. */
 export interface KernelRunView {
   runId: string
+  taskId?: string
   attemptId?: string
   state?: 'queued' | 'running' | 'waiting' | 'cancelling' | 'reconciling' | 'interrupted' | 'succeeded' | 'failed' | 'cancelled'
   problem?: 'access' | 'cursor' | 'connection'
+}
+
+export function kernelRunCanRetry(run: KernelRunView | undefined): boolean {
+  return run?.problem === undefined && (run?.state === 'failed' || run?.state === 'interrupted')
+}
+
+export interface KernelRetryDetails {
+  taskId: string
+  taskRevision: number
 }
 
 export interface KernelAdmissionView {
   taskId: string
   taskRevision: number
   state: 'pending' | 'committed' | 'rejected'
+  retryOfRunId?: string
   runId?: string
   receiptId?: string
 }

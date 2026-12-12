@@ -2692,6 +2692,8 @@ export interface PerkosApi {
     startCloudBoard(projectId: string, taskId: string, revision: string): Promise<import('./kernel-execution').KernelCloudBoardView>
     view(projectId: string): Promise<import('./kernel-execution').KernelExecutionView>
     start(projectId: string, taskId: string, taskRevision: number): Promise<import('./kernel-execution').KernelAdmissionView>
+    retryDetails(projectId: string, originalRunId: string): Promise<import('./kernel-execution').KernelRetryDetails | null>
+    retry(projectId: string, originalRunId: string, taskId: string, taskRevision: number): Promise<import('./kernel-execution').KernelAdmissionView>
     follow(projectId: string, runId: string, replay?: boolean): Promise<void>
     previewCloudTransfer(projectId: string): Promise<import('./kernel-execution').KernelCloudTransferPreview>
     confirmCloudTransferPreview(projectId: string, revision: string): Promise<import('./kernel-execution').KernelCloudTransferReceipt | null>
