@@ -106,6 +106,134 @@ it('keeps build-wait reads ten seconds apart while cards change', async () => {
   }
 })
 
+function diagnosticReads() {
+  const routed = { ...project, router: { nodeId: 'router', moves: true } }
+  const waiting = { ...task, id: 'waiting', ownerNode: 'builder' }
+  const routedOverview = name => ({
+    computer: { id: 'router' },
+    projects: [{ id: routed.id, moves: true, whyNot: { router: 'other version' } }],
+    statuses: { router: { nodeId: 'router', name, at: Date.now() } },
+  })
+  const waitStatus = notice => ({ [waiting.id]: { ownerNode: waiting.ownerNode, notice } })
+  const routerRead = vi.fn(async () => routedOverview('Original router'))
+  const waitRead = vi.fn(async () => waitStatus('Original build wait'))
+  window.perkos.nodes = { call: routerRead }
+  api.buildWaits = waitRead
+  return {
+    routerRead, waitRead, routedOverview, waitStatus,
+    board: extra => render(routed, [task, waiting], { localId: 'builder', ...extra }),
+  }
+}
+
+it('pauses both board diagnostic reads when the native window hides and discards late responses', async () => {
+  vi.useFakeTimers()
+  vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+  vi.spyOn(document, 'hidden', 'get').mockReturnValue(false)
+  const initial = Promise.withResolvers()
+  const listeners = new Set()
+  vi.stubGlobal('runtimeLifecycle', {
+    windowVisible: () => initial.promise,
+    onWindowVisible: listener => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+  })
+  const show = visible => act(async () => { for (const listener of listeners) listener(visible) })
+  const advance = duration => act(async () => vi.advanceTimersByTimeAsync(duration))
+  const { routerRead, waitRead, routedOverview, waitStatus, board } = diagnosticReads()
+  try {
+    await board()
+    expect(routerRead).not.toHaveBeenCalled()
+    expect(waitRead).not.toHaveBeenCalled()
+    await act(async () => initial.resolve(true))
+    expect(routerRead).toHaveBeenCalledExactlyOnceWith('router', 'router.overview')
+    expect(waitRead).toHaveBeenCalledExactlyOnceWith(project.id)
+    expect(host.textContent).toContain('Original router is running an incompatible version')
+    expect(host.textContent).toContain('Original build wait')
+
+    const oldRouter = Promise.withResolvers()
+    const oldWait = Promise.withResolvers()
+    const newRouter = Promise.withResolvers()
+    const newWait = Promise.withResolvers()
+    routerRead.mockReturnValueOnce(oldRouter.promise).mockReturnValueOnce(newRouter.promise)
+    waitRead.mockReturnValueOnce(oldWait.promise).mockReturnValueOnce(newWait.promise)
+    await advance(15_000)
+    expect(routerRead).toHaveBeenCalledTimes(2)
+    expect(waitRead).toHaveBeenCalledTimes(2)
+    await show(false)
+    await advance(15_000)
+    await show(true)
+    await advance(10_000)
+    expect(routerRead).toHaveBeenCalledTimes(2)
+    expect(waitRead).toHaveBeenCalledTimes(2)
+    expect(host.textContent).toContain('Original router is running an incompatible version')
+    expect(host.textContent).toContain('Original build wait')
+
+    await act(async () => {
+      oldRouter.resolve(routedOverview('Stale router'))
+      oldWait.resolve(waitStatus('Stale build wait'))
+    })
+    expect(routerRead).toHaveBeenCalledTimes(3)
+    expect(waitRead).toHaveBeenCalledTimes(3)
+    expect(host.textContent).not.toMatch(/Stale router|Stale build wait/)
+    expect(host.textContent).toContain('Original build wait')
+    await act(async () => {
+      newRouter.resolve(routedOverview('Current router'))
+      newWait.resolve(waitStatus('Current build wait'))
+    })
+    expect(host.textContent).toContain('Current router is running an incompatible version')
+    expect(host.textContent).toContain('Current build wait')
+  } finally {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  }
+})
+
+it('refreshes board reads after showing the browser tab and skips them off the board', async () => {
+  vi.useFakeTimers()
+  let visible = false
+  vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visible ? 'visible' : 'hidden')
+  vi.spyOn(document, 'hidden', 'get').mockImplementation(() => !visible)
+  const show = value => act(async () => {
+    visible = value
+    document.dispatchEvent(new Event('visibilitychange'))
+  })
+  const advance = duration => act(async () => vi.advanceTimersByTimeAsync(duration))
+  const { routerRead, waitRead, board } = diagnosticReads()
+  const workloadRead = vi.fn(async () => ({ computers: [] }))
+  window.perkos.home = { workload: workloadRead }
+  window.perkos.knowledge = { notes: async () => [], overview: async () => '', scopes: async () => [] }
+  window.perkos.nodes.call = (node, method, args) => method === 'knowledge.privateSync'
+    ? Promise.resolve({ label: 'open', computers: [], revoked: [], removed: [], failures: [] })
+    : routerRead(node, method, args)
+  const expectReads = count => {
+    for (const read of [routerRead, waitRead, workloadRead]) expect(read).toHaveBeenCalledTimes(count)
+  }
+  try {
+    await board()
+    await advance(32_000)
+    expectReads(0)
+    await show(true)
+    expectReads(1)
+
+    await show(false)
+    await advance(32_000)
+    expectReads(1)
+    await show(true)
+    expectReads(2)
+
+    await board({ knowledge: true })
+    expect(host.querySelector('.board-columns')).toBeNull()
+    await advance(32_000)
+    expectReads(2)
+    await board()
+    expectReads(3)
+  } finally {
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  }
+})
+
 it('shows the desk order and owners and opens the entry form without assignment or status changes', async () => {
   await render(workflow)
   expect(headings()).toEqual(['Shape', 'Make', 'Inspect', 'Decide', 'Complete'])

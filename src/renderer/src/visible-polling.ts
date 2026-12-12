@@ -60,11 +60,13 @@ export function watchVisiblePolling(start: () => () => void, hidden?: () => void
 }
 
 const SUMMARY_READ_MS = 15_000
+const BUILD_WAIT_READ_MS = 10_000
 
 /** Read one visible summary at a time and ignore results from an earlier visit. */
 export function watchVisibleRead<T>(
   read: () => Promise<T | undefined> | undefined,
   update: (value: T | undefined) => void,
+  intervalMs: typeof SUMMARY_READ_MS | typeof BUILD_WAIT_READ_MS = SUMMARY_READ_MS,
 ): () => void {
   let visible = false
   let reading = false
@@ -88,7 +90,9 @@ export function watchVisibleRead<T>(
   return watchVisiblePolling(() => {
     visible = true
     void refresh()
-    const timer = window.setInterval(() => void refresh(), SUMMARY_READ_MS)
+    const timer = intervalMs === BUILD_WAIT_READ_MS
+      ? window.setInterval(() => void refresh(), BUILD_WAIT_READ_MS)
+      : window.setInterval(() => void refresh(), SUMMARY_READ_MS)
     return () => {
       visible = false
       generation += 1
