@@ -2906,6 +2906,7 @@ export interface PerkosApi {
     decideLinkedDeskOffer(projectId: string, taskId: string, offerId: string, decision: import('./desk-handoff').LinkedDeskOfferDecision):
       Promise<import('./desk-handoff').LinkedDeskOfferDecisionReceipt>
     linkedDeskOfferCheck(projectId: string, taskId: string, offerId: string): Promise<import('./review-criterion-evidence').ReviewCheckReceipt>
+    linkedDeskOfferFile(projectId: string, taskId: string, offerId: string): Promise<string>
     prepareLinkedDeskFollowUp(projectId: string, taskId: string, offerId: string): Promise<import('./desk-handoff').LinkedDeskOfferDecisionReceipt>
     getLinkedDeskOfferResult(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,
       key: string, offerId: string): Promise<import('./desk-handoff').LinkedDeskOfferResult>

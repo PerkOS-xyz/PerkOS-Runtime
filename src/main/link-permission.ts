@@ -99,7 +99,7 @@ export function includesId(scope: LinkPermission['agents'], id: unknown): boolea
   return scope === 'all' || (typeof id === 'string' && scope.includes(id))
 }
 
-export function taskInPermission(permission: LinkPermission, task: Task): boolean {
+export function taskInPermission(permission: Pick<LinkPermission, 'agents' | 'projects'>, task: Task): boolean {
   return includesId(permission.projects, task.projectId)
     && (task.agentId === undefined || includesId(permission.agents, task.agentId))
 }

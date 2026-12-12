@@ -12,6 +12,7 @@ import { supportsReview } from '../../../shared/review'
 import { runtimeAccess } from '../../../shared/setup'
 import { hasUnseen } from '../../../shared/unseen'
 import { readReviewCheckRef, reviewCheckLink, type ReviewCheckRef } from '../../../shared/review-criterion-evidence'
+import { savedReviewFile } from '../../../shared/folder-delivery'
 import { field } from '../../core/json'
 import { readJson, writeJson } from '../../core/store'
 import { savedReviewCheck } from '../../core/review-criterion-evidence'
@@ -88,16 +89,17 @@ export class DeskHandoffs {
   }
 
   async previewLinkedRecipient(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string): Promise<LinkedDeskHandoffPreview> {
-    const { destination, key, claim, supportsOutputFile, supportsReviewCheck } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
+    const { destination, key, claim, supportsOutputFile, supportsReviewCheck, supportsReviewFile } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
     return { destination, runId, key, offerId: linkedOfferId(projectId, this.ctx.nodes.self().id, nodeId, claim),
       ...(supportsOutputFile ? { supportsOutputFile: true as const } : {}),
-      ...(supportsReviewCheck ? { supportsReviewCheck: true as const } : {}) }
+      ...(supportsReviewCheck ? { supportsReviewCheck: true as const } : {}),
+      ...(supportsReviewFile ? { supportsReviewFile: true as const } : {}) }
   }
 
   async sendLinkedOffer(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,
     previewKey: string, input: unknown): Promise<LinkedDeskOfferReceipt> {
     const draft = readLinkedOfferDraft(input)
-    const { key, claim, proof, supportsOutputFile, supportsReviewCheck } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
+    const { key, claim, proof, supportsOutputFile, supportsReviewCheck, supportsReviewFile } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
     if (key !== previewKey) throw new Error('Verify this Desk seat again before sending a held proposal.')
     if (proof === undefined) throw new Error('The linked computer needs a Runtime version that can hold Desk proposals.')
     if (draft.outputFile !== undefined && !supportsOutputFile) {
@@ -109,6 +111,12 @@ export class DeskHandoffs {
       const task = this.ctx.projects.task(taskId, projectId)
       if (task === undefined || reviewCheckLink(task, draft.reviewCheck)?.link.checkComputer !== owner) {
         throw new Error('Choose a saved Review check retained on this computer.')
+      }
+    }
+    if (draft.reviewFile !== undefined) {
+      if (!supportsReviewFile) throw new Error('The linked computer needs a Runtime version that supports saved delivery files in Desk handoffs.')
+      if (!savedReviewFile(this.ctx.projects.task(taskId, projectId), draft.reviewFile, owner)) {
+        throw new Error('Choose a saved delivery file retained on this computer.')
       }
     }
     const id = linkedOfferId(projectId, owner, nodeId, claim)
@@ -217,7 +225,8 @@ export class DeskHandoffs {
       throw new Error('The linked recipient or current handoff changed during verification.')
     }
     return { destination, key, claim: current, proof: field(verified, 'proof'), decisionResults: field(verified, 'decisionResults') === true,
-      supportsOutputFile: field(verified, 'supportsOutputFile') === true, supportsReviewCheck: field(verified, 'supportsReviewCheck') === true }
+      supportsOutputFile: field(verified, 'supportsOutputFile') === true, supportsReviewCheck: field(verified, 'supportsReviewCheck') === true,
+      supportsReviewFile: field(verified, 'supportsReviewFile') === true }
   }
 
   offer(projectId: string, taskId: string, value: unknown): DeskHandoff {

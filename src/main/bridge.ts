@@ -10,12 +10,14 @@ import type { Context } from '@deepseek-ai/cordis'
 import { app, type BrowserWindow, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
 import { agentClients, agentInvitationPrompt, type AgentClient, type AgentPermission } from '../shared/agent-setup'
 import type { CoreEvent } from '../shared/contract'
+import { FOLDER_DELIVERY_FILE } from '../shared/folder-delivery'
 import { REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF } from '../shared/review-criterion-evidence'
 import { createApi, NOT_FROM_A_DEVICE, REGISTERED_WINDOW_START, type Handler } from './api'
 import { nativeWindowVisible, type AppWindows } from './app-windows'
 import { provisionCloudReservationKey } from './core/kernel-cloud-profile'
 import { PRIVATE_EXIT_WARNING } from './core/knowledge-keys'
 import { countWindowEvent, timed } from './core/perf'
+import { field } from './core/json'
 import { forwardEvents } from './events'
 import { showNotice } from './notify'
 import type { RemoteAccess } from './remote'
@@ -328,7 +330,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const protectedWindowCalls = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
     'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit',
     'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant', 'tasks.returnedLendingChoices',
-    'tasks.deskHandoffs', 'tasks.offerDeskHandoff', 'tasks.decideDeskHandoff', 'tasks.createDeskHandoffFollowUp', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck',
+    'tasks.deskHandoffs', 'tasks.offerDeskHandoff', 'tasks.decideDeskHandoff', 'tasks.createDeskHandoffFollowUp', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck', 'tasks.linkedDeskOfferFile',
     'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile', 'tasks.knowledgeEvidence', 'chats.knowledgeEvidence', 'desks.activationSummary', 'desks.updateFromFile',
     'projects.previewDeskExport', 'projects.saveDeskExport',
     'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard',
@@ -340,8 +342,10 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       const ownsSender = () => windows === undefined
         ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
         : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)
-      const forwardsReviewDiff = name === 'nodes.call' && args[1] === REVIEW_CRITERION_DIFF
-      if (forwardsReviewDiff || name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || protectedWindowCalls.has(name) || (name === 'nodes.call' && (args[1] === REVIEW_CRITERION_CAPTURE || args[1] === REVIEW_CRITERION_CHECK))) {
+      const forwardsReview = name === 'nodes.call' && (args[1] === REVIEW_CRITERION_DIFF
+        || args[1] === REVIEW_CRITERION_CAPTURE || args[1] === REVIEW_CRITERION_CHECK
+        || (args[1] === FOLDER_DELIVERY_FILE && Array.isArray(args[2]) && field(args[2][2], 'deskHandoff') !== undefined))
+      if (forwardsReview || name === 'chats.preview' || name === 'chats.inspectImage' || name === 'windows.open' || name === 'logs.export' || name === 'projects.exportDesk' || name === 'desks.importFile' || name === 'diagnostics.report' || name === 'nodes.updateNow' || name === 'nodes.approveUpdateRelease' || name.startsWith('mcp.') || name.startsWith('inference.') || name.startsWith('support.') || protectedWindowCalls.has(name)) {
         if (!ownsSender()) throw new Error(NOT_FROM_A_DEVICE)
       }
       const values = name === 'tasks.start' ? [args[0], ownsSender() ? REGISTERED_WINDOW_START : undefined] : args
