@@ -1,4 +1,4 @@
-import { taskNoteRevision } from '../../../shared/task-note'
+import { taskNoteRevision, type PendingTaskNote } from '../../../shared/task-note'
 import { useMemo } from 'react'
 import { ReviewMedia } from './ReviewMedia'
 import { KernelCloudTaskAction } from './KernelCloudTaskAction'
@@ -603,29 +603,50 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
       await window.perkos.tasks.start(task.id)
     })
   }
-  const pendingAgentNote = useRef<{ taskId: string; revision: string; requestId: string }>(undefined)
-  const sendAgentNote = (restart = false): void => {
-    if (task === undefined) return
+  const agentNoteTask = task?.id
+  const readAgentNote = onDevice ? undefined : window.perkos?.tasks?.pendingNoteExact
+  const [agentNoteSlot, setAgentNoteSlot] = useState<{ taskId: string; draft?: PendingTaskNote; error?: string }>()
+  const [agentNoteBusy, setAgentNoteBusy] = useState<string>()
+  const loadedNote = agentNoteSlot?.taskId === agentNoteTask ? agentNoteSlot : undefined
+  const pendingAgentNote = loadedNote?.draft
+  const loadingNote = readAgentNote !== undefined && loadedNote === undefined
+  const sendingNote = agentNoteBusy !== undefined && agentNoteBusy === agentNoteTask
+  useEffect(() => {
+    if (readAgentNote === undefined || agentNoteTask === undefined) return
+    let open = true
+    void readAgentNote(agentNoteTask).then(draft => {
+      if (open) setAgentNoteSlot({ taskId: agentNoteTask, draft: draft ?? undefined })
+    }, (failure: unknown) => {
+      if (open) setAgentNoteSlot({ taskId: agentNoteTask, error: reason(failure) })
+    })
+    return () => { open = false }
+  }, [agentNoteTask, readAgentNote])
+  const changeAgentNote = async (action: () => Promise<unknown>): Promise<void> => {
+    if (agentNoteTask === undefined || sendingNote) return
     setError(undefined)
-    const pending = pendingAgentNote.current
-    const retry = pending?.taskId === task.id ? pending : undefined
-    const linked = !restart && !onDevice && (retry !== undefined || away === 'working')
-    const revision = linked ? retry?.revision ?? taskNoteRevision(task) : undefined
-    if (linked && revision === undefined) {
+    setAgentNoteBusy(agentNoteTask)
+    try {
+      await action()
+      setAgentNoteSlot(previous => previous?.taskId === agentNoteTask ? { taskId: agentNoteTask } : previous)
+      setAgentNote('')
+    } catch (failure) { setError(reason(failure)) }
+    finally { setAgentNoteBusy(previous => previous === agentNoteTask ? undefined : previous) }
+  }
+  const sendAgentNote = (restart = false): void => {
+    if (task === undefined || sendingNote || loadingNote || loadedNote?.error !== undefined) return
+    if (pendingAgentNote !== undefined && restart) return
+    if (restart || onDevice || (pendingAgentNote === undefined && away !== 'working')) {
+      void changeAgentNote(() => window.perkos.tasks.note(task.id, agentNote, restart))
+      return
+    }
+    const revision = pendingAgentNote?.revision ?? taskNoteRevision(task)
+    if (revision === undefined) {
       setError('Open the active run before sending a note.')
       return
     }
-    const exact = revision === undefined ? undefined : retry ?? { taskId: task.id, revision, requestId: crypto.randomUUID() }
-    if (exact !== undefined) pendingAgentNote.current = exact
-    const sent = exact === undefined ? window.perkos.tasks.note(task.id, agentNote, restart)
-      : window.perkos.tasks.noteExact(task.id, agentNote, exact.revision, exact.requestId)
-    void sent.then(() => {
-      if (exact !== undefined && pendingAgentNote.current !== exact) return
-      pendingAgentNote.current = undefined
-      setAgentNote('')
-    }, (failure: unknown) => {
-      if (exact === undefined || pendingAgentNote.current === exact) setError(reason(failure))
-    })
+    const draft = pendingAgentNote ?? { note: agentNote.trim(), revision, requestId: crypto.randomUUID() }
+    setAgentNoteSlot({ taskId: task.id, draft })
+    void changeAgentNote(() => window.perkos.tasks.sendNoteExactDraft(task.id, draft.note, draft.revision, draft.requestId))
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
   const checkRevision = inReview && task?.proof?.some(line => line.command !== undefined) ? reviewChecksRevision(task) : undefined
@@ -847,14 +868,26 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   </div>
                 </div>
               )}
-              {task !== undefined && (run !== undefined || away !== undefined || task.status === 'In progress' || task.status === 'Review' || pendingAgentNote.current?.taskId === task.id) && (
+              {task !== undefined && (run !== undefined || away !== undefined || task.status === 'In progress' || task.status === 'Review' || pendingAgentNote !== undefined) && (
                 <section className="field task-agent-note">
                   <label htmlFor="task-agent-note">Note to the agent</label>
-                  <textarea id="task-agent-note" rows={3} value={agentNote} onChange={event => { pendingAgentNote.current = undefined; setAgentNote(event.target.value) }} maxLength={4000} />
-                  <div className="task-agent-note-actions">
-                    <button type="button" className="ghost" disabled={agentNote.trim() === ''} onClick={() => sendAgentNote()}>Send note</button>
-                    <button type="button" className="ghost" disabled={agentNote.trim() === ''} onClick={() => sendAgentNote(true)}>Stop and restart with this note</button>
-                  </div>
+                  <textarea id="task-agent-note" rows={3} value={pendingAgentNote?.note ?? agentNote}
+                    onChange={event => setAgentNote(event.target.value)} maxLength={4000} readOnly={pendingAgentNote !== undefined || sendingNote} />
+                  {loadedNote?.error !== undefined && <p className="error-line" role="status">{loadedNote.error}</p>}
+                  {pendingAgentNote !== undefined
+                    ? <>
+                      <p className="field-hint">This note may already be recorded on the other computer. Discarding clears the saved draft here.</p>
+                      <div className="task-agent-note-actions">
+                        <button type="button" className="ghost" disabled={sendingNote} onClick={() => sendAgentNote()}>Retry note</button>
+                        <button type="button" className="ghost" disabled={sendingNote} onClick={() => {
+                          void changeAgentNote(() => window.perkos.tasks.discardNoteExact(task.id, pendingAgentNote.requestId))
+                        }}>Discard saved note</button>
+                      </div>
+                    </>
+                    : <div className="task-agent-note-actions">
+                      <button type="button" className="ghost" disabled={agentNote.trim() === '' || loadingNote || sendingNote || loadedNote?.error !== undefined} onClick={() => sendAgentNote()}>Send note</button>
+                      <button type="button" className="ghost" disabled={agentNote.trim() === '' || loadingNote || sendingNote || loadedNote?.error !== undefined} onClick={() => sendAgentNote(true)}>Stop and restart with this note</button>
+                    </div>}
                 </section>
               )}
               {task?.notes?.filter(item => item.kind !== 'send-back').map(item => <div className="work-box" key={item.id}>

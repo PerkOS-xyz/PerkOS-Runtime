@@ -1,4 +1,5 @@
-import { EXACT_TASK_NOTE } from '../shared/task-note'
+import { DISCARD_TASK_NOTE, EXACT_TASK_NOTE, PENDING_TASK_NOTE, SEND_TASK_NOTE_DRAFT, taskNoteRevision, type PendingTaskNote, type TaskNoteReceipt } from '../shared/task-note'
+import { discardTaskNote, keepTaskNote, pendingTaskNote, taskNoteSlot } from './core/pending-task-note'
 import { COMMENT_ON_REVIEW, REVIEW_COMMENT_CHARS, REVIEW_COMMENT_LIMIT, reviewCommentRevision, type ReviewComment } from '../shared/review-comments'
 import { criterionEvidenceRevision, folderEvidenceFor, readReviewFeedbackAnchor, reviewFeedbackAnchorMatches, reviewFeedbackText, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../shared/review-feedback'
 import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
@@ -870,6 +871,20 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     if (!desktopPeer || host.peer === undefined) return by
     const grant = linkGrants.get(ctx.root)?.(host.peer)
     return grant !== undefined && linkCall(ctx, grant, method, args).allowed ? { ...by, approvalGranted: true } : by
+  }
+  const noteDraftSlot = (taskId: string): string => {
+    if (!windowCaller) throw new Error(NOT_AT_THE_WINDOW)
+    const task = ctx.projects.task(taskId)
+    const project = task === undefined ? undefined : ctx.projects.project(task.projectId)
+    if (project === undefined || project.orgId !== ctx.orgs.active()) throw new Error('That task no longer exists.')
+    return taskNoteSlot(project.orgId, project.id, taskId)
+  }
+  const noteDraft = (note: unknown, value: unknown, requestId: unknown): PendingTaskNote => {
+    const message = text(note, 'note').trim().slice(0, 4_000)
+    if (message === '') throw new Error('Write a note for the agent.')
+    const revision = text(value, 'run revision')
+    if (revision.length > 4_096 || !isLinkedRequestId(requestId)) throw new Error('Open the active run before sending a note.')
+    return { note: message, revision, requestId }
   }
   const desktopCaller = () => {
     if (host.local) return 'window'
@@ -2327,13 +2342,33 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const from = startsBy()
       return onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), from, restart === true))
     },
+    [PENDING_TASK_NOTE]: id => pendingTaskNote(ctx.secrets, noteDraftSlot(text(id, 'task'))),
+    [DISCARD_TASK_NOTE]: (id, requestId) => {
+      const slot = noteDraftSlot(text(id, 'task'))
+      if (!isLinkedRequestId(requestId)) throw new Error('Open the pending note before discarding it.')
+      return discardTaskNote(ctx.secrets, slot, requestId)
+    },
+    [SEND_TASK_NOTE_DRAFT]: async (id, note, value, request) => {
+      const taskId = text(id, 'task')
+      const slot = noteDraftSlot(taskId)
+      const draft = noteDraft(note, value, request)
+      const ownerNode = await keepTaskNote(ctx.secrets, slot, draft, () => {
+        const task = ctx.projects.task(taskId)
+        return task !== undefined && !ctx.projects.owns(task) && taskNoteRevision(task) === draft.revision ? task.ownerNode : undefined
+      })
+      if (ctx.projects.task(taskId)?.ownerNode !== ownerNode) throw new Error('The computer running this task changed. Discard the saved note before sending another one.')
+      const receipt = await handlers[EXACT_TASK_NOTE]!(taskId, draft.note, draft.revision, draft.requestId) as TaskNoteReceipt
+      if (receipt?.status !== 'recorded' || typeof receipt.noteId !== 'string' || !Number.isFinite(receipt.at)) {
+        throw new Error('The computer running this task did not confirm the note.')
+      }
+      await discardTaskNote(ctx.secrets, slot, draft.requestId)
+      return receipt
+    },
     [EXACT_TASK_NOTE]: (id, note, value, request) => {
       if (!windowCaller && !desktopPeer) throw new Error(NOT_AT_THE_WINDOW)
       const taskId = text(id, 'task')
-      const message = text(note, 'note')
-      const revision = text(value, 'run revision')
-      if (revision.length > 4_096 || !isLinkedRequestId(request)) throw new Error('Open the active run before sending a note.')
-      const args = [message, revision, request]
+      const { note: message, revision, requestId } = noteDraft(note, value, request)
+      const args = [message, revision, requestId]
       const author = desktopCaller()
       return onOwner(taskId, EXACT_TASK_NOTE, args, currentId => {
         const task = ctx.projects.task(currentId)
@@ -2344,7 +2379,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
           return grant !== undefined && linkCall(ctx, grant, EXACT_TASK_NOTE, [currentId, ...args]).allowed
         }
         const noteId = createHash('sha256').update(JSON.stringify([
-          EXACT_TASK_NOTE, ctx.nodes.self().id, author, task.projectId, task.id, revision, request,
+          EXACT_TASK_NOTE, ctx.nodes.self().id, author, task.projectId, task.id, revision, requestId,
         ])).digest('hex')
         return ctx.work.addNote(currentId, message, startsBy(), false, { id: noteId, revision, permitted })
       }).catch((error: unknown) => {
