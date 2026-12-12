@@ -2451,16 +2451,25 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       const revision = text(value, 'review revision')
       const task = ctx.projects.task(taskId)
       const approve = (currentId: string) => {
-        if (folderDeliveryApprovalRevision(ctx.projects.task(currentId)) !== revision) {
-          throw new Error('This delivery changed. Open the current review before approving.')
-        }
-        if (paired && host.scope === 'act' && task && ctx.projects.boardColumns(task.projectId) !== undefined) {
+        const current = ctx.projects.task(currentId)
+        const changed = 'This delivery changed. Open the current review before approving.'
+        if (current === undefined || !visibleToCaller(current.projectId)) throw new Error(changed)
+        const matches = folderDeliveryApprovalRevision(current) === revision
+        const workflow = ctx.projects.boardColumns(current.projectId) !== undefined
+        if (paired && host.scope === 'act' && workflow) {
+          if (!matches) throw new Error(changed)
           return ctx.work.approve(currentId, false, { ...by, approvalGranted: true }, revision)
         }
         requireWindowApproval()
         const from = approvalBy(APPROVE_FOLDER_DELIVERY, [currentId, revision])
         if (desktopPeer && from.approvalGranted !== true) throw new Error('This linked computer is not allowed to approve this task.')
-        return ctx.oplog.approveAtWindow(currentId, () => ctx.work.approve(currentId, false, from, revision))
+        const caller = workflow ? undefined : desktopCaller()
+        if (!matches) {
+          const decided = caller === undefined ? undefined : ctx.projects.recoverFolderApproval(current, caller, revision)
+          if (decided === undefined) throw new Error(changed)
+          return decided
+        }
+        return ctx.oplog.approveAtWindow(currentId, () => ctx.work.approve(currentId, false, from, revision, caller))
       }
       if (task?.worktree !== undefined) throw new Error('Open the current review before approving.')
       if (!(paired && host.scope === 'act' && task && ctx.projects.boardColumns(task.projectId) !== undefined)) requireWindowApproval()

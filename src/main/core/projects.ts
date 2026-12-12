@@ -3199,7 +3199,8 @@ export class Projects extends Service {
    * @param decision - the new column, note, or approval.
    * @returns the updated task.
    */
-  decide(id: string, decision: { status?: TaskStatus; feedback?: null; approval?: boolean; stop?: boolean }, by?: Initiator): Task {
+  decide(id: string, decision: { status?: TaskStatus; feedback?: null; approval?: boolean; stop?: boolean }, by?: Initiator,
+    folderApproval?: { caller: string; revision: string }): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     if (current.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
@@ -3209,7 +3210,8 @@ export class Projects extends Service {
     const reviewAgain = !decision.approval && current.status === 'Review'
       && (decision.status === undefined || decision.status === current.status)
       && current.dispatchState !== 'awaiting_merge'
-    this.ctx.oplog.write(projectScope(current.projectId), TASK, id, {
+    const scope = projectScope(current.projectId)
+    const save = () => this.ctx.oplog.write(scope, TASK, id, {
       reviewAttempt: null, reviewNotice: decision.approval ? PERSON_APPROVED : decision.stop ? PERSON_STOPPED : reviewAgain ? null : 'Person decided.',
       ...(reviewAgain ? { reviewRetry: null } : {}),
       ...(decision.status === undefined || decision.status === current.status ? {} : { status: decision.status, statusAt: Date.now() }),
@@ -3217,11 +3219,44 @@ export class Projects extends Service {
         ? { connectionRetry: null, waitNotice: null, dispatchState: null } : {}),
       ...(decision.feedback === undefined ? {} : { feedback: null }),
     })
+    if (folderApproval === undefined) save()
+    else {
+      this.ctx.oplog.transaction(() => {
+        save()
+        const outcome = this.folderApprovalOutcome(scope, id)
+        if (outcome === undefined) throw new Error('The owner could not record the folder approval.')
+        this.ctx.db.database.prepare(`
+          INSERT INTO folder_delivery_approvals (project_id, task_id, caller, revision_hash, outcome_hash)
+          VALUES (?, ?, ?, ?, ?) ON CONFLICT (project_id, task_id) DO UPDATE SET
+            caller = excluded.caller, revision_hash = excluded.revision_hash, outcome_hash = excluded.outcome_hash
+        `).run(current.projectId, id, folderApproval.caller, createHash('sha256').update(folderApproval.revision).digest('hex'), outcome)
+      })
+      this.recordApproval(current, by)
+    }
     // An empty decision just cancels the review attempt before sendBack records the decision.
     if (decision.status !== undefined || decision.feedback !== undefined || decision.approval || decision.stop) {
       this.transition(current, this.task(id)!, by, undefined, decision.stop ? 'stopped' : decision.approval ? 'approved' : undefined)
     }
     return this.task(id) as Task
+  }
+
+  private folderApprovalOutcome(scope: string, taskId: string): string | undefined {
+    const fields = this.ctx.oplog.get(scope, TASK, taskId)
+    if (fields?.status !== 'Done' || fields.deleted === true || fields.reviewNotice !== PERSON_APPROVED) return
+    const ordered = Object.entries(fields).sort(([left], [right]) => left.localeCompare(right))
+    return createHash('sha256').update(JSON.stringify(ordered)).digest('hex')
+  }
+
+  /** Read the approving caller's receipt only on the owner that committed this exact result. */
+  recoverFolderApproval(task: Task, caller: string, revision: string): Task | undefined {
+    const delivery = task.folderDeliveries?.at(-1)
+    if (task.status !== 'Done' || !this.owns(task) || !this.project(task.projectId)
+      || delivery?.copiedOn === undefined || delivery.runId !== task.attempt?.runId) return
+    const row = this.ctx.db.database.prepare(`
+      SELECT outcome_hash FROM folder_delivery_approvals WHERE project_id = ? AND task_id = ?
+        AND caller = ? AND revision_hash = ?
+    `).get(task.projectId, task.id, caller, createHash('sha256').update(revision).digest('hex'))
+    if (row !== undefined && row.outcome_hash === this.folderApprovalOutcome(projectScope(task.projectId), task.id)) return task
   }
 
   /** Restore the assignment named by a pin in one shared-log write. */

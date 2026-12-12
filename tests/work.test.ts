@@ -10,7 +10,10 @@ import { basename, delimiter, dirname, join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { PullRequests } from '../src/main/core/ship'
+import operationsRoutine from '../docs/desks/operations-routine.json'
 import { createApi } from '../src/main/api'
+import { linkGrants } from '../src/main/link-permission'
+import { readDesk } from '../src/shared/desks'
 import { DEFAULT_CLEANUP_GRACE_HOURS } from '../src/shared/contract'
 import type { ReviewRecord, RouteClass, Task, WorkState } from '../src/shared/contract'
 import type { BoardColumn } from '../src/shared/board-columns'
@@ -5425,6 +5428,83 @@ describe('agents working their tasks', () => {
       expect(existsSync(join(folder, '.git'))).toBe(false)
       expect(find).not.toHaveBeenCalled()
       expect(open).not.toHaveBeenCalled()
+    } finally { await ctx.fiber.dispose() }
+  })
+
+  it('recovers one approved folder delivery after the response is lost and the Desk reopens', async () => {
+    let ctx = await core()
+    const host = { local: true, pickFolder: async () => undefined, openExternal: async () => {} }
+    try {
+      const { scout, task } = setup(ctx, false)
+      const item = task('Record the finding')
+      const folder = mkdirSync(join(dataDir, 'operations'), { recursive: true })!
+      ctx.projects.setFolder(item.projectId, folder)
+      const desk = readDesk(operationsRoutine)
+      ctx.projects.setDesk(item.projectId, { id: desk.id, name: desk.name, version: desk.version, descriptor: desk }, [
+        { seat: 'investigate', role: 'builder', agentId: scout, agentName: 'Scout', nodeId: ctx.nodes.self().id },
+      ])
+      ctx.projects.record(item.id, { files: ['finding.md'] })
+      reply = async function* ({ workspace }) {
+        writeFileSync(join(workspace!.folder, 'finding.md'), 'A finding.\n')
+        yield 'Finding saved.'
+      }
+      ctx.work.start(item.id)
+      await until(() => ctx.projects.task(item.id)?.status === 'Review' && ctx.work.states().length === 0)
+      const revision = folderDeliveryApprovalRevision(ctx.projects.task(item.id))
+      expect(revision).toEqual(expect.any(String))
+      const once = vi.spyOn(ctx.projects, 'recordApproval')
+      const before = createApi(ctx, host)
+      let approved: Task | undefined
+      const accept = before.handlers['tasks.approveFolderDelivery']!
+      try {
+        ctx.db.database.exec(`
+          CREATE TEMP TRIGGER reject_folder_approval BEFORE INSERT ON folder_delivery_approvals
+          BEGIN SELECT RAISE(ABORT, 'Synthetic receipt write failed.'); END
+        `)
+        try {
+          await expect(accept(item.id, revision)).rejects.toThrow('Synthetic receipt write failed.')
+          expect(ctx.projects.task(item.id)?.status).toBe('Review')
+          expect(folderDeliveryApprovalRevision(ctx.projects.task(item.id))).toBe(revision)
+          expect(once).not.toHaveBeenCalled()
+        } finally { ctx.db.database.exec('DROP TRIGGER reject_folder_approval') }
+        await expect((async () => {
+          approved = await accept(item.id, revision) as Task
+          throw new Error('The approval reply was lost.')
+        })()).rejects.toThrow('The approval reply was lost.')
+      } finally { before.dispose() }
+      expect(once).toHaveBeenCalledOnce()
+      expect(approved).toMatchObject({ status: 'Done', result: 'Finding saved.' })
+      expect(existsSync(join(folder, '.git'))).toBe(false)
+
+      await ctx.fiber.dispose()
+      ctx = await core()
+      let mayApprove = true
+      linkGrants.set(ctx.root, peer => peer === 'other-desktop' && mayApprove ? {
+        agents: 'all', projects: 'all', may: ['see state', 'approve and merge'],
+        givenAt: 0, givenBy: ctx.nodes.self().id, completed: 0,
+      } : undefined)
+      const restored = createApi(ctx, host)
+      const other = createApi(ctx, { ...host, local: false, peer: 'other-desktop', asking: { for: { kind: 'person' } } })
+      const approve = restored.handlers['tasks.approveFolderDelivery']!
+      try {
+        const again = vi.spyOn(ctx.projects, 'recordApproval')
+        await expect(approve(item.id, revision)).resolves.toEqual(approved)
+        await expect(other.handlers['tasks.approveFolderDelivery']!(item.id, revision)).rejects.toThrow('This delivery changed')
+        mayApprove = false
+        await expect(other.handlers['tasks.approveFolderDelivery']!(item.id, revision)).rejects.toThrow('not allowed')
+        await expect(approve(item.id, revision + 'different')).rejects.toThrow('This delivery changed')
+        const previous = ctx.projects.task(item.id)!
+        ctx.projects.record(item.id, { folderDeliveries: [] })
+        await expect(approve(item.id, revision)).rejects.toThrow('This delivery changed')
+        const runId = 'next-folder-attempt'
+        const attempt = { ...previous.attempt!, runId, runNumber: 2, attemptId: item.id + ':2' }
+        const delivery = { ...previous.folderDeliveries![0]!, runId, attempt: 2 }
+        const newer = ctx.projects.record(item.id, { status: 'Review', attempt, folderDeliveries: [delivery] })
+        expect(folderDeliveryApprovalRevision(newer)).toEqual(expect.any(String))
+        await expect(approve(item.id, revision)).rejects.toThrow('This delivery changed')
+        expect(again).not.toHaveBeenCalled()
+        expect(ctx.projects.task(item.id)?.status).toBe('Review')
+      } finally { restored.dispose(); other.dispose(); linkGrants.delete(ctx.root) }
     } finally { await ctx.fiber.dispose() }
   })
 
