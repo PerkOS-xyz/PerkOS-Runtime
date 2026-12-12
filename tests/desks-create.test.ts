@@ -32,6 +32,7 @@ import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
 import { Engine } from '../src/main/core/engine'
+import { PerkOSAgentEngine } from '../src/main/engine/agent-engine'
 import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
 import { findCli } from '../src/main/core/cli'
 import { Log } from '../src/main/core/log'
@@ -88,6 +89,13 @@ function catalogueFolder(): string {
   return dir
 }
 
+type HandoffModelRequest = {
+  messages: Array<{ role: string; content: unknown; tool_call_id?: string }>
+  tools?: Array<{ function?: { name?: string } }>
+}
+const HANDOFF_FILE_TOOL = 'read_handoff_file'
+const HANDOFF_FILE_CALL = 'read-booking-evidence'
+
 async function loopbackHandoffModel(output?: { path: string; contents: string }) {
   const requests: string[] = []
   const model = 'm'
@@ -100,18 +108,22 @@ async function loopbackHandoffModel(output?: { path: string; contents: string })
     let body = ''
     request.on('data', chunk => { body += chunk })
     request.once('end', () => {
-      const parsed = JSON.parse(body) as { messages: unknown[] }
-      requests.push(JSON.stringify(parsed.messages))
+      const parsed = JSON.parse(body) as HandoffModelRequest
+      requests.push(body)
       const payload = (delta: object, finishReason: 'stop' | 'tool_calls' | null) => `data: ${JSON.stringify({
         id: 'synthetic-follow-up', object: 'chat.completion.chunk', created: 1, model,
         choices: [{ index: 0, delta, finish_reason: finishReason }],
       })}\n\n`
-      const write = output !== undefined && requests.length === 1
-      const delta = write ? { role: 'assistant', tool_calls: [{ index: 0, id: 'write-booking-report', type: 'function',
-        function: { name: 'write', arguments: JSON.stringify({ file_path: output.path, content: output.contents }) } }] }
-        : { role: 'assistant', content: 'Checked the booking labels.' }
+      const hasResult = (id: string) => parsed.messages.some(message => message.role === 'tool' && message.tool_call_id === id)
+      const action = parsed.tools?.some(tool => tool.function?.name === HANDOFF_FILE_TOOL) && !hasResult(HANDOFF_FILE_CALL)
+        ? { id: HANDOFF_FILE_CALL, name: HANDOFF_FILE_TOOL, arguments: '{}' }
+        : output !== undefined && !hasResult('write-booking-report')
+          ? { id: 'write-booking-report', name: 'write', arguments: JSON.stringify({ file_path: output.path, content: output.contents }) }
+          : undefined
+      const delta = action === undefined ? { role: 'assistant', content: 'Checked the booking labels.' }
+        : { role: 'assistant', tool_calls: [{ index: 0, id: action.id, type: 'function', function: { name: action.name, arguments: action.arguments } }] }
       response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(
-        payload(delta, null) + payload({}, write ? 'tool_calls' : 'stop') + 'data: [DONE]\n\n',
+        payload(delta, null) + payload({}, action === undefined ? 'stop' : 'tool_calls') + 'data: [DONE]\n\n',
       )
     })
   })
@@ -641,7 +653,7 @@ describe('the desks this computer has', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it.each(['revoked', 'expired', 'stale', 'accepted', 'declined', 'foreign-folder', 'prepared', 'review-check', 'accepted-check', 'prepared-check', 'declined-check', 'accepted-file', 'prepared-file'] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
+  it.each(['revoked', 'expired', 'stale', 'accepted', 'declined', 'foreign-folder', 'prepared', 'review-check', 'accepted-check', 'prepared-check', 'declined-check', 'accepted-file', 'prepared-file', 'prepared-file-revoked', 'prepared-file-dispatch-revoked'] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
     const ownerDir = catalogueFolder()
     const owner = await core(ownerDir)
     const otherDir = catalogueFolder()
@@ -663,7 +675,9 @@ describe('the desks this computer has', () => {
     let model: Awaited<ReturnType<typeof loopbackHandoffModel>> | undefined
     const expectedFile = 'booking-report.md'
     const output = { path: expectedFile, contents: 'The follow-up checked the booking labels.' }
-    const alternate = outcome === 'prepared-file'
+    const revokeFile = outcome === 'prepared-file-revoked'
+    const revokeDispatch = outcome === 'prepared-file-dispatch-revoked'
+    const alternate = outcome === 'prepared-file' || revokeFile || revokeDispatch
     const withFile = alternate || outcome === 'accepted-file'
     const registerModel = () => {
       if (model) {
@@ -975,22 +989,140 @@ describe('the desks this computer has', () => {
           await other.plugin(Engine, { dataDir: otherDir })
           await other.plugin(Work, { dataDir: otherDir, builderSpacingMs: 0 })
           vi.spyOn(other.work, 'checkAgentAccess').mockImplementation(() => {})
-          const receiverCalls = vi.spyOn(other.nodes, 'call')
+          const activity: string[] = []
+          const runTurn = other.engine.turn.bind(other.engine)
+          vi.spyOn(other.engine, 'turn').mockImplementation(turn => runTurn({ ...turn, onTool: tool => {
+            activity.push(JSON.stringify(tool))
+            turn.onTool(tool)
+          } }))
+          const receiptCall = other.nodes.call.bind(other.nodes)
+          const fileReadsAt: number[] = []
+          const inTransit = vi.fn()
+          let releaseFile: (() => void) | undefined
+          const waitForRelease = new Promise<void>(resolve => { releaseFile = resolve })
+          const receiverCalls = vi.spyOn(other.nodes, 'call').mockImplementation(async (...input) => {
+            if (input[1] !== FOLDER_DELIVERY_FILE) return receiptCall(...input)
+            fileReadsAt.push(requests.length)
+            const result = await receiptCall(...input)
+            if (revokeFile) {
+              inTransit(result)
+              await waitForRelease
+            }
+            return result
+          })
+          const followUpId = interrupted!.id
+          const start = async (agentId: string) => {
+            const priorRun = other.projects.task(followUpId, destination.id)?.attempt?.runId
+            await receiverWindow.handlers['tasks.start']!(followUpId, REGISTERED_WINDOW_START)
+            await vi.waitFor(() => {
+              const current = other.projects.task(followUpId, destination.id)
+              expect(current).toMatchObject({ status: 'Review', attempt: { agentId }, folderDeliveries: expect.arrayContaining([
+                expect.objectContaining({ files: [expect.objectContaining({ path: expectedFile, stored: true })] }),
+              ]) })
+              expect(current?.attempt?.runId).not.toBe(priorRun)
+              expect(other.work.states()).not.toContainEqual(expect.objectContaining({ taskId: followUpId }))
+            }, { timeout: 10_000 })
+          }
+          const requestAt = (index: number) => JSON.parse(requests[index]!) as HandoffModelRequest
+          const hasFileTool = (index: number) => requestAt(index).tools?.some(tool => tool.function?.name === HANDOFF_FILE_TOOL) === true
+          const revokeSharing = async () => {
+            custodian!.setLinkPermission(reader.id, { ...granted, agents: [agent.id] })
+            await vi.waitFor(() => expect(other.nodes.sharingFrom(owner.nodes.self().id)?.agents).toEqual([agent.id]))
+          }
           expect(requests).toEqual([])
-          await receiverWindow.handlers['tasks.start']!(interrupted!.id, REGISTERED_WINDOW_START)
-          await vi.waitFor(() => expect(other.projects.task(interrupted!.id, destination.id)).toMatchObject({
-            status: 'Review', attempt: { agentId: agent.id }, folderDeliveries: [{
-              files: [expect.objectContaining({ path: expectedFile, stored: true })],
-            }],
-          }), { timeout: 10_000 })
-          expect(readFileSync(join(destinationFolder, expectedFile), 'utf8')).toBe(output.contents)
-          expect(existsSync(join(destinationFolder, filePath))).toBe(false)
-          expect(requests[0]).toMatch(/Historical Review check: failed · [0-9T:.Z-]+ · 36 ms\./)
+          if (revokeDispatch) {
+            const startKernel = vi.spyOn(PerkOSAgentEngine, 'start')
+            let kernel: PerkOSAgentEngine
+            try {
+              await other.engine.sandbox()
+              kernel = await startKernel.mock.results[0]!.value
+            } finally { startKernel.mockRestore() }
+            let releaseDispatch: (() => void) | undefined
+            const pauseDispatch = new Promise<void>(resolve => { releaseDispatch = resolve })
+            const atDispatch = vi.fn()
+            const stopIntercepting = kernel.ctx.on('llm/stream', async function* (options, next) {
+              const evidence = options.messages.find(message => message.role === 'tool' && JSON.stringify(message.content).includes(originalContents))
+              if (evidence !== undefined) {
+                atDispatch(evidence)
+                await pauseDispatch
+              }
+              yield* next()
+            }, { prepend: true })
+            try {
+              await receiverWindow.handlers['tasks.start']!(followUpId, REGISTERED_WINDOW_START)
+              await vi.waitFor(() => expect(atDispatch).toHaveBeenCalledOnce(), { timeout: 5_000 })
+              expect(requests).toHaveLength(1)
+              expect(other.work.states()).toContainEqual(expect.objectContaining({ taskId: followUpId }))
+              await revokeSharing()
+              releaseDispatch?.()
+              await vi.waitFor(() => expect(other.work.states()).not.toContainEqual(expect.objectContaining({ taskId: followUpId })), { timeout: 5_000 })
+              expect(requests).toHaveLength(1)
+              expect(other.projects.task(followUpId, destination.id)).toMatchObject({ status: 'Backlog', attempt: { agentId: agent.id } })
+            } finally {
+              releaseDispatch?.()
+              stopIntercepting()
+            }
+          } else {
+            const started = start(agent.id)
+            if (revokeFile) {
+              try {
+                await vi.waitFor(() => expect(inTransit).toHaveBeenCalledWith(encoded), { timeout: 5_000 })
+                await revokeSharing()
+              } finally { releaseFile?.() }
+            }
+            await started
+          }
+          expect(fileReadsAt).toEqual([1])
+          expect(hasFileTool(0)).toBe(true)
+          const first = requests[0]!
+          expect(first).not.toContain(originalContents)
+          expect(first).not.toContain(encoded)
+          expect(first).toMatch(/Historical Review check: failed · [0-9T:.Z-]+ · 36 ms\./)
           expect(receiverCalls).toHaveBeenCalledWith(owner.nodes.self().id, REVIEW_CRITERION_CHECK,
             [task.id, project.id, expect.objectContaining({ ref: reviewCheck })], AT_THE_WINDOW)
-          expect(receiverCalls.mock.calls.some(([, method]) => method === FOLDER_DELIVERY_FILE)).toBe(false)
-          expect(requests.join('\n')).not.toContain(originalContents)
-          expect(requests.join('\n')).not.toContain(encoded)
+          expect(receiverCalls).toHaveBeenCalledWith(owner.nodes.self().id, FOLDER_DELIVERY_FILE,
+            [task.id, reviewFile.runId, expect.objectContaining({ ref: reviewFile })], AT_THE_WINDOW)
+          if (!revokeDispatch) {
+            const fileResult = requestAt(1).messages.find(message => message.role === 'tool' && message.tool_call_id === HANDOFF_FILE_CALL)
+            expect(fileResult).toBeDefined()
+            expect(JSON.stringify(fileResult?.content)).toContain(revokeFile ? 'This saved delivery file is unavailable.' : originalContents)
+          }
+          expect(requests.join('\n')).not.toContain(replacementContents)
+          if (revokeFile || revokeDispatch) {
+            expect(requests.join('\n')).not.toContain(originalContents)
+            expect(requests.join('\n')).not.toContain(encoded)
+          } else {
+            const nextRequest = requests.length
+            other.projects.reassign(followUpId, { ownerNode: target.id, ownerName: target.name,
+              agentId: lookalike.id, agentName: lookalike.name, pin: null })
+            await start(lookalike.id)
+            expect(hasFileTool(nextRequest)).toBe(false)
+            const reassignedRequests = requests.slice(nextRequest).join('\n')
+            expect(reassignedRequests).not.toContain(originalContents)
+            expect(reassignedRequests).not.toContain(encoded)
+            expect(fileReadsAt).toEqual([1])
+          }
+          const sessionRecords = readdirSync(join(otherDir, 'engine', 'sessions'), { recursive: true, withFileTypes: true })
+            .filter(entry => entry.isFile()).map(entry => readFileSync(join(entry.parentPath, entry.name), 'utf8')).join('\n')
+          const spillDir = join(otherDir, 'engine', 'spill')
+          const spillRecords = existsSync(spillDir) ? readdirSync(spillDir, { recursive: true, withFileTypes: true })
+            .filter(entry => entry.isFile()).map(entry => readFileSync(join(entry.parentPath, entry.name), 'utf8')).join('\n') : ''
+          const status = revokeFile ? 'This saved delivery file is unavailable.' : 'Saved delivery file read.'
+          expect(sessionRecords).toContain(offer.brief)
+          expect(sessionRecords).toContain(status)
+          expect(activity.join('\n')).toContain(status)
+          for (const surface of [sessionRecords, spillRecords, activity.join('\n'), JSON.stringify(other.projects.board(destination.id))]) {
+            expect(surface).not.toContain(originalContents)
+            expect(surface).not.toContain(encoded)
+          }
+          if (revokeDispatch) {
+            expect(other.projects.task(followUpId, destination.id)?.result).toBeUndefined()
+            expect(readdirSync(destinationFolder)).toEqual([])
+          } else {
+            expect(other.projects.task(followUpId, destination.id)?.result).toBe('Checked the booking labels.')
+            expect(readFileSync(join(destinationFolder, expectedFile), 'utf8')).toBe(output.contents)
+            expect(readdirSync(destinationFolder)).toEqual([expectedFile])
+          }
           expect(readFileSync(join(folder!, filePath), 'utf8')).toBe(replacementContents)
           expect(readFileSync(outside, 'utf8')).toBe('Owner folder must stay untouched.')
           expect(readFileSync(sourceOutput, 'utf8')).toBe('Owner folder must stay untouched.')

@@ -3,7 +3,9 @@ import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
 import { backtickedScopeFiles, explicitMissingFileReply, MOST_SCOPE_FILES, readMissingFilePaths, requestedTestImports, scopeExpansion, scopePathList, scopeWithAdditions, taskScope } from './task-scope'
 import { searchBuilderScope } from './scope-search'
-import { captureDeliveryFiles, pruneDeliveryCopies, readText } from './task-files'
+import { captureDeliveryFiles, pruneDeliveryCopies, readText, verifiedDeliveryCopy } from './task-files'
+import { linkedHandoffFileTool, type HandoffFileAccess } from '../engine/linked-handoff-file-tool'
+import { FOLDER_DELIVERY_FILE } from '../../shared/folder-delivery'
 import { folderDeliveryApprovalRevision } from '../../shared/review'
 import { borrowedWorktreeTask } from './git'
 import { FOLDER_DELIVERY_HISTORY } from '../../shared/folder-delivery'
@@ -303,6 +305,7 @@ type RunWorkspace = ReturnType<typeof buildWorkspace> & {
   browserEvidence?: BrowserEvidence
   media?: ReturnType<typeof projectMedia>
   linkedDeskReview?: (signal: AbortSignal) => Promise<string | undefined>
+  linkedDeskFile?: HandoffFileAccess
 }
 type ProtectedKnowledge = { projectId: string; sanitizer: KnowledgeSanitizer }
 type BuildTimeout = 'build-silent' | 'build-deadline'
@@ -9000,7 +9003,7 @@ export class Work extends Service {
     })
   }
 
-  private linkedDeskReviewForRun(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, task: Task) {
+  private linkedDeskEvidenceForRun(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, task: Task) {
     if (run.by?.linkedDeskReview !== true) return undefined
     const current = () => {
       const card = this.ctx.projects.task(task.id, task.projectId)
@@ -9011,21 +9014,35 @@ export class Work extends Service {
         || card.prompt !== task.prompt || card.acceptance !== task.acceptance || !isDeepStrictEqual(card.files, task.files)
         || !assigned || assigned.profileVersion !== agent.profileVersion || assigned.runtime !== agent.runtime
         || assigned.model !== agent.model || assigned.effort !== agent.effort) return undefined
-      return this.ctx.get('desks')?.handoffs?.reviewCheckForFollowUp(card)
+      return this.ctx.get('desks')?.handoffs?.reviewEvidenceForFollowUp(card)
     }
-    const accepted = current()
-    if (accepted === undefined) return undefined
-    return async (signal: AbortSignal) => {
-      if (signal.aborted || !isDeepStrictEqual(current(), accepted)) return undefined
-      const { computer, sourceTaskId, sourceProjectId, request } = accepted
+    const evidence = current()
+    if (evidence === undefined) return undefined
+    const { check, file } = evidence
+    const linkedDeskReview = check && (async (signal: AbortSignal) => {
+      if (signal.aborted || !isDeepStrictEqual(current()?.check, check)) return undefined
+      const { computer, sourceTaskId, sourceProjectId, request } = check
       const reply = await untilStopped(this.ctx.nodes.call(computer, REVIEW_CRITERION_CHECK,
         [sourceTaskId, sourceProjectId, request], AT_THE_WINDOW), AbortSignal.any([signal, AbortSignal.timeout(3_000)]))
         .catch(() => undefined)
       const receipt = readReviewCheckReceipt(reply)
-      if (receipt === undefined || signal.aborted || !isDeepStrictEqual(current(), accepted)) return undefined
+      if (receipt === undefined || signal.aborted || !isDeepStrictEqual(current()?.check, check)) return undefined
       const duration = receipt.durationMs === undefined ? '' : ` · ${receipt.durationMs} ms`
       return `Historical Review check: ${receipt.status} · ${new Date(receipt.finishedAt).toISOString()}${duration}.`
+    })
+    const hasAccess = () => !run.controller.signal.aborted && isDeepStrictEqual(current()?.file, file)
+    const linkedDeskFile = file && {
+      hasAccess,
+      tool: linkedHandoffFileTool(async signal => {
+        if (signal.aborted || !hasAccess()) return undefined
+        const { computer, sourceTaskId, request } = file
+        const reply = await untilStopped(this.ctx.nodes.call(computer, FOLDER_DELIVERY_FILE,
+          [sourceTaskId, request.ref.runId, request], AT_THE_WINDOW), signal)
+        if (signal.aborted || !hasAccess()) return undefined
+        return Buffer.from(verifiedDeliveryCopy(reply, request.ref), 'base64')
+      }, run.controller.signal),
     }
+    return { linkedDeskReview, linkedDeskFile }
   }
 
   private async work(run: Run, attempt: NonNullable<Task['attempt']>, agent: Bot, picked: PickedRuntime, { path, worktree, mainCommit, commitSecretLocations }: BuildFolder, journalRun: RunJournal, onIdentity: (identity: RuntimeIdentity) => void, onFailure: () => void, linked?: LinkedInferenceRun): Promise<void> {
@@ -9120,9 +9137,9 @@ export class Work extends Service {
       const canRead = privacyKey === undefined ? undefined : omissions.track(policy)
       const sessionScope = linked === undefined ? (privacyKey === undefined ? undefined : `${project.orgId}-${privacyKey}`) : `linked-${attempt.runId}`
       if (linked === undefined && !('error' in picked) && picked.runtime.id === agent.runtime && this.ctx.get('engine')?.serves(picked.runtime)) {
-        workspace.linkedDeskReview = this.linkedDeskReviewForRun(run, attempt, agent, promptTask)
+        Object.assign(workspace, this.linkedDeskEvidenceForRun(run, attempt, agent, promptTask))
       }
-      const deskScope = workspace.linkedDeskReview === undefined ? sessionScope
+      const deskScope = workspace.linkedDeskReview === undefined && workspace.linkedDeskFile === undefined ? sessionScope
         : `${sessionScope ?? 'local'}-desk-${attempt.runId}-${agent.id}-${randomUUID()}`
       run.chatId = workspace.chatId = buildChatId(taskId, projectOnlyKnowledge, deskScope)
       const sources: NonNullable<RunWorkspace['knowledgeSources']>['sections'] = { Knowledge: [], 'Project rules': [] }
@@ -10009,6 +10026,7 @@ export class Work extends Service {
       }
       const result = await engine.turn({
         privateInput,
+        handoffFile: workspace.linkedDeskFile,
         chatId: workspace.chatId ?? buildChatId(workspace.taskId, workspace.knowledgeProject !== undefined),
         folder: workspace.folder,
         runtime: picked.runtime,

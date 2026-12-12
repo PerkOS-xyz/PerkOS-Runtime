@@ -20,7 +20,7 @@ import { requireDeskHandoffQuota } from './handoff-quota'
 import { handoffOutputFiles, readHandoffOutputFile } from './handoff-output'
 import { includesId } from '../../link-permission'
 import { linkedHandoffClaim, linkedHandoffDestinations, linkedHandoffKey } from './linked-handoff'
-import { linkedFollowUpCheck, linkedOfferId, linkedOffersView, readLinkedOfferDraft, readLinkedOfferResult } from './linked-offer'
+import { linkedFollowUpEvidence, linkedOfferId, linkedOffersView, readLinkedOfferDraft, readLinkedOfferResult } from './linked-offer'
 
 const LIFETIME = 30 * 60_000
 const MAX_HANDOFFS = 24
@@ -84,8 +84,8 @@ export class DeskHandoffs {
       ...(sent.length ? { sentLinkedDecisions: sent } : {}), senders, recipients, handoffs }
   }
 
-  reviewCheckForFollowUp(task: Task) {
-    return linkedFollowUpCheck(this.ctx, task)
+  reviewEvidenceForFollowUp(task: Task) {
+    return linkedFollowUpEvidence(this.ctx, task)
   }
 
   async previewLinkedRecipient(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string): Promise<LinkedDeskHandoffPreview> {
