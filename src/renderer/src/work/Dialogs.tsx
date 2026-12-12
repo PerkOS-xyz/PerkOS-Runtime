@@ -789,7 +789,7 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
               {!canRecoverReview && task !== undefined && offerReviewAgain && (
                 <button type="button" className="ghost"
                   onClick={() => act(onDevice ? window.perkos.tasks.reviewAgain(task.id)
-                    : window.perkos.tasks.reviewAgainExact(task.id, reviewAgainRevision(task)))}
+                    : reviewAgainRevision(task).then(revision => window.perkos.tasks.reviewAgainExact(task.id, revision)))}
                   title="Forget the last review and have it reviewed again, with three fresh rounds">Review again</button>
               )}
               {inReview && !onDevice && note === undefined && <button type="button" className="ghost" disabled={shipping} onClick={() => openReviewNote(task!, undefined, 'comment')}>Add review comment</button>}
