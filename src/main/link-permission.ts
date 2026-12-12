@@ -1,4 +1,4 @@
-import { STOP_EXACT_BUILD } from '../shared/build-stop'
+import { EXACT_BUILD_STOP_RECEIPT, STOP_EXACT_BUILD } from '../shared/build-stop'
 import { EXACT_TASK_NOTE } from '../shared/task-note'
 import { SEND_BACK_REVIEW_ANCHOR } from '../shared/review-feedback'
 import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE } from '../shared/folder-delivery'
@@ -20,7 +20,7 @@ import { COMMENT_ON_REVIEW } from '../shared/review-comments'
 
 const [see, assign, talk, approve, agents, settings] = LINK_ACTIONS
 const groups: ReadonlyArray<readonly [LinkAction, string]> = [
-  [assign, `tasks.create tasks.createOnce tasks.update tasks.remove tasks.start tasks.stop ${STOP_EXACT_BUILD} tasks.resolve tasks.moveWaitingBuild
+  [assign, `tasks.create tasks.createOnce tasks.update tasks.remove tasks.start tasks.stop ${STOP_EXACT_BUILD} ${EXACT_BUILD_STOP_RECEIPT} tasks.resolve tasks.moveWaitingBuild
     coordination.done coordination.act router.handover plans.draft plans.update plans.discard`],
   [talk, `tasks.note ${EXACT_TASK_NOTE} chats.send chats.stop chats.clear projects.chat.send projects.chat.stop projects.chat.clear
     projects.sparky.send projects.sparky.stop projects.sparky.clear home.send nodes.send nodes.cancel`],
@@ -272,7 +272,7 @@ export function linkCall(ctx: Context, permission: LinkPermission, method: strin
   if (method === 'oplog.apply') return allow(ended === undefined && allowsOplogPush(ctx, permission, args[0]))
   if (ended !== undefined || !may(action)) return allow(false)
   // An exact request or receipt lookup also requires access to the underlying state.
-  if ((method === 'tasks.createOnce' || method === STOP_EXACT_BUILD || method === REVIEW_AGAIN_EXACT || method === REVIEW_AGAIN_RECEIPT) && !may(see)) return { action: see, allowed: false }
+  if ((method === 'tasks.createOnce' || method === STOP_EXACT_BUILD || method === EXACT_BUILD_STOP_RECEIPT || method === REVIEW_AGAIN_EXACT || method === REVIEW_AGAIN_RECEIPT) && !may(see)) return { action: see, allowed: false }
   if (localOnly(ctx, callProject(ctx, method, args))) return allow(false)
   if (method.startsWith('chats.') && typeof args[0] === 'string' && localChat(ctx, args[0])) return allow(false)
   if (method === 'chats.answer') {
@@ -493,7 +493,7 @@ function filterLocalResult(ctx: Context, method: string, result: unknown): unkno
 }
 
 const TASK_CALLS = new Set([
-  'tasks.remove', 'tasks.start', 'tasks.stop', STOP_EXACT_BUILD, 'tasks.note', EXACT_TASK_NOTE, 'tasks.moveWaitingBuild', 'tasks.resolve',
+  'tasks.remove', 'tasks.start', 'tasks.stop', STOP_EXACT_BUILD, EXACT_BUILD_STOP_RECEIPT, 'tasks.note', EXACT_TASK_NOTE, 'tasks.moveWaitingBuild', 'tasks.resolve',
   'tasks.reviewAgain', REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT, 'tasks.sendBack', SEND_BACK_REVIEW, SEND_BACK_REVIEW_ANCHOR, REVIEW_SEND_BACK_RECEIPT, 'tasks.approve', APPROVE_FOLDER_DELIVERY, LINK_FOLDER_CRITERION_EVIDENCE, LINK_REVIEW_CRITERION_EVIDENCE, COMMENT_ON_REVIEW, 'tasks.mergeDecision', 'tasks.windowMergeDecision',
   'tasks.writeFile', 'tasks.finishEditing', 'tasks.folder', 'tasks.file', FOLDER_DELIVERY_FILE, 'tasks.media', 'tasks.diff', 'tasks.reviewEvidence', REVIEW_CHECKS,
   'proof.image', TASK_RUN_EVIDENCE, 'router.handover', FINISH_LINKED_REPLACEMENT,

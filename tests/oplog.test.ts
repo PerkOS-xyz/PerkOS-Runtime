@@ -425,6 +425,21 @@ describe('the database', () => {
     upgraded.close()
   })
 
+  it('retains the exact caller and hash of a version 14 Build stop alongside newer stops', () => {
+    const file = join(tempDir(), 'perkos.db')
+    const old = openDatabase(file, MIGRATIONS.filter(step => step.version <= 14))
+    const insert = 'INSERT INTO local_build_stops (project_id, task_id, caller, revision_hash) VALUES (?, ?, ?, ?)'
+    const original = { project_id: 'project', task_id: 'task', caller: 'peer:laptop', revision_hash: 'a'.repeat(64) }
+    old.prepare(insert).run(...Object.values(original))
+    old.close()
+    using upgraded = openDatabase(file)
+    expect(upgraded.prepare('PRAGMA user_version').get()?.user_version).toBeGreaterThanOrEqual(15)
+    expect(upgraded.prepare('SELECT * FROM local_build_stops').all()).toEqual([original])
+    upgraded.prepare(insert).run('project', 'task', 'peer:laptop', 'b'.repeat(64))
+    expect(upgraded.prepare('SELECT * FROM local_build_stops ORDER BY revision_hash').all())
+      .toEqual([original, { ...original, revision_hash: 'b'.repeat(64) }])
+  })
+
   it("reads one node's fields of an entity through ops_entity, later writes winning", () => {
     const database = openDatabase(':memory:')
     const oplog = new OpLog(database, 'node-a', transactor(database))

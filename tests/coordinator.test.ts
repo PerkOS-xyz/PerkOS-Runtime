@@ -1,4 +1,4 @@
-import { buildStopRevision, STOP_EXACT_BUILD } from '../src/shared/build-stop'
+import { buildStopRevision, EXACT_BUILD_STOP_RECEIPT, STOP_EXACT_BUILD } from '../src/shared/build-stop'
 import { WebSocket } from 'ws'
 import { Repair } from '../src/main/core/repair'
 import { Home } from '../src/main/core/home'
@@ -2257,7 +2257,22 @@ it('recovers an exact Stop over TLS and keeps a replacement Build running', asyn
     return withheld.then(() => result) as unknown as typeof result
   })
   const send = () => api.handlers[STOP_EXACT_BUILD]!(task.id, revision)
+  const lookup = (selector = revision) => api.handlers[EXACT_BUILD_STOP_RECEIPT]!(task.id, selector)
   try {
+    const transport = studio.remote as unknown as {
+      authorizeLink(device: string, peer: string, method: string, args: unknown[]): { error?: string }
+    }
+    const authorize = transport.authorizeLink.bind(transport)
+    const older = vi.spyOn(transport, 'authorizeLink').mockImplementation((...args) => args[2] === EXACT_BUILD_STOP_RECEIPT
+      ? { error: `This computer is not allowed to ${LINK_ACTIONS[5]} here.` } : authorize(...args))
+    try {
+      await expect(lookup()).rejects.toThrow('Update Runtime on the computer running this build')
+    } finally { older.mockRestore() }
+    await expect(lookup()).resolves.toEqual({ status: 'not-recorded' })
+    expect(holdAck).not.toHaveBeenCalled()
+    expect(studio.ctx.work.states()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ taskId: task.id, runId: first.attempt!.runId, state: 'working' }),
+    ]))
     const lost = expect(send()).rejects.toThrow(/offline|lost|closed|disconnected|not connected/i)
     const receipt = await recorded
     expect(receipt).toEqual({ status: 'requested', runId: first.attempt!.runId })
@@ -2278,6 +2293,7 @@ it('recovers an exact Stop over TLS and keeps a replacement Build running', asyn
     await expect(send()).resolves.toEqual(receipt)
     reopened.remote!.setLinkPermission(device.id, { projects: 'all', agents: 'all', may: ['see state'] })
     await expect(send()).rejects.toThrow(/not allowed|may not|permission|own window|from this device/i)
+    await expect(lookup()).rejects.toThrow(/not allowed|may not|permission|own window|from this device/i)
     reopened.remote!.setLinkPermission(device.id, { projects: 'all', agents: 'all', may: LINK_ACTIONS })
 
     const builder = reopened.ctx.bots.get(task.agentId!)!
@@ -2300,12 +2316,24 @@ it('recovers an exact Stop over TLS and keeps a replacement Build running', asyn
     await restarted
     const replacement = reopened.ctx.projects.task(task.id)!
     expect(replacement.attempt?.runId).not.toBe(first.attempt?.runId)
+    const nextRevision = buildStopRevision(replacement)!
     await expect(send()).rejects.toThrow(/build changed/i)
+    await expect(lookup()).resolves.toEqual(receipt)
+    await expect(lookup(nextRevision)).resolves.toEqual({ status: 'not-recorded' })
+    const differentEpoch = buildStopRevision({ ...first, ownerCounter: (first.ownerCounter ?? 0) + 1 })!
+    await expect(lookup(differentEpoch)).rejects.toThrow('This saved build stop is no longer available.')
+    const ownerWindow = createApi(reopened.ctx, { ...apiHost, local: true })
+    try {
+      await expect(ownerWindow.handlers[EXACT_BUILD_STOP_RECEIPT]!(task.id, revision)).resolves.toEqual({ status: 'not-recorded' })
+    } finally { ownerWindow.dispose() }
     expect(reopened.ctx.work.states()).toEqual(expect.arrayContaining([
       expect.objectContaining({ taskId: task.id, runId: replacement.attempt!.runId, state: 'working' }),
     ]))
-    reopened.ctx.work.stop(task.id)
+    const next = { status: 'requested', runId: replacement.attempt!.runId }
+    await expect(api.handlers[STOP_EXACT_BUILD]!(task.id, nextRevision)).resolves.toEqual(next)
     await vi.waitFor(() => expect(reopened.ctx.work.states()).toHaveLength(0))
+    await expect(lookup()).resolves.toEqual(receipt)
+    await expect(lookup(nextRevision)).resolves.toEqual(next)
   } finally {
     release()
     holdAck.mockRestore()

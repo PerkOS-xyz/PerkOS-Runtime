@@ -1,4 +1,4 @@
-import { STOP_EXACT_BUILD } from '../shared/build-stop'
+import { EXACT_BUILD_STOP_RECEIPT, STOP_EXACT_BUILD } from '../shared/build-stop'
 /**
  * The window's transport: the API in `api.ts` over Electron IPC, and core
  * events on one channel.
@@ -359,7 +359,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const reviewAgainWindowCalls = new Set<string>([
     REQUEST_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, DISCARD_REVIEW_AGAIN, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT,
   ])
-  const protectedWindowCalls = new Set([...reviewAgainWindowCalls, STOP_EXACT_BUILD, 'remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
+  const protectedWindowCalls = new Set([...reviewAgainWindowCalls, STOP_EXACT_BUILD, EXACT_BUILD_STOP_RECEIPT, 'remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
     'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit',
     'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant', 'tasks.returnedLendingChoices',
     'tasks.deskHandoffs', 'tasks.offerDeskHandoff', 'tasks.decideDeskHandoff', 'tasks.createDeskHandoffFollowUp', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck', 'tasks.linkedDeskOfferFile', 'tasks.linkedDeskOfferDiff', 'tasks.linkedDeskOfferCapture',
@@ -375,7 +375,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       const ownsSender = () => windows === undefined
         ? event.sender === window.webContents && event.senderFrame === window.webContents.mainFrame
         : event.senderFrame != null && windows.owns(event.sender, event.senderFrame)
-      const forwardsProtectedCall = name === 'nodes.call' && (args[1] === STOP_EXACT_BUILD || args[1] === REVIEW_CRITERION_DIFF
+      const forwardsProtectedCall = name === 'nodes.call' && (args[1] === STOP_EXACT_BUILD || args[1] === EXACT_BUILD_STOP_RECEIPT || args[1] === REVIEW_CRITERION_DIFF
         || args[1] === REVIEW_CRITERION_CAPTURE || args[1] === REVIEW_CRITERION_CHECK
         || (typeof args[1] === 'string' && reviewAgainWindowCalls.has(args[1]))
         || (args[1] === FOLDER_DELIVERY_FILE && Array.isArray(args[2]) && field(args[2][2], 'deskHandoff') !== undefined))
