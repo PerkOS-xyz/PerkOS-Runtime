@@ -242,14 +242,15 @@ function sendMessage(ctx: Context, projectId: string, message: NewMessage, id: s
 
 export function postReviewEscalation(ctx: Context, task: Task, detail: string, question?: string): void {
   const scope = projectScope(task.projectId)
+  const revision = reviewQuestionRevision(task)
   const open = ctx.oplog.list(scope, MESSAGE).find(({ fields }) => fields.taskId === task.id
-    && (fields.kind === 'question' || fields.kind === EXACT_REVIEW_QUESTION)
-    && fields.to === 'person' && fields.ok !== true && readAction(fields.action)?.kind !== 'accept-rule')
+    && fields.to === 'person' && fields.ok !== true && readAction(fields.action)?.kind !== 'accept-rule'
+    && (fields.kind === 'question' || (fields.kind === EXACT_REVIEW_QUESTION && field(fields.action, 'revision') === revision)))
   const rounds = task.reviewRounds ?? 3
   const text = question ?? `Stopped after ${rounds} reviewer rounds`
   detail = detail.slice(0, 8_000)
   if (open === undefined) sendMessage(ctx, task.projectId, { kind: 'question', to: 'person', taskId: task.id, text, detail, review: true })
-  else if (task.reviewNotice === stoppedReviewRounds(rounds)) {
+  else if (open.fields.kind === 'question' && task.reviewNotice === stoppedReviewRounds(rounds)) {
     ctx.oplog.write(scope, MESSAGE, open.id, { text, detail, review: true, ts: Date.now() })
   }
 }

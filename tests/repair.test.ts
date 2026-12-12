@@ -8,7 +8,7 @@ import { Bots } from '../src/main/core/bots'
 import { Health } from '../src/main/core/health'
 import { EXACT_REVIEW_QUESTION, REVIEW_QUESTION_CHANGED } from '../src/main/core/review-question'
 import { Chats } from '../src/main/core/chats'
-import { Coordinator } from '../src/main/core/coordinator'
+import { Coordinator, postReviewEscalation } from '../src/main/core/coordinator'
 import { Log, type LogEntry } from '../src/main/core/log'
 import { Orgs } from '../src/main/core/orgs'
 import { Projects } from '../src/main/core/projects'
@@ -23,7 +23,7 @@ import * as knowledgeNote from '../src/main/core/knowledge/note'
 import * as mergePolicy from '../src/main/core/reviewer-merge'
 import { projectScope, TASK } from '../src/main/core/board'
 import { manualMergeLine, reviewCardLine } from '../src/shared/review'
-import { attemptReviews, roundLimitRethinking, roundTwoRethinking } from '../src/shared/review-rounds'
+import { attemptReviews, roundLimitRethinking, roundTwoRethinking, stoppedReviewRounds } from '../src/shared/review-rounds'
 import { CHANGED_AFTER_MAIN, decideNotice, MERGE_CARD_CONFLICT, NETWORK_RETRY_LIMIT, NETWORK_RETRY_MS, noticeLine, REVIEW_AFTER_MAIN, reviewExit } from '../src/shared/review-exits'
 import { TASK_LEASE_TAKEOVER_MS } from '../src/shared/routing'
 import { projectChatId } from '../src/shared/chats'
@@ -1402,4 +1402,19 @@ it.each(['open', 'queued'] as const)('settles a deleted task’s %s Review quest
   expect(review).not.toHaveBeenCalled()
   copy(owner, replica)
   expect(message(replica)).toMatchObject(settled)
+})
+
+it('keeps an exact Review question unchanged when another delivery escalates', async () => {
+  const owner = await machine()
+  const { project, task } = board(owner)
+  const first = owner.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewRounds: 4 })
+  const question = owner.coordinator.ask(first, 'Review the first delivery?', { kind: 'review-again', label: 'Review again' })
+  const scope = projectScope(project.id)
+  const original = owner.oplog.get(scope, 'coordination', question)
+  const replacement = owner.projects.record(task.id, { result: 'Replacement delivery', reviewNotice: stoppedReviewRounds(4) })
+  postReviewEscalation(owner, replacement, 'The replacement has a different review problem.', 'Review the replacement?')
+  expect(owner.oplog.get(scope, 'coordination', question)).toEqual(original)
+  expect(owner.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
+    text: 'Review the replacement?', detail: 'The replacement has a different review problem.',
+  }))
 })
