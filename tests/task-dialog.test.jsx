@@ -136,6 +136,34 @@ async function mount(task, tasks = board, crews = [], taskApi = {}) {
   return { node, create, update, onClose }
 }
 
+it('reuses the exact linked builder note when the response is lost', async () => {
+  const task = { id: 'remote-task', code: 'TASK-60', name: 'Build on Studio', projectId: 'project', status: 'In progress',
+    dispatchState: 'working', ownerNode: 'studio', agentId: 'builder',
+    attempt: { runId: 'run', attemptId: 'attempt', runNumber: 1, agentId: 'builder' } }
+  const noteExact = vi.fn().mockRejectedValueOnce(new Error('Link lost its reply.')).mockResolvedValue({ status: 'recorded' })
+  const note = vi.fn()
+  const { node } = await mount(task, [task], [], { noteExact, note })
+  const field = node.querySelector('#task-agent-note')
+  const setNote = value => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, value)
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const send = () => act(async () => [...node.querySelectorAll('button')].find(each => each.textContent === 'Send note').click())
+  await setNote('Use the blue version.')
+  await send()
+  expect(node.textContent).toContain('Link lost its reply.')
+  expect(field.value).toBe('Use the blue version.')
+  await send()
+  expect(noteExact).toHaveBeenCalledTimes(2)
+  expect(noteExact.mock.calls[0]).toEqual(['remote-task', 'Use the blue version.', expect.any(String), expect.any(String)])
+  expect(noteExact.mock.calls[1]).toEqual(noteExact.mock.calls[0])
+  expect(field.value).toBe('')
+  await setNote('Use the blue version.')
+  await send()
+  expect(noteExact.mock.calls[2]?.[3]).not.toBe(noteExact.mock.calls[0]?.[3])
+  expect(note).not.toHaveBeenCalled()
+})
+
 it('reuses the request ID when a task creation response is lost', async () => {
   const { node, create, onClose } = await mount()
   create.mockRejectedValueOnce(new Error('Connection lost'))

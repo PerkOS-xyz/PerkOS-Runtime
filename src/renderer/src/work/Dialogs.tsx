@@ -1,3 +1,4 @@
+import { taskNoteRevision } from '../../../shared/task-note'
 import { useMemo } from 'react'
 import { ReviewMedia } from './ReviewMedia'
 import { KernelCloudTaskAction } from './KernelCloudTaskAction'
@@ -602,13 +603,29 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
       await window.perkos.tasks.start(task.id)
     })
   }
+  const pendingAgentNote = useRef<{ taskId: string; revision: string; requestId: string }>(undefined)
   const sendAgentNote = (restart = false): void => {
     if (task === undefined) return
     setError(undefined)
-    window.perkos.tasks.note(task.id, agentNote, restart).then(
-      () => setAgentNote(''),
-      (failure: unknown) => setError(reason(failure)),
-    )
+    const pending = pendingAgentNote.current
+    const retry = pending?.taskId === task.id ? pending : undefined
+    const linked = !restart && !onDevice && (retry !== undefined || away === 'working')
+    const revision = linked ? retry?.revision ?? taskNoteRevision(task) : undefined
+    if (linked && revision === undefined) {
+      setError('Open the active run before sending a note.')
+      return
+    }
+    const exact = revision === undefined ? undefined : retry ?? { taskId: task.id, revision, requestId: crypto.randomUUID() }
+    if (exact !== undefined) pendingAgentNote.current = exact
+    const sent = exact === undefined ? window.perkos.tasks.note(task.id, agentNote, restart)
+      : window.perkos.tasks.noteExact(task.id, agentNote, exact.revision, exact.requestId)
+    void sent.then(() => {
+      if (exact !== undefined && pendingAgentNote.current !== exact) return
+      pendingAgentNote.current = undefined
+      setAgentNote('')
+    }, (failure: unknown) => {
+      if (exact === undefined || pendingAgentNote.current === exact) setError(reason(failure))
+    })
   }
   const inReview = task?.status === 'Review' && task.result !== undefined && run === undefined && away === undefined && merging === undefined
   const checkRevision = inReview && task?.proof?.some(line => line.command !== undefined) ? reviewChecksRevision(task) : undefined
@@ -830,10 +847,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   </div>
                 </div>
               )}
-              {task !== undefined && (run !== undefined || away !== undefined || task.status === 'In progress' || task.status === 'Review') && (
+              {task !== undefined && (run !== undefined || away !== undefined || task.status === 'In progress' || task.status === 'Review' || pendingAgentNote.current?.taskId === task.id) && (
                 <section className="field task-agent-note">
                   <label htmlFor="task-agent-note">Note to the agent</label>
-                  <textarea id="task-agent-note" rows={3} value={agentNote} onChange={event => setAgentNote(event.target.value)} maxLength={4000} />
+                  <textarea id="task-agent-note" rows={3} value={agentNote} onChange={event => { pendingAgentNote.current = undefined; setAgentNote(event.target.value) }} maxLength={4000} />
                   <div className="task-agent-note-actions">
                     <button type="button" className="ghost" disabled={agentNote.trim() === ''} onClick={() => sendAgentNote()}>Send note</button>
                     <button type="button" className="ghost" disabled={agentNote.trim() === ''} onClick={() => sendAgentNote(true)}>Stop and restart with this note</button>

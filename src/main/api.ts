@@ -1,3 +1,4 @@
+import { EXACT_TASK_NOTE } from '../shared/task-note'
 import { COMMENT_ON_REVIEW, REVIEW_COMMENT_CHARS, REVIEW_COMMENT_LIMIT, reviewCommentRevision, type ReviewComment } from '../shared/review-comments'
 import { criterionEvidenceRevision, folderEvidenceFor, readReviewFeedbackAnchor, reviewFeedbackAnchorMatches, reviewFeedbackText, SEND_BACK_REVIEW_ANCHOR, type ReviewFeedbackAnchor } from '../shared/review-feedback'
 import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
@@ -2317,6 +2318,33 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     'tasks.note': (id, note, restart) => {
       const from = startsBy()
       return onOwner(id, 'tasks.note', [text(note, 'note'), restart === true], taskId => ctx.work.addNote(taskId, text(note, 'note'), from, restart === true))
+    },
+    [EXACT_TASK_NOTE]: (id, note, value, request) => {
+      if (!windowCaller && !desktopPeer) throw new Error(NOT_AT_THE_WINDOW)
+      const taskId = text(id, 'task')
+      const message = text(note, 'note')
+      const revision = text(value, 'run revision')
+      if (revision.length > 4_096 || !isLinkedRequestId(request)) throw new Error('Open the active run before sending a note.')
+      const args = [message, revision, request]
+      const author = desktopCaller()
+      return onOwner(taskId, EXACT_TASK_NOTE, args, currentId => {
+        const task = ctx.projects.task(currentId)
+        if (task === undefined || !visibleToCaller(task.projectId)) throw new Error('That task no longer exists.')
+        const permitted = (): boolean => {
+          if (host.peer === undefined) return windowCaller
+          const grant = linkGrants.get(ctx.root)?.(host.peer)
+          return grant !== undefined && linkCall(ctx, grant, EXACT_TASK_NOTE, [currentId, ...args]).allowed
+        }
+        const noteId = createHash('sha256').update(JSON.stringify([
+          EXACT_TASK_NOTE, ctx.nodes.self().id, author, task.projectId, task.id, revision, request,
+        ])).digest('hex')
+        return ctx.work.addNote(currentId, message, startsBy(), false, { id: noteId, revision, permitted })
+      }).catch((error: unknown) => {
+        if (error instanceof Error && error.message === `Unknown call ${EXACT_TASK_NOTE}.`) {
+          throw new Error('Update Runtime on the computer running this task before sending a note to its active run.')
+        }
+        throw error
+      })
     },
     'tasks.deskHandoffs': (project, id) => {
       if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)

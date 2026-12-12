@@ -1,3 +1,4 @@
+import { taskNoteRevision, type TaskNoteReceipt } from '../../shared/task-note'
 import { reviewFeedbackText, type ReviewFeedbackAnchor } from '../../shared/review-feedback'
 import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
@@ -7822,11 +7823,31 @@ export class Work extends Service {
   }
 
   /** The owner keeps each note on the shared task and delivers it to its builder. */
-  async addNote(taskId: string, text: string, by: StartInitiator = { kind: 'person' }, restart = false): Promise<void> {
+  async addNote(taskId: string, text: string, by: StartInitiator = { kind: 'person' }, restart = false,
+    exact?: { id: string; revision: string; permitted: () => boolean }): Promise<TaskNoteReceipt | undefined> {
     const task = this.ctx.projects.task(taskId)
     if (task === undefined) throw new Error('That task no longer exists.')
-    if (text.trim() === '') throw new Error('Write a note for the agent.')
-    const note = { id: randomUUID(), text: text.trim().slice(0, 4000), author: initiatorText(by), at: Date.now(), state: 'queued' as const }
+    const message = text.trim().slice(0, 4000)
+    if (message === '') throw new Error('Write a note for the agent.')
+    const receipt = ({ id, at }: TaskNote): TaskNoteReceipt => ({ status: 'recorded', noteId: id, at })
+    if (exact !== undefined) {
+      if (!this.ctx.projects.owns(task) || !exact.permitted()) throw new Error('This computer may not send a note for this task.')
+      const previous = task.notes?.find(note => note.id === exact.id)
+      if (previous !== undefined) {
+        if (previous.text !== message) throw new Error('This request already belongs to another note.')
+        return receipt(previous)
+      }
+      if (taskNoteRevision(task) !== exact.revision) throw new Error('This run changed. Open the active run before sending a note.')
+    }
+
+    const run = this.runs.get(taskId)
+    const engine = this.ctx.get('engine')
+    const live = run?.chatId !== undefined && !run.controller.signal.aborted && engine !== undefined
+      ? { run, engine, chatId: run.chatId } : undefined
+    if (exact !== undefined && live === undefined) throw new Error('This run is not ready to receive a note.')
+    // A note for this exact run stays on the board if steering cannot be confirmed. It never feeds a later run.
+    const note: TaskNote = { id: exact?.id ?? randomUUID(), text: message, author: initiatorText(by), at: Date.now(),
+      state: exact === undefined ? 'queued' : 'recorded' }
     this.ctx.projects.record(taskId, { notes: [...(task.notes ?? []), note] })
     this.ctx.get('log')?.write('info', 'task.note', { taskId, projectId: task.projectId, by, data: { noteId: note.id, text: note.text } })
     if (restart) {
@@ -7837,13 +7858,17 @@ export class Work extends Service {
       this.start(taskId, by)
       return
     }
-    const run = this.runs.get(taskId)
-    const delivered = run?.chatId !== undefined && !run.controller.signal.aborted && await this.ctx.get('engine')?.steer(run.chatId, `Note from ${note.author} while you worked:\n${note.text}`) === true
-    const current = this.ctx.projects.task(taskId)!
-    if (delivered) {
-      this.ctx.projects.record(taskId, { notes: current.notes?.map(item => item.id === note.id ? { ...item, state: 'delivered' } : item) })
-      this.ctx.get('log')?.write('info', 'task.note_delivered', { taskId, projectId: task.projectId, data: { noteId: note.id } })
+    if (live !== undefined) {
+      const stillCurrent = exact === undefined ? undefined : () => this.runs.get(taskId) === live.run && !live.run.controller.signal.aborted
+        && taskNoteRevision(this.ctx.projects.task(taskId)) === exact.revision && exact.permitted()
+      const delivered = await live.engine.steer(live.chatId, `Note from ${note.author} while you worked:\n${note.text}`, stillCurrent)
+      const current = this.ctx.projects.task(taskId)
+      if (delivered && current !== undefined && this.ctx.projects.owns(current) && current.notes?.some(item => item.id === note.id)) {
+        this.ctx.projects.record(taskId, { notes: current.notes.map(item => item.id === note.id ? { ...item, state: 'delivered' } : item) })
+        this.ctx.get('log')?.write('info', 'task.note_delivered', { taskId, projectId: task.projectId, data: { noteId: note.id } })
+      }
     }
+    return exact === undefined ? undefined : receipt(note)
   }
 
   /**

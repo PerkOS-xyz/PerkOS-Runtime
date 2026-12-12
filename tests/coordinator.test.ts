@@ -1,5 +1,7 @@
 import { Home } from '../src/main/core/home'
 import { approvePending, linkComputers } from './link-fixture'
+import { EXACT_TASK_NOTE, taskNoteRevision } from '../src/shared/task-note'
+import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -19,6 +21,7 @@ import { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { callTool, tools } from '../src/coordinator/tools'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import type { EngineTurn } from '../src/main/core/engine'
 import { Coordinator, readDecision } from '../src/main/core/coordinator'
 import { fileBox } from '../src/main/core/file-box'
 import { NodeLink } from '../src/main/core/node-link'
@@ -181,6 +184,94 @@ it('reconciles an exact send-back over the computer link after the sender board 
     expect(start).toHaveBeenCalledOnce()
   } finally { api.dispose() }
 })
+
+it('recovers a linked builder note after losing its response and restarting the owner', async () => {
+  const replica = await machine()
+  const studio = await machine(true)
+  const ownerDir = folders.at(-1)!
+  const owner = await linkComputers(replica.ctx.nodes, studio.remote!)
+  const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Notes to the current builder' })
+  const folder = join(ownerDir, 'work')
+  mkdirSync(folder)
+  studio.ctx.projects.setFolder(project.id, folder)
+  replica.ctx.projects.adopt({ id: project.id, name: project.name })
+  const builder = studio.ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'linked-note-fixture', model: '',
+    instructions: '', orgId: project.orgId })
+  studio.ctx.effect(() => studio.ctx.runtimes.add({ ...fake, id: builder.runtime, worksInFolders: true,
+    status: async () => ({ ...await fake.status(), id: builder.runtime }) }))
+
+  const sent: string[] = []
+  let openTurn!: () => void
+  let recordSecondNote!: () => void
+  let releaseReply!: () => void
+  const turnOpened = new Promise<void>(resolve => { openTurn = resolve })
+  const secondNote = new Promise<void>(resolve => { recordSecondNote = resolve })
+  const reply = new Promise<void>(resolve => { releaseReply = resolve })
+  studio.ctx.provide('engine')
+  studio.ctx.set('engine', {
+    serves: () => true,
+    async turn(turn: EngineTurn) {
+      openTurn()
+      if (!turn.signal.aborted) await new Promise<void>(resolve => turn.signal.addEventListener('abort', () => resolve(), { once: true }))
+      return { outcome: { kind: 'completed' }, tools: [] }
+    },
+    async steer(_chatId: string, note: string, stillCurrent: () => boolean) {
+      if (!stillCurrent()) return false
+      sent.push(note)
+      if (sent.length === 2) { recordSecondNote(); await reply }
+      return true
+    },
+  })
+  const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Build fixture', agentId: builder.id, ownerNode: owner.id })
+  const window = createApi(replica.ctx, { ...apiHost, local: true })
+  try {
+    studio.ctx.work.start(task.id)
+    await turnOpened
+    await vi.waitFor(() => expect(replica.ctx.nodes.list().find(node => node.id === owner.id)?.state).toBe('online'))
+    await replica.ctx.oplogSync.sync(owner.id)
+    const revision = taskNoteRevision(replica.ctx.projects.task(task.id))
+    expect(revision).toEqual(expect.any(String))
+    const send = (request: string, note = 'Use the blue version.') => window.handlers[EXACT_TASK_NOTE]!(task.id, note, revision, request)
+    const firstRequest = randomUUID()
+    const secondRequest = randomUUID()
+    const first = await send(firstRequest)
+    expect(first).toMatchObject({ status: 'recorded', noteId: expect.any(String) })
+
+    const second = Promise.resolve(send(secondRequest))
+    // Register the rejection before closing the real link under the outstanding request.
+    const lost = expect(second).rejects.toThrow(/offline|lost|closed|disconnected|not connected/i)
+    await secondNote
+    const before = studio.ctx.projects.task(task.id)?.notes
+    expect(before).toHaveLength(2)
+    expect(before?.[1]).toMatchObject({ text: 'Use the blue version.', state: 'recorded' })
+    expect(before?.[1]?.id).not.toBe(before?.[0]?.id)
+    await studio.remote!.stop()
+    releaseReply()
+    await lost
+    await vi.waitFor(() => expect(studio.ctx.projects.task(task.id)?.notes?.[1]?.state).toBe('delivered'))
+    await studio.remote!.dispose()
+    await studio.ctx.fiber.dispose()
+
+    const reopened = await machine(true, ownerDir, studio.port)
+    await vi.waitFor(() => expect(replica.ctx.nodes.list().find(node => node.id === owner.id)?.state).toBe('online'), { timeout: 5_000 })
+    const recovered = { status: 'recorded', noteId: before![1]!.id, at: before![1]!.at }
+    await expect(send(secondRequest)).resolves.toEqual(recovered)
+    await expect(send(secondRequest)).resolves.toEqual(recovered)
+    await expect(send(secondRequest, 'Different note.')).rejects.toThrow('belongs to another note')
+    const previous = reopened.ctx.projects.task(task.id)!.attempt!
+    reopened.ctx.projects.record(task.id, { status: 'In progress', dispatchState: 'working',
+      attempt: { ...previous, runId: 'newer-run', attemptId: 'newer-attempt', runNumber: previous.runNumber + 1 } })
+    await expect(send(randomUUID())).rejects.toThrow('This run changed')
+    expect(reopened.ctx.projects.task(task.id)?.notes).toHaveLength(2)
+    expect(sent).toEqual([expect.stringContaining('Use the blue version.'), expect.stringContaining('Use the blue version.')])
+    const device = reopened.remote!.status().devices.find(item => item.computer)!
+    reopened.remote!.setLinkPermission(device.id, { projects: 'all', agents: 'all', may: ['see state'] })
+    await expect(send(secondRequest)).rejects.toThrow(/not allowed|may not|permission/i)
+  } finally {
+    releaseReply()
+    window.dispose()
+  }
+}, 15_000)
 
 it('recovers a review comment receipt on the linked owner without changing work or bypassing revoked permission', async () => {
   const laptop = await machine()
@@ -899,7 +990,7 @@ const fake: BotRuntime = {
 }
 
 
-async function machine(serve = false, existingDataDir?: string): Promise<{ ctx: Context; remote?: RemoteAccess; port: number }> {
+async function machine(serve = false, existingDataDir?: string, existingPort?: number): Promise<{ ctx: Context; remote?: RemoteAccess; port: number }> {
   const dataDir = existingDataDir ?? mkdtempSync(join(tmpdir(), 'perkos-lead-'))
   if (existingDataDir === undefined) folders.push(dataDir)
   const ctx = new Context()
@@ -920,7 +1011,7 @@ async function machine(serve = false, existingDataDir?: string): Promise<{ ctx: 
   ctx.effect(() => ctx.runtimes.add(fake))
   const sparky = ctx.bots.list().find(bot => bot.name === 'Sparky')
   if (sparky !== undefined) ctx.bots.update(sparky.id, { ...sparky, runtime: 'fake' })
-  const made: { ctx: Context; remote?: RemoteAccess; port: number } = { ctx, port: await freePort() }
+  const made: { ctx: Context; remote?: RemoteAccess; port: number } = { ctx, port: existingPort ?? await freePort() }
   if (serve) {
     made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: made.port })
     await made.remote.enable()
