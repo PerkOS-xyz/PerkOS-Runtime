@@ -69,6 +69,7 @@ export interface TurnRequest {
   /** Copies for session storage, with knowledge sections reduced to note titles. */
   sessionPersona?: string
   sessionText?: string
+  privateInput?: () => Promise<string | undefined>
   signal: AbortSignal
   onEvent: (event: KernelEvent) => void
   ask: ApprovalAsker
@@ -363,7 +364,7 @@ export class PerkOSAgentEngine {
     const stop = (): void => agent.cancel({ kind: 'user' })
     request.signal.addEventListener('abort', stop, { once: true })
     const unregister: (() => void)[] = []
-    const message = createUserMessage({ content: [{ type: 'text', text: request.text }], source: { kind: 'user' } })
+    let message: ReturnType<typeof createUserMessage> | undefined
     try {
       if (request.projectPreview !== undefined) unregister.push(agent.ctx.tools.register(request.projectPreview))
       if (request.projectMedia !== undefined) unregister.push(agent.ctx.tools.register(request.projectMedia))
@@ -375,12 +376,17 @@ export class PerkOSAgentEngine {
         }))
       }
       if (request.signal.aborted) return { kind: 'stopped' }
-      if (request.sessionText !== undefined && request.sessionText !== request.text) this.sessionLog.messages.set(message.id, request.sessionText)
+      const extra = request.privateInput === undefined ? undefined : await request.privateInput()
+      if (request.signal.aborted) return { kind: 'stopped' }
+      const text = extra === undefined ? request.text : `${request.text}\n\n${extra}`
+      const stored = request.sessionText ?? request.text
+      message = createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } })
+      if (stored !== text) this.sessionLog.messages.set(message.id, stored)
       agent.followup(message)
       await agent.whenIdle()
       await this.ctx.get('sessions')?.flush(agent.session)
     } finally {
-      this.sessionLog.messages.delete(message.id)
+      if (message !== undefined) this.sessionLog.messages.delete(message.id)
       unregister.forEach(dispose => dispose())
       request.signal.removeEventListener('abort', stop)
       offStream()

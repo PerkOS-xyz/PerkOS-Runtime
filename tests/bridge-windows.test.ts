@@ -7,7 +7,7 @@ import { createHash, generateKeyPairSync } from 'node:crypto'
 import { Context } from '@deepseek-ai/cordis'
 import type { BrowserWindow } from 'electron'
 import { afterEach, expect, it, vi } from 'vitest'
-import { createApi, NOT_FROM_A_DEVICE } from '../src/main/api'
+import { createApi, NOT_FROM_A_DEVICE, REGISTERED_WINDOW_START } from '../src/main/api'
 import { Db } from '../src/main/core/db'
 import { Runtimes } from '../src/main/core/runtimes'
 import type { LocalInferenceReceiptExport } from '../src/shared/contract'
@@ -602,6 +602,26 @@ it('asks for an exact linked inference reservation in a registered desktop', asy
   controller.abort()
   await expect(confirm(peer, binding, offer, controller.signal)).rejects.toThrow('aborted')
   expect(message).toHaveBeenCalledOnce()
+})
+
+it('passes the historical Review marker only from a registered desktop main frame', async () => {
+  const ctx = new Context()
+  ctx.provide('work')
+  const assignAndStart = vi.fn(async () => undefined)
+  ctx.set('work', { assignAndStart } as unknown as Context['work'])
+  Object.assign(ctx, { projects: { task: () => ({ id: 'task' }), owns: () => true }, nodes: { list: () => [] } })
+  const { second } = setup(true, undefined, ctx)
+  const start = handlers.get('perkos:tasks.start')!
+
+  await expect(start(second.event, 'task')).resolves.toBeUndefined()
+  await expect(start(makeWindow().event, 'task', REGISTERED_WINDOW_START)).resolves.toBeUndefined()
+  await expect(start({ ...second.event, senderFrame: {} }, 'task', { linkedDeskReview: true })).resolves.toBeUndefined()
+
+  expect(assignAndStart.mock.calls).toEqual([
+    ['task', { kind: 'person', linkedDeskReview: true }],
+    ['task', { kind: 'person' }],
+    ['task', { kind: 'person' }],
+  ])
 })
 
 it('starts a selected linked inference task only from a registered desktop main frame', async () => {

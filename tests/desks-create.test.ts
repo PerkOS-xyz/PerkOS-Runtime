@@ -1,6 +1,8 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
+import { once } from 'node:events'
+import { createServer } from 'node:http'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -14,7 +16,7 @@ import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CRITERION_CHECK, type ReviewChec
 import { taskJournal } from '../src/main/core/attempt-journal'
 import { checkJournal } from '../src/main/core/proof'
 import type { Task } from '../src/shared/contract'
-import { type ApiHost, COMPUTER_ONLY, createApi, NOT_FROM_A_DEVICE, VIEW_CALLS, WORK_PERMISSION } from '../src/main/api'
+import { type ApiHost, COMPUTER_ONLY, createApi, NOT_FROM_A_DEVICE, REGISTERED_WINDOW_START, VIEW_CALLS, WORK_PERMISSION } from '../src/main/api'
 import { PERSON_APPROVED } from '../src/shared/review-exits'
 import { parseThemeTemplateFile } from '../src/shared/theme-template-file'
 import { Coordinator as CoordinatorClient } from '../src/coordinator/client'
@@ -26,6 +28,7 @@ import { linkComputers } from './link-fixture'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
+import { Engine } from '../src/main/core/engine'
 import { ProjectChat, projectChatId } from '../src/main/core/project-chat'
 import { findCli } from '../src/main/core/cli'
 import { Log } from '../src/main/core/log'
@@ -41,7 +44,7 @@ import { startSeatCommandServer } from '../src/main/plugins/tool-plugins/command
 import { Runtimes } from '../src/main/core/runtimes'
 import { AT_THE_COMPUTER, Desks } from '../src/main/plugins/desks'
 import { DeskHandoffs } from '../src/main/plugins/desks/handoffs'
-import { readLinkedOffers } from '../src/main/plugins/desks/linked-offer'
+import { linkedFollowUpCheck, readLinkedOffers } from '../src/main/plugins/desks/linked-offer'
 import { PLUGIN_CATALOGUE_SOURCE } from '../src/shared/plugin-api'
 import sdk from './fixtures/tool-plugins/sdk-required-tools.json'
 import snapshot from '../src/main/plugins/desks/public-snapshot.json'
@@ -80,6 +83,49 @@ function catalogueFolder(): string {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-desks-'))
   folders.push(dir)
   return dir
+}
+
+async function loopbackHandoffModel() {
+  const requests: string[] = []
+  const model = 'm'
+  const server = createServer((request, response) => {
+    if (request.url !== '/v1/chat/completions' || request.method !== 'POST') {
+      response.writeHead(404).end()
+      return
+    }
+    request.setEncoding('utf8')
+    let body = ''
+    request.on('data', chunk => { body += chunk })
+    request.once('end', () => {
+      const parsed = JSON.parse(body) as { messages: unknown[] }
+      requests.push(JSON.stringify(parsed.messages))
+      const payload = (delta: object, finishReason: 'stop' | null) => `data: ${JSON.stringify({
+        id: 'synthetic-follow-up', object: 'chat.completion.chunk', created: 1, model,
+        choices: [{ index: 0, delta, finish_reason: finishReason }],
+      })}\n\n`
+      response.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(
+        payload({ role: 'assistant', content: 'Checked the booking labels.' }, null) + payload({}, 'stop') + 'data: [DONE]\n\n',
+      )
+    })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const address = server.address()
+  if (!address || typeof address === 'string') throw new Error('The fixture model did not bind to loopback.')
+  const id = 'desk-check-engine'
+  const runtime: BotRuntime = { ...fake, id,
+    status: async () => ({ ...await fake.status(), id, routeClass: 'local' }),
+    route: async () => ({ id: 'desk-check-fixture', model, label: 'Desk check fixture', routeClass: 'local',
+      baseURL: `http://127.0.0.1:${address.port}/v1`, apiKey: 'fixture', contextWindow: 32_768, maxTokens: 4096 }),
+    async *chat() { throw new Error('The linked follow-up did not use the native engine.') },
+  }
+  const dispose = async () => {
+    const closed = once(server, 'close')
+    server.close()
+    server.closeAllConnections()
+    await closed
+  }
+  return { requests, runtime, dispose }
 }
 
 async function core(dataDir = catalogueFolder(), fetcher?: typeof fetch): Promise<Context> {
@@ -607,7 +653,18 @@ describe('the desks this computer has', () => {
       await other.fiber.dispose()
     }
     let custodian: RemoteAccess | undefined
+    let model: Awaited<ReturnType<typeof loopbackHandoffModel>> | undefined
+    const registerModel = () => {
+      if (model) {
+        const { runtime } = model
+        other.effect(() => other.runtimes.add(runtime))
+      }
+    }
     try {
+      if (outcome === 'prepared-check') {
+        model = await loopbackHandoffModel()
+        registerModel()
+      }
       await remote.setReach('local')
       await remote.enable()
       const target = await linkComputers(owner.nodes, remote)
@@ -615,7 +672,7 @@ describe('the desks this computer has', () => {
       if (outcome === 'foreign-folder') owner.projects.setFolder(project.id, plainFolder())
       const adopted = other.projects.adopt(project, owner.nodes.self().id)
       const builder = owner.bots.create({ name: 'Reception', role: 'builder', runtime: 'fake', model: 'm', instructions: '' })
-      const agent = other.bots.create({ name: 'Bookings', orgId: adopted.orgId, role: 'builder', runtime: 'fake', model: 'm', instructions: '' })
+      const agent = other.bots.create({ name: 'Bookings', orgId: adopted.orgId, role: 'builder', runtime: model?.runtime.id ?? 'fake', model: 'm', instructions: '' })
       const descriptor = readDesk({ ...supportTriage, id: 'booking-fixture', name: 'Bookings', description: 'Organize reception bookings.',
         seats: [supportTriage.seats[0], { id: 'bookings', role: 'builder', name: 'Bookings', instructions: 'Review the booking notes.' }],
         steps: [...supportTriage.steps, { id: 'choose-bookings', title: 'Bookings', questions: [{ id: 'booking-seat', kind: 'seat', seat: 'bookings' }] }] })
@@ -630,7 +687,7 @@ describe('the desks this computer has', () => {
         attemptId: card.id + ':' + runNumber, runId: 'run-' + runNumber, runNumber, agentId: builder.id,
       }, proof: [] })
       const saveCheck = async () => {
-        const proof = { executionReceipt: randomUUID(), status: 'failed' as const, label: 'Booking check', at: Date.now(), command: 'npm test' }
+        const proof = { executionReceipt: randomUUID(), status: 'failed' as const, label: 'Booking check', at: Date.now(), command: 'npm run synthetic-private-receipt' }
         const delivery = owner.projects.record(card.id, { proof: [proof] })
         checkJournal(owner.log, taskJournal(delivery))(proof, 36, 'Synthetic private journal details')
         const ref = { runId: delivery.attempt!.runId, revision: reviewDeliveryRevision(delivery), line: criterion.line,
@@ -779,6 +836,7 @@ describe('the desks this computer has', () => {
 
           await closeReceiver()
           other = await core(otherDir)
+          registerModel()
           remote = new RemoteAccess(other, { dataDir: otherDir, webRoot: otherDir, port })
           receiverWindow = createApi(other, { ...host, local: true })
           receiverDevice = createApi(other, { ...host, local: false, mcp: true, scope: 'coordinate' })
@@ -804,6 +862,78 @@ describe('the desks this computer has', () => {
           other.oplog.apply(scope, owner.oplog.since(scope, other.oplog.vector(scope)), owner.nodes.self().id)
           expect(other.projects.task(task.id)?.status).toBe('Done')
           await expect(open()).resolves.toEqual(summary)
+          if (outcome === 'prepared-check') {
+            const followId = followUp!.taskId
+            const followBefore = other.projects.task(followId)!
+            expect(linkedFollowUpCheck(other, followBefore)).toMatchObject({ sourceTaskId: task.id, computer: owner.nodes.self().id })
+            const { requests, runtime } = model!
+            await other.runtimes.refresh(runtime.id)
+            await other.plugin(Chats, { dataDir: otherDir })
+            await other.plugin(Engine, { dataDir: otherDir })
+            await other.plugin(Work, { dataDir: otherDir, builderSpacingMs: 0 })
+            vi.spyOn(other.work, 'checkAgentAccess').mockImplementation(() => {})
+            const receiverCalls = vi.spyOn(other.nodes, 'call')
+            expect(requests).toEqual([])
+            expect(other.projects.task(followId)).toEqual(followBefore)
+            const start = async (assignedId: string) => {
+              const currentRun = other.projects.task(followId)?.attempt?.runId
+              await receiverWindow.handlers['tasks.start']!(followId, REGISTERED_WINDOW_START)
+              await vi.waitFor(() => {
+                const current = other.projects.task(followId)
+                expect(current).toMatchObject({ status: 'Review', attempt: { agentId: assignedId } })
+                expect(current?.attempt?.runId).not.toBe(currentRun)
+              }, { timeout: 10_000 })
+            }
+            const taskInputs = () => requests.filter(body => body.includes(offer.brief))
+            const checkReads = () => receiverCalls.mock.calls.filter(([, method]) => method === REVIEW_CRITERION_CHECK)
+            const snapshotFiles = () => readdirSync(join(otherDir, 'engine', 'sessions'), { recursive: true, withFileTypes: true })
+              .filter(entry => entry.isFile()).map(entry => readFileSync(join(entry.parentPath, entry.name), 'utf8'))
+            await start(agent.id)
+            expect(taskInputs()).toHaveLength(1)
+            expect(receiverCalls).toHaveBeenCalledWith(owner.nodes.self().id, REVIEW_CRITERION_CHECK,
+              [task.id, project.id, expect.objectContaining({ ref: reviewCheck })], AT_THE_WINDOW)
+            const [received] = taskInputs()
+            expect(received?.match(/Historical Review check: failed · [0-9T:.Z-]+ · 36 ms\./g)).toHaveLength(1)
+            expect(received).not.toContain('npm run synthetic-private-receipt')
+            expect(received).not.toContain('Synthetic private journal details')
+            expect(received).not.toContain(reviewCheck!.receipt)
+            expect(other.projects.task(followId)?.prompt).toBe(followBefore.prompt)
+            expect(JSON.stringify(other.projects.task(followId))).not.toContain('Historical Review check:')
+            expect(snapshotFiles().join('\n')).toContain(offer.brief)
+            expect(snapshotFiles().join('\n')).not.toContain('Historical Review check:')
+
+            const read = owner.log.query.bind(owner.log)
+            const readingHistory = vi.fn()
+            let releaseHistory: (() => void) | undefined
+            const waitingForHistory = new Promise<void>(resolve => { releaseHistory = resolve })
+            vi.spyOn(owner.log, 'query').mockImplementationOnce(async filter => {
+              const rows = await read(filter)
+              readingHistory()
+              await waitingForHistory
+              return rows
+            })
+            other.projects.reassign(followId, { ownerNode: target.id, ownerName: target.name, agentId: agent.id, agentName: agent.name })
+            const restarted = start(agent.id)
+            try {
+              await vi.waitFor(() => expect(readingHistory).toHaveBeenCalledOnce())
+              custodian.setLinkPermission(reader.id, { ...granted, agents: [agent.id] })
+            } finally { releaseHistory?.() }
+            await restarted
+            expect(taskInputs()).toHaveLength(2)
+            expect(checkReads()).toHaveLength(2)
+            expect(taskInputs()[1]).not.toContain('Historical Review check:')
+            custodian.setLinkPermission(reader.id, granted)
+            await vi.waitFor(async () => { await expect(open()).resolves.toEqual(summary) })
+            const readsBeforeReassigning = checkReads().length
+            const replacement = other.bots.create({ name: 'Replacement', orgId: adopted.orgId, runtime: runtime.id,
+              role: 'builder', model: 'm', instructions: '' })
+            other.projects.reassign(followId, { ownerNode: target.id, ownerName: target.name,
+              agentId: replacement.id, agentName: replacement.name, pin: null })
+            await start(replacement.id)
+            expect(taskInputs()).toHaveLength(3)
+            expect(checkReads()).toHaveLength(readsBeforeReassigning)
+            expect(taskInputs()[2]).not.toContain('Historical Review check:')
+          }
           owner.projects.setAccess(project.id, 'full')
           await expect(open()).rejects.toThrow('unavailable')
           owner.projects.setAccess(project.id, 'ask')
@@ -1064,6 +1194,7 @@ describe('the desks this computer has', () => {
       await custodian?.dispose()
       await owner.fiber.dispose()
       await closeReceiver()
+      await model?.dispose()
     }
   })
 
