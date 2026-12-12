@@ -2,8 +2,9 @@ import { useEffect, useId, useState } from 'react'
 import type { Routine, RoutineDraft, Task } from '../../../shared/contract'
 import { FOLDER_DELIVERY_FILES } from '../../../shared/folder-delivery'
 import { nextRun, readRoutineFiles } from '../../../shared/routines'
+import { useOnDevice } from '../remote/device'
 import { SettingRow, SettingSelect, SettingSwitch } from '../settings/SettingControls'
-import { agentOf, crewOf, type Crew } from './crews'
+import { crewOf, type Crew } from './crews'
 
 const schedules = [{ value: 'hours', label: 'Every few hours' }, { value: 'daily', label: 'Every day' }]
 const clockPart = (value: number) => String(value).padStart(2, '0')
@@ -16,6 +17,7 @@ export function ProjectRoutines({ projectId, crews, tasks, onOpenTask }: {
   tasks: Task[]
   onOpenTask: (task: Task) => void
 }) {
+  const onDevice = useOnDevice()
   const [routines, setRoutines] = useState<Routine[]>()
   const [form, setForm] = useState<Routine | 'new'>()
   const [confirming, setConfirming] = useState<string>()
@@ -126,13 +128,15 @@ export function ProjectRoutines({ projectId, crews, tasks, onOpenTask }: {
     {routines?.map(routine => {
       const { id, name, agentId, ownerNode, every, enabled, prompt, acceptance, files, lastRunAt, lastTaskId } = routine
       const task = tasks.find(task => task.id === lastTaskId && task.projectId === projectId)
+      const owner = crewOf(crews, routine)
       const now = Date.now()
       const dueAt = nextRun(routine, now)
-      const waitsForPreviousTask = enabled && dueAt <= now && task !== undefined && task.status !== 'Done'
+      const canCheckDueTime = every.kind === 'hours' || (!onDevice && owner?.local === true)
+      const waitsForPreviousTask = enabled && canCheckDueTime && dueAt <= now && task !== undefined && task.status !== 'Done'
       const frequency = every.kind === 'hours' ? `Every ${every.hours === 1 ? 'hour' : `${every.hours} hours`}`
         : `Every day at ${clockPart(every.hour)}:${clockPart(every.minute)}`
       return <SettingRow key={id} label={name} help={<>
-        {agentOf(crews, routine)?.name ?? agentId} · {crewOf(crews, routine)?.name ?? ownerNode} · {frequency}<br />
+        {owner?.agents.find(agent => agent.id === agentId)?.name ?? agentId} · {owner?.name ?? ownerNode} · {frequency}<br />
         Last run: {lastRunAt === undefined ? 'Never' : dateTime(lastRunAt)} · Next run: {enabled ? dateTime(dueAt) : 'Off'}
         {task && <> · {waitsForPreviousTask && 'Waiting for '}<button type="button" className="link-button"
           onClick={() => onOpenTask(task)}>{task.code ?? task.name}</button></>}
