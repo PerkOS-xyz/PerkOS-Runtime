@@ -2,6 +2,11 @@ import type { Task } from './contract'
 
 export const STOP_EXACT_BUILD = 'tasks.stopExactBuild'
 export const EXACT_BUILD_STOP_RECEIPT = 'tasks.stopExactBuildReceipt'
+export const REQUEST_BUILD_STOP = 'tasks.requestBuildStop'
+export const PENDING_BUILD_STOP = 'tasks.pendingBuildStop'
+export const RECOVER_BUILD_STOP = 'tasks.recoverBuildStop'
+export const DISMISS_BUILD_STOP = 'tasks.dismissBuildStop'
+export type PendingBuildStop = { requestId: string; attempt: number }
 export const BUILD_STOP_RECEIPT_UNAVAILABLE = 'This saved build stop is no longer available.'
 export const BUILD_STOP_CHANGED = 'The build changed or its stop was not confirmed. Refresh the task before stopping a run.'
 export type BuildStopReceipt = { status: 'requested'; runId: string }

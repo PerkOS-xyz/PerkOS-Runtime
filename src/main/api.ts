@@ -1,4 +1,5 @@
-import { BUILD_STOP_CHANGED, BUILD_STOP_RECEIPT_UNAVAILABLE, EXACT_BUILD_STOP_RECEIPT, readBuildStopRevision, STOP_EXACT_BUILD, type BuildStopLookup } from '../shared/build-stop'
+import { BUILD_STOP_CHANGED, BUILD_STOP_RECEIPT_UNAVAILABLE, buildStopRevision, DISMISS_BUILD_STOP, EXACT_BUILD_STOP_RECEIPT, PENDING_BUILD_STOP, readBuildStopRevision, RECOVER_BUILD_STOP, REQUEST_BUILD_STOP, STOP_EXACT_BUILD, type BuildStopLookup, type BuildStopReceipt } from '../shared/build-stop'
+import { buildStopCard, checkedPendingBuildStop, dismissPendingBuildStop, readPendingBuildStop, savePendingBuildStop } from './core/pending-build-stop'
 import { DISCARD_TASK_NOTE, EXACT_TASK_NOTE, PENDING_TASK_NOTE, SEND_TASK_NOTE_DRAFT, taskNoteRevision, type PendingTaskNote, type TaskNoteReceipt } from '../shared/task-note'
 import { forgetReviewAgain, readPendingReviewAgain, requirePendingReviewAgain, REVIEW_AGAIN_PENDING, reviewAgainScope, saveReviewAgain } from './core/pending-review-again'
 import { discardTaskNote, keepTaskNote, pendingTaskNote, taskNoteSlot } from './core/pending-task-note'
@@ -207,6 +208,7 @@ export const COMPUTER_ONLY: ReadonlySet<string> = new Set([
  * reads it, so its files never leave the computer. That is the boundary; what the viewer hides in it is a courtesy.
  */
 export const WINDOW_ONLY: ReadonlySet<string> = new Set([
+  REQUEST_BUILD_STOP, PENDING_BUILD_STOP, RECOVER_BUILD_STOP, DISMISS_BUILD_STOP,
   REQUEST_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, DISCARD_REVIEW_AGAIN,
   'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.retryDetails', 'kernelExecution.retry', 'kernelExecution.follow',
   'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan',
@@ -2351,6 +2353,44 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return ctx.projects.task(taskId)?.reviewAttempt !== undefined
         ? ctx.work.stop(taskId, by)
         : onOwner(taskId, 'tasks.stop', [], taskId => ctx.work.stop(taskId, by))
+    },
+    [REQUEST_BUILD_STOP]: async (id, value): Promise<BuildStopReceipt> => {
+      const taskId = text(id, 'task')
+      const revision = text(value, 'build revision')
+      const selected = () => {
+        const card = buildStopCard(ctx, taskId)
+        const { task } = card
+        if (ctx.projects.owns(task) || !task.attempt || buildStopRevision(task) !== revision || revision.length > 4_096
+          || task.status !== 'In progress' || task.dispatchState !== 'working' || task.agentId?.startsWith('lending:')
+          || task.reviewAttempt !== undefined || task.planning?.state === 'running' || task.cloudRunIntent !== undefined) throw new Error(BUILD_STOP_CHANGED)
+        if (readPendingBuildStop(ctx, card)) throw new Error('Check or dismiss the saved stop before stopping another build.')
+        return card
+      }
+      const first = selected()
+      const prior = await handlers[EXACT_BUILD_STOP_RECEIPT]!(taskId, revision) as BuildStopLookup
+      const card = selected()
+      if (card.key[0] !== first.key[0]) throw new Error(BUILD_STOP_CHANGED)
+      const requestId = savePendingBuildStop(ctx, card, revision)
+      if (prior.status === 'requested') return prior
+      const receipt = await handlers[STOP_EXACT_BUILD]!(taskId, revision) as BuildStopReceipt | undefined
+      checkedPendingBuildStop(ctx, taskId, requestId)
+      if (receipt?.status !== 'requested' || receipt.runId !== card.task.attempt?.runId) throw new Error(BUILD_STOP_CHANGED)
+      return { status: 'requested', runId: receipt.runId }
+    },
+    [PENDING_BUILD_STOP]: id => {
+      const saved = readPendingBuildStop(ctx, buildStopCard(ctx, text(id, 'task')))
+      return saved && { requestId: saved.requestId, attempt: saved.attempt }
+    },
+    [DISMISS_BUILD_STOP]: (id, value) => {
+      dismissPendingBuildStop(ctx, buildStopCard(ctx, text(id, 'task')), text(value, 'build stop request'))
+    },
+    [RECOVER_BUILD_STOP]: async (id, value) => {
+      const taskId = text(id, 'task')
+      const requestId = text(value, 'build stop request')
+      const { revision } = checkedPendingBuildStop(ctx, taskId, requestId)
+      const receipt = await handlers[EXACT_BUILD_STOP_RECEIPT]!(taskId, revision) as BuildStopLookup
+      checkedPendingBuildStop(ctx, taskId, requestId)
+      return receipt
     },
     [STOP_EXACT_BUILD]: (id, value) => {
       if (!windowCaller && !desktopPeer) throw new Error(NOT_FROM_A_DEVICE)

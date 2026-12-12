@@ -1641,3 +1641,29 @@ it('binds Stop to the linked build shown in the task dialog', async () => {
   expect(node.textContent).toContain('Update Runtime on the computer running this build.')
   expect(stop).not.toHaveBeenCalled()
 })
+
+
+it('checks and dismisses the saved stop separately from stopping the displayed Build', async () => {
+  const task = { id: 'task', name: 'Replacement Build', projectId: 'project', status: 'In progress',
+    dispatchState: 'working', ownerNode: 'studio', ownerCounter: 2, agentId: 'builder',
+    attempt: { runId: 'current', attemptId: 'current-attempt', runNumber: 2, agentId: 'builder' } }
+  let saved = { requestId: 'old-request', attempt: 1 }
+  const pendingBuildStop = vi.fn(async () => saved)
+  const requestBuildStop = vi.fn()
+  const stop = vi.fn()
+  const recoverBuildStop = vi.fn(async () => ({ status: 'requested', runId: 'original' }))
+  const dismissBuildStop = vi.fn(async () => { saved = undefined })
+  const { node } = await mount(task, [task], [], { pendingBuildStop, requestBuildStop, recoverBuildStop, dismissBuildStop, stop })
+  const button = label => [...node.querySelectorAll('button')].find(each => each.textContent === label)
+  expect(node.textContent).toContain('Earlier stop request · Attempt 1')
+  expect(button('Stop')).toBeUndefined()
+  expect(recoverBuildStop).not.toHaveBeenCalled()
+  await act(async () => button('Check earlier stop request').click())
+  expect(recoverBuildStop).toHaveBeenCalledExactlyOnceWith(task.id, 'old-request')
+  expect(node.textContent).toContain('Stop requested for attempt 1.')
+  await act(async () => button('Dismiss stop request').click())
+  expect(dismissBuildStop).toHaveBeenCalledExactlyOnceWith(task.id, 'old-request')
+  expect(button('Stop')).toBeDefined()
+  expect(requestBuildStop).not.toHaveBeenCalled()
+  expect(stop).not.toHaveBeenCalled()
+})
