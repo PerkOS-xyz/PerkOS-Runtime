@@ -149,6 +149,36 @@ it('filters agent runs, handles unavailable activity, and ticks elapsed time fro
   expect(container.textContent).toContain('Approve menu')
 })
 
+it('pauses the elapsed display when the native window hides and catches up when shown', () => {
+  vi.useFakeTimers()
+  vi.setSystemTime(100_000)
+  let nativeVisibility
+  vi.stubGlobal('runtimeLifecycle', {
+    onWindowVisible: listener => {
+      nativeVisibility = listener
+      return () => {}
+    },
+  })
+  try {
+    const run = { id: 'work', title: 'Approve menu', project: cafe, state: 'working', startedAt: 95_000 }
+    const agents = [{ id: 'worker', name: 'Working agent', computer: here, availability: 'available', runs: [run] }]
+    render(MyAgentsWorkView, { agents })
+    expect(container.textContent).toContain('5 s elapsed')
+
+    act(() => nativeVisibility(false))
+    expect(document.visibilityState).toBe('visible')
+    act(() => vi.advanceTimersByTime(5000))
+    expect(container.textContent).toContain('5 s elapsed')
+
+    act(() => nativeVisibility(true))
+    expect(container.textContent).toContain('10 s elapsed')
+    act(() => vi.advanceTimersByTime(1000))
+    expect(container.textContent).toContain('11 s elapsed')
+  } finally {
+    vi.unstubAllGlobals()
+  }
+})
+
 it.each([
   [MyTasksView, { groups: [] }, { groups }, 'No tasks to show.', 'Loading tasks'],
   [MyAgentsWorkView, { agents: [] }, { agents: [{ id: 'idle', name: 'Idle agent', computer: here,

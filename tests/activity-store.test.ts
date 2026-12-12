@@ -166,8 +166,7 @@ it('keeps recurring desktop renderer reads at least ten seconds apart outside ac
       if (!callback || !delay) return
       const call = callback.getText(source)
       const argument = delay.getText(source)
-      const clockOnly = call === '() => setNow(Date.now())' ||
-        (file === 'work/useCrossProjectViews.ts' && call === '() => setReads(current => ({ ...current, now: Date.now() }))')
+      const clockOnly = call === '() => setNow(Date.now())'
       if (clockOnly || fastSteps.has(file + ':' + argument)) return
       if (file === 'work/SparkyPanel.tsx' && call === 'check' && argument === 'delay') {
         expect(delays.get('PROPOSAL_READ_GAP_MS')).toBeGreaterThanOrEqual(10_000)

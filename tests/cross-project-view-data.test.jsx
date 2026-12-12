@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import React, { act } from 'react'
+import React, { act, Profiler } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { BoardStore } from '../src/renderer/src/work/activity-store'
@@ -64,9 +64,10 @@ function Harness({ input }) {
   return null
 }
 
-async function render(update = {}) {
+async function render(update = {}, onRender) {
   input = { ...input, ...update }
-  await act(async () => { root.render(<Harness input={input} />) })
+  const view = <Harness input={input} />
+  await act(async () => { root.render(onRender ? <Profiler id="cross-project" onRender={onRender}>{view}</Profiler> : view) })
 }
 
 const send = event => act(async () => {
@@ -144,6 +145,74 @@ it('keeps failures independent and recovers through manual and scheduled refresh
   expect(current.errors).toEqual([])
 })
 
+it('does not commit the visible idle view between scheduled reads', async () => {
+  const commits = vi.fn()
+  await render({ work: [] }, commits)
+  commits.mockClear()
+  for (let second = 0; second < 9; second++) await tick(1_000)
+  expect(api.nodes.call).not.toHaveBeenCalled()
+  expect(commits).not.toHaveBeenCalled()
+})
+
+it('expires each remote work snapshot exactly twenty seconds after its response', async () => {
+  const first = deferred()
+  const second = deferred()
+  const refreshPending = deferred()
+  api.nodes.call.mockImplementation(id => (id === 'alpha' ? first : second).promise)
+  await render({ nodes: [node('alpha'), node('beta')] })
+
+  await tick(2_500)
+  await act(async () => first.resolve([run]))
+  await tick(300)
+  const other = { ...run, taskId: 'other' }
+  await act(async () => second.resolve([other]))
+  api.nodes.call.mockReturnValue(refreshPending.promise)
+
+  await tick(19_699)
+  expect(computer('alpha').work).toEqual([run])
+  expect(computer('beta').work).toEqual([other])
+  await tick(1)
+  expect(computer('alpha').work).toBeUndefined()
+  expect(computer('beta').work).toEqual([other])
+  await tick(299)
+  expect(computer('beta').work).toEqual([other])
+  await tick(1)
+  expect(computer('beta').work).toBeUndefined()
+})
+
+it('shows no expired work after reopening or reconnecting before the new reply', async () => {
+  let onWindowVisible
+  vi.stubGlobal('runtimeLifecycle', {
+    windowVisible: async () => true,
+    onWindowVisible(listener) {
+      onWindowVisible = listener
+      return () => {}
+    },
+  })
+  const setVisible = value => act(async () => onWindowVisible(value))
+  const oldConnection = deferred()
+  const newConnection = deferred()
+  await render({ nodes: [node('alpha')] })
+  expect(computer('alpha').work).toEqual([run])
+  await setVisible(false)
+  await tick(21_000)
+  expect(api.nodes.call).toHaveBeenCalledOnce()
+  api.nodes.call.mockReturnValueOnce(oldConnection.promise).mockReturnValueOnce(newConnection.promise)
+
+  await setVisible(true)
+  expect(computer('alpha').work).toBeUndefined()
+  expect(api.nodes.call).toHaveBeenCalledTimes(2)
+  await render({ nodes: [node('alpha', 'offline')] })
+  await render({ nodes: [{ ...node('alpha'), linkedAt: 2 }] })
+  expect(computer('alpha').work).toBeUndefined()
+  await act(async () => oldConnection.resolve([run]))
+  expect(computer('alpha').work).toBeUndefined()
+  expect(api.nodes.call).toHaveBeenCalledTimes(3)
+  const resumed = { ...run, taskId: 'new after reconnect' }
+  await act(async () => newConnection.resolve([resumed]))
+  expect(computer('alpha').work).toEqual([resumed])
+})
+
 it('stops periodic reads while hidden, applies live events and catches up when visible', async () => {
   let visibility = 'visible'
   const state = vi.spyOn(document, 'visibilityState', 'get').mockImplementation(() => visibility)
@@ -156,18 +225,21 @@ it('stops periodic reads while hidden, applies live events and catches up when v
     await setVisibility('hidden')
     api.nodes.call.mockClear()
     api.projects.sparky.decisions.mockClear()
-    const stoppedAt = current.now
+    const paused = current.snapshot
     await tick(45_000)
     expect(api.nodes.call).not.toHaveBeenCalled()
     expect(api.projects.sparky.decisions).not.toHaveBeenCalled()
-    expect(current.now).toBe(stoppedAt)
+    expect(current.snapshot).toBe(paused)
     await send({ type: 'tasks/delta', projectId: 'local', version: 1, epoch: 'epoch', revision: 2, added: [card('live while hidden')], removed: ['local card'], changed: [] })
     expect(snapshotProject('local').board.tasks).toEqual([card('live while hidden')])
 
+    const remote = api.nodes.call.getMockImplementation()
+    const resumed = { ...run, taskId: 'new after reopen' }
+    api.nodes.call.mockImplementation((id, method, args) => method === 'tasks.work' ? [resumed] : remote(id, method, args))
     await setVisibility('visible')
     expect(api.nodes.call.mock.calls.some(([, method]) => method === 'tasks.work')).toBe(true)
     expect(api.projects.sparky.decisions).toHaveBeenCalledExactlyOnceWith('local')
-    expect(current.now).toBeGreaterThan(stoppedAt)
+    expect(computer('alpha').work).toEqual([resumed])
   } finally { state.mockRestore() }
 })
 
