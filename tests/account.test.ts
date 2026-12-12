@@ -319,6 +319,7 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
   const calls: Array<{ url: string; method: string; protocol: string | null; authorization: string; dpop: string; body: unknown }> = []
   const handle = 'pcra_' + 'h'.repeat(43)
   const grantPrefix = '/kernel-execution/v1alpha1/grants/'
+  const reviewPath = '/kernel-reviews/v1alpha1/runtime/artifact'
   const grantRequestId = 's'.repeat(43)
   const grantTarget = 'sha256:' + 'e'.repeat(64)
   let wrongGrant = false
@@ -340,6 +341,7 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
         return response.end(JSON.stringify({ startRequestId: grantRequestId, targetDigest: wrongTarget ? 'sha256:' + 'f'.repeat(64) : grantTarget,
           token: 'pks_' + kind + '_' + 'T'.repeat(43), expiresAt: Date.now() + 10_000 }))
       }
+      if (request.url === reviewPath) return response.end(JSON.stringify({ text: 'Plan '.repeat(2_000) }))
       return response.end(JSON.stringify(request.url?.endsWith('/start') ? { expiresAt } : { status: 'approved', handle, expiresAt }))
     })
   })
@@ -442,10 +444,20 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
     wrongTarget = false
     wrongGrant = true
     await expect(service.cloudExecutionGrant('start', EVM, approval, signal)).rejects.toThrow('could not issue')
+    const review = { requestId: 'local-request', bindingId: 'binding', executionApprovalId: 'approval', targetDigest: grantTarget,
+      receiptId: 'receipt', stepId: 'step', reviewApprovalId: 'review-approval', reviewRevision: 7, part: 'plan' as const }
+    await expect(service.cloudReviewArtifact(EVM, review, signal)).resolves.toEqual({ text: 'Plan '.repeat(2_000) })
+    const reviewCall = calls.at(-1)!
+    expect(reviewCall).toMatchObject({ url: reviewPath, method: 'POST', protocol: 'TLSv1.3', body: review })
+    expect(signedBy(reviewCall.dpop, proofKey(reviewCall.dpop)!, 'dpop+jwt')).toMatchObject({
+      htm: 'POST', htu: PERKOS_API + reviewPath,
+      ath: createHash('sha256').update(reviewCall.authorization.slice(5)).digest('base64url'),
+    })
     await service.signOut()
     await expect(service.cloudBrowserReservation('collect', EVM, collect, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudExecutionGrant('follow', EVM, approval, signal)).rejects.toThrow('matching PerkOS wallet')
-    expect(calls).toHaveLength(10)
+    await expect(service.cloudReviewArtifact(EVM, review, signal)).resolves.toBeUndefined()
+    expect(calls).toHaveLength(11)
   } finally {
     wire.mockImplementation(actualHttps.request)
     fetch.mockRestore()

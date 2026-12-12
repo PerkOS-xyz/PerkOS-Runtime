@@ -348,7 +348,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'tasks.deskHandoffs', 'tasks.offerDeskHandoff', 'tasks.decideDeskHandoff', 'tasks.createDeskHandoffFollowUp', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck', 'tasks.linkedDeskOfferFile',
     'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile', 'tasks.knowledgeEvidence', 'chats.knowledgeEvidence', 'desks.activationSummary', 'desks.updateFromFile',
     'projects.previewDeskExport', 'projects.saveDeskExport',
-    'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard',
+    'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan',
     'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow', 'tasks.linkReviewCriterionEvidence', 'tasks.commentOnReview', REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK,
     'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer', 'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.provisionCloudReservationKey', 'windows.visible'])
   protectedWindowCalls.add(REVIEW_CRITERION_DIFF)
@@ -370,8 +370,8 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     }))
   }
   const stop = forwardEvents(ctx, send, { gatherForWindow: true })
-  const stopKernelView = ctx.on('kernel-execution/view-changed', projectId => {
-    const notice: CoreEvent = { type: 'kernel-execution/view-changed', projectId }
+  const stopKernelView = ctx.on('kernel-execution/view-changed', (projectId, cloudReview) => {
+    const notice: CoreEvent = { type: 'kernel-execution/view-changed', projectId, ...(cloudReview && { cloudReview }) }
     for (const target of windows?.all() ?? [window]) {
       try {
         if (!target.isDestroyed() && !target.webContents.isDestroyed()) target.webContents.send(EVENT_CHANNEL, notice)

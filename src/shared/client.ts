@@ -115,6 +115,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       follow: (id, runId, replay) => call('kernelExecution.follow', id, runId, replay),
       cloudBoard: (id, taskId) => call('kernelExecution.cloudBoard', id, taskId),
       startCloudBoard: (id, taskId, revision) => call('kernelExecution.startCloudBoard', id, taskId, revision),
+      openCloudReviewPlan: (id, taskId, selection) => call('kernelExecution.openCloudReviewPlan', id, taskId, selection),
       previewCloudTransfer: id => call('kernelExecution.previewCloudTransfer', id),
       confirmCloudTransferPreview: (id, revision) => call('kernelExecution.confirmCloudTransferPreview', id, revision),
       reserveCloudTransfer: (id, revision) => call('kernelExecution.reserveCloudTransfer', id, revision),

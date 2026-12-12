@@ -2588,7 +2588,7 @@ export type CoreEvent =
   // Notes in a knowledge scope changed, here or in the folder.
   | { type: 'knowledge'; scopeId: string }
   /** Desktop-only notice. Run details require a separate authorized read. */
-  | { type: 'kernel-execution/view-changed'; projectId: string }
+  | { type: 'kernel-execution/view-changed'; projectId: string; cloudReview?: true }
   | { type: 'knowledge/personal'; scopeId: string; noteId: string; found: PersonalData[]; at: number }
   // The person changed a privacy label in this computer's window: all of this computer's labels.
   | { type: 'knowledge/privacy'; privacy: KnowledgePrivacy }
@@ -2698,6 +2698,7 @@ export interface PerkosApi {
   kernelExecution: {
     cloudBoard(projectId: string, taskId: string): Promise<import('./kernel-execution').KernelCloudBoardView | undefined>
     startCloudBoard(projectId: string, taskId: string, revision: string): Promise<import('./kernel-execution').KernelCloudBoardView>
+    openCloudReviewPlan(projectId: string, taskId: string, selection?: import('./kernel-execution').KernelCloudReviewSelection): Promise<import('./kernel-execution').KernelCloudReviewPlan | undefined>
     view(projectId: string): Promise<import('./kernel-execution').KernelExecutionView>
     start(projectId: string, taskId: string, taskRevision: number): Promise<import('./kernel-execution').KernelAdmissionView>
     retryDetails(projectId: string, originalRunId: string): Promise<import('./kernel-execution').KernelRetryDetails | null>

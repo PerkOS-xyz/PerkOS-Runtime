@@ -5,20 +5,21 @@ import { checkServerIdentity } from 'node:tls'
 import { isDeepStrictEqual } from 'node:util'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { type RawData, WebSocket } from 'ws'
-import type { KernelAdmissionView, KernelCloudBoardView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudReservationStatus, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelExecutionView, KernelProjectTarget, KernelRetryDetails, KernelRunView } from '../../shared/kernel-execution'
+import type { KernelAdmissionView, KernelCloudBoardView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudReservationStatus, KernelCloudReviewPlan, KernelCloudReviewSelection, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelExecutionView, KernelProjectTarget, KernelRetryDetails, KernelRunView } from '../../shared/kernel-execution'
 import { kernelRunCanRetry } from '../../shared/kernel-execution'
 import { neverStarted } from '../../shared/routing'
 import { waitingForTask } from '../../shared/tasks'
 import { projectScope } from './board'
 import { field } from './json'
 import { kernelPayloadDigest, reserveKernelCloudTransfer } from './kernel-cloud-reservation'
-import type { CloudBoardAccountCredentials } from './kernel-cloud-account-credentials'
+import { cloudExecutionTargetDigest, type CloudBoardAccountCredentials } from './kernel-cloud-account-credentials'
 import type { CloudBoardEnrollment, CloudBoardEnrollmentLoader } from './kernel-cloud-profile'
+import { verifiedCloudReviewPlan, type CloudReviewArtifactRequest } from './kernel-cloud-review-artifact'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
   interface Context { kernelExecution: KernelExecution }
-  interface Events { 'kernel-execution/view-changed'(projectId: string): void }
+  interface Events { 'kernel-execution/view-changed'(projectId: string, cloudReview?: true): void }
 }
 
 const version = 'perkos.execution/v1alpha1'
@@ -72,6 +73,7 @@ interface CloudReviewReference {
   stepId: string
   approvalId: string
   reviewRevision: number
+  invalidated?: true
 }
 
 interface Run extends KernelRunView {
@@ -240,6 +242,10 @@ export class KernelExecution extends Service {
   private readonly cloudConfirmations = new Map<string, Promise<KernelCloudTransferReceipt | null>>()
   private readonly active = new Map<string, ActiveWatch>()
   private readonly starts = new Map<string, Promise<KernelAdmissionView>>()
+  private cloudReviewAbort = new AbortController()
+  private cloudReviewGeneration = 1
+  private cloudReviewAccessed = false
+  private cloudReviewHistory?: { anchor: string; session: string }
   private stopped = false
 
   constructor(ctx: Context, { dataDir, cloudReservation, cloudBoard, loadCloudBoard, cloudCredentials }: {
@@ -276,10 +282,16 @@ export class KernelExecution extends Service {
     ctx.effect(() => () => {
       this.stopped = true
       this.reservationAbort.abort()
+      this.cloudReviewAbort.abort()
       for (const { socket, retry } of this.active.values()) {
         clearTimeout(retry)
         socket?.terminate()
       }
+    })
+    ctx.on('account/changed', () => this.invalidateCloudReview())
+    ctx.on('board/changed', ({ projectId }) => {
+      const cloud = this.cloudBoard
+      if (cloud?.runtimeProjectId === projectId && !this.watchAllowed(cloud)) this.invalidateCloudReview()
     })
     for (const [profile, { data }] of this.journals) {
       if (!this.watchAllowed(profile)) continue
@@ -417,6 +429,71 @@ export class KernelExecution extends Service {
     const problem = run.problem ?? (!finished && !current ? 'connection' : undefined)
     return { state: admission!.state, revision: profile.intent, receiptId: admission!.receiptId,
       run: { runId: run.runId, attemptId: run.attemptId, state: run.state, problem } }
+  }
+
+  private invalidateCloudReview(): void {
+    if (!this.cloudBoard || !this.cloudReviewAccessed) return
+    this.cloudReviewAccessed = false
+    this.cloudReviewAbort.abort()
+    this.cloudReviewAbort = new AbortController()
+    this.cloudReviewGeneration++
+    this.cloudReviewHistory = undefined
+    this.ctx.emit('kernel-execution/view-changed', this.cloudBoard.runtimeProjectId, true)
+  }
+
+  private cloudPlanContext(projectId: string, taskId: string) {
+    const profile = this.cloudBoard
+    const approval = profile?.approval
+    if (this.stopped || !profile || !approval || profile.runtimeProjectId !== projectId || profile.localTaskId !== taskId ||
+      !this.watchAllowed(profile)) return
+    const session = this.cloudAccountCurrent(profile)
+    const journal = this.journals.get(profile)?.data
+    const view = this.cloudBoardState(projectId, taskId)
+    const run = this.cloudRun(profile)
+    const attemptId = run?.attemptId
+    if (!session || !journal || journal.cloudAccountSession !== session || !id(journal.cloudStartRequestId) ||
+      view?.state !== 'committed' || !id(view.receiptId) || view.run?.problem !== undefined ||
+      !id(run?.runId) || !id(attemptId) || !Array.isArray(run.cloudReviews)) return
+    const reviews = run.cloudReviews.filter(ref => ref?.attemptId === attemptId && id(ref.stepId) &&
+      id(ref.approvalId) && revision(ref.reviewRevision))
+    const anchor = reviews.at(-1)
+    if (!anchor || anchor.invalidated) return
+    return { profile, approval, session, receiptId: view.receiptId, runId: run.runId, attemptId, reviews, anchor }
+  }
+
+  async openCloudReviewPlan(projectId: string, taskId: string, selection?: KernelCloudReviewSelection): Promise<KernelCloudReviewPlan | undefined> {
+    const current = this.cloudPlanContext(projectId, taskId)
+    const account = this.ctx.get('account')
+    const credentials = this.cloudCredentials
+    if (!current || !account || !credentials) return
+    const generation = this.cloudReviewGeneration
+    const { profile, approval, session, receiptId, anchor, reviews, runId, attemptId } = current
+    const history = this.cloudReviewHistory
+    const sameStep = reviews.filter(ref => ref.stepId === anchor.stepId)
+    if (selection && (selection.generation !== generation || history?.anchor !== anchor.approvalId ||
+      history?.session !== session || selection.revision >= anchor.reviewRevision)) return
+    const chosen = selection ? sameStep.find(ref => ref.reviewRevision === selection.revision) : anchor
+    if (!chosen) return
+    this.cloudReviewAccessed = true
+    const signal = this.cloudReviewAbort.signal
+    const stillCurrent = () => {
+      const live = this.cloudPlanContext(projectId, taskId)
+      return !signal.aborted && live?.session === session && live.receiptId === receiptId &&
+        live.runId === runId && live.attemptId === attemptId && live.anchor.approvalId === anchor.approvalId
+    }
+    if (!await credentials.available(profile) || !stillCurrent()) return
+    const request: CloudReviewArtifactRequest = {
+      requestId: randomUUID(), bindingId: approval.bindingId, executionApprovalId: approval.approvalId,
+      targetDigest: cloudExecutionTargetDigest(profile), receiptId, stepId: chosen.stepId,
+      reviewApprovalId: chosen.approvalId, reviewRevision: chosen.reviewRevision, part: 'plan',
+    }
+    const reply = await account.cloudReviewArtifact(profile.accountId, request, signal)
+    if (!stillCurrent() || !await credentials.available(profile) || !stillCurrent()) return
+    const text = verifiedCloudReviewPlan(reply, request, { runId, attemptId })
+    if (text === undefined) { this.invalidateCloudReview(); return }
+    this.cloudReviewHistory = { anchor: anchor.approvalId, session }
+    const previousRevision = Math.max(0, ...sameStep.filter(ref => ref.reviewRevision < chosen.reviewRevision).map(ref => ref.reviewRevision))
+    return { text, generation, revision: chosen.reviewRevision, ...(previousRevision > 0 && { previousRevision }) }
   }
 
   async startCloudBoard(projectId: string, taskId: string, revision: string): Promise<KernelCloudBoardView> {
@@ -790,6 +867,8 @@ export class KernelExecution extends Service {
     const viewChanged = previous === undefined || previous.attemptId !== run.attemptId
       || previous.state !== run.state || previous.problem !== run.problem
     this.save(profile, { ...journal, runs: { ...journal.runs, [run.runId]: run } }, viewChanged)
+    if (profile === this.cloudBoard && (previous?.cloudReviews !== run.cloudReviews ||
+      previous?.attemptId !== run.attemptId || previous?.problem !== run.problem)) this.invalidateCloudReview()
   }
 
   private watch(profile: Profile, runId: string, retryAccess = false): void {
@@ -903,6 +982,15 @@ export class KernelExecution extends Service {
           // The locator and cursor are saved together. Cached locators carry no current permissions.
           if (!recorded) next.cloudReviews = [...previous, review]
         }
+        if (cloud && matchesCloudRun && eventType === 'approval.invalidated' && Array.isArray(next.cloudReviews)) {
+          const revoked = field(field(event, 'payload'), 'resource')
+          const approvalId = field(revoked, 'id')
+          const locator = next.cloudReviews.find(ref => ref.approvalId === approvalId && ref.attemptId === attemptId &&
+            ref.stepId === field(event, 'stepId') && ref.invalidated === undefined)
+          if (field(revoked, 'kind') === 'ExecutionApproval' && locator) {
+            next.cloudReviews = next.cloudReviews.map(ref => ref === locator ? { ...ref, invalidated: true } : ref)
+          }
+        }
         this.updateRun(profile, next)
         if (relevant && cloud && !replayPending) watch.confirmed = true
         if (terminal.has(next.state)) { socket.close(); return false }
@@ -956,6 +1044,7 @@ export class KernelExecution extends Service {
         return
       }
       if (current.problem === 'access' || current.problem === 'cursor') return
+      if (cloud) this.invalidateCloudReview()
       if (!cloud) {
         try { this.updateRun(profile, { ...current, problem: 'connection' }) } catch { return }
       }
