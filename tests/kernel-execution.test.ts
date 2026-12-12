@@ -266,10 +266,14 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     .mockRejectedValueOnce(new Error('The Kernel did not confirm transfers.destination.receive.'))
     .mockImplementation(async ({ intent }) => ({ state: 'pending-import', intentKey: intent.intentKey,
       sourceReceiptId: 'source_receipt', receiptId: 'destination_receipt', recordedAt: new Date().toISOString() }))
-  const attestation = { taskId: 'archived_task', taskRevision: 1, sourceReceiptId: 'source_receipt',
-    sourceReceiptDigest: 'sha256:' + 'b'.repeat(64), payloadDigest: 'sha256:' + 'a'.repeat(64) }
+  const sourceReceipt = { receiptId: 'source_receipt' }
+  const sourceReceiptDigest = CloudReservation.kernelPayloadDigest(sourceReceipt)
+  const attestation = { taskId: 'archived_task', taskRevision: 1, sourceReceiptId: sourceReceipt.receiptId,
+    sourceReceiptDigest, payloadDigest: 'sha256:' + 'a'.repeat(64) }
   const signature = 'p'.repeat(86)
-  const proofs = { source: { type: 'perkos.source-transfer-proof/v1', accountId: account.wallet, receipt: {}, signature }, content: { attestation, signature }, provenance: { signature, provenance: {
+  const manifest = { sourceReceiptId: sourceReceipt.receiptId, sourceReceiptDigest, recordedAt: new Date(0).toISOString() }
+  const proofs = { source: { type: 'perkos.source-transfer-proof/v1', accountId: account.wallet, receipt: sourceReceipt, signature },
+    manifest: { manifest, signature }, content: { attestation, signature }, provenance: { signature, provenance: {
     format: 'perkos.source-task-provenance/v1', sourceReceiptId: attestation.sourceReceiptId, sourceReceiptDigest: attestation.sourceReceiptDigest,
     contentAttestationDigest: CloudReservation.kernelPayloadDigest(attestation),
     createdMs: 0, updatedMs: 0, sourceCommitId: 'commit', creationEventId: 'creation_event', creationEventAt: new Date(0).toISOString(),
@@ -277,7 +281,13 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
       payloadDigest: attestation.payloadDigest, body: { status: 'retired' } },
   } } }
   const archiveDigest = 'sha256:' + 'd'.repeat(64)
-  const content = { contentBase64Url: 'YWJj', proofs, coverageProof: { coverage: { archiveDigest }, signature } }
+  const coverage = { format: 'perkos.single-task-source-coverage/v1', archiveDigest,
+    sourceReceiptId: sourceReceipt.receiptId, sourceReceiptDigest, taskId: attestation.taskId,
+    manifestDigest: CloudReservation.kernelPayloadDigest(manifest),
+    materializationDigest: CloudReservation.kernelPayloadDigest({ taskId: attestation.taskId, taskRevision: 1,
+      createdMs: 0, updatedMs: 0, payloadDigest: attestation.payloadDigest, provenance: proofs.provenance.provenance }),
+    principalContinuity: 'unverified' }
+  const content = { contentBase64Url: 'YWJj', proofs, coverageProof: { coverage, signature } }
   const loadArchive = vi.spyOn(CloudReservation, 'readKernelCloudArchive').mockResolvedValue(content)
   const staged = { state: 'staged' as const, receiptId: 'kernel-stage-receipt' }
   const stageSend = vi.spyOn(CloudReservation, 'stageKernelCloudArchive').mockResolvedValue(staged)
@@ -658,7 +668,8 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     expect(openActivationUrl).toHaveBeenCalledExactlyOnceWith(activationPage + '#' + code)
     expect(requestActivationGrant).not.toHaveBeenCalled()
     expect(activateSend).not.toHaveBeenCalled()
-    expect(existsSync(join(dir, 'kernel-cloud-reservations', preview.key + '.activate.json'))).toBe(false)
+    const activationFile = join(dir, 'kernel-cloud-reservations', preview.key + '.activate.json')
+    expect(existsSync(activationFile)).toBe(false)
     requestActivationGrant.mockImplementationOnce(async () => {
       ctx.emit('account/changed', undefined)
       return { token: permit, expiresAt }
@@ -667,19 +678,43 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     expect(activateSend).not.toHaveBeenCalled()
     requestArchiveGrant.mockResolvedValueOnce(grant)
     await expect(readArchive(eligible.revision)).resolves.toBe(true)
-    activateSend.mockRejectedValueOnce(new Error('Lost activation response.'))
+    const expectedRequestDigest = CloudReservation.kernelPayloadDigest({
+      destinationReceiptId: archive.destinationReceiptId, materializedReceiptId: materialized.receiptId, coverage,
+    })
+    activateSend.mockImplementationOnce(async () => {
+      expect(readJson(activationFile, undefined)).toMatchObject({ state: 'request-started', archiveDigest,
+        activationRequestDigest: expectedRequestDigest })
+      throw new Error('Lost activation response.')
+    })
     await expect(activate()).rejects.toThrow('Lost activation')
+    const pendingActivation = readJson(activationFile, undefined) as Record<string, unknown>
     expect(display().activation).toEqual({ state: 'request-started' })
     desktop?.dispose()
     await ctx.fiber.dispose()
     ctx = await boot(dir)
     await load()
+    expect(display().activation).toEqual({ state: 'request-started' })
+    expect(readJson(activationFile, undefined)).toEqual(pendingActivation)
     await expect(activate()).rejects.toThrow('Load the exact approved archive')
     requestArchiveGrant.mockResolvedValueOnce(grant)
-    loadArchive.mockResolvedValueOnce({ ...content, coverageProof: { coverage: { archiveDigest: 'sha256:' + 'e'.repeat(64) }, signature } })
+    loadArchive.mockResolvedValueOnce({ ...content, coverageProof: { coverage: { ...coverage, archiveDigest: 'sha256:' + 'e'.repeat(64) }, signature } })
     await expect(readArchive(eligible.revision)).resolves.toBe(true)
     await expect(activate()).rejects.toThrow('original approved archive')
     await expect(approve()).rejects.toThrow('original approved archive')
+    const anotherManifest = { ...manifest, recordedAt: new Date(1).toISOString() }
+    requestArchiveGrant.mockResolvedValueOnce(grant)
+    loadArchive.mockResolvedValueOnce({ ...content, proofs: { ...proofs, manifest: { manifest: anotherManifest, signature } },
+      coverageProof: { coverage: { ...coverage, manifestDigest: CloudReservation.kernelPayloadDigest(anotherManifest) }, signature } })
+    await expect(readArchive(eligible.revision)).resolves.toBe(true)
+    await expect(activate()).rejects.toThrow('original approved archive coverage')
+    expect(readJson(activationFile, undefined)).toEqual(pendingActivation)
+    expect(activateSend).toHaveBeenCalledTimes(1)
+    writeJson(activationFile, { ...pendingActivation, activationRequestDigest: null })
+    expect(display().activation).toEqual({ state: 'needs-recovery' })
+    const { activationRequestDigest: _legacyDigest, ...legacyActivation } = pendingActivation
+    writeJson(activationFile, legacyActivation)
+    expect(display().activation).toEqual({ state: 'request-started' })
+    expect(readJson(activationFile, undefined)).toEqual(legacyActivation)
     requestArchiveGrant.mockResolvedValueOnce(grant)
     await expect(readArchive(eligible.revision)).resolves.toBe(true)
     await expect(Promise.all([activate(), activate()])).resolves.toEqual([activated, activated])
@@ -692,9 +727,16 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     expect(display().activationApprovalAvailable).toBeUndefined()
     await expect(approve()).rejects.toThrow('preview')
     expect(openActivationUrl).toHaveBeenCalledTimes(1)
-    const activationRecord = readFileSync(join(dir, 'kernel-cloud-reservations', preview.key + '.activate.json'), 'utf8')
+    const activationRecord = readFileSync(activationFile, 'utf8')
+    expect(JSON.parse(activationRecord)).toEqual({ key: pendingActivation.key, archiveDigest,
+      activationRequestDigest: expectedRequestDigest, ...activated })
     for (const secret of [permit, content.contentBase64Url, signature]) expect(activationRecord).not.toContain(secret)
+    const legacyCompleted = { ...legacyActivation, ...activated }
+    writeJson(activationFile, legacyCompleted)
+    ctx.emit('account/changed', undefined)
+    expect(display().activation).toEqual(activated)
     await expect(activate()).resolves.toEqual(activated)
+    expect(readJson(activationFile, undefined)).toEqual(legacyCompleted)
     expect(activateSend).toHaveBeenCalledTimes(2)
     requestArchiveGrant.mockResolvedValueOnce(grant)
     loadArchive.mockImplementationOnce(async () => {

@@ -11,7 +11,7 @@ import { neverStarted } from '../../shared/routing'
 import { waitingForTask } from '../../shared/tasks'
 import { projectScope } from './board'
 import { field } from './json'
-import { activateKernelCloudTask, archiveMaterializationProofs, cloudActivationArchiveDigest, cloudStagingAttestationDigest, kernelPayloadDigest, materializationProofs, materializeKernelCloudTask,
+import { activateKernelCloudTask, archiveMaterializationProofs, cloudActivationArchiveDigest, cloudActivationRequestDigest, cloudStagingAttestationDigest, kernelPayloadDigest, materializationProofs, materializeKernelCloudTask,
   readKernelCloudArchive, reserveKernelCloudTransfer, stageKernelCloudArchive, type ArchivedTaskExportGrant,
   type MaterializationProofs } from './kernel-cloud-reservation'
 import type { CloudArchiveExportRequest, createCloudActivationGrantClient, createCloudMaterializationGrantClient, createCloudStagingGrantClient } from './kernel-cloud-grant'
@@ -247,17 +247,20 @@ type StageRecord = { proof: string; proofs?: MaterializationProofs; result: { st
 type MaterializationReceipt = Extract<KernelCloudMaterializationState, { state: 'materialized' }>
 
 type ActivationReceipt = Extract<KernelCloudActivationState, { state: 'activated' }>
-type ActivationRecord = { archiveDigest: string; result: ActivationReceipt | { state: 'request-started' } }
+type ActivationRecord = { archiveDigest: string; activationRequestDigest?: string; result: ActivationReceipt | { state: 'request-started' } }
 
 function readActivationRecord(file: string, key: string): ActivationRecord | undefined {
   const value = reservationJournal(file)
   if (value === undefined) return
   const archiveDigest = field(value, 'archiveDigest')
-  if (field(value, 'key') === key && typeof archiveDigest === 'string' && /^sha256:[a-f0-9]{64}$/.test(archiveDigest)) {
+  const activationRequestDigest = field(value, 'activationRequestDigest')
+  if (field(value, 'key') === key && typeof archiveDigest === 'string' && /^sha256:[a-f0-9]{64}$/.test(archiveDigest) &&
+    (activationRequestDigest === undefined || typeof activationRequestDigest === 'string' && /^sha256:[a-f0-9]{64}$/.test(activationRequestDigest))) {
     const state = field(value, 'state')
     const receiptId = field(value, 'receiptId')
-    if (state === 'request-started') return { archiveDigest, result: { state } }
-    if (state === 'activated' && id(receiptId)) return { archiveDigest, result: { state, receiptId } }
+    const attempt = { archiveDigest, activationRequestDigest }
+    if (state === 'request-started') return { ...attempt, result: { state } }
+    if (state === 'activated' && id(receiptId)) return { ...attempt, result: { state, receiptId } }
   }
   throw new Error('Restore the original activation record for this materialized task.')
 }
@@ -958,7 +961,12 @@ export class KernelExecution extends Service {
     }
     const archiveDigest = cloudActivationArchiveDigest(loaded.archive)
     if (stored && stored.archiveDigest !== archiveDigest) throw new Error('Recover activation with the original approved archive.')
-    return { loaded, subject: { ...current.plan.subject, sourceReceiptId: current.sourceReceiptId, materializedReceiptId, archiveDigest } }
+    const subject = { ...current.plan.subject, sourceReceiptId: current.sourceReceiptId, materializedReceiptId, archiveDigest }
+    const activationRequestDigest = cloudActivationRequestDigest(loaded.archive, subject)
+    if (stored?.activationRequestDigest && stored.activationRequestDigest !== activationRequestDigest) {
+      throw new Error('Recover activation with the original approved archive coverage.')
+    }
+    return { loaded, subject, activationRequestDigest }
   }
 
   async openCloudActivationApproval(projectId: string, revision: string, materializedReceiptId: string): Promise<void> {
@@ -970,7 +978,7 @@ export class KernelExecution extends Service {
     const file = this.activationFile(current.plan.intent.intentKey)
     const stored = readActivationRecord(file, current.key)
     if (stored?.result.state === 'activated') throw new Error(cloudPreviewChanged)
-    const { loaded, subject } = this.activationSubject(current, revision, materializedReceiptId, stored)
+    const { loaded, subject, activationRequestDigest } = this.activationSubject(current, revision, materializedReceiptId, stored)
     const signal = this.materializationAccess.signal
     const check = () => {
       signal.throwIfAborted()
@@ -978,7 +986,7 @@ export class KernelExecution extends Service {
       if (this.loadedArchive !== loaded || !isDeepStrictEqual(read(), current) ||
         !isDeepStrictEqual(readActivationRecord(file, current.key), stored)) throw new Error(cloudPreviewChanged)
     }
-    await open({ ...current.plan, subject }, digest([current.key, subject.archiveDigest]), check, signal)
+    await open({ ...current.plan, subject }, digest([current.key, activationRequestDigest]), check, signal)
   }
 
   async activateCloudTransferTask(projectId: string, revision: string, materializedReceiptId: string): Promise<ActivationReceipt> {
@@ -990,7 +998,7 @@ export class KernelExecution extends Service {
     const file = this.activationFile(current.plan.intent.intentKey)
     const stored = readActivationRecord(file, current.key)
     if (stored?.result.state === 'activated') return stored.result
-    const { loaded, subject } = this.activationSubject(current, revision, materializedReceiptId, stored)
+    const { loaded, subject, activationRequestDigest } = this.activationSubject(current, revision, materializedReceiptId, stored)
     const { archiveDigest } = subject
     const active = this.activationRequests.get(current.key)
     if (active) return active
@@ -1002,11 +1010,13 @@ export class KernelExecution extends Service {
     const run = (async () => {
       const grant = await issue({ ...current.plan, subject }, signal)
       check()
-      writeJson(file, { key: current.key, archiveDigest, state: 'request-started' })
+      if (!isDeepStrictEqual(readActivationRecord(file, current.key), stored)) throw new Error(cloudPreviewChanged)
+      const attempt = { key: current.key, archiveDigest, activationRequestDigest }
+      writeJson(file, { ...attempt, state: 'request-started' })
       const receipt = await activateKernelCloudTask({ intent: current.plan.intent, destination: connector.destination,
         deviceIdentity: connector.deviceIdentity, subject, archive: loaded.archive, grant }, signal)
       check()
-      writeJson(file, { key: current.key, archiveDigest, ...receipt })
+      writeJson(file, { ...attempt, ...receipt })
       return receipt
     })().finally(() => this.activationRequests.delete(current.key))
     this.activationRequests.set(current.key, run)
