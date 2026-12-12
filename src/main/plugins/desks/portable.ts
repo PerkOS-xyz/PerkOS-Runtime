@@ -3,9 +3,7 @@ import { constants } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { isPortableDesk, MAX_PORTABLE_DESK_BYTES, parseDownloadedDesk, type Desk } from '../../../shared/desks'
 const MAX_OPEN_IMPORTS = 24
-const IMPORT_ID = /^local-import-[0-9a-f]{24}$/
-
-export const isDeskImport = (id: string): boolean => IMPORT_ID.test(id)
+export { isDeskImport } from '../../../shared/desks'
 
 export class PortableDesks {
   private readonly open = new Map<string, Desk>()

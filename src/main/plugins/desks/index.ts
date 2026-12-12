@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Project, Task } from '../../../shared/contract'
-import { DESK_FIRST_TASK_LIMITS, type DeskFirstTask, firstTaskSeat, seatAcceptsProfile } from '../../../shared/desk-wizard'
+import { DESK_FIRST_TASK_LIMITS, PORTABLE_FIRST_TASK_TOOLS_REQUIRED, type DeskFirstTask, firstTaskSeat, seatAcceptsProfile } from '../../../shared/desk-wizard'
 import { modelName } from '../../../shared/model-choice'
 import { ACCESS_LABEL, runtimeAccess, runtimeAccessNotice } from '../../../shared/setup'
 import { hasUnseen } from '../../../shared/unseen'
@@ -444,6 +444,9 @@ export class Desks extends Service {
     const power = answers.power
     const supportTriage = desk.id === SUPPORT_TRIAGE_DESK_ID
     const operationsSetup = firstTask !== undefined && desk.id === OPERATIONS_ROUTINE_DESK_ID
+    const firstSeat = firstTask === undefined ? undefined : firstTaskSeat(desk, input.deskId)
+    const portableSetup = firstSeat !== undefined && firstTaskSeat(desk) === undefined
+    if (portableSetup) power['project.review'] ??= 'person'
     if (operationsSetup && power['project.review'] === 'reviewer') throw new Error('Review the first Operations task yourself.')
     if (desk.columns) {
       if (!input.atTheWindow) throw new Error('Create custom boards in PerkOS Runtime on this computer.')
@@ -480,7 +483,6 @@ export class Desks extends Service {
       }
     }
 
-    const firstSeat = firstTask === undefined ? undefined : firstTaskSeat(desk)
     if (firstTask !== undefined) {
       const choice = firstSeat === undefined ? undefined : answers.seats[firstSeat.id]
       const existing = choice !== undefined && 'agentId' in choice ? this.ctx.bots.get(choice.agentId) : undefined
@@ -488,15 +490,15 @@ export class Desks extends Service {
       const theme = desk.id === THEME_STUDIO_DESK_ID
       const role = existing?.role.trim().toLowerCase()
       if (!agent || !firstSeat || role === 'reviewer'
-        || (theme && existing !== undefined && (role !== 'builder' || existing.id === sparkyOf(bots)?.id))) {
+        || ((theme || portableSetup) && existing !== undefined && (role !== 'builder' || existing.id === sparkyOf(bots)?.id))) {
         throw new Error('Choose a builder in the team step before confirming a first task.')
       }
       if (folder === undefined) throw new Error('Choose the working folder before confirming a first task.')
       const runtime = this.ctx.runtimes.get(agent.runtime)
       const notice = runtimeAccessNotice(agent.runtime, runtimeAccess(agent.runtime, runtime?.accessLevels), power['project.access'] ?? 'ask')
       if (notice !== undefined) throw new Error(notice)
-      if (theme && (runtime === undefined || (!runtime.worksInFolders && !this.ctx.get('engine')?.serves(runtime)))) {
-        throw new Error(THEME_STUDIO_FOLDER_TOOLS_REQUIRED)
+      if ((theme || portableSetup) && (runtime === undefined || (!runtime.worksInFolders && !this.ctx.get('engine')?.serves(runtime)))) {
+        throw new Error(portableSetup ? PORTABLE_FIRST_TASK_TOOLS_REQUIRED : THEME_STUDIO_FOLDER_TOOLS_REQUIRED)
       }
     }
 

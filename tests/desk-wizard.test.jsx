@@ -6,7 +6,7 @@ import { Context } from '@deepseek-ai/cordis'
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { answersOf, firstProblem, repositoryLines, seatCandidates, startState, stepProblem, summary, withLook } from '../src/shared/desk-wizard'
+import { answersOf, firstProblem, firstTaskSeat, repositoryLines, seatCandidates, startState, stepProblem, summary, withLook } from '../src/shared/desk-wizard'
 import { isActivity } from '../src/shared/chats'
 import { checkAnswers, deskCard, readDesk } from '../src/shared/desks'
 import { sparkyOf } from '../src/shared/setup'
@@ -72,6 +72,17 @@ it('shows one Sparky line with the takeover order in each new project chat', asy
     await ctx.fiber.dispose()
     rmSync(dataDir, { recursive: true, force: true })
   }
+})
+
+it('does not choose a first-task builder for ambiguous imports or catalogue Desks', () => {
+  const imported = readDesk({ ...supportDesk, id: 'inbox-response', name: 'Inbox Response' })
+  const preview = 'local-import-' + 'b'.repeat(24)
+  const seat = imported.seats[0]
+  expect(firstTaskSeat(imported, preview)?.id).toBe('triage')
+  expect(firstTaskSeat(imported, imported.id)).toBeUndefined()
+  expect(firstTaskSeat({ ...imported, seats: [seat, { ...seat, id: 'alternate' }] }, preview)).toBeUndefined()
+  expect(firstTaskSeat({ ...imported, seats: [{ ...seat, optional: true }] }, preview)).toBeUndefined()
+  expect(firstTaskSeat({ ...imported, repository: 'https://example.test/standalone' }, preview)).toBeUndefined()
 })
 
 describe('what the wizard starts with', () => {
@@ -490,6 +501,39 @@ describe('the wizard in the window', () => {
     expect(create.mock.calls[0][0].firstTask).toMatchObject({ requestId: expect.any(String),
       name: 'Add a booking form', prompt: 'Guests can book a table.', acceptance: 'A visitor can book a table.' })
     expect(created).toHaveBeenCalledExactlyOnceWith({ id: 'p9' }, task)
+  })
+
+  it.each([
+    { repo: false, access: 'ask', label: 'Ask first' },
+    { repo: true, access: 'full', label: 'Full access' },
+  ])('offers a first task for an imported Desk with $label', async ({ repo, access, label }) => {
+    const imported = readDesk({
+      ...supportDesk, id: 'inbox-response', name: 'Inbox Response',
+      steps: [...supportDesk.steps, { id: 'access', title: 'Access', questions: [{ id: 'choose-access', kind: 'power', asks: 'project.access' }] }],
+    })
+    const deskId = 'local-import-' + 'a'.repeat(24)
+    window.perkos.desks.pickFolder = async () => ({ ...look, repo, github: undefined, setup: undefined, checks: [] })
+    await act(async () => root.render(<DeskWizard deskId={deskId} getDesk={async () => imported} org={{ id: 'o1', name: 'Receiving business' }}
+      bots={[sparky]} runtimes={[runtime('codex', { tools: true, accessLevels: ['ask', 'full'] })]} onCreated={() => {}} onClose={() => {}} />))
+    await click('Choose folder')
+    await click('Next')
+    await click('Next')
+    if (access === 'full') await type('#desk-power-project-access', access)
+    await click('Next')
+    await read()
+    const option = container.querySelector('[aria-label="First task"] input[type="checkbox"]')
+    expect(option.checked).toBe(false)
+    await act(async () => option.click())
+    await type('#desk-first-task-name', 'Write the intake note')
+    await type('#desk-first-task-objective', 'Write a next action in the working folder.')
+    await type('#desk-first-task-acceptance', 'Cite the triage summary.')
+    expect(container.querySelector('[aria-label="First task"]').textContent).toContain(label)
+    expect(container.querySelector('.desk-makes').textContent).toContain('waits in Backlog')
+    await click('Create project and task')
+    expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      deskId, firstTask: expect.objectContaining({ name: 'Write the intake note' }),
+      answers: expect.objectContaining({ power: access === 'full' ? { 'project.access': 'full' } : {} }),
+    }))
   })
 
   it('previews the Theme designer and portable file before sending the setup to Sparky', async () => {
