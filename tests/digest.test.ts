@@ -101,7 +101,7 @@ it('preserves the protected call lists', () => {
     'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.retryDetails', 'kernelExecution.retry', 'kernelExecution.follow',
     'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan',
     'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
-    'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.selectCloudTransferTask',
+    'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.selectCloudTransferTask', 'kernelExecution.loadCloudTransferArchive',
     'kernelExecution.provisionCloudReservationKey',
     'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit',
     'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck', 'tasks.linkedDeskOfferFile', 'chats.knowledgeEvidence', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',

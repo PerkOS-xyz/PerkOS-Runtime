@@ -253,11 +253,21 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
     setError('')
     try {
       const result = await kernel.selectCloudTransferTask(projectId, revision)
-      if (result) setPreview(current => current?.taskSelection?.revision === revision ? { ...current, taskSelection: result } : current)
+      if (result) setPreview(await kernel.previewCloudTransfer(projectId))
     } catch (error) {
       setPreview(undefined)
       setError(error instanceof Error ? error.message : String(error))
     } finally { setBusy(false) }
+  }
+
+  async function loadArchive(revision: string): Promise<void> {
+    setBusy(true)
+    setError('')
+    setPreview(current => current && { ...current, archiveLoaded: undefined })
+    try {
+      if (await kernel.loadCloudTransferArchive(projectId, revision)) setPreview(await kernel.previewCloudTransfer(projectId))
+    } catch (error) { setError(error instanceof Error ? error.message : String(error)) }
+    finally { setBusy(false) }
   }
 
   const reservation = preview?.reservation
@@ -281,7 +291,13 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
         <p role="status">Cloud destination reserved. Import pending in the last receipt. Receipt <code>{reservation.receiptId}</code></p>
         {taskSelection ? <>
           <p>Archived task <code>{taskSelection.taskId}</code> · Revision {taskSelection.taskRevision}</p>
-          {taskSelection.selected ? <p role="status">Task selected on this computer. Export requires separate approval.</p>
+          {taskSelection.selected ? <>
+            <p role="status">{preview.archiveLoaded
+              ? 'The source confirmed the export. Staging requires separate approval.'
+              : 'Task selected on this computer. Export requires separate approval.'}</p>
+            {preview.archiveAvailable && !preview.archiveLoaded && <button type="button" className="ghost" disabled={busy}
+              onClick={() => void loadArchive(taskSelection.revision)}>Load approved archive</button>}
+          </>
             : <button type="button" className="ghost" disabled={busy} onClick={() => void selectTask(taskSelection.revision)}>
               Select archived task
             </button>}

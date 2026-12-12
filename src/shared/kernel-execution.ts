@@ -18,6 +18,8 @@ export interface KernelCloudTransferPreview {
   reservation?: KernelCloudReservationStatus
   approvalPending?: true
   taskSelection?: KernelCloudTransferTaskSelection
+  archiveAvailable?: true
+  archiveLoaded?: true
 }
 
 export interface KernelCloudTransferTaskSelection {

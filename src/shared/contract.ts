@@ -2708,6 +2708,7 @@ export interface PerkosApi {
     confirmCloudTransferPreview(projectId: string, revision: string): Promise<import('./kernel-execution').KernelCloudTransferReceipt | null>
     reserveCloudTransfer(projectId: string, revision: string): Promise<import('./kernel-execution').KernelCloudReservationReceipt | null>
     selectCloudTransferTask(projectId: string, revision: string): Promise<import('./kernel-execution').KernelCloudTransferTaskSelection | null>
+    loadCloudTransferArchive(projectId: string, revision: string): Promise<boolean>
     cancelCloudTransferApproval(projectId: string, revision: string): Promise<boolean>
     provisionCloudReservationKey(projectId: string): Promise<boolean>
   }

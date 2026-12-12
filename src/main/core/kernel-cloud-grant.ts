@@ -2,12 +2,14 @@ import { request } from 'node:https'
 import { isDeepStrictEqual } from 'node:util'
 import type { KernelProjectTarget } from '../../shared/kernel-execution'
 import { field } from './json'
-import type { reserveKernelCloudTransfer } from './kernel-cloud-reservation'
+import { archivedTaskExportCommand, validArchivedTaskSubject, type ArchivedTaskExportGrant, type ArchivedTaskSubject,
+  type reserveKernelCloudTransfer } from './kernel-cloud-reservation'
 
 type Reservation = Parameters<typeof reserveKernelCloudTransfer>[0]
 type Grant = Reservation['grant']
 export type CloudReservationRequest = Pick<Reservation, 'accountId' | 'principalId' | 'intent'> &
   { sourceOrigin: string; destinationOrigin: string }
+export type CloudArchiveExportRequest = CloudReservationRequest & { subject: ArchivedTaskSubject }
 
 interface Enrollment extends Omit<CloudReservationRequest, 'intent'> {
   bindingId: string
@@ -103,16 +105,38 @@ function issue(endpoint: URL, tls: Pick<IssuerTransport, 'ca' | 'key' | 'cert'>,
   })
 }
 
-/** Private issuer client for an explicitly enrolled host. The issuer establishes live device identity through
- * its authenticated host integration; the transport certificate only establishes the peer.
- * This function does not start login or read Account tokens. The chosen mode sends a single request. */
-export function createCloudReservationGrantClient({ origin, enrollment, ca, cert, key, mode,
-  resolveHumanConsent, resolveApprovalHandle }: Issuer) {
+function enrolledIssuer({ origin, enrollment, ca, cert, key }: IssuerTransport) {
   const { bindingId, accountId, principalId, sourceOrigin, destinationOrigin, source, destination } = structuredClone(enrollment)
   if (!httpsOrigin(origin) || !httpsOrigin(sourceOrigin) || !httpsOrigin(destinationOrigin) || sourceOrigin === destinationOrigin ||
     !ca.length || !cert.length || !key.length || !identifier(bindingId) || !identifier(principalId) ||
     !/^0x[a-f0-9]{40}$/.test(accountId) || !validTarget(source) || !validTarget(destination) ||
     !isDeepStrictEqual(source.scope, destination.scope) || isDeepStrictEqual(source, destination)) throw invalidEnrollment()
+  const copy = (value: string | Buffer) => typeof value === 'string' ? value : Buffer.from(value)
+  const tls = { ca: copy(ca), cert: copy(cert), key: copy(key) }
+  function verify(plan: CloudReservationRequest) {
+    if (!identifier(plan.intent.intentKey) || plan.accountId !== accountId || plan.principalId !== principalId ||
+      plan.sourceOrigin !== sourceOrigin || plan.destinationOrigin !== destinationOrigin ||
+      !isDeepStrictEqual(plan.intent.source, source) || !isDeepStrictEqual(plan.intent.destination, destination)) throw invalidEnrollment()
+  }
+  return { bindingId, accountId, origin, tls, verify }
+}
+
+function confirmedGrant(value: unknown, expected: Record<string, unknown>, credentialExpiry = Infinity) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw unavailable()
+  const { grantId, token, expiresAt, ...echo } = value as Record<string, unknown>
+  const expiry = typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN
+  const tokenId = typeof token === 'string' ? /^pt_([a-f0-9]{32})_[A-Za-z0-9_-]{43}$/.exec(token)?.[1] : undefined
+  const now = Date.now()
+  if (typeof token !== 'string' || tokenId === undefined || tokenId !== grantId || !isDeepStrictEqual(echo, expected) ||
+    typeof expiresAt !== 'string' || !Number.isFinite(expiry) || new Date(expiry).toISOString() !== expiresAt ||
+    expiry <= now || expiry > Math.min(now + grantLifetimeMs, credentialExpiry)) throw unavailable()
+  return { token, expiresAt }
+}
+
+/** Private issuer client for an explicitly enrolled host. */
+export function createCloudReservationGrantClient(issuer: Issuer) {
+  const { bindingId, accountId, origin, tls, verify } = enrolledIssuer(issuer)
+  const { mode, resolveHumanConsent, resolveApprovalHandle } = issuer
   const usesHandle = mode === 'approval-handle'
   const resolveApproval = usesHandle ? resolveApprovalHandle : resolveHumanConsent
   if (typeof resolveApproval !== 'function' || (usesHandle
@@ -120,16 +144,12 @@ export function createCloudReservationGrantClient({ origin, enrollment, ca, cert
     : (mode !== undefined && mode !== 'human-consent') || resolveApprovalHandle !== undefined)) throw invalidEnrollment()
   const approvalRequired = usesHandle ? approvalHandleRequired : consentRequired
   const endpoint = new URL(usesHandle ? reservePath : issuePath, origin)
-  const copy = (value: string | Buffer) => typeof value === 'string' ? value : Buffer.from(value)
-  const tls = { ca: copy(ca), cert: copy(cert), key: copy(key) }
 
   return async (plan: CloudReservationRequest, signal: AbortSignal): Promise<Grant> => {
     signal.throwIfAborted()
     const approved = structuredClone(plan)
     const { intent } = approved
-    if (!identifier(intent.intentKey) || approved.accountId !== accountId || approved.principalId !== principalId ||
-      approved.sourceOrigin !== sourceOrigin || approved.destinationOrigin !== destinationOrigin ||
-      !isDeepStrictEqual(intent.source, source) || !isDeepStrictEqual(intent.destination, destination)) throw invalidEnrollment()
+    verify(approved)
     let credential: string | undefined
     try {
       credential = await resolveApproval(structuredClone(approved), signal)
@@ -153,17 +173,28 @@ export function createCloudReservationGrantClient({ origin, enrollment, ca, cert
     })
     signal.throwIfAborted()
 
-    const grantId = field(value, 'grantId')
-    const token = field(value, 'token')
-    const expiresAt = field(value, 'expiresAt')
-    const expiry = typeof expiresAt === 'string' ? Date.parse(expiresAt) : NaN
-    const tokenId = typeof token === 'string' ? /^pt_([a-f0-9]{32})_[A-Za-z0-9_-]{43}$/.exec(token)?.[1] : undefined
-    const now = Date.now()
-    if (!value || typeof value !== 'object' || Array.isArray(value) ||
-      Object.keys(value).sort().join(',') !== 'expiresAt,grantId,intent,token' ||
-      typeof token !== 'string' || tokenId === undefined || tokenId !== grantId || !isDeepStrictEqual(field(value, 'intent'), intent) ||
-      typeof expiresAt !== 'string' || !Number.isFinite(expiry) || new Date(expiry).toISOString() !== expiresAt ||
-      expiry <= now || expiry > Math.min(now + grantLifetimeMs, credentialExpiry)) throw unavailable()
-    return { token, expiresAt, intent }
+    return { ...confirmedGrant(value, { intent }, credentialExpiry), intent }
+  }
+}
+
+/** The broker consults the existing signed export approval. Only the enrolled device authenticates this request. */
+export function createCloudArchiveExportGrantClient(issuer: IssuerTransport) {
+  const { bindingId, origin, tls, verify } = enrolledIssuer(issuer)
+  const endpoint = new URL('/v1alpha1/grants/export-task-content', origin)
+  return async (plan: CloudArchiveExportRequest, signal: AbortSignal): Promise<ArchivedTaskExportGrant> => {
+    signal.throwIfAborted()
+    const approved = structuredClone(plan)
+    verify(approved)
+    const { intent, subject } = approved
+    if (!validArchivedTaskSubject(subject)) throw new Error('The archived task selection is invalid.')
+    const command = archivedTaskExportCommand
+    try {
+      const reply = await issue(endpoint, tls, undefined, { bindingId, intent, command, subject }, signal)
+      signal.throwIfAborted()
+      return { ...confirmedGrant(reply, { intent, command, subject }), intent, command, subject }
+    } catch {
+      signal.throwIfAborted()
+      throw new Error('The private issuer did not confirm approval to export this archived task.')
+    }
   }
 }
