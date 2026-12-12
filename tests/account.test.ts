@@ -322,6 +322,7 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
   const reviewPath = '/kernel-reviews/v1alpha1/runtime/artifact'
   const stagingPath = '/oauth2/runtime-transfer/destination/staging/start'
   const materializationPath = '/oauth2/runtime-transfer/destination/materialization/start'
+  const activationPath = '/oauth2/runtime-transfer/destination/activation/start'
   const grantRequestId = 's'.repeat(43)
   const grantTarget = 'sha256:' + 'e'.repeat(64)
   let wrongGrant = false
@@ -346,6 +347,9 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
           token: 'pks_' + kind + '_' + 'T'.repeat(43), expiresAt: Date.now() + 10_000 }))
       }
       if (request.url === reviewPath) return response.end(JSON.stringify({ text: 'Plan '.repeat(2_000) }))
+      if (request.url === activationPath) {
+        return response.end(JSON.stringify({ approvalUrl: issuer + '/cloud-destination-activation#' + JSON.parse(raw).code, expiresAt }))
+      }
       if (request.url === archivePath) {
         const code = JSON.parse(raw).code
         const page = wrongArchiveOrigin ? 'https://untrusted.fixture.invalid' : issuer
@@ -478,6 +482,16 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
       htm: 'POST', htu: issuer + materializationPath, ath: createHash('sha256').update(sealed.authorization.slice(5)).digest('base64url'),
     })
     await expect(service.cloudMaterializationLink('0x' + '1'.repeat(40), materialization, signal)).rejects.toThrow('matching PerkOS wallet')
+    const activation = { ...staging, materializedReceiptId: 'materialized', sourceReceiptId: 'source-receipt',
+      archiveDigest: 'sha256:' + 'a'.repeat(64), code: 'acb_' + Buffer.alloc(32, 1).toString('base64url') }
+    await expect(service.cloudActivationLink(EVM, activation, signal)).resolves.toMatchObject({
+      approvalUrl: issuer + '/cloud-destination-activation#' + activation.code,
+    })
+    const activating = calls.at(-1)!
+    expect(activating).toMatchObject({ url: activationPath, method: 'POST', protocol: 'TLSv1.3', body: activation })
+    expect(signedBy(activating.dpop, proofKey(activating.dpop)!, 'dpop+jwt')).toMatchObject({
+      htm: 'POST', htu: issuer + activationPath, ath: createHash('sha256').update(activating.authorization.slice(5)).digest('base64url'),
+    })
     const archive = { bindingId: 'binding', intentKey: 'intent', sourceReceiptId: 'source-receipt', taskId: 'task', taskRevision: 1 }
     const approvalUrl = await service.cloudArchivedExportApproval(archive, EVM, signal)
     const archiveCall = calls.at(-1)!
@@ -497,7 +511,8 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
     await expect(service.cloudBrowserReservation('collect', EVM, collect, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudExecutionGrant('follow', EVM, approval, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudReviewArtifact(EVM, review, signal)).resolves.toBeUndefined()
-    expect(calls).toHaveLength(15)
+    await expect(service.cloudActivationLink(EVM, activation, signal)).rejects.toThrow('matching PerkOS wallet')
+    expect(calls).toHaveLength(16)
   } finally {
     wire.mockImplementation(actualHttps.request)
     fetch.mockRestore()

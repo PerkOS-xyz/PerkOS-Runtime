@@ -19,7 +19,7 @@ import { linkCall, linkEvent } from '../src/main/link-permission'
 import type { Account, CloudExecutionGrantAction } from '../src/main/core/account'
 import { Bots } from '../src/main/core/bots'
 import * as CloudReservation from '../src/main/core/kernel-cloud-reservation'
-import { createCloudMaterializationBrowser, createCloudStagingBrowser } from '../src/main/core/kernel-cloud-staging'
+import { createCloudActivationBrowser, createCloudMaterializationBrowser, createCloudStagingBrowser } from '../src/main/core/kernel-cloud-staging'
 import { cloudExecutionTargetDigest, CloudBoardAccountCredentials } from '../src/main/core/kernel-cloud-account-credentials'
 import { readCloudBoardEnrollment, type CloudBoardEnrollmentLoader } from '../src/main/core/kernel-cloud-profile'
 import type { Secrets } from '../src/main/core/secrets'
@@ -255,7 +255,12 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     requestMaterializationLink, openMaterializationUrl)
   const requestMaterializationGrant = vi.fn(async () => ({ token: permit, expiresAt }))
   const requestActivationGrant = vi.fn(async () => ({ token: permit, expiresAt }))
-  const connector = { destination: endpoint, deviceIdentity: { cert: certificate, key: readFileSync(keyFile) }, requestArchiveGrant, archiveApproval, stagingApproval, requestMaterializationGrant, openMaterializationApproval, requestActivationGrant, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
+  const activationPage = 'https://signin.fixture.invalid/cloud-destination-activation'
+  const requestActivationLink = vi.fn<Parameters<typeof createCloudActivationBrowser>[2]>(async (_wallet, body) =>
+    ({ approvalUrl: activationPage + '#' + body.code, expiresAt }))
+  const openActivationUrl = vi.fn()
+  const openActivationApproval = createCloudActivationBrowser('https://signin.fixture.invalid', 'binding', requestActivationLink, openActivationUrl)
+  const connector = { destination: endpoint, deviceIdentity: { cert: certificate, key: readFileSync(keyFile) }, requestArchiveGrant, archiveApproval, stagingApproval, requestMaterializationGrant, openMaterializationApproval, requestActivationGrant, openActivationApproval, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
     ({ intent, token: permit, expiresAt: new Date(Date.now() + 60_000).toISOString() })) }
   const reserve = vi.spyOn(CloudReservation, 'reserveKernelCloudTransfer')
     .mockRejectedValueOnce(new Error('The Kernel did not confirm transfers.destination.receive.'))
@@ -358,6 +363,9 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     const approveMaterialization = (selection: string, stagedId: string) =>
       desktop!.handlers[materializationApprovalMethod]!(project.id, selection, stagedId)
     const submitMaterialization = (selection: string, stagedId: string) => desktop!.handlers['kernelExecution.materializeCloudTransferTask']!(project.id, selection, stagedId)
+    const activationApprovalMethod = 'kernelExecution.openCloudActivationApproval'
+    const approveActivation = (selection: string, receiptId: string) =>
+      desktop!.handlers[activationApprovalMethod]!(project.id, selection, receiptId)
     const submitActivation = (selection: string, materializedId: string) =>
       desktop!.handlers['kernelExecution.activateCloudTransferTask']!(project.id, selection, materializedId)
     const staging = (selection: string, action: 'open' | 'check') => desktop!.handlers[stageMethod]!(project.id, selection, action)
@@ -388,6 +396,7 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
       expect(() => mcp.handlers['kernelExecution.stageCloudTransferArchive']!(project.id, eligible.revision)).toThrow()
       expect(() => mcp.handlers[materializationApprovalMethod]!(project.id, eligible.revision, staged.receiptId)).toThrow()
       expect(() => mcp.handlers['kernelExecution.materializeCloudTransferTask']!(project.id, eligible.revision, staged.receiptId)).toThrow()
+      expect(() => mcp.handlers[activationApprovalMethod]!(project.id, eligible.revision, materialized.receiptId)).toThrow()
       expect(() => mcp.handlers['kernelExecution.activateCloudTransferTask']!(project.id, eligible.revision, materialized.receiptId)).toThrow()
       expect(() => mcp.handlers['kernelExecution.previewCloudTransfer']!(project.id)).toThrow()
     } finally { mcp.dispose() }
@@ -605,8 +614,51 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     await expect(submitActivation(eligible.revision, staged.receiptId)).rejects.toThrow('exact materialized task')
     await expect(activate()).rejects.toThrow('Load the exact approved archive')
     expect(requestActivationGrant).not.toHaveBeenCalled()
+    const approve = () => approveActivation(eligible.revision, materialized.receiptId)
+    await expect(approve()).rejects.toThrow('Load the exact approved archive')
+    expect(display().activationApprovalAvailable).toBeUndefined()
     requestArchiveGrant.mockResolvedValueOnce(grant)
     await expect(readArchive(eligible.revision)).resolves.toBe(true)
+    expect(display().activationApprovalAvailable).toBe(true)
+    await expect(approveActivation('obsolete', materialized.receiptId)).rejects.toThrow('Refresh the archived task')
+    await expect(approveActivation(eligible.revision, staged.receiptId)).rejects.toThrow('exact materialized task')
+    expect(requestActivationLink).not.toHaveBeenCalled()
+    requestActivationLink.mockImplementationOnce(async (_wallet, { code }) => ({
+      approvalUrl: activationPage + '#' + code + 'wrong', expiresAt,
+    }))
+    await expect(approve()).rejects.toThrow('approval link is unavailable')
+    const pendingCode = requestActivationLink.mock.lastCall![1].code
+    const savedMaterialization = readJson(materializationFile, undefined) as Record<string, unknown>
+    requestActivationLink.mockImplementationOnce(async (_wallet, { code }) => {
+      writeJson(materializationFile, { ...savedMaterialization, receiptId: 'replaced_materialization' })
+      return { approvalUrl: activationPage + '#' + code, expiresAt }
+    })
+    await expect(approve()).rejects.toThrow('exact materialized task')
+    expect(requestActivationLink.mock.lastCall![1].code).toBe(pendingCode)
+    writeJson(materializationFile, savedMaterialization)
+    requestActivationLink.mockImplementationOnce(async (_wallet, { code }) => {
+      ctx.emit('account/changed', undefined)
+      return { approvalUrl: activationPage + '#' + code, expiresAt }
+    })
+    await expect(approve()).rejects.toThrow(/aborted/i)
+    expect(openActivationUrl).not.toHaveBeenCalled()
+    const rejectedCode = requestActivationLink.mock.lastCall![1].code
+    requestArchiveGrant.mockResolvedValueOnce(grant)
+    await expect(readArchive(eligible.revision)).resolves.toBe(true)
+    await expect(approve()).resolves.toBeUndefined()
+    const code = requestActivationLink.mock.lastCall![1].code
+    expect(code).not.toBe(rejectedCode)
+    expect(code).toMatch(/^acb_[A-Za-z0-9_-]{43}$/)
+    expect(Buffer.from(code.slice(4), 'base64url')).toHaveLength(32)
+    expect(Buffer.from(code.slice(4), 'base64url').toString('base64url')).toBe(code.slice(4))
+    expect(requestActivationLink.mock.lastCall).toEqual([account.wallet, {
+      bindingId: 'binding', intentKey: preview.key, destinationReceiptId: archive.destinationReceiptId,
+      materializedReceiptId: materialized.receiptId, sourceReceiptId, taskId, taskRevision, archiveDigest, code,
+    }, expect.any(AbortSignal)])
+    expect(openActivationUrl).toHaveBeenCalledExactlyOnceWith(activationPage + '#' + code)
+    expect(requestActivationGrant).not.toHaveBeenCalled()
+    expect(activateSend).not.toHaveBeenCalled()
+    expect(existsSync(join(dir, 'kernel-cloud-reservations', preview.key + '.activate.json'))).toBe(false)
     requestActivationGrant.mockImplementationOnce(async () => {
       ctx.emit('account/changed', undefined)
       return { token: permit, expiresAt }
@@ -627,6 +679,7 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     loadArchive.mockResolvedValueOnce({ ...content, coverageProof: { coverage: { archiveDigest: 'sha256:' + 'e'.repeat(64) }, signature } })
     await expect(readArchive(eligible.revision)).resolves.toBe(true)
     await expect(activate()).rejects.toThrow('original approved archive')
+    await expect(approve()).rejects.toThrow('original approved archive')
     requestArchiveGrant.mockResolvedValueOnce(grant)
     await expect(readArchive(eligible.revision)).resolves.toBe(true)
     await expect(Promise.all([activate(), activate()])).resolves.toEqual([activated, activated])
@@ -636,6 +689,9 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     } }), expect.any(AbortSignal))
     expect(activateSend).toHaveBeenCalledTimes(2)
     expect(display()).toMatchObject({ materialization: materialized, activation: activated })
+    expect(display().activationApprovalAvailable).toBeUndefined()
+    await expect(approve()).rejects.toThrow('preview')
+    expect(openActivationUrl).toHaveBeenCalledTimes(1)
     const activationRecord = readFileSync(join(dir, 'kernel-cloud-reservations', preview.key + '.activate.json'), 'utf8')
     for (const secret of [permit, content.contentBase64Url, signature]) expect(activationRecord).not.toContain(secret)
     await expect(activate()).resolves.toEqual(activated)

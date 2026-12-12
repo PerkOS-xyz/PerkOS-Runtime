@@ -324,9 +324,11 @@ it('selects the exact archived task after a separate action and clears it when a
   const stageCloudTransferArchive = vi.fn()
   const openCloudMaterializationApproval = vi.fn().mockResolvedValue(undefined)
   const materializeCloudTransferTask = vi.fn()
+  const openCloudActivationApproval = vi.fn().mockResolvedValue(undefined)
   const activateCloudTransferTask = vi.fn()
   window.perkos.kernelExecution = { view, previewCloudTransfer, selectCloudTransferTask, loadCloudTransferArchive, openCloudArchiveApproval,
-    cloudStagingApproval, stageCloudTransferArchive, openCloudMaterializationApproval, materializeCloudTransferTask, activateCloudTransferTask }
+    cloudStagingApproval, stageCloudTransferArchive, openCloudMaterializationApproval, materializeCloudTransferTask,
+    openCloudActivationApproval, activateCloudTransferTask }
   window.perkos.onEvent = listener => {
     listeners.add(listener)
     return () => listeners.delete(listener)
@@ -409,12 +411,17 @@ it('selects the exact archived task after a separate action and clears it when a
   expect(buttons('Materialize staged task')).toHaveLength(0)
   expect(buttons('Approve materialization in browser')).toHaveLength(0)
   expect(buttons('Activate task at destination')).toHaveLength(0)
-  const canActivate = { ...loaded, staging: { state: 'staged', receiptId: 'kernel-receipt' },
+  expect(buttons('Approve activation in browser')).toHaveLength(0)
+  const canActivate = { ...loaded, staging: { state: 'staged', receiptId: 'kernel-receipt' }, activationApprovalAvailable: true,
     materializationAvailable: true, activationAvailable: true,
     materialization: { state: 'materialized', receiptId: 'import-receipt' } }
   previewCloudTransfer.mockResolvedValue(canActivate)
   loadCloudTransferArchive.mockResolvedValueOnce(true)
   await click('Load approved archive')
+  await click('Approve activation in browser')
+  expect(openCloudActivationApproval).toHaveBeenCalledExactlyOnceWith('p', taskSelection.revision, 'import-receipt')
+  expect(container.textContent).toContain('Finish signing in the browser, then activate the task at the destination.')
+  expect(activateCloudTransferTask).not.toHaveBeenCalled()
   activateCloudTransferTask.mockImplementationOnce(async () => {
     previewCloudTransfer.mockResolvedValue({ ...canActivate, activation: { state: 'request-started' } })
     throw new Error('Activation reply was lost.')
@@ -427,6 +434,7 @@ it('selects the exact archived task after a separate action and clears it when a
   await click('Recover activation receipt')
   expect(activateCloudTransferTask.mock.calls).toEqual(Array(2).fill(['p', taskSelection.revision, 'import-receipt']))
   expect(container.textContent).toContain('Task activated at the destination. Receipt activation-receipt.')
+  expect(buttons('Approve activation in browser')).toHaveLength(0)
   expect(buttons('Activate task at destination')).toHaveLength(0)
 })
 
