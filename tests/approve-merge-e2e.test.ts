@@ -427,9 +427,9 @@ console.log('HTTP/2.0 200 OK\\r\\n\\r\\n' + JSON.stringify(value));
       const clock = vi.spyOn(Date, 'now').mockImplementation(() => realNow() + offset)
       try {
         await ctx!.work.checkMerges()
-        await expect.poll(() => current().mergeRequest, { timeout: 15_000 }).toMatchObject({
-          state, mergeTurnOverruns: { count },
-        })
+        // The retry card is saved before the merge removes its checkout.
+        await expect.poll(() => ({ request: current().mergeRequest, busy: ctx!.work.computerBusy() }), { timeout: 15_000 })
+          .toMatchObject({ request: { state, mergeTurnOverruns: { count } }, busy: false })
       } finally { clock?.mockRestore() }
     }
     const realNow = Date.now.bind(Date)
