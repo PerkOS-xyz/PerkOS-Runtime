@@ -2885,6 +2885,10 @@ export interface PerkosApi {
     stop(id: string): Promise<void>
     stopExactBuild(id: string, revision: string): Promise<import('./build-stop').BuildStopReceipt>
     stopExactBuildReceipt(id: string, revision: string): Promise<import('./build-stop').BuildStopLookup>
+    requestBuildStop(id: string, revision: string): Promise<import('./build-stop').BuildStopReceipt>
+    pendingBuildStop(id: string): Promise<import('./build-stop').PendingBuildStop | undefined>
+    recoverBuildStop(id: string, requestId: string): Promise<import('./build-stop').BuildStopLookup>
+    dismissBuildStop(id: string, requestId: string): Promise<void>
     /**
      * Accept the work in Review. Work in a repository is committed, pushed and
      * opened as a pull request, and the task moves to Done once it is merged;

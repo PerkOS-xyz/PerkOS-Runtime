@@ -1,4 +1,4 @@
-import { EXACT_BUILD_STOP_RECEIPT, STOP_EXACT_BUILD } from '../src/shared/build-stop'
+import { DISMISS_BUILD_STOP, EXACT_BUILD_STOP_RECEIPT, PENDING_BUILD_STOP, RECOVER_BUILD_STOP, REQUEST_BUILD_STOP, STOP_EXACT_BUILD } from '../src/shared/build-stop'
 import { execFileSync } from 'node:child_process'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -556,7 +556,7 @@ it('keeps exact Build stops and Review requests in registered desktop main frame
   const { second } = setup(true, undefined, ctx)
   const differentFrame = { ...second.event, senderFrame: {} }
   const unregistered = makeWindow().event
-  const methods = [STOP_EXACT_BUILD, EXACT_BUILD_STOP_RECEIPT, REQUEST_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, DISCARD_REVIEW_AGAIN, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT]
+  const methods = [STOP_EXACT_BUILD, EXACT_BUILD_STOP_RECEIPT, REQUEST_BUILD_STOP, PENDING_BUILD_STOP, RECOVER_BUILD_STOP, DISMISS_BUILD_STOP, REQUEST_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, DISCARD_REVIEW_AGAIN, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT]
   const forward = handlers.get('perkos:nodes.call')!
   for (const method of methods) {
     const direct = handlers.get('perkos:' + method)!

@@ -316,6 +316,20 @@ export const MIGRATIONS: readonly Migration[] = [
       DROP TABLE local_build_stops_v14;
     `,
   },
+  {
+    version: 16,
+    sql: `
+      CREATE TABLE pending_build_stop (
+        org_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        revision TEXT NOT NULL,
+        attempt INTEGER NOT NULL,
+        PRIMARY KEY (org_id, project_id, task_id)
+      );
+    `,
+  },
 ]
 
 const subjects = new Set([

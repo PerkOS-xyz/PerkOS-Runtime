@@ -1,4 +1,4 @@
-import { EXACT_BUILD_STOP_RECEIPT, STOP_EXACT_BUILD } from './build-stop'
+import { DISMISS_BUILD_STOP, EXACT_BUILD_STOP_RECEIPT, PENDING_BUILD_STOP, RECOVER_BUILD_STOP, REQUEST_BUILD_STOP, STOP_EXACT_BUILD } from './build-stop'
 import { DISCARD_TASK_NOTE, EXACT_TASK_NOTE, PENDING_TASK_NOTE, SEND_TASK_NOTE_DRAFT } from './task-note'
 import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF } from './review-criterion-evidence'
 import { COMMENT_ON_REVIEW } from './review-comments'
@@ -244,6 +244,10 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       stop: id => call('tasks.stop', id),
       stopExactBuild: (id, revision) => call(STOP_EXACT_BUILD, id, revision),
       stopExactBuildReceipt: (id, revision) => call(EXACT_BUILD_STOP_RECEIPT, id, revision),
+      requestBuildStop: (id, revision) => call(REQUEST_BUILD_STOP, id, revision),
+      pendingBuildStop: id => call(PENDING_BUILD_STOP, id),
+      recoverBuildStop: (id, requestId) => call(RECOVER_BUILD_STOP, id, requestId),
+      dismissBuildStop: (id, requestId) => call(DISMISS_BUILD_STOP, id, requestId),
       mergeDecision: (id, requestId, accept) => call('tasks.mergeDecision', id, requestId, accept),
       approveFolderDelivery: (id, revision) => call(APPROVE_FOLDER_DELIVERY, id, revision),
       approve: (id, supportRevision) => supportRevision === undefined ? call('tasks.approve', id) : call('tasks.approve', id, supportRevision),

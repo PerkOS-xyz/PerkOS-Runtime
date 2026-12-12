@@ -1,4 +1,5 @@
 import { buildStopRevision } from '../../../shared/build-stop'
+import { BuildStopActions } from './BuildStopActions'
 import { taskNoteRevision, type PendingTaskNote } from '../../../shared/task-note'
 import { useMemo } from 'react'
 import { ReviewMedia } from './ReviewMedia'
@@ -515,6 +516,9 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const [checkingFresh, setCheckingFresh] = useState(false)
   const awayOn = task === undefined ? undefined : ownerShort(crews, task)
   const terminalAway = task?.ownerNode !== undefined && task.ownerNode !== here?.nodeId
+  const exactLinkedStop = !onDevice && terminalAway && away === 'working' && task?.status === 'In progress' && !task.agentId?.startsWith('lending:')
+    && task.reviewAttempt === undefined && task.planning?.state !== 'running' && task.cloudRunIntent === undefined
+  const canRecoverStop = !onDevice && task !== undefined && window.perkos?.tasks?.pendingBuildStop !== undefined
   const proofTerminal = task?.reviewNotice?.startsWith(BLOCKED_PROOF_NOTICE) === true
   const latestPersonNote = task === undefined ? undefined : taskReviewNotes(task).find(isPersonTaskNote)
   const terminalFolder = task?.worktree ?? (proofTerminal && task?.branch === undefined ? projectFolder : undefined)
@@ -724,7 +728,8 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const hasButton = canRunStage || planningRunning || (stage?.kind === 'plan' && planning?.state === 'split' && !onDevice) || (canApprove || merging !== undefined) && note === undefined
     || canStart || (!onDevice && task !== undefined && !terminalAway && terminalFolder !== undefined) || offerReviewAgain || (task?.pr !== undefined && merging === undefined) || run !== undefined || (away !== undefined && task !== undefined)
   const canRecoverReview = !onDevice && task !== undefined && window.perkos?.tasks?.pendingReviewAgain !== undefined
-  const emptyActions = !hasButton && !task?.cloudRunIntent && note === undefined
+  const [hasPendingStop, setHasPendingStop] = useState(false)
+  const emptyActions = !hasButton && !hasPendingStop && !task?.cloudRunIntent && note === undefined
     ? <p className="task-dialog-actions-empty">{!columns && agentName === undefined && !sparkyPicks && column !== 'Done' ? 'Choose an agent below to start this task.' : 'Nothing waits for you on this task.'}</p>
     : null
   return (
@@ -801,9 +806,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 </button>
               )}
               {run !== undefined && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(run.taskId))}>Stop</button>}
-              {away !== undefined && task !== undefined && <button type="button" className="ghost" onClick={() => {
-                if (onDevice || !terminalAway || away !== 'working' || task.status !== 'In progress' || task.agentId?.startsWith('lending:')
-                  || task.reviewAttempt !== undefined || task.planning?.state === 'running' || task.cloudRunIntent !== undefined) {
+              {canRecoverStop && task !== undefined && <BuildStopActions key={JSON.stringify(['stop', task.projectId, task.id, task.ownerNode, task.ownerCounter])}
+                task={task} eligible={exactLinkedStop} onPending={setHasPendingStop} />}
+              {away !== undefined && task !== undefined && !(canRecoverStop && exactLinkedStop) && <button type="button" className="ghost" onClick={() => {
+                if (!exactLinkedStop) {
                   act(window.perkos.tasks.stop(task.id))
                   return
                 }

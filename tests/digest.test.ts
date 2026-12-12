@@ -98,6 +98,8 @@ it('preserves the protected call lists', () => {
     'desks.create', 'desks.pickFolder', 'desks.look', 'desks.pluginReviews', 'nodes.setBuilderLimit',
   ])
   expect([...WINDOW_ONLY]).toEqual([
+    'tasks.requestBuildStop', 'tasks.pendingBuildStop', 'tasks.recoverBuildStop', 'tasks.dismissBuildStop',
+    'tasks.requestReviewAgain', 'tasks.pendingReviewAgain', 'tasks.recoverReviewAgain', 'tasks.discardReviewAgain',
     'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.retryDetails', 'kernelExecution.retry', 'kernelExecution.follow',
     'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan',
     'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
