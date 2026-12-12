@@ -15,11 +15,12 @@ function decimalRatio(value: number): { numerator: bigint; denominator: bigint }
 
 export function estimateLendingCost(result: LendingReconciliation, currencyCode: string, tokenRate: string, minuteRate: string,
   otherCosts: string): LendingEstimate | undefined {
-  if (result.state !== 'matched' || result.metering !== 'agreed' || result.pendingClaims !== 0 || result.divergentClaims !== 0
-    || (result.matchedRevocations ?? 0) > 0
-    || !Number.isSafeInteger(result.matchedReceipts) || result.matchedReceipts <= 0) return
+  if (result.state !== 'matched' || result.metering !== 'agreed' || result.pendingClaims !== 0 || result.divergentClaims !== 0) return
+  const { matchedReceipts, matchedRevocations = 0 } = result
+  if (!Number.isSafeInteger(matchedReceipts) || matchedReceipts < 0 || !Number.isSafeInteger(matchedRevocations) || matchedRevocations < 0
+    || (matchedReceipts === 0 && matchedRevocations === 0)) return
   const { tasks, tokens, minutes } = result.observedUsage
-  if (!Number.isSafeInteger(tasks) || tasks < 0 || tasks > result.matchedReceipts
+  if (!Number.isSafeInteger(tasks) || tasks < 0 || tasks > matchedReceipts
     || !Number.isSafeInteger(tokens) || tokens < 0 || !Number.isFinite(minutes) || minutes < 0) return
   const perMillion = scaledRate(tokenRate)
   const perMinute = scaledRate(minuteRate)

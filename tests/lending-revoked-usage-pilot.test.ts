@@ -206,7 +206,8 @@ it.each([true, false])('reopens both TLS peers with revoked use and counts only 
   const comparison = await lender.invoke('remote.reconcileLendingAudit')(grant.id) as LendingReconciliation
   expect(comparison).toMatchObject(expected)
   expect(await borrower.invoke('remote.reconcileLendingAudit')(grant.id)).toEqual(comparison)
-  expect(estimateLendingCost(comparison, 'USD', '1000', '0', '0.25')).toBeUndefined()
+  expect(estimateLendingCost(comparison, 'USD', '1000', '0', '0.25'))
+    .toEqual(reported ? { total: 'USD 0.26' } : undefined)
   if (borrowerCopy.revokedUsage) {
     expect(lender.remote.lending.reconcileAudit(grant.id, { ...borrowerCopy,
       revokedUsage: { ...borrowerCopy.revokedUsage, tokens: borrowerCopy.revokedUsage.tokens + 1 } }))
