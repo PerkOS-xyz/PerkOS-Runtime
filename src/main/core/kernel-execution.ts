@@ -5,12 +5,13 @@ import { checkServerIdentity } from 'node:tls'
 import { isDeepStrictEqual } from 'node:util'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { type RawData, WebSocket } from 'ws'
-import type { KernelAdmissionView, KernelCloudBoardView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudReservationStatus, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelExecutionView, KernelProjectTarget, KernelRunView } from '../../shared/kernel-execution'
+import type { KernelAdmissionView, KernelCloudBoardView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudReservationStatus, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelExecutionView, KernelProjectTarget, KernelRetryDetails, KernelRunView } from '../../shared/kernel-execution'
+import { kernelRunCanRetry } from '../../shared/kernel-execution'
 import { neverStarted } from '../../shared/routing'
 import { waitingForTask } from '../../shared/tasks'
 import { projectScope } from './board'
 import { field } from './json'
-import { reserveKernelCloudTransfer } from './kernel-cloud-reservation'
+import { kernelPayloadDigest, reserveKernelCloudTransfer } from './kernel-cloud-reservation'
 import type { CloudBoardAccountCredentials } from './kernel-cloud-account-credentials'
 import type { CloudBoardEnrollment, CloudBoardEnrollmentLoader } from './kernel-cloud-profile'
 import { readJson, writeJson } from './store'
@@ -149,13 +150,14 @@ function tls(profile: Profile, cloudLeaf = false) {
   }
 }
 
-function post(profile: Profile, token: string, body: object, cloudLeaf: boolean): Promise<unknown> {
+function post(profile: Profile, token: string, body: object, cloudLeaf: boolean,
+  route: 'runs.start' | 'runs.retryDetails' = 'runs.start'): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const outgoing = request(new URL('/v1alpha1/runs.start', profile.origin), {
+    const outgoing = request(new URL('/v1alpha1/' + route, profile.origin), {
       ...tls(profile, cloudLeaf), method: 'POST', signal: AbortSignal.timeout(8_000),
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
     }, response => {
-      if (response.statusCode !== 200) {
+      if (response.statusCode !== 200 && route === 'runs.start') {
         response.resume()
         reject(new Error('Kernel did not return an admission receipt.'))
         return
@@ -423,7 +425,7 @@ export class KernelExecution extends Service {
       if (view.run?.problem === 'access') this.watch(profile, view.run.runId, true)
     } else {
       const clientRequestId = grant?.startRequestId ?? profile.startRequestId ?? profile.intent
-      await this.startAdmission(profile, token, profile.kernelTaskId, profile.kernelTaskRevision, profile.intent, clientRequestId, accountSession)
+      await this.startAdmission(profile, token, profile.kernelTaskId, profile.kernelTaskRevision, profile.intent, { clientRequestId, accountSession })
       const committed = this.cloudRun(profile)
       if (profile.approval && committed) await this.cloudGrant(profile, committed)
     }
@@ -434,8 +436,15 @@ export class KernelExecution extends Service {
     const profile = this.enabled(projectId)
     if (!profile) return { available: false, admissions: [], runs: [] }
     const { data } = this.journals.get(profile)!
-    const runs = Object.values(data.runs).map(({ runId, attemptId, state, problem }) => ({ runId, attemptId, state, problem }))
-    return { available: true, runs, admissions: Object.values(data.admissions),
+    const admissions = Object.values(data.admissions)
+    const tasks = new Map(admissions.filter(admission => admission.state === 'committed')
+      .map(admission => [admission.runId, admission.taskId]))
+    const runs = Object.values(data.runs).map(run => {
+      const { runId, attemptId, state, problem } = run
+      const taskId = kernelRunCanRetry(run) ? tasks.get(runId) : undefined
+      return { runId, attemptId, state, problem, ...(taskId === undefined ? {} : { taskId }) }
+    })
+    return { available: true, runs, admissions,
       ...(profile.cloudTransferTarget ? { cloudTransferPreview: true,
         ...(this.cloudReservation ? { cloudTransferReservation: true } : {}) } : {}) }
   }
@@ -627,8 +636,54 @@ export class KernelExecution extends Service {
     return this.startAdmission(profile, profile.token!, taskId, taskRevision, key)
   }
 
+  private retryProfile(projectId: string, originalRunId: string): Profile {
+    const profile = this.require(projectId)
+    const { data } = this.journals.get(profile)!
+    const run = Object.hasOwn(data.runs, originalRunId) ? data.runs[originalRunId] : undefined
+    if (!id(originalRunId) || this.stopped || !kernelRunCanRetry(run)) {
+      throw new Error('Kernel must confirm that the original run failed or was interrupted.')
+    }
+    return profile
+  }
+
+  async retryDetails(projectId: string, originalRunId: string): Promise<KernelRetryDetails | null> {
+    const profile = this.retryProfile(projectId, originalRunId)
+    const requestId = randomUUID()
+    const response = await post(profile, profile.token!, { apiVersion: version, requestId, query: 'runs.retryDetails',
+      scope: profile.scope, authority: profile.authority, params: { runId: originalRunId },
+    }, false, 'runs.retryDetails')
+    if (this.retryProfile(projectId, originalRunId) !== profile) throw new Error('The Kernel project binding changed.')
+    if (field(response, 'apiVersion') === version && field(response, 'kind') === 'ExecutionProtocolError'
+      && field(field(response, 'error'), 'code') === 'UNKNOWN_COMMAND') return null
+    const taskId = field(response, 'taskId')
+    const taskRevision = field(response, 'taskRevision')
+    if (field(response, 'apiVersion') !== version || field(response, 'requestId') !== requestId
+      || field(response, 'kind') !== 'RunRetryDetails' || field(response, 'runId') !== originalRunId
+      || !matchesTarget(response, profile) || !id(taskId) || !revision(taskRevision)) {
+      throw new Error('Kernel could not confirm the current task and revision for retry.')
+    }
+    return { taskId, taskRevision }
+  }
+
+  retry(projectId: string, originalRunId: string, taskId: string, taskRevision: number): Promise<KernelAdmissionView> {
+    const profile = this.retryProfile(projectId, originalRunId)
+    if (!id(taskId) || !revision(taskRevision)) throw new Error('Enter the Kernel task and its current revision.')
+    const admissions = Object.values(this.journals.get(profile)!.data.admissions)
+    const original = admissions.find(admission => admission.state === 'committed' && admission.runId === originalRunId)
+    if (original && original.taskId !== taskId) throw new Error('Use the task associated with the original run.')
+    const previous = admissions.find(admission => admission.retryOfRunId === originalRunId && admission.state !== 'rejected')
+    if (previous && (previous.taskId !== taskId || previous.taskRevision !== taskRevision)) {
+      throw new Error('Recover the recorded retry for this run with the same task and revision.')
+    }
+    const key = digest([profile.scope, profile.authority, profile.principalId, profile.configurationRef,
+      'retry', originalRunId, taskId, taskRevision])
+    return this.startAdmission(profile, profile.token!, taskId, taskRevision, key, { retryOfRunId: originalRunId })
+  }
+
   private startAdmission(profile: Profile, token: string, taskId: string, taskRevision: number, key: string,
-    clientRequestId = key, accountSession?: string): Promise<KernelAdmissionView> {
+    { clientRequestId = key, accountSession, retryOfRunId }: {
+      clientRequestId?: string; accountSession?: string; retryOfRunId?: string
+    } = {}): Promise<KernelAdmissionView> {
     const startKey = this.journals.get(profile)!.file + '/' + key
     const running = this.starts.get(startKey)
     if (running) return running
@@ -638,7 +693,9 @@ export class KernelExecution extends Service {
       throw new Error('The Cloud credential does not match this card’s durable admission.')
     }
     const current = journal.admissions[key]
-    const before = current ?? { taskId, taskRevision, state: 'pending' }
+    const before: KernelAdmissionView = current ?? { taskId, taskRevision, state: 'pending',
+      ...(retryOfRunId === undefined ? {} : { retryOfRunId }),
+    }
     if (before.state !== 'pending') return Promise.resolve(before)
     this.save(profile, { ...journal, ...(accountSession && { cloudStartRequestId: clientRequestId, cloudAccountSession: accountSession }),
       admissions: { ...journal.admissions, [key]: before } }, current === undefined)
@@ -650,34 +707,41 @@ export class KernelExecution extends Service {
   private async admit(profile: Profile, token: string, key: string, clientRequestId: string, before: KernelAdmissionView): Promise<KernelAdmissionView> {
     const requestId = randomUUID()
     const cloud = profile === this.cloudBoard ? this.cloudBoard : undefined
+    const fromCloud = cloud !== undefined
+    const command = { apiVersion: version, command: 'runs.start', scope: profile.scope, authority: profile.authority,
+      params: { taskId: before.taskId, expectedTaskRevision: before.taskRevision, configurationRef: profile.configurationRef,
+        inputRefs: [], retryOfRunId: before.retryOfRunId ?? null, retryPolicy: { mode: 'manual', maxAttempts: 1 } } }
     let response: unknown
-    try {
-      response = await post(profile, token, { apiVersion: version, requestId, clientRequestId, command: 'runs.start',
-        scope: profile.scope, authority: profile.authority, params: { taskId: before.taskId, expectedTaskRevision: before.taskRevision,
-          configurationRef: profile.configurationRef, inputRefs: [], retryOfRunId: null, retryPolicy: { mode: 'manual', maxAttempts: 1 } } }, profile === this.cloudBoard)
-    } catch { return before }
+    try { response = await post(profile, token, { ...command, requestId, clientRequestId }, fromCloud) }
+    catch { return before }
     const receipt = field(response, 'receipt')
     if (field(response, 'apiVersion') !== version || field(response, 'requestId') !== requestId || !matchesTarget(receipt, profile)
       || field(receipt, 'kind') !== 'ExecutionCommandReceipt' || field(receipt, 'command') !== 'runs.start'
       || field(receipt, 'clientRequestId') !== clientRequestId || field(receipt, 'actorPrincipalId') !== profile.principalId) return before
-    const fromCloud = cloud !== undefined
+    const retry = before.retryOfRunId !== undefined
+    const retainReceipt = fromCloud || retry
     const receiptId = field(receipt, 'receiptId')
-    if (fromCloud && (!id(receiptId) || await this.cloudToken(cloud) !== token || !this.watchAllowed(profile))) return before
+    if (retainReceipt && !id(receiptId)) return before
+    if (retry && (field(receipt, 'payloadDigest') !== kernelPayloadDigest(command) || !this.watchAllowed(profile) || this.stopped)) return before
+    if (fromCloud && (await this.cloudToken(cloud) !== token || !this.watchAllowed(profile))) return before
     const journal = this.journals.get(profile)!.data
     const status = field(receipt, 'status')
     let settled: KernelAdmissionView
     let run: Run | undefined
-    if (status === 'rejected') settled = { ...before, state: 'rejected', ...(fromCloud && id(receiptId) ? { receiptId } : {}) }
-    else {
+    if (status === 'rejected') {
+      const error = field(receipt, 'error')
+      if (retry && (!id(field(error, 'code')) || field(error, 'retryable') !== false)) return before
+      settled = { ...before, state: 'rejected', ...(retainReceipt && id(receiptId) ? { receiptId } : {}) }
+    } else {
       const resources = field(receipt, 'resources')
       const after = field(receipt, 'eventCursor')
       if (status !== 'committed' || !Array.isArray(resources) || !cursor(after)
         || !resources.some(item => field(item, 'kind') === 'Task' && field(item, 'id') === before.taskId
-          && (!fromCloud || field(item, 'revision') === before.taskRevision + 1))) return before
+          && (!retainReceipt || field(item, 'revision') === before.taskRevision + 1))) return before
       const runId = field(resources.find(item => field(item, 'kind') === 'Run'), 'id')
       const attemptId = field(resources.find(item => field(item, 'kind') === 'Attempt'), 'id')
-      if (!id(runId) || !id(attemptId)) return before
-      settled = { ...before, state: 'committed', runId, ...(fromCloud && id(receiptId) ? { receiptId } : {}) }
+      if (!id(runId) || !id(attemptId) || runId === before.retryOfRunId) return before
+      settled = { ...before, state: 'committed', runId, ...(retainReceipt && id(receiptId) ? { receiptId } : {}) }
       // A scoped subscription starts within the Run and never resumes from the project cursor of admission.
       run = Object.hasOwn(journal.runs, runId) ? journal.runs[runId]! :
         { runId, attemptId, state: 'queued', cursor: cloud?.startRequestId || cloud?.approval ? null : after }

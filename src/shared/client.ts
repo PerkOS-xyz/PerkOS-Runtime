@@ -110,6 +110,8 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
     kernelExecution: {
       view: id => call('kernelExecution.view', id),
       start: (id, taskId, revision) => call('kernelExecution.start', id, taskId, revision),
+      retryDetails: (id, originalRunId) => call('kernelExecution.retryDetails', id, originalRunId),
+      retry: (id, originalRunId, taskId, revision) => call('kernelExecution.retry', id, originalRunId, taskId, revision),
       follow: (id, runId, replay) => call('kernelExecution.follow', id, runId, replay),
       cloudBoard: (id, taskId) => call('kernelExecution.cloudBoard', id, taskId),
       startCloudBoard: (id, taskId, revision) => call('kernelExecution.startCloudBoard', id, taskId, revision),
