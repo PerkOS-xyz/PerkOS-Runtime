@@ -637,6 +637,129 @@ it('requires choosing an authorized Desk and sends only the destination identity
   expect(handoffs.textContent).not.toContain(held.brief)
 })
 
+it('accepts a linked proposal first, then prepares a follow-up with a still eligible Desk', async () => {
+  const task = { ...board[0], status: 'Review', ownerNode: 'linked', attempt: { runId: 'reservation-run', runNumber: 1 } }
+  const support = { projectId: 'support-desk', name: 'Support Desk', seatId: 'triage', seatName: 'Support triage', key: 'a'.repeat(64) }
+  const operations = { projectId: 'operations-desk', name: 'Operations Desk', seatId: 'routing', seatName: 'Operations routing', key: 'b'.repeat(64) }
+  const held = { id: 'held-id', seatId: 'bookings', expiresAt: Date.now() + 60_000, brief: 'Synthetic booking',
+    acceptance: 'Find the duplicate.', outputFile: 'booking-report.md', followUpDestinations: [support, operations] }
+  const receipt = { id: held.id, runId: task.attempt.runId, seatId: held.seatId, decision: 'accepted', decidedAt: Date.now() }
+  const empty = { handoffs: [], senders: [], recipients: [] }
+  const acceptedView = destinations => ({ ...empty, linkedDecisions: [{ ...receipt, preparation: { expiresAt: held.expiresAt, destinations } }] })
+  const deskHandoffs = vi.fn().mockResolvedValue({ ...empty, linkedOffers: [held] })
+  const decideLinkedDeskOffer = vi.fn(async () => {
+    deskHandoffs.mockResolvedValue(acceptedView([support, operations]))
+    return receipt
+  })
+  const prepareLinkedDeskFollowUp = vi.fn(async () => {
+    const prepared = { ...receipt, followUp: { taskId: 'follow-up', taskCode: 'TASK-12', projectId: operations.projectId, projectName: operations.name } }
+    deskHandoffs.mockResolvedValue({ ...empty, linkedDecisions: [prepared] })
+    return prepared
+  })
+  const listeners = new Set()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { tasks: { deskHandoffs, decideLinkedDeskOffer, prepareLinkedDeskFollowUp }, onEvent: listener => {
+    listeners.add(listener)
+    return () => listeners.delete(listener)
+  } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  const handoffs = node.querySelector('[aria-label="Desk handoffs"]')
+  const button = name => [...handoffs.querySelectorAll('button')].find(each => each.textContent === name)
+  const select = () => handoffs.querySelector('select')
+  const projectsChanged = () => act(async () => { for (const listener of [...listeners]) listener({ type: 'projects' }) })
+  const choose = key => act(async () => {
+    const field = select()
+    field.value = key
+    field.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+
+  await act(async () => button('Accept proposal').click())
+  expect(decideLinkedDeskOffer).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, held.id, 'accepted')
+  expect(prepareLinkedDeskFollowUp).not.toHaveBeenCalled()
+  expect(handoffs.textContent).toContain('Accepted linked proposal · bookings')
+  for (const privateText of [held.brief, held.acceptance, held.outputFile]) expect(handoffs.textContent).not.toContain(privateText)
+  expect(button('Accept and prepare')).toBeUndefined()
+  expect(button('Prepare follow-up')?.disabled).toBe(true)
+  await choose(support.key)
+  expect(button('Prepare follow-up').disabled).toBe(false)
+
+  deskHandoffs.mockResolvedValue(acceptedView([]))
+  await projectsChanged()
+  expect(button('Prepare follow-up').disabled).toBe(true)
+  expect(handoffs.textContent).not.toContain('Support Desk')
+  deskHandoffs.mockResolvedValue(acceptedView([operations]))
+  await projectsChanged()
+  expect([...select().options].map(option => option.value)).toEqual(['', operations.key])
+  expect(select().value).toBe('')
+  expect(button('Prepare follow-up').disabled).toBe(true)
+  await act(async () => button('Prepare follow-up').click())
+  expect(prepareLinkedDeskFollowUp).not.toHaveBeenCalled()
+
+  await choose(operations.key)
+  await act(async () => button('Prepare follow-up').click())
+  expect(prepareLinkedDeskFollowUp).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, held.id, {
+    projectId: operations.projectId, seatId: operations.seatId, key: operations.key,
+  })
+  expect(decideLinkedDeskOffer).toHaveBeenCalledOnce()
+  expect(handoffs.textContent).toContain('Follow-up TASK-12 prepared in Backlog')
+  expect(handoffs.textContent).toContain('Desk for follow-up · Operations Desk')
+  expect(button('Prepare follow-up')).toBeUndefined()
+})
+
+it.each(['permission reset', 'expiry'])('keeps the accepted linked receipt and withdraws preparation on %s', async reason => {
+  vi.useFakeTimers()
+  try {
+    const task = { ...board[0], status: 'Done', ownerNode: 'linked' }
+    const accepted = { id: 'accepted', runId: 'current-run', seatId: 'bookings', decision: 'accepted', decidedAt: Date.now() }
+    const history = { ...accepted, id: 'historical', seatId: 'previous-bookings' }
+    const declined = { ...accepted, id: 'declined', seatId: 'cancelled-bookings', decision: 'declined' }
+    const destination = { projectId: 'support-desk', name: 'Support Desk', seatId: 'triage', seatName: 'Support triage', key: 'a'.repeat(64) }
+    const view = receipt => ({ handoffs: [], senders: [], recipients: [], linkedDecisions: [receipt, history, declined] })
+    const deskHandoffs = vi.fn().mockResolvedValue(view({ ...accepted, preparation: {
+      expiresAt: Date.now() + 60_000, destinations: [destination],
+    } }))
+    const listeners = new Set()
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+    window.perkos = { tasks: { deskHandoffs }, onEvent: listener => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    } }
+    const node = document.createElement('div')
+    root = createRoot(node)
+    await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+    const handoffs = node.querySelector('[aria-label="Desk handoffs"]')
+    const buttons = () => [...handoffs.querySelectorAll('button')].filter(each => each.textContent === 'Prepare follow-up')
+    expect(buttons()).toHaveLength(1)
+    expect(handoffs.textContent).toContain('Support Desk')
+
+    const refresh = Promise.withResolvers()
+    deskHandoffs.mockReturnValueOnce(refresh.promise)
+    const reset = nodeId => act(async () => {
+      for (const listener of [...listeners]) listener({ type: 'node/reset', nodeId, sharingChanged: true })
+    })
+    if (reason === 'permission reset') {
+      await reset('unrelated')
+      expect(buttons()).toHaveLength(1)
+      expect(deskHandoffs).toHaveBeenCalledOnce()
+      await reset(task.ownerNode)
+    } else {
+      await act(async () => vi.advanceTimersByTimeAsync(60_000))
+    }
+    expect(deskHandoffs).toHaveBeenCalledTimes(2)
+    expect(buttons()).toHaveLength(0)
+    expect(handoffs.textContent).not.toContain('Support Desk')
+    expect(handoffs.textContent).toContain('Accepted linked proposal · bookings')
+    expect(handoffs.textContent).toContain('Accepted linked proposal · previous-bookings')
+    expect(handoffs.textContent).toContain('Declined linked proposal · cancelled-bookings')
+    await act(async () => refresh.resolve(view(accepted)))
+    expect(buttons()).toHaveLength(0)
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
 const mergePr = 'https://github.com/a/b/pull/1005'
 const approved = { ...board[0], status: 'Review', dispatchState: 'awaiting_merge', approvalBy: 'person', pr: mergePr }
 

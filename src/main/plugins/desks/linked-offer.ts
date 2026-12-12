@@ -100,7 +100,8 @@ function settle(record: HeldOffer, decisionReceipt: LinkedDeskOfferDecisionRecei
   const acceptedFile = decisionReceipt.decision === 'accepted' && body?.reviewFile !== undefined
     ? { computer: body.nodeId, claim: body.claim, ref: body.reviewFile } : undefined
   const acceptedDestination = decisionReceipt.followUp === undefined ? undefined : record.preparation?.destination
-  return { ...record, body: undefined, preparation: undefined, decisionReceipt,
+  const retained = decisionReceipt.decision === 'accepted' && decisionReceipt.followUp === undefined ? body : undefined
+  return { ...record, body: retained, preparation: undefined, decisionReceipt,
     ...(acceptedCheck === undefined ? {} : { acceptedCheck }), ...(acceptedFile === undefined ? {} : { acceptedFile }),
     ...(acceptedDestination === undefined ? {} : { acceptedDestination }) }
 }
@@ -109,13 +110,16 @@ export function readLinkedOffers(ctx: Context, projectId: string, taskId: string
   const file = offerFile(ctx, projectId, taskId)
   const held = readJson(file, []) as HeldOffer[]
   if (!Array.isArray(held) || held.length > MAX_OFFERS) throw new Error('The held Desk proposals could not be read.')
+  const now = Date.now()
   const settled = held.map(record => {
-    if (!record.preparation) return record
+    const discard = record.decisionReceipt && record.body && now >= record.expiresAt
+      ? { ...record, body: undefined, preparation: undefined } : record
+    if (!record.preparation) return discard
     const { destination, ...reference } = record.preparation
     // A local task creation can have committed before the offer file was settled.
     const identity = followUpIdentity(projectId, taskId, record)
     const targetId = destination?.projectId ?? projectId
-    if (ctx.projects.taskCreationFingerprint(targetId, identity.taskId) !== identity.fingerprint) return record
+    if (ctx.projects.taskCreationFingerprint(targetId, identity.taskId) !== identity.fingerprint) return discard
     const taskCode = ctx.projects.task(identity.taskId, targetId)?.code
     const projectName = destination && ctx.projects.project(targetId)?.name
     const decisionReceipt: LinkedDeskOfferDecisionReceipt = { id: record.id, ...reference, decision: 'accepted',
@@ -127,14 +131,21 @@ export function readLinkedOffers(ctx: Context, projectId: string, taskId: string
   return settled
 }
 
-function currentBody(ctx: Context, projectId: string, taskId: string, record: HeldOffer): HeldOffer['body'] {
-  const { body } = record
-  if (!body || record.decisionReceipt || body.claim.taskId !== taskId || Date.now() >= record.expiresAt) return undefined
+function currentBody(ctx: Context, projectId: string, taskId: string, record: HeldOffer, preparing = false): HeldOffer['body'] {
+  const { body, decisionReceipt } = record
+  if (!body || body.claim.taskId !== taskId || Date.now() >= record.expiresAt) return undefined
   const { nodeId, claim } = body
+  if (decisionReceipt && (!preparing || decisionReceipt.decision !== 'accepted' || decisionReceipt.followUp
+    || decisionReceipt.runId !== claim.runId || decisionReceipt.seatId !== claim.seatId)) return undefined
   const grant = linkGrants.get(ctx.root)?.(nodeId)
   if (!grant || !linkCall(ctx, grant, LINKED_DESK_HANDOFF_OFFER, [projectId, claim]).allowed) return undefined
-  try { verifyLinkedHandoff(ctx, projectId, nodeId, claim); return body }
-  catch { return undefined }
+  const task = decisionReceipt && ctx.projects.task(taskId, projectId)
+  const exactDone = task?.status === 'Done' && task.attempt?.runId === claim.runId
+    && task.attempt.attemptId === claim.attemptId && task.attempt.agentId === task.agentId
+  try {
+    const target = verifyLinkedHandoff(ctx, projectId, nodeId, claim, exactDone ? 'accepted' : 'pending')
+    if (linkedOfferId(projectId, nodeId, target.nodeId, target.claim) === record.id) return body
+  } catch { /* The receiving seat or source attempt is no longer available. */ }
 }
 
 function currentAcceptedAttachment<Ref>(ctx: Context, projectId: string, taskId: string, record: HeldOffer, attachment: Attachment<Ref> | undefined) {
@@ -260,28 +271,27 @@ export function linkedOffersView(ctx: Context, projectId: string, taskId: string
   let projects: Project[] | undefined
   const remaining = held.map(record => {
     const { body, decisionReceipt, id, receivedAt, expiresAt } = record
+    const allowed = currentBody(ctx, projectId, taskId, record, true)
+    const preparing = record.preparation && (record.preparation.destination?.projectId ?? projectId)
+    const destinations = allowed === undefined || source === undefined ? [] : (projects ??= ctx.projects.list()).flatMap(project => {
+      if (preparing !== undefined && project.id !== preparing) return []
+      const choice = localFollowUpDestination(ctx, source, project, allowed.claim)
+      const chosenKey = record.preparation?.destination?.key
+      return choice === undefined || (chosenKey !== undefined && choice.key !== chosenKey) ? [] : [choice]
+    })
     if (decisionReceipt) {
       const check = currentAcceptedAttachment(ctx, projectId, taskId, record, record.acceptedCheck)
       const file = offerFileAttachment(ctx, projectId, taskId, record, undefined)
       decisions.push({ ...decisionReceipt, ...(check === undefined ? {} : { reviewCheckComputer: check.computer }),
-        ...(file === undefined ? {} : { reviewFile: file.ref }) })
+        ...(file === undefined ? {} : { reviewFile: file.ref }),
+        ...(allowed === undefined ? {} : { preparation: { expiresAt, destinations } }) })
+    } else if (allowed !== undefined) {
+      const { nodeId, claim, reviewCheck, reviewFile: _reviewFile, ...draft } = allowed
+      const file = offerFileAttachment(ctx, projectId, taskId, record, allowed)
+      pending.push({ id, receivedAt, expiresAt, ...draft, seatId: claim.seatId, followUpDestinations: destinations,
+        ...(reviewCheck === undefined ? {} : { reviewCheckComputer: nodeId }), ...(file === undefined ? {} : { reviewFile: file.ref }) })
     }
-    if (!body) return record
-    const allowed = currentBody(ctx, projectId, taskId, record)
-    if (!allowed) return { ...record, body: undefined, preparation: undefined }
-    const { nodeId, claim, reviewCheck, reviewFile: _reviewFile, ...draft } = allowed
-    const file = offerFileAttachment(ctx, projectId, taskId, record, allowed)
-    const preparing = record.preparation && (record.preparation.destination?.projectId ?? projectId)
-    const followUpDestinations = source === undefined ? [] : (projects ??= ctx.projects.list()).flatMap(project => {
-      if (preparing !== undefined && project.id !== preparing) return []
-      const choice = localFollowUpDestination(ctx, source, project, claim)
-      const chosenKey = record.preparation?.destination?.key
-      return choice === undefined || (chosenKey !== undefined && choice.key !== chosenKey) ? [] : [choice]
-    })
-    pending.push({ id, receivedAt, expiresAt, ...draft, seatId: claim.seatId,
-      followUpDestinations,
-      ...(reviewCheck === undefined ? {} : { reviewCheckComputer: nodeId }), ...(file === undefined ? {} : { reviewFile: file.ref }) })
-    return record
+    return body && allowed === undefined ? { ...record, body: undefined, preparation: undefined } : record
   })
   if (remaining.some((record, index) => record !== held[index])) writeJson(file, remaining)
   return { ...(pending.length ? { linkedOffers: pending } : {}), ...(decisions.length ? { linkedDecisions: decisions } : {}) }
@@ -298,21 +308,23 @@ export function decideLinkedOffer(ctx: Context, projectId: string, taskId: strin
   const held = readLinkedOffers(ctx, projectId, taskId)
   const offer = held.find(record => record.id === id)
   const decision = action === 'prepare' ? 'accepted' : action
-  if (offer?.decisionReceipt) {
-    if (offer.decisionReceipt.decision !== decision || action === 'prepare' && (!offer.decisionReceipt.followUp
-      || selected !== undefined && !isDeepStrictEqual(offer.acceptedDestination, destination))) {
+  const previous = offer?.decisionReceipt
+  if (previous) {
+    if (previous.decision !== decision || action === 'prepare' && previous.followUp
+      && selected !== undefined && !isDeepStrictEqual(offer?.acceptedDestination, destination)) {
       throw new Error('This linked Desk proposal already has a decision.')
     }
-    return offer.decisionReceipt
+    if (action !== 'prepare' || previous.followUp) return previous
   }
-  const body = offer && currentBody(ctx, projectId, taskId, offer)
+  const body = offer && currentBody(ctx, projectId, taskId, offer, action === 'prepare')
   const save = (record: HeldOffer) => writeJson(offerFile(ctx, projectId, taskId), held.map(each => each === offer ? record : each))
   if (!offer || !body) {
     if (offer?.body) save({ ...offer, body: undefined, preparation: undefined })
     throw new Error('This linked Desk proposal expired or its authority changed.')
   }
-  const reference = { runId: body.claim.runId, seatId: body.claim.seatId, decidedAt: Date.now() }
+  const reference = { runId: body.claim.runId, seatId: body.claim.seatId, decidedAt: previous?.decidedAt ?? Date.now() }
   if (action === 'prepare') {
+    if (previous && selected === undefined) throw new Error('Choose a current Desk for this follow-up.')
     const recipient = ctx.bots.get(body.claim.agentId)
     const source = ctx.projects.project(projectId)
     if (selected !== undefined && (!source || !eligibleTarget(ctx, source, body.claim, selected))) throw new Error('Choose a current Desk for this follow-up.')

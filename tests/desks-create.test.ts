@@ -11,7 +11,7 @@ import { DESK_COLUMNS_FORMAT, type Desk, deskCard, readDesk } from '../src/share
 import { buildApi, type Call } from '../src/shared/client'
 import { answersOf, firstTaskSeat, startState, withLook, type DeskSetupOutcome } from '../src/shared/desk-wizard'
 import { readAction } from '../src/shared/sparky-actions'
-import { reviewDeliveryRevision } from '../src/shared/review'
+import { APPROVE_FOLDER_DELIVERY, folderDeliveryApprovalRevision, reviewDeliveryRevision } from '../src/shared/review'
 import { criterionEvidenceRevision } from '../src/shared/review-feedback'
 import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE, type ReviewFileRef } from '../src/shared/folder-delivery'
 import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CRITERION_CHECK, type ReviewCheckRef } from '../src/shared/review-criterion-evidence'
@@ -653,7 +653,11 @@ describe('the desks this computer has', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it.each(['revoked', 'expired', 'stale', 'accepted', 'declined', 'foreign-folder', 'prepared', 'review-check', 'accepted-check', 'prepared-check', 'declined-check', 'accepted-file', 'prepared-file', 'prepared-file-revoked', 'prepared-file-dispatch-revoked'] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
+  it.each([
+    'revoked', 'expired', 'stale', 'accepted', 'declined', 'foreign-folder', 'prepared',
+    'accepted-later', 'accepted-later-done', 'accepted-later-expired', 'accepted-later-revoked', 'accepted-later-stale', 'accepted-legacy',
+    'review-check', 'accepted-check', 'prepared-check', 'declined-check', 'accepted-file', 'prepared-file', 'prepared-file-revoked', 'prepared-file-dispatch-revoked',
+  ] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
     const ownerDir = catalogueFolder()
     const owner = await core(ownerDir)
     const otherDir = catalogueFolder()
@@ -679,6 +683,7 @@ describe('the desks this computer has', () => {
     const revokeDispatch = outcome === 'prepared-file-dispatch-revoked'
     const alternate = outcome === 'prepared-file' || revokeFile || revokeDispatch
     const withFile = alternate || outcome === 'accepted-file'
+    const deferred = outcome.startsWith('accepted-later') || outcome === 'accepted-legacy'
     const registerModel = () => {
       if (model) {
         const { runtime } = model
@@ -686,8 +691,8 @@ describe('the desks this computer has', () => {
       }
     }
     try {
-      if (alternate || outcome === 'prepared-check') {
-        model = await loopbackHandoffModel(alternate ? output : undefined)
+      if (alternate || outcome === 'prepared-check' || outcome === 'accepted-later') {
+        model = await loopbackHandoffModel(outcome === 'prepared-check' ? undefined : output)
         registerModel()
       }
       await remote.setReach('local')
@@ -803,7 +808,7 @@ describe('the desks this computer has', () => {
       await expect(lookup('unrelated-offer')).rejects.toThrow('Open the current linked Desk proposal')
       const offer = { brief: 'Check the booking labels.', acceptance: criterion.text, tokenBudget: 100,
         ...(reviewCheck === undefined ? {} : { reviewCheck }), ...(reviewFile === undefined ? {} : { reviewFile }),
-        ...(outcome === 'prepared' || alternate ? { outputFile: expectedFile } : {}) }
+        ...(outcome === 'prepared' || alternate || deferred ? { outputFile: expectedFile } : {}) }
       const submit = (value = offer) => desktop.handlers['tasks.sendLinkedDeskOffer']!(project.id, task.id, draft.runId,
         target.id, draft.toSeat, agent.id, proof.key, value)
       if (outcome === 'prepared') {
@@ -1131,7 +1136,9 @@ describe('the desks this computer has', () => {
           return
         }
         expect(decide()).toMatchObject({ decision: 'accepted' })
-        expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')
+        expect(JSON.stringify(readLinkedOffers(other, project.id, task.id))).not.toContain(originalContents)
+        expect(view().linkedDecisions?.[0]).not.toHaveProperty('brief')
+        expect(view().linkedDecisions?.[0]).not.toHaveProperty('acceptance')
         expect(view().linkedDecisions?.[0]?.reviewFile).toEqual(reviewFile)
         await closeReceiver()
         other = await core(otherDir)
@@ -1228,16 +1235,18 @@ describe('the desks this computer has', () => {
           const decision = view().linkedDecisions?.[0]
           expect(decision).toMatchObject({ id: receipt.id, decision: 'accepted', reviewCheckComputer: owner.nodes.self().id })
           expect(decision).not.toHaveProperty('reviewCheck')
-          const { followUp, reviewCheckComputer: _computer, ...peerReceipt } = decision!
+          const { followUp, preparation: _preparation, reviewCheckComputer, ...peerReceipt } = decision!
           expect(decide()).toEqual(followUp === undefined ? peerReceipt : { ...peerReceipt, followUp })
           if (outcome === 'prepared-check') {
             expect(other.projects.task(followUp!.taskId)).toMatchObject({ dispatchState: 'held', status: 'Backlog' })
             expect(prepare()).toEqual({ ...peerReceipt, followUp })
             expect(other.projects.board(project.id)).toHaveLength(2)
           } else expect(other.projects.board(project.id)).toHaveLength(1)
-          expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')
           const pastOfferDeadline = vi.spyOn(Date, 'now').mockReturnValue(receipt.expiresAt + 1)
-          try { expect(view().linkedDecisions).toEqual([decision]) } finally { pastOfferDeadline.mockRestore() }
+          try {
+            expect(view().linkedDecisions).toEqual([{ ...peerReceipt, ...(followUp && { followUp }), reviewCheckComputer }])
+            expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')
+          } finally { pastOfferDeadline.mockRestore() }
 
           begin(7)
           owner.projects.record(task.id, { status: 'Done' })
@@ -1440,14 +1449,148 @@ describe('the desks this computer has', () => {
         return
       }
 
+      if (deferred) {
+        const destination = other.projects.create({ orgId: adopted.orgId, name: 'Local booking follow-ups' })
+        other.projects.setDesk(destination.id, { id: descriptor.id, version: descriptor.version, name: descriptor.name, descriptor }, [
+          { seat: 'bookings', role: 'builder', agentId: agent.id, agentName: agent.name, nodeId: other.nodes.self().id },
+        ])
+        other.projects.setReview(destination.id, 'person')
+        other.projects.setAutoRun(destination.id, true)
+        expect(view().linkedOffers?.[0]?.followUpDestinations).toEqual([])
+
+        const accepted = decide()
+        expect(accepted).toEqual({ id: receipt.id, runId: draft.runId, seatId: draft.toSeat,
+          decision: 'accepted', decidedAt: expect.any(Number) })
+        expect(decide()).toEqual(accepted)
+        expect(() => decide('declined')).toThrow('already has a decision')
+        expect(other.projects.board(destination.id)).toHaveLength(0)
+        expect(view().linkedOffers).toBeUndefined()
+        expect(view().linkedDecisions).toEqual([{ ...accepted, preparation: { expiresAt: receipt.expiresAt, destinations: [] } }])
+        const acceptedResult = { id: receipt.id, status: 'decided', receipt: accepted }
+        await expect(lookup()).resolves.toEqual(acceptedResult)
+
+        const status = () => view().linkedDecisions?.[0]
+        const targetOf = () => {
+          const { projectId, seatId, key } = status()!.preparation!.destinations[0]!
+          return { projectId, seatId, key }
+        }
+        other.projects.setFolder(destination.id, plainFolder())
+        const earlier = targetOf()
+        const destinationFolder = plainFolder()
+        other.projects.setFolder(destination.id, destinationFolder)
+        const selection = targetOf()
+        expect(selection).toMatchObject({ projectId: destination.id, seatId: draft.toSeat, key: expect.any(String) })
+        expect(selection.key).not.toBe(earlier.key)
+        expect(() => prepare(earlier)).toThrow('Choose a current Desk')
+        expect(prepare).toThrow()
+        expect(() => receiverDevice.handlers['tasks.prepareLinkedDeskFollowUp']!(...args, selection)).toThrow(NOT_FROM_A_DEVICE)
+
+        if (outcome === 'accepted-later-expired') {
+          const clock = vi.spyOn(Date, 'now').mockReturnValue(receipt.expiresAt)
+          try {
+            await expect(lookup()).resolves.toEqual(acceptedResult)
+            expect(() => prepare(selection)).toThrow()
+          } finally { clock.mockRestore() }
+        } else if (outcome === 'accepted-later-revoked') {
+          remote.setLinkPermission(device.id, { ...limited, may: ['see state', 'assign tasks'] })
+          expect(() => prepare(selection)).toThrow()
+          remote.setLinkPermission(device.id, limited)
+          await vi.waitFor(async () => { await expect(lookup()).resolves.toEqual(acceptedResult) })
+        } else if (outcome === 'accepted-later-stale') {
+          const replacement = begin(2)
+          other.oplog.apply(scope, owner.oplog.since(scope, other.oplog.vector(scope)), owner.nodes.self().id)
+          expect(replacement.attempt?.runId).not.toBe(task.attempt?.runId)
+          expect(other.projects.task(task.id)?.attempt).toEqual(replacement.attempt)
+          expect(() => prepare(selection)).toThrow()
+        } else if (outcome === 'accepted-legacy') {
+          const path = join(otherDir, 'desk-linked-offers', createHash('sha256').update(JSON.stringify([project.id, task.id])).digest('hex') + '.json')
+          const [saved] = readLinkedOffers(other, project.id, task.id)
+          writeFileSync(path, JSON.stringify([{ ...receipt, digest: saved!.digest, decisionReceipt: accepted }]))
+          await expect(submit()).resolves.toEqual(receipt)
+          await expect(lookup()).resolves.toEqual(acceptedResult)
+        } else {
+          if (outcome === 'accepted-later-done') {
+            const done = owner.projects.record(task.id, { status: 'Done' })
+            other.oplog.apply(scope, owner.oplog.since(scope, other.oplog.vector(scope)), owner.nodes.self().id)
+            expect(other.projects.task(task.id)).toMatchObject({ status: 'Done', attempt: task.attempt })
+            expect(done.attempt).toEqual(task.attempt)
+          }
+          await closeReceiver()
+          other = await core(otherDir)
+          registerModel()
+          remote = new RemoteAccess(other, { dataDir: otherDir, webRoot: otherDir, port })
+          receiverWindow = createApi(other, { ...host, local: true })
+          receiverDevice = createApi(other, { ...host, local: false, mcp: true, scope: 'coordinate' })
+          await remote.setReach('local')
+          await remote.enable()
+          await vi.waitFor(() => expect(targetOf()).toEqual(selection))
+          const create = other.projects.createTask.bind(other.projects)
+          vi.spyOn(other.projects, 'createTask').mockImplementationOnce((...input) => {
+            create(...input)
+            throw new Error('Stopped after creating the deferred follow-up.')
+          })
+          expect(() => prepare(selection)).toThrow('Stopped after creating the deferred follow-up.')
+          const prepared = prepare(selection)
+          expect(prepared).toEqual({ ...accepted, followUp: { projectId: destination.id, projectName: destination.name,
+            taskId: expect.any(String), taskCode: expect.any(String) } })
+          expect(prepare(selection)).toEqual(prepared)
+          expect(status()).toEqual(prepared)
+          expect(other.projects.board(destination.id)).toEqual([expect.objectContaining({ id: prepared.followUp!.taskId,
+            status: 'Backlog', dispatchState: 'held', agentId: agent.id, prompt: offer.brief, acceptance: offer.acceptance,
+            files: [expectedFile], pin: { nodeId: other.nodes.self().id, agentId: agent.id } })])
+          expect(other.projects.task(prepared.followUp!.taskId)?.attempt).toBeUndefined()
+          if (outcome === 'accepted-later') {
+            await vi.waitFor(async () => { await expect(lookup()).resolves.toEqual(acceptedResult) }, { timeout: 5_000 })
+            const { requests, runtime } = model!
+            await other.runtimes.refresh(runtime.id)
+            await other.plugin(Chats, { dataDir: otherDir })
+            await other.plugin(Engine, { dataDir: otherDir })
+            await other.plugin(Work, { dataDir: otherDir, builderSpacingMs: 0 })
+            vi.spyOn(other.work, 'checkAgentAccess').mockImplementation(() => {})
+            const { taskId } = prepared.followUp!
+            expect(other.projects.task(taskId)?.dispatchState).toBe('held')
+            expect(requests).toHaveLength(0)
+            await receiverWindow.handlers['tasks.start']!(taskId, REGISTERED_WINDOW_START)
+            await vi.waitFor(() => expect(other.projects.task(taskId)).toMatchObject({ status: 'Review' }), { timeout: 5_000 })
+            const review = other.projects.task(taskId)!
+            const { runId } = review.attempt!
+            const sha256 = createHash('sha256').update(output.contents).digest('hex')
+            expect(review).toMatchObject({ attempt: { agentId: agent.id, runNumber: 1 }, folderDeliveries: [{
+              runId, copiedOn: other.nodes.self().id, files: [{ path: expectedFile, sha256, stored: true }],
+            }] })
+            expect(readFileSync(join(destinationFolder, expectedFile), 'utf8')).toBe(output.contents)
+            await expect(receiverWindow.handlers[FOLDER_DELIVERY_FILE]!(taskId, runId, expectedFile)).resolves.toBe(Buffer.from(output.contents).toString('base64'))
+            const revision = folderDeliveryApprovalRevision(review)
+            expect(revision).toEqual(expect.any(String))
+            await expect(receiverWindow.handlers[APPROVE_FOLDER_DELIVERY]!(taskId, 'stale-revision')).rejects.toThrow('This delivery changed')
+            await expect(receiverWindow.handlers[APPROVE_FOLDER_DELIVERY]!(taskId, revision))
+              .resolves.toMatchObject({ status: 'Done', attempt: { runId }, folderDeliveries: review.folderDeliveries })
+            expect(prepare(selection)).toEqual(prepared)
+            expect(other.projects.board(destination.id)).toHaveLength(1)
+          }
+        }
+
+        expect(status()).not.toHaveProperty('preparation')
+        expect(status()).toMatchObject(accepted)
+        expect(view().linkedOffers).toBeUndefined()
+        expect(JSON.stringify(readLinkedOffers(other, project.id, task.id))).not.toContain(offer.brief)
+        if (outcome !== 'accepted-later' && outcome !== 'accepted-later-done') {
+          expect(status()).toEqual(accepted)
+          expect(() => prepare(selection)).toThrow()
+          expect(other.projects.board(destination.id)).toHaveLength(0)
+        }
+        expect(owner.projects.board(project.id)).toHaveLength(1)
+        return
+      }
+
       let decisionReceipt: LinkedDeskOfferDecisionReceipt | undefined
       if (outcome === 'accepted' || outcome === 'declined') {
         decisionReceipt = decide(outcome)
         expect(decisionReceipt).toMatchObject({ id: receipt.id, runId: draft.runId, seatId: draft.toSeat, decision: outcome, decidedAt: expect.any(Number) })
         expect(decide(outcome)).toEqual(decisionReceipt)
-        expect(prepare).toThrow('already has a decision')
+        expect(prepare).toThrow()
         expect(() => decide(outcome === 'accepted' ? 'declined' : 'accepted')).toThrow('already has a decision')
-        expect(view().linkedDecisions).toEqual([decisionReceipt])
+        expect(view().linkedDecisions).toMatchObject([decisionReceipt])
         expect(view().linkedOffers).toBeUndefined()
         expect(owner.desks.handoffs?.view(project.id, task.id).linkedDecisions).toBeUndefined()
         if (outcome === 'accepted') {
