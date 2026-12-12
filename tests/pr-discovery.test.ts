@@ -72,3 +72,37 @@ it.each([true, false])('Approve discovers an existing PR: %s', async exists => {
   expect(push).toHaveBeenCalledTimes(1)
   expect(shipped).toMatchObject({ kind: 'pr', head: 'approved-head', pr: { number: exists ? 42 : 43 } })
 })
+
+it.each(['matches', 'different tree', 'different pull request head', 'closed pull request'] as const)(
+  'binds an exact Review to the staged tree, pushed commit and pull request (%s)', async state => {
+    const selectedTree = 'b'.repeat(40)
+    const head = 'a'.repeat(40)
+    const different = 'c'.repeat(40)
+    vi.spyOn(git, 'gitFresh').mockImplementation(async (_folder, args) => ({
+      code: 0, stderr: '', stdout: args.includes('HEAD') ? `${head}\n` : `${state === 'different tree' ? different : selectedTree}\n`,
+    }))
+    vi.spyOn(git, 'gitExclude').mockResolvedValue()
+    vi.spyOn(git, 'gitStatus').mockResolvedValue({ repo: true, branch: 'task/menu', ahead: 1, behind: 0, files: [] })
+    vi.spyOn(git, 'gitCommitsAhead').mockResolvedValue(1)
+    const push = vi.spyOn(git, 'gitPush').mockResolvedValue({ repo: true, ahead: 0, behind: 0, files: [] })
+    const requests: PullRequests = {
+      find: vi.fn(async () => undefined),
+      view: vi.fn(async () => ({ ...pr, state: state === 'closed pull request' ? 'CLOSED' : 'OPEN',
+        headRefOid: state === 'different pull request head' ? different : head })),
+      open: vi.fn(async () => pr),
+    }
+    const destination = { github: 'owner/repo', branch: 'task/menu' }
+    const approved = shipTask(dir, { name: 'Menu', prompt: '', branch: destination.branch, pushRepo: destination.github },
+      requests, undefined, undefined, undefined, undefined, undefined, () => {}, selectedTree)
+    if (state === 'different tree') {
+      await expect(approved).rejects.toThrow('The prepared commit differs from the reviewed tree.')
+      expect(push).not.toHaveBeenCalled()
+      expect(requests.open).not.toHaveBeenCalled()
+    } else {
+      if (state === 'matches') await expect(approved).resolves.toMatchObject({ kind: 'pr', head, pr: { headRefOid: head } })
+      else await expect(approved).rejects.toThrow('The open pull request does not show the reviewed commit.')
+      expect(push).toHaveBeenCalledExactlyOnceWith(dir, destination, expect.any(Function), head)
+      expect(requests.view).toHaveBeenCalledExactlyOnceWith(dir, pr.url)
+    }
+  },
+)
