@@ -458,15 +458,22 @@ it('journals each repair and each question with its reason and how long the work
   stuck(ctx, other.id, 'Review cancelled because the task or project changed. The person needs to review.', STUCK_MS + 1_000)
   await ctx.repair.pass()
   expect(lines.find(line => line.taskId === other.id)).toMatchObject({ event: 'repair.retried', data: { reason: 'the review was cancelled', stuckMs: expect.any(Number), durationMs: expect.any(Number) } })
-  // Handed to the person: a new question, then a reminder about the same one.
+  // Handed to the person again after the notice included in the question changes.
   const third = ctx.projects.createTask({ projectId: project.id, name: 'Third', prompt: 'x', agentId: task.agentId! })
   stuck(ctx, third.id, 'Something new', STUCK_MS + 1_000)
   await ctx.repair.pass()
   expect(lines.filter(line => line.taskId === third.id)).toEqual([expect.objectContaining({ event: 'repair.asked', data: expect.objectContaining({ reason: 'unknown', stuckMs: expect.any(Number), asked: true }) })])
+  const original = questions(ctx, project.id).find(question => question.taskId === third.id)!
   ctx.projects.record(third.id, { reviewNotice: 'Something else new' })
   vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 2 * STUCK_MS)
   await ctx.repair.pass()
-  expect(lines.filter(line => line.taskId === third.id).at(-1)).toMatchObject({ event: 'repair.asked', data: { asked: false } })
+  expect(lines.filter(line => line.taskId === third.id).at(-1)).toMatchObject({ event: 'repair.asked', data: { asked: true } })
+  expect(ctx.coordinator.messages(project.id).find(question => question.id === original.id)).toMatchObject({
+    ok: true, answer: REVIEW_QUESTION_CHANGED,
+  })
+  const replacements = questions(ctx, project.id).filter(question => question.taskId === third.id)
+  expect(replacements).toHaveLength(1)
+  expect(replacements[0]?.id).not.toBe(original.id)
 })
 
 it('asks another reviewer after an invalid verdict, putting the last one last', async () => {
@@ -1417,4 +1424,31 @@ it('keeps an exact Review question unchanged when another delivery escalates', a
   expect(owner.coordinator.messages(project.id)).toContainEqual(expect.objectContaining({
     text: 'Review the replacement?', detail: 'The replacement has a different review problem.',
   }))
+
+  const current = owner.coordinator.ask(replacement, 'Review the replacement again?', { kind: 'review-again', label: 'Review again' })
+  const replica = await machine()
+  writeFileSync(join(replica.db.dataDir!, 'devices.json'), JSON.stringify([
+    { nodeId: owner.nodes.self().id, key: owner.nodes.key!.jwk },
+  ]))
+  replica.projects.adopt(project)
+  const sync = () => replica.oplog.apply(scope, owner.oplog.since(scope, replica.oplog.vector(scope)))
+  sync()
+  expect(replica.projects.task(task.id)?.result).toBe('Replacement delivery')
+  expect(replica.coordinator.settle(project.id)).toBe(0)
+  expect(replica.oplog.get(scope, 'coordination', question)).toEqual(original)
+
+  const review = vi.spyOn(owner.repair, 'reviewAgain')
+  expect(owner.coordinator.settle(project.id)).toBe(1)
+  expect(owner.oplog.get(scope, 'coordination', question)).toEqual({
+    ...original, ok: true, carried: true, answer: REVIEW_QUESTION_CHANGED,
+  })
+  const pending = owner.coordinator.messages(project.id).filter(message => message.ok !== true)
+  expect(pending.map(message => message.text).sort()).toEqual(['Review the replacement again?', 'Review the replacement?'])
+  expect(pending.some(message => message.id === current)).toBe(true)
+  expect(owner.coordinator.settle(project.id)).toBe(0)
+  expect(review).not.toHaveBeenCalled()
+  sync()
+  expect(replica.oplog.get(scope, 'coordination', question)).toMatchObject({
+    ok: true, carried: true, answer: REVIEW_QUESTION_CHANGED,
+  })
 })
