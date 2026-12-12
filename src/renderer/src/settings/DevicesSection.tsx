@@ -128,9 +128,7 @@ function LendingCopyComparison({ result }: { result: LendingReconciliation }) {
       <dt>Divergent claims</dt><dd>{result.divergentClaims}</dd>
       <dt>Agreed usage</dt><dd>{result.observedUsage.tasks} accepted tasks · {formatLendingCount(result.observedUsage.tokens)} tokens · {formatLendingCount(result.observedUsage.minutes)} min</dd>
     </dl>}
-    {result.state === 'matched' && result.metering === 'agreed' && result.matchedRevocations === undefined && <LendingCostEstimate result={result} />}
-    {result.state === 'matched' && result.metering === 'agreed' && result.matchedRevocations !== undefined &&
-      <p className="hint">Cost estimates are unavailable for trails with revoked attempts.</p>}
+    {result.state === 'matched' && result.metering === 'agreed' && <LendingCostEstimate result={result} />}
     {result.state === 'matched' && result.metering !== 'agreed' &&
       <p className="hint">{result.metering === 'different' ? 'The signed meters and receipt totals disagree.' : 'The signed metered totals could not be verified.'} Cost estimate unavailable.</p>}
   </section>

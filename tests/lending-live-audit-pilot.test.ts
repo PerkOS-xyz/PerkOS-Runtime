@@ -16,11 +16,12 @@ import { Projects } from '../src/main/core/projects'
 import { Runtimes } from '../src/main/core/runtimes'
 import { Work } from '../src/main/core/work'
 import { borrowedSeatId } from '../src/main/plugins/lending/borrower'
-import { lendingReceiptHash, lendingReceipts, verifiesLendingReceipt } from '../src/main/plugins/lending/journal'
+import { lendingReceiptHash, lendingReceipts, verifiesLendingJournal, verifiesLendingReceipt } from '../src/main/plugins/lending/journal'
 import { createLendingPatch } from '../src/main/plugins/lending/patch'
 import { LendingSandbox } from '../src/main/plugins/lending/sandbox'
 import { RemoteAccess } from '../src/main/remote'
-import { LENDING_ACTIONS, type LendingGrantDraft } from '../src/shared/contract'
+import { estimateLendingCost } from '../src/renderer/src/settings/lending-estimate'
+import { LENDING_ACTIONS, type LendingAudit, type LendingGrantDraft, type LendingReconciliation } from '../src/shared/contract'
 import { nodeFingerprint } from '../src/shared/key'
 import { freePort } from './free-port'
 import { approvePending } from './link-fixture'
@@ -52,7 +53,13 @@ async function profile(dataDir: string, port: number, name: string) {
     github: async () => { throw new Error('No external provider in this fixture.') } })
   ctx.work.setBuilderLimit(3)
   const remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port })
-  const api = createApi(ctx, { local: true, remote, pickFolder: async () => undefined, openExternal: async () => {} })
+  const auditPath = join(dataDir, 'lending-audit-export.json')
+  let importedPath: string | undefined
+  const api = createApi(ctx, {
+    local: true, remote, pickFolder: async () => undefined, openExternal: async () => {},
+    saveAudit: async (_name, content) => { writeFileSync(auditPath, content); return true },
+    openLendingAudit: async () => importedPath === undefined ? undefined : JSON.parse(readFileSync(importedPath, 'utf8')),
+  })
   let closed = false
   const close = async () => {
     if (closed) return
@@ -68,7 +75,8 @@ async function profile(dataDir: string, port: number, name: string) {
   // Keep the real borrower polls and shorten the interval in this synthetic fixture.
   ctx.lendingBorrower['options'].pollMs = 60
   const invoke = <M extends keyof typeof api.handlers>(method: M) => api.handlers[method]!
-  return { ctx, remote, port, dataDir, name, close, invoke }
+  return { ctx, remote, port, dataDir, name, close, invoke, auditPath,
+    compareWith: (path: string) => { importedPath = path } }
 }
 
 async function localModel() {
@@ -363,6 +371,50 @@ it('retries the same signed returned card over pinned TLS and refuses a third ru
   expect(borrowerAudit.summary.access).toEqual(providerAudit.summary.access)
   expect(receipts(resumedLender)).toEqual(receipts(resumedBorrower))
   expect(readFileSync(originalFile, 'utf8')).toBe('first draft\n')
+  const revoked = { task: ref, tokens: 7 }
+  await vi.waitFor(() => {
+    expect(resumedLender.remote.lending.auditTrail(grant.id).revokedUsage).toMatchObject(revoked)
+    expect(resumedBorrower.remote.lending.auditTrail(grant.id).revokedUsage).toMatchObject(revoked)
+  })
+  const exported = await Promise.all([
+    resumedLender.invoke('remote.exportLendingAudit')(grant.id),
+    resumedBorrower.invoke('remote.exportLendingAudit')(grant.id),
+  ])
+  expect(exported).toEqual([true, true])
+  const lenderCopy = JSON.parse(readFileSync(resumedLender.auditPath, 'utf8')) as LendingAudit
+  const borrowerCopy = JSON.parse(readFileSync(resumedBorrower.auditPath, 'utf8')) as LendingAudit
+  expect(verifiesLendingJournal(lenderCopy.journal, grant, grant.issuer)).toBe(true)
+  expect(verifiesLendingJournal(borrowerCopy.journal, grant, grant.holder)).toBe(true)
+  expect(lenderCopy.revokedUsage).toEqual(borrowerCopy.revokedUsage)
+  expect(lendingReceipts(lenderCopy.journal)).toMatchObject([{ outcome: 'sent back' }, { outcome: 'accepted' }])
+  resumedLender.compareWith(resumedBorrower.auditPath)
+  resumedBorrower.compareWith(resumedLender.auditPath)
+  const compare = () => Promise.all([
+    resumedLender.invoke('remote.reconcileLendingAudit')(grant.id),
+    resumedBorrower.invoke('remote.reconcileLendingAudit')(grant.id),
+  ])
+  const [comparison, peerComparison] = await compare()
+  expect(comparison).toMatchObject({ state: 'matched', matchedReceipts: 2, matchedRevocations: 1,
+    pendingClaims: 0, divergentClaims: 0, observedUsage: { tasks: 1, tokens: 35 }, metering: 'agreed' })
+  expect(peerComparison).toEqual(comparison)
+  const estimate = estimateLendingCost(comparison as LendingReconciliation, 'USD', '10000', '0', '0')
+  expect(estimate).toEqual({ total: 'USD 0.35', perAcceptedTask: 'USD 0.35' })
+
+  const replayed = vi.fn()
+  resumedBorrower.ctx.on('lending/received', replayed)
+  await resumedLender.remote.disable()
+  await resumedLender.remote.enable()
+  await vi.waitFor(() => expect(replayed).toHaveBeenCalled(), { timeout: 7000 })
+  expect(resumedLender.remote.lending.auditTrail(grant.id).journal.head).toBe(lenderCopy.journal.head)
+  expect(resumedBorrower.remote.lending.auditTrail(grant.id).journal.head).toBe(borrowerCopy.journal.head)
+  expect(await compare()).toEqual([comparison, comparison])
+  for (const method of ['lend.status', 'lend.result'] as const) {
+    await expect(resumedBorrower.ctx.nodes.borrowTask(node.id, grant, method, ref)).rejects.toThrow('does not allow')
+  }
+  expect(run).toHaveBeenCalledTimes(3)
   console.info(JSON.stringify({ phase: 'revoked-during-run', access: providerAudit.summary.access.state,
-    furtherAccessRejected: true, sandbox: useDocker ? 'docker' : 'fixture' }))
+    furtherAccessRejected: true, sandbox: useDocker ? 'docker' : 'fixture',
+    matchedReceipts: 2, matchedRevocations: 1, acceptedTasks: 1, tokens: 35,
+    pendingClaims: 0, divergentClaims: 0, metering: 'agreed', replayPreservedHeads: true,
+    hypotheticalEstimateProduced: estimate !== undefined }))
 }, useDocker ? 180_000 : 35_000)

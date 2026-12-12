@@ -19,6 +19,22 @@ describe('reconciled lending cost', () => {
     })
   })
 
+  it('includes confirmed revocations without counting them as deliveries', () => {
+    const revokedOnly: LendingReconciliation = {
+      ...agreed, matchedReceipts: 0, matchedRevocations: 1,
+      observedUsage: { tasks: 0, tokens: 7, minutes: 0.02 },
+    }
+    expect(estimateLendingCost(revokedOnly, 'USD', '1000', '0', '0.25')).toEqual({ total: 'USD 0.26' })
+
+    const mixed: LendingReconciliation = {
+      ...agreed, matchedRevocations: 1,
+      observedUsage: { tasks: 2, tokens: 1_500_000, minutes: 3.5 },
+    }
+    expect(estimateLendingCost(mixed, 'USD', '7', '2', '3')).toEqual({
+      total: 'USD 20.50', perAcceptedTask: 'USD 10.25',
+    })
+  })
+
   it('rounds only after dividing and preserves metered fractional minutes', () => {
     const decimal = { ...agreed, observedUsage: { tasks: 2, tokens: 0, minutes: 4e-7 } }
     expect(estimateLendingCost(decimal, 'USD', '0', '1000000', '')).toEqual({ total: 'USD 0.40', perAcceptedTask: 'USD 0.20' })
@@ -34,7 +50,11 @@ describe('reconciled lending cost', () => {
     expect(estimateLendingCost({ ...agreed, state: 'pending' }, 'USD', '7', '2', '')).toBeUndefined()
     expect(estimateLendingCost({ ...agreed, metering: 'different' }, 'USD', '7', '2', '')).toBeUndefined()
     expect(estimateLendingCost({ ...agreed, metering: undefined }, 'USD', '7', '2', '')).toBeUndefined()
-    expect(estimateLendingCost({ ...agreed, matchedRevocations: 1 }, 'USD', '7', '2', '')).toBeUndefined()
+    expect(estimateLendingCost({ ...agreed, matchedRevocations: 1, metering: 'different' }, 'USD', '7', '2', '')).toBeUndefined()
+    expect(estimateLendingCost({ ...agreed, matchedRevocations: 1, pendingClaims: 1 }, 'USD', '7', '2', '')).toBeUndefined()
+    expect(estimateLendingCost({ ...agreed, matchedRevocations: -1 }, 'USD', '7', '2', '')).toBeUndefined()
+    expect(estimateLendingCost({ ...agreed, matchedReceipts: 0 }, 'USD', '7', '2', '')).toBeUndefined()
+    expect(estimateLendingCost({ ...agreed, matchedReceipts: 0, matchedRevocations: 1 }, 'USD', '7', '2', '')).toBeUndefined()
     expect(estimateLendingCost({ ...agreed, observedUsage: { tasks: 4, tokens: 3, minutes: 1 } }, 'USD', '7', '2', '')).toBeUndefined()
     expect(estimateLendingCost({ ...agreed, observedUsage: { ...agreed.observedUsage, minutes: Number.POSITIVE_INFINITY } }, 'USD', '7', '2', '')).toBeUndefined()
     expect(estimateLendingCost(agreed, 'not-currency', '7', '2', '')).toBeUndefined()
