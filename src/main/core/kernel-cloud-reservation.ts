@@ -204,6 +204,7 @@ export async function stageKernelCloudArchive(options: Pick<Reservation, 'intent
   requireReceipt(signed(sourceProof) && signed(contentProof) && field(attestation, 'taskId') === subject.taskId &&
     field(attestation, 'taskRevision') === subject.taskRevision && Buffer.byteLength(JSON.stringify(body)) <= 192 * 1024, stageCommand)
   signal.throwIfAborted()
+  // Silent: An unconfirmed reply may follow a committed stage. Preserve aborts and ask to retry the same archive.
   const answer = await post(endpoint(destination, deviceIdentity), stageCommand, grant.token, body, signal).catch(() => {
     signal.throwIfAborted()
     throw new Error('Kernel did not confirm staging. Retry with the same archive.')
