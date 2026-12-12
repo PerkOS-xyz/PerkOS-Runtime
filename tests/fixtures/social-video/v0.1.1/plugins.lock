@@ -1,0 +1,17 @@
+{
+  "source": "https://github.com/PerkOS-xyz/PerkOS-Runtime-Plugins",
+  "plugins": {
+    "ffmpeg": {
+      "version": "0.1.0",
+      "sha256": "cad04d9d0168013c1cac0c59002b86c77f283778f81ed83cfa6b13615861bfd3"
+    },
+    "impeccable": {
+      "version": "0.1.0",
+      "sha256": "9100b0fcf8981c053f4dc4bfa74309266bfde64bec85c9a5becbc3de2cd0e424"
+    },
+    "remotion": {
+      "version": "0.1.0",
+      "sha256": "96c4e1859954334e5cd86d1f2685152037988d59b75d333a97438ed47d70a062"
+    }
+  }
+}
