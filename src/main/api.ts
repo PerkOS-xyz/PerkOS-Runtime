@@ -92,6 +92,7 @@ import { isFolderWait, TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 import type {} from './plugins/node-load'
 import type { WorkOrder, WorkOrders } from './core/work-orders'
+import { handInFingerprint, readHandIn, saveHandIn } from './core/task-worker-receipts'
 import type { ApprovalInitiator } from './core/work'
 import type {} from './plugins/runtime-session'
 import { journalHandover } from './plugins/router/hand'
@@ -516,7 +517,7 @@ function sessionWork(ctx: Context, host: ApiHost, sessionActive: () => boolean):
       return order !== undefined && runs.some(run => {
         if (run.agentId !== bot.id || run.projectId !== workProjectId || run.state !== 'working' || run.phase !== undefined) return false
         const task = ctx.projects.task(run.taskId)
-        return task !== undefined && task.projectId === workProjectId && (task.worktree ?? ctx.projects.project(run.projectId)?.folder) === order.folder
+        return task !== undefined && task.projectId === workProjectId && ctx.projects.taskWorkerFolder(task) === order.folder
       })
     })
     const claims = (orders && workClaims.get(orders)) ?? new Map<string, string>()
@@ -524,7 +525,7 @@ function sessionWork(ctx: Context, host: ApiHost, sessionActive: () => boolean):
     const taken = bots.find(bot => claims.get(bot.id) === deviceId && orders?.open(bot.id)?.takenAt !== undefined)
     return { deviceId, orders, bots, claims, taken, runs }
   }
-  const exactAssignment = (deviceId: string, order: WorkOrder, runs: WorkState[] | undefined): string | undefined => {
+  const exactAssignment = (deviceId: string, order: WorkOrder, runs: WorkState[] | undefined): WorkOrder['assignment'] => {
     const assignment = order.assignment
     if (!sessionActive() || host.mcp !== true || assignment === undefined || assignment.deviceId !== deviceId
       || host.workProjectId !== assignment.projectId || assignment.ownerNode !== ctx.nodes.self().id) return
@@ -532,19 +533,13 @@ function sessionWork(ctx: Context, host: ApiHost, sessionActive: () => boolean):
     const task = ctx.projects.task(assignment.taskId, assignment.projectId)
     if (!project || task?.status !== 'In progress' || !ctx.projects.owns(task) || (task.ownerCounter ?? 0) !== assignment.ownerCounter
       || task.agentId !== order.agentId || task.attempt?.agentId !== order.agentId || task.attempt.runId !== assignment.runId
-      || (task.worktree ?? project.folder) !== order.folder) return
+      || ctx.projects.taskWorkerFolder(task) !== order.folder) return
     if (runs?.some(run => run.taskId === task.id && run.projectId === project.id && run.agentId === order.agentId
-      && run.runId === assignment.runId && run.state === 'working' && run.phase === undefined)) return assignment.id
+      && run.runId === assignment.runId && run.state === 'working' && run.phase === undefined)) return assignment
   }
-  const settle = (value: unknown, label: string, finish: (orders: WorkOrders, id: string, message: string) => boolean, assignmentId?: string) => {
-    const { deviceId, orders, taken, claims, runs } = available()
+  const settle = (value: unknown, label: string, finish: (orders: WorkOrders, id: string, message: string) => boolean) => {
+    const { orders, taken, claims } = available()
     if (orders === undefined || taken === undefined) throw new Error('Take a work order first.')
-    if (assignmentId !== undefined) {
-      const order = orders.open(taken.id)
-      if (order === undefined || exactAssignment(deviceId, order, runs) !== assignmentId) {
-        throw new Error('This assignment does not match the task you took.')
-      }
-    }
     const message = text(value, label)
     if (!message.trim()) throw new Error(`Enter a ${label}.`)
     if (!finish(orders, taken.id, message)) throw new Error('Take a work order first.')
@@ -578,7 +573,7 @@ function sessionWork(ctx: Context, host: ApiHost, sessionActive: () => boolean):
       const order = bot === undefined ? undefined : orders?.take(bot.id)
       if (bot === undefined || order === undefined) return null
       claims.set(bot.id, deviceId)
-      const assignmentId = exactAssignment(deviceId, order, runs)
+      const assignmentId = exactAssignment(deviceId, order, runs)?.id
       return { agent: { id: bot.id, name: bot.name }, folder: order.folder, instructions: order.prompt,
         ...(assignmentId === undefined ? {} : { assignmentId }) }
     },
@@ -586,9 +581,35 @@ function sessionWork(ctx: Context, host: ApiHost, sessionActive: () => boolean):
     'work.handInExact': (assignment, summary) => {
       if (!sessionActive()) throw new Error(WORK_PERMISSION)
       if (host.mcp !== true || host.workProjectId === undefined) throw new Error('Use the Task worker invitation for this Desk project.')
+      const deviceId = workDevice(host)
       const assignmentId = text(assignment, 'assignment')
-      settle(summary, 'summary', (orders, id, message) => orders.handIn(id, message), assignmentId)
-      return { status: 'submitted', assignmentId }
+      const message = text(summary, 'summary').trim()
+      if (!message) throw new Error('Enter a summary.')
+      const mismatch = 'This assignment does not match the task you took.'
+      const db = ctx.db.database
+      const previous = readHandIn(db, assignmentId)
+      if (previous !== undefined) {
+        const task = ctx.projects.task(previous.taskId, host.workProjectId)
+        const bot = ctx.bots.get(previous.agentId)
+        const folder = task === undefined ? undefined : ctx.projects.taskWorkerFolder(task)
+        if (previous.deviceId !== deviceId || previous.projectId !== host.workProjectId || bot?.runtime !== 'session' || bot.model !== deviceId
+          || task === undefined || !ctx.projects.owns(task) || previous.ownerNode !== ctx.nodes.self().id
+          || task.agentId !== bot.id || task.attempt?.agentId !== bot.id || task.attempt.runId !== previous.runId
+          || (task.ownerCounter ?? 0) !== previous.ownerCounter || folder === undefined || handInFingerprint(folder) !== previous.folderHash
+          || handInFingerprint(message) !== previous.summaryHash) throw new Error(mismatch)
+        const running = task.status === 'In progress' && ctx.work.states().some(run =>
+          run.taskId === task.id && run.projectId === previous.projectId && run.agentId === bot.id && run.runId === previous.runId && run.state === 'working')
+        return { status: 'submitted', assignmentId, receiptState: previous.recorded === 1 ? 'recorded' : running ? 'pending' : 'interrupted' }
+      }
+      const { orders, taken, claims, runs } = available()
+      if (orders === undefined || taken === undefined) throw new Error('Take a work order first.')
+      const order = orders.open(taken.id)
+      const current = order === undefined ? undefined : exactAssignment(deviceId, order, runs)
+      if (order === undefined || current?.id !== assignmentId) throw new Error(mismatch)
+      ctx.db.withFullSync(() => saveHandIn(db, current, taken.id, order.folder, message))
+      if (!orders.handIn(taken.id, message)) throw new Error('Take a work order first.')
+      claims.delete(taken.id)
+      return { status: 'submitted', assignmentId, receiptState: 'pending' }
     },
     'work.release': reason => settle(reason, 'reason', (orders, id, message) => orders.release(id, message)),
   }

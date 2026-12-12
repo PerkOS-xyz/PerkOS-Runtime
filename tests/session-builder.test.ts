@@ -120,9 +120,21 @@ it('takes an outside session task through Review and revision, and refuses hand-
       expect(ctx.projects.task(task.id)?.status).toBe('In progress')
       expect(ctx.workOrders.open(agent.id)?.assignment?.id).toBe(revision.assignmentId)
       writeFileSync(join(revision.folder, 'menu.txt'), 'Soup $5\n')
-      expect(handInExact(revision.assignmentId, 'Added the soup price.')).toEqual({ status: 'submitted', assignmentId: revision.assignmentId })
-      expect(() => handInExact(revision.assignmentId, 'Added the soup price.')).toThrow('Take a work order first.')
+      ctx.db.database.exec(`
+        CREATE TEMP TRIGGER fail_task_worker_submission BEFORE INSERT ON task_worker_hand_ins
+        BEGIN SELECT RAISE(ABORT, 'Synthetic hand-in persistence failure'); END
+      `)
+      try {
+        expect(() => handInExact(revision.assignmentId, 'Added the soup price.')).toThrow('Synthetic hand-in persistence failure')
+        expect(ctx.workOrders.open(agent.id)?.assignment?.id).toBe(revision.assignmentId)
+      } finally { ctx.db.database.exec('DROP TRIGGER fail_task_worker_submission') }
+      expect(handInExact(revision.assignmentId, 'Added the soup price.')).toEqual({
+        status: 'submitted', assignmentId: revision.assignmentId, receiptState: 'pending',
+      })
+      expect(handInExact(revision.assignmentId, 'Added the soup price.')).toMatchObject({ receiptState: 'pending' })
+      expect(() => handInExact(revision.assignmentId, 'A different summary.')).toThrow('does not match')
       await expectReview(revision.folder, 'Added the soup price.', 'Soup $5')
+      expect(handInExact(revision.assignmentId, 'Added the soup price.')).toMatchObject({ receiptState: 'recorded' })
 
       const stopped = ctx.projects.createTask({
         projectId: project.id, agentId: agent.id, name: 'Write the drinks menu', prompt: 'List the drinks.',
