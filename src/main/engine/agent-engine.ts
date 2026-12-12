@@ -28,7 +28,8 @@ import type { EngineRoute } from '../core/runtime'
 import { inlineToolLimit } from '../../shared/inline-tool-limit'
 import { EngineCredentials } from './credentials'
 import { heldSubprocess } from './held-subprocess'
-import { LINKED_HANDOFF_FILE_TOOL, type HandoffFileAccess } from './linked-handoff-file-tool'
+import type { HandoffEvidenceAccess } from './linked-handoff-file-tool'
+import { LINKED_HANDOFF_SCREENSHOT_TOOL } from './linked-handoff-screenshot-tool'
 import { sessionBash } from './session-bash'
 
 export type { EngineRoute }
@@ -71,7 +72,7 @@ export interface TurnRequest {
   sessionPersona?: string
   sessionText?: string
   privateInput?: () => Promise<string | undefined>
-  handoffFile?: HandoffFileAccess
+  handoffEvidence?: HandoffEvidenceAccess
   signal: AbortSignal
   onEvent: (event: KernelEvent) => void
   ask: ApprovalAsker
@@ -149,12 +150,12 @@ type PrivateHandoff = {
   calls: Set<SessionEvent<'tool/call'>['data']['callId']>
   read: boolean
   route: Pick<EngineRoute, 'id' | 'model'>
-  access: HandoffFileAccess
+  access: HandoffEvidenceAccess
 }
 
-async function* stoppedHandoffFile(): AsyncGenerator<StreamChunk> {
+async function* stoppedHandoffEvidence(): AsyncGenerator<StreamChunk> {
   yield { type: 'finish', reason: { kind: 'error', failure: {
-    code: 'HANDOFF_FILE_ACCESS_CHANGED', message: 'Access to the saved delivery file changed during this run.',
+    code: 'HANDOFF_EVIDENCE_ACCESS_CHANGED', message: 'Access to the saved handoff evidence changed during this run.',
   } } }
 }
 
@@ -187,15 +188,18 @@ class SessionLog {
     return text === undefined ? message : { ...message, content: [{ type: 'text', text }] }
   }
 
-  /** Keep file bytes in the local model turn and omit them from both session logs and activity. */
+  /** Keep the evidence in the local model turn and omit it from session logs and activity. */
   handoffToolEvent(session: Session, event: SessionEvent): SessionEvent {
     const handoff = this.handoffs.get(String(session.id))
     if (handoff === undefined) return event
-    if (event.type === 'tool/call' && event.data.name === LINKED_HANDOFF_FILE_TOOL) handoff.calls.add(event.data.callId)
+    const screenshot = handoff.access.tool.name === LINKED_HANDOFF_SCREENSHOT_TOOL
+    if (event.type === 'tool/call' && event.data.name === handoff.access.tool.name) handoff.calls.add(event.data.callId)
     if (event.type === 'tool/result' && handoff.calls.has(event.data.message.toolCallId)) {
       const { turn, step, message, error } = event.data
       if (message.isError !== true) handoff.read = true
-      const text = message.isError === true ? 'This saved delivery file is unavailable.' : 'Saved delivery file read.'
+      const text = screenshot
+        ? (message.isError === true ? 'This saved screenshot is unavailable.' : 'Saved Review screenshot inspected.')
+        : (message.isError === true ? 'This saved delivery file is unavailable.' : 'Saved delivery file read.')
       return { ...event, data: { turn, step, message: { ...message, content: [{ type: 'text' as const, text }] },
         ...(error === undefined ? {} : { error: { name: error.name, code: error.code } }) } }
     }
@@ -236,10 +240,10 @@ export class PerkOSAgentEngine {
     private readonly sessionLog: SessionLog,
   ) {
     ctx.on('llm/stream', (request, next) => {
-      const file = sessionLog.handoffs.get(String(request.sessionId))
-      // Later model requests can contain earlier pages, so check at the adapter boundary as well.
-      return file?.read && (request.provider !== file.route.id || request.model !== file.route.model || !file.access.hasAccess())
-        ? stoppedHandoffFile() : next()
+      const evidence = sessionLog.handoffs.get(String(request.sessionId))
+      // Later model requests can still contain the evidence, so check at the adapter boundary too.
+      return evidence?.read && (request.provider !== evidence.route.id || request.model !== evidence.route.model || !evidence.access.hasAccess())
+        ? stoppedHandoffEvidence() : next()
     })
     ctx.on('approval/request', async req => {
       const ask = this.askers.get(req.agent)
@@ -407,15 +411,15 @@ export class PerkOSAgentEngine {
       if (request.projectPreview !== undefined) unregister.push(agent.ctx.tools.register(request.projectPreview))
       if (request.projectMedia !== undefined) unregister.push(agent.ctx.tools.register(request.projectMedia))
       for (const [name, execute] of Object.entries(request.commands ?? {})) {
-        if (name === LINKED_HANDOFF_FILE_TOOL && request.handoffFile !== undefined) continue
+        if (name === request.handoffEvidence?.tool.name) continue
         unregister.push(agent.ctx.tools.register({
           name, description: `Run desk plugin command ${name}.`, parameters: {},
           output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: String(value) }] },
           execute: (_args, call) => execute(call.signal),
         }))
       }
-      if (request.handoffFile !== undefined) {
-        const access = request.handoffFile
+      if (request.handoffEvidence !== undefined) {
+        const access = request.handoffEvidence
         this.sessionLog.handoffs.set(String(agent.session.id), { calls: new Set(), read: false, route: request.route, access })
         unregister.push(agent.ctx.tools.register(access.tool, {
           when: ({ modelSelection }) => modelSelection.provider === request.route.id

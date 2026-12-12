@@ -15,7 +15,7 @@ import type { ApprovalView, CommandOutcome, ToolView } from '../../shared/contra
 import { connectionDrop } from '../../shared/runtime-exits'
 import { type Access, PerkOSAgentEngine, type TurnOutcome } from '../engine/agent-engine'
 import { describeTool, shortOutput, toolFailed } from '../engine/tools'
-import type { HandoffFileAccess } from '../engine/linked-handoff-file-tool'
+import type { HandoffEvidenceAccess } from '../engine/linked-handoff-file-tool'
 import type { BotRuntime, EngineRoute } from './runtime'
 import { projectBrowserTool, type BrowserEvidence, type ProjectBrowserFactory } from './project-browser'
 import { readJson, writeJson } from './store'
@@ -52,7 +52,7 @@ export interface EngineTurn {
   sessionText?: string
   /** Read optional local context just before the first model request. */
   privateInput?: () => Promise<string | undefined>
-  handoffFile?: HandoffFileAccess
+  handoffEvidence?: HandoffEvidenceAccess
   /** How far it may reach on this computer. */
   access: Access
   text: string
@@ -79,8 +79,9 @@ export function isBusy(outcome: { message: string; code?: string }): boolean {
   return outcome.code === 'RATE_LIMIT' || outcome.code === 'QUOTA' || /429|rate.?limit|too many requests|quota/i.test(outcome.message)
 }
 
-function localHandoffFileRoute(route: EngineRoute): boolean {
-  if (route.routeClass !== 'local') return false
+function canShareHandoffEvidence(route: EngineRoute, evidence: HandoffEvidenceAccess | undefined): boolean {
+  if (evidence === undefined || route.routeClass !== 'local'
+    || (evidence.route !== undefined && (evidence.route.id !== route.id || evidence.route.model !== route.model))) return false
   const endpoint = URL.parse(route.baseURL)
   return (endpoint?.protocol === 'http:' || endpoint?.protocol === 'https:')
     && (endpoint.hostname === 'localhost' || endpoint.hostname === '[::1]'
@@ -158,7 +159,7 @@ export class Engine extends Service {
     const browserFactory = route.routeClass === 'local' && turn.preview ? this.projectBrowser : undefined
     const knowledgePolicy = browserFactory === undefined ? turn.knowledgePolicy : JSON.stringify([turn.knowledgePolicy ?? null, 'local-preview'])
 
-    const isolated = turn.privateInput !== undefined || turn.handoffFile !== undefined
+    const isolated = turn.privateInput !== undefined || turn.handoffEvidence !== undefined
     const stored = isolated ? undefined : this.stored()[turn.chatId]
     let current = this.live.get(turn.chatId)
     if (current !== undefined && (current.folder !== turn.folder || current.knowledgePolicy !== knowledgePolicy)) {
@@ -209,7 +210,7 @@ export class Engine extends Service {
             privateInputUsed = extra !== undefined
             return extra
           },
-          handoffFile: attempt === 0 && localHandoffFileRoute(answering) ? turn.handoffFile : undefined,
+          handoffEvidence: attempt === 0 && canShareHandoffEvidence(answering, turn.handoffEvidence) ? turn.handoffEvidence : undefined,
           signal: turn.signal,
           onEvent: event => {
             switch (event.type) {

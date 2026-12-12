@@ -257,7 +257,7 @@ export function linkedOfferReviewDiff(ctx: Context, projectId: string, taskId: s
 function matchesFollowUp(projectId: string, sourceTaskId: string, record: HeldOffer, targetProjectId: string, taskId: string, fingerprint: unknown): boolean {
   const { decisionReceipt } = record
   if (decisionReceipt?.decision !== 'accepted' || decisionReceipt.followUp?.taskId !== taskId
-    || (record.acceptedCheck === undefined && record.acceptedFile === undefined && record.acceptedDiff === undefined)
+    || (record.acceptedCheck === undefined && record.acceptedFile === undefined && record.acceptedDiff === undefined && record.acceptedCapture === undefined)
     || decisionReceipt.id !== record.id || (record.acceptedDestination?.projectId ?? projectId) !== targetProjectId) return false
   const identity = followUpIdentity(projectId, sourceTaskId, record)
   return identity.taskId === taskId && identity.fingerprint === fingerprint
@@ -314,7 +314,8 @@ export function linkedFollowUpEvidence(ctx: Context, task: Task) {
     const ref = readReviewCheckRef(check?.ref)
     const file = offerFileAttachment(ctx, sourceProjectId, sourceTaskId, record, undefined)
     const diff = offerDiffAttachment(ctx, sourceProjectId, sourceTaskId, record, undefined)
-    return { check: check && ref && forAgent({ ...check, ref }), file: forAgent(file), diff: forAgent(diff) }
+    const capture = offerCaptureAttachment(ctx, sourceProjectId, sourceTaskId, record, undefined)
+    return { check: check && ref && forAgent({ ...check, ref }), file: forAgent(file), diff: forAgent(diff), capture: forAgent(capture) }
   } catch { /* Saved evidence is optional when the attachment or permission cannot be verified. */ }
 }
 

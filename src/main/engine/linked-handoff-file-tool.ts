@@ -8,8 +8,9 @@ const unavailable = 'This saved delivery file is unavailable.'
 
 type FilePage = { offset: number; nextOffset: number | null; text: string }
 
-export interface HandoffFileAccess {
+export interface HandoffEvidenceAccess {
   tool: ToolDefinition
+  route?: { id: string; model: string }
   hasAccess(): boolean
 }
 

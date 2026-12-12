@@ -10,6 +10,7 @@ import { Engine, type EngineTurn } from '../src/main/core/engine'
 import { Knowledge } from '../src/main/core/knowledge'
 import { PerkOSAgentEngine } from '../src/main/engine/agent-engine'
 import { linkedHandoffFileTool } from '../src/main/engine/linked-handoff-file-tool'
+import { linkedHandoffScreenshotTool } from '../src/main/engine/linked-handoff-screenshot-tool'
 import { Orgs } from '../src/main/core/orgs'
 import type { BotRuntime } from '../src/main/core/runtime'
 import { Runtimes } from '../src/main/core/runtimes'
@@ -420,17 +421,35 @@ describe('engine turns while this computer updates', () => {
     const route = { ...await toolRuntime.route!('echo-1'), baseURL, routeClass }
     const read = vi.fn(async () => Buffer.from('Saved mock evidence'))
     const call = turn('Inspect the handoff')
-    const handoffFile = { tool: linkedHandoffFileTool(read, call.signal), hasAccess: () => true }
+    const handoffEvidence = { tool: linkedHandoffFileTool(read, call.signal), hasAccess: () => true }
     await running.turn({ ...turn('Warm up'), route })
     const kernel: PerkOSAgentEngine = await vi.mocked(PerkOSAgentEngine.start).mock.results.at(-1)!.value
     const capture = vi.spyOn(kernel, 'turn')
 
-    const result = await running.turn({ ...call, route, handoffFile })
+    const result = await running.turn({ ...call, route, handoffEvidence })
 
     expect(result.outcome).toEqual({ kind: 'completed' })
     expect(capture).toHaveBeenCalledTimes(1)
-    expect(capture.mock.calls[0]![1].handoffFile).toBe(available ? handoffFile : undefined)
+    expect(capture.mock.calls[0]![1].handoffEvidence).toBe(available ? handoffEvidence : undefined)
     expect(read).not.toHaveBeenCalled()
+  })
+
+  it('does not expose the screenshot tool to a different local model', async () => {
+    const { engine: running } = await engine({ updating: false, applying: false })
+    const call = turn('Inspect the handoff screenshot')
+    const route = { ...await toolRuntime.route!('echo-1'), routeClass: 'local' as const, baseURL: 'http://127.0.0.1:11223/v1' }
+    const inspect = vi.fn(async () => 'Visible evidence')
+    const handoffEvidence = { tool: linkedHandoffScreenshotTool(inspect, call.signal), route: { id: route.id, model: 'expected-model' }, hasAccess: () => true }
+    await running.turn({ ...turn('Warm up'), route })
+    const kernel: PerkOSAgentEngine = await vi.mocked(PerkOSAgentEngine.start).mock.results.at(-1)!.value
+    const capture = vi.spyOn(kernel, 'turn')
+
+    const result = await running.turn({ ...call, route, handoffEvidence })
+
+    expect(result.outcome).toEqual({ kind: 'completed' })
+    expect(capture).toHaveBeenCalledTimes(1)
+    expect(capture.mock.calls[0]![1].handoffEvidence).toBeUndefined()
+    expect(inspect).not.toHaveBeenCalled()
   })
 
   it.each([true, false])('keeps the file off fallback routes (started reading: %s)', async startedReading => {
@@ -440,17 +459,17 @@ describe('engine turns while this computer updates', () => {
     const fallback = { ...route, id: 'another-local', routeClass: 'local' as const, baseURL: 'http://localhost:2/v1' }
     const runtime = { ...toolRuntime, cool: vi.fn(), route: vi.fn(async () => fallback) }
     const call = turn('Inspect the handoff')
-    const handoffFile = { tool: linkedHandoffFileTool(async () => Buffer.from('Saved mock evidence'), call.signal), hasAccess: () => true }
+    const handoffEvidence = { tool: linkedHandoffFileTool(async () => Buffer.from('Saved mock evidence'), call.signal), hasAccess: () => true }
     await running.turn({ ...turn('Warm up'), route: initial })
     const kernel: PerkOSAgentEngine = await vi.mocked(PerkOSAgentEngine.start).mock.results.at(-1)!.value
     const capture = vi.spyOn(kernel, 'turn').mockImplementationOnce(async (_agent, request) => {
-      if (startedReading) request.onEvent({ type: 'tool-start', id: 'read-file', name: handoffFile.tool.name, args: '{}' })
+      if (startedReading) request.onEvent({ type: 'tool-start', id: 'read-file', name: handoffEvidence.tool.name, args: '{}' })
       return { kind: 'error', message: 'Network unavailable' }
     })
 
-    const result = await running.turn({ ...call, route: initial, runtime, handoffFile })
+    const result = await running.turn({ ...call, route: initial, runtime, handoffEvidence })
 
-    expect(capture.mock.calls[0]![1].handoffFile).toBe(handoffFile)
+    expect(capture.mock.calls[0]![1].handoffEvidence).toBe(handoffEvidence)
     if (startedReading) {
       expect(result.outcome).toMatchObject({ kind: 'error' })
       expect(capture).toHaveBeenCalledTimes(1)
@@ -458,7 +477,7 @@ describe('engine turns while this computer updates', () => {
     } else {
       expect(result.outcome).toEqual({ kind: 'completed' })
       expect(capture).toHaveBeenCalledTimes(2)
-      expect(capture.mock.calls[1]![1]).toMatchObject({ route: fallback, handoffFile: undefined })
+      expect(capture.mock.calls[1]![1]).toMatchObject({ route: fallback, handoffEvidence: undefined })
       expect(runtime.route).toHaveBeenCalledExactlyOnceWith('echo-1', [initial.id])
     }
   })

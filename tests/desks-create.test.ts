@@ -96,8 +96,11 @@ type HandoffModelRequest = {
 }
 const HANDOFF_FILE_TOOL = 'read_handoff_file'
 const HANDOFF_FILE_CALL = 'read-booking-evidence'
+const HANDOFF_SCREENSHOT_TOOL = 'inspect_handoff_screenshot'
+const HANDOFF_SCREENSHOT_CALL = 'inspect-booking-screenshot'
+const screenshotDescription = 'Two reservations with private reference BOOKING-427.'
 
-async function loopbackHandoffModel(output?: { path: string; contents: string }) {
+async function loopbackHandoffModel(output?: { path: string; contents: string }, inspectImage?: BotRuntime['inspectImage']) {
   const requests: string[] = []
   const model = 'm'
   const server = createServer((request, response) => {
@@ -116,7 +119,9 @@ async function loopbackHandoffModel(output?: { path: string; contents: string })
         choices: [{ index: 0, delta, finish_reason: finishReason }],
       })}\n\n`
       const hasResult = (id: string) => parsed.messages.some(message => message.role === 'tool' && message.tool_call_id === id)
-      const action = parsed.tools?.some(tool => tool.function?.name === HANDOFF_FILE_TOOL) && !hasResult(HANDOFF_FILE_CALL)
+      const inspect = parsed.tools?.some(tool => tool.function?.name === HANDOFF_SCREENSHOT_TOOL) && !hasResult(HANDOFF_SCREENSHOT_CALL)
+      const action = inspect ? { id: HANDOFF_SCREENSHOT_CALL, name: HANDOFF_SCREENSHOT_TOOL, arguments: '{}' }
+        : parsed.tools?.some(tool => tool.function?.name === HANDOFF_FILE_TOOL) && !hasResult(HANDOFF_FILE_CALL)
         ? { id: HANDOFF_FILE_CALL, name: HANDOFF_FILE_TOOL, arguments: '{}' }
         : output !== undefined && !hasResult('write-booking-report')
           ? { id: 'write-booking-report', name: 'write', arguments: JSON.stringify({ file_path: output.path, content: output.contents }) }
@@ -132,10 +137,10 @@ async function loopbackHandoffModel(output?: { path: string; contents: string })
   await once(server, 'listening')
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('The fixture model did not bind to loopback.')
-  const id = 'desk-check-engine'
-  const runtime: BotRuntime = { ...fake, id,
+  const id = inspectImage === undefined ? 'desk-check-engine' : 'builtin'
+  const runtime: BotRuntime = { ...fake, id, inspectImage,
     status: async () => ({ ...await fake.status(), id, routeClass: 'local' }),
-    route: async () => ({ id: 'desk-check-fixture', model, label: 'Desk check fixture', routeClass: 'local',
+    route: async () => ({ id: inspectImage === undefined ? 'desk-check-fixture' : id, model, label: 'Desk check fixture', routeClass: 'local',
       baseURL: `http://127.0.0.1:${address.port}/v1`, apiKey: 'fixture', contextWindow: 32_768, maxTokens: 4096 }),
     async *chat() { throw new Error('The linked follow-up did not use the native engine.') },
   }
@@ -657,7 +662,7 @@ describe('the desks this computer has', () => {
   it.each([
     'revoked', 'expired', 'stale', 'accepted', 'declined', 'foreign-folder', 'prepared',
     'accepted-later', 'accepted-later-done', 'accepted-later-expired', 'accepted-later-revoked', 'accepted-later-stale', 'accepted-legacy',
-    'review-check', 'accepted-check', 'prepared-check', 'declined-check', 'accepted-file', 'prepared-file', 'prepared-file-revoked', 'prepared-file-dispatch-revoked', 'prepared-diff', 'accepted-capture',
+    'review-check', 'accepted-check', 'prepared-check', 'declined-check', 'accepted-file', 'prepared-file', 'prepared-file-revoked', 'prepared-file-dispatch-revoked', 'prepared-diff', 'accepted-capture', 'prepared-capture', 'prepared-capture-revoked',
   ] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
     const ownerDir = catalogueFolder()
     const owner = await core(ownerDir)
@@ -685,6 +690,12 @@ describe('the desks this computer has', () => {
     const alternate = outcome === 'prepared-file' || revokeFile || revokeDispatch
     const withFile = alternate || outcome === 'accepted-file'
     const withDiff = outcome === 'prepared-diff'
+    const workWithCapture = outcome === 'prepared-capture' || outcome === 'prepared-capture-revoked'
+    let finishInspection: (() => void) | undefined
+    const inspectImage = vi.fn<NonNullable<BotRuntime['inspectImage']>>(async () => {
+      if (outcome === 'prepared-capture-revoked') await new Promise<void>(resolve => { finishInspection = resolve })
+      return screenshotDescription
+    })
     const deferred = outcome.startsWith('accepted-later') || outcome === 'accepted-legacy'
     const registerModel = () => {
       if (model) {
@@ -693,8 +704,9 @@ describe('the desks this computer has', () => {
       }
     }
     try {
-      if (alternate || outcome === 'prepared-check' || outcome === 'accepted-later' || withDiff) {
-        model = await loopbackHandoffModel(outcome === 'prepared-check' || withDiff ? undefined : output)
+      if (alternate || outcome === 'prepared-check' || outcome === 'accepted-later' || withDiff || workWithCapture) {
+        const report = outcome === 'prepared-check' || withDiff || workWithCapture ? undefined : output
+        model = await loopbackHandoffModel(report, workWithCapture ? inspectImage : undefined)
         registerModel()
       }
       await remote.setReach('local')
@@ -786,7 +798,7 @@ describe('the desks this computer has', () => {
       }
       let reviewCapture: ReviewCaptureRef | undefined
       const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64')
-      if (outcome === 'accepted-capture') {
+      if (outcome === 'accepted-capture' || workWithCapture) {
         const run = begin(1)
         const attempt = run.attempt!
         const image = await storeProofImage(ownerDir, png)
@@ -939,9 +951,14 @@ describe('the desks this computer has', () => {
         custodian.setLinkPermission(reader.id, granted)
         await vi.waitFor(async () => { await expect(open()).resolves.toBe(png.toString('base64')) })
         expect(view().linkedOffers?.[0]?.reviewCapture).toEqual(reviewCapture)
-        decide()
+        let followUp: string | undefined
+        if (workWithCapture) {
+          other.projects.setFolder(project.id, plainFolder())
+          followUp = prepare().followUp!.taskId
+        } else decide()
         await closeReceiver()
         other = await core(otherDir)
+        registerModel()
         remote = new RemoteAccess(other, { dataDir: otherDir, webRoot: otherDir, port })
         receiverWindow = createApi(other, { ...host, local: true })
         receiverDevice = createApi(other, { ...host, local: false, mcp: true, scope: 'coordinate' })
@@ -953,6 +970,35 @@ describe('the desks this computer has', () => {
         writeFileSync(path, Buffer.concat([png, Buffer.from([1])]))
         await expect(open()).rejects.toThrow('unavailable')
         writeFileSync(path, png)
+        if (followUp !== undefined) {
+          const { requests, runtime } = model!
+          expect(inspectImage).not.toHaveBeenCalled()
+          expect(other.projects.task(followUp)).toMatchObject({ status: 'Backlog', dispatchState: 'held' })
+          await other.runtimes.refresh(runtime.id)
+          await other.plugin(Chats, { dataDir: otherDir })
+          await other.plugin(Engine, { dataDir: otherDir })
+          await other.plugin(Work, { dataDir: otherDir, builderSpacingMs: 0 })
+          vi.spyOn(other.work, 'checkAgentAccess').mockImplementation(() => {})
+          await receiverWindow.handlers['tasks.start']!(followUp, REGISTERED_WINDOW_START)
+          await vi.waitFor(() => expect(inspectImage).toHaveBeenCalledExactlyOnceWith(
+            'm', png, expect.stringContaining(criterion.text), expect.any(AbortSignal)), { timeout: 10_000 })
+          if (outcome === 'prepared-capture-revoked') {
+            custodian.setLinkPermission(reader.id, { ...granted, agents: [agent.id] })
+            await vi.waitFor(async () => { await expect(open()).rejects.toThrow('unavailable') })
+            finishInspection!()
+          }
+          await vi.waitFor(() => expect(other.projects.task(followUp)).toMatchObject({ status: 'Review', attempt: { agentId: agent.id } }),
+            { timeout: 10_000 })
+          const encodedDescription = JSON.stringify(screenshotDescription).slice(1, -1)
+          expect(requests[0]).not.toContain(encodedDescription)
+          expect(requests.some(request => request.includes(encodedDescription))).toBe(outcome === 'prepared-capture')
+          expect(requests.every(request => !request.includes(png.toString('base64')))).toBe(true)
+          expect(JSON.stringify(other.projects.task(followUp))).not.toContain(encodedDescription)
+          const sessionFiles = readdirSync(join(otherDir, 'engine', 'sessions'), { recursive: true, encoding: 'utf8' })
+            .filter(file => file.endsWith('.jsonl')).map(file => readFileSync(join(otherDir, 'engine', 'sessions', file), 'utf8')).join('\n')
+          expect(sessionFiles.includes(encodedDescription)).toBe(false)
+          expect(sessionFiles.includes(png.toString('base64'))).toBe(false)
+        }
         custodian.setLinkPermission(reader.id, { ...granted, agents: [agent.id] })
         await vi.waitFor(async () => { await expect(open()).rejects.toThrow('unavailable') })
         expect(view().linkedDecisions?.[0]?.reviewCapture).toBeUndefined()
