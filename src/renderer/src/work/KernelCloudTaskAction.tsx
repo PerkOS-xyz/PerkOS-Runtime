@@ -1,8 +1,49 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { watchVisiblePolling } from '../visible-polling'
-import type { KernelCloudBoardView } from '../../../shared/kernel-execution'
+import type { KernelCloudBoardView, KernelCloudReviewPlan, KernelCloudReviewSelection } from '../../../shared/kernel-execution'
 
 const refreshMs = 5000
+
+function CloudReviewPlan({ projectId, taskId }: { projectId: string; taskId: string }) {
+  const sequence = useRef(0)
+  const [plan, setPlan] = useState<KernelCloudReviewPlan>()
+  const [status, setStatus] = useState<'loading' | 'unavailable'>()
+  useEffect(() => {
+    const stop = window.perkos.onEvent?.(event => {
+      if (event.type === 'account' || (event.type === 'kernel-execution/view-changed' && event.cloudReview && event.projectId === projectId)) {
+        sequence.current++
+        setPlan(undefined)
+        setStatus(current => current === 'loading' ? 'unavailable' : undefined)
+      }
+    })
+    return () => { sequence.current++; stop?.() }
+  }, [projectId])
+
+  const open = async (selection?: KernelCloudReviewSelection) => {
+    const ticket = ++sequence.current
+    setPlan(undefined)
+    setStatus('loading')
+    let result: KernelCloudReviewPlan | undefined
+    try { result = await window.perkos.kernelExecution.openCloudReviewPlan(projectId, taskId, selection) }
+    catch { /* The core can withdraw access during a read. */ }
+    if (ticket !== sequence.current) return
+    setPlan(result)
+    setStatus(result ? undefined : 'unavailable')
+  }
+  const previous = plan?.previousRevision
+  return <section aria-label="Cloud Review plan">
+    <button type="button" disabled={status === 'loading'} onClick={() => void open()}>Open latest plan</button>
+    {status === 'loading' && <p role="status">Opening the Cloud Review plan…</p>}
+    {status === 'unavailable' && <p role="status">The Cloud Review plan is unavailable.</p>}
+    {plan && <>
+      <h4>Plan revision {plan.revision}</h4>
+      <pre className="work-text">{plan.text}</pre>
+      {previous !== undefined && <button type="button" onClick={() =>
+        void open({ generation: plan.generation, revision: previous })}>Open revision {previous}</button>}
+      <button type="button" onClick={() => setPlan(undefined)}>Close plan</button>
+    </>}
+  </section>
+}
 
 export function KernelCloudTaskAction({ projectId, taskId, held }: { projectId: string; taskId: string; held: boolean }) {
   const [view, setView] = useState<KernelCloudBoardView>()
@@ -61,6 +102,8 @@ export function KernelCloudTaskAction({ projectId, taskId, held }: { projectId: 
     {view?.run?.problem === 'access' && <p className="task-summary-line" role="status">Cloud stopped allowing this connection.</p>}
     {view?.run?.problem === 'cursor' && <p className="task-summary-line" role="status">The Cloud event stream needs reconciliation.</p>}
     {view?.receiptId && <p className="task-summary-line">Cloud receipt <code>{view.receiptId}</code></p>}
+    {state === 'committed' && view?.run && !view.run.problem && typeof window.perkos.kernelExecution?.openCloudReviewPlan === 'function' &&
+      <CloudReviewPlan key={projectId + '/' + taskId} projectId={projectId} taskId={taskId} />}
     {error && <p className="error-line" role="alert">Could not confirm the Cloud action. Reopen the card to check the binding and receipt.</p>}
   </>
 }

@@ -79,6 +79,51 @@ it('declares the output files on a new plain-folder task', async () => {
 })
 
 const board = [4, 40, 41, 42, 45].map(n => ({ id: String(n), code: 'TASK-' + n, name: 'Title ' + n, projectId: 'project', status: 'Backlog' }))
+
+it('opens the exact Cloud plan in the task dialog and drops stale bytes when its access changes', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const task = { id: 'cloud', code: 'TASK-52', name: 'Cloud card', projectId: 'project', status: 'Backlog', cloudRunIntent: 'intent' }
+  const listeners = new Set()
+  const first = '<img src="evil.invalid" onerror="alert(1)">'
+  const late = Promise.withResolvers()
+  const read = vi.fn().mockResolvedValueOnce({ generation: 5, revision: 7, previousRevision: 1, text: first })
+    .mockResolvedValueOnce({ generation: 5, revision: 1, text: 'Earlier plan' }).mockReturnValueOnce(late.promise)
+  window.perkos = {
+    tasks: {}, onEvent(listener) { listeners.add(listener); return () => listeners.delete(listener) },
+    kernelExecution: { cloudBoard: async () => ({ state: 'committed', run: { runId: 'run', attemptId: 'attempt', state: 'waiting' } }),
+      openCloudReviewPlan: read },
+  }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  const show = card => act(async () => root.render(<TaskDialog task={card} tasks={[card]} projectId="project" crews={[]} onClose={() => {}} />))
+  const button = title => [...node.querySelectorAll('button')].find(each => each.textContent === title)
+  const click = title => act(async () => button(title).click())
+  const emit = event => act(async () => { for (const listener of listeners) listener(event) })
+  await show(task)
+
+  expect(button('Open revision 1')).toBeUndefined()
+  await click('Open latest plan')
+  expect(read).toHaveBeenCalledWith('project', 'cloud', undefined)
+  expect(node.querySelector('[aria-label="Cloud Review plan"] pre').textContent).toBe(first)
+  expect(node.querySelector('[aria-label="Cloud Review plan"] img')).toBeNull()
+  await click('Open revision 1')
+  expect(read).toHaveBeenLastCalledWith('project', 'cloud', { generation: 5, revision: 1 })
+  expect(node.textContent).toContain('Earlier plan')
+  await emit({ type: 'kernel-execution/view-changed', projectId: 'project', cloudReview: true })
+  expect(node.textContent).not.toContain('Earlier plan')
+  expect(button('Open revision 1')).toBeUndefined()
+
+  await click('Open latest plan')
+  await emit({ type: 'account' })
+  await act(async () => late.resolve({ generation: 5, revision: 7, text: 'Late private plan' }))
+  expect(node.textContent).not.toContain('Late private plan')
+  read.mockResolvedValueOnce({ generation: 8, revision: 7, text: 'Current private plan' })
+  await click('Open latest plan')
+  expect(node.textContent).toContain('Current private plan')
+  await show({ ...task, id: 'another-task' })
+  expect(node.textContent).not.toContain('Current private plan')
+})
+
 async function mount(task, tasks = board, crews = [], taskApi = {}) {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const create = vi.fn(async fields => ({ ...fields, id: 'new' }))
