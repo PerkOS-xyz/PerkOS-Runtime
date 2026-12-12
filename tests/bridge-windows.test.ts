@@ -25,6 +25,7 @@ import type { RemoteAccess } from '../src/main/remote'
 import type { LocalInference } from '../src/main/local-inference'
 import { BOARD_VERSION, type BoardDelta } from '../src/shared/board-events'
 import { FOLDER_DELIVERY_FILE } from '../src/shared/folder-delivery'
+import { DISCARD_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, REQUEST_REVIEW_AGAIN, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT } from '../src/shared/review'
 
 import { buildApi } from '../src/shared/client'
 import { LENDING_ACTIONS } from '../src/shared/contract'
@@ -544,6 +545,31 @@ it('opens saved Desk proposal files only from registered desktop main frames', a
     await expect(forward(event, ...forwarded)).rejects.toThrow(NOT_FROM_A_DEVICE)
   }
   await expect(read(second.event, ...args)).rejects.toThrow('saved file from this Desk proposal is unavailable')
+})
+
+it('keeps exact Review requests and their receipts in registered desktop main frames', async () => {
+  const ctx = new Context()
+  const task = vi.fn(() => undefined)
+  const call = vi.fn(async () => ({ status: 'not-recorded' }))
+  Object.assign(ctx, { db: { database: {} }, projects: { task }, nodes: { call } })
+  const { second } = setup(true, undefined, ctx)
+  const differentFrame = { ...second.event, senderFrame: {} }
+  const unregistered = makeWindow().event
+  const methods = [REQUEST_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, DISCARD_REVIEW_AGAIN, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT]
+  const forward = handlers.get('perkos:nodes.call')!
+  for (const method of methods) {
+    const direct = handlers.get('perkos:' + method)!
+    for (const event of [unregistered, differentFrame]) {
+      await expect(direct(event, 'task', 'selector')).rejects.toThrow(NOT_FROM_A_DEVICE)
+      await expect(forward(event, 'peer', method, ['task', 'selector'])).rejects.toThrow(NOT_FROM_A_DEVICE)
+    }
+  }
+  expect(task).not.toHaveBeenCalled()
+  expect(call).not.toHaveBeenCalled()
+  await expect(handlers.get('perkos:' + PENDING_REVIEW_AGAIN)!(second.event, 'task')).rejects.toThrow('This review changed')
+  expect(task).toHaveBeenCalledOnce()
+  await expect(forward(second.event, 'peer', REVIEW_AGAIN_RECEIPT, ['task', 'project'])).resolves.toEqual({ status: 'not-recorded' })
+  expect(call).toHaveBeenCalledOnce()
 })
 
 it('limits saved Review check receipts through IPC to registered desktop main frames', async () => {
