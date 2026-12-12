@@ -1,3 +1,4 @@
+import { buildStopRevision, STOP_EXACT_BUILD } from '../src/shared/build-stop'
 import { WebSocket } from 'ws'
 import { Repair } from '../src/main/core/repair'
 import { Home } from '../src/main/core/home'
@@ -188,10 +189,10 @@ it('reconciles an exact send-back over the computer link after the sender board 
   } finally { api.dispose() }
 })
 
-async function linkedBuilderNote(steer: (message: string) => Promise<void>) {
+async function linkedBuilderNote(steer: (message: string) => Promise<void>, loopback = false) {
   const replica = await machine()
   const replicaDir = folders.at(-1)!
-  const studio = await machine(true)
+  const studio = await machine(true, undefined, undefined, loopback)
   const ownerDir = folders.at(-1)!
   const owner = await linkComputers(replica.ctx.nodes, studio.remote!)
   const project = studio.ctx.projects.create({ orgId: studio.ctx.orgs.active(), name: 'Notes to the current builder' })
@@ -1078,7 +1079,7 @@ const fake: BotRuntime = {
 }
 
 
-async function machine(serve = false, existingDataDir?: string, existingPort?: number): Promise<{ ctx: Context; remote?: RemoteAccess; port: number }> {
+async function machine(serve = false, existingDataDir?: string, existingPort?: number, loopback = false): Promise<{ ctx: Context; remote?: RemoteAccess; port: number }> {
   const dataDir = existingDataDir ?? mkdtempSync(join(tmpdir(), 'perkos-lead-'))
   if (existingDataDir === undefined) folders.push(dataDir)
   const ctx = new Context()
@@ -1102,6 +1103,7 @@ async function machine(serve = false, existingDataDir?: string, existingPort?: n
   const made: { ctx: Context; remote?: RemoteAccess; port: number } = { ctx, port: existingPort ?? await freePort() }
   if (serve) {
     made.remote = new RemoteAccess(ctx, { dataDir, webRoot: join(dataDir, 'web'), port: made.port })
+    if (loopback) await made.remote.setReach('local')
     await made.remote.enable()
   }
   machines.push(made)
@@ -2236,3 +2238,77 @@ it('recovers an exact review request after both linked profiles restart without 
     window.dispose()
   }
 }, 15_000)
+
+it('recovers an exact Stop over TLS and keeps a replacement Build running', async () => {
+  const { replica, studio, ownerDir, owner, task } = await linkedBuilderNote(async () => {}, true)
+  const api = createApi(replica.ctx, { ...apiHost, local: true })
+  const original = studio.ctx.work.stopExactBuild.bind(studio.ctx.work)
+  const first = studio.ctx.projects.task(task.id)!
+  const revision = buildStopRevision(replica.ctx.projects.task(task.id))!
+  expect(revision).toBe(buildStopRevision(first))
+  let record!: (receipt: ReturnType<typeof original>) => void
+  let release!: () => void
+  const recorded = new Promise<ReturnType<typeof original>>(resolve => { record = resolve })
+  const withheld = new Promise<void>(resolve => { release = resolve })
+  const holdAck = vi.spyOn(studio.ctx.work, 'stopExactBuild').mockImplementation((...args) => {
+    const result = original(...args)
+    record(result)
+    // Pause only delivery of the receipt so the real TLS link can close after the owner recorded it.
+    return withheld.then(() => result) as unknown as typeof result
+  })
+  const send = () => api.handlers[STOP_EXACT_BUILD]!(task.id, revision)
+  try {
+    const lost = expect(send()).rejects.toThrow(/offline|lost|closed|disconnected|not connected/i)
+    const receipt = await recorded
+    expect(receipt).toEqual({ status: 'requested', runId: first.attempt!.runId })
+    await vi.waitFor(() => expect(studio.ctx.projects.task(task.id)?.status).toBe('Backlog'))
+    await studio.remote!.stop()
+    release()
+    await lost
+    holdAck.mockRestore()
+    await studio.remote!.dispose()
+    await studio.ctx.fiber.dispose()
+
+    const reopened = await machine(true, ownerDir, studio.port, true)
+    expect(reopened.remote!.status().reach).toBe('local')
+    await vi.waitFor(() => expect(replica.ctx.nodes.list().find(node => node.id === owner.id)?.state).toBe('online'), { timeout: 5_000 })
+    const device = reopened.remote!.status().devices.find(item => item.computer)!
+    expect(device.encrypted).toBe(true)
+    await expect(send()).resolves.toEqual(receipt)
+    await expect(send()).resolves.toEqual(receipt)
+    reopened.remote!.setLinkPermission(device.id, { projects: 'all', agents: 'all', may: ['see state'] })
+    await expect(send()).rejects.toThrow(/not allowed|may not|permission|own window|from this device/i)
+    reopened.remote!.setLinkPermission(device.id, { projects: 'all', agents: 'all', may: LINK_ACTIONS })
+
+    const builder = reopened.ctx.bots.get(task.agentId!)!
+    reopened.ctx.effect(() => reopened.ctx.runtimes.add({
+      ...fake, id: builder.runtime, worksInFolders: true,
+      status: async () => ({ ...await fake.status(), id: builder.runtime }),
+    }))
+    reopened.ctx.provide('engine')
+    let entered!: () => void
+    const restarted = new Promise<void>(resolve => { entered = resolve })
+    reopened.ctx.set('engine', {
+      serves: () => true,
+      async turn(turn: EngineTurn) {
+        entered()
+        if (!turn.signal.aborted) await new Promise<void>(resolve => turn.signal.addEventListener('abort', () => resolve(), { once: true }))
+        return { outcome: { kind: 'completed' }, tools: [] }
+      },
+    })
+    reopened.ctx.work.start(task.id)
+    await restarted
+    const replacement = reopened.ctx.projects.task(task.id)!
+    expect(replacement.attempt?.runId).not.toBe(first.attempt?.runId)
+    await expect(send()).rejects.toThrow(/build changed/i)
+    expect(reopened.ctx.work.states()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ taskId: task.id, runId: replacement.attempt!.runId, state: 'working' }),
+    ]))
+    reopened.ctx.work.stop(task.id)
+    await vi.waitFor(() => expect(reopened.ctx.work.states()).toHaveLength(0))
+  } finally {
+    release()
+    holdAck.mockRestore()
+    api.dispose()
+  }
+}, 20_000)

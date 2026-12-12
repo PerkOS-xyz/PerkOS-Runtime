@@ -1,3 +1,4 @@
+import { buildStopRevision } from '../../../shared/build-stop'
 import { taskNoteRevision, type PendingTaskNote } from '../../../shared/task-note'
 import { useMemo } from 'react'
 import { ReviewMedia } from './ReviewMedia'
@@ -800,7 +801,16 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                 </button>
               )}
               {run !== undefined && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(run.taskId))}>Stop</button>}
-              {away !== undefined && task !== undefined && <button type="button" className="ghost" onClick={() => act(window.perkos.tasks.stop(task.id))}>Stop</button>}
+              {away !== undefined && task !== undefined && <button type="button" className="ghost" onClick={() => {
+                if (onDevice || !terminalAway || away !== 'working' || task.status !== 'In progress' || task.agentId?.startsWith('lending:')
+                  || task.reviewAttempt !== undefined || task.planning?.state === 'running' || task.cloudRunIntent !== undefined) {
+                  act(window.perkos.tasks.stop(task.id))
+                  return
+                }
+                const revision = buildStopRevision(task)
+                if (revision === undefined) { setError('Refresh the task to see which build is running.'); return }
+                act(window.perkos.tasks.stopExactBuild(task.id, revision))
+              }}>Stop</button>}
               {canRecoverReview && task !== undefined ? (
                 <ReviewAgainActions key={JSON.stringify([task.projectId, task.id, task.ownerNode, task.ownerCounter])}
                   task={task} eligible={offerReviewAgain} empty={emptyActions} />

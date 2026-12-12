@@ -1,3 +1,4 @@
+import { STOP_EXACT_BUILD } from './build-stop'
 import { DISCARD_TASK_NOTE, EXACT_TASK_NOTE, PENDING_TASK_NOTE, SEND_TASK_NOTE_DRAFT } from './task-note'
 import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF } from './review-criterion-evidence'
 import { COMMENT_ON_REVIEW } from './review-comments'
@@ -241,6 +242,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       work: () => call('tasks.work'),
       start: id => call('tasks.start', id),
       stop: id => call('tasks.stop', id),
+      stopExactBuild: (id, revision) => call(STOP_EXACT_BUILD, id, revision),
       mergeDecision: (id, requestId, accept) => call('tasks.mergeDecision', id, requestId, accept),
       approveFolderDelivery: (id, revision) => call(APPROVE_FOLDER_DELIVERY, id, revision),
       approve: (id, supportRevision) => supportRevision === undefined ? call('tasks.approve', id) : call('tasks.approve', id, supportRevision),

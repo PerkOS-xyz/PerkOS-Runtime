@@ -288,6 +288,18 @@ export const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 14,
+    sql: `
+      CREATE TABLE local_build_stops (
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        caller TEXT NOT NULL,
+        revision_hash TEXT NOT NULL,
+        PRIMARY KEY (project_id, task_id)
+      );
+    `,
+  },
 ]
 
 const subjects = new Set([

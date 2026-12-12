@@ -1,4 +1,5 @@
 import { taskNoteRevision, type TaskNoteReceipt } from '../../shared/task-note'
+import { BUILD_STOP_CHANGED, buildStopRevision, type BuildStopReceipt } from '../../shared/build-stop'
 import { reviewFeedbackText, type ReviewFeedbackAnchor } from '../../shared/review-feedback'
 import { COMMAND_SERVER } from '../plugins/tool-plugins/command-server'
 import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
@@ -676,7 +677,7 @@ interface PendingTaskEdit {
 }
 
 export class Work extends Service {
-  static readonly inject = ['projects', 'bots', 'chats', 'orgs', 'nodes', 'oplog']
+  static readonly inject = ['projects', 'bots', 'chats', 'orgs', 'nodes', 'oplog', 'db']
 
   private publishedAssignments: RunAssignment[] = []
   private readonly loggedTrims = new Map<string, Promise<Set<string>>>()
@@ -3791,6 +3792,39 @@ export class Work extends Service {
       || attempt.revision !== this.ctx.projects.planningRevision(task)) return false
     this.ctx.projects.recordTaskPlanning(task.id, attempt, { ...attempt, state: 'failed', notice })
     return true
+  }
+
+  /** The owner records the exact stop request before interrupting the running build. */
+  stopExactBuild(taskId: string, revision: string, caller: string, by: Initiator): BuildStopReceipt {
+    const task = this.ctx.projects.task(taskId)
+    if (!task?.attempt || !this.ctx.projects.owns(task) || buildStopRevision(task) !== revision
+      || task.reviewAttempt !== undefined || task.planning?.state === 'running' || task.cloudRunIntent !== undefined
+      || isBorrowedSeat(task.agentId)) throw new Error(BUILD_STOP_CHANGED)
+
+    const { runId, attemptId } = task.attempt
+    const receipt = { status: 'requested', runId } as const
+    const hash = createHash('sha256').update(revision).digest('hex')
+    const db = this.ctx.db.database
+    const saved = db.prepare('SELECT caller, revision_hash FROM local_build_stops WHERE project_id=? AND task_id=?').get(task.projectId, task.id)
+    if (saved?.revision_hash === hash) {
+      if (saved.caller !== caller) throw new Error(BUILD_STOP_CHANGED)
+      return receipt
+    }
+    const run = this.runs.get(task.id)
+    if (task.status !== 'In progress' || task.dispatchState !== 'working' || run?.state.state !== 'working'
+      || run.state.runId !== runId || run.state.attemptId !== attemptId || run.restart !== undefined
+      || run.controller.signal.aborted) throw new Error(BUILD_STOP_CHANGED)
+    this.ctx.oplog.transaction(() => {
+      db.prepare(`
+        INSERT INTO local_build_stops (project_id, task_id, caller, revision_hash) VALUES (?, ?, ?, ?)
+        ON CONFLICT (project_id, task_id) DO UPDATE SET caller=excluded.caller, revision_hash=excluded.revision_hash
+      `).run(task.projectId, task.id, caller, hash)
+      // A crash before the abort leaves an interrupted run, not a reconnect retry.
+      this.ctx.projects.record(task.id, { reviewNotice: PERSON_STOPPED, journalDecision: 'stopped', connectionRetry: null }, by)
+    })
+    run.controller.abort()
+    this.ctx.get('log')?.write('info', 'task.stopped', { ...taskJournal(task), runId, attemptId, by })
+    return receipt
   }
 
   /**
