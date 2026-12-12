@@ -920,7 +920,7 @@ export class CommitSecretError extends Error {
  * @param message - the commit message.
  * @param paths - changed paths to commit, when provided.
  */
-export async function gitCommit(folder: string, message: string, paths?: readonly string[]): Promise<GitStatus> {
+export async function gitCommit(folder: string, message: string, paths?: readonly string[], expectedTree?: string): Promise<GitStatus> {
   ensureFolder(folder)
   const text = message.trim()
   if (text === '') throw new Error('Write what the change does, as the commit message.')
@@ -986,6 +986,10 @@ export async function gitCommit(folder: string, message: string, paths?: readonl
     await git(folder, ['reset', '-q', '--', ...stagedSpecs])
     throw new CommitSecretError(matches, complete)
   }
+  if (expectedTree !== undefined) {
+    const staged = await gitFresh(folder, ['write-tree'])
+    if (staged.code !== 0 || staged.stdout.trim() !== expectedTree) throw new Error('The staged files changed after Review.')
+  }
   // A path-limited commit preserves the index entries for other files.
   const result = await git(folder, ['commit', '-q', '-m', text, ...(paths === undefined ? [] : ['--only', '--', ...stagedSpecs])])
   if (result.code !== 0) throw failure(result, 'Git could not commit.')
@@ -1032,7 +1036,8 @@ export interface TaskPushRepair {
  * Task callers provide a repair callback to journal a history-only merge when the remote has diverged.
  * @param folder - a project's folder.
  */
-export async function gitPush(folder: string, destination?: { github: string; branch: string }, onRepair?: (repair: TaskPushRepair) => void): Promise<GitStatus> {
+export async function gitPush(folder: string, destination?: { github: string; branch: string }, onRepair?: (repair: TaskPushRepair) => void,
+  expectedHead?: string): Promise<GitStatus> {
   const status = await gitStatus(folder)
   const localBranch = status.branch
   if (destination) {
@@ -1047,6 +1052,9 @@ export async function gitPush(folder: string, destination?: { github: string; br
   const head = await gitFresh(folder, ['rev-parse', '--verify', 'HEAD^{commit}'])
   const sha = head.stdout.trim()
   if (head.code !== 0 || !/^[a-f0-9]{40,64}$/.test(sha)) throw new Error('Git could not resolve the commit to push.')
+  if (expectedHead !== undefined && (sha !== expectedHead || (destination !== undefined && localBranch !== destination.branch))) {
+    throw new Error('The selected commit changed before it could be pushed.')
+  }
   const objects = await git(folder, ['rev-parse', '--git-path', 'objects'])
   if (objects.code !== 0) throw failure(objects, 'Git could not find the commit objects.')
   // No repository, global or system config from the writable worktree is loaded.

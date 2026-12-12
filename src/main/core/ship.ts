@@ -158,8 +158,21 @@ export async function closeEmptyPullRequest(
  * @param consult - calls a model for the PR body; falls back to the task name when absent or when it fails.
  * @returns what was shipped.
  */
-export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt' | 'proof' | 'branch' | 'pushRepo' | 'pr'>, pullRequests: PullRequests, consult?: (prompt: string) => Promise<string>, diffLimit?: number, reviewerCurrent?: () => boolean, onRepair?: Parameters<typeof gitPush>[2], beforePublish?: () => void, verifyReview?: () => void): Promise<Shipped> {
-  const verify = () => { beforePublish?.(); verifyReview?.() }
+export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt' | 'proof' | 'branch' | 'pushRepo' | 'pr'>, pullRequests: PullRequests, consult?: (prompt: string) => Promise<string>, diffLimit?: number, reviewerCurrent?: () => boolean, onRepair?: Parameters<typeof gitPush>[2], beforePublish?: () => void, verifyReview?: () => void,
+  selectedTree?: string): Promise<Shipped> {
+  const verify = () => {
+    beforePublish?.()
+    verifyReview?.()
+  }
+  const checkedPullRequest = async (request: GitPullRequest, expectedHead: string): Promise<GitPullRequest> => {
+    if (selectedTree === undefined) return request
+    const current = await publish(() => pullRequests.view(folder, request.url))
+    verify()
+    if (current?.state !== 'OPEN' || current.headRefOid !== expectedHead) {
+      throw new Error('The open pull request does not show the reviewed commit. Open the current review before approving.')
+    }
+    return current
+  }
   const { pushRepo, branch } = task
   const destination = pushRepo && branch ? { github: pushRepo, branch } : undefined
   const existing = destination ? await publish(() => pullRequests.find(folder, destination)) : undefined
@@ -172,10 +185,15 @@ export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt
   if (!status.repo) throw new Error('The task\'s working copy is not a git repository any more.')
   if ((beforePublish || (verifyReview && branch !== undefined)) && status.branch !== branch) throw new Error('The task branch changed.')
   verify()
-  if (status.files.length > 0) status = await gitCommit(folder, commitMessage(task))
+  if (status.files.length > 0) status = await gitCommit(folder, commitMessage(task), undefined, selectedTree)
   const headResult = await gitFresh(folder, ['rev-parse', 'HEAD'])
   if (headResult.code !== 0) throw new Error('Could not read the approved commit')
   const head = headResult.stdout.trim()
+  if (selectedTree !== undefined) {
+    const committed = await gitFresh(folder, ['rev-parse', '--verify', `${head}^{tree}`])
+    if (committed.code !== 0 || committed.stdout.trim() !== selectedTree) throw new Error('The prepared commit differs from the reviewed tree.')
+    verify()
+  }
   const repo = task.pushRepo ?? status.github
   if (reviewerCurrent && status.base && status.files.length === 0 && (!task.branch || task.branch === status.branch)
     && status.base !== status.branch && status.github?.toLowerCase() === repo?.toLowerCase()
@@ -183,7 +201,9 @@ export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt
     const pr = repo && !task.pushRepo && status.branch ? await pullRequests.find(folder, { github: repo, branch: status.branch }) : existing
     if (await closeEmptyPullRequest(folder, status.base, head, repo, pr, pullRequests, reviewerCurrent)) return { kind: 'nothing' }
   }
-  if ((!reviewerCurrent || existing) && await gitCommitsAhead(folder) === 0) return existing ? { kind: 'pr', pr: existing, head } : { kind: 'nothing' }
+  if ((!reviewerCurrent || existing) && await gitCommitsAhead(folder) === 0) {
+    return existing ? { kind: 'pr', pr: await checkedPullRequest(existing, head), head } : { kind: 'nothing' }
+  }
   if (reviewerCurrent && !reviewerCurrent()) return { kind: 'stale' }
   if (task.pushRepo === undefined && status.github !== undefined) throw new Error('This task has no recorded GitHub destination. Start a fresh task before shipping.')
   if (task.pushRepo === undefined) return { kind: 'branch', branch: status.branch ?? '', head }
@@ -197,8 +217,10 @@ export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt
       verifyReview?.()
       if (repair.from === head) pushedHead = repair.to
       onRepair?.(repair)
-    }),
+    }, selectedTree === undefined ? undefined : head),
   ])
   verify()
-  return { kind: 'pr', head: pushedHead, pr: existing ?? await publish(() => pullRequests.open(folder, title, body, destination)), ...(summary === undefined ? {} : { summary }) }
+  const request = existing ?? await publish(() => pullRequests.open(folder, title, body, destination))
+  const pr = await checkedPullRequest(request, pushedHead)
+  return { kind: 'pr', head: pushedHead, pr, ...(summary === undefined ? {} : { summary }) }
 }

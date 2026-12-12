@@ -4064,10 +4064,16 @@ export class Work extends Service {
         : this.ctx.projects.decide(taskId, { status: 'Done', feedback: null, approval: true }, by, folderApproval))
     }
     if (this.runs.has(taskId)) throw new Error('Its agent is still working on it. Wait for it to finish, or stop it.')
-    if (verifyReview !== undefined && !workflow && task.reviewTree !== undefined) {
-      if (await reviewedTree(worktree) !== task.reviewTree) throw new Error('This delivery changed. Open the current review before approving.')
-      verifyReview()
+    const expectedTree = workflow ? task.reviewApproval?.tree : task.reviewTree
+    if (verifyReview !== undefined && expectedTree === undefined) {
+      await gitExclude(worktree, '.perkos/')
+      await gitExclude(worktree, 'proof/')
     }
+    const selectedTree = verifyReview === undefined ? undefined : await reviewedTree(worktree)
+    if (selectedTree !== undefined && expectedTree !== undefined && selectedTree !== expectedTree) {
+      throw new Error('This delivery changed. Open the current review before approving.')
+    }
+    verifyReview?.()
     if (!reviewer) {
       if (!workflow) this.ctx.projects.decide(taskId, { approval: true }, by)
       this.say(task, OPENING_APPROVED_PR)
@@ -4111,7 +4117,7 @@ export class Work extends Service {
     } : this.pullRequests
     const shipped = await withGitTiming({ projectId: task.projectId, taskId, taskCode: task.code },
       () => shipTask(worktree, task, pullRequests, consult, window === undefined ? undefined : diffBudget(window), current,
-        repair => this.journalPushRepair(task, repair), checkWorkflow, verifyReview))
+        repair => this.journalPushRepair(task, repair), checkWorkflow, verifyReview, selectedTree))
     checkApproval?.()
     if (this.gone()) throw new Error('Work stopped.')
     if (shipped.kind === 'stale' || (current && !current())) return this.ctx.projects.task(taskId)!
