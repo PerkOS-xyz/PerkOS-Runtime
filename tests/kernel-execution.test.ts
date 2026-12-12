@@ -1,3 +1,4 @@
+import { DatabaseSync } from 'node:sqlite'
 import { execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, randomBytes, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
@@ -611,6 +612,137 @@ it.skipIf(kernelModule === undefined)('admits once in real TLS Kernel, retakes a
     rmSync(dir, { recursive: true, force: true })
   }
 }, 25_000)
+
+it.skipIf(!kernelModule || (process.platform !== 'darwin' && process.platform !== 'linux'))(
+  'follows a worker across lost observation and recovery over real Kernel TLS without starting it', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-kernel-reobserve-'))
+    const { certificate, keyFile } = disposableCertificate(dir)
+    const { startKernelServer } = await import(pathToFileURL(kernelModule!).href) as {
+      startKernelServer(config: unknown): Promise<{ address: { port: number }; secure: boolean; close(): Promise<void> }>
+    }
+    const databasePath = join(dir, 'worker.db')
+    const marker = join(dir, 'worker-marker')
+    const release = join(dir, 'release')
+    const supervisorFile = join(kernelModule!, '..', 'execution', 'local-worker-process.js')
+    const worker = "const fs=require('node:fs');fs.appendFileSync(process.argv[1],JSON.stringify({pid:process.pid,supervisor:process.ppid})+'\\n');const timer=setInterval(()=>{if(fs.existsSync(process.argv[2])){clearInterval(timer);process.exit(0)}},20)"
+    const resolveCommand = vi.fn(() => ({ executable: process.execPath, cwd: dir, args: ['-e', worker, marker, release] }))
+    function startKernel(migrate: boolean, port: number) {
+      return startKernelServer({ databasePath, projects: [target],
+        execution: { mode: 'startup', migrate, localWorker: { authorize: () => true, resolveCommand,
+          unsealConfiguration: (_target: unknown, _ref: string, sealed: string) => Buffer.from(sealed, 'base64').toString('utf8'), pollMs: 20 } },
+        ports: {
+          authorize: (_actor: unknown, value: typeof target) => value.scope.projectId === target.scope.projectId,
+          resolveStart: (_actor: unknown, command: { params: { configurationRef: string } }) => command.params.configurationRef === 'fixture'
+            ? { configurationRevisionRef: 'fixture_revision', inputRevisionRefs: [] } : null,
+          sealContent: (_target: unknown, _id: string, text: string) => Buffer.from(text).toString('base64'),
+        },
+        policy: { authenticate: (value: string) => value === token ? actor : null,
+          authorizeSubscription: () => true, authorizeEvent: () => true, allowedOrigins: [] },
+        listen: { host: '127.0.0.1', port, tls: { cert: certificate, key: readFileSync(keyFile, 'utf8') } },
+      })
+    }
+    const ctx = await boot(dir)
+    let kernel: Awaited<ReturnType<typeof startKernel>> | undefined
+    let stopped = false
+    let fixtureWorker: { supervisor: number; pid: number } | undefined
+
+    function verifiedSupervisorState() {
+      const pid = fixtureWorker?.supervisor
+      if (pid === undefined || !Number.isInteger(pid) || pid <= 1 || pid === process.pid || pid === fixtureWorker?.pid || !process.getuid) return
+      try {
+        const parsed = execFileSync('/bin/ps', ['-ww', '-p', String(pid), '-o', 'pid=,ppid=,uid=,state=,command='],
+          { encoding: 'utf8' }).trim().match(/^([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+(\S+)\s+(.*)$/)
+        if (!parsed || Number(parsed[1]) !== pid || Number(parsed[2]) !== process.pid || Number(parsed[3]) !== process.getuid()
+            || parsed[5] !== `${process.execPath} ${supervisorFile} ${databasePath}`) return
+        return parsed[4]
+      } catch { return undefined }
+    }
+
+    function signal(action: 'SIGSTOP' | 'SIGCONT') {
+      expect(verifiedSupervisorState(), 'signal target must be this fixture’s child with its exact database').toBeDefined()
+      expect(process.kill(fixtureWorker!.supervisor, action)).toBe(true)
+    }
+
+    try {
+      kernel = await startKernel(true, 0)
+      expect(kernel.secure).toBe(true)
+      const port = kernel.address.port
+      const origin = 'https://127.0.0.1:' + port
+      function invoke(command: string, params: object): Promise<{
+        receipt: { receiptId: string; resources: { kind: string; id: string }[] }; status: number;
+      }> {
+        return new Promise((resolve, reject) => {
+          const outgoing = request(new URL('/v1alpha1/' + command, origin), { method: 'POST', ca: certificate,
+            headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' } }, response => {
+            const chunks: Buffer[] = []
+            response.on('data', chunk => chunks.push(chunk))
+            response.on('end', () => resolve({ ...JSON.parse(Buffer.concat(chunks).toString('utf8')), status: response.statusCode }))
+            response.on('error', reject)
+          })
+          outgoing.on('error', reject)
+          outgoing.end(JSON.stringify({ ...target, apiVersion: 'perkos.execution/v1alpha1', requestId: randomUUID(),
+            clientRequestId: randomUUID(), command, params }))
+        })
+      }
+
+      const created = await invoke('tasks.create', { title: 'Synthetic recovery observer', description: '' })
+      expect(created.status).toBe(200)
+      const taskId = created.receipt.resources.find(resource => resource.kind === 'Task')!.id
+      const admitted = await invoke('runs.start', { taskId, expectedTaskRevision: 1, configurationRef: 'fixture',
+        inputRefs: [], retryOfRunId: null, retryPolicy: { mode: 'manual', maxAttempts: 1 } })
+      expect(admitted.status).toBe(200)
+      const runId = admitted.receipt.resources.find(resource => resource.kind === 'Run')!.id
+      const attemptId = admitted.receipt.resources.find(resource => resource.kind === 'Attempt')!.id
+      const project = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Synthetic Runtime observer' })
+      writeJson(join(dir, 'kernel-execution.json'), { ...target, runtimeProjectId: project.id, runtimeOrgId: project.orgId,
+        principalId: actor.principalId, configurationRef: 'fixture', origin, token, certificate })
+      await ctx.plugin(KernelExecution, { dataDir: dir })
+      ctx.kernelExecution.follow(project.id, runId)
+      const reported = () => ctx.kernelExecution.view(project.id).runs[0]
+      const identity = { runId, attemptId }
+      await vi.waitFor(() => expect(reported()).toEqual({ ...identity, state: 'running' }), { timeout: 5_000 })
+      await vi.waitFor(() => expect(existsSync(marker)).toBe(true))
+      fixtureWorker = JSON.parse(readFileSync(marker, 'utf8').trim())
+      signal('SIGSTOP')
+      stopped = true
+      await vi.waitFor(() => expect(verifiedSupervisorState()).toMatch(/^T/))
+
+      await kernel.close()
+      kernel = undefined
+      await vi.waitFor(() => expect(reported()).toEqual({ ...identity, state: 'running', problem: 'connection' }))
+      const journal = new DatabaseSync(databasePath)
+      try {
+        expect(journal.prepare("UPDATE kx_local_workers SET observed_ms=0 WHERE attempt_id=? AND generation=1 AND state='accepted'")
+          .run(attemptId).changes).toBe(1)
+      } finally { journal.close() }
+      kernel = await startKernel(false, port)
+      await vi.waitFor(() => expect(reported()).toEqual({ ...identity, state: 'reconciling' }), { timeout: 6_000 })
+      signal('SIGCONT')
+      stopped = false
+      await vi.waitFor(() => expect(reported()).toEqual({ ...identity, state: 'running' }), { timeout: 5_000 })
+      writeFileSync(release, '')
+      await vi.waitFor(() => expect(reported()).toEqual({ ...identity, state: 'succeeded' }), { timeout: 5_000 })
+      expect(ctx.kernelExecution.view(project.id)).toEqual({ available: true, runs: [{ ...identity, state: 'succeeded' }], admissions: [] })
+      expect(resolveCommand).toHaveBeenCalledOnce()
+      expect(readFileSync(marker, 'utf8').trim().split('\n')).toHaveLength(1)
+      const receipts = new DatabaseSync(databasePath, { readOnly: true })
+      try {
+        expect(receipts.prepare("SELECT receipt_id FROM kx_receipts WHERE command='runs.start'").all())
+          .toEqual([{ receipt_id: admitted.receipt.receiptId }])
+      } finally { receipts.close() }
+      await vi.waitFor(() => expect(verifiedSupervisorState()).toBeUndefined())
+      console.log(JSON.stringify({ point: 27, runtimeWss: {
+        sameRun: true, sameAttempt: true, workerLaunches: 1, kernelAdmissionReceipts: 1, runtimeAdmissions: 0,
+        localTls: true, states: ['running', 'last confirmed running (connection)', 'reconciling', 'running', 'succeeded'],
+      } }))
+    } finally {
+      if (stopped && verifiedSupervisorState() !== undefined) signal('SIGCONT')
+      if (!existsSync(release)) writeFileSync(release, '')
+      await ctx.fiber.dispose()
+      await kernel?.close()
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 })
+    }
+  }, 25_000)
 
 it('recovers the exact Cloud admission and history after replay, idle revocation and a denied subscription', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'perkos-runtime-kernel-cloud-board-'))
