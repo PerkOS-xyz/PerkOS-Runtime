@@ -437,6 +437,67 @@ it('opens an exact linked proposal check and clears its result on permission res
   expect(node.textContent).toContain('This saved check receipt is unavailable.')
 })
 
+it('keeps an accepted linked decision while its check is invalidated by access or context changes', async () => {
+  const task = { ...board[0], status: 'Done', ownerNode: 'linked', attempt: undefined }
+  const history = { id: 'accepted-id', seatId: 'bookings', runId: 'earlier-run', decision: 'accepted',
+    decidedAt: Date.now(), followUp: { taskId: 'follow-up', taskCode: 'TASK-2' } }
+  const attached = { ...history, reviewCheckComputer: task.ownerNode }
+  const view = record => ({ handoffs: [], senders: [], recipients: [], linkedDecisions: [record] })
+  const deskHandoffs = vi.fn().mockResolvedValue(view(attached))
+  const summary = { status: 'passed', finishedAt: Date.now(), durationMs: 36 }
+  const linkedDeskOfferCheck = vi.fn().mockResolvedValue(summary)
+  const listeners = new Set()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { tasks: { deskHandoffs, linkedDeskOfferCheck }, onEvent: listen => {
+    listeners.add(listen)
+    return () => listeners.delete(listen)
+  } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  const render = (current = task) => act(async () =>
+    root.render(<TaskDialog task={current} tasks={[current]} projectId={current.projectId} crews={[]} onClose={() => {}} />))
+  const emit = event => act(async () => {
+    for (const listener of Array.from(listeners)) listener(event)
+  })
+  const button = name => [...node.querySelectorAll('button')].find(each => each.textContent === name)
+  await render()
+  await act(async () => button('Open check receipt').click())
+  expect(linkedDeskOfferCheck).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, history.id)
+  expect(node.textContent).toContain('36 ms')
+  await emit({ type: 'node/reset', nodeId: 'different-computer' })
+  expect(node.textContent).toContain('36 ms')
+  await emit({ type: 'node/reset', nodeId: task.ownerNode })
+  expect(node.textContent).not.toContain('36 ms')
+  expect(node.textContent).toContain('Accepted linked proposal · bookings')
+
+  await act(async () => button('Close check receipt').click())
+  let finishRead
+  linkedDeskOfferCheck.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve }))
+  await act(async () => button('Open check receipt').click())
+  let finishRefresh
+  deskHandoffs.mockImplementationOnce(() => new Promise(resolve => { finishRefresh = resolve }))
+  await emit({ type: 'remote' })
+  expect(button('Open check receipt')).toBeUndefined()
+  expect(node.textContent).toContain('Follow-up TASK-2 prepared in Backlog')
+  await act(async () => finishRead(summary))
+  expect(node.textContent).not.toContain('36 ms')
+  await act(async () => finishRefresh(view(history)))
+  expect(node.textContent).toContain('Accepted linked proposal · bookings')
+  expect(button('Open check receipt')).toBeUndefined()
+
+  deskHandoffs.mockResolvedValue(view({ ...attached, seatId: 'reservations' }))
+  await emit({ type: 'projects' })
+  expect(node.textContent).toContain('Accepted linked proposal · reservations')
+  await act(async () => button('Open check receipt').click())
+  expect(node.textContent).toContain('36 ms')
+  const next = { ...task, projectId: 'another-project' }
+  deskHandoffs.mockResolvedValue(view({ ...history, seatId: 'elsewhere' }))
+  await render(next)
+  expect(node.textContent).toContain('Accepted linked proposal · elsewhere')
+  expect(node.textContent).not.toContain('36 ms')
+  expect(button('Open check receipt')).toBeUndefined()
+})
+
 it.each(['accepted', 'declined', 'prepared'])('records %s on a linked proposal without leaving its text visible', async action => {
   const prepare = action === 'prepared'
   const decision = prepare ? 'accepted' : action

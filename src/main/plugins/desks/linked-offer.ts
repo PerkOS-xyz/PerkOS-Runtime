@@ -4,7 +4,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { LinkPermission } from '../../../shared/contract'
 import { DESK_HANDOFF_LIMITS, LINKED_DESK_HANDOFF_OFFER } from '../../../shared/desk-handoff'
 import type { DeskHandoffView, LinkedDeskHandoffClaim, LinkedDeskOffer, LinkedDeskOfferDecision, LinkedDeskOfferDecisionReceipt, LinkedDeskOfferDraft, LinkedDeskOfferReceipt, LinkedDeskOfferResult } from '../../../shared/desk-handoff'
-import { readReviewCheckRef } from '../../../shared/review-criterion-evidence'
+import { readReviewCheckRef, type ReviewCheckRef } from '../../../shared/review-criterion-evidence'
 import { hasUnseen } from '../../../shared/unseen'
 import { field } from '../../core/json'
 import { readJson, writeJson } from '../../core/store'
@@ -49,10 +49,12 @@ export function linkedOfferId(projectId: string, owner: string, receiver: string
   return sha(['linked-desk-offer-v1', projectId, owner, receiver, claim.taskId, claim.runId, claim.attemptId, claim.ownerCounter, claim.seatId, claim.agentId])
 }
 
+type AttachedCheck = { computer: string; claim: LinkedDeskHandoffClaim; ref: ReviewCheckRef }
 type HeldOffer = LinkedDeskOfferReceipt & {
   digest: string
   body?: LinkedDeskOfferDraft & { nodeId: string; claim: LinkedDeskHandoffClaim }
   decisionReceipt?: LinkedDeskOfferDecisionReceipt
+  acceptedCheck?: AttachedCheck
   preparation?: Pick<LinkedDeskOfferDecisionReceipt, 'runId' | 'seatId' | 'decidedAt'>
 }
 const offerFile = (ctx: Context, projectId: string, taskId: string) => join(ctx.db.dataDir, 'desk-linked-offers', sha([projectId, taskId]) + '.json')
@@ -60,6 +62,14 @@ const offerFile = (ctx: Context, projectId: string, taskId: string) => join(ctx.
 function followUpIdentity(projectId: string, taskId: string, offer: HeldOffer) {
   const key = ['linked-desk-follow-up-v1', projectId, taskId, offer.id]
   return { taskId: sha(key).slice(0, 32), fingerprint: sha([...key, offer.digest]) }
+}
+
+function settle(record: HeldOffer, decisionReceipt: LinkedDeskOfferDecisionReceipt): HeldOffer {
+  const body = record.body
+  const acceptedCheck = decisionReceipt.decision === 'accepted' && body?.reviewCheck !== undefined
+    ? { computer: body.nodeId, claim: body.claim, ref: body.reviewCheck } : undefined
+  return { ...record, body: undefined, preparation: undefined, decisionReceipt,
+    ...(acceptedCheck === undefined ? {} : { acceptedCheck }) }
 }
 
 export function readLinkedOffers(ctx: Context, projectId: string, taskId: string): HeldOffer[] {
@@ -74,7 +84,7 @@ export function readLinkedOffers(ctx: Context, projectId: string, taskId: string
     const taskCode = ctx.projects.task(identity.taskId, projectId)?.code
     const decisionReceipt: LinkedDeskOfferDecisionReceipt = { id: record.id, ...record.preparation, decision: 'accepted',
       followUp: { taskId: identity.taskId, ...(taskCode === undefined ? {} : { taskCode }) } }
-    return { ...record, body: undefined, preparation: undefined, decisionReceipt }
+    return settle(record, decisionReceipt)
   })
   if (settled.some((record, index) => record !== held[index])) writeJson(file, settled)
   return settled
@@ -90,21 +100,43 @@ function currentBody(ctx: Context, projectId: string, taskId: string, record: He
   catch { return undefined }
 }
 
-export function pendingLinkedOfferCheck(ctx: Context, projectId: string, taskId: string, id: string) {
+function currentAcceptedCheck(ctx: Context, projectId: string, taskId: string, record: HeldOffer) {
+  const check = record.acceptedCheck
+  if (check === undefined || record.decisionReceipt?.decision !== 'accepted' || check.claim.taskId !== taskId) return undefined
+  const { computer, claim } = check
+  const grant = linkGrants.get(ctx.root)?.(computer)
+  if (!grant || !linkCall(ctx, grant, LINKED_DESK_HANDOFF_OFFER, [projectId, claim]).allowed) return undefined
+  try {
+    const target = verifyLinkedHandoff(ctx, projectId, computer, claim, 'accepted')
+    if (linkedOfferId(projectId, computer, target.nodeId, target.claim) === record.id) return check
+  } catch { /* The recorded decision remains visible without its restricted check. */ }
+}
+
+export function linkedOfferCheck(ctx: Context, projectId: string, taskId: string, id: string) {
   if (!/^[a-f0-9]{64}$/.test(id) || ctx.get('projects')?.task(taskId, projectId)?.projectId !== projectId) return undefined
   const record = readLinkedOffers(ctx, projectId, taskId).find(offer => offer.id === id)
-  const body = record && currentBody(ctx, projectId, taskId, record)
-  if (body?.reviewCheck !== undefined) return { computer: body.nodeId, ref: body.reviewCheck }
+  if (!record) return undefined
+  const accepted = currentAcceptedCheck(ctx, projectId, taskId, record)
+  if (accepted !== undefined) {
+    const { computer, ref, claim } = accepted
+    const { ownerCounter, policy, seatId, agentId } = claim
+    return { computer, request: { ref, deskHandoff: { ownerCounter: ownerCounter ?? null, policy, seatId, agentId } } }
+  }
+  const body = currentBody(ctx, projectId, taskId, record)
+  if (body?.reviewCheck !== undefined) return { computer: body.nodeId, request: body.reviewCheck }
 }
 
 export function linkedOffersView(ctx: Context, projectId: string, taskId: string): Pick<DeskHandoffView, 'linkedOffers' | 'linkedDecisions'> {
   const file = offerFile(ctx, projectId, taskId)
   const held = readLinkedOffers(ctx, projectId, taskId)
   const pending: LinkedDeskOffer[] = []
-  const decisions: LinkedDeskOfferDecisionReceipt[] = []
+  const decisions: NonNullable<DeskHandoffView['linkedDecisions']> = []
   const remaining = held.map(record => {
     const { body, decisionReceipt, id, receivedAt, expiresAt } = record
-    if (decisionReceipt) decisions.push(decisionReceipt)
+    if (decisionReceipt) {
+      const check = currentAcceptedCheck(ctx, projectId, taskId, record)
+      decisions.push(check === undefined ? decisionReceipt : { ...decisionReceipt, reviewCheckComputer: check.computer })
+    }
     if (!body) return record
     const allowed = currentBody(ctx, projectId, taskId, record)
     if (!allowed) return { ...record, body: undefined, preparation: undefined }
@@ -155,7 +187,7 @@ export function decideLinkedOffer(ctx: Context, projectId: string, taskId: strin
     return settled
   }
   const receipt = { id, ...reference, decision }
-  save({ ...offer, body: undefined, preparation: undefined, decisionReceipt: receipt })
+  save(settle(offer, receipt))
   return receipt
 }
 

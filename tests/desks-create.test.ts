@@ -588,18 +588,24 @@ describe('the desks this computer has', () => {
     } finally { await ctx.fiber.dispose() }
   })
 
-  it.each(['revoked', 'expired', 'stale', 'accepted', 'declined', 'foreign-folder', 'prepared', 'review-check'] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
+  it.each(['revoked', 'expired', 'stale', 'accepted', 'declined', 'foreign-folder', 'prepared', 'review-check', 'accepted-check', 'prepared-check', 'declined-check'] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
     const ownerDir = catalogueFolder()
     const owner = await core(ownerDir)
     const otherDir = catalogueFolder()
-    const other = await core(otherDir)
+    let other = await core(otherDir)
     const port = await freePort()
-    const remote = new RemoteAccess(other, { dataDir: otherDir, webRoot: otherDir, port })
+    let remote = new RemoteAccess(other, { dataDir: otherDir, webRoot: otherDir, port })
     const host = { pickFolder: async () => undefined, openExternal: async () => undefined }
     const desktop = createApi(owner, { ...host, local: true })
     const paired = createApi(owner, { ...host, local: false, mcp: true, scope: 'coordinate' })
-    const receiverWindow = createApi(other, { ...host, local: true })
-    const receiverDevice = createApi(other, { ...host, local: false, mcp: true, scope: 'coordinate' })
+    let receiverWindow = createApi(other, { ...host, local: true })
+    let receiverDevice = createApi(other, { ...host, local: false, mcp: true, scope: 'coordinate' })
+    const closeReceiver = async () => {
+      receiverWindow.dispose()
+      receiverDevice.dispose()
+      await remote.dispose()
+      await other.fiber.dispose()
+    }
     let custodian: RemoteAccess | undefined
     try {
       await remote.setReach('local')
@@ -632,15 +638,16 @@ describe('the desks this computer has', () => {
         await desktop.handlers[LINK_REVIEW_CRITERION_EVIDENCE]!(card.id, ref.revision, criterion, { kind: 'check', receipt: ref.receipt })
         return ref
       }
+      const withCheck = outcome.endsWith('-check')
       let reviewCheck: ReviewCheckRef | undefined
-      if (outcome === 'review-check') {
+      if (withCheck) {
         for (const run of [1, 2, 3, 4, 5]) {
           begin(run)
           const ref = await saveCheck()
           reviewCheck ??= ref
         }
       }
-      const task = begin(outcome === 'review-check' ? 6 : 1)
+      const task = begin(withCheck ? 6 : 1)
       const draft = { runId: task.attempt!.runId, toSeat: 'bookings' }
       const handler = desktop.handlers['tasks.previewLinkedDeskHandoff']!
       const check = (runId = draft.runId) => handler(project.id, task.id, runId, target.id, draft.toSeat, agent.id)
@@ -734,7 +741,7 @@ describe('the desks this computer has', () => {
       expect(() => receiverDevice.handlers['tasks.decideLinkedDeskOffer']!(...args, 'accepted')).toThrow()
       expect(() => receiverWindow.handlers['tasks.decideLinkedDeskOffer']!(project.id, 'unrelated-task', receipt.id, 'accepted')).toThrow('on this task')
 
-      if (outcome === 'review-check') {
+      if (withCheck) {
         const open = () => receiverWindow.handlers['tasks.linkedDeskOfferCheck']!(...args)
         expect(view().linkedOffers?.[0]).toMatchObject({ reviewCheckComputer: owner.nodes.self().id })
         expect(view().linkedOffers?.[0]).not.toHaveProperty('reviewCheck')
@@ -752,6 +759,66 @@ describe('the desks this computer has', () => {
         const summary = { status: 'failed', finishedAt: expect.any(Number), durationMs: 36 }
         await vi.waitFor(async () => { await expect(open()).resolves.toEqual(summary) })
         await expect(receiverWindow.handlers['tasks.linkedDeskOfferCheck']!(project.id, 'another-task', receipt.id)).rejects.toThrow('unavailable')
+        if (outcome === 'declined-check') {
+          const decision = decide('declined')
+          expect(view().linkedDecisions).toEqual([decision])
+          expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('acceptedCheck')
+          await expect(open()).rejects.toThrow('unavailable')
+          return
+        }
+        if (outcome !== 'review-check') {
+          if (outcome === 'prepared-check') {
+            other.projects.setFolder(project.id, plainFolder())
+            const createTask = other.projects.createTask.bind(other.projects)
+            vi.spyOn(other.projects, 'createTask').mockImplementationOnce((...input) => {
+              createTask(...input)
+              throw new Error('Stopped after creating the held task.')
+            })
+            expect(prepare).toThrow('Stopped after creating')
+          } else expect(decide()).toMatchObject({ decision: 'accepted' })
+
+          await closeReceiver()
+          other = await core(otherDir)
+          remote = new RemoteAccess(other, { dataDir: otherDir, webRoot: otherDir, port })
+          receiverWindow = createApi(other, { ...host, local: true })
+          receiverDevice = createApi(other, { ...host, local: false, mcp: true, scope: 'coordinate' })
+          await remote.setReach('local')
+          await remote.enable()
+          await vi.waitFor(async () => { await expect(open()).resolves.toEqual(summary) })
+          const decision = view().linkedDecisions?.[0]
+          expect(decision).toMatchObject({ id: receipt.id, decision: 'accepted', reviewCheckComputer: owner.nodes.self().id })
+          expect(decision).not.toHaveProperty('reviewCheck')
+          const { followUp, reviewCheckComputer: _computer, ...peerReceipt } = decision!
+          expect(decide()).toEqual(followUp === undefined ? peerReceipt : { ...peerReceipt, followUp })
+          if (outcome === 'prepared-check') {
+            expect(other.projects.task(followUp!.taskId)).toMatchObject({ dispatchState: 'held', status: 'Backlog' })
+            expect(prepare()).toEqual({ ...peerReceipt, followUp })
+            expect(other.projects.board(project.id)).toHaveLength(2)
+          } else expect(other.projects.board(project.id)).toHaveLength(1)
+          expect(readLinkedOffers(other, project.id, task.id)[0]).not.toHaveProperty('body')
+          const pastOfferDeadline = vi.spyOn(Date, 'now').mockReturnValue(receipt.expiresAt + 1)
+          try { expect(view().linkedDecisions).toEqual([decision]) } finally { pastOfferDeadline.mockRestore() }
+
+          begin(7)
+          owner.projects.record(task.id, { status: 'Done' })
+          other.oplog.apply(scope, owner.oplog.since(scope, other.oplog.vector(scope)), owner.nodes.self().id)
+          expect(other.projects.task(task.id)?.status).toBe('Done')
+          await expect(open()).resolves.toEqual(summary)
+          owner.projects.setAccess(project.id, 'full')
+          await expect(open()).rejects.toThrow('unavailable')
+          owner.projects.setAccess(project.id, 'ask')
+          await expect(open()).resolves.toEqual(summary)
+          custodian.setLinkPermission(reader.id, { ...granted, agents: [agent.id] })
+          await expect(open()).rejects.toThrow('unavailable')
+          custodian.setLinkPermission(reader.id, granted)
+          await vi.waitFor(async () => { await expect(open()).resolves.toEqual(summary) })
+          const moved = owner.projects.reassign(task.id, { ownerNode: target.id, ownerName: target.name, agentId: agent.id, agentName: agent.name })
+          expect(moved.ownerNode).toBe(target.id)
+          expect(other.projects.task(task.id)?.ownerNode).toBe(owner.nodes.self().id)
+          await expect(open()).rejects.toThrow('unavailable')
+          expect(view().linkedDecisions?.[0]).toMatchObject({ decision: 'accepted' })
+          return
+        }
         const call = other.nodes.call.bind(other.nodes)
         const received = vi.fn()
         let returnReceipt: (() => void) | undefined
@@ -994,12 +1061,9 @@ describe('the desks this computer has', () => {
     } finally {
       desktop.dispose()
       paired.dispose()
-      receiverWindow.dispose()
-      receiverDevice.dispose()
       await custodian?.dispose()
       await owner.fiber.dispose()
-      await remote.dispose()
-      await other.fiber.dispose()
+      await closeReceiver()
     }
   })
 

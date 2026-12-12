@@ -21,7 +21,9 @@ function LinkedOfferCheck({ projectId, taskId, offerId, computer }: { projectId:
 
 export function TaskHandoffs({ task }: { task: Task }) {
   const { id, projectId, status, ownerNode, ownerCounter, attempt } = task
-  const [view, setView] = useState<DeskHandoffView>()
+  const viewKey = JSON.stringify([projectId, id])
+  const [currentView, setView] = useState<{ key: string; value: DeskHandoffView | undefined }>()
+  const view = currentView?.key === viewKey ? currentView.value : undefined
   const [error, setError] = useState<{ message: string; followUpRequest?: string }>()
   const [refresh, setRefresh] = useState(0)
   const [busy, setBusy] = useState(false)
@@ -54,19 +56,24 @@ export function TaskHandoffs({ task }: { task: Task }) {
     const refreshSafely = () => {
       alive = false
       decisionView.current += 1
-      setView(current => current && { ...current, linkedOffers: [], sentLinkedDecisions: [] })
+      setView(current => {
+        if (current?.key !== viewKey || current.value === undefined) return current
+        return { key: viewKey, value: { ...current.value, linkedOffers: [], sentLinkedDecisions: [],
+          linkedDecisions: current.value.linkedDecisions?.map(decision => ({ ...decision, reviewCheckComputer: undefined })) } }
+      })
       setLinkedResult(undefined)
       setRefresh(count => count + 1)
     }
-    if (window.perkos.tasks.deskHandoffs === undefined) return
+    if (window.perkos.tasks?.deskHandoffs === undefined) return
     const stop = window.perkos.onEvent?.(event => {
       if (checkingOffers && (event.type === 'nodes' || event.type === 'remote' || event.type === 'projects'
         || event.type === 'bots' || event.type === 'runtimes')) refreshSafely()
     })
     void window.perkos.tasks.deskHandoffs(projectId, id).then(found => {
       if (!alive) return
-      checkingOffers = Boolean(found?.linkedOffers?.length || found?.sentLinkedDecisions?.length || found?.linkedRecipients?.length)
-      setView(found)
+      checkingOffers = Boolean(found?.linkedOffers?.length || found?.linkedDecisions?.length
+        || found?.sentLinkedDecisions?.length || found?.linkedRecipients?.length)
+      setView({ key: viewKey, value: found })
       setError(previous => previous?.followUpRequest !== undefined && found?.handoffs.some(item =>
         item.requestId === previous.followUpRequest && item.followUp?.state === 'created') ? undefined : previous)
       const next = Math.min(...(found?.linkedOffers ?? []).map(item => item.expiresAt),
@@ -78,7 +85,7 @@ export function TaskHandoffs({ task }: { task: Task }) {
       if (alive) setError({ message: failure instanceof Error ? failure.message : String(failure) })
     })
     return () => { alive = false; clearTimeout(expiry); stop?.() }
-  }, [projectId, id, status, ownerNode, ownerCounter, runId, refresh])
+  }, [projectId, id, viewKey, status, ownerNode, ownerCounter, runId, refresh])
 
   const linkedRecipients = view?.linkedRecipients ?? []
   const held = view?.linkedOffers?.filter(record => record.expiresAt > Date.now()) ?? []
@@ -112,8 +119,11 @@ export function TaskHandoffs({ task }: { task: Task }) {
   }
   const recordLinkedDecision = (action: () => Promise<LinkedDeskOfferDecisionReceipt>) => save(async () => {
     const receipt = await action()
-    setView(current => current && { ...current, linkedOffers: current.linkedOffers?.filter(offer => offer.id !== receipt.id),
-      linkedDecisions: [...(current.linkedDecisions ?? []).filter(item => item.id !== receipt.id), receipt] })
+    setView(current => {
+      if (current?.key !== viewKey || current.value === undefined) return current
+      return { key: viewKey, value: { ...current.value, linkedOffers: current.value.linkedOffers?.filter(offer => offer.id !== receipt.id),
+        linkedDecisions: [...(current.value.linkedDecisions ?? []).filter(item => item.id !== receipt.id), receipt] } }
+    })
   })
   const offer = () => {
     const active = view.attempt
@@ -168,9 +178,14 @@ export function TaskHandoffs({ task }: { task: Task }) {
         </button>)}
       </div>
     </details>)}
-    {linkedDecisions.map(record => <p key={record.id}>{record.decision === 'accepted' ? 'Accepted' : 'Declined'} linked proposal · {record.seatId}
-      {' · '}{new Date(record.decidedAt).toLocaleString()}
-      {record.followUp && <> · Follow-up {record.followUp.taskCode ?? record.followUp.taskId} prepared in Backlog</>}</p>)}
+    {linkedDecisions.map(record => <div key={record.id}>
+      <p>{record.decision === 'accepted' ? 'Accepted' : 'Declined'} linked proposal · {record.seatId}
+        {' · '}{new Date(record.decidedAt).toLocaleString()}
+        {record.followUp && <> · Follow-up {record.followUp.taskCode ?? record.followUp.taskId} prepared in Backlog</>}</p>
+      {record.decision === 'accepted' && record.reviewCheckComputer !== undefined &&
+        <LinkedOfferCheck key={JSON.stringify([record.seatId, record.reviewCheckComputer, refresh])}
+          projectId={projectId} taskId={id} offerId={record.id} computer={record.reviewCheckComputer} />}
+    </div>)}
     {sent.filter(record => linkedResult?.status !== 'decided' || linkedResult.id !== record.id).map(record =>
       <p key={record.id}>Recipient {record.decision === 'accepted' ? 'accepted' : 'declined'} the linked proposal for {record.seatId}.
       {' '}Last verified decision · {new Date(record.decidedAt).toLocaleString()}</p>)}

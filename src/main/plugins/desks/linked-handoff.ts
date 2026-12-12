@@ -32,12 +32,26 @@ export function linkedHandoffDestinations(ctx: Context, project: Project): Linke
   })
 }
 
+export function linkedHandoffPolicy(project: Project): string {
+  return digest([project.desk?.id, project.desk?.version, project.access ?? 'ask', [...(project.allow ?? [])].sort(),
+    [...(project.excludedBuildNodes ?? [])].sort(), [...(project.excludedBuildAgents ?? [])].sort()])
+}
+
+export function confirmsLinkedCheckAuthority(ctx: Context, task: Task, recipient: string, authority: unknown): boolean {
+  const project = ctx.projects.project(task.projectId)
+  const owner = ctx.nodes.self().id
+  return !!project?.desk?.descriptor && task.ownerNode === owner
+    && field(authority, 'ownerCounter') === (task.ownerCounter ?? null) && field(authority, 'policy') === linkedHandoffPolicy(project)
+    && assignedSeats(project).some(seat => seat.nodeId === owner && seat.agentId === task.agentId)
+    && destinationSeats(project).some(seat => seat.nodeId === recipient
+      && seat.id === field(authority, 'seatId') && seat.agentId === field(authority, 'agentId'))
+}
+
 export function linkedHandoffClaim(project: Project, task: Task & { attempt: NonNullable<Task['attempt']> },
   destination: Pick<LinkedDeskHandoffDestination, 'id' | 'agentId'>): LinkedDeskHandoffClaim {
-  const policy = digest([project.desk?.id, project.desk?.version, project.access ?? 'ask', [...(project.allow ?? [])].sort(),
-    [...(project.excludedBuildNodes ?? [])].sort(), [...(project.excludedBuildAgents ?? [])].sort()])
   return { taskId: task.id, runId: task.attempt.runId, attemptId: task.attempt.attemptId,
-    ...(task.ownerCounter === undefined ? {} : { ownerCounter: task.ownerCounter }), seatId: destination.id, agentId: destination.agentId, policy }
+    ...(task.ownerCounter === undefined ? {} : { ownerCounter: task.ownerCounter }), seatId: destination.id, agentId: destination.agentId,
+    policy: linkedHandoffPolicy(project) }
 }
 
 export function linkedHandoffKey(projectId: string, owner: string, receiver: string, claim: LinkedDeskHandoffClaim): string {
@@ -46,7 +60,7 @@ export function linkedHandoffKey(projectId: string, owner: string, receiver: str
 
 const claimFields = new Set(['taskId', 'runId', 'attemptId', 'ownerCounter', 'seatId', 'agentId', 'policy'])
 
-export function verifyLinkedHandoff(ctx: Context, projectId: string, peer: string, input: unknown) {
+export function verifyLinkedHandoff(ctx: Context, projectId: string, peer: string, input: unknown, state: 'pending' | 'accepted' = 'pending') {
   if (typeof input !== 'object' || !input || Array.isArray(input) || Object.keys(input).some(key => !claimFields.has(key))) {
     throw new Error('Choose an exact Desk handoff target.')
   }
@@ -56,9 +70,13 @@ export function verifyLinkedHandoff(ctx: Context, projectId: string, peer: strin
   if (!identifier(projectId) || !identifier(taskId) || !identifier(seatId) || !identifier(agentId)) throw new Error('Choose an exact Desk handoff target.')
   const project = ctx.projects.project(projectId)
   const task = ctx.projects.task(taskId, projectId)
-  if (!project?.desk?.descriptor || ctx.projects.isLocalOnly(projectId) || !task?.attempt || task.ownerNode !== peer
-    || (task.status !== 'Review' && task.status !== 'In progress') || task.agentId !== task.attempt.agentId
-    || task.attempt.runId !== field(input, 'runId') || task.attempt.attemptId !== field(input, 'attemptId')
+  const runId = field(input, 'runId')
+  const attemptId = field(input, 'attemptId')
+  const currentAttempt = task?.attempt !== undefined && task.agentId === task.attempt.agentId
+    && task.attempt.runId === runId && task.attempt.attemptId === attemptId
+    && (task.status === 'Review' || task.status === 'In progress')
+  if (!project?.desk?.descriptor || ctx.projects.isLocalOnly(projectId) || !task || task.ownerNode !== peer
+    || typeof runId !== 'string' || typeof attemptId !== 'string' || (state === 'pending' && !currentAttempt)
     || task.ownerCounter !== field(input, 'ownerCounter')
     || !assignedSeats(project).some(member => member.nodeId === peer && member.agentId === task.agentId)) {
     throw new Error('This computer cannot confirm the current project and task attempt.')
@@ -72,7 +90,9 @@ export function verifyLinkedHandoff(ctx: Context, projectId: string, peer: strin
     || !runtimeAccess(runtime.id, runtime.accessLevels).includes(project.access ?? 'ask')) {
     throw new Error('This computer cannot confirm the selected Desk seat and its project access.')
   }
-  const current = linkedHandoffClaim(project, { ...task, attempt: task.attempt }, seat)
-  if (current.policy !== field(input, 'policy')) throw new Error('The linked project permissions are out of date.')
+  const policy = linkedHandoffPolicy(project)
+  if (policy !== field(input, 'policy')) throw new Error('The linked project permissions are out of date.')
+  const current: LinkedDeskHandoffClaim = { taskId, runId, attemptId,
+    ...(task.ownerCounter === undefined ? {} : { ownerCounter: task.ownerCounter }), seatId, agentId, policy }
   return { nodeId: self, key: linkedHandoffKey(projectId, peer, self, current), claim: current }
 }
