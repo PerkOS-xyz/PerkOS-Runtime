@@ -1558,6 +1558,41 @@ describe('the desks this computer has', () => {
         owner.projects.setAccess(project.id, 'full')
         expect(sentDecisions()).toBeUndefined()
         owner.projects.setAccess(project.id, 'ask')
+        if (outcome === 'accepted') {
+          owner.projects.record(task.id, { status: 'Done' })
+          const requestCount = calls.mock.calls.length
+          const history = () => desktop.handlers['tasks.deskHandoffs']!(project.id, task.id) as ReturnType<DeskHandoffs['view']>
+          expect(history()).toMatchObject({ senders: [], recipients: [], sentLinkedDecisions: [decisionReceipt] })
+          expect(history().linkedRecipients).toBeUndefined()
+          expect(JSON.stringify(history().sentLinkedDecisions)).not.toContain(offer.brief)
+          const reopened = new DeskHandoffs(owner, ownerDir)
+          expect(reopened.view(project.id, task.id).sentLinkedDecisions).toEqual([decisionReceipt])
+          const exact = { id: receipt.id, status: 'decided', receipt: decisionReceipt }
+          await expect(lookup()).resolves.toEqual(exact)
+          await expect(lookup('unrelated-offer')).rejects.toThrow('Open the current linked Desk proposal')
+          await expect(new DeskHandoffs(owner, catalogueFolder()).getLinkedOfferResult(project.id, task.id, draft.runId,
+            target.id, draft.toSeat, agent.id, proof.key, receipt.id)).resolves.toEqual({ id: receipt.id, status: 'unavailable' })
+          await expect(check()).rejects.toThrow('Open the current Desk handoff attempt')
+          await expect(submit()).rejects.toThrow('Open the current Desk handoff attempt')
+          expect(calls.mock.calls).toHaveLength(requestCount)
+
+          await remote.disable()
+          await vi.waitFor(() => expect(owner.nodes.list().find(node => node.id === target.id)?.state).toBe('offline'))
+          expect(history().sentLinkedDecisions).toEqual([decisionReceipt])
+          await expect(lookup()).resolves.toEqual(exact)
+          expect(calls.mock.calls).toHaveLength(requestCount)
+          await remote.enable()
+          remote.setLinkPermission(device.id, { ...limited, projects: [] })
+          await vi.waitFor(() => expect(owner.nodes.sharingFrom(target.id)?.projects).toEqual([]))
+          expect(history().sentLinkedDecisions).toBeUndefined()
+          await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'unavailable' })
+          remote.setLinkPermission(device.id, limited)
+          await vi.waitFor(() => expect(history().sentLinkedDecisions).toEqual([decisionReceipt]))
+          owner.projects.setAccess(project.id, 'full')
+          expect(history().sentLinkedDecisions).toBeUndefined()
+          await expect(lookup()).rejects.toThrow('Open the current linked Desk proposal')
+          owner.projects.setAccess(project.id, 'ask')
+        }
         if (outcome === 'declined') {
           expect(sentDecisions()).toEqual([decisionReceipt])
           await expect(owner.nodes.unlink(target.id)).resolves.toBe(true)
