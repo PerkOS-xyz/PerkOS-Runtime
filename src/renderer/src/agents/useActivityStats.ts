@@ -3,6 +3,7 @@ import type { ActivityStats } from '../../../shared/activity-stats'
 import type { NodeView, PerkosApi } from '../../../shared/contract'
 import type { StatFacts } from '../../../shared/stats'
 import { activityRange } from './activityFormat'
+import { watchVisiblePolling } from '../visible-polling'
 
 const HERE = ''
 // Keep the last answer when moving between Nodes and Agents in this window.
@@ -21,11 +22,13 @@ export function useActivityStats(nodes: NodeView[]) {
     }
     const last = cache
     const ids = JSON.parse(online) as string[]
-    let active = true
+    let visible = false
     let reading = false
+    let generation = 0
     const refresh = async (): Promise<void> => {
-      if (reading) return
+      if (!visible || reading) return
       reading = true
+      const started = generation
       const range = activityRange(Date.now())
       await Promise.all([HERE, ...ids].map(async id => {
         let activity: ActivityStats | undefined
@@ -33,15 +36,23 @@ export function useActivityStats(nodes: NodeView[]) {
           const facts = await (id === HERE ? api.stats?.get(range) : api.nodes.call<StatFacts>(id, 'stats.get', [range]))
           activity = facts?.activity
         } catch { /* The online reading is unavailable. */ }
-        if (!active) return
+        if (started !== generation) return
         if (activity !== undefined) last.set(id, activity)
         setAnswers(current => ({ ...current, [id]: activity }))
       }))
       reading = false
+      if (visible && started !== generation) void refresh()
     }
-    void refresh()
-    const timer = window.setInterval(() => void refresh(), 30_000)
-    return () => { active = false; window.clearInterval(timer) }
+    return watchVisiblePolling(() => {
+      visible = true
+      void refresh()
+      const timer = window.setInterval(() => void refresh(), 30_000)
+      return () => {
+        visible = false
+        generation += 1
+        window.clearInterval(timer)
+      }
+    })
   }, [online])
   return (node?: NodeView): ActivityStats | undefined => {
     if (node === undefined) return answers[HERE]
