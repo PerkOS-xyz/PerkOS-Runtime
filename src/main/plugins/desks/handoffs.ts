@@ -82,21 +82,30 @@ export class DeskHandoffs {
   }
 
   async previewLinkedRecipient(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string): Promise<LinkedDeskHandoffPreview> {
-    const { destination, key, claim, supportsOutputFile } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
+    const { destination, key, claim, supportsOutputFile, supportsReviewCheck } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
     return { destination, runId, key, offerId: linkedOfferId(projectId, this.ctx.nodes.self().id, nodeId, claim),
-      ...(supportsOutputFile ? { supportsOutputFile: true as const } : {}) }
+      ...(supportsOutputFile ? { supportsOutputFile: true as const } : {}),
+      ...(supportsReviewCheck ? { supportsReviewCheck: true as const } : {}) }
   }
 
   async sendLinkedOffer(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,
     previewKey: string, input: unknown): Promise<LinkedDeskOfferReceipt> {
     const draft = readLinkedOfferDraft(input)
-    const { key, claim, proof, supportsOutputFile } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
+    const { key, claim, proof, supportsOutputFile, supportsReviewCheck } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
     if (key !== previewKey) throw new Error('Verify this Desk seat again before sending a held proposal.')
     if (proof === undefined) throw new Error('The linked computer needs a Runtime version that can hold Desk proposals.')
     if (draft.outputFile !== undefined && !supportsOutputFile) {
       throw new Error('The linked computer needs a Runtime version that supports an expected file in a Desk handoff.')
     }
-    const id = linkedOfferId(projectId, this.ctx.nodes.self().id, nodeId, claim)
+    const owner = this.ctx.nodes.self().id
+    if (draft.reviewCheck !== undefined) {
+      if (!supportsReviewCheck) throw new Error('The linked computer needs a Runtime version that supports saved Review checks in Desk handoffs.')
+      const task = this.ctx.projects.task(taskId, projectId)
+      if (task === undefined || reviewCheckLink(task, draft.reviewCheck)?.link.checkComputer !== owner) {
+        throw new Error('Choose a saved Review check retained on this computer.')
+      }
+    }
+    const id = linkedOfferId(projectId, owner, nodeId, claim)
     const received = await this.ctx.nodes.call(nodeId, LINKED_DESK_HANDOFF_OFFER, [projectId, claim, proof, draft], AT_THE_WINDOW)
     const receivedAt = field(received, 'receivedAt')
     const expiresAt = field(received, 'expiresAt')
@@ -202,7 +211,7 @@ export class DeskHandoffs {
       throw new Error('The linked recipient or current handoff changed during verification.')
     }
     return { destination, key, claim: current, proof: field(verified, 'proof'), decisionResults: field(verified, 'decisionResults') === true,
-      supportsOutputFile: field(verified, 'supportsOutputFile') === true }
+      supportsOutputFile: field(verified, 'supportsOutputFile') === true, supportsReviewCheck: field(verified, 'supportsReviewCheck') === true }
   }
 
   offer(projectId: string, taskId: string, value: unknown): DeskHandoff {

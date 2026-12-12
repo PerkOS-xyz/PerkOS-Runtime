@@ -232,13 +232,17 @@ it('asks the internal Desk recipient in chat from its held follow-up', async () 
   expect(node.textContent).toContain('Target agent declined this handoff')
 })
 
-it.each([true, false])('verifies the selected linked Desk seat with expected-file support %s', async supportsOutputFile => {
-  const task = { ...board[0], status: 'Review', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 } }
+it.each([true, false])('verifies the selected linked Desk seat with attachment support %s', async supportsAttachments => {
+  const reviewCheck = { runId: 'prior-run', revision: 'prior-revision', line: 1, criterionHash: 'a'.repeat(64), receipt: 'receipt' }
+  const { runId, revision, line, criterionHash, receipt } = reviewCheck
+  const task = { ...board[0], status: 'Review', ownerNode: 'here', attempt: { runId: 'build-run', runNumber: 2 },
+    reviewCriterionEvidence: [{ runId, revision, attempt: 1, links: [{ line, criterionHash, criterion: 'Check the report.',
+      label: 'report', artifact: { kind: 'check', receipt }, checkComputer: 'here' }] }] }
   const destination = { id: 'builder', name: 'Builder', role: 'builder', nodeId: 'there', nodeName: 'Linked computer',
     agentId: 'agent', agentName: 'Writer' }
   const deskHandoffs = vi.fn(async () => ({ attempt: task.attempt, handoffs: [], senders: [], recipients: [], linkedRecipients: [destination] }))
   const previewLinkedDeskHandoff = vi.fn(async () => ({ runId: task.attempt.runId, destination, key: 'preview', offerId: 'held',
-    ...(supportsOutputFile ? { supportsOutputFile: true } : {}) }))
+    ...(supportsAttachments ? { supportsOutputFile: true, supportsReviewCheck: true } : {}) }))
   const sendLinkedDeskOffer = vi.fn(async () => ({ id: 'held', receivedAt: 0, expiresAt: 1000 }))
   const getLinkedDeskOfferResult = vi.fn().mockResolvedValueOnce({ id: 'held', status: 'pending' })
     .mockResolvedValueOnce({ id: 'held', status: 'decided', receipt: { decision: 'declined' } })
@@ -276,18 +280,29 @@ it.each([true, false])('verifies the selected linked Desk seat with expected-fil
     file.dispatchEvent(new Event('input', { bubbles: true }))
   })
   await enterFile('report.md')
-  if (!supportsOutputFile) {
+  if (!supportsAttachments) {
     expect(send.disabled).toBe(true)
     expect(handoff.textContent).toContain('Update Runtime on the linked computer to include an expected file.')
     expect(sendLinkedDeskOffer).not.toHaveBeenCalled()
     await enterFile('')
+  }
+  const evidence = [...handoff.querySelectorAll('label')].find(label => label.textContent.startsWith('Saved Review check')).querySelector('select')
+  const selectCheck = value => act(async () => {
+    evidence.value = value
+    evidence.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  await selectCheck(evidence.options[1].value)
+  if (!supportsAttachments) {
+    expect(send.disabled).toBe(true)
+    expect(handoff.textContent).toContain('Update Runtime on the linked computer to include a saved Review check.')
+    await selectCheck('')
   }
   expect(send.disabled).toBe(false)
   await act(async () => send.click())
   expect(sendLinkedDeskOffer).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, task.attempt.runId,
     destination.nodeId, destination.id, destination.agentId, 'preview', {
       brief: 'Check the reservation.', acceptance: 'Name the duplicate.',
-      ...(supportsOutputFile ? { outputFile: 'report.md' } : {}),
+      ...(supportsAttachments ? { outputFile: 'report.md', reviewCheck } : {}),
     })
   expect(handoff.textContent).toContain('Held proposal received.')
   expect(getLinkedDeskOfferResult).not.toHaveBeenCalled()
@@ -333,6 +348,30 @@ it('shows the last verified decision on a reopened sent proposal without queryin
   deskHandoffs.mockResolvedValue({ handoffs: [], senders: [], recipients: [], attempt: replaced.attempt })
   await render(replaced)
   expect(node.textContent).not.toContain('Recipient accepted the linked proposal')
+})
+
+it('opens an exact linked proposal check and clears its result on permission reset', async () => {
+  const task = { ...board[0], status: 'Review', ownerNode: 'linked', attempt: { runId: 'build-run', runNumber: 2 } }
+  const held = { id: 'held-id', seatId: 'bookings', expiresAt: Date.now() + 60_000,
+    brief: 'Synthetic booking', acceptance: 'Find the duplicate.', reviewCheckComputer: task.ownerNode }
+  const deskHandoffs = vi.fn(async () => ({ handoffs: [], senders: [], recipients: [], linkedOffers: [held] }))
+  const linkedDeskOfferCheck = vi.fn(async () => ({ status: 'failed', finishedAt: Date.now(), durationMs: 36 }))
+  const listeners = new Set()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { tasks: { deskHandoffs, linkedDeskOfferCheck }, onEvent: listen => {
+    listeners.add(listen)
+    return () => listeners.delete(listen)
+  } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  const button = [...node.querySelectorAll('button')].find(each => each.textContent === 'Open check receipt')
+  await act(async () => button.click())
+  expect(linkedDeskOfferCheck).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, held.id)
+  expect(node.textContent).toContain('36 ms')
+  await act(async () => { for (const event of Array.from(listeners)) event({ type: 'node/reset', nodeId: task.ownerNode }) })
+  expect(node.textContent).not.toContain('36 ms')
+  expect(node.textContent).toContain('This saved check receipt is unavailable.')
 })
 
 it.each(['accepted', 'declined', 'prepared'])('records %s on a linked proposal without leaving its text visible', async action => {

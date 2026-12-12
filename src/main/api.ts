@@ -3,7 +3,7 @@ import { criterionEvidenceRevision, folderEvidenceFor, readReviewFeedbackAnchor,
 import { parseSetting, personOnlySettings, windowConfirmedSettings } from '../shared/sparky-settings'
 import { LINKED_DESK_HANDOFF_OFFER, LINKED_DESK_HANDOFF_PREFLIGHT, LINKED_DESK_HANDOFF_RESULT } from '../shared/desk-handoff'
 import { verifyLinkedHandoff } from './plugins/desks/linked-handoff'
-import { decideLinkedOffer, holdLinkedOffer, linkedOfferProof, linkedOfferResult } from './plugins/desks/linked-offer'
+import { decideLinkedOffer, holdLinkedOffer, linkedOfferProof, linkedOfferResult, pendingLinkedOfferCheck } from './plugins/desks/linked-offer'
 import { sparkyChatId } from '../shared/chats'
 import { REVIEW_LIMIT } from '../shared/review-limit'
 import { MAX_PROOF_PATCH_BYTES } from './core/merge-check-computer'
@@ -206,7 +206,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
   'kernelExecution.cancelCloudTransferApproval',
   'kernelExecution.provisionCloudReservationKey',
-  'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult',
+  'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck',
   'chats.knowledgeEvidence', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
   'desks.importFile', 'desks.updateFromFile', 'projects.previewDeskExport', 'projects.saveDeskExport',
   'projects.setRouter', 'projects.decideAllowed', 'projects.removeAllowed', 'router.takes', 'router.setTakes', 'logs.export', 'projects.exportAudit', 'projects.exportDesk', 'health.saveReport', 'health.setWatchdog', 'diagnostics.report', 'projects.folder', 'projects.file', 'terminal.open', 'terminal.openProject', 'terminal.openTask', 'terminal.write', 'terminal.resize', 'terminal.close',
@@ -2274,6 +2274,16 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       return handoffs.getLinkedOfferResult(text(projectId, 'project'), text(taskId, 'task'), text(runId, 'attempt'),
         text(nodeId, 'computer'), text(seatId, 'seat'), text(agentId, 'agent'), text(key, 'preview key'), text(offerId, 'proposal'))
     },
+    'tasks.linkedDeskOfferCheck': async (project, task, offer) => {
+      if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
+      const projectId = text(project, 'project'), taskId = text(task, 'task'), offerId = text(offer, 'proposal')
+      const lookup = () => pendingLinkedOfferCheck(ctx, projectId, taskId, offerId)
+      const saved = lookup()
+      if (saved === undefined) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
+      const receipt = await linkedReviewCheck(saved.computer, taskId, projectId, saved.ref)
+      if (!isDeepStrictEqual(lookup(), saved)) throw new Error(CHECK_RECEIPT_UNAVAILABLE)
+      return receipt
+    },
     'tasks.decideLinkedDeskOffer': (projectId, taskId, offerId, decision) => {
       if (!windowCaller) throw new Error(NOT_FROM_A_DEVICE)
       if (decision !== 'accepted' && decision !== 'declined') throw new Error('Choose a decision for the linked Desk proposal.')
@@ -2290,7 +2300,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         throw new Error(NOT_FROM_A_DEVICE)
       }
       const { key, nodeId } = verifyLinkedHandoff(ctx, text(project, 'project'), peer, claim)
-      return { key, nodeId, proof: linkedOfferProof(key, grant), decisionResults: true, supportsOutputFile: true }
+      return { key, nodeId, proof: linkedOfferProof(key, grant), decisionResults: true, supportsOutputFile: true, supportsReviewCheck: true }
     },
     [LINKED_DESK_HANDOFF_OFFER]: (project, claim, proof, draft) => {
       const peer = host.peer
