@@ -1,8 +1,8 @@
 import { Home } from '../src/main/core/home'
 import { approvePending, linkComputers } from './link-fixture'
-import { EXACT_TASK_NOTE, taskNoteRevision } from '../src/shared/task-note'
+import { DISCARD_TASK_NOTE, EXACT_TASK_NOTE, PENDING_TASK_NOTE, SEND_TASK_NOTE_DRAFT, taskNoteRevision } from '../src/shared/task-note'
 import { randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -185,8 +185,9 @@ it('reconciles an exact send-back over the computer link after the sender board 
   } finally { api.dispose() }
 })
 
-it('recovers a linked builder note after losing its response and restarting the owner', async () => {
+async function linkedBuilderNote(steer: (message: string) => Promise<void>) {
   const replica = await machine()
+  const replicaDir = folders.at(-1)!
   const studio = await machine(true)
   const ownerDir = folders.at(-1)!
   const owner = await linkComputers(replica.ctx.nodes, studio.remote!)
@@ -200,13 +201,8 @@ it('recovers a linked builder note after losing its response and restarting the 
   studio.ctx.effect(() => studio.ctx.runtimes.add({ ...fake, id: builder.runtime, worksInFolders: true,
     status: async () => ({ ...await fake.status(), id: builder.runtime }) }))
 
-  const sent: string[] = []
   let openTurn!: () => void
-  let recordSecondNote!: () => void
-  let releaseReply!: () => void
   const turnOpened = new Promise<void>(resolve => { openTurn = resolve })
-  const secondNote = new Promise<void>(resolve => { recordSecondNote = resolve })
-  const reply = new Promise<void>(resolve => { releaseReply = resolve })
   studio.ctx.provide('engine')
   studio.ctx.set('engine', {
     serves: () => true,
@@ -217,20 +213,33 @@ it('recovers a linked builder note after losing its response and restarting the 
     },
     async steer(_chatId: string, note: string, stillCurrent: () => boolean) {
       if (!stillCurrent()) return false
-      sent.push(note)
-      if (sent.length === 2) { recordSecondNote(); await reply }
+      await steer(note)
       return true
     },
   })
   const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Build fixture', agentId: builder.id, ownerNode: owner.id })
+  studio.ctx.work.start(task.id)
+  await turnOpened
+  await vi.waitFor(() => expect(replica.ctx.nodes.list().find(node => node.id === owner.id)?.state).toBe('online'))
+  expect(studio.remote!.status().devices.find(item => item.computer)?.encrypted).toBe(true)
+  await replica.ctx.oplogSync.sync(owner.id)
+  const revision = taskNoteRevision(replica.ctx.projects.task(task.id))!
+  expect(revision).toEqual(expect.any(String))
+  return { replica, replicaDir, studio, ownerDir, owner, task, revision }
+}
+
+it('recovers a linked builder note after losing its response and restarting the owner', async () => {
+  const sent: string[] = []
+  let recordSecondNote!: () => void
+  let releaseReply!: () => void
+  const secondNote = new Promise<void>(resolve => { recordSecondNote = resolve })
+  const reply = new Promise<void>(resolve => { releaseReply = resolve })
+  const { replica, studio, ownerDir, owner, task, revision } = await linkedBuilderNote(async note => {
+    sent.push(note)
+    if (sent.length === 2) { recordSecondNote(); await reply }
+  })
   const window = createApi(replica.ctx, { ...apiHost, local: true })
   try {
-    studio.ctx.work.start(task.id)
-    await turnOpened
-    await vi.waitFor(() => expect(replica.ctx.nodes.list().find(node => node.id === owner.id)?.state).toBe('online'))
-    await replica.ctx.oplogSync.sync(owner.id)
-    const revision = taskNoteRevision(replica.ctx.projects.task(task.id))
-    expect(revision).toEqual(expect.any(String))
     const send = (request: string, note = 'Use the blue version.') => window.handlers[EXACT_TASK_NOTE]!(task.id, note, revision, request)
     const firstRequest = randomUUID()
     const secondRequest = randomUUID()
@@ -267,6 +276,82 @@ it('recovers a linked builder note after losing its response and restarting the 
     const device = reopened.remote!.status().devices.find(item => item.computer)!
     reopened.remote!.setLinkPermission(device.id, { projects: 'all', agents: 'all', may: ['see state'] })
     await expect(send(secondRequest)).rejects.toThrow(/not allowed|may not|permission/i)
+  } finally {
+    releaseReply()
+    window.dispose()
+  }
+}, 15_000)
+
+it('restores a pending linked builder note after restarting the sender without resending it', async () => {
+  const sent: string[] = []
+  let recordNote!: () => void
+  let releaseReply!: () => void
+  const noteRecorded = new Promise<void>(resolve => { recordNote = resolve })
+  const reply = new Promise<void>(resolve => { releaseReply = resolve })
+  const { replica, replicaDir, studio, owner, task, revision } = await linkedBuilderNote(async note => {
+    sent.push(note)
+    recordNote()
+    await reply
+  })
+  const draft = { requestId: randomUUID(), revision, note: 'Synthetic private builder instruction.' }
+  const send = (api: ReturnType<typeof createApi>, value = draft) =>
+    api.handlers[SEND_TASK_NOTE_DRAFT]!(task.id, value.note, value.revision, value.requestId)
+  const window = createApi(replica.ctx, { ...apiHost, local: true })
+  try {
+    const lost = expect(send(window)).rejects.toThrow(/offline|lost|closed|disconnected|not connected/i)
+    await noteRecorded
+    const stored = readFileSync(join(replicaDir, 'secrets.json'), 'utf8')
+    expect(stored).toContain('pending-task-note/')
+    expect(stored).not.toContain(draft.note)
+    await studio.remote!.stop()
+    releaseReply()
+    await lost
+    await vi.waitFor(() => expect(studio.ctx.projects.task(task.id)?.notes?.[0]?.state).toBe('delivered'))
+    window.dispose()
+    await replica.ctx.fiber.dispose()
+    const reopened = await machine(false, replicaDir)
+    const newWindow = createApi(reopened.ctx, { ...apiHost, local: true })
+    const phone = createApi(reopened.ctx, { ...apiHost, local: false, scope: 'act', device: 'Phone' })
+    try {
+      const pending = () => newWindow.handlers[PENDING_TASK_NOTE]!(task.id)
+      await expect(pending()).resolves.toEqual(draft)
+      expect(() => phone.handlers[PENDING_TASK_NOTE]!(task.id)).toThrow()
+      await expect(send(newWindow, { ...draft, requestId: randomUUID() })).rejects.toThrow('Retry or discard the pending note')
+      await newWindow.handlers[DISCARD_TASK_NOTE]!(task.id, randomUUID())
+      await expect(pending()).resolves.toEqual(draft)
+      const calls = vi.spyOn(reopened.ctx.nodes, 'call')
+      await studio.remote!.start()
+      await vi.waitFor(() => expect(reopened.ctx.nodes.list().find(node => node.id === owner.id)?.state).toBe('online'), { timeout: 5_000 })
+      expect(calls.mock.calls.filter(([, method]) => method === EXACT_TASK_NOTE)).toHaveLength(0)
+      expect(sent).toHaveLength(1)
+      const originalTask = reopened.ctx.projects.task.bind(reopened.ctx.projects)
+      const assignment = vi.spyOn(reopened.ctx.projects, 'task').mockImplementation(id => {
+        const card = originalTask(id)
+        return card?.id === task.id ? { ...card, ownerNode: 'replacement-node' } : card
+      })
+      try { await expect(send(newWindow)).rejects.toThrow('The computer running this task changed') }
+      finally { assignment.mockRestore() }
+      expect(calls.mock.calls.filter(([, method]) => method === EXACT_TASK_NOTE)).toHaveLength(0)
+      await expect(pending()).resolves.toEqual(draft)
+      const saved = studio.ctx.projects.task(task.id)!.notes![0]!
+      await expect(send(newWindow)).resolves.toEqual({ status: 'recorded', noteId: saved.id, at: saved.at })
+      expect(calls.mock.calls.filter(([, method]) => method === EXACT_TASK_NOTE)).toHaveLength(1)
+      await expect(pending()).resolves.toBeUndefined()
+      expect(sent).toHaveLength(1)
+
+      await studio.remote!.stop()
+      await vi.waitFor(() => expect(reopened.ctx.nodes.list().find(node => node.id === owner.id)?.state).toBe('offline'))
+      const discarded = { ...draft, requestId: randomUUID(), note: 'A new unsent note.' }
+      await expect(send(newWindow, discarded)).rejects.toThrow(/offline/i)
+      await expect(pending()).resolves.toEqual(discarded)
+      await newWindow.handlers[DISCARD_TASK_NOTE]!(task.id, discarded.requestId)
+      await expect(pending()).resolves.toBeUndefined()
+      expect(studio.ctx.projects.task(task.id)?.notes).toHaveLength(1)
+      expect(sent).toHaveLength(1)
+    } finally {
+      phone.dispose()
+      newWindow.dispose()
+    }
   } finally {
     releaseReply()
     window.dispose()

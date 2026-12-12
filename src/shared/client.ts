@@ -1,4 +1,4 @@
-import { EXACT_TASK_NOTE } from './task-note'
+import { DISCARD_TASK_NOTE, EXACT_TASK_NOTE, PENDING_TASK_NOTE, SEND_TASK_NOTE_DRAFT } from './task-note'
 import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CHECKS, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF } from './review-criterion-evidence'
 import { COMMENT_ON_REVIEW } from './review-comments'
 import { SEND_BACK_REVIEW_ANCHOR } from './review-feedback'
@@ -259,6 +259,9 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       runFreshChecks: id => call('tasks.runFreshChecks', id),
       note: (id, note, restart) => call('tasks.note', id, note, restart),
       noteExact: (id, note, revision, requestId) => call(EXACT_TASK_NOTE, id, note, revision, requestId),
+      sendNoteExactDraft: (id, note, revision, requestId) => call(SEND_TASK_NOTE_DRAFT, id, note, revision, requestId),
+      pendingNoteExact: id => call(PENDING_TASK_NOTE, id),
+      discardNoteExact: (id, requestId) => call(DISCARD_TASK_NOTE, id, requestId),
       deskHandoffs: (projectId, taskId) => call('tasks.deskHandoffs', projectId, taskId),
       offerDeskHandoff: (projectId, taskId, draft) => call('tasks.offerDeskHandoff', projectId, taskId, draft),
       decideDeskHandoff: (projectId, taskId, requestId, decision) => call('tasks.decideDeskHandoff', projectId, taskId, requestId, decision),

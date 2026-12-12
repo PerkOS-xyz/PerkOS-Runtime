@@ -136,31 +136,54 @@ async function mount(task, tasks = board, crews = [], taskApi = {}) {
   return { node, create, update, onClose }
 }
 
-it('reuses the exact linked builder note when the response is lost', async () => {
+it('restores the exact linked builder note on reopen and waits for explicit retry or discard', async () => {
   const task = { id: 'remote-task', code: 'TASK-60', name: 'Build on Studio', projectId: 'project', status: 'In progress',
     dispatchState: 'working', ownerNode: 'studio', agentId: 'builder',
     attempt: { runId: 'run', attemptId: 'attempt', runNumber: 1, agentId: 'builder' } }
-  const noteExact = vi.fn().mockRejectedValueOnce(new Error('Link lost its reply.')).mockResolvedValue({ status: 'recorded' })
-  const note = vi.fn()
-  const { node } = await mount(task, [task], [], { noteExact, note })
-  const field = node.querySelector('#task-agent-note')
-  const setNote = value => act(async () => {
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field, value)
-    field.dispatchEvent(new Event('input', { bubbles: true }))
+  let saved
+  const pendingNoteExact = vi.fn(async () => saved)
+  const sendNoteExactDraft = vi.fn(async (_id, note, revision, requestId) => {
+    saved = { note, revision, requestId }
+    if (sendNoteExactDraft.mock.calls.length === 1) throw new Error('Link lost its reply.')
+    saved = undefined
+    return { status: 'recorded' }
   })
-  const send = () => act(async () => [...node.querySelectorAll('button')].find(each => each.textContent === 'Send note').click())
-  await setNote('Use the blue version.')
-  await send()
+  const discardNoteExact = vi.fn(async () => { saved = undefined })
+  const note = vi.fn()
+  const api = { note, sendNoteExactDraft, pendingNoteExact, discardNoteExact }
+  const field = node => node.querySelector('#task-agent-note')
+  const setNote = (node, value) => act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(field(node), value)
+    field(node).dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const click = (node, label) => act(async () => [...node.querySelectorAll('button')].find(each => each.textContent === label).click())
+  const { node } = await mount(task, [task], [], api)
+  await setNote(node, 'Use the blue version.')
+  await click(node, 'Send note')
   expect(node.textContent).toContain('Link lost its reply.')
-  expect(field.value).toBe('Use the blue version.')
-  await send()
-  expect(noteExact).toHaveBeenCalledTimes(2)
-  expect(noteExact.mock.calls[0]).toEqual(['remote-task', 'Use the blue version.', expect.any(String), expect.any(String)])
-  expect(noteExact.mock.calls[1]).toEqual(noteExact.mock.calls[0])
-  expect(field.value).toBe('')
-  await setNote('Use the blue version.')
-  await send()
-  expect(noteExact.mock.calls[2]?.[3]).not.toBe(noteExact.mock.calls[0]?.[3])
+  expect(field(node).value).toBe('Use the blue version.')
+  act(() => root.unmount())
+
+  const finished = { ...task, status: 'Done', dispatchState: undefined }
+  const { node: reopened } = await mount(finished, [finished], [], api)
+  expect(field(reopened).value).toBe('Use the blue version.')
+  expect(field(reopened).readOnly).toBe(true)
+  expect(sendNoteExactDraft).toHaveBeenCalledTimes(1)
+  await click(reopened, 'Retry note')
+  expect(sendNoteExactDraft.mock.calls[1]).toEqual(sendNoteExactDraft.mock.calls[0])
+  expect(field(reopened)).toBeNull()
+  act(() => root.unmount())
+
+  saved = { note: 'Dismiss this draft.', revision: 'saved-revision', requestId: 'saved-id' }
+  const { node: needsDiscard } = await mount(task, [task], [], api)
+  expect(field(needsDiscard).value).toBe('Dismiss this draft.')
+  await click(needsDiscard, 'Discard saved note')
+  expect(discardNoteExact).toHaveBeenCalledWith(task.id, 'saved-id')
+  expect(sendNoteExactDraft).toHaveBeenCalledTimes(2)
+  expect(field(needsDiscard).value).toBe('')
+  await setNote(needsDiscard, 'Use the blue version.')
+  await click(needsDiscard, 'Send note')
+  expect(sendNoteExactDraft.mock.calls[2]?.[3]).not.toBe(sendNoteExactDraft.mock.calls[0]?.[3])
   expect(note).not.toHaveBeenCalled()
 })
 

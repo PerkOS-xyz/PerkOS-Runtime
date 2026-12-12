@@ -1,6 +1,15 @@
 import type { Task } from './contract'
 
 export const EXACT_TASK_NOTE = 'tasks.noteExact'
+export const SEND_TASK_NOTE_DRAFT = 'tasks.sendNoteExactDraft'
+export const PENDING_TASK_NOTE = 'tasks.pendingNoteExact'
+export const DISCARD_TASK_NOTE = 'tasks.discardNoteExact'
+
+export interface PendingTaskNote {
+  note: string
+  revision: string
+  requestId: string
+}
 
 export interface TaskNoteReceipt {
   status: 'recorded'
