@@ -320,6 +320,7 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
   const handle = 'pcra_' + 'h'.repeat(43)
   const grantPrefix = '/kernel-execution/v1alpha1/grants/'
   const reviewPath = '/kernel-reviews/v1alpha1/runtime/artifact'
+  const stagingPath = '/oauth2/runtime-transfer/destination/staging/start'
   const grantRequestId = 's'.repeat(43)
   const grantTarget = 'sha256:' + 'e'.repeat(64)
   let wrongGrant = false
@@ -453,11 +454,20 @@ it('sends Cloud approvals and execution requests over TLS with a fresh proof for
       htm: 'POST', htu: PERKOS_API + reviewPath,
       ath: createHash('sha256').update(reviewCall.authorization.slice(5)).digest('base64url'),
     })
+    const staging = { bindingId: 'binding', intentKey: 'intent', destinationReceiptId: 'pending',
+      taskId: 'archived', taskRevision: 7, code: 'stb_' + 'a'.repeat(43) }
+    await expect(service.cloudStagingLink(EVM, staging, signal)).resolves.toHaveProperty('expiresAt')
+    const staged = calls.at(-1)!
+    expect(staged).toMatchObject({ url: stagingPath, method: 'POST', protocol: 'TLSv1.3', body: staging })
+    expect(signedBy(staged.dpop, proofKey(staged.dpop)!, 'dpop+jwt')).toMatchObject({
+      htm: 'POST', htu: issuer + stagingPath, ath: createHash('sha256').update(staged.authorization.slice(5)).digest('base64url'),
+    })
     await service.signOut()
+    await expect(service.cloudStagingLink(EVM, staging, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudBrowserReservation('collect', EVM, collect, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudExecutionGrant('follow', EVM, approval, signal)).rejects.toThrow('matching PerkOS wallet')
     await expect(service.cloudReviewArtifact(EVM, review, signal)).resolves.toBeUndefined()
-    expect(calls).toHaveLength(11)
+    expect(calls).toHaveLength(12)
   } finally {
     wire.mockImplementation(actualHttps.request)
     fetch.mockRestore()

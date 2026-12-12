@@ -317,8 +317,10 @@ it('selects the exact archived task after a separate action and clears it when a
   const previewCloudTransfer = vi.fn().mockResolvedValue(preview)
   const selectCloudTransferTask = vi.fn().mockResolvedValueOnce(null).mockReturnValueOnce(pending.promise)
   const loadCloudTransferArchive = vi.fn()
+  const cloudStagingApproval = vi.fn(async (_project, _revision, action) =>
+    ({ state: action === 'open' ? 'opened' : 'verified', expiresAt: Date.now() + 60_000 }))
   const listeners = new Set()
-  window.perkos.kernelExecution = { view, previewCloudTransfer, selectCloudTransferTask, loadCloudTransferArchive }
+  window.perkos.kernelExecution = { view, previewCloudTransfer, selectCloudTransferTask, loadCloudTransferArchive, cloudStagingApproval }
   window.perkos.onEvent = listener => {
     listeners.add(listener)
     return () => listeners.delete(listener)
@@ -337,12 +339,14 @@ it('selects the exact archived task after a separate action and clears it when a
   await act(async () => pending.resolve({ ...taskSelection, selected: true }))
   expect(container.textContent).not.toContain('archive-task')
   expect(buttons('Select archived task')).toHaveLength(0)
-  const selected = { ...preview, taskSelection: { ...taskSelection, selected: true }, archiveAvailable: true }
+  const selected = { ...preview, taskSelection: { ...taskSelection, selected: true }, archiveAvailable: true, stagingApprovalAvailable: true }
   previewCloudTransfer.mockResolvedValue(selected)
   await click('Preview Cloud transfer')
   expect(container.textContent).toContain('Task selected on this computer. Export requires separate approval.')
   expect(buttons('Select archived task')).toHaveLength(0)
   expect(loadCloudTransferArchive).not.toHaveBeenCalled()
+  expect(buttons('Approve staging in browser')).toHaveLength(0)
+  expect(buttons('Check staging approval')).toHaveLength(1)
   loadCloudTransferArchive.mockImplementation(async () => {
     previewCloudTransfer.mockResolvedValue({ ...selected, archiveLoaded: true })
     return true
@@ -350,6 +354,12 @@ it('selects the exact archived task after a separate action and clears it when a
   await click('Load approved archive')
   expect(loadCloudTransferArchive).toHaveBeenCalledExactlyOnceWith('p', taskSelection.revision)
   expect(container.textContent).toContain('The source confirmed the export. Staging requires separate approval.')
+  await click('Approve staging in browser')
+  expect(cloudStagingApproval).toHaveBeenLastCalledWith('p', taskSelection.revision, 'open')
+  expect(container.textContent).toContain('return here to check')
+  await click('Check staging approval')
+  expect(cloudStagingApproval).toHaveBeenLastCalledWith('p', taskSelection.revision, 'check')
+  expect(container.textContent).toContain('Destination staging approval verified for this task revision.')
 })
 
 it('discloses file and note access under the Full access selection', async () => {

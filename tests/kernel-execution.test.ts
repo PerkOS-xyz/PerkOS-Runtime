@@ -19,6 +19,7 @@ import { linkCall, linkEvent } from '../src/main/link-permission'
 import type { Account, CloudExecutionGrantAction } from '../src/main/core/account'
 import { Bots } from '../src/main/core/bots'
 import * as CloudReservation from '../src/main/core/kernel-cloud-reservation'
+import { createCloudStagingBrowser } from '../src/main/core/kernel-cloud-staging'
 import { cloudExecutionTargetDigest, CloudBoardAccountCredentials } from '../src/main/core/kernel-cloud-account-credentials'
 import { readCloudBoardEnrollment, type CloudBoardEnrollmentLoader } from '../src/main/core/kernel-cloud-profile'
 import type { Secrets } from '../src/main/core/secrets'
@@ -237,7 +238,14 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
   const permit = 'pt_' + randomBytes(16).toString('hex') + '_' + randomBytes(32).toString('base64url')
   const endpoint = { origin: 'https://127.0.0.1:2', certificate }
   const requestArchiveGrant = vi.fn<NonNullable<NonNullable<ConstructorParameters<typeof KernelExecution>[1]['cloudReservation']>['requestArchiveGrant']>>()
-  const connector = { destination: endpoint, deviceIdentity: { cert: certificate, key: readFileSync(keyFile) }, requestArchiveGrant, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
+  const openUrl = vi.fn()
+  const expiresAt = new Date(Date.now() + 60_000).toISOString()
+  const requestLink = vi.fn<Parameters<typeof createCloudStagingBrowser>[2]>(async (_wallet, body) =>
+    ({ approvalUrl: 'https://signin.fixture.invalid/cloud-destination-staging#' + body.code, expiresAt }))
+  const requestStaging = vi.fn(async () => ({ token: permit, expiresAt }))
+  const stagingApproval = { open: createCloudStagingBrowser('https://signin.fixture.invalid', 'binding', requestLink, openUrl),
+    requestGrant: requestStaging }
+  const connector = { destination: endpoint, deviceIdentity: { cert: certificate, key: readFileSync(keyFile) }, requestArchiveGrant, stagingApproval, requestGrant: vi.fn(async ({ intent }: Pick<Plan, 'intent'>) =>
     ({ intent, token: permit, expiresAt: new Date(Date.now() + 60_000).toISOString() })) }
   const reserve = vi.spyOn(CloudReservation, 'reserveKernelCloudTransfer')
     .mockRejectedValueOnce(new Error('The Kernel did not confirm transfers.destination.receive.'))
@@ -317,6 +325,8 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     await expect(start()).resolves.toEqual(recovered)
     const selectMethod = 'kernelExecution.selectCloudTransferTask'
     const loadMethod = 'kernelExecution.loadCloudTransferArchive'
+    const stageMethod = 'kernelExecution.cloudStagingApproval'
+    const staging = (selection: string, action: 'open' | 'check') => desktop!.handlers[stageMethod]!(project.id, selection, action)
     const select = (selection: string) => desktop!.handlers[selectMethod]!(project.id, selection)
     const readArchive = (selection: string) => desktop!.handlers[loadMethod]!(project.id, selection)
     const archivePath = join(dir, 'kernel-cloud-archived-task.json')
@@ -338,6 +348,7 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     try {
       expect(() => mcp.handlers[selectMethod]!(project.id, eligible.revision)).toThrow()
       expect(() => mcp.handlers[loadMethod]!(project.id, eligible.revision)).toThrow()
+      expect(() => mcp.handlers[stageMethod]!(project.id, eligible.revision, 'open')).toThrow()
       expect(() => mcp.handlers['kernelExecution.previewCloudTransfer']!(project.id)).toThrow()
     } finally { mcp.dispose() }
     expect(confirmTask).not.toHaveBeenCalled()
@@ -373,7 +384,11 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     expect(display()).toMatchObject({ reservation: recovered, taskSelection: { ...eligible, selected: true } })
     await expect(select(eligible.revision)).resolves.toEqual({ ...eligible, selected: true })
     expect(confirmTask).toHaveBeenCalledTimes(4)
-    expect(display()).toMatchObject({ archiveAvailable: true })
+    expect(display()).toMatchObject({ archiveAvailable: true, stagingApprovalAvailable: true })
+    await expect(staging(eligible.revision, 'open')).rejects.toThrow('Refresh the archived task')
+    await expect(staging('stale', 'check')).rejects.toThrow('Refresh the archived task')
+    expect(requestLink).not.toHaveBeenCalled()
+    expect(requestStaging).not.toHaveBeenCalled()
     const { intent } = connector.requestGrant.mock.lastCall![0]
     const { sourceReceiptId, taskId, taskRevision } = archive
     const subject = { sourceReceiptId, taskId, taskRevision }
@@ -392,6 +407,35 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     expect(loadArchive).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ subject, grant }), expect.any(AbortSignal))
     expect(display().archiveLoaded).toBe(true)
     expect(JSON.stringify(display())).not.toContain('YWJj')
+    requestLink.mockRejectedValueOnce(new Error('The response was lost.'))
+    await expect(staging(eligible.revision, 'open')).rejects.toThrow('response was lost')
+    expect(openUrl).not.toHaveBeenCalled()
+    await expect(staging(eligible.revision, 'open')).resolves.toEqual({ state: 'opened', expiresAt: Date.parse(expiresAt) })
+    const opened = requestLink.mock.lastCall![1]
+    expect(opened).toEqual({ bindingId: 'binding', intentKey: preview.key, destinationReceiptId: archive.destinationReceiptId,
+      taskId, taskRevision, code: expect.stringMatching(/^stb_/) })
+    expect(opened.code).toBe(requestLink.mock.calls[0]![1].code)
+    expect(openUrl).toHaveBeenCalledExactlyOnceWith('https://signin.fixture.invalid/cloud-destination-staging#' + opened.code)
+    requestLink.mockResolvedValueOnce({ approvalUrl: 'https://elsewhere.fixture.invalid/cloud-destination-staging#' + opened.code, expiresAt })
+    await expect(staging(eligible.revision, 'open')).rejects.toThrow('approval link is unavailable')
+    expect(openUrl).toHaveBeenCalledTimes(1)
+    await expect(staging(eligible.revision, 'check')).resolves.toEqual({ state: 'verified', expiresAt: Date.parse(expiresAt) })
+    expect(requestStaging).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ subject: { destinationReceiptId: archive.destinationReceiptId,
+      taskId, taskRevision } }), expect.any(AbortSignal))
+    expect(readFileSync(path, 'utf8')).not.toContain(opened.code)
+    requestStaging.mockImplementationOnce(async () => {
+      saveKnowledgePrivacy(dir, business, 'private')
+      return { token: permit, expiresAt }
+    })
+    await expect(staging(eligible.revision, 'check')).rejects.toThrow('Open project scope')
+    saveKnowledgePrivacy(dir, business, 'open')
+    desktop?.dispose()
+    await ctx.fiber.dispose()
+    ctx = await boot(dir)
+    await load()
+    expect(display().archiveLoaded).toBeUndefined()
+    await expect(staging(eligible.revision, 'open')).rejects.toThrow('Refresh the archived task')
+    await expect(staging(eligible.revision, 'check')).resolves.toEqual({ state: 'verified', expiresAt: Date.parse(expiresAt) })
     requestArchiveGrant.mockResolvedValueOnce(grant)
     loadArchive.mockImplementationOnce(async () => {
       ctx.emit('account/changed', undefined)

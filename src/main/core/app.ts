@@ -36,7 +36,8 @@ import { watchRequests } from './sparky-requests'
 import { Projects } from './projects'
 import { KernelExecution } from './kernel-execution'
 import { CloudBoardAccountCredentials } from './kernel-cloud-account-credentials'
-import { createCloudArchiveExportGrantClient, createCloudReservationGrantClient } from './kernel-cloud-grant'
+import { createCloudArchiveExportGrantClient, createCloudReservationGrantClient, createCloudStagingGrantClient } from './kernel-cloud-grant'
+import { createCloudStagingBrowser } from './kernel-cloud-staging'
 import { readCloudBoardEnrollment, readCloudReservationEnrollment, type CloudBoardEnrollmentLoader } from './kernel-cloud-profile'
 import { Work } from './work'
 import { Runtimes } from './runtimes'
@@ -215,6 +216,11 @@ export async function startCore(options: CoreOptions): Promise<{ ctx: Context; r
         deviceIdentity: { cert: issuer.cert, key: issuer.key },
         requestGrant: createCloudReservationGrantClient(issuer),
         ...(issuer.mode === 'approval-handle' && { requestArchiveGrant: createCloudArchiveExportGrantClient(issuer) }),
+        ...(issuer.mode === 'approval-handle' && options.openUrl && { stagingApproval: {
+          open: createCloudStagingBrowser(ctx.account.cloudBrowserOrigin(), issuer.enrollment.bindingId,
+            (wallet, body, signal) => ctx.account.cloudStagingLink(wallet, body, signal), options.openUrl),
+          requestGrant: createCloudStagingGrantClient(issuer),
+        } }),
       }
     }
   } catch { // Silent: Invalid enrollment must not stop the local app or disclose its keys in the log.
