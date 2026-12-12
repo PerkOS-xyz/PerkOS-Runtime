@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { createContext, useContext, useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ClipboardList, Users } from 'lucide-react'
 import { watchVisiblePolling } from '../visible-polling'
@@ -217,6 +217,26 @@ function elapsed(startedAt: number, now: number) {
   return ms < 60_000 ? `${Math.floor(ms / 1000)} s` : took(ms)
 }
 
+const WorkElapsedTime = createContext(0)
+
+function WorkElapsedClock({ ticking, children }: { ticking: boolean; children: ReactNode }) {
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    if (!ticking) return
+    return watchVisiblePolling(() => {
+      setNow(Date.now())
+      const timer = window.setInterval(() => setNow(Date.now()), 1000)
+      return () => window.clearInterval(timer)
+    })
+  }, [ticking])
+  return <WorkElapsedTime.Provider value={now}>{children}</WorkElapsedTime.Provider>
+}
+
+function WorkElapsedLabel({ startedAt }: { startedAt: number }) {
+  const now = useContext(WorkElapsedTime)
+  return <span>{elapsed(startedAt, now)} elapsed</span>
+}
+
 export function MyAgentsWorkView(props: ViewProps & { agents: readonly MyAgentRow[] }) {
   const { projectId, computerId } = props.filters
   const agents = props.agents
@@ -232,34 +252,25 @@ export function MyAgentsWorkView(props: ViewProps & { agents: readonly MyAgentRo
       || a.computer.label.localeCompare(b.computer.label))
 
   const ticking = agents.some(agent => agent.runs.some(hasClock))
-  const [now, setNow] = useState(Date.now)
-  useEffect(() => {
-    if (!ticking) return
-    return watchVisiblePolling(() => {
-      setNow(Date.now())
-      const timer = window.setInterval(() => setNow(Date.now()), 1000)
-      return () => window.clearInterval(timer)
-    })
-  }, [ticking])
-
+  const rows = agents.length > 0 && <ul className="cross-project-rows cross-project-agents">
+    {agents.map(agent => <li key={JSON.stringify([agent.computer.id, agent.id])}>
+      <h2>{agent.name} <small>{optionLabel(agent.computer)}</small></h2>
+      {agent.runs.length === 0 ? <p>{agent.availability === 'offline' ? 'Offline' :
+        agent.availability === 'unavailable' ? 'Activity unavailable' : 'No active task'}</p> :
+        <ul className="cross-project-runs">
+          {(['working', 'queued'] as const).flatMap(state => agent.runs.filter(run => run.state === state)).map(run =>
+            <li key={run.id}>
+              <div className="cross-project-meta">
+                <strong>{runLabel(run)}</strong>
+                <span>{optionLabel(run.project)}</span>
+                {hasClock(run) && <WorkElapsedLabel startedAt={run.startedAt} />}
+              </div>
+              <TaskLink task={run} onNavigate={props.onNavigate} showNextAction />
+            </li>)}
+        </ul>}
+    </li>)}
+  </ul>
   return <ViewFrame {...props} hasRows={agents.length > 0}>
-    {agents.length > 0 && <ul className="cross-project-rows cross-project-agents">
-      {agents.map(agent => <li key={JSON.stringify([agent.computer.id, agent.id])}>
-        <h2>{agent.name} <small>{optionLabel(agent.computer)}</small></h2>
-        {agent.runs.length === 0 ? <p>{agent.availability === 'offline' ? 'Offline' :
-          agent.availability === 'unavailable' ? 'Activity unavailable' : 'No active task'}</p> :
-          <ul className="cross-project-runs">
-            {(['working', 'queued'] as const).flatMap(state => agent.runs.filter(run => run.state === state)).map(run =>
-              <li key={run.id}>
-                <div className="cross-project-meta">
-                  <strong>{runLabel(run)}</strong>
-                  <span>{optionLabel(run.project)}</span>
-                  {hasClock(run) && <span>{elapsed(run.startedAt, now)} elapsed</span>}
-                </div>
-                <TaskLink task={run} onNavigate={props.onNavigate} showNextAction />
-              </li>)}
-          </ul>}
-      </li>)}
-    </ul>}
+    <WorkElapsedClock ticking={ticking}>{rows}</WorkElapsedClock>
   </ViewFrame>
 }
