@@ -22,8 +22,8 @@ declare module '@deepseek-ai/cordis' {
 
 const version = 'perkos.execution/v1alpha1'
 const maxFrame = 256 * 1024
-// Kernel sends a subscription acknowledgement followed by up to 64 events per page.
-const cloudBatchFrames = 65
+// A replay batch can contain the acknowledgement, up to 64 events and a checkpoint.
+const cloudBatchFrames = 66
 const cloudBatchBytes = cloudBatchFrames * maxFrame
 const cloudPreviewChanged = 'The Cloud preview changed. Open it again before confirming.'
 const states = ['queued', 'running', 'waiting', 'cancelling', 'reconciling', 'interrupted', 'succeeded', 'failed', 'cancelled'] as const
@@ -744,12 +744,13 @@ export class KernelExecution extends Service {
     const subscriptionTimeout = setTimeout(() => socket.terminate(), 8_000).unref()
     const requestId = randomUUID()
     let streamId: string | undefined
+    let replayPending = false
     socket.on('open', () => {
       const subscribe = (token: string | undefined) => {
         if (!token || watch.invalidated || !this.watchAllowed(profile) || socket.readyState !== WebSocket.OPEN) { socket.terminate(); return }
         if (cloud) watch.credential = digest([token])
         socket.send(JSON.stringify({ apiVersion: version, type: 'subscribe', requestId,
-          scope: profile.scope, authority: profile.authority, token, afterCursor: run.cursor }))
+          scope: profile.scope, authority: profile.authority, token, afterCursor: run.cursor, replayCheckpoint: true }))
       }
       if (cloud) void this.cloudToken(cloud, run).then(subscribe)
       else subscribe(profile.token)
@@ -777,6 +778,16 @@ export class KernelExecution extends Service {
           if (!id(value) || (current.streamId !== undefined && current.streamId !== value)) throw new Error('Unexpected Kernel stream')
           streamId = value
           clearTimeout(subscriptionTimeout)
+          replayPending = field(message, 'replayCheckpoint') === true
+          const problem = replayPending ? 'connection' : undefined
+          if (current.problem !== problem) this.updateRun(profile, { ...current, problem })
+          return true
+        }
+        if (type === 'caught-up') {
+          if (!replayPending || field(message, 'apiVersion') !== version || field(message, 'requestId') !== requestId
+            || field(message, 'streamId') !== streamId) throw new Error('Unexpected Kernel replay checkpoint')
+          replayPending = false
+          if (cloud) watch.confirmed = true
           if (current.problem) this.updateRun(profile, { ...current, problem: undefined })
           return true
         }
@@ -794,10 +805,12 @@ export class KernelExecution extends Service {
         const state = field(field(event, 'payload'), 'state') as KernelRunView['state']
         const relevant = matchesRun && (eventType === 'run.created' || eventType === 'run.state_changed') && state !== undefined && states.includes(state)
         if (relevant && !matchesCloudRun) throw new Error('Unexpected Cloud task or attempt')
-        const next = { ...current, cursor: after, streamId, sequence, problem: undefined,
+        const stateAfterEvent = relevant ? state : current.state
+        const problem = replayPending && !terminal.has(stateAfterEvent) ? 'connection' : undefined
+        const next: Run = { ...current, cursor: after, streamId, sequence, problem,
           ...(relevant ? { state, ...(id(attemptId) ? { attemptId } : {}) } : {}) }
         this.updateRun(profile, next)
-        if (relevant && cloud) watch.confirmed = true
+        if (relevant && cloud && !replayPending) watch.confirmed = true
         if (terminal.has(next.state)) { socket.close(); return false }
         return true
       } catch {
