@@ -13,6 +13,7 @@ import { hasUnseen } from '../../../shared/unseen'
 import { field } from '../../core/json'
 import { readJson, writeJson } from '../../core/store'
 import { requireDeskHandoffQuota } from './handoff-quota'
+import { handoffOutputFiles, readHandoffOutputFile } from './handoff-output'
 import { includesId } from '../../link-permission'
 import { linkedHandoffClaim, linkedHandoffDestinations, linkedHandoffKey } from './linked-handoff'
 import { linkedOfferId, linkedOffersView, readLinkedOfferDraft, readLinkedOfferResult } from './linked-offer'
@@ -35,9 +36,10 @@ function readDraft(value: unknown): DeskHandoffDraft {
   const tokenBudget = field(value, 'tokenBudget')
   if (tokenBudget !== undefined && (typeof tokenBudget !== 'number' || !Number.isSafeInteger(tokenBudget)
     || tokenBudget < 1 || tokenBudget > DESK_HANDOFF_LIMITS.tokenBudget)) throw new Error('Enter a valid handoff token budget.')
+  const outputFile = readHandoffOutputFile(field(value, 'outputFile'))
   return { requestId, runId: bounded('runId', 120), fromSeat: bounded('fromSeat', 40), toSeat: bounded('toSeat', 40),
     brief: bounded('brief', DESK_HANDOFF_LIMITS.brief), acceptance: bounded('acceptance', DESK_HANDOFF_LIMITS.acceptance),
-    ...(typeof tokenBudget === 'number' ? { tokenBudget } : {}) }
+    ...(typeof tokenBudget === 'number' ? { tokenBudget } : {}), ...(outputFile === undefined ? {} : { outputFile }) }
 }
 
 type Scope = { task: Task; senders: DeskHandoffSeat[]; recipients: DeskHandoffSeat[]; permissionDigest?: string }
@@ -51,7 +53,7 @@ function receiptFor(record: DeskHandoff) {
     taskId: createHash('sha256').update(JSON.stringify(identity)).digest('hex').slice(0, 32),
     fingerprint: createHash('sha256').update(JSON.stringify([...identity, record.attemptId, record.ownerCounter,
       record.from.agentId, record.from.id, record.to.agentId, record.to.id, record.permissionDigest,
-      record.brief, record.acceptance, record.tokenBudget])).digest('hex'),
+      record.brief, record.acceptance, record.tokenBudget, ...(record.outputFile === undefined ? [] : [record.outputFile])])).digest('hex'),
   }
 }
 
@@ -74,16 +76,20 @@ export class DeskHandoffs {
   }
 
   async previewLinkedRecipient(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string): Promise<LinkedDeskHandoffPreview> {
-    const { destination, key, claim } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
-    return { destination, runId, key, offerId: linkedOfferId(projectId, this.ctx.nodes.self().id, nodeId, claim) }
+    const { destination, key, claim, supportsOutputFile } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
+    return { destination, runId, key, offerId: linkedOfferId(projectId, this.ctx.nodes.self().id, nodeId, claim),
+      ...(supportsOutputFile ? { supportsOutputFile: true as const } : {}) }
   }
 
   async sendLinkedOffer(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,
     previewKey: string, input: unknown): Promise<LinkedDeskOfferReceipt> {
     const draft = readLinkedOfferDraft(input)
-    const { key, claim, proof } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
+    const { key, claim, proof, supportsOutputFile } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
     if (key !== previewKey) throw new Error('Verify this Desk seat again before sending a held proposal.')
     if (proof === undefined) throw new Error('The linked computer needs a Runtime version that can hold Desk proposals.')
+    if (draft.outputFile !== undefined && !supportsOutputFile) {
+      throw new Error('The linked computer needs a Runtime version that supports an expected file in a Desk handoff.')
+    }
     const id = linkedOfferId(projectId, this.ctx.nodes.self().id, nodeId, claim)
     const received = await this.ctx.nodes.call(nodeId, LINKED_DESK_HANDOFF_OFFER, [projectId, claim, proof, draft], AT_THE_WINDOW)
     const receivedAt = field(received, 'receivedAt')
@@ -189,7 +195,8 @@ export class DeskHandoffs {
     if (field(verified, 'nodeId') !== nodeId || field(verified, 'key') !== key) {
       throw new Error('The linked recipient or current handoff changed during verification.')
     }
-    return { destination, key, claim: current, proof: field(verified, 'proof'), decisionResults: field(verified, 'decisionResults') === true }
+    return { destination, key, claim: current, proof: field(verified, 'proof'), decisionResults: field(verified, 'decisionResults') === true,
+      supportsOutputFile: field(verified, 'supportsOutputFile') === true }
   }
 
   offer(projectId: string, taskId: string, value: unknown): DeskHandoff {
@@ -200,8 +207,9 @@ export class DeskHandoffs {
     const records = this.records(scope)
     const saved = records.find(record => record.requestId === draft.requestId)
     if (saved !== undefined) {
-      const { requestId, runId, from, to, brief, acceptance, tokenBudget } = saved
-      const original = { requestId, runId, fromSeat: from.id, toSeat: to.id, brief, acceptance, ...(tokenBudget === undefined ? {} : { tokenBudget }) }
+      const { requestId, runId, from, to, brief, acceptance, tokenBudget, outputFile } = saved
+      const original = { requestId, runId, fromSeat: from.id, toSeat: to.id, brief, acceptance,
+        ...(tokenBudget === undefined ? {} : { tokenBudget }), ...(outputFile === undefined ? {} : { outputFile }) }
       if (JSON.stringify(original) !== JSON.stringify(draft)) throw new Error('This handoff request already has different details.')
       return saved
     }
@@ -215,13 +223,13 @@ export class DeskHandoffs {
       throw new Error('These seats already have a pending handoff for this attempt.')
     }
     if (records.length >= MAX_HANDOFFS) throw new Error('This task already has its full handoff history.')
-    const { requestId, runId, brief, acceptance, tokenBudget } = draft
+    const { requestId, runId, brief, acceptance, tokenBudget, outputFile } = draft
     const createdAt = Date.now()
     const recipient = this.ctx.bots.get(to.agentId)
     const recipientSession = recipient?.runtime === 'session' ? recipient.model : undefined
     const handoff: DeskHandoff = { requestId, projectId, taskId, runId, attemptId: attempt.attemptId, runNumber: attempt.runNumber, from, to,
       brief, acceptance, permissionDigest: scope.permissionDigest, ...(task.ownerCounter === undefined ? {} : { ownerCounter: task.ownerCounter }),
-      ...(tokenBudget === undefined ? {} : { tokenBudget }),
+      ...(tokenBudget === undefined ? {} : { tokenBudget }), ...(outputFile === undefined ? {} : { outputFile }),
       ...(recipientSession ? { recipientSession } : {}),
       state: 'pending', createdAt, expiresAt: createdAt + LIFETIME }
     writeJson(this.file(task), [...records, handoff])
@@ -263,9 +271,10 @@ export class DeskHandoffs {
     const recipient = this.recipient(scope, record)
     if (recipient === undefined) throw new Error('This follow-up expired or its recipient no longer qualifies.')
     requireDeskHandoffQuota(this.ctx, recipient, record.tokenBudget)
+    const files = handoffOutputFiles(this.ctx, projectId, record.outputFile)
     return this.ctx.projects.createTask({
       projectId, name: `Follow up ${task.code ?? task.name} with ${record.to.name}`,
-      prompt: record.brief, acceptance: record.acceptance, agentId: recipient.id, ownerNode: this.ctx.nodes.self().id,
+      prompt: record.brief, acceptance: record.acceptance, files, agentId: recipient.id, ownerNode: this.ctx.nodes.self().id,
       status: 'Backlog', holdForStart: true, pin: true,
     }, { kind: 'person' }, receipt)
   }
@@ -281,9 +290,9 @@ export class DeskHandoffs {
         const recipient = this.actorOf(record, { session })
         const followUp = recipient && this.followUp(record)
         if (!recipient || !this.canRespond(scope, record, followUp, recipient)) continue
-        const { requestId, runId, brief, acceptance, expiresAt, tokenBudget } = record
+        const { requestId, runId, brief, acceptance, expiresAt, tokenBudget, outputFile } = record
         return { kind: 'desk-handoff', projectId, taskId: task.id, followUpTaskId: followUp.id, requestId, runId, brief,
-          acceptance, expiresAt, ...(tokenBudget === undefined ? {} : { tokenBudget }) }
+          acceptance, expiresAt, ...(tokenBudget === undefined ? {} : { tokenBudget }), ...(outputFile === undefined ? {} : { outputFile }) }
       }
     }
     return null
@@ -315,7 +324,8 @@ export class DeskHandoffs {
     if (ongoing !== undefined) return ongoing
     const followUp = this.followUp(record)
     if (!this.canRespond(scope, record, followUp, recipient)) throw new Error('The handoff expired or its assignment, permissions or token allowance changed.')
-    const prompt = JSON.stringify({ brief: record.brief, acceptance: record.acceptance, tokenBudget: record.tokenBudget, expiresAt: record.expiresAt })
+    const prompt = JSON.stringify({ brief: record.brief, acceptance: record.acceptance, tokenBudget: record.tokenBudget,
+      outputFile: record.outputFile, expiresAt: record.expiresAt })
     if (chats.answeringIn(key => key === chatId)) throw new Error('Wait for the recipient to finish its project chat answer.')
     chats.postOnce(chatId, { id: 'desk-handoff-question-' + followUpId, role: 'user', botId: id, at: Date.now(),
       content: `Please respond to the Desk handoff for follow-up ${followUp.code ?? followUp.id}.` })
@@ -396,7 +406,8 @@ export class DeskHandoffs {
     if (!recipient || !project || this.recipient(scope, record)?.id !== recipient.id || buildAgentExclusion(project, node, recipient.id)
       || !followUp || followUp.status !== 'Backlog' || followUp.dispatchState !== 'held' || followUp.attempt !== undefined
       || followUp.ownerNode !== node || followUp.agentId !== recipient.id || followUp.pin?.agentId !== recipient.id || followUp.pin.nodeId !== node
-      || followUp.prompt !== record.brief || followUp.acceptance !== record.acceptance) return false
+      || followUp.prompt !== record.brief || followUp.acceptance !== record.acceptance
+      || (record.outputFile !== undefined && (followUp.files?.length !== 1 || followUp.files[0] !== record.outputFile))) return false
     if (!checkQuota) return true
     try { requireDeskHandoffQuota(this.ctx, recipient, record.tokenBudget); return true }
     catch { return false }

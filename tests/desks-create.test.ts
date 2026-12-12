@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
@@ -505,14 +505,18 @@ describe('the desks this computer has', () => {
       expect(project.autoRun).toBe(true)
       const args = [project.id, task.id, draft.requestId] as const
       const handoffs = ctx.desks.handoffs!
-      const offer = handoffs.offer(project.id, task.id, draft)
+      expect(() => handoffs.offer(project.id, task.id, { ...draft, outputFile: '../booking.md' })).toThrow('relative, unprotected')
+      expect(() => handoffs.offer(project.id, task.id, { ...draft, outputFile: '.env.local' })).toThrow('relative, unprotected')
+      const offer = handoffs.offer(project.id, task.id, { ...draft, outputFile: 'booking.md' })
+      expect(offer.outputFile).toBe('booking.md')
+      expect(() => handoffs.offer(project.id, task.id, { ...draft, outputFile: 'another.md' })).toThrow('different details')
       expect(() => local.handlers['tasks.createDeskHandoffFollowUp']!(...args)).toThrow('Accept this handoff')
       handoffs.decide(...args, 'accepted')
       expect(() => paired.handlers['tasks.createDeskHandoffFollowUp']!(...args)).toThrow()
       expect(ctx.projects.board(project.id)).toHaveLength(1)
       const created = local.handlers['tasks.createDeskHandoffFollowUp']!(...args) as import('../src/shared/contract').Task
       expect(created).toMatchObject({ projectId: project.id, agentId: offer.to.agentId, ownerNode: task.ownerNode,
-        prompt: offer.brief, acceptance: offer.acceptance, status: 'Backlog', dispatchState: 'held',
+        prompt: offer.brief, acceptance: offer.acceptance, files: ['booking.md'], status: 'Backlog', dispatchState: 'held',
         pin: { agentId: offer.to.agentId, nodeId: task.ownerNode } })
       expect(created.attempt).toBeUndefined()
       expect(local.handlers['tasks.createDeskHandoffFollowUp']!(...args)).toEqual(created)
@@ -608,9 +612,21 @@ describe('the desks this computer has', () => {
         target.id, draft.toSeat, agent.id, proof.key, id)
       await expect(lookup()).resolves.toEqual({ id: proof.offerId, status: 'unavailable' })
       await expect(lookup('unrelated-offer')).rejects.toThrow('Open the current linked Desk proposal')
-      const offer = { brief: 'Check the booking labels.', acceptance: 'Name the duplicate booking.', tokenBudget: 100 }
+      const expectedFile = 'booking-report.md'
+      const offer = { brief: 'Check the booking labels.', acceptance: 'Name the duplicate booking.', tokenBudget: 100,
+        ...(outcome === 'prepared' ? { outputFile: expectedFile } : {}) }
       const submit = (value = offer) => desktop.handlers['tasks.sendLinkedDeskOffer']!(project.id, task.id, draft.runId,
         target.id, draft.toSeat, agent.id, proof.key, value)
+      if (outcome === 'prepared') {
+        expect(proof.supportsOutputFile).toBe(true)
+        calls.mockImplementationOnce(async (...input) => {
+          const response = await realCall(...input) as Record<string, unknown>
+          const { supportsOutputFile: _oldPeer, ...legacy } = response
+          return legacy
+        })
+        await expect(submit()).rejects.toThrow('supports an expected file')
+        expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toBeUndefined()
+      }
       const receipt = await submit() as import('../src/shared/desk-handoff').LinkedDeskOfferReceipt
       expect(receipt.id).toBe(proof.offerId)
       await expect(submit()).resolves.toEqual(receipt)
@@ -646,13 +662,22 @@ describe('the desks this computer has', () => {
         expect(other.projects.owns(other.projects.task(task.id)!)).toBe(false)
         expect(prepare).toThrow('has no folder for this project yet')
         expect(other.projects.board(project.id)).toHaveLength(1)
-        other.projects.setFolder(project.id, plainFolder())
+        const folder = plainFolder()
+        other.projects.setFolder(project.id, folder)
         await other.plugin(Usage, { dataDir: otherDir })
         other.bots.update(agent.id, { dailyTokens: 50 })
         expect(prepare).toThrow('too few tokens remaining')
         expect(view().linkedOffers).toHaveLength(1)
         expect(other.projects.board(project.id)).toHaveLength(1)
         other.bots.update(agent.id, { dailyTokens: 50_000 })
+        const linkedPath = join(folder, expectedFile)
+        const externalPath = join(catalogueFolder(), 'outside.md')
+        writeFileSync(externalPath, 'Synthetic file outside the project.')
+        symlinkSync(externalPath, linkedPath)
+        expect(prepare).toThrow('invalid file path or a protected path')
+        expect(other.projects.board(project.id)).toHaveLength(1)
+        expect(view().linkedOffers).toEqual([expect.objectContaining({ outputFile: expectedFile })])
+        unlinkSync(linkedPath)
         const create = other.projects.createTask.bind(other.projects)
         vi.spyOn(other.projects, 'createTask').mockImplementationOnce((...input) => {
           create(...input)
@@ -674,7 +699,7 @@ describe('the desks this computer has', () => {
         const follow = other.projects.task(followUp!.taskId)!
         expect(follow).toMatchObject({
           projectId: project.id, status: 'Backlog', dispatchState: 'held', prompt: offer.brief, acceptance: offer.acceptance,
-          agentId: agent.id, ownerNode: other.nodes.self().id, pin: { nodeId: other.nodes.self().id, agentId: agent.id },
+          files: [expectedFile], agentId: agent.id, ownerNode: other.nodes.self().id, pin: { nodeId: other.nodes.self().id, agentId: agent.id },
         })
         expect(follow.attempt).toBeUndefined()
         expect(other.projects.board(project.id)).toHaveLength(2)
@@ -854,18 +879,24 @@ describe('the desks this computer has', () => {
       const agent = project.team!.find(seat => seat.seat === draft.toSeat)!.agentId
       ctx.bots.update(agent, { runtime: 'session', model: session })
       const handoffs = ctx.desks.handoffs!
-      const offered = handoffs.offer(project.id, task.id, draft)
+      const outputFile = 'booking-check.md'
+      const offered = handoffs.offer(project.id, task.id, { ...draft, outputFile })
       const args = [project.id, task.id, draft.requestId] as const
       await expect(client.call('work.handoffNext')).resolves.toBeNull()
       handoffs.decide(...args, 'accepted')
       await expect(client.call('work.handoffNext')).resolves.toBeNull()
-      const held = handoffs.createFollowUp(...args)
+      let held = handoffs.createFollowUp(...args)
+      expect(held.files).toEqual([outputFile])
       const input = { task: task.id, run_id: draft.runId, request_id: draft.requestId, follow_up_task: held.id, decision: 'acknowledged' }
       const respond = () => callTool(client, 'work_handoff_respond', input)
       const next = () => callTool(client, 'work_next', { include_handoffs: true, wait_seconds: 1 })
       await expect(next()).resolves.toEqual({ kind: 'desk-handoff', projectId: project.id, taskId: task.id, followUpTaskId: held.id,
         runId: draft.runId, requestId: draft.requestId, brief: draft.brief, acceptance: draft.acceptance,
-        tokenBudget: draft.tokenBudget, expiresAt: offered.expiresAt })
+        tokenBudget: draft.tokenBudget, outputFile, expiresAt: offered.expiresAt })
+      ctx.projects.updateTask(held.id, { files: ['other.md'] })
+      await expect(client.call('work.handoffNext')).resolves.toBeNull()
+      await expect(respond()).rejects.toThrow('permissions or token allowance changed')
+      held = ctx.projects.updateTask(held.id, { files: [outputFile] })
       await expect(unrelated.call('work.handoffNext')).resolves.toBeNull()
       await expect(callTool(unrelated, 'work_handoff_respond', input)).rejects.toThrow('unavailable to this worker')
       await expect(callTool(client, 'work_handoff_respond', { ...input, run_id: 'older-attempt' })).rejects.toThrow('unavailable')

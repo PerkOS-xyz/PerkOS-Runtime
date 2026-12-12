@@ -9,6 +9,7 @@ import { field } from '../../core/json'
 import { readJson, writeJson } from '../../core/store'
 import { linkCall, linkGrants } from '../../link-permission'
 import { requireDeskHandoffQuota } from './handoff-quota'
+import { handoffOutputFiles, readHandoffOutputFile } from './handoff-output'
 import { verifyLinkedHandoff } from './linked-handoff'
 
 const PROOF_MS = 60_000
@@ -35,7 +36,9 @@ export function readLinkedOfferDraft(input: unknown): LinkedDeskOfferDraft {
   const tokenBudget = field(input, 'tokenBudget')
   if (tokenBudget !== undefined && (typeof tokenBudget !== 'number' || !Number.isSafeInteger(tokenBudget)
     || tokenBudget < 1 || tokenBudget > DESK_HANDOFF_LIMITS.tokenBudget)) throw new Error('Enter a valid handoff token budget.')
-  return { brief: read('brief'), acceptance: read('acceptance'), ...(typeof tokenBudget === 'number' ? { tokenBudget } : {}) }
+  const outputFile = readHandoffOutputFile(field(input, 'outputFile'))
+  return { brief: read('brief'), acceptance: read('acceptance'), ...(typeof tokenBudget === 'number' ? { tokenBudget } : {}),
+    ...(outputFile === undefined ? {} : { outputFile }) }
 }
 
 export function linkedOfferId(projectId: string, owner: string, receiver: string, claim: LinkedDeskHandoffClaim): string {
@@ -129,9 +132,10 @@ export function decideLinkedOffer(ctx: Context, projectId: string, taskId: strin
     if (!recipient || ctx.projects.boardColumns(projectId)) throw new Error('This Desk cannot create a follow-up for the selected seat.')
     if (!ctx.projects.readyFolder(projectId)) throw new Error(ctx.projects.folderWait(projectId))
     requireDeskHandoffQuota(ctx, recipient, body.tokenBudget)
+    const files = handoffOutputFiles(ctx, projectId, body.outputFile)
     save({ ...offer, preparation: offer.preparation ?? reference })
     ctx.projects.createTask({
-      projectId, name: `Follow up ${task.code ?? task.name} with ${recipient.name}`, prompt: body.brief, acceptance: body.acceptance,
+      projectId, name: `Follow up ${task.code ?? task.name} with ${recipient.name}`, prompt: body.brief, acceptance: body.acceptance, files,
       agentId: recipient.id, ownerNode: ctx.nodes.self().id, status: 'Backlog', holdForStart: true, pin: true,
     }, { kind: 'person' }, followUpIdentity(projectId, taskId, offer))
     const settled = readLinkedOffers(ctx, projectId, taskId).find(record => record.id === id)?.decisionReceipt
