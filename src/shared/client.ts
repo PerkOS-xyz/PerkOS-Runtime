@@ -268,6 +268,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       decideLinkedDeskOffer: (projectId, taskId, offerId, decision) => call('tasks.decideLinkedDeskOffer', projectId, taskId, offerId, decision),
       linkedDeskOfferCheck: (projectId, taskId, offerId) => call('tasks.linkedDeskOfferCheck', projectId, taskId, offerId),
       linkedDeskOfferFile: (projectId, taskId, offerId) => call('tasks.linkedDeskOfferFile', projectId, taskId, offerId),
+      linkedDeskOfferDiff: (projectId, taskId, offerId) => call('tasks.linkedDeskOfferDiff', projectId, taskId, offerId),
       prepareLinkedDeskFollowUp: (projectId, taskId, offerId, target) =>
         call('tasks.prepareLinkedDeskFollowUp', projectId, taskId, offerId, ...(target === undefined ? [] : [target])),
       getLinkedDeskOfferResult: (projectId, taskId, runId, nodeId, seatId, agentId, key, offerId) =>

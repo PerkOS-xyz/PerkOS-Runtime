@@ -606,6 +606,39 @@ it('closes an accepted proposal file on link reset and discards bytes that arriv
   }
 })
 
+it('discards a proposal diff that arrives after access to the linked computer is reset', async () => {
+  const diff = { runId: 'first', revision: 1, path: 'research.md', line: 1, size: 13,
+    sha256: '1'.repeat(64), criterionHash: '2'.repeat(64), contentSha256: '3'.repeat(64) }
+  const task = { ...board[0], status: 'Done', ownerNode: 'linked' }
+  const decision = { id: 'accepted-diff', seatId: 'bookings', decision: 'accepted', decidedAt: Date.now() }
+  const view = reviewDiff => ({ handoffs: [], senders: [], recipients: [], linkedDecisions: [{ ...decision, reviewDiff }] })
+  const deskHandoffs = vi.fn().mockResolvedValue(view(diff))
+  let finish
+  const openSavedDiff = vi.fn(() => new Promise(resolve => { finish = resolve }))
+  const listeners = new Set()
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  window.perkos = { tasks: { deskHandoffs, linkedDeskOfferDiff: openSavedDiff }, onEvent: listen => {
+    listeners.add(listen)
+    return () => listeners.delete(listen)
+  } }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  const handoff = () => node.querySelector('[aria-label="Desk handoffs"]')
+  const button = name => [...handoff().querySelectorAll('button')].find(each => each.textContent === name)
+  await act(async () => root.render(<TaskDialog task={task} tasks={[task]} projectId={task.projectId} crews={[]} onClose={() => {}} />))
+  await act(async () => button('Open saved diff').click())
+  expect(openSavedDiff).toHaveBeenCalledExactlyOnceWith(task.projectId, task.id, decision.id)
+  expect(handoff().textContent).toContain('Opening saved diff')
+  deskHandoffs.mockResolvedValue(view(undefined))
+  await act(async () => {
+    for (const listener of Array.from(listeners)) listener({ type: 'node/reset', nodeId: task.ownerNode, sharingChanged: true })
+  })
+  await act(async () => finish('+Exact hand-in'))
+  expect(button('Open saved diff')).toBeUndefined()
+  expect(handoff().textContent).toContain('Accepted linked proposal · bookings')
+  expect(handoff().querySelector('pre')).toBeNull()
+})
+
 it.each(['accepted', 'declined', 'prepared'])('records %s on a linked proposal without leaving its text visible', async action => {
   const prepare = action === 'prepared'
   const decision = prepare ? 'accepted' : action

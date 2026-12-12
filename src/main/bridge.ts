@@ -356,7 +356,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
   const protectedWindowCalls = new Set(['remote.approveLink', 'remote.denyLink', 'remote.linkRequests', 'remote.invite', 'remote.currentInvitation', 'remote.cancelInvitation',
     'remote.lendingSeats', 'remote.lendingNotes', 'remote.saveLendingSeat', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit',
     'remote.status', 'remote.inviteForLending', 'remote.issueLendingGrant', 'remote.endLendingGrant', 'remote.renewLink', 'lend.grant', 'tasks.returnedLendingChoices',
-    'tasks.deskHandoffs', 'tasks.offerDeskHandoff', 'tasks.decideDeskHandoff', 'tasks.createDeskHandoffFollowUp', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck', 'tasks.linkedDeskOfferFile',
+    'tasks.deskHandoffs', 'tasks.offerDeskHandoff', 'tasks.decideDeskHandoff', 'tasks.createDeskHandoffFollowUp', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck', 'tasks.linkedDeskOfferFile', 'tasks.linkedDeskOfferDiff',
     'desks.reusableProfiles', 'desks.profilePreview', 'desks.assignProfile', 'tasks.knowledgeEvidence', 'chats.knowledgeEvidence', 'desks.activationSummary', 'desks.updateFromFile',
     'projects.previewDeskExport', 'projects.saveDeskExport',
     'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan',

@@ -4,6 +4,7 @@ import { seatSkillGuidance, type SeatTools } from '../plugins/tool-plugins/seat'
 import { backtickedScopeFiles, explicitMissingFileReply, MOST_SCOPE_FILES, readMissingFilePaths, requestedTestImports, scopeExpansion, scopePathList, scopeWithAdditions, taskScope } from './task-scope'
 import { searchBuilderScope } from './scope-search'
 import { captureDeliveryFiles, pruneDeliveryCopies, readText, verifiedDeliveryCopy } from './task-files'
+import { isSavedReviewDiffText } from './review-diff-store'
 import { linkedHandoffFileTool, type HandoffFileAccess } from '../engine/linked-handoff-file-tool'
 import { FOLDER_DELIVERY_FILE } from '../../shared/folder-delivery'
 import { folderDeliveryApprovalRevision } from '../../shared/review'
@@ -11,7 +12,7 @@ import { borrowedWorktreeTask } from './git'
 import { FOLDER_DELIVERY_HISTORY } from '../../shared/folder-delivery'
 import { setTimeout as delay } from 'node:timers/promises'
 import { AT_THE_WINDOW, BY_ITSELF } from '../../shared/initiator'
-import { readReviewCheckReceipt, REVIEW_CRITERION_CHECK } from '../../shared/review-criterion-evidence'
+import { readReviewCheckReceipt, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF } from '../../shared/review-criterion-evidence'
 import { isDeepStrictEqual } from 'node:util'
 import { sensitiveMergeApproval, DEFAULT_CHECK_MINUTES, MAX_CHECK_MINUTES, legacyPersonSendBack, taskReviewNotes } from '../../shared/review'
 import { buildSuiteMinutes, checkBudget, checkLoad, findCheckComputer, MAX_PROOF_PATCH_BYTES, peerMayCheck, recentSuiteTimes, typicalCheckTime, untilStopped, type MergeCheckComputer, type MergeCheckInput, type PeerCheckResult } from './merge-check-computer'
@@ -9022,7 +9023,7 @@ export class Work extends Service {
     }
     const evidence = current()
     if (evidence === undefined) return undefined
-    const { check, file } = evidence
+    const { check, file, diff } = evidence
     const linkedDeskReview = check && (async (signal: AbortSignal) => {
       if (signal.aborted || !isDeepStrictEqual(current()?.check, check)) return undefined
       const { computer, sourceTaskId, sourceProjectId, request } = check
@@ -9035,17 +9036,26 @@ export class Work extends Service {
       const duration = receipt.durationMs === undefined ? '' : ` · ${receipt.durationMs} ms`
       return `Historical Review check: ${receipt.status} · ${new Date(receipt.finishedAt).toISOString()}${duration}.`
     })
-    const hasAccess = () => !run.controller.signal.aborted && isDeepStrictEqual(current()?.file, file)
-    const linkedDeskFile = file && {
+    const attachment = diff ?? file
+    const hasAccess = () => !run.controller.signal.aborted && isDeepStrictEqual(diff ? current()?.diff : current()?.file, attachment)
+    const linkedDeskFile = attachment && {
       hasAccess,
       tool: linkedHandoffFileTool(async signal => {
         if (signal.aborted || !hasAccess()) return undefined
+        if (diff !== undefined) {
+          const { computer, sourceTaskId, sourceProjectId, request } = diff
+          const reply = await untilStopped(this.ctx.nodes.call(computer, REVIEW_CRITERION_DIFF,
+            [sourceTaskId, sourceProjectId, request], AT_THE_WINDOW), signal)
+          if (signal.aborted || !hasAccess() || !isSavedReviewDiffText(reply, { sha256: request.ref.contentSha256, size: request.ref.size })) return undefined
+          return Buffer.from(reply, 'utf8')
+        }
+        if (file === undefined) return undefined
         const { computer, sourceTaskId, request } = file
         const reply = await untilStopped(this.ctx.nodes.call(computer, FOLDER_DELIVERY_FILE,
           [sourceTaskId, request.ref.runId, request], AT_THE_WINDOW), signal)
         if (signal.aborted || !hasAccess()) return undefined
         return Buffer.from(verifiedDeliveryCopy(reply, request.ref), 'base64')
-      }, run.controller.signal),
+      }, run.controller.signal, diff === undefined ? 'file' : 'diff'),
     }
     return { linkedDeskReview, linkedDeskFile }
   }

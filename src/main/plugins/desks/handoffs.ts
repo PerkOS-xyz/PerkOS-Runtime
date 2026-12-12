@@ -20,7 +20,7 @@ import { requireDeskHandoffQuota } from './handoff-quota'
 import { handoffOutputFiles, readHandoffOutputFile } from './handoff-output'
 import { includesId } from '../../link-permission'
 import { linkedHandoffClaim, linkedHandoffDestinations, linkedHandoffKey } from './linked-handoff'
-import { linkedFollowUpEvidence, linkedOfferId, linkedOffersView, readLinkedOfferDraft, readLinkedOfferResult } from './linked-offer'
+import { linkedFollowUpEvidence, retainedHandoffDiff, linkedOfferId, linkedOffersView, readLinkedOfferDraft, readLinkedOfferResult } from './linked-offer'
 
 const LIFETIME = 30 * 60_000
 const MAX_HANDOFFS = 24
@@ -92,17 +92,18 @@ export class DeskHandoffs {
   }
 
   async previewLinkedRecipient(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string): Promise<LinkedDeskHandoffPreview> {
-    const { destination, key, claim, supportsOutputFile, supportsReviewCheck, supportsReviewFile } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
+    const { destination, key, claim, supportsOutputFile, supportsReviewCheck, supportsReviewFile, supportsReviewDiff } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
     return { destination, runId, key, offerId: linkedOfferId(projectId, this.ctx.nodes.self().id, nodeId, claim),
       ...(supportsOutputFile ? { supportsOutputFile: true as const } : {}),
       ...(supportsReviewCheck ? { supportsReviewCheck: true as const } : {}),
-      ...(supportsReviewFile ? { supportsReviewFile: true as const } : {}) }
+      ...(supportsReviewFile ? { supportsReviewFile: true as const } : {}),
+      ...(supportsReviewDiff ? { supportsReviewDiff: true as const } : {}) }
   }
 
   async sendLinkedOffer(projectId: string, taskId: string, runId: string, nodeId: string, seatId: string, agentId: string,
     previewKey: string, input: unknown): Promise<LinkedDeskOfferReceipt> {
     const draft = readLinkedOfferDraft(input)
-    const { key, claim, proof, supportsOutputFile, supportsReviewCheck, supportsReviewFile } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
+    const { key, claim, proof, supportsOutputFile, supportsReviewCheck, supportsReviewFile, supportsReviewDiff } = await this.checkLinkedRecipient(projectId, taskId, runId, nodeId, seatId, agentId)
     if (key !== previewKey) throw new Error('Verify this Desk seat again before sending a held proposal.')
     if (proof === undefined) throw new Error('The linked computer needs a Runtime version that can hold Desk proposals.')
     if (draft.outputFile !== undefined && !supportsOutputFile) {
@@ -120,6 +121,12 @@ export class DeskHandoffs {
       if (!supportsReviewFile) throw new Error('The linked computer needs a Runtime version that supports saved delivery files in Desk handoffs.')
       if (!savedReviewFile(this.ctx.projects.task(taskId, projectId), draft.reviewFile, owner)) {
         throw new Error('Choose a saved delivery file retained on this computer.')
+      }
+    }
+    if (draft.reviewDiff !== undefined) {
+      if (!supportsReviewDiff) throw new Error('The linked computer needs a Runtime version that supports saved Review diffs in Desk handoffs.')
+      if (!retainedHandoffDiff(this.ctx.projects.task(taskId, projectId), draft.reviewDiff, owner)) {
+        throw new Error('Choose a saved Review diff retained on this computer.')
       }
     }
     const id = linkedOfferId(projectId, owner, nodeId, claim)
@@ -244,7 +251,7 @@ export class DeskHandoffs {
     }
     return { destination, key, claim: current, proof: field(verified, 'proof'), decisionResults: field(verified, 'decisionResults') === true,
       supportsOutputFile: field(verified, 'supportsOutputFile') === true, supportsReviewCheck: field(verified, 'supportsReviewCheck') === true,
-      supportsReviewFile: field(verified, 'supportsReviewFile') === true }
+      supportsReviewFile: field(verified, 'supportsReviewFile') === true, supportsReviewDiff: field(verified, 'supportsReviewDiff') === true }
   }
 
   offer(projectId: string, taskId: string, value: unknown): DeskHandoff {

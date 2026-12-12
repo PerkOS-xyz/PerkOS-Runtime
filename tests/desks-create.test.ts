@@ -14,9 +14,10 @@ import { readAction } from '../src/shared/sparky-actions'
 import { APPROVE_FOLDER_DELIVERY, folderDeliveryApprovalRevision, reviewDeliveryRevision } from '../src/shared/review'
 import { criterionEvidenceRevision } from '../src/shared/review-feedback'
 import { FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE, type ReviewFileRef } from '../src/shared/folder-delivery'
-import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CRITERION_CHECK, type ReviewCheckRef } from '../src/shared/review-criterion-evidence'
+import { LINK_REVIEW_CRITERION_EVIDENCE, REVIEW_CRITERION_CHECK, REVIEW_CRITERION_DIFF, type ReviewCheckRef, type ReviewDiffRef } from '../src/shared/review-criterion-evidence'
 import { taskJournal } from '../src/main/core/attempt-journal'
 import { captureDeliveryFiles } from '../src/main/core/task-files'
+import { saveReviewDiff } from '../src/main/core/review-diff-store'
 import { checkJournal } from '../src/main/core/proof'
 import type { Task } from '../src/shared/contract'
 import { type ApiHost, COMPUTER_ONLY, createApi, NOT_FROM_A_DEVICE, REGISTERED_WINDOW_START, VIEW_CALLS, WORK_PERMISSION } from '../src/main/api'
@@ -656,7 +657,7 @@ describe('the desks this computer has', () => {
   it.each([
     'revoked', 'expired', 'stale', 'accepted', 'declined', 'foreign-folder', 'prepared',
     'accepted-later', 'accepted-later-done', 'accepted-later-expired', 'accepted-later-revoked', 'accepted-later-stale', 'accepted-legacy',
-    'review-check', 'accepted-check', 'prepared-check', 'declined-check', 'accepted-file', 'prepared-file', 'prepared-file-revoked', 'prepared-file-dispatch-revoked',
+    'review-check', 'accepted-check', 'prepared-check', 'declined-check', 'accepted-file', 'prepared-file', 'prepared-file-revoked', 'prepared-file-dispatch-revoked', 'prepared-diff',
   ] as const)('handles a linked Desk proposal on the receiver (%s)', async outcome => {
     const ownerDir = catalogueFolder()
     const owner = await core(ownerDir)
@@ -683,6 +684,7 @@ describe('the desks this computer has', () => {
     const revokeDispatch = outcome === 'prepared-file-dispatch-revoked'
     const alternate = outcome === 'prepared-file' || revokeFile || revokeDispatch
     const withFile = alternate || outcome === 'accepted-file'
+    const withDiff = outcome === 'prepared-diff'
     const deferred = outcome.startsWith('accepted-later') || outcome === 'accepted-legacy'
     const registerModel = () => {
       if (model) {
@@ -691,8 +693,8 @@ describe('the desks this computer has', () => {
       }
     }
     try {
-      if (alternate || outcome === 'prepared-check' || outcome === 'accepted-later') {
-        model = await loopbackHandoffModel(outcome === 'prepared-check' ? undefined : output)
+      if (alternate || outcome === 'prepared-check' || outcome === 'accepted-later' || withDiff) {
+        model = await loopbackHandoffModel(outcome === 'prepared-check' || withDiff ? undefined : output)
         registerModel()
       }
       await remote.setReach('local')
@@ -761,7 +763,28 @@ describe('the desks this computer has', () => {
           reviewCheck ??= ref
         }
       }
-      const task = reviewFile === undefined ? begin(withCheck ? 6 : 1) : owner.projects.task(card.id)!
+      const diffContent = (line: string) => ['diff --git a/research.md b/research.md', '--- a/research.md', '+++ b/research.md',
+        '@@ -1 +1 @@', '-Earlier notes', '+' + line, ''].join('\n')
+      let reviewDiff: ReviewDiffRef | undefined
+      if (withDiff) {
+        const capture = (runNumber: number, line: string) => {
+          const run = begin(runNumber)
+          const runId = run.attempt!.runId, revision = reviewDeliveryRevision(run)
+          const diff = diffContent(line), sha256 = createHash('sha256').update(revision).digest('hex')
+          const saved = saveReviewDiff(ownerDir, { taskId: run.id, projectId: project.id, runId, revision, path: filePath, sha256 },
+            { path: filePath, diff }, owner.nodes.self().id)
+          const criterionHash = createHash('sha256').update(criterion.text).digest('hex')
+          const previous = owner.projects.task(card.id)?.reviewCriterionEvidence ?? []
+          owner.projects.record(card.id, { reviewCriterionEvidence: [...previous, { runId, revision, attempt: runNumber,
+            links: [{ line: criterion.line, criterion: criterion.text, label: 'Booking diff', criterionHash,
+              artifact: { kind: 'diff', path: filePath, sha256 }, savedDiff: saved }] }] })
+          return { runId, revision, line: criterion.line, criterionHash, path: filePath, sha256,
+            contentSha256: saved.sha256, size: saved.size }
+        }
+        reviewDiff = capture(1, originalContents)
+        expect(capture(2, replacementContents).contentSha256).not.toBe(reviewDiff.contentSha256)
+      }
+      const task = reviewFile === undefined && reviewDiff === undefined ? begin(withCheck ? 6 : 1) : owner.projects.task(card.id)!
       const draft = { runId: task.attempt!.runId, toSeat: 'bookings' }
       const handler = desktop.handlers['tasks.previewLinkedDeskHandoff']!
       const check = (runId = draft.runId) => handler(project.id, task.id, runId, target.id, draft.toSeat, agent.id)
@@ -808,6 +831,7 @@ describe('the desks this computer has', () => {
       await expect(lookup('unrelated-offer')).rejects.toThrow('Open the current linked Desk proposal')
       const offer = { brief: 'Check the booking labels.', acceptance: criterion.text, tokenBudget: 100,
         ...(reviewCheck === undefined ? {} : { reviewCheck }), ...(reviewFile === undefined ? {} : { reviewFile }),
+        ...(reviewDiff === undefined ? {} : { reviewDiff }),
         ...(outcome === 'prepared' || alternate || deferred ? { outputFile: expectedFile } : {}) }
       const submit = (value = offer) => desktop.handlers['tasks.sendLinkedDeskOffer']!(project.id, task.id, draft.runId,
         target.id, draft.toSeat, agent.id, proof.key, value)
@@ -842,13 +866,22 @@ describe('the desks this computer has', () => {
         await expect(submit({ ...offer, reviewFile: { ...reviewFile, runId: draft.runId } })).rejects.toThrow('retained on this computer')
         expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toBeUndefined()
       }
+      if (reviewDiff !== undefined) {
+        expect(proof.supportsReviewDiff).toBe(true)
+        calls.mockImplementationOnce(async (...input) => {
+          const { supportsReviewDiff: _legacy, ...reply } = await realCall(...input) as Record<string, unknown>
+          return reply
+        })
+        await expect(submit()).rejects.toThrow('supports saved Review diffs')
+        await expect(submit({ ...offer, reviewDiff: { ...reviewDiff, contentSha256: '0'.repeat(64) } })).rejects.toThrow('retained on this computer')
+      }
       const receipt = await submit() as import('../src/shared/desk-handoff').LinkedDeskOfferReceipt
       expect(receipt.id).toBe(proof.offerId)
       await expect(submit()).resolves.toEqual(receipt)
       await expect(lookup()).resolves.toEqual({ id: receipt.id, status: 'pending' })
       expect(owner.desks.handoffs?.view(project.id, task.id).sentLinkedDecisions).toBeUndefined()
       await expect(submit({ ...offer, brief: 'A different brief.' })).rejects.toThrow('different held proposal')
-      const { reviewCheck: _check, reviewFile: _file, ...visibleOffer } = offer
+      const { reviewCheck: _check, reviewFile: _file, reviewDiff: _diff, ...visibleOffer } = offer
       expect(other.desks.handoffs?.view(project.id, task.id).linkedOffers).toEqual([expect.objectContaining(visibleOffer)])
       const sent = calls.mock.calls.find(([, method]) => method === LINKED_DESK_HANDOFF_OFFER)![2]
       const resultRequest = calls.mock.calls.find(([, method]) => method === LINKED_DESK_HANDOFF_RESULT)!
@@ -866,6 +899,55 @@ describe('the desks this computer has', () => {
       expect(() => receiverDevice.handlers['tasks.prepareLinkedDeskFollowUp']!(...args)).toThrow()
       expect(() => receiverDevice.handlers['tasks.decideLinkedDeskOffer']!(...args, 'accepted')).toThrow()
       expect(() => receiverWindow.handlers['tasks.decideLinkedDeskOffer']!(project.id, 'unrelated-task', receipt.id, 'accepted')).toThrow('on this task')
+
+      if (reviewDiff !== undefined) {
+        const open = () => receiverWindow.handlers['tasks.linkedDeskOfferDiff']!(...args)
+        const expected = diffContent(originalContents)
+        await expect(open()).rejects.toThrow('unavailable')
+        expect(() => receiverDevice.handlers['tasks.linkedDeskOfferDiff']!(...args)).toThrow(NOT_FROM_A_DEVICE)
+        custodian = new RemoteAccess(owner, { dataDir: ownerDir, webRoot: ownerDir, port: await freePort() })
+        await custodian.setReach('local')
+        await custodian.enable()
+        await linkComputers(other.nodes, custodian)
+        const reader = custodian.status().devices.find(item => item.computer)!
+        const granted = { projects: [project.id], agents: [builder.id], may: ['see state'] }
+        custodian.setLinkPermission(reader.id, granted)
+        await vi.waitFor(async () => { await expect(open()).resolves.toBe(expected) })
+        other.projects.setFolder(project.id, plainFolder())
+        const prepared = prepare()
+        const followId = prepared.followUp!.taskId
+        expect(view().linkedDecisions?.[0]?.reviewDiff).toEqual(reviewDiff)
+
+        await closeReceiver()
+        other = await core(otherDir)
+        registerModel()
+        remote = new RemoteAccess(other, { dataDir: otherDir, webRoot: otherDir, port })
+        receiverWindow = createApi(other, { ...host, local: true })
+        receiverDevice = createApi(other, { ...host, local: false, mcp: true, scope: 'coordinate' })
+        await remote.setReach('local')
+        await remote.enable()
+        await vi.waitFor(async () => { await expect(open()).resolves.toBe(expected) })
+        expect(JSON.stringify(other.projects.task(followId))).not.toContain(originalContents)
+
+        const { requests, runtime } = model!
+        await other.runtimes.refresh(runtime.id)
+        await other.plugin(Chats, { dataDir: otherDir })
+        await other.plugin(Engine, { dataDir: otherDir })
+        await other.plugin(Work, { dataDir: otherDir, builderSpacingMs: 0 })
+        vi.spyOn(other.work, 'checkAgentAccess').mockImplementation(() => {})
+        const calls = vi.spyOn(other.nodes, 'call')
+        await receiverWindow.handlers['tasks.start']!(followId, REGISTERED_WINDOW_START)
+        await vi.waitFor(() => expect(other.projects.task(followId)).toMatchObject({ status: 'Review', attempt: { agentId: agent.id } }), { timeout: 10_000 })
+        expect(calls).toHaveBeenCalledWith(owner.nodes.self().id, REVIEW_CRITERION_DIFF,
+          [task.id, project.id, expect.objectContaining({ ref: reviewDiff })], AT_THE_WINDOW)
+        expect(requests[0]).not.toContain(originalContents)
+        expect(requests.some(request => request.includes(originalContents))).toBe(true)
+        expect(requests.some(request => request.includes(replacementContents))).toBe(false)
+        expect(JSON.stringify(other.projects.task(followId))).not.toContain(originalContents)
+        custodian.setLinkPermission(reader.id, { ...granted, agents: [agent.id] })
+        await vi.waitFor(async () => { await expect(open()).rejects.toThrow('unavailable') })
+        return
+      }
 
       if (reviewFile !== undefined) {
         const encoded = Buffer.from(originalContents).toString('base64')

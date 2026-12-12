@@ -130,6 +130,13 @@ export function readReviewDiffRef(value: unknown): ReviewDiffRef | undefined {
   return { ...criterion, path, contentSha256, size }
 }
 
+export function reviewDiffLink(task: Task, ref: ReviewDiffRef) {
+  const entry = task.reviewCriterionEvidence?.find(group => group.runId === ref.runId && group.revision === ref.revision)
+  return entry?.links.find(item => item.line === ref.line && item.criterionHash === ref.criterionHash
+    && item.artifact.kind === 'diff' && item.artifact.path === ref.path && item.artifact.sha256 === ref.sha256
+    && item.savedDiff?.sha256 === ref.contentSha256 && item.savedDiff.size === ref.size)
+}
+
 export function readReviewArtifact(value: unknown): ReviewArtifact | undefined {
   if (typeof value !== 'object' || value === null) return undefined
   const input = value as Partial<ReviewArtifact>

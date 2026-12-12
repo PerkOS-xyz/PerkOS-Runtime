@@ -1,4 +1,4 @@
-import type { ReviewCheckReceipt, ReviewCheckRef } from './review-criterion-evidence'
+import type { ReviewCheckReceipt, ReviewCheckRef, ReviewDiffRef } from './review-criterion-evidence'
 import type { ReviewFileRef } from './folder-delivery'
 
 /** A desktop person's offer between two seats in the same Desk and task attempt. */
@@ -87,17 +87,19 @@ export interface LinkedDeskHandoffPreview {
   supportsOutputFile?: true
   supportsReviewCheck?: true
   supportsReviewFile?: true
+  supportsReviewDiff?: true
 }
 
 export type LinkedDeskOfferDraft = Pick<DeskHandoffDraft, 'brief' | 'acceptance' | 'tokenBudget' | 'outputFile' | 'reviewCheck'> & {
   reviewFile?: ReviewFileRef
+  reviewDiff?: ReviewDiffRef
 }
 export interface LinkedDeskOfferReceipt {
   id: string
   receivedAt: number
   expiresAt: number
 }
-type LinkedDeskOfferEvidence = { reviewCheckComputer?: string; reviewFile?: ReviewFileRef }
+type LinkedDeskOfferEvidence = { reviewCheckComputer?: string; reviewFile?: ReviewFileRef; reviewDiff?: ReviewDiffRef }
 
 export interface LinkedDeskFollowUpTarget {
   projectId: string
@@ -110,7 +112,7 @@ export interface LinkedDeskFollowUpDestination extends LinkedDeskFollowUpTarget 
   seatName: string
 }
 
-export interface LinkedDeskOffer extends Omit<LinkedDeskOfferDraft, 'reviewCheck' | 'reviewFile'>, LinkedDeskOfferReceipt, LinkedDeskOfferEvidence {
+export interface LinkedDeskOffer extends Omit<LinkedDeskOfferDraft, 'reviewCheck' | 'reviewFile' | 'reviewDiff'>, LinkedDeskOfferReceipt, LinkedDeskOfferEvidence {
   seatId: string
   followUpDestinations?: LinkedDeskFollowUpDestination[]
 }
