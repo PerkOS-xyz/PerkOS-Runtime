@@ -574,7 +574,9 @@ it('presents the enrolled device to both pinned Kernel peers and sends the grant
   const ca = identity('destination-ca')
   const leafCert = join(dir, 'receiver.crt'), leafKey = join(dir, 'receiver.key'), ext = join(dir, 'receiver.ext')
   const csr = join(dir, 'receiver.csr')
-  writeFileSync(ext, 'subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:false\n')
+  // LibreSSL does not add the authority identifier by default. It distinguishes the signing CA from
+  // the client trust root, which uses the same subject in this fixture.
+  writeFileSync(ext, 'subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:false\nauthorityKeyIdentifier=keyid,issuer\n')
   execFileSync('openssl', ['req', '-new', '-newkey', 'ec', '-pkeyopt', 'ec_paramgen_curve:prime256v1',
     '-nodes', '-subj', '/CN=Transfer receiver', '-keyout', leafKey, '-out', csr], { stdio: 'ignore' })
   execFileSync('openssl', ['x509', '-req', '-in', csr, '-CA', join(dir, 'destination-ca', 'tls.crt'), '-CAkey',
