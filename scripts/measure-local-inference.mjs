@@ -11,6 +11,8 @@ const { values } = parseArgs({ options: {
   'desk-suite': { type: 'boolean' },
   context: { type: 'string' },
   quantization: { type: 'string' },
+  'require-model-identity': { type: 'boolean', default: false },
+  'expected-reported-model': { type: 'string' },
   help: { type: 'boolean' },
 } })
 
@@ -33,13 +35,16 @@ const deskCases = [
   },
 ]
 if (values.help || !values.endpoint || !values.model || !values.engine) {
-  console.log('Usage: node scripts/measure-local-inference.mjs --endpoint http://127.0.0.1:PORT/v1 --model MODEL --engine LABEL [--pid PID] [--desk-suite] [--context TOKENS] [--quantization FORMAT]')
+  console.log('Usage: node scripts/measure-local-inference.mjs --endpoint http://127.0.0.1:PORT/v1 --model MODEL --engine LABEL [--pid PID] [--desk-suite] [--context TOKENS] [--quantization FORMAT] [--require-model-identity] [--expected-reported-model ID]')
   process.exitCode = values.help ? 0 : 1
 } else {
   await compareReadyEndpoint(values)
 }
 
-async function compareReadyEndpoint({ endpoint, model, engine, pid, context, quantization, 'desk-suite': deskSuite }) {
+async function compareReadyEndpoint({
+  endpoint, model, engine, pid, context, quantization, 'desk-suite': deskSuite,
+  'require-model-identity': requireModelIdentity, 'expected-reported-model': expectedReportedModel = model,
+}) {
   const base = new URL(endpoint)
   if (base.protocol !== 'http:' || !['127.0.0.1', '[::1]'].includes(base.hostname) ||
       base.username || base.password || base.search || base.hash || !/^\/v1\/?$/.test(base.pathname)) {
@@ -50,6 +55,7 @@ async function compareReadyEndpoint({ endpoint, model, engine, pid, context, qua
   if (context !== undefined && (!/^[1-9]\d*$/.test(context) || !Number.isSafeInteger(contextTokens))) {
     throw new Error('Specify the serving engine’s configured context as a positive token count.')
   }
+  if (!isModelId(expectedReportedModel)) throw new Error('Provide a nonempty expected model ID without surrounding whitespace.')
   const url = new URL('/v1/chat/completions', base)
   const headers = { 'Content-Type': 'application/json' }
   if (process.env.PERKOS_BENCH_TOKEN) headers.Authorization = 'Bearer ' + process.env.PERKOS_BENCH_TOKEN
@@ -65,16 +71,34 @@ async function compareReadyEndpoint({ endpoint, model, engine, pid, context, qua
     processMetrics = await finishMonitor?.()
   }
   const { id: _developmentId, ...singleSample } = samples[0]
+  const modelIdentity = summarizeModelIdentity([warmup, ...samples], expectedReportedModel, requireModelIdentity)
   console.log(JSON.stringify({
     workload: deskSuite ? 'perkos-desk-v1' : 'local-greeting-v1',
-    model, engine, system: { platform: process.platform, arch: process.arch, memoryBytes: totalmem() },
+    model, engine, modelIdentity, system: { platform: process.platform, arch: process.arch, memoryBytes: totalmem() },
     ...(contextTokens === undefined ? {} : { contextTokens }),
     ...(quantization === undefined ? {} : { quantization }),
     warmup,
     ...(deskSuite ? { samples } : { sample: singleSample }),
     ...processMetrics,
   }, null, 2))
-  if (samples.some(sample => !sample.expectedResult)) process.exitCode = 1
+  const acceptedIdentity = modelIdentity.status === 'matched' ||
+    (!requireModelIdentity && ['unreported', 'partial'].includes(modelIdentity.status))
+  if (!acceptedIdentity || samples.some(sample => !sample.expectedResult)) process.exitCode = 1
+}
+
+function isModelId(value) {
+  return typeof value === 'string' && value !== '' && value === value.trim()
+}
+
+function summarizeModelIdentity(responses, expectedModel, required) {
+  const reportedModels = [...new Set(responses.flatMap(response => response.reportedModels))]
+  let status = 'matched'
+  if (reportedModels.length > 1) status = 'inconsistent'
+  else if (responses.some(response => response.invalidReportedModel)) status = 'invalid'
+  else if (reportedModels.length === 0) status = 'unreported'
+  else if (reportedModels[0] !== expectedModel) status = 'mismatch'
+  else if (responses.some(response => response.reportedModels.length === 0)) status = 'partial'
+  return { expectedModel, reportedModels, required, status }
 }
 
 async function measure(url, headers, model, prompt, expected) {
@@ -91,6 +115,8 @@ async function measure(url, headers, model, prompt, expected) {
   let firstContentMs = null
   let answer = ''
   let usage
+  const reportedModels = new Set()
+  let invalidReportedModel = false
   let finished = false
   let pending = ''
   const decoder = new TextDecoder()
@@ -114,6 +140,10 @@ async function measure(url, headers, model, prompt, expected) {
         answer += content
       }
       if (event.usage) usage = event.usage
+      if (!finished && event.model != null) {
+        if (isModelId(event.model)) reportedModels.add(event.model)
+        else invalidReportedModel = true
+      }
     }
   }
   if (!finished || firstContentMs === null) throw new Error('The endpoint did not complete a response with visible text.')
@@ -122,6 +152,8 @@ async function measure(url, headers, model, prompt, expected) {
   const completionTokens = usage?.completion_tokens ?? null
   return {
     firstContentMs, totalMs, expectedResult: answer.trim() === expected,
+    reportedModels: [...reportedModels],
+    ...(invalidReportedModel ? { invalidReportedModel } : {}),
     promptTokens: usage?.prompt_tokens ?? null, completionTokens,
     endToEndCompletionTokensPerSecond: completionTokens === null || elapsed <= 0 ? null : completionTokens * 1000 / elapsed,
   }
