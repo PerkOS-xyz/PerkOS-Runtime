@@ -1,4 +1,4 @@
-import type { ReviewCheckRef } from './review-criterion-evidence'
+import type { ReviewCheckReceipt, ReviewCheckRef } from './review-criterion-evidence'
 
 /** A desktop person's offer between two seats in the same Desk and task attempt. */
 export type DeskHandoffState = 'pending' | 'accepted' | 'refused' | 'cancelled' | 'expired'
@@ -45,8 +45,11 @@ export interface DeskHandoff extends Omit<DeskHandoffDraft, 'fromSeat' | 'toSeat
 
 export type DeskHandoffResponse = 'acknowledged' | 'declined'
 
+export type DeskHandoffCheckSummary = { state: 'available'; attempt: number; criterionLine: number; receipt: ReviewCheckReceipt }
+  | { state: 'unavailable' }
+
 export type DeskHandoffAssignment = Pick<DeskHandoff, 'projectId' | 'taskId' | 'runId' | 'requestId' | 'brief' | 'acceptance' | 'expiresAt' | 'tokenBudget' | 'outputFile'> & {
-  kind: 'desk-handoff'; followUpTaskId: string
+  kind: 'desk-handoff'; followUpTaskId: string; reviewCheck?: DeskHandoffCheckSummary
 }
 
 export type DeskHandoffRecipientReceipt = Pick<DeskHandoffAssignment, 'projectId' | 'taskId' | 'runId' | 'requestId' | 'followUpTaskId'> & {

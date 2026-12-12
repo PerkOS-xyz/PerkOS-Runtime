@@ -501,7 +501,7 @@ function workDevice(host: ApiHost): string {
   return deviceId
 }
 
-function sessionWork(ctx: Context, host: ApiHost): Record<string, Handler> {
+function sessionWork(ctx: Context, host: ApiHost, sessionActive: () => boolean): Record<string, Handler> {
   const available = () => {
     const deviceId = workDevice(host)
     const orders = ctx.get('workOrders')
@@ -537,9 +537,11 @@ function sessionWork(ctx: Context, host: ApiHost): Record<string, Handler> {
     return { session, projectId, handoffs: ctx.get('desks')?.handoffs }
   }
   return {
-    'work.handoffNext': () => {
+    'work.handoffNext': async () => {
       const { handoffs, projectId, session } = handoffSession()
-      return handoffs?.nextForSession(projectId, session) ?? null
+      const assignment = await handoffs?.nextForSession(projectId, session) ?? null
+      if (!sessionActive()) throw new Error(WORK_PERMISSION)
+      return assignment
     },
     'work.handoffRespond': (taskId, runId, requestId, followUpTaskId, decision) => {
       const { handoffs, projectId, session } = handoffSession()
@@ -615,6 +617,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     return result
   }
   const opened = new Set<string>()
+  let disposed = false
   const startsKey = ctx.root ?? ctx
   const pendingStarts = remoteStarts.get(startsKey) ?? new Map<string, PendingTaskStart>()
   remoteStarts.set(startsKey, pendingStarts)
@@ -1372,7 +1375,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       firstTask: field(value, 'firstTask'), atTheWindow: windowCaller }
   }
   const handlers: Record<string, Handler> = {
-    ...sessionWork(ctx, host),
+    ...sessionWork(ctx, host, () => !disposed),
     'notices.test': () => {
       if (!host.local || host.testNotice === undefined) throw new Error('Send a test notice from the desktop app on this computer.')
       console.info('[notice] Test requested')
@@ -3862,6 +3865,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
   return {
     handlers,
     dispose: () => {
+      disposed = true
       for (const cancel of cancelStarts) cancel()
       for (const id of opened) ctx.terminals.close(id)
       opened.clear()

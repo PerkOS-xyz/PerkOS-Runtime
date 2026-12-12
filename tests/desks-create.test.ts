@@ -1067,6 +1067,44 @@ describe('the desks this computer has', () => {
     }
   })
 
+  async function handoffWithSavedCheck(ctx: Context) {
+    const { project, task, draft } = await handedWork(ctx, true)
+    const host = { pickFolder: async () => undefined, openExternal: async () => {} }
+    const local = createApi(ctx, { ...host, local: true })
+    try {
+      const criterion = { kind: 'criterion', line: 1, text: 'Keep one booking.' }
+      ctx.projects.updateTask(task.id, { acceptance: criterion.text })
+      const proof = { executionReceipt: randomUUID(), status: 'failed' as const, label: 'Private check label',
+        at: Date.now(), command: 'npm run private-bookings' }
+      const prior = ctx.projects.recordBuild(task.id, { status: 'Review', attempt: task.attempt, proof: [proof] })
+      checkJournal(ctx.log, taskJournal(prior))(proof, 37, 'Private check output')
+      const reviewCheck = { runId: prior.attempt!.runId, revision: reviewDeliveryRevision(prior), line: criterion.line,
+        criterionHash: createHash('sha256').update(criterion.text).digest('hex'), receipt: proof.executionReceipt }
+      await local.handlers[LINK_REVIEW_CRITERION_EVIDENCE]!(task.id, reviewCheck.revision, criterion, { kind: 'check', receipt: reviewCheck.receipt })
+      const runId = 'handoff-after-check'
+      const current = ctx.projects.recordBuild(task.id, { status: 'Review', proof: [],
+        attempt: { ...prior.attempt!, attemptId: `${task.id}:2`, runId, runNumber: 2 } })
+      return { project, task: current, draft: { ...draft, runId, reviewCheck } }
+    } finally { local.dispose() }
+  }
+
+  const savedCheckSummary = () => ({ state: 'available', attempt: 1, criterionLine: 1,
+    receipt: { status: 'failed', finishedAt: expect.any(Number), durationMs: 37 } })
+
+  function pauseCheckRead(ctx: Context) {
+    const query = ctx.log.query.bind(ctx.log)
+    const reading = vi.fn()
+    let release: () => void = () => {}
+    const pause = new Promise<void>(resolve => { release = resolve })
+    vi.spyOn(ctx.log, 'query').mockImplementationOnce(async filter => {
+      const result = await query(filter)
+      reading()
+      await pause
+      return result
+    })
+    return { reading, release }
+  }
+
   it('records only the assigned Task worker response through MCP and replays it after restart', async () => {
     const dataDir = catalogueFolder()
     let ctx = await core(dataDir)
@@ -1080,7 +1118,7 @@ describe('the desks this computer has', () => {
       await remote.setReach('local')
       await remote.enable()
       await ctx.plugin(runtimeSession, { devices: () => remote.status().devices })
-      const { project, task, draft } = await handedWork(ctx, true)
+      const { project, task, draft } = await handoffWithSavedCheck(ctx)
       await client.pair(remote.pairAgent('work', project.id).code, 'Recipient')
       await unrelated.pair(remote.pairAgent('work', project.id).code, 'Other worker')
       const session = remote.status().devices.find(device => device.name === 'Recipient')!.id
@@ -1100,11 +1138,28 @@ describe('the desks this computer has', () => {
       const next = () => callTool(client, 'work_next', { include_handoffs: true, wait_seconds: 1 })
       await expect(next()).resolves.toEqual({ kind: 'desk-handoff', projectId: project.id, taskId: task.id, followUpTaskId: held.id,
         runId: draft.runId, requestId: draft.requestId, brief: draft.brief, acceptance: draft.acceptance,
-        tokenBudget: draft.tokenBudget, outputFile, expiresAt: offered.expiresAt })
-      ctx.projects.updateTask(held.id, { files: ['other.md'] })
+        tokenBudget: draft.tokenBudget, outputFile, expiresAt: offered.expiresAt, reviewCheck: savedCheckSummary() })
+      const disposedSession = createApi(ctx, { local: false, scope: 'coordinate', buildTasks: true, mcp: true, deviceId: session,
+        workProjectId: project.id, pickFolder: async () => undefined, openExternal: async () => {} })
+      const interrupted = pauseCheckRead(ctx)
+      const closedRead = expect(disposedSession.handlers['work.handoffNext']!()).rejects.toThrow(WORK_PERMISSION)
+      try { await vi.waitFor(() => expect(interrupted.reading).toHaveBeenCalledOnce()) }
+      finally { disposedSession.dispose(); interrupted.release() }
+      await closedRead
+      const edited = pauseCheckRead(ctx)
+      const pending = expect(client.call('work.handoffNext')).resolves.toBeNull()
+      try {
+        await vi.waitFor(() => expect(edited.reading).toHaveBeenCalledOnce())
+        ctx.projects.updateTask(held.id, { files: ['other.md'] })
+      } finally { edited.release() }
+      await pending
       await expect(client.call('work.handoffNext')).resolves.toBeNull()
       await expect(respond()).rejects.toThrow('permissions or token allowance changed')
       held = ctx.projects.updateTask(held.id, { files: [outputFile] })
+      ctx.projects.record(task.id, { reviewCriterionEvidence: [] })
+      await expect(client.call('work.handoffNext')).resolves.toMatchObject({ reviewCheck: { state: 'unavailable' } })
+      ctx.projects.record(task.id, { reviewCriterionEvidence: task.reviewCriterionEvidence })
+      const sourceAfterRestore = ctx.projects.task(task.id)
       await expect(unrelated.call('work.handoffNext')).resolves.toBeNull()
       await expect(callTool(unrelated, 'work_handoff_respond', input)).rejects.toThrow('unavailable to this worker')
       await expect(callTool(client, 'work_handoff_respond', { ...input, run_id: 'older-attempt' })).rejects.toThrow('unavailable')
@@ -1125,7 +1180,7 @@ describe('the desks this computer has', () => {
       await expect(callTool(client, 'work_handoff_respond', { ...input, decision: 'declined' })).rejects.toThrow('already has a recipient response')
       expect(handoffs.view(project.id, task.id).handoffs[0]).toMatchObject({ state: 'accepted', decidedBy: 'person', recipientReceipt: receipt })
       expect(ctx.projects.task(held.id)).toEqual(held)
-      expect(ctx.projects.task(task.id)).toEqual(task)
+      expect(ctx.projects.task(task.id)).toEqual(sourceAfterRestore)
       expect(ctx.projects.board(project.id)).toHaveLength(2)
       expect((await ctx.log.query({ eventPrefix: 'task.handoff_response', taskId: task.id })).entries).toHaveLength(1)
 
@@ -1172,7 +1227,7 @@ describe('the desks this computer has', () => {
     await start()
     await ctx.plugin(Usage, { dataDir })
     try {
-      const { project, task, draft } = await handedWork(ctx, true)
+      const { project, task, draft } = await handoffWithSavedCheck(ctx)
       const agent = project.team!.find(seat => seat.seat === draft.toSeat)!.agentId
       ctx.bots.update(agent, { runtime: runtime.id, model: 'm' })
       const handoffs = ctx.desks.handoffs!
@@ -1202,7 +1257,7 @@ describe('the desks this computer has', () => {
       expect(requests[0]?.workspace).toBeUndefined()
       expect(JSON.stringify(requests[0]?.messages)).not.toContain('Private history marker')
       expect(JSON.parse(requests[0]!.messages[0]!.content)).toEqual({ brief: draft.brief, acceptance: draft.acceptance,
-        tokenBudget: draft.tokenBudget, expiresAt: offered.expiresAt })
+        tokenBudget: draft.tokenBudget, expiresAt: offered.expiresAt, reviewCheck: savedCheckSummary() })
       const recorded = ctx.projectChat.history(project.id, agent)
       expect(recorded.slice(-2).map(({ role, content }) => ({ role, content }))).toEqual([
         { role: 'user', content: expect.stringContaining(held.code ?? held.id) },
@@ -1289,7 +1344,7 @@ describe('the desks this computer has', () => {
       const changed = offer('71926917-34fb-49c7-8fe7-04beac7aa6fb')
       ctx.projects.setAllowed(project.id, ['npm run check'])
       expect(() => decline(changed)).toThrow('permissions')
-      expect(handoffs.nextForSession(project.id, session)).toBeNull()
+      await expect(handoffs.nextForSession(project.id, session)).resolves.toBeNull()
       expect(handoffs.view(project.id, task.id).handoffs.map(record => record.recipientReceipt?.decision)).toEqual(['declined', undefined, undefined])
     } finally { await ctx.fiber.dispose() }
   })
