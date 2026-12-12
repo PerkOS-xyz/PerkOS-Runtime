@@ -5,7 +5,7 @@ import { checkServerIdentity } from 'node:tls'
 import { isDeepStrictEqual } from 'node:util'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { type RawData, WebSocket } from 'ws'
-import type { KernelAdmissionView, KernelCloudBoardView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudReservationStatus, KernelCloudReviewPlan, KernelCloudReviewSelection, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelExecutionView, KernelProjectTarget, KernelRetryDetails, KernelRunView } from '../../shared/kernel-execution'
+import type { KernelAdmissionView, KernelCloudBoardView, KernelCloudReservationConfirmation, KernelCloudReservationReceipt, KernelCloudReservationStatus, KernelCloudReviewPlan, KernelCloudReviewSelection, KernelCloudTransferPreview, KernelCloudTransferReceipt, KernelCloudTransferTaskConfirmation, KernelCloudTransferTaskSelection, KernelExecutionView, KernelProjectTarget, KernelRetryDetails, KernelRunView } from '../../shared/kernel-execution'
 import { kernelRunCanRetry } from '../../shared/kernel-execution'
 import { neverStarted } from '../../shared/routing'
 import { waitingForTask } from '../../shared/tasks'
@@ -15,6 +15,7 @@ import { kernelPayloadDigest, reserveKernelCloudTransfer } from './kernel-cloud-
 import { cloudExecutionTargetDigest, type CloudBoardAccountCredentials } from './kernel-cloud-account-credentials'
 import type { CloudBoardEnrollment, CloudBoardEnrollmentLoader } from './kernel-cloud-profile'
 import { verifiedCloudReviewPlan, type CloudReviewArtifactRequest } from './kernel-cloud-review-artifact'
+import { readCloudTransferTask } from './kernel-cloud-transfer-selection'
 import { readJson, writeJson } from './store'
 
 declare module '@deepseek-ai/cordis' {
@@ -238,6 +239,7 @@ export class KernelExecution extends Service {
   private readonly cloudReceipts: string
   private readonly cloudReservation?: CloudReservationConnector
   private readonly reservationDirectory: string
+  private readonly archivedTaskFile: string
   private readonly reservationAbort = new AbortController()
   private readonly reservations = new Map<string, ActiveReservation>()
   private readonly cloudConfirmations = new Map<string, Promise<KernelCloudTransferReceipt | null>>()
@@ -257,6 +259,7 @@ export class KernelExecution extends Service {
     this.bindingFile = join(dataDir, 'kernel-execution.json')
     this.cloudReceipts = join(dataDir, 'kernel-cloud-transfer-intents')
     this.reservationDirectory = join(dataDir, 'kernel-cloud-reservations')
+    this.archivedTaskFile = join(dataDir, 'kernel-cloud-archived-task.json')
     this.cloudReservation = cloudReservation
     if (cloudBoard && loadCloudBoard) {
       const { token: _token, ...binding } = cloudBoard
@@ -554,23 +557,56 @@ export class KernelExecution extends Service {
     // Re-read the binding so the operator can revoke it during a confirmation.
     const binding = profileAt(this.bindingFile)
     const preview = this.cloudTransferPreview(profile, binding)
-    const reservation = this.reservationStatus(preview, binding)
+    const { reservation, taskSelection } = this.reservationStatus(preview, binding)
     const active = this.reservations.get(preview.key)
     const approvalPending = active?.revision === preview.revision &&
       active.approval.awaiting && !active.approval.controller.signal.aborted
-    return { ...preview, ...(reservation && { reservation }), ...(approvalPending && { approvalPending: true }) }
+    return { ...preview, ...(reservation && { reservation }), ...(approvalPending && { approvalPending: true }),
+      ...(taskSelection && { taskSelection }) }
   }
 
-  private reservationStatus(preview: KernelCloudTransferPreview, profile: Profile | undefined): KernelCloudReservationStatus | undefined {
+  private reservationStatus(preview: KernelCloudTransferPreview, profile: Profile | undefined): {
+    reservation?: KernelCloudReservationStatus; taskSelection?: KernelCloudTransferTaskSelection
+  } {
     try {
       const saved = reservationJournal(join(this.reservationDirectory, preview.key + '.json'))
-      if (saved === undefined) return
-      if (!preview.receipt || !profile?.cloudTransferTarget || !this.cloudReservation) return { state: 'needs-recovery' }
+      if (saved === undefined) return {}
+      if (!preview.receipt || !profile?.cloudTransferTarget || !this.cloudReservation) return { reservation: { state: 'needs-recovery' } }
       const { binding } = this.prepareReservation(preview, profile, this.cloudReservation)
-      return checkedReservation(saved, preview.key, binding)
+      const reservation = checkedReservation(saved, preview.key, binding)
+      const task = reservation.state === 'pending-import' ? readCloudTransferTask(this.archivedTaskFile, reservation) : undefined
+      if (!task || reservation.state !== 'pending-import') return { reservation }
+      const revision = digest([preview.revision, binding, reservation.sourceReceiptId, reservation.receiptId, task.taskId, task.taskRevision])
+      return { reservation, taskSelection: { ...task, revision, ...(field(saved, 'selectedTask') === revision && { selected: true }) } }
     } catch { // Silent: Preserve the preview and ask the operator to restore a matching reservation record.
-      return { state: 'needs-recovery' }
+      return { reservation: { state: 'needs-recovery' } }
     }
+  }
+
+  async selectCloudTransferTask(projectId: string, expectedRevision: string,
+    confirm: (details: KernelCloudTransferTaskConfirmation) => Promise<boolean>): Promise<KernelCloudTransferTaskSelection | null> {
+    const connector = this.cloudReservation
+    if (!connector) throw new Error('Cloud transfer requires an enrolled reservation connector.')
+    const read = () => {
+      const { projectName, reservation, taskSelection, revision } = this.previewCloudTransfer(projectId)
+      if (reservation?.state !== 'pending-import' || taskSelection?.revision !== expectedRevision) {
+        throw new Error('The archived task or Cloud reservation changed. Refresh the Cloud preview.')
+      }
+      return { projectName, receipt: reservation, taskSelection, revision }
+    }
+    const { projectName, receipt, taskSelection } = read()
+    if (this.stopped) return null
+    if (taskSelection.selected) return taskSelection
+    const { taskId, taskRevision } = taskSelection
+    if (!await confirm({ projectName, receipt, taskId, taskRevision }) || this.stopped) return null
+    const current = read()
+    if (current.taskSelection.selected) return current.taskSelection
+    const { binding } = this.reservationPlan(projectId, current.revision, connector)
+    const file = join(this.reservationDirectory, current.receipt.intentKey + '.json')
+    const saved = checkedReservation(reservationJournal(file), current.receipt.intentKey, binding)
+    if (!isDeepStrictEqual(saved, current.receipt)) throw new Error('The Cloud reservation changed. Refresh the Cloud preview.')
+    writeJson(file, { ...saved, binding, selectedTask: expectedRevision })
+    return { ...current.taskSelection, selected: true }
   }
 
   private cloudTransferPreview(profile: Profile, binding: Profile | undefined): KernelCloudTransferPreview {

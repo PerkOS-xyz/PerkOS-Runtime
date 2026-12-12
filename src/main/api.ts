@@ -16,7 +16,7 @@ import { checkTestOnMain } from './core/main-test'
 import { PR_DIAGNOSIS, PR_RETRY } from './core/pull-request-retry'
 import { FINISH_LINKED_REPLACEMENT, FINISH_REVIEW, type ReplacementReviewDecision } from '../shared/sparky-proposal'
 import type { UpdateRelease } from '../shared/contract'
-import type { KernelCloudReservationConfirmation, KernelCloudTransferPreview } from '../shared/kernel-execution'
+import type { KernelCloudReservationConfirmation, KernelCloudTransferPreview, KernelCloudTransferTaskConfirmation } from '../shared/kernel-execution'
 import { readUpdateRelease } from '../shared/update-release'
 import { projectFile, projectFolder, taskFolder, taskFile, readDeliveryCopy, verifiedDeliveryCopy, protectedPath } from './core/task-files'
 import { FOLDER_CRITERION_EVIDENCE_LIMIT, FOLDER_CRITERION_LABEL_LIMIT, FOLDER_DELIVERY_FILE, LINK_FOLDER_CRITERION_EVIDENCE, readReviewFileRef, savedReviewFile } from '../shared/folder-delivery'
@@ -134,6 +134,7 @@ export interface ApiHost {
   confirmUpdateRelease?(release: UpdateRelease, computers: string[]): Promise<boolean>
   confirmCloudTransferPreview?(preview: KernelCloudTransferPreview): Promise<boolean>
   confirmCloudTransferReservation?(details: KernelCloudReservationConfirmation): Promise<boolean>
+  confirmCloudTransferTask?(details: KernelCloudTransferTaskConfirmation): Promise<boolean>
   provisionCloudReservationKey?(projectId: string): Promise<boolean>
   /** Send a system notice on the desktop host. */
   testNotice?(): void
@@ -205,7 +206,7 @@ export const WINDOW_ONLY: ReadonlySet<string> = new Set([
   'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.retryDetails', 'kernelExecution.retry', 'kernelExecution.follow',
   'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan',
   'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer',
-  'kernelExecution.cancelCloudTransferApproval',
+  'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.selectCloudTransferTask',
   'kernelExecution.provisionCloudReservationKey',
   'desks.activationSummary', 'lend.grant', 'remote.lendingAudit', 'remote.exportLendingAudit', 'remote.reconcileLendingAudit', 'nodes.approveUpdateRelease', 'home.stageDeskConfirmation', 'tasks.askDeskHandoffRecipient', 'tasks.previewLinkedDeskHandoff', 'tasks.sendLinkedDeskOffer', 'tasks.decideLinkedDeskOffer', 'tasks.prepareLinkedDeskFollowUp', 'tasks.getLinkedDeskOfferResult', 'tasks.linkedDeskOfferCheck', 'tasks.linkedDeskOfferFile',
   'chats.knowledgeEvidence', 'projects.shareRepository', 'runtimes.setTrustedRoute', 'knowledge.setPrivacy', 'nodes.workFolder', 'nodes.chooseWorkFolder', 'nodes.cleanUp', 'projects.decideCleanup',
@@ -1835,6 +1836,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
     },
     'kernelExecution.previewCloudTransfer': id => {
       requireWindowSetting()
+      if (host.mcp) throw new Error(NOT_FROM_A_DEVICE)
       if (!ctx.get('kernelExecution')) throw new Error('Configure Kernel before previewing a Cloud transfer.')
       return ctx.kernelExecution.previewCloudTransfer(text(id, 'project'))
     },
@@ -1849,6 +1851,11 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         throw new Error('Confirm the Cloud reservation from the desktop window.')
       }
       return ctx.kernelExecution.reserveCloudTransfer(text(id, 'project'), text(revision, 'preview revision'), host.confirmCloudTransferReservation)
+    },
+    'kernelExecution.selectCloudTransferTask': (id, revision) => {
+      requireWindowSetting()
+      if (host.mcp || !host.confirmCloudTransferTask || !ctx.get('kernelExecution')) throw new Error(NOT_FROM_A_DEVICE)
+      return ctx.kernelExecution.selectCloudTransferTask(text(id, 'project'), text(revision, 'task selection'), host.confirmCloudTransferTask)
     },
     'kernelExecution.cancelCloudTransferApproval': (id, revision) => {
       requireWindowSetting()

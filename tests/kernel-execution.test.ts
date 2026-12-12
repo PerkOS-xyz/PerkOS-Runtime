@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite'
 import { execFileSync } from 'node:child_process'
 import { createHash, generateKeyPairSync, randomBytes, randomUUID, X509Certificate } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer, request } from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -243,7 +243,9 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     .mockImplementation(async ({ intent }) => ({ state: 'pending-import', intentKey: intent.intentKey,
       sourceReceiptId: 'source_receipt', receiptId: 'destination_receipt', recordedAt: new Date().toISOString() }))
   const confirm = vi.fn(async (_details: import('../src/shared/kernel-execution').KernelCloudReservationConfirmation) => true)
-  const host = { pickFolder: async () => undefined, openExternal: async () => undefined, confirmCloudTransferReservation: confirm }
+  const confirmTask = vi.fn<(details: import('../src/shared/kernel-execution').KernelCloudTransferTaskConfirmation) => Promise<boolean>>(async () => true)
+  const host = { pickFolder: async () => undefined, openExternal: async () => undefined, confirmCloudTransferReservation: confirm,
+    confirmCloudTransferTask: confirmTask }
   let desktop: ReturnType<typeof createApi> | undefined
   async function load() {
     ctx.provide('account')
@@ -310,11 +312,62 @@ it('records separate Cloud consent and reconciles an uncertain reservation witho
     expect(showed.reservation).not.toHaveProperty('binding')
     expect(JSON.stringify(showed)).not.toContain(permit)
     await expect(start()).resolves.toEqual(recovered)
+    const selectMethod = 'kernelExecution.selectCloudTransferTask'
+    const select = (selection: string) => desktop!.handlers[selectMethod]!(project.id, selection)
+    const archivePath = join(dir, 'kernel-cloud-archived-task.json')
+    const archive = { intentKey: preview.key, sourceReceiptId: 'source_receipt', destinationReceiptId: 'destination_receipt',
+      taskId: 'archived_task', taskRevision: 1 }
+    expect(display().taskSelection).toBeUndefined()
+    writeJson(archivePath, { ...archive, destinationReceiptId: 'another_reservation' })
+    expect(display().taskSelection).toBeUndefined()
+    const registryCopy = join(dir, 'symlink-archive.json')
+    writeJson(registryCopy, archive)
+    rmSync(archivePath)
+    symlinkSync(registryCopy, archivePath)
+    expect(display().taskSelection).toBeUndefined()
+    rmSync(archivePath)
+    writeJson(archivePath, archive)
+    const eligible = display().taskSelection!
+    expect(eligible).toEqual({ taskId: 'archived_task', taskRevision: 1, revision: expect.any(String) })
+    const mcp = createApi(ctx, { ...host, local: false, scope: 'coordinate', mcp: true })
+    try {
+      expect(() => mcp.handlers[selectMethod]!(project.id, eligible.revision)).toThrow()
+      expect(() => mcp.handlers['kernelExecution.previewCloudTransfer']!(project.id)).toThrow()
+    } finally { mcp.dispose() }
+    expect(confirmTask).not.toHaveBeenCalled()
+    expect(readJson(path, null)).not.toHaveProperty('selectedTask')
+    await expect(select('stale')).rejects.toThrow('archived task or Cloud reservation changed')
+    confirmTask.mockResolvedValueOnce(false)
+    await expect(select(eligible.revision)).resolves.toBeNull()
+    expect(readJson(path, null)).not.toHaveProperty('selectedTask')
+    confirmTask.mockImplementationOnce(async () => {
+      writeJson(archivePath, { ...archive, taskId: 'different_task' })
+      return true
+    })
+    await expect(select(eligible.revision)).rejects.toThrow('archived task or Cloud reservation changed')
+    expect(readJson(path, null)).not.toHaveProperty('selectedTask')
+    writeJson(archivePath, archive)
+    const business = { kind: 'scope', id: businessScope(project.orgId) } as const
+    confirmTask.mockImplementationOnce(async () => {
+      saveKnowledgePrivacy(dir, business, 'private')
+      return true
+    })
+    await expect(select(eligible.revision)).rejects.toThrow('Open project scope')
+    expect(readJson(path, null)).not.toHaveProperty('selectedTask')
+    saveKnowledgePrivacy(dir, business, 'open')
+    await expect(select(eligible.revision)).resolves.toEqual({ ...eligible, selected: true })
+    expect(confirmTask.mock.lastCall?.[0]).toEqual({ projectName: project.name, receipt: recovered, taskId: 'archived_task', taskRevision: 1 })
+    expect(readFileSync(path, 'utf8')).not.toContain(permit)
     await ctx.fiber.dispose()
     desktop?.dispose()
     ctx = await boot(dir)
     await load()
-    expect(display().reservation).toEqual(recovered)
+    expect(display()).toMatchObject({ reservation: recovered, taskSelection: { ...eligible, selected: true } })
+    await expect(select(eligible.revision)).resolves.toEqual({ ...eligible, selected: true })
+    expect(confirmTask).toHaveBeenCalledTimes(4)
+    rmSync(archivePath)
+    expect(display().taskSelection).toBeUndefined()
+    await expect(select(eligible.revision)).rejects.toThrow('archived task or Cloud reservation changed')
     endpoint.origin = 'https://127.0.0.1:3'
     expect(display().reservation).toEqual({ state: 'needs-recovery' })
     endpoint.origin = 'https://127.0.0.1:2'

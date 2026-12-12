@@ -17,6 +17,21 @@ export interface KernelCloudTransferPreview {
   receipt?: KernelCloudTransferReceipt
   reservation?: KernelCloudReservationStatus
   approvalPending?: true
+  taskSelection?: KernelCloudTransferTaskSelection
+}
+
+export interface KernelCloudTransferTaskSelection {
+  taskId: string
+  taskRevision: number
+  revision: string
+  selected?: true
+}
+
+export interface KernelCloudTransferTaskConfirmation {
+  projectName: string
+  receipt: KernelCloudReservationReceipt
+  taskId: string
+  taskRevision: number
 }
 
 export interface KernelCloudTransferReceipt {

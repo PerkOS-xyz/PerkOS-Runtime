@@ -144,6 +144,17 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
       ].join('\n\n'),
       buttons: ['Cancel', 'Reserve destination'], defaultId: 0, cancelId: 0,
     })).response === 1,
+    confirmCloudTransferTask: async details => (await dialog.showMessageBox(dialogWindow(), {
+      type: 'question',
+      message: 'Select this archived task for Cloud transfer?',
+      detail: [
+        JSON.stringify(details.projectName) + ' · ' + details.taskId + ' · Revision ' + details.taskRevision,
+        'Source receipt ' + details.receipt.sourceReceiptId,
+        'Cloud receipt ' + details.receipt.receiptId,
+        'This saves the selection on this computer. Export requires separate approval.',
+      ].join('\n\n'),
+      buttons: ['Cancel', 'Select task'], defaultId: 0, cancelId: 0,
+    })).response === 1,
     provisionCloudReservationKey: async projectId => {
       if (provisioningCloudKey) return false
       const project = ctx.projects.project(projectId)
@@ -350,7 +361,7 @@ export function connectBridge(ctx: Context, window: BrowserWindow, remote?: Remo
     'projects.previewDeskExport', 'projects.saveDeskExport',
     'kernelExecution.cloudBoard', 'kernelExecution.startCloudBoard', 'kernelExecution.openCloudReviewPlan',
     'kernelExecution.view', 'kernelExecution.start', 'kernelExecution.follow', 'tasks.linkReviewCriterionEvidence', 'tasks.commentOnReview', REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK,
-    'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer', 'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.provisionCloudReservationKey', 'windows.visible'])
+    'kernelExecution.previewCloudTransfer', 'kernelExecution.confirmCloudTransferPreview', 'kernelExecution.reserveCloudTransfer', 'kernelExecution.cancelCloudTransferApproval', 'kernelExecution.selectCloudTransferTask', 'kernelExecution.provisionCloudReservationKey', 'windows.visible'])
   protectedWindowCalls.add(REVIEW_CRITERION_DIFF)
   protectedWindowCalls.add('nodes.watchLoad')
   for (const [name, handler] of Object.entries(handlers)) {
