@@ -126,6 +126,144 @@ async function advanceMain(f: Awaited<ReturnType<typeof setup>>) {
   return newer
 }
 
+async function moveMainBetweenFetchAndAdvertisement(f: Awaited<ReturnType<typeof setup>>, moves: 1 | 2) {
+  const origin = join(f.root, 'origin.git')
+  await f.git('remote', 'set-url', 'origin', origin)
+  // A separate writer changes the origin without moving the updater's fetched ref.
+  const writer = join(f.root, '.git', 'remote-writer')
+  await f.git('clone', origin, writer)
+  const writeGit = (...args: string[]) => runUpdateCommand(writer, 'git', args)
+  await writeGit('config', 'user.email', 'test@example.com')
+  await writeGit('config', 'user.name', 'Test')
+  let main = f.target
+  const fetched: string[] = []
+  const advertised: string[] = []
+  const run = f.run.getMockImplementation()!
+  f.run.mockImplementation(async (cwd, command, args) => {
+    if (command === 'git' && args[0] === 'ls-remote') {
+      if (advertised.length < moves) {
+        await writeGit('commit', '--allow-empty', '-m', 'A later commit with the same tree')
+        await writeGit('push', 'origin', 'main')
+        main = await writeGit('rev-parse', 'HEAD')
+      }
+      advertised.push(main)
+    }
+    const result = await run(cwd, command, args)
+    if (command === 'git' && args[0] === 'rev-parse' && args[1] === 'refs/remotes/origin/main') fetched.push(result)
+    return result
+  })
+  return { fetched, advertised }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+it('retries a moving main and approves and verifies only the matching commit before installing', async () => {
+  const f = await setup(true)
+  const { fetched, advertised } = await moveMainBetweenFetchAndAdvertisement(f, 1)
+  const asked = deferred<string>()
+  const approve = deferred<boolean>()
+  const verifying = deferred<string>()
+  const trusted = deferred<void>()
+  const confirmCommit = vi.fn((commit: string) => {
+    asked.resolve(commit)
+    return approve.promise
+  })
+  const verifyRelease = vi.fn((commit: string) => {
+    verifying.resolve(commit)
+    return trusted.promise
+  })
+  const updater = f.restart({ verifiedTree: undefined, confirmCommit, verifyRelease })
+
+  const update = updater.updateNow()
+  try {
+    const commit = await Promise.race([asked.promise, update.then(() => undefined)])
+    expect(commit).toEqual(expect.stringMatching(/^[a-f0-9]{40}$/))
+    expect(commit).not.toBe(f.target)
+    expect(fetched).toEqual([f.target, commit])
+    expect(advertised).toEqual([commit, commit])
+    expect(f.run.mock.calls.filter(([, command, args]) => command === 'git' && args[0] === 'fetch')).toHaveLength(2)
+    expect(confirmCommit).toHaveBeenCalledExactlyOnceWith(commit)
+    expect(verifyRelease).not.toHaveBeenCalled()
+    expect(f.run.mock.calls.some(([, command]) => command === 'npm')).toBe(false)
+    expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
+    expect(await readFile(join(f.root, 'out/version'), 'utf8')).toBe('old')
+
+    approve.resolve(true)
+    expect(await Promise.race([verifying.promise, update.then(() => undefined)])).toBe(commit)
+    expect(f.run.mock.calls.some(([, command]) => command === 'npm')).toBe(false)
+    trusted.resolve()
+    await update
+
+    expect(verifyRelease).toHaveBeenCalledExactlyOnceWith(commit)
+    expect(f.run).toHaveBeenCalledWith(expect.any(String), 'npm', ['install'])
+    expect(f.relaunch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ target: commit }))
+    expect(await f.git('rev-parse', 'HEAD')).toBe(commit)
+  } finally {
+    approve.resolve(false)
+    trusted.resolve()
+    await update
+  }
+})
+
+it('stops after one retry if main keeps moving before approval or installation', async () => {
+  const f = await setup(true)
+  const { fetched, advertised } = await moveMainBetweenFetchAndAdvertisement(f, 2)
+  const confirmCommit = vi.fn(async () => true)
+  const verifyRelease = vi.fn(async () => undefined)
+  const updater = f.restart({ verifiedTree: undefined, confirmCommit, verifyRelease })
+
+  await updater.updateNow()
+  expect(f.run.mock.calls.filter(([, command, args]) => command === 'git' && args[0] === 'fetch')).toHaveLength(2)
+  expect(fetched).toEqual([f.target, advertised[0]])
+  expect(advertised).toHaveLength(2)
+  expect(advertised[1]).not.toBe(advertised[0])
+  expect(updater.status.updateError).toContain('Origin main changed during fetch or was not fetched.')
+  expect(confirmCommit).not.toHaveBeenCalled()
+  expect(verifyRelease).not.toHaveBeenCalled()
+  expect(f.run.mock.calls.some(([, command, args]) => command === 'npm' || (command === 'git' && args[0] === 'worktree'))).toBe(false)
+  expect(f.relaunch).not.toHaveBeenCalled()
+  expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
+  expect(await readFile(join(f.root, 'out/version'), 'utf8')).toBe('old')
+})
+
+it('discards an already prepared update when main moves and the retry fails to fetch', async () => {
+  const f = await setup(true)
+  const updater = f.restart({ updateWhenIdle: undefined })
+  await updater.check(true)
+  await vi.waitFor(() => expect(updater.status.updateWaitReason).toBe('ready'))
+  const checkout = f.run.mock.calls.find(([, command, args]) => command === 'npm' && args[0] === 'run')?.[0]
+  expect(checkout).toBeDefined()
+  const stagedBuild = join(dirname(checkout!), 'prepared-out', 'version')
+  expect(await readFile(stagedBuild, 'utf8')).toBe('new')
+
+  const { fetched, advertised } = await moveMainBetweenFetchAndAdvertisement(f, 1)
+  const run = f.run.getMockImplementation()!
+  let fetches = 0
+  f.run.mockClear()
+  f.run.mockImplementation(async (cwd, command, args) => {
+    if (command === 'git' && args[0] === 'fetch' && ++fetches === 2) throw new Error('retry offline')
+    return run(cwd, command, args)
+  })
+
+  await updater.check(true, true)
+  expect(fetches).toBe(2)
+  expect(fetched).toEqual([f.target])
+  expect(advertised).toHaveLength(1)
+  expect(advertised[0]).not.toBe(f.target)
+  expect(updater.status.updateError).toContain('retry offline')
+  expect(existsSync(stagedBuild)).toBe(false)
+
+  await updater.applyOnQuit()
+  expect(f.run.mock.calls.some(([, command, args]) => command === 'npm' || (command === 'git' && args[0] === 'merge'))).toBe(false)
+  expect(f.relaunch).not.toHaveBeenCalled()
+  expect(await f.git('rev-parse', 'HEAD')).toBe(f.old)
+  expect(await readFile(join(f.root, 'out/version'), 'utf8')).toBe('old')
+})
+
 it.each(['trusted', 'unsigned', 'untrusted', 'wrong commit', 'no tag', 'no signers file'] as const)(
   'runs the update build only after verifying the release tag (%s)', async scenario => {
     const f = await setup(true)

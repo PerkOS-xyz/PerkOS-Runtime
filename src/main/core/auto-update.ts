@@ -543,6 +543,26 @@ export class AutoUpdate {
     return this.checking
   }
 
+  private async fetchOriginMain(git: (...args: string[]) => Promise<string>): Promise<string> {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      await git('fetch', 'origin')
+      const remote = await git('ls-remote', '--symref', 'origin', 'HEAD')
+      const branch = /^ref: refs\/heads\/(\S+)\s+HEAD/m.exec(remote)?.[1]
+      const advertised = /^(\S+)\s+HEAD$/m.exec(remote)?.[1]
+      if (branch === 'main' && advertised !== undefined) {
+        const fetched = await git('rev-parse', 'refs/remotes/origin/main')
+        if (fetched === advertised) return fetched
+      }
+      this.fetchedTarget = ''
+      this.fetchedMain = undefined
+      await this.discardPrepared()
+      if (branch !== 'main') throw new Error('The origin default branch must be main')
+      if (advertised === undefined) break
+      // Main may advance between these two Git requests. Recheck the complete pair.
+    }
+    throw new Error('Origin main changed during fetch or was not fetched.')
+  }
+
   private async performCheck(dispatch: boolean, forceFetch: boolean, requested: boolean, request?: UpdateRequest, confirmCommit?: (commit: string) => Promise<boolean>): Promise<void> {
     if (this.quitting || this.running || (!dispatch && Date.now() - this.started < 120_000)) return
     const answer = request?.idleOnly === true ? undefined : request?.answer
@@ -589,19 +609,9 @@ export class AutoUpdate {
       delete this.status.updateBlocked
       if (fetchDue) {
         this.lastFetch = Date.now()
-        await git('fetch', 'origin')
-        const remote = await git('ls-remote', '--symref', 'origin', 'HEAD')
-        const branch = /^ref: refs\/heads\/(\S+)\s+HEAD/m.exec(remote)?.[1]
-        const advertised = /^(\S+)\s+HEAD$/m.exec(remote)?.[1]
-        const fetched = branch === 'main' ? await git('rev-parse', 'refs/remotes/origin/main') : ''
-        if (branch !== 'main' || (advertised !== undefined && fetched !== advertised)) {
-          this.fetchedTarget = ''
-          this.fetchedMain = undefined
-          await this.discardPrepared()
-          throw new Error(branch !== 'main' ? 'The origin default branch must be main' : 'Origin main changed during fetch or was not fetched.')
-        }
+        const fetched = await this.fetchOriginMain(git)
         this.fetchedTarget = fetched
-        this.fetchedMain = advertised
+        this.fetchedMain = fetched
         this.status.latestBuild = await git('rev-parse', '--is-shallow-repository') === 'false'
           ? parseBuildNumber(await git('rev-list', '--first-parent', '--count', fetched)) : undefined
       }
