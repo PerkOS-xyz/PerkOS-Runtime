@@ -65,6 +65,13 @@ export class BoardStore {
     return this.snapshots.get(boardKey(projectId, nodeId))
   }
 
+  /** An aggregate can use its own source while this stream has changes it cannot apply yet. */
+  getCurrent(projectId: string, nodeId?: string): BoardSnapshot | undefined {
+    const source = this.sources.get(nodeId)
+    return source?.online && source.boards.get(projectId)?.pending.length === 0
+      ? this.get(projectId, nodeId) : undefined
+  }
+
   subscribe(projectId: string, listener: () => void, nodeId?: string): () => void {
     return this.snapshots.subscribe(boardKey(projectId, nodeId), listener)
   }

@@ -10,7 +10,7 @@
  */
 import { type Context, Service } from '@deepseek-ai/cordis'
 import { repositoryComponent } from '../../shared/desks'
-import { doneToday } from '../../shared/board-stats'
+import { homeBoardDetails, homeBuildingTasks, homeTaskTotals } from '../../shared/board-stats'
 import { needsYou } from '../../shared/needs-you'
 import { SPARKY_AVATAR } from '../../shared/avatars'
 import { projectChatId } from '../../shared/chats'
@@ -45,36 +45,19 @@ function workingProjects(work: WorkState[]): string {
   return JSON.stringify(work.filter(run => run.state === 'working').map(run => run.projectId).sort())
 }
 
-function projectHome(tasks: readonly Task[], components: ProjectHome['components'], repository: boolean, development: boolean): ProjectHome {
+function projectHome(tasks: readonly Task[], components: ProjectHome['components'], repository: boolean, development: boolean, pullRequests: number): ProjectHome {
   const flow: ProjectHome['flow'] = development && components.includes('flow')
     ? { Backlog: [], 'In progress': [], Review: [], Done: [] }
     : undefined
   if (flow !== undefined) {
     for (const { id, name, status } of tasks) flow[status].push({ id, name })
   }
-  const open = tasks.filter(task => task.status !== 'Done')
-  const problems = { failed: 0, sentBack: 0, mergeBlocked: 0 }
-  for (const task of open) {
-    const latest = task.reviews?.at(-1)
-    if (repository && task.mergeRequest?.state === 'blocked') problems.mergeBlocked++
-    else if (task.dispatchState === 'failed' || latest?.state === 'failed') problems.failed++
-    else if (latest?.state === 'sent back') problems.sentBack++
-  }
-  const now = Date.now()
-  const midnight = new Date(now).setHours(0, 0, 0, 0)
-  const merged = tasks.filter(task => task.mergeRequest?.state === 'merged' || task.proof?.some(line => line.status === 'passed' && line.label === 'Merged'))
   return {
     components: components.filter(component => (component !== 'flow' || development) && (repository || !repositoryComponent(component))),
     ...(flow === undefined ? {} : { flow }),
     repository,
-    problems,
-    pullRequests: repository ? new Set(open.map(task => task.pr ?? task.mergeRequest?.pr).filter(Boolean)).size : 0,
-    merges: repository ? tasks.filter(task => task.mergeRequest?.state === 'merged').length : 0,
-    mergedToday: new Set(merged.flatMap(task => {
-      const proof = task.proof?.find(line => line.status === 'passed' && line.label === 'Merged')
-      const at = task.mergeRequest?.mergedAt ?? proof?.at ?? task.statusAt ?? task.updatedAt
-      return at >= midnight && at <= now ? [task.mergeRequest?.pr || task.pr || task.id] : []
-    })).size,
+    ...homeBoardDetails(tasks, repository),
+    pullRequests,
   }
 }
 
@@ -254,30 +237,18 @@ export class Home extends Service {
     const runningTasks = new Set(this.ctx.get('work')?.states().map(run => run.taskId))
     const progress: ProjectProgress[] = projects.map(project => {
       const tasks = boards.get(project.id) ?? []
-      const building = tasks.filter(task => runningTasks.has(task.id) || task.dispatchState === 'working' || task.dispatchState === 'queued').map(task => {
-        const ownerNode = task.ownerNode ?? task.createdOn ?? localNode
-        const agentName = task.agentName ?? agentsById.get(task.agentId ?? '')
-        return {
-          id: task.id, name: task.name,
-          ...(task.code === undefined ? {} : { code: task.code }),
-          ...(ownerNode === undefined ? {} : { ownerNode }),
-          ...(task.ownerName === undefined ? {} : { ownerName: task.ownerName }),
-          ...(agentName === undefined ? {} : { agentName }),
-        }
-      })
+      const building = homeBuildingTasks(tasks, runningTasks, agentsById, localNode)
       const repository = project.folder !== undefined && repositories.has(project.folder)
       const components = (project.desk?.descriptor ?? desks?.forProject(project.desk))?.home ?? []
+      const { pullRequests, ...counts } = homeTaskTotals(tasks, repository)
       return {
         projectId: project.id,
         orgId: project.orgId,
         name: project.name,
-        total: tasks.length,
-        done: tasks.filter(task => task.status === 'Done').length,
-        doneToday: doneToday(tasks),
-        review: tasks.filter(task => task.status === 'Review').length,
+        ...counts,
         working: building.length,
         building,
-        home: projectHome(tasks, components, repository, project.desk?.id === 'development'),
+        home: projectHome(tasks, components, repository, project.desk?.id === 'development', pullRequests),
         agentIds: [...new Set(tasks.flatMap(task => (task.agentId === undefined ? [] : [task.agentId])))],
         at: Math.max(project.updatedAt, ...tasks.map(task => task.updatedAt)),
       }
