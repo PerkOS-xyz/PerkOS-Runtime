@@ -3,7 +3,7 @@ import { Repair } from '../src/main/core/repair'
 import { Home } from '../src/main/core/home'
 import { approvePending, linkComputers } from './link-fixture'
 import { DISCARD_TASK_NOTE, EXACT_TASK_NOTE, PENDING_TASK_NOTE, SEND_TASK_NOTE_DRAFT, taskNoteRevision } from '../src/shared/task-note'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -14,7 +14,7 @@ import { sparkyOf } from '../src/shared/setup'
 import { AT_THE_WINDOW } from '../src/shared/initiator'
 import { ROUTING_VERSION, type RouterStatus } from '../src/shared/routing'
 import { COMMENT_ON_REVIEW, reviewCommentRevision } from '../src/shared/review-comments'
-import { canReviewAgain, REVIEW_AGAIN_EXACT, reviewAgainRevision, reviewDeliveryRevision, SEND_BACK_REVIEW, type ReviewAgainReceipt } from '../src/shared/review'
+import { canReviewAgain, DISCARD_REVIEW_AGAIN, PENDING_REVIEW_AGAIN, RECOVER_REVIEW_AGAIN, REQUEST_REVIEW_AGAIN, REVIEW_AGAIN_EXACT, REVIEW_AGAIN_RECEIPT, reviewAgainRevision, reviewDeliveryRevision, SEND_BACK_REVIEW, type PendingReviewAgain, type ReviewAgainReceipt } from '../src/shared/review'
 import { reviewCriteria, SEND_BACK_REVIEW_ANCHOR } from '../src/shared/review-feedback'
 import { COORDINATOR_NO_LINK, createApi, NOT_FROM_A_DEVICE, ROUTER_FROM_OWN_COMPUTER } from '../src/main/api'
 import { linkGrants } from '../src/main/link-permission'
@@ -2048,8 +2048,10 @@ describe('linking two owned computers', () => {
   }, 30_000)
 })
 
-it('recovers an exact review request after a lost TLS response and an owner restart', async () => {
-  const laptop = await machine()
+it('recovers an exact review request after both linked profiles restart without requesting another Review', async () => {
+  let laptop = await machine()
+  const senderDir = folders.at(-1)!
+  const senderId = laptop.ctx.nodes.self().id
   const studio = await machine(true)
   const ownerDir = folders.at(-1)!
   await studio.ctx.plugin(Repair, { everyMs: 0 })
@@ -2060,6 +2062,8 @@ it('recovers an exact review request after a lost TLS response and an owner rest
   const task = studio.ctx.projects.createTask({ projectId: project.id, name: 'Review the report', ownerNode: owner.id })
   studio.ctx.projects.record(task.id, { status: 'Review', result: 'First delivery', reviewTree: 'first', reviewRounds: 4,
     reviewNotice: 'Needs another review.' })
+  const unsent = studio.ctx.projects.createTask({ projectId: project.id, name: 'An unsent request', ownerNode: owner.id })
+  studio.ctx.projects.record(unsent.id, { status: 'Review', reviewTree: 'unsent', reviewRounds: 4, reviewNotice: 'Needs another review.' })
   await vi.waitFor(() => expect(laptop.ctx.nodes.list()[0]?.state).toBe('online'))
   await laptop.ctx.oplogSync.sync(owner.id)
   expect(studio.remote!.status().devices.find(device => device.computer)?.encrypted).toBe(true)
@@ -2068,8 +2072,31 @@ it('recovers an exact review request after a lost TLS response and an owner rest
   const initialOwnerReview = studio.ctx.projects.task(task.id)!
   expect(revision).toEqual(reviewAgainRevision(initialOwnerReview))
   expect(canReviewAgain(initialOwnerReview)).toBe(true)
-  const window = createApi(laptop.ctx, { ...apiHost, local: true })
-  const send = () => window.handlers[REVIEW_AGAIN_EXACT]!(task.id, revision)
+  let window = createApi(laptop.ctx, { ...apiHost, local: true })
+  const send = () => window.handlers[REQUEST_REVIEW_AGAIN]!(task.id, revision)
+  const pending = (id = task.id) => window.handlers[PENDING_REVIEW_AGAIN]!(id) as PendingReviewAgain | undefined
+  const recover = (id = task.id) => window.handlers[RECOVER_REVIEW_AGAIN]!(id, pending(id)!.requestId)
+
+  const unsupported = vi.spyOn(laptop.ctx.nodes, 'call').mockRejectedValueOnce(new Error(`Unknown call ${REVIEW_AGAIN_RECEIPT}.`))
+  try {
+    await expect(send()).rejects.toThrow('Update Runtime')
+    expect(unsupported).toHaveBeenCalledOnce()
+    expect(unsupported.mock.calls[0]?.[1]).toBe(REVIEW_AGAIN_RECEIPT)
+    expect(pending()).toBeUndefined()
+  } finally {
+    unsupported.mockRestore()
+  }
+  const call = laptop.ctx.nodes.call.bind(laptop.ctx.nodes)
+  const beforeSend = vi.spyOn(laptop.ctx.nodes, 'call').mockImplementation((peer, method, ...args) =>
+    method === REVIEW_AGAIN_EXACT ? Promise.reject(new Error('Request lost before reaching the owner.')) : call(peer, method, ...args))
+  try {
+    await expect(window.handlers[REQUEST_REVIEW_AGAIN]!(unsent.id, reviewAgainRevision(laptop.ctx.projects.task(unsent.id)!)))
+      .rejects.toThrow('before reaching the owner')
+  } finally {
+    beforeSend.mockRestore()
+  }
+  await expect(recover(unsent.id)).resolves.toEqual({ status: 'not-recorded' })
+  expect(studio.ctx.projects.task(unsent.id)?.reviewRounds).toBe(4)
   const sendFrame = WebSocket.prototype.send
   let lostReceipt: ReviewAgainReceipt | undefined
   const drop = vi.spyOn(WebSocket.prototype, 'send').mockImplementation(function(this: WebSocket, ...args: Parameters<typeof sendFrame>) {
@@ -2087,23 +2114,78 @@ it('recovers an exact review request after a lost TLS response and an owner rest
   try {
     await expect(send()).rejects.toThrow(/offline|lost|closed|disconnected|not connected/i)
     expect(lostReceipt).toEqual({ status: 'requested', at: expect.any(Number) })
+    const saved = pending()!
+    expect(saved).toEqual({ requestId: expect.any(String), openedAt: expect.any(Number), delivery: undefined })
     drop.mockRestore()
     expect(studio.ctx.projects.task(task.id)?.reviewRounds).toBeUndefined()
     await studio.remote!.dispose()
     await studio.ctx.fiber.dispose()
+    window.dispose()
+    await laptop.ctx.fiber.dispose()
 
     const reopened = await machine(true, ownerDir, studio.port)
     await reopened.ctx.plugin(Repair, { everyMs: 0 })
     await reopened.ctx.plugin(Log, { dataDir: ownerDir })
+    reopened.ctx.projects.record(task.id, { result: 'Replacement delivery', reviewTree: 'second', reviewRounds: 5 })
+    laptop = await machine(false, senderDir)
+    window = createApi(laptop.ctx, { ...apiHost, local: true })
+    expect(laptop.ctx.nodes.self().id).toBe(senderId)
     await vi.waitFor(() => expect(laptop.ctx.nodes.list().find(node => node.id === owner.id)?.state).toBe('online'))
+    await laptop.ctx.oplogSync.sync(owner.id)
+    const replacement = laptop.ctx.projects.task(task.id)!
+    expect(replacement.reviewTree).toBe('second')
+    expect(pending()).toEqual(saved)
+    await expect(window.handlers[REQUEST_REVIEW_AGAIN]!(task.id, reviewAgainRevision(replacement))).rejects.toThrow('Check or discard')
     const peer = reopened.remote!.status().devices.find(device => device.computer)!
     reopened.remote!.setLinkPermission(peer.id, { projects: 'all', agents: 'all', may: ['see state'] })
-    await expect(send()).rejects.toThrow(/not allowed|may not|permission|own window|from this device/i)
+    await expect(recover()).rejects.toThrow(/not allowed|may not|permission|own window|from this device/i)
+    reopened.remote!.setLinkPermission(peer.id, { projects: 'all', agents: 'all', may: ['approve and merge'] })
+    await vi.waitFor(() => expect(laptop.ctx.nodes.sharingFrom(owner.id)?.projects).toEqual([]))
+    await expect(recover()).rejects.toThrow(/not allowed|may not|permission|own window|from this device/i)
     reopened.remote!.setLinkPermission(peer.id, { projects: 'all', agents: 'all', may: LINK_ACTIONS })
-    await expect(send()).resolves.toEqual(lostReceipt)
-
-    reopened.ctx.projects.record(task.id, { result: 'Replacement delivery', reviewTree: 'second', reviewRounds: 5 })
-    await expect(send()).resolves.toEqual(lostReceipt)
+    await vi.waitFor(() => expect(laptop.ctx.nodes.sharingFrom(owner.id)?.projects).toBe('all'))
+    await expect(recover()).resolves.toEqual(lostReceipt)
+    await expect(window.handlers[REVIEW_AGAIN_EXACT]!(task.id, revision)).resolves.toEqual(lostReceipt)
+    const olderOwner = vi.spyOn(laptop.ctx.nodes, 'call').mockRejectedValueOnce(new Error(`Unknown call ${REVIEW_AGAIN_RECEIPT}.`))
+    try {
+      await expect(recover()).rejects.toThrow('Update Runtime')
+      expect(olderOwner).toHaveBeenCalledOnce()
+      expect(olderOwner.mock.calls[0]?.[1]).toBe(REVIEW_AGAIN_RECEIPT)
+    } finally {
+      olderOwner.mockRestore()
+    }
+    const ownerWindow = createApi(reopened.ctx, { ...apiHost, local: true })
+    const hash = createHash('sha256').update(revision).digest('hex')
+    try {
+      expect(ownerWindow.handlers[REVIEW_AGAIN_RECEIPT]!(task.id, project.id, owner.id, replacement.ownerCounter ?? 0, hash))
+        .toEqual({ status: 'not-recorded' })
+      expect(() => ownerWindow.handlers[REVIEW_AGAIN_RECEIPT]!(task.id, project.id, owner.id, (replacement.ownerCounter ?? 0) + 1, hash))
+        .toThrow('This review changed')
+    } finally {
+      ownerWindow.dispose()
+    }
+    const paired = createApi(laptop.ctx, { ...apiHost, local: false, deviceId: 'test-phone', scope: 'act' })
+    try {
+      expect(() => paired.handlers[PENDING_REVIEW_AGAIN]!(task.id)).toThrow(NOT_FROM_A_DEVICE)
+      expect(() => paired.handlers[REVIEW_AGAIN_RECEIPT]!(task.id, project.id, owner.id, 0, hash)).toThrow(NOT_FROM_A_DEVICE)
+    } finally {
+      paired.dispose()
+    }
+    window.handlers[DISCARD_REVIEW_AGAIN]!(task.id, 'another-request')
+    expect(pending()).toEqual(saved)
+    let reply!: (receipt: ReviewAgainReceipt) => void
+    const response = new Promise<ReviewAgainReceipt>(resolve => { reply = resolve })
+    const waiting = vi.spyOn(laptop.ctx.nodes, 'call').mockReturnValueOnce(response)
+    try {
+      const checking = recover()
+      window.handlers[DISCARD_REVIEW_AGAIN]!(task.id, saved.requestId)
+      reply(lostReceipt!)
+      await expect(checking).rejects.toThrow('no longer available')
+      expect(pending()).toBeUndefined()
+    } finally {
+      waiting.mockRestore()
+    }
+    await expect(window.handlers[RECOVER_REVIEW_AGAIN]!(task.id, saved.requestId)).rejects.toThrow('no longer available')
     expect(reopened.ctx.projects.task(task.id)).toMatchObject({ result: 'Replacement delivery', reviewRounds: 5 })
     expect((await reopened.ctx.log.query({ taskId: task.id, eventPrefix: 'review.asked_again' })).entries).toHaveLength(1)
   } finally {

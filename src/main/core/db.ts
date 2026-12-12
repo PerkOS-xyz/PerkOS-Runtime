@@ -271,6 +271,23 @@ export const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 13,
+    sql: `
+      CREATE TABLE pending_review_again (
+        org_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        request_id TEXT NOT NULL,
+        owner_node TEXT NOT NULL,
+        owner_counter INTEGER NOT NULL,
+        revision_hash TEXT NOT NULL,
+        opened_at INTEGER NOT NULL,
+        delivery TEXT,
+        PRIMARY KEY (org_id, project_id, task_id)
+      );
+    `,
+  },
 ]
 
 const subjects = new Set([
