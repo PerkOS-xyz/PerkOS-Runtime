@@ -237,6 +237,25 @@ export const MIGRATIONS: readonly Migration[] = [
       );
     `,
   },
+  {
+    version: 11,
+    sql: `
+      CREATE TABLE task_worker_hand_ins (
+        id TEXT NOT NULL PRIMARY KEY,
+        project_id TEXT NOT NULL,
+        task_id TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        owner_node TEXT NOT NULL,
+        owner_counter INTEGER NOT NULL,
+        device_id TEXT NOT NULL,
+        agent_id TEXT NOT NULL,
+        folder_hash TEXT NOT NULL,
+        summary_hash TEXT NOT NULL,
+        recorded INTEGER NOT NULL CHECK (recorded IN (0, 1)),
+        UNIQUE (project_id, task_id)
+      );
+    `,
+  },
 ]
 
 const subjects = new Set([

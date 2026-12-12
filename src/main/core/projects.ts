@@ -1,4 +1,6 @@
 import { taskScope } from './task-scope'
+import { recordHandIn } from './task-worker-receipts'
+import type { TaskWorkerRun } from './work-orders'
 import { borrowedSeatGrant } from '../plugins/lending/borrower'
 import { mapThemeImages, validateProjectTheme } from '../../renderer/public/theme-palette.js'
 import { readThemeTemplate } from '../../shared/theme-template-file'
@@ -1898,6 +1900,10 @@ export class Projects extends Service {
     if (repository?.origin === origin) return { path, common: repository.common }
   }
 
+  taskWorkerFolder(task: Task): string | undefined {
+    return task.worktree ?? this.readyFolder(task.projectId)?.path
+  }
+
   async checkRoutingFolder(id: string, signal: AbortSignal): Promise<boolean> {
     const path = this.items.find(project => project.id === id)?.folder
     if (path === undefined) return false
@@ -3013,7 +3019,7 @@ export class Projects extends Service {
    * @param record - the new column, result, error or note.
    * @returns the updated task.
    */
-  record(id: string, record: WorkRecord, by?: Initiator, merge?: { via: MergePath; at?: number }): Task {
+  record(id: string, record: WorkRecord, by?: Initiator, merge?: { via: MergePath; at?: number }, workerRun?: TaskWorkerRun): Task {
     const current = this.task(id)
     if (current === undefined) throw new Error('That task no longer exists.')
     if (!this.owns(current)) throw new Error(`${current.ownerName ?? 'Another computer'} does this task, so only it records the work.`)
@@ -3021,16 +3027,16 @@ export class Projects extends Service {
       || (record.agentId !== undefined && record.agentId !== current.agentId))) {
       throw new Error('Use the board workflow actions to move or assign this task.')
     }
-    return this.writeWork(current, record, by, merge)
+    return this.writeWork(current, record, by, merge, undefined, workerRun)
   }
 
   /** Persist build transitions, binding ownership only as a checked build enters the queue. */
-  recordBuild(id: string, record: WorkRecord & { status: 'Backlog' | 'In progress' | 'Review' }, by?: Initiator): Task {
+  recordBuild(id: string, record: WorkRecord & { status: 'Backlog' | 'In progress' | 'Review' }, by?: Initiator, workerRun?: TaskWorkerRun): Task {
     const task = this.task(id)
     if (!task || !this.owns(task)) throw new Error('This task is unavailable on this computer.')
     if (task.cloudRunIntent !== undefined) throw new Error('This task is reserved for Kernel Cloud.')
     const stage = this.taskStage(task)
-    if (stage.kind === 'legacy') return this.record(id, record, by)
+    if (stage.kind === 'legacy') return this.record(id, record, by, undefined, workerRun)
     if (record.agentId !== undefined || record.agentName !== undefined) throw new Error('Builds use the assigned builder seat.')
     if (record.status === 'Backlog' && (task.status === 'In progress' || task.status === 'Backlog')) {
       return this.writeWork(task, record, by)
@@ -3045,7 +3051,7 @@ export class Projects extends Service {
     }
     if (record.status === 'Review') {
       if (task.status !== 'In progress') throw new Error('This build is no longer in progress.')
-      return this.writeWork(task, record, by)
+      return this.writeWork(task, record, by, undefined, undefined, workerRun)
     }
     return this.writeWork(task, { ...record, agentId: seat.agentId, agentName: seat.agentName }, by, undefined,
       { ownerNode: seat.nodeId, ownerName: this.ctx.nodes.self().name, pin: null, placement: null })
@@ -3106,7 +3112,8 @@ export class Projects extends Service {
     return claimed.ownerNode === self.id
   }
 
-  private writeWork(current: Task, record: WorkRecord, by?: Initiator, merge?: { via: MergePath; at?: number }, assignment?: Record<string, unknown>): Task {
+  private writeWork(current: Task, record: WorkRecord, by?: Initiator, merge?: { via: MergePath; at?: number },
+    assignment?: Record<string, unknown>, workerRun?: TaskWorkerRun): Task {
     const { id } = current
     const scope = projectScope(current.projectId)
     this.checkTaskWrite(current)
@@ -3170,7 +3177,19 @@ export class Projects extends Service {
     }
     if (unmerged) Object.assign(fields, this.closeWithoutMerge())
     else if (current.reviewNotice === CLOSED_WITHOUT_MERGE && status !== undefined && status !== 'Review' && record.reviewNotice === undefined) fields.reviewNotice = null
-    this.ctx.oplog.write(scope, TASK, id, fields)
+    const save = () => this.ctx.oplog.write(scope, TASK, id, fields)
+    const folder = workerRun === undefined ? undefined : this.taskWorkerFolder(current)
+    if (workerRun !== undefined && folder !== undefined && status === 'Review' && current.status === 'In progress'
+      && record.result !== undefined && record.result !== null && by?.kind === 'agent'
+      && workerRun.projectId === current.projectId && workerRun.taskId === id && workerRun.ownerNode === this.ctx.nodes.self().id
+      && workerRun.ownerCounter === (current.ownerCounter ?? 0) && workerRun.runId === current.attempt?.runId
+      && current.agentId === by.agentId) {
+      const summary = record.result
+      this.ctx.db.withFullSync(() => this.ctx.oplog.transaction(() => {
+        save()
+        recordHandIn(this.ctx.db.database, workerRun, by.agentId, folder, summary)
+      }))
+    } else save()
     const updated = this.task(id)!
     if (assignment?.ownerNode === undefined || updated.ownerNode === assignment.ownerNode) {
       this.transition(current, updated, by, merge, unmerged ? 'dismissed' : record.journalDecision)

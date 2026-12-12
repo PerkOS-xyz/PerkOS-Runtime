@@ -90,7 +90,7 @@ export function agentInvitationPrompt(launch: AgentLaunch, client: AgentClient, 
     ...(permission === 'work' ? [
       'After pairing, call work_next with {"wait_seconds":30,"include_handoffs":true} and repeat when no assignment arrives. Take only assignments PerkOS gives this session for the selected project.',
       'If work_next returns kind desk-handoff, acknowledge or decline it with work_handoff_respond using the exact returned IDs. The follow-up stays held for the person to start.',
-      'Follow the assignment instructions, write only inside its assigned folder, and run the applicable checks there. Call work_hand_in with a short summary when finished and pass assignmentId from work_next as assignment_id when present. If you cannot finish, call work_release with a reason. Leave commits, pushes, pull requests, and merges to PerkOS. Call work_next again after handing in or releasing.',
+      'Follow the assignment instructions, write only inside its assigned folder, and run the applicable checks there. Call work_hand_in with a short summary when finished and pass assignmentId from work_next as assignment_id when present. If the response is lost, retry the same ID and summary. If you cannot finish, call work_release with a reason. Leave commits, pushes, pull requests, and merges to PerkOS. Call work_next again after handing in or releasing.',
     ] : ['After pairing, call list_projects to confirm that the connection works.']),
   ].join('\n\n')
 }

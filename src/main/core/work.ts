@@ -9511,7 +9511,7 @@ export class Work extends Service {
         ...(sizeNotice === undefined ? { changeSize: changeSize ?? null } : {}),
         ...(notice === undefined ? (ready.reviewNotice === PERSON_SENT_BACK ? { reviewNotice: null } : {}) : { reviewNotice: notice, reviewRetry: null }),
         proof, folderDeliveries, ...(project.review === 'reviewer' ? { reviewTree: measuredTree ?? null } : {}),
-      }, { kind: 'agent', agentId: agent.id })
+      }, { kind: 'agent', agentId: agent.id }, taskWorkerRun)
       for (const issue of blockedProof) {
         this.ctx.get('log')?.write('info', 'review.blocked_proof', { ...taskJournal(reviewed), data: { ...issue } })
       }
