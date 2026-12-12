@@ -2064,9 +2064,9 @@ it('recovers an exact review request after a lost TLS response and an owner rest
   await laptop.ctx.oplogSync.sync(owner.id)
   expect(studio.remote!.status().devices.find(device => device.computer)?.encrypted).toBe(true)
   const seen = laptop.ctx.projects.task(task.id)!
-  const revision = reviewAgainRevision(seen)
+  const revision = await reviewAgainRevision(seen)
   const initialOwnerReview = studio.ctx.projects.task(task.id)!
-  expect(revision).toEqual(reviewAgainRevision(initialOwnerReview))
+  expect(revision).toEqual(await reviewAgainRevision(initialOwnerReview))
   expect(canReviewAgain(initialOwnerReview)).toBe(true)
   const window = createApi(laptop.ctx, { ...apiHost, local: true })
   const send = () => window.handlers[REVIEW_AGAIN_EXACT]!(task.id, revision)
