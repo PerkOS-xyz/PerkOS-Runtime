@@ -185,7 +185,7 @@ export async function shipTask(folder: string, task: Pick<Task, 'name' | 'prompt
   if (!status.repo) throw new Error('The task\'s working copy is not a git repository any more.')
   if ((beforePublish || (verifyReview && branch !== undefined)) && status.branch !== branch) throw new Error('The task branch changed.')
   verify()
-  if (status.files.length > 0) status = await gitCommit(folder, commitMessage(task), undefined, selectedTree)
+  if (status.files.length > 0) status = await gitCommit(folder, commitMessage(task), undefined, selectedTree, branch ?? status.branch)
   const headResult = await gitFresh(folder, ['rev-parse', 'HEAD'])
   if (headResult.code !== 0) throw new Error('Could not read the approved commit')
   const head = headResult.stdout.trim()
