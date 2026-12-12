@@ -299,7 +299,6 @@ function NetworkTracks({ model, layout, flows, selectedId }: {
             {count > 0 && <>
               <line className="netmap-track-line" {...line} strokeWidth={review ? 1.6 + 4.2 * (count / maxReviews) : 2}
                 markerEnd={review ? undefined : `url(#${arrow})`} />
-              {!review && from.online && to.online && <line className="netmap-beads" {...line} />}
               <g className="netmap-track-chip" transform={`translate(${chip.x} ${chip.y})`} role="img" aria-label={`${label}. ${title}`}>
                 <title>{title}</title>
                 <rect x={-chipWidth / 2} y={-9} width={chipWidth} height={18} rx={9} />

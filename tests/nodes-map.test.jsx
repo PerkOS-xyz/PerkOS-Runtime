@@ -411,7 +411,7 @@ it('draws directional review totals and separated merge tracks from saved facts'
   const [mx, my] = coordinates(mergeTrack)
   expect(Math.abs((mx - x1) * (y2 - y1) - (my - y1) * (x2 - x1)) / Math.hypot(x2 - x1, y2 - y1)).toBeCloseTo(10)
   expect(line(mergeTrack).getAttribute('marker-end')).toMatch(/^url\(#/)
-  expect(mergeTrack.querySelector('.netmap-beads')).not.toBeNull()
+  expect(mergeTrack.querySelector('.netmap-beads')).toBeNull()
   expect(mergeTrack.querySelector('.netmap-pulse title').textContent).toBe('a task')
   const liveOnly = container.querySelector('[data-from="mini"][data-to="other"]')
   expect(liveOnly.querySelector('.netmap-pulse title').textContent).toBe('TASK-3 · reviewing')
@@ -435,7 +435,6 @@ it('draws directional review totals and separated merge tracks from saved facts'
   await draw('here', linked.map(node => node.id === 'studio' ? { ...node, state: 'offline' } : node))
   expect(pair.dataset.dimmed).toBe('false')
   expect(getComputedStyle(line(reviewTrack)).strokeDasharray).toBe('6 6')
-  expect(mergeTrack.querySelector('.netmap-beads')).toBeNull()
 })
 
 it('shows a current command denial in the map panel and clears it when the mark clears', async () => {

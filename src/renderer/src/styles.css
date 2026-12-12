@@ -3362,9 +3362,8 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .nodes .overview-scroll { display: flex; flex-direction: column; gap: 22px; }
 .computer { position: relative; padding: 18px 18px 18px 26px; border-radius: 20px; border: 1px solid var(--line); background: var(--flat-surface, linear-gradient(150deg, var(--bg-raised), var(--transparent) 75%)); animation: rise 420ms cubic-bezier(.2,.8,.2,1) both; }
 .computer::before { content: ''; position: absolute; left: 12px; top: 26px; bottom: 26px; width: 2px; border-radius: 2px; background: var(--flat-clear, repeating-linear-gradient(to bottom, var(--off) 0 6px, var(--transparent) 6px 12px)); opacity: 0.5; }
-.computer[data-state='online']::before { background: var(--flat-fill, repeating-linear-gradient(to bottom, var(--ember) 0 6px, var(--transparent) 6px 12px)); opacity: 0.85; background-size: 2px 24px; animation: relay 1.4s linear infinite; }
+.computer[data-state='online']::before { background: var(--flat-fill, repeating-linear-gradient(to bottom, var(--ember) 0 6px, var(--transparent) 6px 12px)); opacity: 0.85; background-size: 2px 24px; }
 .computer[data-problem='true'] { border-color: var(--danger-35); }
-@keyframes relay { from { background-position: 0 0; } to { background-position: 0 24px; } }
 .computer-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 14px; }
 .computer-head > div { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
 .router-summary, .computer-routing {
@@ -3476,20 +3475,14 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .netmap-lines { position: absolute; inset: 0; overflow: visible; pointer-events: none; }
 .netmap .netmap-link { stroke: var(--line-strong); stroke-width: 1.5; fill: none; }
 .netmap .netmap-link[data-offline='true'] { stroke-dasharray: 6 6; }
-.netmap .netmap-tether { stroke: var(--info); stroke-width: 2; stroke-dasharray: 6 6; fill: none; opacity: 0.85; animation: netmap-relay 1.4s linear infinite; }
-.netmap .netmap-halo { stroke: var(--ember); stroke-width: 1.5; stroke-dasharray: 6 8; fill: none; opacity: 0.6; animation: netmap-halo 14s linear infinite; }
-@keyframes netmap-relay { from { stroke-dashoffset: 24; } to { stroke-dashoffset: 0; } }
-@keyframes netmap-halo { from { stroke-dashoffset: 0; } to { stroke-dashoffset: -280; } }
+.netmap .netmap-tether { stroke: var(--info); stroke-width: 2; stroke-dasharray: 6 6; fill: none; opacity: 0.85; }
+.netmap .netmap-halo { stroke: var(--ember); stroke-width: 1.5; stroke-dasharray: 6 8; fill: none; opacity: 0.6; }
 .netmap .netmap-pair[data-dimmed='true'] { opacity: 0.26; }
 .netmap .netmap-track[data-kind='review'] { --track-color: var(--warn); }
 .netmap .netmap-track[data-kind='merge'] { --track-color: var(--ok); }
 .netmap .netmap-track-line { fill: none; stroke: var(--track-color); transition: stroke-width 220ms ease; }
 .netmap .netmap-pair[data-offline='true'] .netmap-track-line { stroke-dasharray: 6 6; }
 .netmap .netmap-merge-arrow { fill: var(--ok); }
-.netmap .netmap-beads {
-  stroke: var(--ok); stroke-width: 4; stroke-dasharray: 1 23; stroke-linecap: round;
-  animation: netmap-relay 1.4s linear infinite;
-}
 .netmap .netmap-track-chip, .netmap .netmap-pulse { pointer-events: auto; }
 .netmap .netmap-track-chip rect { fill: var(--bg-raised); stroke: var(--track-color); }
 .netmap .netmap-track-chip text { fill: var(--track-color); font: 600 11px var(--font-mono); }
@@ -3503,7 +3496,7 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
   65% { opacity: 0.55; transform: scale(1.65); }
 }
 @media (prefers-reduced-motion: reduce) {
-  .netmap .netmap-beads, .netmap .netmap-pulse { animation: none; }
+  .netmap .netmap-pulse { animation: none; }
   .netmap .netmap-track-line { transition: none; }
 }
 .netmap-computers { position: absolute; inset: 0; margin: 0; padding: 0; border: 0; min-width: 0; pointer-events: none; }
@@ -3594,7 +3587,6 @@ button.wordmark:hover img { filter: drop-shadow(0 0 10px var(--ember-40)); }
 .netmap-flow-bar i { display: block; height: 100%; background: var(--warn); }
 .netmap-flow-bars[data-kind='merge'] .netmap-flow-bar i { background: var(--ok); }
 .netmap-merger-stats { display: grid; gap: 8px; border-color: var(--ember-35); }
-@media (prefers-reduced-motion: reduce) { .netmap .netmap-tether, .netmap .netmap-halo { animation: none; } }
 
 /* A chat with an agent on another computer. */
 .node-chat-where { display: inline-flex; align-items: center; gap: 4px; color: var(--ember-soft); }
@@ -4883,10 +4875,10 @@ button.kn-privacy:hover { border-color: currentColor; }
 :root.decorative-motion-paused :is(
   .agent-face-glow, .agent-face-art, .hero-glow, .hero-team, .board-state-pill i,
   .startup-mark, .home-sparky-face, .home-sparky-glow, .home-sparky-wave i, .tool-dot,
-  .gate-dot, .netmap-tether, .netmap-halo, .netmap-beads, .netmap-pulse,
+  .gate-dot, .netmap-pulse,
   .desk-rail-orb, .sparky-orb-halo, .sparky-orb-marks-layer, .sparky-orb-job-layer, .sparky-orb-ripple, .sparky-pulse
 ),
-:root.decorative-motion-paused :is(.home-graph, .computer, .queue-meta span, .sparky-chip)::before,
+:root.decorative-motion-paused :is(.home-graph, .queue-meta span, .sparky-chip)::before,
 :root.decorative-motion-paused .board-card::after {
   animation-play-state: paused !important;
 }
