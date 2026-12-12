@@ -8,6 +8,7 @@ import type { CrossProjectSnapshot } from './crossProjectViews'
 import { BOARD_POLL_MS, type BoardStore } from './activity-store'
 
 const DECISIONS_MS = 30_000
+const PEER_WORK_MAX_AGE_MS = 2 * BOARD_POLL_MS
 const MAX_READS = 4
 
 interface Inputs {
@@ -45,7 +46,7 @@ interface ProjectRead {
 interface PeerRead {
   signature: string
   work?: WorkState[]
-  at?: number
+  expiresAt?: number
   error?: SourceError
 }
 
@@ -85,7 +86,6 @@ function emptyReads() {
     projects: new Map<string, ProjectRead>(),
     peers: new Map<string, PeerRead>(),
     blockedTeams: new Map<string, NodeTeam | undefined>(),
-    now: Date.now(),
   }
 }
 
@@ -103,15 +103,45 @@ export function useCrossProjectViews(input: Inputs) {
     const { projects, peers, blockedTeams } = emptyReads()
     let links = new Map<string, number>()
     let active = true
+    let visible = false
+    let expiryTimer: ReturnType<typeof setTimeout> | undefined
 
-    function publish() {
-      if (!active) return
+    function clearPeerExpiry() {
+      clearTimeout(expiryTimer)
+      expiryTimer = undefined
+    }
+
+    function updatePeerExpiry() {
+      const now = Date.now()
+      let next = Infinity
+      let expired = false
+      for (const read of peers.values()) {
+        if (read.expiresAt === undefined) continue
+        if (read.expiresAt <= now) {
+          read.expiresAt = undefined
+          read.work = undefined
+          expired = true
+        } else {
+          next = Math.min(next, read.expiresAt)
+        }
+      }
+      clearPeerExpiry()
+      if (visible && Number.isFinite(next)) expiryTimer = setTimeout(publish, next - now)
+      return expired
+    }
+
+    function publishSnapshot() {
       setReads({
         projects: new Map([...projects].map(([id, read]) => [id, { ...read }])),
         peers: new Map([...peers].map(([id, read]) => [id, { ...read }])),
         blockedTeams: new Map(blockedTeams),
-        now: Date.now(),
       })
+    }
+
+    function publish() {
+      if (!active) return
+      updatePeerExpiry()
+      publishSnapshot()
     }
 
     function loadDecisions(id: string, read: ProjectRead, source: Source) {
@@ -198,7 +228,7 @@ export function useCrossProjectViews(input: Inputs) {
           const work = await window.perkos.nodes.call<WorkState[]>(id, 'tasks.work')
           if (!valid()) return
           read.work = work
-          read.at = Date.now()
+          read.expiresAt = Date.now() + PEER_WORK_MAX_AGE_MS
           read.error = undefined
         } catch (error) {
           if (!valid()) return
@@ -309,19 +339,20 @@ export function useCrossProjectViews(input: Inputs) {
     }
     let refreshOnShow = false
     const stopPolling = watchVisiblePolling(() => {
+      visible = true
+      if (updatePeerExpiry()) publishSnapshot()
       if (refreshOnShow) {
         refreshDecisions()
         refreshPeers()
-        setReads(current => ({ ...current, now: Date.now() }))
       }
       refreshOnShow = true
       const decisionTimer = setInterval(refreshDecisions, DECISIONS_MS)
       const workTimer = setInterval(refreshPeers, BOARD_POLL_MS)
-      const clock = setInterval(() => setReads(current => ({ ...current, now: Date.now() })), 1_000)
       return () => {
+        visible = false
+        clearPeerExpiry()
         clearInterval(decisionTimer)
         clearInterval(workTimer)
-        clearInterval(clock)
       }
     }, () => { refreshOnShow = true })
     return () => {
@@ -370,11 +401,10 @@ export function useCrossProjectViews(input: Inputs) {
           id: node.id, name: node.name, offline,
           agents: node.permissionEnded !== undefined ||
             (reads.blockedTeams.has(node.id) && reads.blockedTeams.get(node.id) === team) ? undefined : team?.bots,
-          work: !offline && peer?.signature === peerKey(node) && peer.at !== undefined && reads.now - peer.at < 2 * BOARD_POLL_MS
-            ? peer.work : undefined,
+          work: !offline && peer?.signature === peerKey(node) ? peer.work : undefined,
         }
       }),
     ] : [],
   }
-  return { snapshot, refresh, errors, now: reads.now }
+  return { snapshot, refresh, errors }
 }

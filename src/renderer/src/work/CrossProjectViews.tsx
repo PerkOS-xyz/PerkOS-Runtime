@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { ReactNode } from 'react'
 import { ClipboardList, Users } from 'lucide-react'
+import { watchVisiblePolling } from '../visible-polling'
 import { took } from '../../../shared/board-stats'
 import type { WorkState } from '../../../shared/contract'
 
@@ -234,9 +235,11 @@ export function MyAgentsWorkView(props: ViewProps & { agents: readonly MyAgentRo
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     if (!ticking) return
-    setNow(Date.now())
-    const timer = window.setInterval(() => setNow(Date.now()), 1000)
-    return () => window.clearInterval(timer)
+    return watchVisiblePolling(() => {
+      setNow(Date.now())
+      const timer = window.setInterval(() => setNow(Date.now()), 1000)
+      return () => window.clearInterval(timer)
+    })
   }, [ticking])
 
   return <ViewFrame {...props} hasRows={agents.length > 0}>
