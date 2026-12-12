@@ -43,7 +43,7 @@ class SessionRuntime implements BotRuntime {
     }
   }
 
-  async *chat({ bot, model, workspace, messages, signal }: RuntimeChatRequest): AsyncIterable<RuntimeChunk> {
+  async *chat({ bot, model, workspace, messages, signal, taskWorkerRun }: RuntimeChatRequest): AsyncIterable<RuntimeChunk> {
     if (!workspace?.folder) {
       yield { type: 'text', delta: 'Outside sessions only work on board tasks.' }
       return
@@ -56,7 +56,8 @@ class SessionRuntime implements BotRuntime {
       throw new Error(`The outside session ${device.name} is not connected. Open it and connect it to PerkOS Runtime, then start the task again.`)
     }
     const prompt = messages.map(message => message.content).join('\n\n')
-    const delta = await this.orders.offer({ agentId: bot.id, folder: workspace.folder, prompt }, { signal })
+    const assignment = taskWorkerRun === undefined ? undefined : { ...taskWorkerRun, deviceId: device.id }
+    const delta = await this.orders.offer({ agentId: bot.id, folder: workspace.folder, prompt }, { signal, assignment })
     yield { type: 'text', delta }
   }
 }

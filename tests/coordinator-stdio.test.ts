@@ -103,7 +103,8 @@ beforeEach(async () => {
       const message = JSON.parse(String(raw))
       calls.push(message)
       if (message.method.startsWith('work.')) {
-        const result = message.method === 'work.next' ? pendingOrder : undefined
+        const result = message.method === 'work.next' ? pendingOrder
+          : message.method === 'work.handInExact' && workError === undefined ? { status: 'submitted', assignmentId: message.args[0] } : undefined
         socket.send(JSON.stringify({ id: message.id, result, error: workError }))
         return
       }
@@ -318,6 +319,19 @@ it('forwards the summary and release reason to the app', async () => {
   expect(calls.map(({ method, args }) => ({ method, args }))).toEqual([
     { method: 'work.handIn', args: ['Updated the menu.'] },
     { method: 'work.release', args: ['The required file is missing.'] },
+  ])
+})
+
+it('submits an exact task assignment without falling back when Runtime lacks the exact call', async () => {
+  await client.pair('123456')
+  const assignmentId = 'f91bf9b9-b34d-4345-9bee-bc482f3712b3'
+  const input = { summary: 'Updated the menu.', assignment_id: assignmentId }
+  expect(await callTool(client, 'work_hand_in', input)).toEqual({ status: 'submitted', assignmentId })
+  workError = 'Unknown call work.handInExact.'
+  await expect(callTool(client, 'work_hand_in', input)).rejects.toThrow(workError)
+  expect(calls.map(({ method, args }) => ({ method, args }))).toEqual([
+    { method: 'work.handInExact', args: [assignmentId, input.summary] },
+    { method: 'work.handInExact', args: [assignmentId, input.summary] },
   ])
 })
 

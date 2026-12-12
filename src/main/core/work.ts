@@ -68,6 +68,7 @@ import { DEFAULT_CLEANUP_GRACE_HOURS, MAX_BUILDER_LIMIT, type RouteClass } from 
 import type { AccessMode, ApprovalView, BlockedProof, Bot, CommandOutcome, BuilderLimit, BuilderStatus, NodeWorkLoad, FeedbackBy, GitPullRequest, ManualBaseMoveApproval, MergeSubmission, OwnerMergeSubmission, PlannedTask, Project, ProofCaptureRun, RepairedMergeChecks, ReviewDecision, ReviewRecord, RuntimeIdentity, Task, TaskCompletion, TaskNote, TaskPlanning, TaskPriority, TaskProof, TaskRepair, TaskReview, ToolView, WorkState } from '../../shared/contract'
 import { buildAgentExclusion, buildNodeExclusion, canMoveBeforeBuild, EXPIRED_TASK_LEASE_RULE, isQueuedForRouting, neverStarted, nextOwnerCounter, queuedWorkRecorded, TASK_LEASE_RENEW_MS } from '../../shared/routing'
 import { localRuntimeAccess, projectBuilders, resolveRuntimeIdentity } from './runtime'
+import type { TaskWorkerRun } from './work-orders'
 import { field } from './json'
 import { accessCheckForProject, agentAccessBlock } from '../../shared/agent-access'
 import { buildWorkspace, runAgentAccess } from './agent-access'
@@ -295,6 +296,7 @@ function readBuildChecks(folder: string, projectRoot: string | undefined, base: 
   })
 }
 type RunWorkspace = ReturnType<typeof buildWorkspace> & {
+  taskWorkerRun?: TaskWorkerRun
   knowledgeProject?: string
   knowledgeSources?: {
     runId: string
@@ -9073,7 +9075,11 @@ export class Work extends Service {
       // Read the project's check commands so the agent can run them in Ask first without prompts.
       // Silent: unreadable checks only mean no command is allowed ahead; the checks after the run say their own errors.
       const checks = await readBuildChecks(folder, checkout.path, mainCommit, run.controller.signal).catch(() => [])
-      const workspace: RunWorkspace = { ...buildWorkspace(project, folder, taskId, checks),
+      const taskWorkerRun = !('error' in picked) && picked.runtime.id === 'session' ? {
+        projectId: project.id, taskId, runId: attempt.runId,
+        ownerNode: this.ctx.nodes.self().id, ownerCounter: task.ownerCounter ?? 0,
+      } : undefined
+      const workspace: RunWorkspace = { ...buildWorkspace(project, folder, taskId, checks), taskWorkerRun,
         ...(projectOnlyKnowledge ? { knowledgeProject: project.id } : {}) }
       try {
         const current = this.ctx.projects.project(project.id)
@@ -10076,7 +10082,10 @@ export class Work extends Service {
     }
     const working = workspace !== undefined && picked.runtime.worksInFolders === true ? { folder: workspace.folder, access: workspace.access, ...(workspace.allow === undefined ? {} : { allow: workspace.allow }) } : undefined
     const runtimeBot = guidance || effort !== agent.effort ? { ...agent, effort, ...(guidance ? { instructions: fitted[0]! } : {}) } : agent
-    const chunks = picked.runtime.chat({ bot: runtimeBot, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, seatTools, ...(working === undefined ? {} : { workspace: working }) })
+    const chunks = picked.runtime.chat({ bot: runtimeBot, model: picked.model, cliVersion: identity.cliVersion, messages: [{ role: 'user', content: prompt, at: Date.now() }], signal, seatTools,
+      ...(working === undefined ? {} : { workspace: working }),
+      ...(picked.runtime.id === 'session' && workspace?.taskWorkerRun ? { taskWorkerRun: workspace.taskWorkerRun } : {}),
+    })
     for await (const chunk of chunks) {
       if (this.gone()) throw new Error('Stopped.')
       signal.throwIfAborted()

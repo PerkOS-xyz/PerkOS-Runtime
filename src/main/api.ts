@@ -59,7 +59,7 @@ import { supportClient } from '../shared/support-client'
 import { accountSupportCalls, SUPPORT_TRIAGE_ACCEPTANCE, SUPPORT_TRIAGE_DESK_ID } from '../shared/support'
 import { updateOutputTail } from './core/auto-update'
 import { LINK_ACTIONS, MAX_BUILDER_LIMIT } from '../shared/contract'
-import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus } from '../shared/contract'
+import type { Bot, BotDraft, DeviceScope, NodeUnlinkCleanup, Project, Task, TaskDiff, TaskDraft, TaskPriority, TaskStatus, WorkState } from '../shared/contract'
 import { gitBranch, gitCommit, gitDiff, gitHubPullRequestState, gitOpenPullRequest, gitPull, gitPullRequest, gitPush, gitStatus, gitTaskVersions } from './core/git'
 import { artifactProof, CAPTURE_UNAVAILABLE, CHECK_RECEIPT_UNAVAILABLE, readVerifiedCapture, reviewCheckStates, savedReviewCheck, verifiedCaptureData, verifiedReviewArtifact } from './core/review-criterion-evidence'
 import { LINK_REVIEW_CRITERION_EVIDENCE, readReviewArtifact, readReviewCaptureRef, readReviewCheckReceipt, readReviewCheckRef, reviewCheckLink, REVIEW_CHECKS, reviewChecksRevision, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, REVIEW_EVIDENCE_HISTORY, REVIEW_EVIDENCE_LIMIT, type ReviewCaptureRef, type ReviewCheckRef } from '../shared/review-criterion-evidence'
@@ -91,7 +91,7 @@ import { windowErrors } from './core/window-errors'
 import { isFolderWait, TASK_PRIORITIES, TASK_STATUSES } from './core/projects'
 import type { RemoteAccess } from './remote'
 import type {} from './plugins/node-load'
-import type { WorkOrders } from './core/work-orders'
+import type { WorkOrder, WorkOrders } from './core/work-orders'
 import type { ApprovalInitiator } from './core/work'
 import type {} from './plugins/runtime-session'
 import { journalHandover } from './plugins/router/hand'
@@ -473,7 +473,7 @@ function projectSettings(project: Project) {
 }
 
 export const WORK_CALLS: ReadonlySet<string> = new Set([
-  'work.next', 'work.handIn', 'work.release', 'work.handoffNext', 'work.handoffRespond', 'sparky.chat', 'sparky.confirm',
+  'work.next', 'work.handIn', 'work.handInExact', 'work.release', 'work.handoffNext', 'work.handoffRespond', 'sparky.chat', 'sparky.confirm',
 ])
 export const WORK_PERMISSION = 'Turn on May work on tasks for this device under Devices in Settings.'
 const workClaims = new WeakMap<WorkOrders, Map<string, string>>()
@@ -522,11 +522,29 @@ function sessionWork(ctx: Context, host: ApiHost, sessionActive: () => boolean):
     const claims = (orders && workClaims.get(orders)) ?? new Map<string, string>()
     if (orders !== undefined) workClaims.set(orders, claims)
     const taken = bots.find(bot => claims.get(bot.id) === deviceId && orders?.open(bot.id)?.takenAt !== undefined)
-    return { deviceId, orders, bots, claims, taken }
+    return { deviceId, orders, bots, claims, taken, runs }
   }
-  const settle = (value: unknown, label: string, finish: (orders: WorkOrders, id: string, message: string) => boolean) => {
-    const { orders, taken, claims } = available()
+  const exactAssignment = (deviceId: string, order: WorkOrder, runs: WorkState[] | undefined): string | undefined => {
+    const assignment = order.assignment
+    if (!sessionActive() || host.mcp !== true || assignment === undefined || assignment.deviceId !== deviceId
+      || host.workProjectId !== assignment.projectId || assignment.ownerNode !== ctx.nodes.self().id) return
+    const project = ctx.projects.project(assignment.projectId)
+    const task = ctx.projects.task(assignment.taskId, assignment.projectId)
+    if (!project || task?.status !== 'In progress' || !ctx.projects.owns(task) || (task.ownerCounter ?? 0) !== assignment.ownerCounter
+      || task.agentId !== order.agentId || task.attempt?.agentId !== order.agentId || task.attempt.runId !== assignment.runId
+      || (task.worktree ?? project.folder) !== order.folder) return
+    if (runs?.some(run => run.taskId === task.id && run.projectId === project.id && run.agentId === order.agentId
+      && run.runId === assignment.runId && run.state === 'working' && run.phase === undefined)) return assignment.id
+  }
+  const settle = (value: unknown, label: string, finish: (orders: WorkOrders, id: string, message: string) => boolean, assignmentId?: string) => {
+    const { deviceId, orders, taken, claims, runs } = available()
     if (orders === undefined || taken === undefined) throw new Error('Take a work order first.')
+    if (assignmentId !== undefined) {
+      const order = orders.open(taken.id)
+      if (order === undefined || exactAssignment(deviceId, order, runs) !== assignmentId) {
+        throw new Error('This assignment does not match the task you took.')
+      }
+    }
     const message = text(value, label)
     if (!message.trim()) throw new Error(`Enter a ${label}.`)
     if (!finish(orders, taken.id, message)) throw new Error('Take a work order first.')
@@ -552,7 +570,7 @@ function sessionWork(ctx: Context, host: ApiHost, sessionActive: () => boolean):
         text(followUpTaskId, 'follow-up task'), decision)
     },
     'work.next': () => {
-      const { deviceId, orders, bots, claims, taken } = available()
+      const { deviceId, orders, bots, claims, taken, runs } = available()
       const bot = taken ?? bots.find(each => {
         const order = orders?.open(each.id)
         return order !== undefined && order.takenAt === undefined
@@ -560,9 +578,18 @@ function sessionWork(ctx: Context, host: ApiHost, sessionActive: () => boolean):
       const order = bot === undefined ? undefined : orders?.take(bot.id)
       if (bot === undefined || order === undefined) return null
       claims.set(bot.id, deviceId)
-      return { agent: { id: bot.id, name: bot.name }, folder: order.folder, instructions: order.prompt }
+      const assignmentId = exactAssignment(deviceId, order, runs)
+      return { agent: { id: bot.id, name: bot.name }, folder: order.folder, instructions: order.prompt,
+        ...(assignmentId === undefined ? {} : { assignmentId }) }
     },
     'work.handIn': summary => settle(summary, 'summary', (orders, id, message) => orders.handIn(id, message)),
+    'work.handInExact': (assignment, summary) => {
+      if (!sessionActive()) throw new Error(WORK_PERMISSION)
+      if (host.mcp !== true || host.workProjectId === undefined) throw new Error('Use the Task worker invitation for this Desk project.')
+      const assignmentId = text(assignment, 'assignment')
+      settle(summary, 'summary', (orders, id, message) => orders.handIn(id, message), assignmentId)
+      return { status: 'submitted', assignmentId }
+    },
     'work.release': reason => settle(reason, 'reason', (orders, id, message) => orders.release(id, message)),
   }
 }

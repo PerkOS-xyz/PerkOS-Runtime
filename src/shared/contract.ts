@@ -2844,7 +2844,7 @@ export interface PerkosApi {
     act(projectId: string, messageId: string): Promise<void>
   }
   work: {
-    next(): Promise<{ agent: Pick<Bot, 'id' | 'name'>; folder: string; instructions: string } | null>
+    next(): Promise<{ agent: Pick<Bot, 'id' | 'name'>; folder: string; instructions: string; assignmentId?: string } | null>
     handIn(summary: string): Promise<void>
     release(reason: string): Promise<void>
   }

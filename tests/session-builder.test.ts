@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Context } from '@deepseek-ai/cordis'
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import { createApi } from '../src/main/api'
 import { Bots } from '../src/main/core/bots'
 import { Chats } from '../src/main/core/chats'
@@ -45,16 +45,21 @@ it('takes an outside session task through Review and revision, and refuses hand-
     ctx.projects.setAccess(project.id, 'full')
     const other = ctx.projects.create({ orgId: ctx.orgs.active(), name: 'Other board' })
     const host = {
-      local: false, scope: 'coordinate' as const, deviceId: device.id, buildTasks: device.buildTasks,
+      local: false, scope: 'coordinate' as const, deviceId: device.id, mcp: true, buildTasks: device.buildTasks,
       pickFolder: async () => undefined, openExternal: async () => undefined,
     }
     const api = createApi(ctx, { ...host, workProjectId: project.id })
     const wrongProject = createApi(ctx, { ...host, workProjectId: other.id })
+    const wrongDevice = createApi(ctx, { ...host, workProjectId: project.id, deviceId: 'other-device' })
+    const revoked = createApi(ctx, { ...host, workProjectId: project.id, buildTasks: false })
+    const disconnected = createApi(ctx, { ...host, workProjectId: project.id })
+    disconnected.dispose()
     try {
       const agent = ctx.bots.create({ name: 'Builder', role: 'builder', runtime: 'session', model: device.id, instructions: '' })
 
       const next = api.handlers['work.next']!
       const handIn = api.handlers['work.handIn']!
+      const handInExact = api.handlers['work.handInExact']!
       const prompt = 'Write a lunch menu in menu.txt.'
       const task = ctx.projects.createTask({ projectId: project.id, agentId: agent.id, name: 'Write the menu', prompt })
       const takeOrder = async (taskId: string, instructions: string) => {
@@ -74,7 +79,10 @@ it('takes an outside session task through Review and revision, and refuses hand-
           agent: { id: agent.id, name: agent.name },
           instructions: expect.stringContaining(instructions),
         })
-        return order.folder
+        expect.assert('assignmentId' in order && typeof order.assignmentId === 'string', 'The Task worker should receive an opaque assignment ID.')
+        expect(order.assignmentId).toMatch(/^[0-9a-f-]{36}$/)
+        expect(next()).toEqual(order)
+        return { folder: order.folder, assignmentId: order.assignmentId }
       }
       const expectReview = async (folder: string, result: string, menu: string) => {
         await expect.poll(() => ({
@@ -85,28 +93,45 @@ it('takes an outside session task through Review and revision, and refuses hand-
       }
 
       ctx.work.start(task.id, { kind: 'person' })
-      const folder = await takeOrder(task.id, prompt)
-      writeFileSync(join(folder, 'menu.txt'), 'Soup\n')
-      handIn('Wrote the lunch menu.')
-      await expectReview(folder, 'Wrote the lunch menu.', 'Soup')
+      const first = await takeOrder(task.id, prompt)
+      writeFileSync(join(first.folder, 'menu.txt'), 'Soup\n')
+      expect(handIn('Wrote the lunch menu.')).toBeUndefined()
+      await expectReview(first.folder, 'Wrote the lunch menu.', 'Soup')
 
       const note = 'Add the price for the soup.'
       ctx.work.sendBack(task.id, note, 'person')
       const revision = await takeOrder(task.id, note)
-      expect(revision).toBe(folder)
-      expect(readFileSync(join(revision, 'menu.txt'), 'utf8')).toBe('Soup\n')
-      writeFileSync(join(revision, 'menu.txt'), 'Soup $5\n')
-      handIn('Added the soup price.')
-      await expectReview(revision, 'Added the soup price.', 'Soup $5')
+      expect(revision.folder).toBe(first.folder)
+      expect(revision.assignmentId).not.toBe(first.assignmentId)
+      expect(readFileSync(join(revision.folder, 'menu.txt'), 'utf8')).toBe('Soup\n')
+      expect(() => handInExact(first.assignmentId, 'A delayed summary.')).toThrow('does not match')
+      for (const another of [wrongProject, wrongDevice, revoked, disconnected]) {
+        expect(() => another.handlers['work.handInExact']!(revision.assignmentId, 'Wrong authority.')).toThrow()
+      }
+      const ownership = vi.spyOn(ctx.projects, 'owns').mockReturnValue(false)
+      try {
+        expect(() => handInExact(revision.assignmentId, 'The owner changed.')).toThrow('does not match')
+      } finally { ownership.mockRestore() }
+      const olderRun = ctx.work.states().map(run => run.taskId === task.id ? { ...run, runId: 'superseded-run' } : run)
+      const liveRuns = vi.spyOn(ctx.work, 'states').mockReturnValue(olderRun)
+      try {
+        expect(() => handInExact(revision.assignmentId, 'The run changed.')).toThrow('does not match')
+      } finally { liveRuns.mockRestore() }
+      expect(ctx.projects.task(task.id)?.status).toBe('In progress')
+      expect(ctx.workOrders.open(agent.id)?.assignment?.id).toBe(revision.assignmentId)
+      writeFileSync(join(revision.folder, 'menu.txt'), 'Soup $5\n')
+      expect(handInExact(revision.assignmentId, 'Added the soup price.')).toEqual({ status: 'submitted', assignmentId: revision.assignmentId })
+      expect(() => handInExact(revision.assignmentId, 'Added the soup price.')).toThrow('Take a work order first.')
+      await expectReview(revision.folder, 'Added the soup price.', 'Soup $5')
 
       const stopped = ctx.projects.createTask({
         projectId: project.id, agentId: agent.id, name: 'Write the drinks menu', prompt: 'List the drinks.',
       })
       ctx.work.start(stopped.id, { kind: 'person' })
-      const stoppedFolder = await takeOrder(stopped.id, 'List the drinks.')
-      writeFileSync(join(stoppedFolder, 'drinks.txt'), 'Tea\n')
+      const stoppedOrder = await takeOrder(stopped.id, 'List the drinks.')
+      writeFileSync(join(stoppedOrder.folder, 'drinks.txt'), 'Tea\n')
       ctx.work.stop(stopped.id, { kind: 'person' })
-      expect(() => handIn('Finished the drinks menu.')).toThrow('Take a work order first.')
+      expect(() => handInExact(stoppedOrder.assignmentId, 'Finished the drinks menu.')).toThrow('Take a work order first.')
       await expect.poll(() => ({
         status: ctx.projects.task(stopped.id)?.status,
         working: ctx.work.states().some(state => state.taskId === stopped.id),
@@ -114,6 +139,8 @@ it('takes an outside session task through Review and revision, and refuses hand-
     } finally {
       api.dispose()
       wrongProject.dispose()
+      wrongDevice.dispose()
+      revoked.dispose()
     }
   } finally {
     await ctx.fiber.dispose()
