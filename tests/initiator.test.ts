@@ -35,7 +35,7 @@ import { Runtimes } from '../src/main/core/runtimes'
 import { reviewSource, Work } from '../src/main/core/work'
 import { CODEX } from '../src/main/plugins/runtime-subscriptions/vendors'
 import { askingOf, initiatorText } from '../src/shared/initiator'
-import type { LinkPermission, Task, TaskDiff } from '../src/shared/contract'
+import { LINK_ACTIONS, type LinkPermission, type Task, type TaskDiff } from '../src/shared/contract'
 import { projectWithCheckout, sharedData, testCheckout } from './shared-data'
 import { freePort } from './free-port'
 
@@ -1283,7 +1283,7 @@ it('recovers a linked Stop after reopening and never stops the replacement from 
     projects: [project.id], agents: [builder.id], may: ['see state', 'assign tasks'], givenBy: owner.id, givenAt: 0, completed: 0,
   }
   let loseReply = false
-  let legacy = false
+  let legacyRefusal: string | undefined
   const sent: string[] = []
   const start = async () => {
     hold = new Promise(resolve => { release = resolve })
@@ -1303,7 +1303,7 @@ it('recovers a linked Stop after reopening and never stops the replacement from 
     const forward = vi.spyOn(ctx.nodes, 'call').mockImplementation(async (nodeId, method, args, asking) => {
       expect(nodeId).toBe(owner.id)
       sent.push(method)
-      if (legacy) throw new Error(`Unknown call ${method}.`)
+      if (legacyRefusal !== undefined) throw new Error(legacyRefusal)
       self.mockReturnValue(owner)
       try {
         const reply = await call({ ...studio, asking }, method, ...args)
@@ -1319,10 +1319,12 @@ it('recovers a linked Stop after reopening and never stops the replacement from 
   }
   let unlink = link()
   try {
-    legacy = true
-    await expect(exact()).rejects.toThrow('Update Runtime on the computer')
-    expect(sent).toEqual([STOP_EXACT_BUILD])
-    legacy = false
+    for (const refusal of [`Unknown call ${STOP_EXACT_BUILD}.`, `This computer is not allowed to ${LINK_ACTIONS[5]} here.`]) {
+      legacyRefusal = refusal
+      await expect(exact()).rejects.toThrow('Update Runtime on the computer')
+    }
+    expect(sent).toEqual([STOP_EXACT_BUILD, STOP_EXACT_BUILD])
+    legacyRefusal = undefined
 
     ctx.db.database.exec(`
       CREATE TEMP TRIGGER block_stop_receipt BEFORE INSERT ON local_build_stops

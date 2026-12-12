@@ -2373,7 +2373,9 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
         }
         return ctx.work.stopExactBuild(currentId, revision, caller, by)
       }).catch((error: unknown) => {
-        if (error instanceof Error && error.message === `Unknown call ${STOP_EXACT_BUILD}.`) {
+        // Older links classify an unknown method as a settings call before finding no handler.
+        if (error instanceof Error && (error.message === `Unknown call ${STOP_EXACT_BUILD}.`
+          || error.message === `This computer is not allowed to ${LINK_ACTIONS[5]} here.`)) {
           throw new Error('Update Runtime on the computer running this build, then refresh the task before stopping it.')
         }
         throw error
