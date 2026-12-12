@@ -4,6 +4,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { LinkPermission } from '../../../shared/contract'
 import { DESK_HANDOFF_LIMITS, LINKED_DESK_HANDOFF_OFFER } from '../../../shared/desk-handoff'
 import type { DeskHandoffView, LinkedDeskHandoffClaim, LinkedDeskOffer, LinkedDeskOfferDecision, LinkedDeskOfferDecisionReceipt, LinkedDeskOfferDraft, LinkedDeskOfferReceipt, LinkedDeskOfferResult } from '../../../shared/desk-handoff'
+import { readReviewCheckRef } from '../../../shared/review-criterion-evidence'
 import { hasUnseen } from '../../../shared/unseen'
 import { field } from '../../core/json'
 import { readJson, writeJson } from '../../core/store'
@@ -37,8 +38,11 @@ export function readLinkedOfferDraft(input: unknown): LinkedDeskOfferDraft {
   if (tokenBudget !== undefined && (typeof tokenBudget !== 'number' || !Number.isSafeInteger(tokenBudget)
     || tokenBudget < 1 || tokenBudget > DESK_HANDOFF_LIMITS.tokenBudget)) throw new Error('Enter a valid handoff token budget.')
   const outputFile = readHandoffOutputFile(field(input, 'outputFile'))
+  const check = field(input, 'reviewCheck')
+  const reviewCheck = readReviewCheckRef(check)
+  if (check !== undefined && reviewCheck === undefined) throw new Error('Choose a saved check from this task’s Review evidence.')
   return { brief: read('brief'), acceptance: read('acceptance'), ...(typeof tokenBudget === 'number' ? { tokenBudget } : {}),
-    ...(outputFile === undefined ? {} : { outputFile }) }
+    ...(outputFile === undefined ? {} : { outputFile }), ...(reviewCheck === undefined ? {} : { reviewCheck }) }
 }
 
 export function linkedOfferId(projectId: string, owner: string, receiver: string, claim: LinkedDeskHandoffClaim): string {
@@ -86,6 +90,13 @@ function currentBody(ctx: Context, projectId: string, taskId: string, record: He
   catch { return undefined }
 }
 
+export function pendingLinkedOfferCheck(ctx: Context, projectId: string, taskId: string, id: string) {
+  if (!/^[a-f0-9]{64}$/.test(id) || ctx.get('projects')?.task(taskId, projectId)?.projectId !== projectId) return undefined
+  const record = readLinkedOffers(ctx, projectId, taskId).find(offer => offer.id === id)
+  const body = record && currentBody(ctx, projectId, taskId, record)
+  if (body?.reviewCheck !== undefined) return { computer: body.nodeId, ref: body.reviewCheck }
+}
+
 export function linkedOffersView(ctx: Context, projectId: string, taskId: string): Pick<DeskHandoffView, 'linkedOffers' | 'linkedDecisions'> {
   const file = offerFile(ctx, projectId, taskId)
   const held = readLinkedOffers(ctx, projectId, taskId)
@@ -97,8 +108,9 @@ export function linkedOffersView(ctx: Context, projectId: string, taskId: string
     if (!body) return record
     const allowed = currentBody(ctx, projectId, taskId, record)
     if (!allowed) return { ...record, body: undefined, preparation: undefined }
-    const { nodeId: _node, claim, ...draft } = allowed
-    pending.push({ id, receivedAt, expiresAt, ...draft, seatId: claim.seatId })
+    const { nodeId, claim, reviewCheck, ...draft } = allowed
+    pending.push({ id, receivedAt, expiresAt, ...draft, seatId: claim.seatId,
+      ...(reviewCheck === undefined ? {} : { reviewCheckComputer: nodeId }) })
     return record
   })
   if (remaining.some((record, index) => record !== held[index])) writeJson(file, remaining)

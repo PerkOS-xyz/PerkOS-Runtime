@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { Task } from '../../../shared/contract'
 import { reviewCheckLink, type ReviewCheckRef } from '../../../shared/review-criterion-evidence'
-import { SavedCheck } from './ReviewCriterionEvidence'
+import { CheckReceipt, SavedCheck } from './ReviewCriterionEvidence'
 import { DESK_HANDOFF_LIMITS, type DeskHandoffDecision, type DeskHandoffState, type DeskHandoffView, type LinkedDeskHandoffDestination, type LinkedDeskHandoffPreview, type LinkedDeskOfferDecisionReceipt, type LinkedDeskOfferResult } from '../../../shared/desk-handoff'
 
 const LABELS: Record<DeskHandoffState, string> = {
@@ -13,6 +13,11 @@ const DECISIONS: ReadonlyArray<readonly [DeskHandoffDecision, string]> = [
 ]
 
 const destinationKey = ({ id, nodeId, agentId }: LinkedDeskHandoffDestination) => JSON.stringify([id, nodeId, agentId])
+
+function LinkedOfferCheck({ projectId, taskId, offerId, computer }: { projectId: string; taskId: string; offerId: string; computer: string }) {
+  const load = useCallback(() => window.perkos.tasks.linkedDeskOfferCheck(projectId, taskId, offerId), [projectId, taskId, offerId])
+  return <CheckReceipt origin={computer} load={load} />
+}
 
 export function TaskHandoffs({ task }: { task: Task }) {
   const { id, projectId, status, ownerNode, ownerCounter, attempt } = task
@@ -34,10 +39,11 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const [budget, setBudget] = useState('')
   const [outputFile, setOutputFile] = useState('')
   const [reviewCheckKey, setReviewCheckKey] = useState('')
+  const [linkedCheckKey, setLinkedCheckKey] = useState('')
   const reviewChecks = useMemo(() => (task.reviewCriterionEvidence ?? []).flatMap(entry => entry.links.flatMap(link => {
     if (link.artifact.kind !== 'check') return []
     const ref = { runId: entry.runId, revision: entry.revision, line: link.line, criterionHash: link.criterionHash, receipt: link.artifact.receipt }
-    return [{ key: JSON.stringify(ref), ref, title: `Attempt ${entry.attempt} · ${link.criterion} · ${link.label}` }]
+    return [{ key: JSON.stringify(ref), ref, computer: link.checkComputer, title: `Attempt ${entry.attempt} · ${link.criterion} · ${link.label}` }]
   })), [task.reviewCriterionEvidence])
   const runId = attempt?.runId
 
@@ -92,6 +98,9 @@ export function TaskHandoffs({ task }: { task: Task }) {
   const budgetValid = tokenBudget === undefined || Number.isSafeInteger(tokenBudget) && tokenBudget > 0 && tokenBudget <= DESK_HANDOFF_LIMITS.tokenBudget
   const reviewCheck = reviewChecks.find(item => item.key === reviewCheckKey)?.ref
   const checkUnavailable = reviewCheckKey !== '' && reviewCheck === undefined
+  const linkableChecks = reviewChecks.filter(item => ownerNode !== undefined && item.computer === ownerNode)
+  const linkedCheck = linkableChecks.find(item => item.key === linkedCheckKey)?.ref
+  const linkedCheckUnavailable = linkedCheckKey !== '' && linkedCheck === undefined
   const save = (action: () => Promise<unknown>, after?: () => void, followUpRequest?: string) => {
     if (saving.current) return
     saving.current = true
@@ -146,6 +155,8 @@ export function TaskHandoffs({ task }: { task: Task }) {
       <p>Accept when {record.acceptance}</p>
       {record.outputFile !== undefined && <p>Expected file <code>{record.outputFile}</code></p>}
       {record.tokenBudget !== undefined && <p>Proposed token budget {record.tokenBudget.toLocaleString()}</p>}
+      {record.reviewCheckComputer !== undefined && <LinkedOfferCheck projectId={projectId} taskId={id}
+        offerId={record.id} computer={record.reviewCheckComputer} />}
       <p>Expires {new Date(record.expiresAt).toLocaleString()}</p>
       <p className="field-hint">Preparing leaves a held task in Backlog. This computer needs an authorized project folder to prepare and start it.</p>
       <div className="dialog-actions">
@@ -229,14 +240,24 @@ export function TaskHandoffs({ task }: { task: Task }) {
             : linkedResult.status === 'pending' ? 'Waiting for the recipient’s decision.' : 'No proposal is available for this attempt and seat.'}</p>}
           {sentKey === verified.key && sentKey !== undefined ? <p role="status">Held proposal received.</p> : <>
             {offerFields}
+            {(linkableChecks.length > 0 || linkedCheckKey !== '') && <label className="field">Saved Review check
+              <select value={linkedCheckKey} disabled={busy} onChange={event => setLinkedCheckKey(event.currentTarget.value)}>
+                <option value="">No Review evidence</option>
+                {linkedCheckUnavailable && <option value={linkedCheckKey}>Saved check unavailable</option>}
+                {linkableChecks.map(item => <option key={item.key} value={item.key}>{item.title}</option>)}
+              </select>
+            </label>}
+            {linkedCheck !== undefined && verified.supportsReviewCheck !== true &&
+              <p className="field-hint">Update Runtime on the linked computer to include a saved Review check.</p>}
             {expectedFile !== '' && verified.supportsOutputFile !== true &&
               <p className="field-hint">Update Runtime on the linked computer to include an expected file.</p>}
             <button type="button" className="primary" disabled={busy || !brief.trim() || !acceptance.trim() || !budgetValid
+              || linkedCheckUnavailable || (linkedCheck !== undefined && verified.supportsReviewCheck !== true)
               || (expectedFile !== '' && verified.supportsOutputFile !== true)}
               onClick={() => save(async () => {
                 const target = verified.destination
                 await window.perkos.tasks.sendLinkedDeskOffer(projectId, id, verified.runId, target.nodeId, target.id, target.agentId,
-                  verified.key, draft)
+                  verified.key, { ...draft, ...(linkedCheck === undefined ? {} : { reviewCheck: linkedCheck }) })
                 setSentKey(verified.key)
                 setLinkedResult(undefined)
               })}>Send held proposal</button>

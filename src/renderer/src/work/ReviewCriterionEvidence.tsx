@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from 'react'
+import { useCallback, useEffect, useId, useState } from 'react'
 import type { Task } from '../../../shared/contract'
 import { currentCapture, currentCheck, REVIEW_CRITERION_CAPTURE, REVIEW_CRITERION_CHECK, type ReviewArtifact, type ReviewCaptureRef, type ReviewCheckReceipt, type ReviewCheckRef, type ReviewCheckState } from '../../../shared/review-criterion-evidence'
 import { reviewDeliveryRevision } from '../../../shared/review'
@@ -74,25 +74,31 @@ function SavedScreenshot({ taskId, projectId, capture, origin, label }: {
 export function SavedCheck({ taskId, projectId, check, origin, linked }: {
   taskId: string; projectId: string; check: ReviewCheckRef; origin: string | undefined; linked: boolean
 }) {
+  const { runId, revision, line, criterionHash, receipt } = check
+  const load = useCallback(() => {
+    const ref = { runId, revision, line, criterionHash, receipt }
+    return linked && origin !== undefined ? window.perkos.nodes.call<ReviewCheckReceipt>(origin, REVIEW_CRITERION_CHECK, [taskId, projectId, ref])
+      : window.perkos.tasks.reviewCriterionCheck(taskId, projectId, ref)
+  }, [taskId, projectId, runId, revision, line, criterionHash, receipt, origin, linked])
+  return <CheckReceipt origin={origin} load={load} />
+}
+
+export function CheckReceipt({ origin, load }: { origin?: string; load: () => Promise<ReviewCheckReceipt> }) {
   const [open, setOpen] = useState(false)
   const [result, setResult] = useState<ReviewCheckReceipt | null>()
-  const { runId, revision, line, criterionHash, receipt } = check
   useEffect(() => {
     if (!open) return
     let active = true
-    const ref = { runId, revision, line, criterionHash, receipt }
     const stop = origin === undefined ? undefined : window.perkos.onEvent(event => {
       if (event.type === 'node/reset' && event.nodeId === origin) {
         active = false
         setResult(null)
       }
     })
-    const request = linked && origin !== undefined ? window.perkos.nodes.call<ReviewCheckReceipt>(origin, REVIEW_CRITERION_CHECK, [taskId, projectId, ref])
-      : window.perkos.tasks.reviewCriterionCheck(taskId, projectId, ref)
-    void request.then(data => { if (active) setResult(data) })
+    void load().then(data => { if (active) setResult(data) })
       .catch(() => { if (active) setResult(null) })
     return () => { active = false; stop?.() }
-  }, [open, taskId, projectId, runId, revision, line, criterionHash, receipt, origin, linked])
+  }, [open, origin, load])
 
   if (!open) return <button type="button" className="ghost" onClick={() => setOpen(true)}>Open check receipt</button>
   return <div>

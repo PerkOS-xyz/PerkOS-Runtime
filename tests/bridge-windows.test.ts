@@ -494,6 +494,7 @@ it('limits saved Review check receipts through IPC to registered desktop main fr
   const { second } = setup(true)
   const calls = [
     { method: 'tasks.reviewCriterionCheck', args: ['task', 'project', {}] },
+    { method: 'tasks.linkedDeskOfferCheck', args: ['project', 'task', 'proposal'] },
     { method: 'nodes.call', args: ['computer', 'tasks.reviewCriterionCheck', ['task', 'project', {}]] },
   ]
   for (const { method, args } of calls) {

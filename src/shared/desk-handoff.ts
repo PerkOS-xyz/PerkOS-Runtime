@@ -81,16 +81,18 @@ export interface LinkedDeskHandoffPreview {
   key: string
   offerId: string
   supportsOutputFile?: true
+  supportsReviewCheck?: true
 }
 
-export type LinkedDeskOfferDraft = Pick<DeskHandoffDraft, 'brief' | 'acceptance' | 'tokenBudget' | 'outputFile'>
+export type LinkedDeskOfferDraft = Pick<DeskHandoffDraft, 'brief' | 'acceptance' | 'tokenBudget' | 'outputFile' | 'reviewCheck'>
 export interface LinkedDeskOfferReceipt {
   id: string
   receivedAt: number
   expiresAt: number
 }
-export interface LinkedDeskOffer extends LinkedDeskOfferDraft, LinkedDeskOfferReceipt {
+export interface LinkedDeskOffer extends Omit<LinkedDeskOfferDraft, 'reviewCheck'>, LinkedDeskOfferReceipt {
   seatId: string
+  reviewCheckComputer?: string
 }
 
 export type LinkedDeskOfferDecision = 'accepted' | 'declined'
