@@ -6,7 +6,7 @@ import { dirname, join } from 'node:path'
 import { homedir, tmpdir } from 'node:os'
 import { afterAll, beforeAll, beforeEach, afterEach, describe, expect, it, vi } from 'vitest'
 import { runInNewContext } from 'node:vm'
-import { AutoUpdate, runUpdateCommand, settleMs, updateEnabled, updateEnvironment, recordUpdateLaunch, recoveryScript, VERIFIED_MAIN_MERGE, verifiedMergeTree, verifyUpdateTag } from '../src/main/core/auto-update'
+import { AutoUpdate, runUpdateCommand, settleMs, updateEnabled, updateEnvironment, recordUpdateLaunch, recordUpdateReady, recoveryScript, VERIFIED_MAIN_MERGE, verifiedMergeTree, verifyUpdateTag } from '../src/main/core/auto-update'
 import { disks as diskProbe, releaseWorkFolderTemp, useWorkFolderTemp } from '../src/main/core/run-temp'
 import { WorkFolder } from '../src/main/core/work-folder'
 import { CheckLine, checkLine } from '../src/main/core/check-line'
@@ -1129,32 +1129,78 @@ it.each(['path.txt missing', 'Electron binary missing', 'node-pty cannot load', 
   expect(f.log).toHaveBeenCalledWith('update.step_failed', { step: 'verify dependencies', reason: 'Error: ' + reason })
 })
 
-it.each([[true, false, false], [false, false, false], [false, true, false], [true, false, true], [false, false, true]])(
-  'watchdog recovery: healthy=%s, locked=%s, quit=%s', async (healthy, locked, waitForLaunch) => {
+it('records readiness only for the updated checkout and the current data-profile owner', async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), 'perkos-update-ready-'))
+  folders.push(dataDir)
+  const temporary = join(dataDir, 'generation')
+  const checkpoint = join(temporary, 'startup-confirmed.json')
+  const root = '/app'
+  const target = 'b'.repeat(40)
+  await mkdir(temporary)
+  await writeFile(join(dataDir, 'update-recovery.json'), JSON.stringify({ root, target, temporary }))
+  recordUpdateLaunch(dataDir, root, target)
+  expect(existsSync(join(temporary, 'launch-attempt'))).toBe(true)
+  recordUpdateReady(dataDir, root, target)
+  expect(existsSync(checkpoint)).toBe(false)
+
+  const release = acquireInstanceLock(dataDir)!
+  try {
+    recordUpdateReady(dataDir, '/other/checkout', target)
+    recordUpdateReady(dataDir, root, 'a'.repeat(40))
+    recordUpdateReady(join(dataDir, 'other-profile'), root, target)
+    expect(existsSync(checkpoint)).toBe(false)
+    recordUpdateReady(dataDir, root, target)
+    expect(JSON.parse(await readFile(checkpoint, 'utf8'))).toEqual({ dataDir, root, target, temporary, pid: process.pid })
+    await rm(temporary, { recursive: true })
+    recordUpdateReady(dataDir, root, target)
+    expect(existsSync(temporary)).toBe(false)
+  } finally { release() }
+})
+
+it.each([
+  ['ready', false], ['ready', true], ['missing', false], ['missing', true], ['crashed', false],
+  ['starting', false], ['competing', false], ['wrong-profile', false], ['wrong-root', false],
+  ['wrong-commit', false], ['wrong-backup', false],
+] as const)('watchdog recovery: startup=%s, quit=%s', async (state, waitForLaunch) => {
   const dataDir = await mkdtemp(join(tmpdir(), 'perkos-update-recovery-'))
   folders.push(dataDir)
   const temporary = join(dataDir, 'generation')
   const earlier = join(dataDir, 'prior-generation')
+  const readyFile = join(temporary, 'startup-confirmed.json')
   const lockFile = join(dataDir, 'runtime.pid')
   const restartFile = join(dataDir, 'update-window.json')
   const resultFile = join(dataDir, 'update-result.json')
   const logFile = join(dataDir, 'recovery.log')
   const root = '/app'
   const target = 'b'.repeat(40)
+  const readyPid = 456
+  const owner = state === 'competing' ? 457 : state === 'missing' ? undefined : readyPid
+  const healthy = state === 'ready'
+  const rollback = state === 'missing' || state === 'crashed'
+  const oldAliveUntil = healthy && !waitForLaunch ? 500 : 0
   const register = (temporary: string) => writeFileSync(join(dataDir, 'update-recovery.json'), JSON.stringify({ root, target, temporary }))
+  const writeReady = () => writeFileSync(readyFile, JSON.stringify({
+    dataDir: state === 'wrong-profile' ? join(dataDir, 'foreign') : dataDir,
+    root: state === 'wrong-root' ? '/other/checkout' : root,
+    target: state === 'wrong-commit' ? 'a'.repeat(40) : target,
+    temporary: state === 'wrong-backup' ? earlier : temporary,
+    pid: readyPid,
+  }))
   await mkdir(temporary)
   await mkdir(earlier)
   register(earlier)
   recordUpdateLaunch(dataDir, root, target)
   register(temporary)
   recordUpdateLaunch(dataDir, root, 'a'.repeat(40))
+  if (!waitForLaunch && state !== 'missing' && state !== 'starting') writeReady()
   let time = 0
-  let firstProbe: number | undefined
+  let firstCheck: number | undefined
   const run = vi.fn()
   const fs = {
     readFile: vi.fn(async (file: string) => {
       if (file === restartFile) return JSON.stringify({ hidden: true })
-      if (locked && file === lockFile) return '456'
+      if (file === lockFile && owner !== undefined) return String(owner)
+      if (file === readyFile) firstCheck ??= time
       return readFile(file, 'utf8')
     }),
     access,
@@ -1163,39 +1209,38 @@ it.each([[true, false, false], [false, false, false], [false, true, false], [tru
     writeFile: vi.fn().mockResolvedValue(undefined), unlink: vi.fn(),
   }
   const child = { unref: vi.fn() }
+  const wrongHttpResponder = vi.fn().mockResolvedValue({ status: 404 })
   const script = recoveryScript({ root, temporary, before: 'old', target, port: 4317, logFile, parent: 123, folders: ['node_modules', 'out'], waitForLaunch })
   await runInNewContext(script, {
     require: (name: string) => name === 'node:fs/promises' ? fs : name === 'node:path' ? { join, dirname } : { execFileSync: run, spawn: run.mockReturnValue(child) },
-    process: { pid: 789, kill: (pid: number) => { if (locked && pid === 456) return; throw Object.assign(Error('exited'), { code: 'ESRCH' }) } },
+    process: { pid: 789, kill: (pid: number) => {
+      if ((pid === 123 && time < oldAliveUntil) || (pid === owner && state !== 'crashed')) return
+      throw Object.assign(Error('exited'), { code: 'ESRCH' })
+    } },
     Date: { now: () => time },
     setTimeout: (resolve: () => void, ms: number) => {
       time += ms
       if (time > 210_000) throw Error('Recovery exceeded the test clock')
       if (waitForLaunch && time === 120_000) {
         recordUpdateLaunch(dataDir, root, target)
-        const release = acquireInstanceLock(dataDir)!
-        expect(existsSync(lockFile)).toBe(true)
-        release()
-        expect(existsSync(lockFile)).toBe(false)
+        if (healthy) writeReady()
       }
       resolve()
     },
-    fetch: async () => {
-      firstProbe ??= time
-      if (!healthy) throw Error('offline')
-    },
-    AbortSignal, console,
+    fetch: wrongHttpResponder, console,
   })
-  expect(firstProbe).toBe(waitForLaunch ? 120_000 : 0)
-  if (locked || healthy) expect(run).not.toHaveBeenCalled()
-  expect(fs.rename).toHaveBeenCalledTimes(healthy || locked ? 0 : 3)
-  if (!healthy && !locked) {
-    expect(time).toBe(firstProbe! + 90_000)
+  expect(firstCheck).toBe(waitForLaunch ? 120_000 : oldAliveUntil)
+  expect(wrongHttpResponder).not.toHaveBeenCalled()
+  expect(fs.rm.mock.calls.some(([file]) => file === temporary)).toBe(healthy || rollback)
+  expect(fs.rename).toHaveBeenCalledTimes(rollback ? 3 : 0)
+  if (!rollback) expect(run).not.toHaveBeenCalled()
+  else {
+    expect(time).toBe(firstCheck! + 90_000)
     expect(run).toHaveBeenCalledWith('git', ['reset', '--hard', 'old'], { cwd: root })
     expect(run).toHaveBeenCalledWith('npm', ['run', 'start'], expect.objectContaining({ detached: true }))
     expect(fs.appendFile).toHaveBeenCalledWith(logFile, expect.stringContaining('update.step_failed'))
     expect(fs.writeFile).toHaveBeenCalledWith(resultFile + '.tmp', JSON.stringify({
-      outcome: 'failed', target, error: 'Update to bbbbbbb failed at relaunch\nApp did not answer within 90 seconds',
+      outcome: 'failed', target, error: 'Update to bbbbbbb failed at relaunch\nApp did not confirm desktop startup within 90 seconds',
     }), { mode: 0o600 })
     expect(fs.rename).toHaveBeenCalledWith(resultFile + '.tmp', resultFile)
     expect(fs.writeFile).toHaveBeenCalledWith(restartFile, JSON.stringify({ hidden: true, relaunched: true }))

@@ -17,6 +17,8 @@ npm run dev
 
 Source checkouts with automatic updates enabled batch new versions for 60 minutes. Set `"batchMinutes": 30` (or your preferred interval) in `auto-update.json` in the app's data directory and restart the app to change the interval. **Update now** starts an update outside the automatic schedule.
 
+New source update watchdogs keep the previous build until the expected commit starts the desktop under the matching data profile. The app is confirmed after its database starts and the built window loads. An update installed on Quit still waits for the next launch. A watchdog already written by an older version keeps its original HTTP check. The last update result records activation. If the recovery watchdog rolls back, it records the launch failure.
+
 ## Local coordinator (MCP)
 
 With Node 24 and dependencies installed, add this checkout to Claude Code (replace the path with its absolute path):
