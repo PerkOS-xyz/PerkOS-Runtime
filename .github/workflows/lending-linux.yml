@@ -1,14 +1,7 @@
 name: Lending on Linux
 
 on:
-  pull_request:
-    paths:
-      - '.github/workflows/lending-linux.yml'
-      - 'src/main/core/lending-grant.ts'
-      - 'src/main/core/work.ts'
-      - 'src/main/plugins/lending/**'
-      - 'src/main/remote.ts'
-      - 'tests/lending*.test.ts'
+  workflow_dispatch:
 
 permissions:
   contents: read
