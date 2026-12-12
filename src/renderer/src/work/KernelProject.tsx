@@ -326,8 +326,21 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
     } finally { setBusy(false) }
   }
 
+  async function materialize(revision: string, stagedReceiptId: string): Promise<void> {
+    setBusy(true)
+    setError('')
+    try { await kernel.materializeCloudTransferTask(projectId, revision, stagedReceiptId) }
+    catch (error) { setError(error instanceof Error ? error.message : String(error)) }
+    finally {
+      const current = await kernel.previewCloudTransfer(projectId).catch(() => undefined)
+      setPreview(current?.taskSelection?.revision === revision ? current : undefined)
+      setBusy(false)
+    }
+  }
+
   const reservation = preview?.reservation
   const taskSelection = preview?.taskSelection
+  const staging = preview?.staging
   const recovering = reservation?.state === 'request-started'
   const approval = reserving ?? (preview?.approvalPending ? preview.revision : undefined)
   return <section aria-label="Cloud transfer preview">
@@ -358,8 +371,23 @@ function CloudTransferPreview({ projectId, reservationAvailable }: { projectId: 
             {preview.staging?.state !== 'staged' && archiveApprovalOpened && !preview.archiveLoaded && <p role="status">Finish signing in the browser, then load the approved archive.</p>}
             {preview.staging?.state !== 'staged' && preview.archiveAvailable && !preview.archiveLoaded && <button type="button" className="ghost" disabled={busy}
               onClick={() => void loadArchive(taskSelection.revision)}>Load approved archive</button>}
-            {preview.staging?.state === 'staged'
-              ? <p role="status">Archive staged at the destination. Receipt <code>{preview.staging.receiptId}</code></p>
+            {staging?.state === 'staged'
+              ? <>
+                <p role="status">Archive staged at the destination. Receipt <code>{staging.receiptId}</code></p>
+                {preview.materializationAvailable && <>
+                  {preview.materialization?.state === 'materialized'
+                    ? <p role="status">Task materialized at the destination. Receipt <code>{preview.materialization.receiptId}</code>. Activation requires separate approval.</p>
+                    : preview.materialization?.state === 'needs-recovery'
+                      ? <p role="status">Restore the original materialization record.</p>
+                      : preview.materializationNeedsArchive && !preview.archiveLoaded
+                        ? <button type="button" className="ghost" disabled={busy || !preview.archiveAvailable}
+                          onClick={() => void loadArchive(taskSelection.revision)}>Reload exact approved archive</button>
+                        : <button type="button" className="ghost" disabled={busy}
+                          onClick={() => void materialize(taskSelection.revision, staging.receiptId)}>
+                          {preview.materialization?.state === 'request-started' ? 'Recover materialization receipt' : 'Materialize staged task'}
+                        </button>}
+                </>}
+              </>
               : preview.stagingApprovalAvailable && <>
                 <CloudStagingApproval key={taskSelection.revision} projectId={projectId}
                   revision={taskSelection.revision} archiveLoaded={preview.archiveLoaded === true} disabled={busy} />

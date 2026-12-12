@@ -125,6 +125,7 @@ export function buildApi(call: Call, onEvent: (listener: (event: CoreEvent) => v
       loadCloudTransferArchive: (id, revision) => call('kernelExecution.loadCloudTransferArchive', id, revision),
       cloudStagingApproval: (id, revision, action) => call('kernelExecution.cloudStagingApproval', id, revision, action),
       stageCloudTransferArchive: (id, revision) => call('kernelExecution.stageCloudTransferArchive', id, revision),
+      materializeCloudTransferTask: (id, revision, receipt) => call('kernelExecution.materializeCloudTransferTask', id, revision, receipt),
       cancelCloudTransferApproval: (id, revision) => call('kernelExecution.cancelCloudTransferApproval', id, revision),
       provisionCloudReservationKey: id => call('kernelExecution.provisionCloudReservationKey', id),
     },
