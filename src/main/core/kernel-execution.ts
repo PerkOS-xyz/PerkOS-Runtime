@@ -67,16 +67,38 @@ interface ActiveWatch {
   accessDenied?: true
   retryAccess?: true
 }
+interface CloudReviewReference {
+  attemptId: string
+  stepId: string
+  approvalId: string
+  reviewRevision: number
+}
+
 interface Run extends KernelRunView {
   cursor: string | null
   streamId?: string
   sequence?: string
+  cloudReviews?: CloudReviewReference[]
 }
 interface Journal {
   cloudStartRequestId?: string
   cloudAccountSession?: string
   admissions: Record<string, KernelAdmissionView>
   runs: Record<string, Run>
+}
+
+function cloudReviewReference(event: unknown): CloudReviewReference | undefined {
+  if (field(event, 'type') !== 'approval.created' || field(event, 'eventVersion') !== 1) return
+  const payload = field(event, 'payload')
+  const resource = field(payload, 'resource')
+  const approvalId = field(resource, 'id')
+  const attemptId = field(event, 'attemptId')
+  const stepId = field(event, 'stepId')
+  const reviewRevision = field(payload, 'reviewRevision')
+  if (field(payload, 'state') === 'pending' && field(resource, 'kind') === 'ExecutionApproval'
+    && id(approvalId) && id(attemptId) && id(stepId) && revision(reviewRevision)) {
+    return { attemptId, stepId, approvalId, reviewRevision }
+  }
 }
 
 function targetFrom(value: unknown): KernelProjectTarget | undefined {
@@ -873,6 +895,14 @@ export class KernelExecution extends Service {
         const problem = replayPending && !terminal.has(stateAfterEvent) ? 'connection' : undefined
         const next: Run = { ...current, cursor: after, streamId, sequence, problem,
           ...(relevant ? { state, ...(id(attemptId) ? { attemptId } : {}) } : {}) }
+        const review = cloud && matchesCloudRun ? cloudReviewReference(event) : undefined
+        if (review) {
+          const previous = Array.isArray(current.cloudReviews) ? current.cloudReviews : []
+          const recorded = previous.some(entry => entry.approvalId === review.approvalId
+            || (entry.attemptId === review.attemptId && entry.stepId === review.stepId && entry.reviewRevision === review.reviewRevision))
+          // The locator and cursor are saved together. Cached locators carry no current permissions.
+          if (!recorded) next.cloudReviews = [...previous, review]
+        }
         this.updateRun(profile, next)
         if (relevant && cloud && !replayPending) watch.confirmed = true
         if (terminal.has(next.state)) { socket.close(); return false }

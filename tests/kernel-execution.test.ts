@@ -1199,6 +1199,15 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
     ...cloud, ...ids, apiVersion: version, streamId: 'scoped-stream', type: 'run.state_changed', runId,
     cursor: 'follow-' + sequence, sequence: String(sequence), payload: { state: 'running' },
   } }))
+  const publishReview = (sequence: number, approvalId: string, reviewRevision?: number, attemptId = ids.attemptId) =>
+    lastSocket!.send(JSON.stringify({ type: 'event', event: {
+      ...cloud, ...ids, apiVersion: version, streamId: 'scoped-stream', eventVersion: 1, type: 'approval.created',
+      attemptId, stepId: 'verify', cursor: 'follow-' + sequence, sequence: String(sequence),
+      payload: { state: 'pending', resource: { kind: 'ExecutionApproval', id: approvalId, revision: 1 }, reviewRevision,
+        irrelevant: 'not part of the locator' },
+    } }))
+  const firstReview = { attemptId: ids.attemptId, stepId: 'verify', approvalId: 'approval-first', reviewRevision: 1 }
+  const seventhReview = { ...firstReview, approvalId: 'approval-seventh', reviewRevision: 7 }
   const secured = createServer({ cert: certificate, key: readFileSync(keyFile), minVersion: 'TLSv1.3' }, async (incoming, response) => {
     const bytes: Buffer[] = []
     for await (const chunk of incoming) bytes.push(Buffer.from(chunk))
@@ -1258,6 +1267,7 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
     const prefix = 'kernel-cloud-board/' + enrollment.intent + (mode === 'account' ? '/account' : '')
     const followRef = prefix + '/runs/' + ids.runId + '/attempts/' + ids.attemptId + '/follow'
     const journalPath = join(dir, 'kernel-executions', 'cloud-' + enrollment.intent + '.json')
+    const savedRun = () => JSON.parse(readFileSync(journalPath, 'utf8')).runs[ids.runId]
     await plugin()
     const view = () => ctx.kernelExecution.cloudBoardView(project.id, card.id)
     const start = () => ctx.kernelExecution.startCloudBoard(project.id, card.id, enrollment.intent)
@@ -1308,6 +1318,10 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
       receiptId: 'scoped-receipt', run: { runId: ids.runId, attemptId: ids.attemptId, state: 'running', problem: undefined },
     }))
     expect(subscriptions).toEqual([{ token: followToken, afterCursor: null }])
+    publishReview(6, firstReview.approvalId, firstReview.reviewRevision)
+    await vi.waitFor(() => expect(savedRun()).toMatchObject({
+      cursor: 'follow-6', sequence: '6', cloudReviews: [firstReview],
+    }))
     await ctx.fiber.dispose()
     if (mode === 'account') {
       stored.delete(prefix + '/start')
@@ -1318,20 +1332,20 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
     ctx = await boot(dir)
     await plugin()
     await vi.waitFor(() => expect(subscriptions).toEqual([
-      { token: followToken, afterCursor: null }, { token: issuedFollow, afterCursor: 'follow-5' },
+      { token: followToken, afterCursor: null }, { token: issuedFollow, afterCursor: 'follow-6' },
     ]))
     if (mode === 'account') {
       await vi.waitFor(async () => expect(await view()).toMatchObject({ run: { runId: ids.runId, problem: 'access' } }))
       issuedFollow = 'pks_follow_' + randomBytes(32).toString('base64url')
       await start()
       await vi.waitFor(() => expect(subscriptions).toEqual([
-        { token: followToken, afterCursor: null }, { token: denyFollow, afterCursor: 'follow-5' },
-        { token: issuedFollow, afterCursor: 'follow-5' },
+        { token: followToken, afterCursor: null }, { token: denyFollow, afterCursor: 'follow-6' },
+        { token: issuedFollow, afterCursor: 'follow-6' },
       ]))
-      publish(6)
+      publish(7)
       await vi.waitFor(() => {
         const journal = JSON.parse(readFileSync(journalPath, 'utf8'))
-        expect(journal.runs[ids.runId].cursor).toBe('follow-6')
+        expect(journal.runs[ids.runId].cursor).toBe('follow-7')
       })
       expect(await view()).toMatchObject({ receiptId: 'scoped-receipt',
         run: { runId: ids.runId, attemptId: ids.attemptId, state: 'running', problem: 'connection' } })
@@ -1339,7 +1353,15 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
       catchUp()
       await vi.waitFor(async () => expect(await view()).toMatchObject({ run: { runId: ids.runId, problem: undefined } }))
     }
-    publish(7, 'another-run')
+    expect(savedRun().cloudReviews).toEqual([firstReview])
+    publishReview(8, seventhReview.approvalId, seventhReview.reviewRevision)
+    publishReview(9, 'legacy-approval')
+    publishReview(10, 'unexpected-approval', firstReview.reviewRevision)
+    await vi.waitFor(() => expect(savedRun()).toMatchObject({ cursor: 'follow-10', sequence: '10' }))
+    expect(savedRun().cloudReviews).toEqual([firstReview, seventhReview])
+    expect((await view())?.run).not.toHaveProperty('cloudReviews')
+    if (mode === 'account') publishReview(11, 'another-attempt-approval', 8, 'another-attempt')
+    else publish(11, 'another-run')
     await vi.waitFor(async () => expect(await view()).toMatchObject({ receiptId: 'scoped-receipt',
       run: { runId: ids.runId, attemptId: ids.attemptId, state: 'running', problem: 'cursor' } }))
     expect(posts).toHaveLength(mode === 'account' ? 2 : 1)
@@ -1350,7 +1372,8 @@ it.each(['manual', 'account'])('separates scoped Cloud admission and following a
       expect(mint).toHaveBeenCalledTimes(before)
     }
     const journal = readFileSync(journalPath, 'utf8')
-    expect(JSON.parse(journal).runs[ids.runId].cursor).toBe(mode === 'account' ? 'follow-6' : 'follow-5')
+    expect(savedRun()).toMatchObject({ cursor: 'follow-10', cloudReviews: [firstReview, seventhReview] })
+    expect(journal).not.toContain('not part of the locator')
     for (const secret of [startToken, followToken, issuedFollow]) {
       expect(journal).not.toContain(secret)
       expect(readFileSync(file, 'utf8')).not.toContain(secret)
