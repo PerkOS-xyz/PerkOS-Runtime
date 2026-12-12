@@ -90,6 +90,10 @@ function summarizeSample({ expected, activity, begin, end, nativeChanges, elapse
   else if (hostOther >= hostOtherCpuLimit) invalid.push('Other host CPU reached the contention limit.')
   if (!observedState(expected, begin.visibility) || !observedState(expected, end.visibility)
     || begin.visibility.changes !== end.visibility.changes || nativeChanges.length) invalid.push('Window state did not stay as requested.')
+  if (expected === 'visible' && (!documentVisibilityMatchedState
+    || ![begin.visibility, end.visibility].every(state => state.nativeFocused && state.focused))) {
+    invalid.push('Visible window and document focus could not be confirmed.')
+  }
   if (begin.rendererPid !== end.rendererPid || rendererCpu === null) invalid.push('Renderer CPU is unavailable for this interval.')
   if (expected === 'visible' && activity === 'synthetic' && frameDelta <= 0) invalid.push('The visible synthetic animation produced no frames.')
   const round = value => value === null ? null : Number(value.toFixed(3))
@@ -144,6 +148,7 @@ async function compareWindowLoad({ window, app, seconds, contention, sampleMacos
     ...await contents.executeJavaScript('globalThis.perkosWindowLoadFixture.read()'),
     visible: window.isVisible(),
     minimized: window.isMinimized(),
+    nativeFocused: window.isFocused(),
   })
   const samples = []
   for (const activity of activities) {
