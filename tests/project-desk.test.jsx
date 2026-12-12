@@ -362,6 +362,43 @@ it('shows Routines after Knowledge and opens the last run on the board', async (
   expect(host.querySelector('[role="dialog"]').textContent).toBe('Count beans')
 })
 
+it.each([
+  { every: { kind: 'hours', hours: 6 }, lastRunAt: new Date(2026, 0, 2, 2).getTime() },
+  { every: { kind: 'daily', hour: 8, minute: 0 }, lastRunAt: new Date(2026, 0, 1, 8).getTime() },
+])('links a local $every.kind routine wait to its previous delivery until that task is done', async schedule => {
+  const dueAt = new Date(2026, 0, 2, 8).getTime()
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(dueAt - 1)
+  mockRoutines([{ ...routine, ...schedule }])
+  const review = { ...lastTask, status: 'Review' }
+  await render({ tasks: [review] })
+  await click(tab('Routines'))
+  const panel = host.querySelector('[role="tabpanel"][aria-label="Routines"]')
+  expect(panel.textContent).not.toContain('Waiting for')
+
+  vi.setSystemTime(dueAt)
+  await render({ tasks: [review] })
+  expect(panel.textContent).toContain('Waiting for SHOP-7')
+  await click(button('SHOP-7'))
+  expect(host.querySelector('[role="dialog"]').textContent).toBe('Count beans')
+
+  await render({ tasks: [{ ...review, status: 'Done' }] })
+  await click(tab('Routines'))
+  expect(host.querySelector('[role="tabpanel"][aria-label="Routines"]').textContent).not.toContain('Waiting for')
+})
+
+it('keeps the previous task link without guessing when a paired owner’s daily schedule is due', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const lastRunAt = new Date(2026, 0, 1, 8).getTime()
+  vi.setSystemTime(new Date(2026, 0, 2, 9))
+  mockRoutines([{ ...routine, lastRunAt, every: { kind: 'daily', hour: 8, minute: 0 } }])
+  await render({ onDevice: true, tasks: [{ ...lastTask, status: 'Review' }] })
+  await click(tab('Routines'))
+  const panel = host.querySelector('[role="tabpanel"][aria-label="Routines"]')
+  expect(panel.textContent).not.toContain('Waiting for')
+  expect(button('SHOP-7')).toBeTruthy()
+})
+
 it('saves the switch on a paired device and deletes only after confirmation', async () => {
   mockRoutines([routine])
   await render({ onDevice: true })
