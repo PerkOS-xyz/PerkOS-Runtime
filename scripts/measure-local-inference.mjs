@@ -1,9 +1,8 @@
-import { execFile } from 'node:child_process'
 import { totalmem } from 'node:os'
 import { performance } from 'node:perf_hooks'
-import { parseArgs, promisify } from 'node:util'
+import { parseArgs } from 'node:util'
+import { startProcessMonitor } from './measure-process.mjs'
 
-const run = promisify(execFile)
 const { values } = parseArgs({ options: {
   endpoint: { type: 'string' },
   model: { type: 'string' },
@@ -55,25 +54,15 @@ async function compareReadyEndpoint({ endpoint, model, engine, pid, context, qua
   const headers = { 'Content-Type': 'application/json' }
   if (process.env.PERKOS_BENCH_TOKEN) headers.Authorization = 'Bearer ' + process.env.PERKOS_BENCH_TOKEN
   const warmup = await measure(url, headers, model, 'Reply with WARMUP only.', 'WARMUP')
-  const baselineRss = await rss(pid)
-  let peakRss = baselineRss
-  let pending
-  const sampler = pid === undefined ? undefined : setInterval(() => {
-    if (pending) return
-    pending = rss(pid).then(value => {
-      if (value !== null) peakRss = Math.max(peakRss ?? 0, value)
-    }).finally(() => { pending = undefined })
-  }, 200)
+  const finishMonitor = pid === undefined ? undefined : await startProcessMonitor(pid)
+  let processMetrics
   const samples = []
   try {
     for (const { id, prompt, expected } of deskSuite ? deskCases : [development]) {
       samples.push({ id, ...await measure(url, headers, model, prompt, expected) })
     }
   } finally {
-    clearInterval(sampler)
-    await pending
-    const finalRss = await rss(pid)
-    if (finalRss !== null) peakRss = Math.max(peakRss ?? 0, finalRss)
+    processMetrics = await finishMonitor?.()
   }
   const { id: _developmentId, ...singleSample } = samples[0]
   console.log(JSON.stringify({
@@ -83,18 +72,9 @@ async function compareReadyEndpoint({ endpoint, model, engine, pid, context, qua
     ...(quantization === undefined ? {} : { quantization }),
     warmup,
     ...(deskSuite ? { samples } : { sample: singleSample }),
-    ...(pid === undefined ? {} : { processRssKiB: { before: baselineRss, peakObserved: peakRss } }),
+    ...processMetrics,
   }, null, 2))
   if (samples.some(sample => !sample.expectedResult)) process.exitCode = 1
-}
-
-async function rss(pid) {
-  if (pid === undefined || process.platform === 'win32') return null
-  try {
-    const { stdout } = await run('ps', ['-p', pid, '-o', 'rss='], { timeout: 1000 })
-    const value = Number(stdout.trim())
-    return Number.isFinite(value) && value > 0 ? value : null
-  } catch { return null }
 }
 
 async function measure(url, headers, model, prompt, expected) {
