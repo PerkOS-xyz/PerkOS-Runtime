@@ -182,6 +182,8 @@ interface Linked {
   permissionEnded?: number | null
   permission?: LinkPermission
   share?: LinkShare
+  /** A new connection opened but never confirmed permission to read Desk decisions. */
+  deskDecisionSharePending?: true
   joinNotices?: Array<{ id: string; name: string }>
   /** Set for a link made with no code, by the account. A link made with a code does not depend on the account. */
   account?: ByAccount
@@ -551,7 +553,10 @@ export class Nodes extends Service {
     })
     ctx.on('account/changed', account => { if (account === undefined) this.accountGone() })
     this.file = join(config.dataDir, 'nodes.json')
-    for (const node of this.linked()) if (node.share !== undefined) this.shares.set(node.id, node.share)
+    for (const node of this.linked()) {
+      if (node.share !== undefined) this.shares.set(node.id, node.share)
+      if (node.deskDecisionSharePending === true) this.awaitingDeskDecisionShares.add(node.id)
+    }
     this.dir = join(config.dataDir, 'nodes')
     this.linkEnds = new LinkEndNotes(join(config.dataDir, 'outgoing-link-ends.json'))
     const nodeFile = join(config.dataDir, 'node.json')
@@ -1245,7 +1250,8 @@ export class Nodes extends Service {
       const account = accountDeviceId === undefined ? {} : { account: { deviceId: accountDeviceId, checkedAt: Date.now() } }
       this.save([...others, { id, name, url, grant: grantId(tokenHash(body.token)), linkedAt: before?.linkedAt ?? Date.now(), ...(before?.lastSeenAt === undefined ? {} : { lastSeenAt: before.lastSeenAt }), share: before?.share, joinNotices: before?.joinNotices, permission: body.permission, ...account, ...(offered === undefined ? {} : { key: offered }),
         ...(tlsPort !== undefined || before?.tlsRequired === true ? { tlsRequired: true } : {}),
-        tlsPort: tlsPort ?? before?.tlsPort, encrypted: before?.encrypted }])
+        tlsPort: tlsPort ?? before?.tlsPort, encrypted: before?.encrypted,
+        deskDecisionSharePending: this.awaitingDeskDecisionShares.has(id) || undefined }])
     } finally {
       this.adopting.delete(id)
     }
@@ -1464,7 +1470,7 @@ export class Nodes extends Service {
         share: before?.share, joinNotices: before?.joinNotices, permission: grant, key: offered,
         tlsRequired: true,
         ...(accountId === undefined ? {} : { account: { deviceId: accountId, checkedAt: Date.now() } }),
-        tlsPort, encrypted: before?.encrypted,
+        tlsPort, encrypted: before?.encrypted, deskDecisionSharePending: this.awaitingDeskDecisionShares.has(id) || undefined,
       }])
     } finally {
       this.adopting.delete(id)
@@ -2149,7 +2155,12 @@ export class Nodes extends Service {
       },
       disconnected: reason => journal?.disconnect(reason),
       awaitingShare: () => {
-        if (this.links.get(nodeId) === link) this.awaitingDeskDecisionShares.add(nodeId)
+        if (this.links.get(nodeId) !== link || this.awaitingDeskDecisionShares.has(nodeId)) return
+        this.awaitingDeskDecisionShares.add(nodeId)
+        const linked = this.linked()
+        if (linked.some(node => node.id === nodeId && node.share !== undefined)) {
+          this.save(linked.map(node => node.id === nodeId ? { ...node, deskDecisionSharePending: true } : node))
+        }
       },
       state: (open, encrypted, tls) => {
         if (open) journal = new PeerLinkJournal(this.ctx.get('log'), nodeId, 'outgoing', tls)
@@ -2325,19 +2336,24 @@ export class Nodes extends Service {
     if (share.roster !== undefined && (share.roster?.nodeId !== nodeId || !Array.isArray(share.roster.agents))) return false
     const linked = this.linked()
     const before = this.shares.get(nodeId)
-    const confirmed = this.awaitingDeskDecisionShares.delete(nodeId)
-    if (JSON.stringify(before) === JSON.stringify(share)) {
+    const confirmed = this.awaitingDeskDecisionShares.has(nodeId)
+    const same = JSON.stringify(before) === JSON.stringify(share)
+    if (!same || confirmed) {
+      // Editing support belongs to this connection. A reconnect may be to an older version.
+      const { builderLimitEditable: _live, ...savedShare } = share
+      this.save(linked.map(node => node.id === nodeId ? {
+        ...node, deskDecisionSharePending: undefined, share: savedShare,
+        computer: same || share.roster === undefined ? node.computer : versionForLink({ ...node.computer, version: share.roster.version }, true),
+      } : node))
+    }
+    if (confirmed) this.awaitingDeskDecisionShares.delete(nodeId)
+    if (same) {
       if (confirmed) this.changed()
       return false
     }
     const changed = JSON.stringify([before?.agents ?? 'all', before?.projects ?? 'all'])
       !== JSON.stringify([share.agents, share.projects])
     this.shares.set(nodeId, share)
-    // Editing support belongs to this connection. A reconnect may be to an older version.
-    const { builderLimitEditable: _live, ...savedShare } = share
-    this.save(linked.map(node => node.id === nodeId ? {
-      ...node, share: savedShare, computer: share.roster === undefined ? node.computer : versionForLink({ ...node.computer, version: share.roster.version }, true),
-    } : node))
     if (changed) {
       this.sharingRevisions.set(nodeId, (this.sharingRevisions.get(nodeId) ?? 0) + 1)
       this.builderWaits.delete(nodeId)

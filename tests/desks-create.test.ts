@@ -26,6 +26,7 @@ import { parseThemeTemplateFile } from '../src/shared/theme-template-file'
 import { Coordinator as CoordinatorClient } from '../src/coordinator/client'
 import { callTool } from '../src/coordinator/tools'
 import { RemoteAccess } from '../src/main/remote'
+import { NodeLink } from '../src/main/core/node-link'
 import * as runtimeSession from '../src/main/plugins/runtime-session'
 import { freePort } from './free-port'
 import { linkComputers } from './link-fixture'
@@ -1815,6 +1816,8 @@ describe('the desks this computer has', () => {
           const board = () => [...owner.nodes.boardSnapshots()].find(row => row.nodeId === target.id && row.event.projectId === project.id)
           await vi.waitFor(() => expect(board()).toBeDefined())
           const originalBoard = board()!.event
+          const savedLink = () => (JSON.parse(readFileSync(join(ownerDir, 'nodes.json'), 'utf8')) as Array<{ id: string }>)
+            .find(node => node.id === target.id)
           const resets = vi.fn()
           const stopResets = owner.on('nodes/reset', (nodeId, sharingChanged) => {
             if (nodeId === target.id && sharingChanged) resets()
@@ -1859,6 +1862,7 @@ describe('the desks this computer has', () => {
           }
           try {
             await reconnect(false)
+            expect(savedLink()).not.toHaveProperty('deskDecisionSharePending')
             expect(board()?.event).toMatchObject({ epoch: originalBoard.epoch, tasks: originalBoard.tasks })
             expect(board()?.event.revision).toBeGreaterThanOrEqual(originalBoard.revision!)
             expect(resets).not.toHaveBeenCalled()
@@ -1870,6 +1874,62 @@ describe('the desks this computer has', () => {
               expect(board()).toBeDefined()
             }, { timeout: 5_000 })
             await expect(lookup()).resolves.toEqual(exact)
+
+            await remote.disable()
+            const state = () => owner.nodes.list().find(node => node.id === target.id)?.state
+            await vi.waitFor(() => expect(state()).toBe('offline'))
+            expect(closed().sentLinkedDecisions).toEqual([decisionReceipt])
+            remote.setLinkPermission(device.id, { ...limited, projects: [] })
+            const wire = NodeLink.prototype as unknown as { receive(raw: string, ...args: unknown[]): void }
+            const receive = wire.receive
+            let dropped = false
+            const dropRevocation = vi.spyOn(wire, 'receive').mockImplementation(function(this: NodeLink, raw, ...input) {
+              const { event } = JSON.parse(raw) as { event?: { type: string; share?: { projects?: string[] | 'all' } } }
+              if (event?.type === 'link/share' && event.share?.projects?.length === 0) {
+                dropped = true
+                return
+              }
+              return receive.call(this, raw, ...input)
+            })
+            try {
+              await remote.enable()
+              await vi.waitFor(() => expect(dropped).toBe(true), { timeout: 5_000 })
+              expect(state()).toBe('online')
+              expect(closed().sentLinkedDecisions).toBeUndefined()
+              await remote.disable()
+              await vi.waitFor(() => expect(state()).toBe('offline'))
+              const onlineCalls = calls.mock.calls.length
+              expect(closed().sentLinkedDecisions).toBeUndefined()
+              await expect(lookup()).resolves.toEqual(missing)
+              expect(calls.mock.calls).toHaveLength(onlineCalls)
+            } finally { dropRevocation.mockRestore() }
+
+            await owner.fiber.dispose()
+            const restarted = await core(ownerDir)
+            const restartedWindow = createApi(restarted, { ...host, local: true })
+            try {
+              const reopened = () => restarted.desks.handoffs!.view(project.id, task.id)
+              const recover = () => restartedWindow.handlers['tasks.getLinkedDeskOfferResult']!(project.id, task.id, draft.runId,
+                target.id, draft.toSeat, agent.id, proof.key, receipt.id)
+              const fetchPeer = vi.spyOn(restarted.nodes, 'call')
+              expect(reopened().sentLinkedDecisions).toBeUndefined()
+              await expect(recover()).resolves.toEqual(missing)
+              expect(fetchPeer).not.toHaveBeenCalled()
+
+              await remote.enable()
+              await vi.waitFor(() => expect(restarted.nodes.deskDecisionShare(target.id)?.projects).toEqual([]))
+              expect(reopened().sentLinkedDecisions).toBeUndefined()
+              remote.setLinkPermission(device.id, limited)
+              await vi.waitFor(() => expect(reopened().sentLinkedDecisions).toEqual([decisionReceipt]))
+              await remote.disable()
+              await vi.waitFor(() => expect(restarted.nodes.list().find(node => node.id === target.id)?.state).toBe('offline'))
+              const onlineCalls = fetchPeer.mock.calls.length
+              await expect(recover()).resolves.toEqual(exact)
+              expect(fetchPeer.mock.calls).toHaveLength(onlineCalls)
+            } finally {
+              restartedWindow.dispose()
+              await restarted.fiber.dispose()
+            }
           } finally { stopResets() }
           return
         }
