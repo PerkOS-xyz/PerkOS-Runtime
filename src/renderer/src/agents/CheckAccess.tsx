@@ -2,16 +2,19 @@ import { useEffect, useState } from 'react'
 import { agentAccessLines, type AgentAccessResult } from '../../../shared/agent-access'
 import type { Bot, Project } from '../../../shared/contract'
 
-export function CheckAccess({ bot, computerId, disabled, card = false }: {
+export function CheckAccess({ bot, computerId, projectId, disabled, card = false, onChecked }: {
   bot: Bot
   computerId?: string | undefined
+  projectId?: string
   disabled?: boolean
   card?: boolean
+  onChecked?: (result: AgentAccessResult) => void
 }) {
   const [result, setResult] = useState<AgentAccessResult>()
   const [checking, setChecking] = useState(false)
   const [error, setError] = useState<string>()
-  const saved = (result?.at ?? 0) > (bot.accessCheck?.at ?? 0) ? result : bot.accessCheck
+  const previous = projectId === undefined || bot.accessCheck?.projectId === projectId ? bot.accessCheck : undefined
+  const saved = (result?.at ?? 0) > (previous?.at ?? 0) ? result : previous
 
   useEffect(() => {
     const off = window.perkos.onEvent(event => {
@@ -19,14 +22,15 @@ export function CheckAccess({ bot, computerId, disabled, card = false }: {
         : event.type === 'node/event' && event.nodeId === computerId ? event.event : undefined
       if (update?.type !== 'bots') return
       const latest = update.bots.find(agent => agent.id === bot.id)?.accessCheck
-      if (latest && latest.at > (saved?.at ?? 0)) {
+      if (latest && latest.at > (saved?.at ?? 0) && (projectId === undefined || latest.projectId === projectId)) {
         setResult(latest)
         setChecking(false)
         setError(undefined)
+        onChecked?.(latest)
       }
     })
     return off
-  }, [bot.id, computerId, saved?.at])
+  }, [bot.id, computerId, onChecked, projectId, saved?.at])
 
   useEffect(() => {
     if (!checking) return
@@ -42,10 +46,10 @@ export function CheckAccess({ bot, computerId, disabled, card = false }: {
     setError(undefined)
     try {
       const api = window.perkos
-      const projects = computerId === undefined ? await api.projects.list() : await api.nodes.call<Project[]>(computerId, 'projects.list')
-      const project = projects.find(item => item.folder !== undefined && (bot.orgId === undefined || bot.orgId === item.orgId))
-      if (computerId === undefined) await api.bots.checkAccess(bot.id, project?.id)
-      else await api.nodes.call(computerId, 'bots.checkAccess', [bot.id, project?.id])
+      const target = projectId ?? (computerId === undefined ? await api.projects.list() : await api.nodes.call<Project[]>(computerId, 'projects.list'))
+        .find(item => item.folder !== undefined && (bot.orgId === undefined || bot.orgId === item.orgId))?.id
+      if (computerId === undefined) await api.bots.checkAccess(bot.id, target)
+      else await api.nodes.call(computerId, 'bots.checkAccess', [bot.id, target])
     } catch {
       setChecking(false)
       setError('Could not start the access check. Check this computer’s connection and agent permissions.')
@@ -55,7 +59,7 @@ export function CheckAccess({ bot, computerId, disabled, card = false }: {
   return (
     <div className="field">
       <button type="button" className="ghost" disabled={disabled || checking} onClick={() => void check()}>
-        {checking ? 'Checking access…' : card ? 'Check again' : 'Check access'}
+        {checking ? 'Checking access…' : card && projectId === undefined ? 'Check again' : 'Check access'}
       </button>
       {error && <small className="error-line" role="alert">{error}</small>}
       {!card && saved && <div role="status" className="hint">

@@ -8,6 +8,8 @@ import { reviewReasonLabel } from '../../../shared/review-reasons'
 import { identityLabel } from '../../../shared/model'
 import { TaskHandoffs } from './TaskHandoffs'
 import { buildAccessNotice } from '../../../shared/command-status'
+import { agentAccessBlock } from '../../../shared/agent-access'
+import { CheckAccess } from '../agents/CheckAccess'
 import { canRetryMergeCard, canRetryOwnerMerge, formatMergeTurnWait, mergeFailureOutput, mergeTurnLine, ownerMergeLine } from '../../../shared/merges'
 import { useMergeTurnClock } from './MergeApproval'
 import { ManualMerge } from './ManualMerge'
@@ -487,6 +489,9 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
   const builderAccess = buildAccessNotice(agent, projectId)
   const agentName = agent?.name ?? (task !== undefined && task.agentId === agentId && task.ownerNode === ownerNode ? task.agentName : undefined)
   const crew = crewOf(crews, chosen)
+  const recheckBuilder = !onDevice && crew?.local === true && projectFolder !== undefined
+    && (task === undefined || task.status === 'Backlog') && agent?.accessCheck?.projectId === projectId
+    && agent.accessCheck.editFailure === 'not-observed' && builderAccess !== undefined
   // A computer without an agent: Sparky there picks one when the task starts.
   const sparkyPicks = ownerNode !== '' && agentId === ''
   const outsideWaitKey = (wait: NonNullable<Task['outsideWaits']>[number]) => JSON.stringify([wait.projectId, wait.taskId])
@@ -1047,6 +1052,10 @@ export function TaskDialog({ task, tasks, projectId, status, crews, run, onOpen,
                   </select>
                 </div>
                 {builderAccess !== undefined && <p id="task-agent-access" className="field-hint" role="status">{builderAccess}</p>}
+                {recheckBuilder && agent && <CheckAccess key={`${projectId}:${agent.id}`} bot={agent} projectId={projectId} card
+                  onChecked={result => {
+                    if (agentAccessBlock(result) === undefined) setError(current => current === builderAccess ? undefined : current)
+                  }} />}
                 {task?.pin !== undefined && <p className="field-hint">
                   Pinned: this task stays{task.pin.agentId === undefined ? '' : ` with ${crews.find(each => each.nodeId === task.pin?.nodeId)?.agents.find(each => each.id === task.pin?.agentId)?.name ?? task.agentName ?? task.pin.agentId}`} on {crews.find(each => each.nodeId === task.pin?.nodeId)?.name ?? task.ownerName ?? task.pin.nodeId}.
                   {' '}<button type="button" onClick={() => { void window.perkos.tasks.update(task.id, { pin: false }).then(onClose, (failure: unknown) => setError(reason(failure))) }}>Unpin</button>

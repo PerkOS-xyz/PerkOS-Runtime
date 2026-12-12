@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { TaskDialog } from '../src/renderer/src/work/Dialogs'
 import { ReviewCriterionEvidence } from '../src/renderer/src/work/ReviewCriterionEvidence'
 import { ProjectBoard } from '../src/renderer/src/work/ProjectBoard'
+import { OnDevice } from '../src/renderer/src/remote/device'
 import { reviewDeliveryRevision } from '../src/shared/review'
 import { criterionEvidenceRevision } from '../src/shared/review-feedback'
 
@@ -101,6 +102,68 @@ it('reuses the request ID when a task creation response is lost', async () => {
   expect(create).toHaveBeenCalledTimes(2)
   expect(create.mock.calls[0]).toEqual(create.mock.calls[1])
   expect(create.mock.calls[1][1]).toMatch(/^[a-f0-9]{32}$/)
+  expect(onClose).toHaveBeenCalledOnce()
+})
+
+it('rechecks the selected local builder in this project without losing the task draft', async () => {
+  vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  const blocked = 'Access check failed for editing files. The check file stayed unchanged and no edit was observed.'
+  const create = vi.fn(async fields => ({ ...fields, id: 'new' })).mockRejectedValueOnce(new Error(blocked))
+  const checkAccess = vi.fn(async () => {})
+  const list = vi.fn()
+  const start = vi.fn()
+  const onClose = vi.fn()
+  let receive
+  window.perkos = { bots: { checkAccess }, projects: { list }, tasks: { create, start },
+    onEvent: callback => { receive = callback; return () => {} },
+  }
+  const accessCheck = { at: 1, projectId: 'project', folderReady: true, editFailure: 'not-observed',
+    passed: { read: true, edit: false, run: false, commit: false, github: false }, skipped: { run: true, commit: true },
+  }
+  const builder = { id: 'builder', name: 'Builder', role: 'builder', runtime: 'builtin', model: '', accessCheck }
+  const crew = { nodeId: 'here', name: 'Here', short: 'Here', local: true, offline: false }
+  const node = document.createElement('div')
+  root = createRoot(node)
+  const render = (agent, local = true, onDevice = false) => act(async () => root.render(
+    <OnDevice.Provider value={onDevice}><TaskDialog tasks={[]} projectId="project" projectFolder="/tmp/synthetic" plainFolder
+      crews={[{ ...crew, local, agents: [agent] }]} onClose={onClose} /></OnDevice.Provider>,
+  ))
+  const check = () => [...node.querySelectorAll('button')].find(each => each.textContent === 'Check access')
+  await render(builder)
+  await type(node, '#task-name', 'Write the second note')
+  const select = node.querySelector('#task-agent')
+  await act(async () => { select.value = 'here|builder'; select.dispatchEvent(new Event('change', { bubbles: true })) })
+  expect(node.querySelector('#task-agent-access').textContent).toBe(blocked)
+  expect(check()).toBeDefined()
+  await render(builder, false)
+  expect(check()).toBeUndefined()
+  await render(builder, true, true)
+  expect(check()).toBeUndefined()
+  await render({ ...builder, accessCheck: { ...accessCheck, projectId: 'another-project' } })
+  expect(check()).toBeUndefined()
+  await render({ ...builder, accessCheck: { ...accessCheck, editFailure: 'tool-failed' } })
+  expect(check()).toBeUndefined()
+  await render(builder)
+  await submit(node)
+  expect(node.querySelector('.error-line').textContent).toBe(blocked)
+  await act(async () => check().click())
+  expect(checkAccess).toHaveBeenCalledExactlyOnceWith('builder', 'project')
+  expect(list).not.toHaveBeenCalled()
+  expect(create).toHaveBeenCalledOnce()
+  expect(start).not.toHaveBeenCalled()
+  const passed = { ...builder, accessCheck: { ...accessCheck, at: 2, editFailure: undefined, passed: { ...accessCheck.passed, edit: true } } }
+  await act(async () => receive({ type: 'bots', bots: [{ ...passed, accessCheck: { ...passed.accessCheck, projectId: 'another-project' } }] }))
+  expect(node.textContent).toContain('Checking access…')
+  expect(node.querySelector('.error-line').textContent).toBe(blocked)
+  await act(async () => receive({ type: 'bots', bots: [passed] }))
+  await render(passed)
+  expect(node.querySelector('.error-line')).toBeNull()
+  expect(node.querySelector('#task-agent-access')).toBeNull()
+  expect(node.querySelector('#task-name').value).toBe('Write the second note')
+  expect(node.querySelector('#task-agent').value).toBe('here|builder')
+  await submit(node)
+  expect(create.mock.calls[0]).toEqual(create.mock.calls[1])
+  expect(create).toHaveBeenLastCalledWith(expect.objectContaining({ name: 'Write the second note', agentId: 'builder', ownerNode: 'here' }), expect.any(String))
   expect(onClose).toHaveBeenCalledOnce()
 })
 
