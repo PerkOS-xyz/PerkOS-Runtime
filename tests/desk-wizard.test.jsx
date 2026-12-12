@@ -6,7 +6,7 @@ import { Context } from '@deepseek-ai/cordis'
 import React, { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { answersOf, firstProblem, firstTaskSeat, repositoryLines, seatCandidates, startState, stepProblem, summary, withLook } from '../src/shared/desk-wizard'
+import { answersOf, firstProblem, firstTaskPreview, firstTaskSeat, repositoryLines, seatCandidates, startState, stepProblem, summary, withLook } from '../src/shared/desk-wizard'
 import { isActivity } from '../src/shared/chats'
 import { checkAnswers, deskCard, readDesk } from '../src/shared/desks'
 import { sparkyOf } from '../src/shared/setup'
@@ -26,6 +26,8 @@ const operationsDesk = readDesk(JSON.parse(readFileSync(join(__dirname, '../docs
 
 const bundledDesks = JSON.parse(readFileSync(join(__dirname, '../src/main/plugins/desks/public-snapshot.json'), 'utf8')).desks.map(readDesk)
 const desk = bundledDesks.find(desk => desk.id === 'development')
+const socialVideoCard = bundledDesks.find(desk => desk.id === 'social-video')
+const socialVideo = readDesk({ ...socialVideoCard, release: { tag: socialVideoCard.release, commit: 'e'.repeat(40) } })
 const runtime = (id, more = {}) => ({ id, label: id === 'claude-code' ? 'Claude Code' : id === 'codex' ? 'Codex' : 'Ollama', where: 'On this computer', local: true, state: 'ready', detail: 'Ready.', models: ['m1', 'm2'], defaultModel: 'm1', actions: [], ...more })
 const runtimes = [
   runtime('codex', { modelCatalog: [{ slug: 'm1', displayName: 'Codex Model One', contextWindow: 500_000 }] }),
@@ -83,6 +85,43 @@ it('does not choose a first-task builder for ambiguous imports or catalogue Desk
   expect(firstTaskSeat({ ...imported, seats: [seat, { ...seat, id: 'alternate' }] }, preview)).toBeUndefined()
   expect(firstTaskSeat({ ...imported, seats: [{ ...seat, optional: true }] }, preview)).toBeUndefined()
   expect(firstTaskSeat({ ...imported, repository: 'https://example.test/standalone' }, preview)).toBeUndefined()
+})
+
+it('offers the first Social Video task only for the pinned official release and its required Researcher', () => {
+  const imported = 'local-import-' + 'c'.repeat(24)
+  const researcher = firstTaskSeat(socialVideo)
+  expect(researcher).toMatchObject({ id: 'researcher', role: 'builder', name: 'Researcher' })
+  expect(researcher.uses ?? []).toEqual([])
+  expect(firstTaskSeat(socialVideo, socialVideo.id)).toBe(researcher)
+  expect(firstTaskSeat(socialVideoCard, socialVideoCard.id)).toBeUndefined()
+  expect(firstTaskSeat({ ...socialVideo, repository: 'https://github.com/PerkOS-xyz/PerkOS-Desk-Research' })).toBeUndefined()
+  expect(firstTaskSeat(socialVideo, imported)).toBeUndefined()
+  expect(firstTaskSeat({ ...socialVideo, repository: undefined, release: undefined }, imported)).toBeUndefined()
+  for (const modified of [{ optional: true }, { role: 'reviewer' }, { uses: ['video.trim'] }]) {
+    const changed = { ...socialVideo, seats: socialVideo.seats.map(seat => seat === researcher ? { ...seat, ...modified } : seat) }
+    expect(firstTaskSeat(changed)).toBeUndefined()
+  }
+})
+
+it('previews the seated Social Video Researcher and rejects agents that cannot work in the folder', () => {
+  const researcher = bot('lee', { name: 'Lee', model: 'm2' })
+  const reviewer = bot('reviewer', { role: 'reviewer' })
+  const mistakenSparky = { ...sparky, role: 'builder' }
+  const team = [mistakenSparky, researcher, reviewer]
+  const available = [runtime('codex', { tools: true })]
+  const state = withLook(socialVideo, startState(socialVideo, team, available, 'o1'), { ...look, repo: false }, false)
+  const preview = (agentId, choices = available) => firstTaskPreview(socialVideo, {
+    ...state, seats: { ...state.seats, researcher: { kind: 'agent', agentId } },
+  }, team, choices, socialVideo.id)
+  const ready = preview(researcher.id)
+  expect(ready.problem).toBeUndefined()
+  expect(ready.lines).toEqual(expect.arrayContaining([
+    { label: 'Builder', value: 'Lee · Researcher' }, { label: 'Computer', value: 'This computer' }, { label: 'Access', value: 'Ask first' },
+  ]))
+  expect(ready.lines.some(line => line.label === 'Required capabilities')).toBe(false)
+  expect(preview(reviewer.id).problem).toBe('Choose the builder in the team step.')
+  expect(preview(mistakenSparky.id).problem).toBe('Choose the builder in the team step.')
+  expect(preview(researcher.id, [runtime('codex', { tools: false })]).problem).toBe('Choose a runtime that can work in the Social Video folder.')
 })
 
 describe('what the wizard starts with', () => {
@@ -534,6 +573,44 @@ describe('the wizard in the window', () => {
       deskId, firstTask: expect.objectContaining({ name: 'Write the intake note' }),
       answers: expect.objectContaining({ power: access === 'full' ? { 'project.access': 'full' } : {} }),
     }))
+  })
+
+  it('confirms the pinned Social Video release and the held Researcher task together', async () => {
+    const created = vi.fn()
+    const researcher = bot('lee', { name: 'Lee' })
+    const goal = 'Find an angle for the shipped booking flow.'
+    const held = { id: 'research', projectId: 'p9', status: 'Backlog', dispatchState: 'held', agentId: researcher.id }
+    create.mockResolvedValueOnce({ project: { id: 'p9' }, agents: [researcher], firstTask: held })
+    window.perkos.desks.get = vi.fn(async () => socialVideo)
+    window.perkos.desks.pickFolder = async () => ({ folder: '/tmp/social-video-fixture', repo: false, changed: 0, checks: [] })
+    await act(async () => root.render(<DeskWizard deskId={socialVideo.id} org={{ id: 'o1', name: 'Cafe' }}
+      bots={[sparky, researcher]} runtimes={[runtime('codex', { tools: true })]} seed={{ name: 'Synthetic campaign', goal }}
+      onCreated={created} onClose={() => {}} />))
+    await click('Choose folder')
+    await click('Next')
+    expect(container.querySelector('select[aria-label="Who sits as Researcher"]').value).toBe('agent:lee')
+    await click('Next')
+    await read()
+    expect(window.perkos.desks.get).toHaveBeenCalledExactlyOnceWith(socialVideo.id)
+    expect(create).not.toHaveBeenCalled()
+
+    const first = container.querySelector('[aria-label="First task"]')
+    const option = first?.querySelector('input[type="checkbox"]')
+    expect(option?.checked).toBe(false)
+    await act(async () => option.click())
+    expect(first.textContent).toContain('Lee · Researcher')
+    expect(first.textContent).toContain('This computer')
+    expect(first.textContent).toContain('Ask first')
+    expect(container.querySelector('.desk-makes').textContent).toContain('waits in Backlog until you start it')
+    await type('#desk-first-task-name', 'Research a new angle')
+    await type('#desk-first-task-acceptance', 'Cite one shipped feature and one recent post.')
+    await click('Create project and task')
+    expect(create).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      deskId: socialVideo.id, version: socialVideo.version, release: socialVideo.release, orgId: 'o1',
+      answers: expect.objectContaining({ seats: expect.objectContaining({ researcher: { agentId: researcher.id } }) }),
+      firstTask: { requestId: expect.any(String), name: 'Research a new angle', prompt: goal, acceptance: 'Cite one shipped feature and one recent post.' },
+    }))
+    expect(created).toHaveBeenCalledExactlyOnceWith({ id: 'p9' }, held)
   })
 
   it('previews the Theme designer and portable file before sending the setup to Sparky', async () => {

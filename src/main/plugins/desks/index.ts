@@ -11,7 +11,7 @@ import { createHash } from 'node:crypto'
 import { basename } from 'node:path'
 import { type Context, Service } from '@deepseek-ai/cordis'
 import type { Bot, Project, Task } from '../../../shared/contract'
-import { DESK_FIRST_TASK_LIMITS, PORTABLE_FIRST_TASK_TOOLS_REQUIRED, type DeskFirstTask, firstTaskSeat, seatAcceptsProfile } from '../../../shared/desk-wizard'
+import { DESK_FIRST_TASK_LIMITS, PORTABLE_FIRST_TASK_TOOLS_REQUIRED, SOCIAL_VIDEO_FOLDER_TOOLS_REQUIRED, type DeskFirstTask, firstTaskSeat, isPublishedSocialVideo, seatAcceptsProfile } from '../../../shared/desk-wizard'
 import { modelName } from '../../../shared/model-choice'
 import { ACCESS_LABEL, runtimeAccess, runtimeAccessNotice } from '../../../shared/setup'
 import { hasUnseen } from '../../../shared/unseen'
@@ -325,7 +325,10 @@ export class Desks extends Service {
   chosenDesk(id: string, version?: number, refreshRelease = true): Desk | Promise<Desk> {
     if (isDeskImport(id)) return this.portable.get(id)
     const desk = this.get(id, version)
-    return desk.repository && typeof desk.release === 'string' ? this.catalogue.openRelease(desk, desk.repository, refreshRelease) : desk
+    if (desk.repository && (typeof desk.release === 'string' || isPublishedSocialVideo(desk))) {
+      return this.catalogue.openRelease(desk, desk.repository, refreshRelease)
+    }
+    return desk
   }
 
   importFile(path: string): Promise<string> {
@@ -446,7 +449,11 @@ export class Desks extends Service {
     const operationsSetup = firstTask !== undefined && desk.id === OPERATIONS_ROUTINE_DESK_ID
     const firstSeat = firstTask === undefined ? undefined : firstTaskSeat(desk, input.deskId)
     const portableSetup = firstSeat !== undefined && firstTaskSeat(desk) === undefined
-    if (portableSetup) power['project.review'] ??= 'person'
+    const socialVideoSetup = firstTask !== undefined && isPublishedSocialVideo(desk, input.deskId)
+    if (socialVideoSetup && (input.version === undefined || input.release === undefined)) {
+      throw new Error('Open the published Social Video Desk again to confirm its first task.')
+    }
+    if (portableSetup || socialVideoSetup) power['project.review'] ??= 'person'
     if (operationsSetup && power['project.review'] === 'reviewer') throw new Error('Review the first Operations task yourself.')
     if (desk.columns) {
       if (!input.atTheWindow) throw new Error('Create custom boards in PerkOS Runtime on this computer.')
@@ -488,17 +495,19 @@ export class Desks extends Service {
       const existing = choice !== undefined && 'agentId' in choice ? this.ctx.bots.get(choice.agentId) : undefined
       const agent = choice !== undefined && 'create' in choice ? choice.create : existing
       const theme = desk.id === THEME_STUDIO_DESK_ID
+      const folderTools = socialVideoSetup ? SOCIAL_VIDEO_FOLDER_TOOLS_REQUIRED
+        : portableSetup ? PORTABLE_FIRST_TASK_TOOLS_REQUIRED : theme ? THEME_STUDIO_FOLDER_TOOLS_REQUIRED : undefined
       const role = existing?.role.trim().toLowerCase()
       if (!agent || !firstSeat || role === 'reviewer'
-        || ((theme || portableSetup) && existing !== undefined && (role !== 'builder' || existing.id === sparkyOf(bots)?.id))) {
+        || (folderTools !== undefined && existing !== undefined && (role !== 'builder' || existing.id === sparkyOf(bots)?.id))) {
         throw new Error('Choose a builder in the team step before confirming a first task.')
       }
       if (folder === undefined) throw new Error('Choose the working folder before confirming a first task.')
       const runtime = this.ctx.runtimes.get(agent.runtime)
       const notice = runtimeAccessNotice(agent.runtime, runtimeAccess(agent.runtime, runtime?.accessLevels), power['project.access'] ?? 'ask')
       if (notice !== undefined) throw new Error(notice)
-      if ((theme || portableSetup) && (runtime === undefined || (!runtime.worksInFolders && !this.ctx.get('engine')?.serves(runtime)))) {
-        throw new Error(portableSetup ? PORTABLE_FIRST_TASK_TOOLS_REQUIRED : THEME_STUDIO_FOLDER_TOOLS_REQUIRED)
+      if (folderTools !== undefined && (runtime === undefined || (!runtime.worksInFolders && !this.ctx.get('engine')?.serves(runtime)))) {
+        throw new Error(folderTools)
       }
     }
 

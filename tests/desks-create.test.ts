@@ -2315,6 +2315,190 @@ function deskApi(list: Desk[], detail: (id: string) => unknown = id => list.find
 }
 
 describe('reading the PerkOS catalogue', () => {
+  it('activates and repeats the published Social Video Desk from its local first-task confirmation', async () => {
+    // Replay the public Social Video v0.1.1 descriptor, lock and hash-matched plugin archives without running their commands.
+    const selectedRelease = { tag: 'v0.1.1', commit: 'e7837da4dedf0e7cbd884bfa79d25e3df5ddd430' }
+    const repository = 'PerkOS-xyz/PerkOS-Desk-Social-Video'
+    const releaseApi = `https://api.github.com/repos/${repository}`
+    const source = `https://raw.githubusercontent.com/${repository}/${selectedRelease.commit}`
+    const deskId = 'social-video'
+    const listed = readDesk(snapshot.desks.find(desk => desk.id === deskId))
+    const outdatedHint = 'v1.0.0'
+    const catalogue = deskApi([{ ...listed, release: outdatedHint }])
+    const fixture = (name: string) => readFileSync(new URL(`./fixtures/social-video/v0.1.1/${name}`, import.meta.url))
+    const lock = fixture('plugins.lock').toString('utf8')
+    const archives = new Map(['ffmpeg', 'impeccable', 'remotion'].map(id => [
+      `${PLUGIN_CATALOGUE_SOURCE}/releases/download/${id}@0.1.0/plugin.zip`, new Uint8Array(fixture(`${id}.zip`)),
+    ]))
+    const fetcher = vi.fn<typeof fetch>(async (url, init) => {
+      const address = String(url)
+      expect(init?.credentials).toBe('omit')
+      expect(new Headers(init?.headers).has('Authorization')).toBe(false)
+      if (address.startsWith('https://api.perkos.xyz/desk-templates')) return catalogue(url)
+      if (address === `${releaseApi}/releases?per_page=20`) return Response.json([{ tag_name: selectedRelease.tag, draft: false }])
+      if (address === `${releaseApi}/releases/tags/${selectedRelease.tag}`) return Response.json({ tag_name: selectedRelease.tag, draft: false })
+      if (address === `${releaseApi}/commits/tags/${selectedRelease.tag}`) return Response.json({ sha: selectedRelease.commit })
+      if (address === `${source}/desk.json`) return new Response(fixture('desk.json').toString('utf8'))
+      if (address === `${source}/plugins.lock`) return new Response(lock)
+      const archive = archives.get(address)
+      if (archive) return new Response(archive)
+      throw new Error(`Unexpected Social Video release request ${address}`)
+    })
+
+    const dataDir = catalogueFolder()
+    const folder = plainFolder()
+    const sourceNote = 'The activity view highlights the selected row. Earlier posts covered navigation.'
+    writeFileSync(join(folder, 'release-notes.md'), sourceNote)
+    const firstResult = 'Show how selection highlights the active row compared with the previous navigation-only post.'
+    const repeatResult = 'Show how the keyboard reaches the highlighted row. Distinguish that from the prior selection demo.'
+    const firstName = 'Research a new product angle'
+    const repeatName = 'Research a second product angle'
+    const firstFile = 'first-angle.md'
+    const repeatFile = 'second-angle.md'
+    const work: string[] = []
+    const runtimeId = 'social-video-research-fixture'
+    const runtime: BotRuntime = {
+      ...fake, id: runtimeId, worksInFolders: true, accessLevels: ['ask'],
+      status: async () => ({ ...await fake.status(), id: runtimeId, accessLevels: ['ask'] }),
+      async *chat({ bot, messages, workspace, seatTools }) {
+        expect(bot).toMatchObject({ name: 'Researcher', role: 'builder' })
+        expect(seatTools).toBeUndefined()
+        expect(workspace).toMatchObject({ folder, access: 'ask' })
+        expect(readFileSync(join(workspace!.folder, 'release-notes.md'), 'utf8')).toBe(sourceNote)
+        const repeat = messages.at(-1)?.content.includes(repeatName)
+        const result = repeat ? repeatResult : firstResult
+        writeFileSync(join(workspace!.folder, repeat ? repeatFile : firstFile), result + '\n')
+        work.push(result)
+        yield { type: 'text', delta: result }
+      },
+    }
+    const host = { local: true, pickFolder: async () => undefined, openExternal: async () => undefined } as const
+    const open = (context: Context) => {
+      const window = createApi(context, host)
+      const call: Call = async <T>(name: string, ...args: unknown[]) => await window.handlers[name]!(...args) as T
+      return { window, api: buildApi(call, () => () => {}) }
+    }
+    let ctx = await core(dataDir, fetcher)
+    let { window, api } = open(ctx)
+    try {
+      ctx.effect(() => ctx.runtimes.add(runtime))
+      ctx.effect(() => ctx.runtimes.add({ ...fake, id: 'ollama', status: async () => ({ ...await fake.status(), id: 'ollama' }) }))
+      await ctx.runtimes.refresh()
+      await ctx.plugin(Chats, { dataDir })
+      await ctx.plugin(SparkyDesk, { dataDir, headless: true })
+      await expect(api.desks.picker()).resolves.toMatchObject({ desks: expect.arrayContaining([deskCard(listed)]) })
+      const desk = await api.desks.get(deskId)
+      expect(desk).toMatchObject({ release: selectedRelease, version: listed.version, pluginsLock: lock })
+      expect(desk.seats.map(seat => seat.id)).toEqual(['researcher', 'writer', 'recorder', 'editor', 'reviewer'])
+      expect(firstTaskSeat(desk, deskId)).toMatchObject({ id: 'researcher', role: 'builder' })
+      const orgId = ctx.orgs.active()
+      const runtimes = [runtimeId, 'ollama'].flatMap(id => ctx.runtimes.known().filter(status => status.id === id))
+      const state = withLook(desk, startState(desk, ctx.bots.list(), runtimes, orgId), await api.desks.look(folder), true)
+      Object.assign(state.values, { 'app-window': 'PerkOS activity', networks: 'Example network', 'account-handle': '@fixture' })
+      const answers = answersOf(desk, state, true)
+      delete answers.power['project.review']
+      const firstTask = { requestId: randomUUID(), name: firstName, prompt: 'Read release-notes.md and propose a new angle.',
+        acceptance: 'Describe what has shipped and how the angle differs from the last post.' }
+      const input = { deskId, orgId, version: desk.version, release: selectedRelease, answers, firstTask }
+      const sparky = sparkyOf(ctx.bots.list())!
+      const { release: _noRelease, version: _noVersion, ...withoutReview } = input
+      for (const incomplete of [{ ...withoutReview, version: desk.version }, { ...withoutReview, release: selectedRelease }]) {
+        await expect(api.home.stageDeskConfirmation(incomplete)).rejects.toThrow('Open the published Social Video Desk again')
+      }
+      for (const release of [{ ...selectedRelease, tag: outdatedHint }, { ...selectedRelease, commit: '0'.repeat(40) }]) {
+        await expect(api.home.stageDeskConfirmation({ ...input, release })).rejects.toThrow('This desk has changed.')
+      }
+      const withResearcher = (researcher: typeof answers.seats[string]) => ({ ...input, answers: {
+        ...answers, seats: { ...answers.seats, researcher },
+      } })
+      await expect(api.home.stageDeskConfirmation(withResearcher({ agentId: sparky.id }))).rejects.toThrow(/builder|researcher/i)
+      await expect(api.home.stageDeskConfirmation(withResearcher({ create: { name: 'Researcher', runtime: 'fake' } })))
+        .rejects.toThrow(/runtime.*folder|work.*folder/i)
+      expect(ctx.projects.list()).toEqual([])
+      expect(work).toEqual([])
+      expect(ctx.desks.activationSummary()).toEqual([])
+
+      await api.home.stageDeskConfirmation(input)
+      const card = ctx.sparkyDesk.chatHistory(sparky.id, true).at(-1)!
+      expect(card.card).toMatchObject({ kind: 'proposal', deskSetup: true, buttonOnly: true, rows: expect.arrayContaining([
+        expect.objectContaining({ label: 'First task · ' + firstName, details: expect.arrayContaining([firstTask.prompt]) }),
+        expect.objectContaining({ label: 'Researcher · Researcher' }),
+        expect.objectContaining({ label: 'What the team may do', details: expect.arrayContaining(['Access: Ask first', 'Review: You']) }),
+      ]) })
+      expect(ctx.projects.list()).toEqual([])
+      const outcome = await api.home.decideProposal(card.id!, true, 'button') as DeskSetupOutcome
+      const { projectId, taskId } = outcome
+      const researcher = ctx.projects.project(projectId)?.team?.find(seat => seat.seat === 'researcher')!
+      expect(ctx.projects.project(projectId)).toMatchObject({ review: 'person', desk: { id: deskId, version: desk.version,
+        descriptor: { release: selectedRelease, pluginsLock: lock } } })
+      expect(ctx.projects.board(projectId)).toEqual([expect.objectContaining({ id: taskId, agentId: researcher.agentId,
+        ownerNode: ctx.nodes.self().id, status: 'Backlog', dispatchState: 'held' })])
+      const initial = { deskId, version: desk.version, created: 1, activated: 0, repeated: 0 }
+      await expect(api.desks.activationSummary()).resolves.toEqual([initial])
+      await ctx.plugin(Work, { dataDir, builderSpacingMs: 0 })
+      expect(work).toEqual([])
+
+      const start = async (id: string, result: string, file: string) => {
+        await api.tasks.start(id)
+        await vi.waitFor(() => expect(ctx.projects.task(id)).toMatchObject({ status: 'Review', result,
+          attempt: { agentId: researcher.agentId, runNumber: 1 } }), { timeout: 5_000 })
+        expect(readFileSync(join(folder, file), 'utf8')).toBe(result + '\n')
+      }
+      await start(taskId, firstResult, firstFile)
+      await expect(api.desks.activationSummary()).resolves.toEqual([initial])
+      await expect(api.tasks.approve(taskId)).resolves.toMatchObject({ status: 'Done', result: firstResult })
+      expect(readFileSync(join(folder, firstFile), 'utf8')).toBe(firstResult + '\n')
+      const activated = { ...initial, activated: 1 }
+      await expect(api.desks.activationSummary()).resolves.toEqual([activated])
+
+      await api.projects.setAutoRun(projectId, false)
+      const repeated = await api.tasks.create({ projectId, name: repeatName, agentId: researcher.agentId, ownerNode: ctx.nodes.self().id,
+        prompt: 'Read release-notes.md and propose a second, distinct angle.', acceptance: 'Explain how this differs from the first angle.' })
+      expect(repeated.id).not.toBe(taskId)
+      expect(repeated.createdBy).toMatch(/^(?:computer:[^/]+\/)?person:/)
+      expect(repeated.status).toBe('Backlog')
+      await start(repeated.id, repeatResult, repeatFile)
+      await expect(api.desks.activationSummary()).resolves.toEqual([activated])
+      await expect(api.tasks.approve(repeated.id)).resolves.toMatchObject({ status: 'Done', result: repeatResult })
+      expect(readFileSync(join(folder, repeatFile), 'utf8')).toBe(repeatResult + '\n')
+      expect(readFileSync(join(folder, firstFile), 'utf8')).toBe(firstResult + '\n')
+      const final = { ...activated, repeated: 1 }
+      await expect(api.desks.activationSummary()).resolves.toEqual([final])
+      expect(work).toEqual([firstResult, repeatResult])
+      expect(fetcher.mock.calls.every(([url]) => !String(url).includes(outdatedHint))).toBe(true)
+      for (const archiveUrl of archives.keys()) expect(fetcher.mock.calls.some(([url]) => String(url) === archiveUrl)).toBe(true)
+
+      window.dispose()
+      await ctx.fiber.dispose()
+      ctx = await core(dataDir, fetcher)
+      const reopened = open(ctx)
+      window = reopened.window
+      api = reopened.api
+      await expect(api.desks.activationSummary()).resolves.toEqual([final])
+      await expect(api.desks.create(input)).resolves.toMatchObject({ project: { id: projectId }, firstTask: { id: taskId } })
+      expect(ctx.projects.board(projectId).map(item => ({ id: item.id, status: item.status }))).toEqual(expect.arrayContaining([
+        { id: taskId, status: 'Done' }, { id: repeated.id, status: 'Done' },
+      ]))
+      expect(ctx.projects.board(projectId)).toHaveLength(2)
+
+      const cached = catalogueFolder()
+      writeFileSync(join(cached, 'desk-catalogue.json'), JSON.stringify({ readAt: Date.now(), previous: [], desks: [
+        { ...listed, name: 'Counterfeit cached descriptor', release: selectedRelease },
+      ] }))
+      const cachedCtx = await core(cached, fetcher)
+      const cachedWindow = open(cachedCtx)
+      try {
+        await expect(cachedWindow.api.desks.get(deskId)).resolves.toEqual(desk)
+      } finally {
+        cachedWindow.window.dispose()
+        await cachedCtx.fiber.dispose()
+      }
+    } finally {
+      window.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('installs the newest published desk when the catalogue tag hint is missing', async () => {
     const path = 'PerkOS-xyz/PerkOS-Desk-Research'
     const api = `https://api.github.com/repos/${path}`

@@ -215,9 +215,20 @@ export const DESK_FIRST_TASK_LIMITS = { name: 120, prompt: 8000, acceptance: 400
 
 /** First tasks go to the designated builder seat of a supported Desk. */
 export const PORTABLE_FIRST_TASK_TOOLS_REQUIRED = 'Choose a runtime that can work in the imported Desk’s folder.'
+export const SOCIAL_VIDEO_FOLDER_TOOLS_REQUIRED = 'Choose a runtime that can work in the Social Video folder.'
+
+export function isPublishedSocialVideo(desk: Desk, previewId = desk.id): boolean {
+  return previewId === desk.id && desk.id === 'social-video' && desk.tier === 'public'
+    && desk.repository === 'https://github.com/PerkOS-xyz/PerkOS-Desk-Social-Video'
+    && typeof desk.release === 'object'
+}
 
 export function firstTaskSeat(desk: Desk, previewId?: string): DeskSeat | undefined {
   if (desk.columns !== undefined) return undefined
+  if (isPublishedSocialVideo(desk, previewId)) {
+    return desk.seats.find(seat => seat.id === 'researcher' && seat.role.trim().toLowerCase() === 'builder'
+      && seat.optional !== true && !seat.uses?.length)
+  }
   const theme = desk.id === THEME_STUDIO_DESK_ID
   const seatId = desk.id === 'development' ? 'builder' : desk.id === SUPPORT_TRIAGE_DESK_ID ? 'triage'
     : desk.id === OPERATIONS_ROUTINE_DESK_ID ? 'investigate' : theme ? 'designer' : undefined
@@ -238,7 +249,8 @@ export function firstTaskPreview(desk: Desk, state: WizardState, bots: readonly 
   const choice = seat === undefined ? undefined : state.seats[seat.id]
   const agent = choice?.kind === 'new' ? choice : choice?.kind === 'agent' ? bots.find(bot => bot.id === choice.agentId) : undefined
   const theme = desk.id === THEME_STUDIO_DESK_ID
-  if (!agent || !seat || ((theme || portable) && 'role' in agent && (agent.role.trim().toLowerCase() !== 'builder' || agent.id === sparkyOf(bots)?.id))) {
+  const socialVideo = isPublishedSocialVideo(desk, previewId)
+  if (!agent || !seat || ((theme || portable || socialVideo) && 'role' in agent && (agent.role.trim().toLowerCase() !== 'builder' || agent.id === sparkyOf(bots)?.id))) {
     return { lines: [], problem: 'Choose the builder in the team step.' }
   }
   const runtime = runtimes.find(each => each.id === agent.runtime)
@@ -246,10 +258,13 @@ export function firstTaskPreview(desk: Desk, state: WizardState, bots: readonly 
   const access = power['project.access'] ?? 'ask'
   const incompatible = runtimeAccessNotice(runtime?.label ?? agent.runtime, runtimeAccess(agent.runtime, runtime?.accessLevels), access)
   const allowed = power['project.allow']
-  const portableProblem = portable && runtime?.tools !== true ? PORTABLE_FIRST_TASK_TOOLS_REQUIRED : undefined
+  const folderProblem = runtime?.tools === true ? undefined
+    : socialVideo ? SOCIAL_VIDEO_FOLDER_TOOLS_REQUIRED
+      : portable ? PORTABLE_FIRST_TASK_TOOLS_REQUIRED
+        : theme && runtime !== undefined ? THEME_STUDIO_FOLDER_TOOLS_REQUIRED : undefined
   const problem = state.look === undefined ? 'Choose the working folder first.'
     : desk.id === OPERATIONS_ROUTINE_DESK_ID && state.look.repo ? OPERATIONS_FOLDER_REQUIRED
-      : incompatible ?? portableProblem ?? (theme && runtime !== undefined && runtime.tools !== true ? THEME_STUDIO_FOLDER_TOOLS_REQUIRED : undefined)
+      : incompatible ?? folderProblem
   return {
     lines: [
       { label: 'Builder', value: agent.name.trim() + ' · ' + seat.name },
