@@ -46,11 +46,11 @@ async function boot(dataDir: string): Promise<Context> {
   return ctx
 }
 
-function disposableCertificate(dir: string) {
+function disposableCertificate(dir: string, name = 'Test Kernel') {
   const config = join(dir, 'tls.conf')
   const certificateFile = join(dir, 'tls.crt')
   const keyFile = join(dir, 'tls.key')
-  writeFileSync(config, '[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=Test Kernel\n[ext]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:true\n')
+  writeFileSync(config, '[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ext\n[dn]\nCN=' + name + '\n[ext]\nsubjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:true\n')
   execFileSync('openssl', ['req', '-new', '-x509', '-nodes', '-days', '1', '-newkey', 'rsa:2048',
     '-keyout', keyFile, '-out', certificateFile, '-config', config], { stdio: 'ignore' })
   return { certificate: readFileSync(certificateFile, 'utf8'), keyFile }
@@ -508,7 +508,7 @@ it.skipIf(kernelModule === undefined)('reserves the exact destination across two
   const listen = (name: string) => {
     const tlsDir = join(dir, name)
     mkdirSync(tlsDir)
-    const { certificate, keyFile } = disposableCertificate(tlsDir)
+    const { certificate, keyFile } = disposableCertificate(tlsDir, 'Kernel fixture ' + name)
     return { port: 0, tls: { cert: certificate, key: readFileSync(keyFile, 'utf8') } }
   }
   const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' })
@@ -517,11 +517,16 @@ it.skipIf(kernelModule === undefined)('reserves the exact destination across two
   const intent = { intentKey: 'transfer-fixture', source: target, destination }
   const accountId = '0x' + 'd'.repeat(40)
   const authority = { source: target, destination, accountId, principalId: actor.principalId }
-  const grant = { intent, token: 'pt_' + randomBytes(16).toString('hex') + '_' + randomBytes(32).toString('base64url'),
+  const grantId = randomBytes(16).toString('hex')
+  const grant = { intent, token: 'pt_' + grantId + '_' + randomBytes(32).toString('base64url'),
     expiresAt: new Date(Date.now() + 45_000).toISOString() }
-  const authenticateSourceTransfer = vi.fn((credential: string) => credential === grant.token ? actor : null)
+  const enrollment = { ...authority, deviceId: 'fixture_device', deviceEpoch: 1,
+    sourceOrigin: 'https://source.fixture.invalid', destinationOrigin: 'https://destination.fixture.invalid' }
+  const { source: _source, destination: _destination, ...identity } = enrollment
+  const fingerprint = (cert: string) => new X509Certificate(cert).fingerprint256
+  const requests: string[] = []
   let receiveGranted = true
-  const authenticateDestinationTransfer = vi.fn((credential: string) => receiveGranted && credential === grant.token ? actor : null)
+  let broker: ReturnType<typeof createServer> | undefined
   const ports = { authorize: () => false, resolveStart: () => null, sealContent: () => 'fixture' }
   const policy = { authenticate: () => null, authorizeSubscription: () => false, authorizeEvent: () => false }
   const execution = { mode: 'startup', migrate: true }
@@ -530,20 +535,55 @@ it.skipIf(kernelModule === undefined)('reserves the exact destination across two
   try {
     const sourceListen = listen('source')
     const destinationListen = listen('destination')
+    const brokerTls = listen('broker').tls
+    const sourceWorkload = listen('source-workload').tls
+    const destinationWorkload = listen('destination-workload').tls
+    const deviceIdentity = listen('device').tls
+    broker = createServer({ ...brokerTls, minVersion: 'TLSv1.3', requestCert: true, rejectUnauthorized: true,
+      ca: [sourceWorkload.cert, destinationWorkload.cert] }, async (req, res) => {
+      const chunks: Buffer[] = []
+      for await (const chunk of req) chunks.push(Buffer.from(chunk))
+      const input = JSON.parse(Buffer.concat(chunks).toString('utf8')) as { command: string }
+      const receive = input.command === 'transfers.destination.receive'
+      const enrolled = receive ? destinationWorkload : sourceWorkload
+      if (req.url !== '/v1alpha1/grants/validate' || req.method !== 'POST' ||
+        (req.socket as TLSSocket).getPeerX509Certificate()?.fingerprint256 !== fingerprint(enrolled.cert) ||
+        req.headers.authorization !== 'Bearer ' + grant.token) {
+        res.writeHead(401).end()
+        return
+      }
+      requests.push(input.command)
+      if (receive && !receiveGranted) {
+        res.writeHead(403).end()
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+        .end(JSON.stringify({ ...input, ...identity, grantId, expiresAt: grant.expiresAt }))
+    })
+    const brokerPort = await new Promise<number>((resolve, reject) => {
+      const server = broker!
+      server.once('error', reject).listen(0, '127.0.0.1', () => {
+        const address = server.address()
+        if (!address || typeof address === 'string') reject(new Error('Missing broker address'))
+        else resolve(address.port)
+      })
+    })
+    const cloudReservationGrantBroker = (role: 'source' | 'destination', workload: typeof sourceWorkload) => ({
+      role, origin: 'https://127.0.0.1:' + brokerPort, ...workload, ca: brokerTls.cert, fingerprint256: fingerprint(brokerTls.cert),
+      client: { ca: deviceIdentity.cert, fingerprint256: fingerprint(deviceIdentity.cert) }, enrollment,
+    })
     source = await startKernelServer({ databasePath: join(dir, 'source.db'), listen: sourceListen, execution,
       projects: [target], ports: { ...ports, authorizeSourceTransfer: () => true,
-        resolveSourceTransferSigner: () => ({ ...authority, privateKey }) }, policy: { ...policy, authenticateSourceTransfer } })
+        resolveSourceTransferSigner: () => ({ ...authority, privateKey }) }, policy,
+      cloudReservationGrantBroker: cloudReservationGrantBroker('source', sourceWorkload) })
     const receiverOptions = { databasePath: join(dir, 'receiver.db'), listen: destinationListen, execution, projects: [],
       ports: { ...ports, authorizeDestinationTransfer: () => true,
-        resolveTransferDestination: () => ({ ...authority, publicKey }) }, policy: { ...policy, authenticateDestinationTransfer } }
+        resolveTransferDestination: () => ({ ...authority, publicKey }) }, policy,
+      cloudReservationGrantBroker: cloudReservationGrantBroker('destination', destinationWorkload) }
     receiver = await startKernelServer(receiverOptions)
     const bound = (server: NonNullable<typeof source>, certificate: string) =>
       ({ origin: 'https://127.0.0.1:' + server.address.port, certificate })
-    const deviceDir = join(dir, 'device')
-    mkdirSync(deviceDir)
-    const device = disposableCertificate(deviceDir)
-    const options = { intent, accountId, principalId: actor.principalId, grant,
-      deviceIdentity: { cert: device.certificate, key: readFileSync(device.keyFile) },
+    const options = { intent, accountId, principalId: actor.principalId, grant, deviceIdentity,
       source: bound(source, sourceListen.tls.cert), destination: bound(receiver, destinationListen.tls.cert) }
     await expect(reserveKernelCloudTransfer({ ...options, source: bound(source, destinationListen.tls.cert) }))
       .rejects.toThrow('did not confirm transfers.source.fence')
@@ -554,13 +594,13 @@ it.skipIf(kernelModule === undefined)('reserves the exact destination across two
     const otherScope = { ...intent, destination: { ...intent.destination, scope: { ...target.scope, projectId: 'other' } } }
     await expect(reserveKernelCloudTransfer({ ...options, intent: otherScope, grant: { ...grant, intent: otherScope } }))
       .rejects.toThrow('reservation is invalid')
-    expect(authenticateSourceTransfer).not.toHaveBeenCalled()
+    expect(requests).toEqual([])
 
     await expect(reserveKernelCloudTransfer({ ...options, accountId: '0x' + 'e'.repeat(40) }))
       .rejects.toThrow('unexpected transfer receipt for transfers.source.prove')
     await expect(reserveKernelCloudTransfer({ ...options, destination: bound(receiver, sourceListen.tls.cert) }))
       .rejects.toThrow('did not confirm transfers.destination.receive')
-    expect(authenticateDestinationTransfer).not.toHaveBeenCalled()
+    expect(requests).not.toContain('transfers.destination.receive')
 
     const receipt = await reserveKernelCloudTransfer(options)
     expect(receipt).toEqual({ state: 'pending-import', intentKey: intent.intentKey, receiptId: expect.any(String),
@@ -575,6 +615,10 @@ it.skipIf(kernelModule === undefined)('reserves the exact destination across two
     expect(JSON.stringify(receipt)).not.toContain(grant.token)
   } finally {
     await Promise.all([source?.close(), receiver?.close()])
+    if (broker?.listening) {
+      broker.closeAllConnections()
+      await new Promise<void>(resolve => broker!.close(() => resolve()))
+    }
     rmSync(dir, { recursive: true, force: true })
   }
 })
