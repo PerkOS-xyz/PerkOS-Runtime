@@ -1612,6 +1612,7 @@ export function createApi(ctx: Context, host: ApiHost, confirmLinkReach?: (
       if (!exists) throw new Error('That agent does not exist on the selected computer.')
       const files = draft.files ?? (routineId === undefined ? undefined : ctx.oplog.get(projectScope(projectId), ROUTINE, routineId)?.files)
       if (draft.enabled && !localOwner && Array.isArray(files) && files.length > 0) {
+        // Silent: An older or unavailable peer cannot confirm support, so keep delivery files disabled.
         const supported = await ctx.nodes.call(ownerNode, 'routines.supportsDeliveryFiles', [], through()).catch(() => false)
         if (supported !== true) throw new Error('The selected computer could not confirm support for routine delivery files.')
       }
